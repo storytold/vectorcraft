@@ -64,7 +64,11 @@ pub(crate) fn on_canvas(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>,
 pub(crate) fn transform_on_canvas(cx: &ToolContext, params: Value) -> Value {
     let params = selection_on_canvas(cx.doc, cx.selection, params);
     match cx.interaction_doc {
-        Some(doc) if params.get("drawn").is_none() => selection_on_canvas(doc, cx.selection, params),
+        // The originals, which the next preview transforms again, are in the selection the previews
+        // start from.
+        Some(doc) if params.get("drawn").is_none() => {
+            selection_on_canvas(doc, cx.interaction_base.map_or(cx.selection, |(selection, _)| selection), params)
+        }
         _ => params,
     }
 }
@@ -93,4 +97,33 @@ pub fn shown_selection<'a>(doc: &'a Document, selection: &Selection) -> Cow<'a, 
 /// The selected objects and the paths with selected anchors inside selected groups.
 fn selected(selection: &Selection) -> impl Iterator<Item = NodeId> + '_ {
     selection.objects.iter().chain(selection.anchors.keys()).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::Appearance;
+
+    use super::*;
+    use crate::testutil::{add_turned_blend_key, cx, paint};
+
+    /// During a drag whose preview copies a blend's key that is drawn turned, the selection is a copy
+    /// that lies where it is drawn. The next preview transforms the key again, so it is still sent in
+    /// the canvas's coordinates.
+    #[test]
+    fn a_transform_after_a_copying_preview_goes_by_the_original_key() {
+        let mut original = Document::new(500.0, 500.0);
+        let key = original.alloc_id();
+        let bar = |id, r| Node::path(id, shapes::rectangle(r), Appearance::default_art());
+        add_turned_blend_key(&mut original, bar(key, Rect::new(70.0, 90.0, 130.0, 110.0)));
+        let mut previewed = original.clone();
+        let (layer, copy) = (previewed.layers[0].id, previewed.alloc_id());
+        previewed.insert(Some(layer), 0, bar(copy, Rect::new(90.0, 270.0, 110.0, 330.0))).unwrap();
+        let (mut base, mut copied) = (Selection::default(), Selection::default());
+        base.add(key);
+        copied.add(copy);
+        let p = paint();
+        let c = ToolContext { interaction_doc: Some(&original), interaction_base: Some((&base, 0)), ..cx(&previewed, &copied, &p) };
+        assert_eq!(transform_on_canvas(&c, json!({ "copy": false })), json!({ "copy": false, "drawn": true }));
+    }
 }

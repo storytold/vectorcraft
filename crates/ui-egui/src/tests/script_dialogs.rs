@@ -12,12 +12,7 @@ use crate::dialogs::color_picker;
 use crate::dialogs::script_run::{self, CLOSE_KIND, CloseQuestion, NOTICE_KIND, ScriptNotice};
 use crate::{VectorcraftApp, menus, script_runs};
 
-pub(super) fn app() -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
-    app.run("file.new", json!({})).unwrap();
-    app.session.prefs.show_external_script_warning = false;
-    app
-}
+include!("../tests/support/tests/script_dialogs.rs");
 
 fn objects(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
@@ -639,7 +634,7 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
         assert!(until_picker(&mut app));
         let id = color_picker::script_picker(&app).unwrap();
         let view = &app.color_dialogs.pickers.iter().find(|open| open.id == id).unwrap().view;
-        let index = view[0].1.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
+        let index = view[0].2.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
         let picked = script_run::with_host(&app, |host, _| {
             host.get_mut_by_id::<ColorPickerDialog>(id).and_then(|dialog| dialog.pick_swatch(PickedSwatch::new(0, index)))
         });
@@ -652,6 +647,20 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
             assert!((g - f64::from(w) * 100.0).abs() < 0.01, "{name}: picked {got}, want {want:?}");
         }
     }
+}
+
+/// An answer that `ui.dialog.confirm` gives a script's dialog is marked as automation's own, so the
+/// frame that takes it later, which automation does not drive, still knows who gave it.
+#[test]
+fn an_answer_confirmed_by_automation_says_so_when_it_is_taken() {
+    let mut app = app();
+    start(&mut app, "confirm('Go?');");
+    assert!(until_dialog(&mut app));
+    let id = open_id(&app, NOTICE_KIND);
+    assert!(script_run::with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    let taken = script_run::with_host(&app, |host, _| host.take::<ScriptNotice>()).unwrap();
+    let Some(craft::ui::dialog::DialogResult::Ok(answer)) = taken else { panic!("the dialog has an answer") };
+    assert_eq!((answer.answer, answer.automated), ("yes", true));
 }
 
 /// Only the person at the keyboard turns off the external script warning: Yes from automation, set

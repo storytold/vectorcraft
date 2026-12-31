@@ -1,5 +1,7 @@
 use craft::platform::clipboard::ClipboardBackend;
+use craft::platform::drag_out::{DragError, DragOut};
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_doc::source::{OpenFile, SourceError};
 
 use super::{Arc, Mutex, background, place, print};
 
@@ -9,7 +11,29 @@ pub type OpenApplicationFn = Box<dyn FnMut(&str, &str) -> Result<bool, String>>;
 pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 
 /// Open a regular file once so a document read can continue after a bounded probe.
-pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<Box<dyn std::io::Read>, String>>;
+pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<OpenedFile, String>>;
+
+/// A file open for reading ([`OpenReaderFn`]).
+pub struct OpenedFile {
+    pub reader: Box<dyn std::io::Read>,
+    /// The real path of the open file; `None` when it isn't known.
+    pub real: Option<std::path::PathBuf>,
+}
+
+impl OpenedFile {
+    /// `file`, opened by `path`, with the real path of the open file
+    /// ([`opened_path`](vectorcraft_plugins::registry::opened_path)). What `path` leads to by now doesn't
+    /// matter where the system names an open file. Elsewhere, as on FreeBSD, `path` is looked up again, and
+    /// the real path isn't known when it no longer leads to `file`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(file: std::fs::File, path: &str) -> Self {
+        let real = vectorcraft_plugins::registry::opened_path(&file, std::path::Path::new(path)).ok();
+        Self { reader: Box::new(file), real }
+    }
+}
+
+/// Open a regular file for a reader that takes parts of it.
+pub type OpenSourceFn = Box<dyn Fn(&str) -> Result<OpenFile, SourceError>>;
 
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.
@@ -54,6 +78,10 @@ pub type RevealFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Opens a file in a fixed app; `Ok(false)` when that app isn't installed.
 pub type OpenInFn = Box<dyn FnMut(&str) -> Result<bool, String>>;
 
+/// Hands a drag to the system, which takes it to another app from the window of the viewport the press was in. After
+/// `Ok`, the drag's end callback runs once, for a drop and for a cancel; until then no other drag leaves the app.
+pub type DragOutFn = Box<dyn FnMut(&egui::Context, egui::ViewportId, DragOut) -> Result<(), DragError>>;
+
 /// Platform services injected by the host app (desktop or web). File dialogs, URLs and the screen
 /// color picker are the framework host's.
 #[derive(Default)]
@@ -63,24 +91,36 @@ pub struct Services {
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     /// Takes a clipboard snapshot whose data can be read on the paste worker.
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
+    /// Reads the first of the formats on the UI thread, without making an offer that
+    /// `clipboard_read_later` captured look changed (Windows). Without it, `clipboard` reads them.
+    pub clipboard_check: Option<crate::sysclip::CheckClipboard>,
+    /// Captures the clipboard's offer as a paste is given, so that the paste fails when another copy
+    /// replaces it before the worker has read it (macOS and Linux; `clipboard_read_later` does both on Windows).
+    pub clipboard_offer: Option<crate::sysclip::CaptureOffer>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
-    /// and after a Copy that could not be written to notice a later copy of the same text.
+    /// after a Copy that could not be written to notice a later copy of the same text, and after a
+    /// `clipboard.import*` command to notice a later copy.
     /// The check beside a picture allows for a counter that also moves when an app supplies a format
-    /// on demand. The check after a failed Copy needs one that moves only when an app takes the
-    /// clipboard, as the macOS pasteboard's change count does.
+    /// on demand. The checks after a failed Copy and after an import need one that moves only when an
+    /// app takes the clipboard, as the macOS pasteboard's change count does.
     pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
     /// line, a few times a second.
     pub clipboard_probe: Option<Box<dyn FnOnce() -> Box<dyn ClipboardBackend> + Send>>,
+    /// Starts a drag into another app (macOS). Without it, art dragged out of the app's windows goes nowhere.
+    pub drag_out: Option<DragOutFn>,
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
-    /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
-    /// the tablet driver's Wintab context only while it does). Without it nothing is told.
-    pub stylus_wheel: Option<Box<dyn FnMut(bool)>>,
+    /// Told what the active tool takes from a pen (Windows: the host opens the tablet driver's
+    /// Wintab context only while the tool takes what the context reads). Without it nothing is told.
+    pub pen_use: Option<Box<dyn FnMut(crate::stylus::PenUse)>>,
     pub read: Option<ReadFn>,
     pub open_reader: Option<OpenReaderFn>,
+    /// Open a document whose reader takes parts of the file (desktop). Without it, or for any other
+    /// document, the file is read whole with `open_reader`, `read_head` or `read`.
+    pub open_source: Option<OpenSourceFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
     /// byte past the limit, so a larger file is refused without reading all of it. Without it, the
     /// whole file is read with `read`.
@@ -102,6 +142,8 @@ pub struct Services {
     pub host_bridge: bool,
     /// Files that arrived asynchronously to be placed (web: dropped on the canvas).
     pub place_inbox: Option<place::PlaceInbox>,
+    /// Web: fonts dropped on Create Font, read after the drop.
+    pub font_inbox: Option<place::FontInbox>,
     /// File → Show in Folder: select a file in the system file manager (desktop).
     pub reveal: Option<RevealFn>,
     /// Write a file from any thread (desktop): lets Background Save and Export write off the UI
@@ -109,18 +151,20 @@ pub struct Services {
     pub write_shared: Option<background::SharedWriteFn>,
     /// Exclusive creation for exports: never replace a destination without consent.
     pub write_new: Option<WriteNewFn>,
-    /// Write a file from any thread with what a filler writes into it (desktop): native saves
-    /// stream into the file as they are encoded instead of being held whole in memory first.
-    /// Without it they are encoded, then written with `write` / `write_shared`.
+    /// Writes a file from any thread with what a filler writes into it on desktop. Native saves and
+    /// Export As encode directly into the writer, and so does Export Selection to a known path. A file
+    /// encoded before its path is known, or before a question about replacing it, is copied into the
+    /// writer from a temporary file.
+    /// Without this service, output is encoded in memory and written with `write` or `write_shared`.
     pub stream_shared: Option<background::SharedStreamFn>,
     /// Typed writers for document saves only. Without them the existing string writers are used
     /// and failures keep their normal dialog. Downloads never use these callbacks.
     pub save_write: Option<SaveWriteFn>,
     pub save_stream: Option<SaveStreamFn>,
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
-    /// Package). Without it (the web) those answer with an error.
+    /// Package, View PDF after Saving). Without it (the web) Edit Original and Show Package answer with an error.
     pub open_file: Option<RevealFn>,
-    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Open a `file:` URL of a file the app wrote (Save for Web's and SVG
     /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
     /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
     /// any other link.
@@ -140,6 +184,9 @@ pub struct Services {
     /// Where Data Recovery keeps its copies when not in a folder (the web's browser storage;
     /// tests): installed into the session ([`vectorcraft_engine::cmd::recovery`]).
     pub recovery_store: Option<std::sync::Arc<dyn vectorcraft_engine::cmd::recovery::RecoveryStore>>,
+    /// Web: keeps the fonts of Type › Add Font Files… between visits ([`crate::kept_fonts`]). Without
+    /// it they last for the browser session.
+    pub kept_fonts: Option<std::rc::Rc<dyn crate::kept_fonts::KeptFontStore>>,
     /// File → Print: the system's printers and print queue (desktop), the browser's print dialog
     /// (web). Without it Print saves the job as a PDF.
     pub print: Option<Box<dyn print::PrintService>>,
@@ -158,6 +205,9 @@ pub struct Services {
     /// Display Print Size at 100% Zoom is on, for the document windows floating in OS windows of
     /// their own ([`screen_ppi_at`]). Empty on the web.
     pub screens: Vec<ScreenDensity>,
+    /// Inverts the colors under selected text (Preferences › Type › Invert Colors Under Selected Text), in windows drawn
+    /// with wgpu. Without it a tint marks selected text.
+    pub invert_triangles: Option<crate::canvas::InvertTriangles>,
     /// The text Help › Copy Troubleshooting Info copies (desktop: the platform, the graphics
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).

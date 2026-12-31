@@ -62,10 +62,16 @@ pub(crate) fn reset(app: &mut VectorcraftApp) {
     app.original_editor.choice = Choice::default();
 }
 
-/// `prefs.reset`: the saved choice goes back to the default, and the next Preferences shows it.
-pub(crate) fn reset_saved(app: &mut VectorcraftApp) {
+/// `prefs.reset`: the saved choice goes back to the default. The dialog's choice does too, unless Preferences is
+/// open (`window_open`) with a changed one: the window keeps the user's edits, and a pick still open.
+pub(crate) fn reset_saved(app: &mut VectorcraftApp, window_open: bool) {
+    let edited = window_open && changed(app);
     app.ui.original_editor = Choice::default();
-    reset(app);
+    if !window_open {
+        reset(app);
+    } else if !edited {
+        app.original_editor.choice = Choice::default();
+    }
 }
 
 pub(crate) fn cancel(app: &mut VectorcraftApp) {
@@ -322,6 +328,28 @@ mod tests {
         assert!(app.original_editor.choice.path.is_none(), "Preferences shows the default");
     }
 
+    /// `prefs.reset` while Preferences is open keeps an application chosen there, as it keeps the window's other
+    /// edits, and a pick still open; an unchanged choice shows the reset one.
+    #[test]
+    fn prefs_reset_keeps_the_choice_edited_in_an_open_window() {
+        let (mut app, picker) = app();
+        let (saved, pending) = (editor("reset-saved"), editor("reset-pending"));
+        choose(&mut app, &picker, Some(&saved)).unwrap();
+        prefs_dialog::confirm(&mut app).unwrap();
+        prefs_dialog::open(&mut app, Some("File Handling"));
+        pick(&mut app).unwrap();
+        app.run("prefs.reset", json!({"category": "File Handling"})).unwrap();
+        assert!(app.ui.original_editor.path.is_none(), "the saved choice is reset");
+        assert!(app.original_editor.choice.path.is_none(), "and the unchanged one in the window");
+        picker.answer(&[&pending]);
+        row(&mut app);
+        assert_eq!(app.original_editor.choice.path.as_deref(), Some(pending.as_str()), "the pick still answers");
+        app.run("prefs.reset", json!({"category": "File Handling"})).unwrap();
+        assert_eq!(app.original_editor.choice.path.as_deref(), Some(pending.as_str()), "the edited choice stays");
+        prefs_dialog::confirm(&mut app).unwrap();
+        assert_eq!(app.ui.original_editor.path.as_deref(), Some(pending.as_str()));
+    }
+
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn original_editor_routing_and_errors() {
@@ -340,17 +368,18 @@ mod tests {
         // The chosen application is gone: only absence falls through.
         app.original_editor.choice.path = Some(std::env::temp_dir().join("vectorcraft-no-such-editor").to_string_lossy().into_owned());
         commit(&mut app);
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        let open = |app: &mut VectorcraftApp, path: &str| crate::io::open_original(app, "links.editOriginal", path);
+        open(&mut app, "/Art/a b.png").unwrap();
         app.session.prefs.edit_original_system_defaults = false;
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
-        crate::io::open_original(&mut app, "/Art/plan.emf").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/plan.emf").unwrap();
         app.services.open_in_photocraft = Some(Box::new(|_| Ok(false)));
-        crate::io::open_original(&mut app, "/Art/a b.png").unwrap();
+        open(&mut app, "/Art/a b.png").unwrap();
         assert_eq!(*calls.borrow(), ["system", "photocraft", "system", "system"]);
         // A chosen file that is not an application is an error, not a fall through.
         app.original_editor.choice.path = Some(not_an_application("routing"));
         commit(&mut app);
-        assert!(crate::io::open_original(&mut app, "/Art/a b.png").is_err());
+        assert!(open(&mut app, "/Art/a b.png").is_err());
     }
 
     #[test]

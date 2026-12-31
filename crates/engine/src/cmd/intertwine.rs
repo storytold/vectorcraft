@@ -21,19 +21,24 @@
 //! and Send to Back where three or more objects overlap:
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, TextWrap};
+pub(super) use vectorcraft_flatten::intertwine::{evaluated_for, marks_around};
+use vectorcraft_tools::builder::{is_live_paint, sources};
 use vectorcraft_tools::intertwine::{
-    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,
+    Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
 
-use super::edit::selected_roots;
+use super::edit::{editable_roots, selected_roots};
 use super::pathops::Beside;
-use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param, str_param};
+use super::textwrap_results::{warn_dropped, with_dropped};
+use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -42,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Intertwine"],
             None,
-            "{ids?: two or more objects (default: the selection)} put the objects in an Intertwine group and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
+            "{ids?: two or more objects (in any order; default: the selection; one that is hidden, locked or on a locked artboard is refused)} put the objects in an Intertwine group, in their stacking order, and choose the Intertwine tool, which arranges its overlap areas (object.intertwine.arrange) → {id}",
             has_selection,
             make
         ),
@@ -60,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Intertwine"],
             None,
-            "{} give the objects of the selected Intertwine groups back as they were made, dropping the arranged areas → {ids}",
+            "{} give the objects of the selected Intertwine groups back as they were made, dropping the arranged areas → {ids, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_intertwine,
             release
         ),
@@ -83,10 +88,11 @@ pub fn specs() -> Vec<CommandSpec> {
 fn selected_groups(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         let group = st.doc.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| st.doc.node(*a).is_some_and(is_intertwine));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }
@@ -115,7 +121,7 @@ fn refused(d: &Document, n: &Node) -> Option<&'static str> {
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.intertwine.make";
     let roots = match p.get("ids") {
-        Some(_) => super::edit::roots_of(&s.doc()?.doc, checked_ids_param(s, p, "ids", C)?),
+        Some(_) => editable_roots(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?, C)?,
         None => selected_roots(s)?,
     };
     if roots.len() < 2 {
@@ -135,7 +141,11 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit("Make Intertwine", |d, sel| {
         let id = d.alloc_id();
-        d.wrap(&roots, |children| Node::new(id, NodeKind::Intertwine { children }))?;
+        super::textwrap::wrap_objects(d, &roots, |children| {
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.gather_text_wrap();
+            group
+        })?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -161,12 +171,13 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let groups = selected_groups(s);
-    let ids = s.edit("Release Intertwine", |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &groups);
         for g in &groups {
             let Some(n) = d.node(*g).cloned() else { continue };
-            let members: Vec<Node> = n
+            let mut members: Vec<Node> = n
                 .children()
                 .into_iter()
                 .flatten()
@@ -176,14 +187,19 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
                     c
                 })
                 .collect();
+            n.give_text_wrap(&mut members);
             out.extend(members.iter().map(|c| c.id));
             released.put(d, *g, members)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Intertwine", &groups, release))?;
+    let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 // ---------- members that come and go ----------
@@ -192,6 +208,229 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
 /// ([`refused_member`]). Other containers take it as they did.
 pub(crate) fn refused_in(d: &Document, parent: Option<NodeId>, n: &Node) -> Option<&'static str> {
     parent.filter(|p| in_intertwine(d, *p)).and_then(|_| refused_member(n))
+}
+
+/// The Intertwine group that holds `id`, at any depth: the outermost when they are nested.
+fn holder(d: &Document, id: NodeId) -> Option<NodeId> {
+    d.ancestry(d.parent_of(id)?)?.into_iter().find(|a| d.node(*a).is_some_and(is_intertwine))
+}
+
+/// An Intertwine group and a kind of object in it that it can't take ([`refused_kind`]).
+type Refusal = (NodeId, &'static str);
+
+/// What the Intertwine groups around and under `roots` hold in `roots` that they can't take, by the
+/// id of the object.
+pub(crate) fn refused_under(d: &Document, roots: &[NodeId]) -> BTreeMap<NodeId, Refusal> {
+    fn collect(n: &Node, group: Option<NodeId>, found: &mut BTreeMap<NodeId, Refusal>) {
+        found.extend(group.zip(refused_kind(n)).map(|refusal| (n.id, refusal)));
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut found);
+    }
+    found
+}
+
+/// What a step that copies nothing put under `roots` that the Intertwine groups can't take: the
+/// refusals of the objects that are not in `before` ([`refused_under`] before the step).
+pub(crate) fn refused_since(d: &Document, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> BTreeSet<Refusal> {
+    refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).map(|(_, refusal)| refusal).collect()
+}
+
+/// Objects that bring art an Intertwine group can't take into it, each with the refusal, in the
+/// document they were found in. Later steps can copy that art, or make an image of it.
+pub(crate) struct Arrivals {
+    doc: Arc<Document>,
+    /// The objects that expand: nothing around them is copied.
+    roots: HashSet<NodeId>,
+    objects: Vec<(NodeId, Refusal)>,
+}
+
+impl Arrivals {
+    /// The objects under `roots` that the groups can't take and that are not in `before`
+    /// ([`refused_under`] before the step that brought them).
+    pub(crate) fn placed(d: &Arc<Document>, roots: &[NodeId], before: &BTreeMap<NodeId, Refusal>) -> Self {
+        let objects = refused_under(d, roots).into_iter().filter(|(id, _)| !before.contains_key(id)).collect();
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects }
+    }
+
+    /// The symbol instances under `roots` whose art the next step can bake ([`refused_instances`]).
+    pub(crate) fn instances(d: &Arc<Document>, roots: &[NodeId]) -> Self {
+        Self { doc: d.clone(), roots: roots.iter().copied().collect(), objects: refused_instances(d, roots) }
+    }
+
+    /// [`Self::instances`] for the ones in Repeats that expand, whose sampled copies become art. Of a
+    /// kind that the Repeat holds already, only those that become art count: the copies of the others
+    /// stay instances, beside copies of that kind.
+    pub(crate) fn instances_in_repeats(d: &Arc<Document>, roots: &[NodeId]) -> Self {
+        let mut found = Self::instances(d, roots);
+        let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
+        found.objects.retain(|(id, refusal)| {
+            let around = d.ancestry(*id).unwrap_or_default();
+            let expanding = around.iter().skip_while(|a| !found.roots.contains(a)).filter_map(|a| d.node(*a));
+            let mut repeats = expanding.filter(|n| vectorcraft_doc::pattern::is_repeat(n)).peekable();
+            let Some(outermost) = repeats.peek().map(|n| n.id) else { return false };
+            let recolored = repeats.any(|n| matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()));
+            let baked = !super::brushsym::InstanceClip::of(d, *id).adds_nothing
+                && d.node(*id).is_some_and(|n| super::brushsym::sampling_makes_art(n, recolored));
+            baked || !held.entry(outermost).or_insert_with(|| refused_under(d, &[outermost]).into_values().collect()).contains(refusal)
+        });
+        found
+    }
+
+    /// The refusals whose art is still in the group in `d`, a later state of the document: in the
+    /// object that brought it, or in the outermost Blend, Repeat or Intertwine group in the group
+    /// around it that expands, which holds the copies made of it. When that is gone, in the nearest
+    /// object around it that is left.
+    pub(crate) fn still_refused(&self, d: &Document) -> BTreeSet<Refusal> {
+        let mut held: HashMap<NodeId, BTreeSet<Refusal>> = HashMap::new();
+        let copied = |n: &Node| is_intertwine(n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+        let left = |id: NodeId, group: NodeId| {
+            let mut around = self.doc.ancestry(id).unwrap_or_default();
+            let root = around.iter().position(|a| self.roots.contains(a)).unwrap_or_default();
+            let inside = around.iter().position(|a| *a == group).map_or(0, |at| at + 1).max(root);
+            if let Some(at) = around.iter().skip(inside).position(|a| self.doc.node(*a).is_some_and(copied)) {
+                around.truncate(inside + at + 1);
+            }
+            around.into_iter().rev().find(|a| d.node(*a).is_some())
+        };
+        let stays = |(id, refusal): &&(NodeId, Refusal)| {
+            left(*id, refusal.0).is_none_or(|a| held.entry(a).or_insert_with(|| refused_under(d, &[a]).into_values().collect()).contains(refusal))
+        };
+        self.objects.iter().filter(stays).map(|(_, refusal)| *refusal).collect()
+    }
+}
+
+/// The kinds in the art of symbol `symbol` that an Intertwine group can't take, those in the art of
+/// the symbols that it places included.
+fn refused_in_symbol<'a>(d: &'a Document, symbol: &'a str) -> BTreeSet<&'static str> {
+    let (mut kinds, mut seen, mut next) = (BTreeSet::new(), HashSet::from([symbol]), vec![symbol]);
+    while let Some(name) = next.pop() {
+        let Some(s) = d.symbols.iter().find(|s| s.name == name) else { continue };
+        s.art.walk(&mut |c| {
+            kinds.extend(refused_kind(c));
+            if let NodeKind::SymbolInstance { symbol, .. } = &c.kind
+                && seen.insert(symbol)
+            {
+                next.push(symbol);
+            }
+        });
+    }
+    kinds
+}
+
+/// The symbol instances under `roots` in an Intertwine group whose art holds objects that the group
+/// can't take ([`refused_in_symbol`]): each instance with each of those refusals. A step that bakes
+/// one brings them in.
+fn refused_instances(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, Refusal)> {
+    fn collect<'a>(n: &'a Node, group: Option<NodeId>, found: &mut Vec<(NodeId, NodeId, &'a str)>) {
+        if let (Some(group), NodeKind::SymbolInstance { symbol, .. }) = (group, &n.kind) {
+            found.push((n.id, group, symbol));
+        }
+        let group = group.or_else(|| is_intertwine(n).then_some(n.id));
+        for c in n.children().into_iter().flatten() {
+            collect(c, group, found);
+        }
+    }
+    let mut instances = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(n, holder(d, n.id), &mut instances);
+    }
+    let mut kinds: HashMap<&str, BTreeSet<&'static str>> = HashMap::new();
+    let mut out = vec![];
+    for (id, group, symbol) in instances {
+        let kinds = kinds.entry(symbol).or_insert_with(|| refused_in_symbol(d, symbol));
+        out.extend(kinds.iter().map(|kind| (id, (group, *kind))));
+    }
+    out
+}
+
+/// An error of command `cmd` when an Intertwine group holds an object in `roots` that it can't take
+/// and that the command brought in. Objects in `before` ([`refused_under`] before the command) stay,
+/// and so do new objects of a kind that their group had before, which are copies of those, unless
+/// that kind is in `brought` ([`refused_since`], [`Arrivals::still_refused`]): a copy doesn't tell which
+/// object it was made from.
+pub(crate) fn check_refused_under(
+    d: &Document,
+    roots: &[NodeId],
+    before: &BTreeMap<NodeId, Refusal>,
+    brought: &BTreeSet<Refusal>,
+    cmd: &str,
+) -> Result<()> {
+    let had: BTreeSet<Refusal> = before.values().copied().collect();
+    let mut now = refused_under(d, roots).into_iter();
+    match now.find(|(id, refusal)| before.get(id) != Some(refusal) && (brought.contains(refusal) || !had.contains(refusal))) {
+        Some((_, (_, what))) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
+}
+
+/// An error of command `cmd` when it would bring an object among `ids` that can't be intertwined into
+/// the Intertwine group around the last of them, the innermost when they are nested, where a command
+/// that puts `ids` in one group puts it ([`Document::wrap`]). Objects already in that Intertwine group
+/// stay as they were. The command checks before it moves them: Make Blend takes the keys out of a blend
+/// among them, whose id is then gone.
+pub(crate) fn check_joining(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let around = |id: NodeId| d.parent_of(id).and_then(|p| d.ancestry(p)).unwrap_or_default();
+    let last = ids.last().map(|id| around(*id)).unwrap_or_default();
+    let Some(group) = last.into_iter().rev().find(|a| d.node(*a).is_some_and(is_intertwine)) else { return Ok(()) };
+    let mut joining = ids.iter().filter(|id| !around(**id).contains(&group));
+    match joining.find_map(|id| d.node(*id).and_then(refused_member)) {
+        Some(what) => Err(bad(cmd, format!("{what} can't be intertwined"))),
+        None => Ok(()),
+    }
+}
+
+/// [`refused_in`] for objects that command `cmd` has put in place: an error when one of `ids` is in an
+/// Intertwine group that can't hold it. An object outside the layer tree is looked up in the
+/// opacity-mask art and the art of the symbols, graph designs, patterns and brushes that `d` stores.
+/// The edit that placed the objects fails with the error, which leaves the document as it was.
+pub(crate) fn check_placed(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let refusal = |what: &str| bad(cmd, format!("{what} can't be intertwined"));
+    let paths = d.index_paths(ids.iter().copied());
+    // Whether each parent is or is in an Intertwine group: many of `ids` share one.
+    let mut held: HashMap<&[usize], bool> = HashMap::new();
+    for path in ids.iter().filter_map(|id| paths.get(id)) {
+        let Some((_, up)) = path.split_last() else { continue };
+        if *held.entry(up).or_insert_with(|| d.node_at(up).is_some_and(|p| in_intertwine(d, p.id)))
+            && let Some(what) = d.node_at(path).and_then(refused_member)
+        {
+            return Err(refusal(what));
+        }
+    }
+    let stored: HashSet<NodeId> = ids.iter().copied().filter(|id| !paths.contains_key(id)).collect();
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let mut why = None;
+    d.visit_stored(|n, _| why = why.or_else(|| refused_of(n, &stored)));
+    why.map_or(Ok(()), |what| Err(refusal(what)))
+}
+
+/// [`check_placed`] for art that `d` doesn't hold as objects, such as a stored brush's: an error when
+/// one of `ids` is in an Intertwine group of `art`, opacity masks included, that can't hold it.
+pub(crate) fn check_placed_in(art: &Node, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let ids: HashSet<NodeId> = ids.iter().copied().collect();
+    let mut why = None;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| why = why.or_else(|| refused_of(n, &ids)));
+    why.map_or(Ok(()), |what| Err(bad(cmd, format!("{what} can't be intertwined"))))
+}
+
+/// Why `n`, if it is an Intertwine group, can't hold one of `ids` that is in it.
+fn refused_of(n: &Node, ids: &HashSet<NodeId>) -> Option<&'static str> {
+    let mut why = None;
+    for member in n.children().into_iter().flatten().filter(|_| is_intertwine(n)) {
+        member.walk(&mut |c| {
+            if why.is_none() && ids.contains(&c.id) {
+                why = refused_member(c);
+            }
+        });
+    }
+    why
 }
 
 /// The Intertwine groups that `ids` are members of, each once.
@@ -211,53 +450,242 @@ fn without_areas(n: &mut Node) {
 
 /// Whether Intertwine group `g` has nothing of its own that changes how its members are drawn:
 /// it is visible and unlocked, with full opacity, normal blending, no appearance and no extras
-/// (an opacity mask among them).
+/// (an opacity mask among them) but text wrap options ([`gives_way`]).
 fn bare(g: &Node) -> bool {
     let plain = Node::new(g.id, NodeKind::Intertwine { children: vec![] });
+    let mut extras = g.extras().clone();
+    extras.wrap = None;
     (g.visible, g.locked, g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape)
         == (plain.visible, plain.locked, plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape)
         && g.appearance == plain.appearance
-        && *g.extras() == *plain.extras()
+        && extras == *plain.extras()
 }
 
-/// After objects moved in the Layers panel: each of `placed` (the objects now in place, each with
-/// the container it came from, None for a copy) that is not in the container it came from loses
-/// the areas it was drawn over other members in, so it joins an Intertwine group at no tier and
-/// leaves one as ordinary art. Then each of `left` (the Intertwine groups objects came from) that
-/// has fewer than two members is taken apart: its one member goes in its place without areas, and
-/// an empty one is removed. A group with one member and something of its own ([`bare`]) becomes a
-/// plain group of that member instead, keeping its id and all it has. The other members keep their
-/// areas.
-pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>)], left: &[NodeId]) -> Result<()> {
-    for (id, from) in placed {
+/// Whether the one member of Intertwine group `g` can go in its place with nothing lost: the group is
+/// [`bare`], and the member takes the text wrap options it has. A hidden member takes none, and neither
+/// does one whose outline is too large for them ([`Node::text_wrap_to_give`]).
+fn gives_way(g: &Node) -> bool {
+    let member = g.children().and_then(|c| c.first());
+    bare(g) && (g.extras().wrap.is_none() || member.is_some_and(|m| m.visible && g.text_wrap_to_give([m.as_ref()]).is_some()))
+}
+
+/// An object that a command puts in another place, as [`settle_members`] takes it.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed {
+    id: NodeId,
+    /// The container it came from, `None` for a copy.
+    from: Option<NodeId>,
+    /// The text wrap options it takes along ([`super::textwrap::wrap_to_take_along`]).
+    wrap: Option<TextWrap>,
+    /// Whether it leaves a live object or compound path ([`super::textwrap::leaves_live_object`]).
+    freed: bool,
+}
+
+impl Placed {
+    /// The objects `ids` before they move into container `to`. What they leave is measured here, while
+    /// the objects still count in it, and once for all of them.
+    pub(crate) fn leaving(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Vec<Self> {
+        let mut outlines = HashMap::new();
+        ids.iter()
+            .map(|&id| {
+                let from = d.parent_of(id);
+                let wrap = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
+                Self { id, from, wrap, freed: from.is_some_and(|from| super::textwrap::leaves_live_object(d, from, to)) }
+            })
+            .collect()
+    }
+
+    /// A copy, which has the text wrap options it takes along already. `freed`: the original stays in
+    /// a live object or compound path that the copy is not in.
+    pub(crate) fn copy(id: NodeId, freed: bool) -> Self {
+        Self { id, from: None, wrap: None, freed }
+    }
+
+    /// Whether fitting the wraps from [`settle_members`] needs the document before the edit.
+    pub(crate) fn needs_before(placed: &[Self], left: &[NodeId]) -> bool {
+        !left.is_empty() || placed.iter().any(|p| p.freed)
+    }
+}
+
+/// Groups and members whose text wraps may need to be fitted after moving objects.
+#[must_use]
+pub(crate) struct SettledWraps {
+    /// The Intertwine groups that are now plain groups of one member, and whether that member replaces
+    /// the group once its wrap is gone ([`bare`]).
+    kept: Vec<(NodeId, bool)>,
+    /// The last members, the objects that left a live object or compound path, and the released clipping
+    /// paths.
+    freed: Vec<NodeId>,
+}
+
+impl SettledWraps {
+    /// These and the clipping paths `released`, which clipped to where their members overlap.
+    pub(crate) fn with(mut self, released: Vec<NodeId>) -> Self {
+        self.freed.extend(released);
+        self
+    }
+
+    /// Fit the wraps once the edit has rebuilt any affected Live Paint groups.
+    pub(crate) fn fit(self, before: Option<&Document>, d: &mut Document) -> Result<()> {
+        let Some(before) = before else { return Ok(()) };
+        let mut roots = Vec::new();
+        for (g, bare) in self.kept {
+            if d.node(g).is_some_and(Node::holds_text_wrap) {
+                roots.push((g, bare));
+            }
+            // A group around it counts the outline of its member.
+            roots.extend(outermost_wrap_with(d, g).filter(|around| *around != g).map(|around| (around, false)));
+        }
+        roots.extend(freed_roots(d, self.freed));
+        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, super::textwrap::fit_limit()) }
+    }
+}
+
+/// After objects moved in the Layers panel: each of `placed` (the objects now in place) that is not in
+/// the container it came from loses the areas it was drawn over other members in, so it joins an
+/// Intertwine group at no tier and leaves one as ordinary art. One that left a live object or compound
+/// path has its text wrap options ([`Placed::leaving`]), and a path that left a compound path for a
+/// layer or a group has its look ([`super::object::take_compound_look`]). Then each of `left` (the
+/// Intertwine groups objects came from) that has fewer than two members is taken apart: its one member
+/// goes in its place without areas and with the group's text wrap options, and an empty one is removed.
+/// A group with one member and something of its own, or text wrap options that the member does not take
+/// ([`gives_way`]), becomes a plain group of that member instead, keeping its id and all it has but its
+/// visible Pathfinder effects, which only combine the faces that a 3D effect builds from an Intertwine
+/// group. The other members keep their areas. Returns the groups and members to fit once the edit has
+/// rebuilt any affected Live Paint groups ([`SettledWraps::fit`]). Returns an error before settling anything if the opacity masks for the
+/// paths that left compound paths would hold too many objects.
+pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId]) -> Result<SettledWraps> {
+    let taken_out = placed.iter().filter_map(|p| p.from.filter(|_| !super::object::in_compound(d, p.id)));
+    super::object::check_mask_copies(d, taken_out)?;
+    for Placed { id, from, wrap, .. } in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
             && from.is_none_or(|f| d.parent_of(*id) != Some(f))
         {
             without_areas(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?);
         }
+        if wrap.is_some() {
+            d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = *wrap;
+        }
+        if let Some(from) = *from {
+            super::object::take_compound_look(d, *id, from);
+        }
     }
     let lone: Vec<NodeId> =
         left.iter().copied().filter(|g| d.node(*g).is_some_and(|n| is_intertwine(n) && n.children().is_none_or(|c| c.len() < 2))).collect();
     let (kept, lone): (Vec<NodeId>, Vec<NodeId>) =
-        lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !bare(n)));
-    for g in &kept {
-        let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-        if let NodeKind::Intertwine { children } = &mut n.kind {
-            let children = std::mem::take(children)
-                .into_iter()
-                .map(|c| {
-                    let mut c = (*c).clone();
-                    without_areas(&mut c);
-                    Arc::new(c)
-                })
-                .collect();
-            n.kind = NodeKind::Group { children, clip: false };
+        lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !gives_way(n)));
+    let mut plain = Vec::with_capacity(kept.len());
+    for g in kept {
+        let enclosing = super::live::in_knockout_group(d, g);
+        let n = d.node_mut(g).ok_or(EngineError::NoNode(g))?;
+        plain.push((g, bare(n)));
+        n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
+        make_plain(n);
+        if n.extras().object_pieces {
+            let mut plain = n.clone();
+            vectorcraft_render::effects::settle_object_pieces(d, &mut plain, super::flatten::in_clipping_path(d, g));
+            *d.node_mut(g).ok_or(EngineError::NoNode(g))? = plain;
         }
     }
-    let mut apart = Beside::replacing(d, &lone);
-    for g in &lone {
+    let last_members: Vec<NodeId> = lone.iter().filter_map(|g| d.node(*g)?.children()?.first().map(|c| c.id)).collect();
+    replace_groups(d, &lone)?;
+    let freed = last_members.into_iter().chain(placed.iter().filter(|p| p.freed).map(|p| p.id)).collect();
+    Ok(SettledWraps { kept: plain, freed })
+}
+
+/// The roots that [`fit_plain_wraps`] takes for the objects `ids`: each object that has text wrap
+/// options or holds some, or the outermost group with options around it, whose outline it is part of.
+fn freed_roots(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<(NodeId, bool)> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter_map(|id| outermost_wrap_with(d, id).or_else(|| d.node(id).is_some_and(Node::holds_text_wrap).then_some(id)))
+        .filter(|root| seen.insert(*root))
+        .map(|root| (root, false))
+        .collect()
+}
+
+/// The outermost object with text wrap options whose outline counts that of object `id`: it or a group or
+/// compound path around it. The shown paths in a Live Paint group's hidden sources group give it
+/// faces and edges. Other hidden objects count for none around them, and what a clip group clips
+/// does not count for the group.
+fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
+    let mut outermost = None;
+    let mut inside: Option<&Node> = None;
+    for n in d.ancestry(id)?.into_iter().rev().filter_map(|at| d.node(at)) {
+        let counted = inside.is_none_or(|c| {
+            c.visible
+                && match &n.kind {
+                    NodeKind::Group { clip, .. } => !clip || n.clips_by(c),
+                    NodeKind::Compound { .. } => true,
+                    _ => false,
+                }
+                || is_live_paint(n) && sources(n).is_some_and(|src| src.id == c.id)
+        });
+        if !counted || n.is_layer() {
+            break;
+        }
+        if n.extras().wrap.is_some() {
+            outermost = Some(n.id);
+        }
+        inside = Some(n);
+    }
+    outermost
+}
+
+/// Take text wrap options off the objects `ids`, the largest first, as far as the edit from `before` to
+/// `d` needs it to fit the work limit ([`fit_plain_wraps`]). The type below did not wrap around the
+/// outlines that they have after the edit: it took them out of live objects or compound paths, released
+/// a clipping mask that they were or were in, or made them, as a Live Paint group or of brushed paths or
+/// gradient meshes.
+pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    fit_freed_wraps_within(before, d, ids, super::textwrap::fit_limit())
+}
+
+/// [`fit_freed_wraps`] with room for `limit` work.
+pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>, limit: usize) -> Result<()> {
+    let roots = freed_roots(d, ids);
+    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, limit) }
+}
+
+/// `join` puts the objects `ids` in one group or compound path, which it returns, where the last of them
+/// is. Those that leave a live object or compound path for it are then fitted to the work limit
+/// ([`fit_freed_wraps`]), and the joined object is when one of them, such as a group, is gone.
+pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: impl FnOnce(&mut Document) -> Result<NodeId>) -> Result<NodeId> {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let leaves = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, to));
+    let freed: Vec<NodeId> = ids.iter().copied().filter(leaves).collect();
+    let before = (!freed.is_empty()).then(|| d.clone());
+    let joined = join(d)?;
+    if let Some(before) = &before {
+        let roots: Vec<NodeId> = freed.into_iter().map(|id| if d.node(id).is_some() { id } else { joined }).collect();
+        fit_freed_wraps(before, d, roots)?;
+    }
+    Ok(joined)
+}
+
+/// [`super::textwrap_results::fit_made_wraps`] for the live objects of `before` in and under `roots` that
+/// the edit made plain groups of their art, each with the id it had.
+pub(crate) fn fit_expanded_wraps(before: &Document, d: &mut Document, roots: &[NodeId]) -> Result<()> {
+    use super::textwrap::stands_in_for_children;
+
+    let mut expanded = vec![];
+    for root in roots.iter().filter_map(|id| before.node(*id)) {
+        root.walk(&mut |n| {
+            if stands_in_for_children(n) && d.node(n.id).is_some_and(|n| !stands_in_for_children(n)) {
+                expanded.push(n.id);
+            }
+        });
+    }
+    super::textwrap_results::fit_made_wraps(before, d, expanded)
+}
+
+/// Put the member of each of `groups`, which have one or none, in the group's place without areas and
+/// with the group's text wrap options when it takes them. An empty group is removed.
+fn replace_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
+    let mut apart = Beside::replacing(d, groups);
+    for g in groups {
         let Some(n) = d.node(*g) else { continue };
-        let members: Vec<Node> = n
+        let mut members: Vec<Node> = n
             .children()
             .into_iter()
             .flatten()
@@ -267,44 +695,332 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[(NodeId, Option<NodeId>
                 c
             })
             .collect();
+        n.give_text_wrap(&mut members);
         apart.put(d, *g, members)?;
     }
     apart.finish(d)
 }
 
-// ---------- Expand ----------
+/// Turn Intertwine group `n` into a plain group with no member areas, for the caller to settle where it
+/// is marked: its visible Pathfinder effects stay only with a 3D effect ([`Node::take_effects_as_group`]).
+fn make_plain(n: &mut Node) {
+    let woven = n.clone();
+    if let NodeKind::Intertwine { children } = &woven.kind {
+        let children = children
+            .iter()
+            .map(|c| {
+                let mut c = (**c).clone();
+                without_areas(&mut c);
+                Arc::new(c)
+            })
+            .collect();
+        n.kind = NodeKind::Group { children, clip: false };
+        n.take_effects_as_group(&woven);
+    }
+}
 
-/// Replace Intertwine group `id` by a plain group of the art it draws
-/// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
-/// clip group), keeping everything about the group itself; the generated art gets ids of its own.
-fn expand_group(d: &mut Document, id: NodeId) -> Result<()> {
-    let Some(mut g) = d.node(id).cloned() else { return Ok(()) };
-    let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
-    g.kind = NodeKind::Group { children: vectorcraft_doc::intertwine::expand(children).into_iter().map(Arc::new).collect(), clip: false };
-    super::live::fix_ids(d, &mut g);
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+/// Text wrap options that [`fit_plain_wraps`] can take off.
+#[derive(Clone, Copy)]
+struct PlainWrap {
+    /// The size of the object's outline.
+    units: usize,
+    id: NodeId,
+    /// Whether the object is a group that its one member replaces.
+    bare: bool,
+    /// The index of the root that the object is, or is in ([`find_plain_wraps`]).
+    root: usize,
+}
+
+/// Drops wraps from `roots` and released clips together in the order of [`plain_wrap_order`] until the
+/// refresh fits in `limit`. Each root is marked true when its member replaces it. Keeps wraps with area
+/// type below them before the edit when their kind and options match and their outline does not grow.
+/// Keeps the original wraps if the refresh still exceeds the budget after all candidates are gone.
+fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)], limit: usize) -> Result<()> {
+    use super::textwrap::WrapRefreshBudget;
+
+    // The copy accounts for clips that stop clipping and can then lose their wraps too.
+    let mut settled = d.clone();
+    super::refresh_clips(before, &mut settled)?;
+    let released = super::released_clips(before, &settled);
+    if released.is_empty() && WrapRefreshBudget::fits_within(before, d, limit) {
+        return Ok(());
+    }
+    // The edit rebuilds Shaper Groups that lose shapes, or removes them when empty, before type layout.
+    let rebuilt = super::shaper::refresh(before, &mut settled)?;
+    let released = if rebuilt { super::released_clips(before, &settled) } else { released };
+    if (rebuilt || !released.is_empty()) && WrapRefreshBudget::fits_within(before, &settled, limit) {
+        return Ok(());
+    }
+    let mut roots = roots.to_vec();
+    let mut seen: HashSet<NodeId> = roots.iter().map(|&(id, _)| id).collect();
+    roots.extend(freed_roots(&settled, released).into_iter().filter(|&(id, _)| seen.insert(id)));
+    let mut order = plain_wrap_order(before, &settled, &roots)?;
+    order.retain(|w| d.node(w.id).is_some());
+    if order.is_empty() {
+        return Ok(());
+    }
+    let fits_without = |count: usize| -> Result<bool> {
+        let mut trial = settled.clone();
+        drop_plain_wraps(&mut trial, &order[..count])?;
+        Ok(WrapRefreshBudget::fits_within(before, &trial, limit))
+    };
+    // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
+    // logarithmically many trials by doubling and narrowing the interval.
+    let (mut low, mut high) = (1usize, 1usize);
+    while !fits_without(high)? {
+        if high == order.len() {
+            return Ok(());
+        }
+        low = high + 1;
+        high = if high < 32 { low } else { high.saturating_mul(2).min(order.len()) };
+    }
+    while low < high {
+        let mid = low.midpoint(high);
+        if fits_without(mid)? {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    drop_plain_wraps(d, &order[..high])?;
+    super::textwrap_results::note_dropped(true);
     Ok(())
 }
 
-/// Object › Expand: every Intertwine group in the subtrees of `roots` becomes a group of the art
-/// it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
-/// many. A live Intertwine is expanded before it can be ungrouped:
+/// Orders candidate wraps by outline size, largest first. A wrap exposed by dropping another
+/// joins the order after the wrap that exposes it. Each wrap appears once.
+fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -> Result<Vec<PlainWrap>> {
+    use std::cmp::Reverse;
+
+    use vectorcraft_doc::text::wrap_ids_with_area_type_below;
+
+    let mut staged = d.clone();
+    let bare: HashSet<NodeId> = roots.iter().filter_map(|&(id, bare)| bare.then_some(id)).collect();
+    let wrapped_before = wrap_ids_with_area_type_below(before).collect();
+    let mut found = find_plain_wraps(d, roots.iter().map(|&(id, _)| id), &bare, before, &wrapped_before);
+    let mut found_ids: HashSet<_> = found.iter().map(|wrap| wrap.id).collect();
+    let shown = found.len();
+    // The indexes of the wraps that dropping each one exposes.
+    let mut exposes: Vec<Vec<usize>> = vec![vec![]; shown];
+    let mut from = 0;
+    while from < found.len() {
+        let round = &found[from..];
+        let inside: Vec<NodeId> = round
+            .iter()
+            .map(|w| {
+                let member = staged.node(w.id).filter(|_| w.bare).and_then(|n| Some(n.children()?.first()?.id));
+                member.unwrap_or(w.id)
+            })
+            .collect();
+        drop_plain_wraps(&mut staged, round)?;
+        let next = found.len();
+        for wrap in find_plain_wraps(&staged, inside, &bare, before, &wrapped_before) {
+            if found_ids.insert(wrap.id) {
+                exposes[from + wrap.root].push(found.len());
+                exposes.push(vec![]);
+                found.push(wrap);
+            }
+        }
+        from = next;
+    }
+    let ranked = |i: usize| (found[i].units, Reverse(i));
+    let mut ready: BinaryHeap<_> = (0..shown).map(ranked).collect();
+    let mut order = Vec::with_capacity(found.len());
+    while let Some((_, Reverse(i))) = ready.pop() {
+        order.push(found[i]);
+        ready.extend(exposes[i].iter().map(|&inner| ranked(inner)));
+    }
+    Ok(order)
+}
+
+/// Finds wraps with area type below them at or inside each root. Marks groups in `bare_groups`
+/// for replacement by their single member when dropped. Skips wraps that already affect area
+/// type and keep their kind and options without growing. Includes wraps whose clipping changes
+/// to expose more of their members. Includes wraps that lose a wrapped ancestor.
+fn find_plain_wraps(
+    d: &Document,
+    roots: impl IntoIterator<Item = NodeId>,
+    bare_groups: &HashSet<NodeId>,
+    before: &Document,
+    wrapped_before: &HashSet<NodeId>,
+) -> Vec<PlainWrap> {
+    use vectorcraft_doc::text::{overlap_masks_in, wrap_ids_with_area_type_below, wrap_outline_units};
+
+    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
+    let mut seen = HashSet::new();
+    let mut found = vec![];
+    for (root, id) in roots.into_iter().enumerate() {
+        let Some(n) = d.node(id) else { continue };
+        n.walk(&mut |c| {
+            if with_text_below.contains(&c.id) && seen.insert(c.id) {
+                let old = wrapped_before.get(&c.id).and_then(|&id| before.node(id)).filter(|old| {
+                    std::mem::discriminant(&old.kind) == std::mem::discriminant(&c.kind)
+                        && old.extras().wrap == c.extras().wrap
+                        && (!old.clips() || c.clips())
+                        && overlap_masks_in(before, old) <= overlap_masks_in(d, c)
+                        && wrapped_ancestor_count(d, c.id) >= wrapped_ancestor_count(before, c.id)
+                });
+                let units = wrap_outline_units(c);
+                let unchanged = old.is_some_and(|old| wrap_outline_units(old) >= units);
+                if units > 0 && !unchanged {
+                    found.push(PlainWrap { units, id: c.id, bare: bare_groups.contains(&c.id), root });
+                }
+            }
+        });
+    }
+    found
+}
+
+fn wrapped_ancestor_count(d: &Document, id: NodeId) -> usize {
+    d.ancestry(id).into_iter().flatten().filter(|&ancestor| ancestor != id && d.node(ancestor).is_some_and(|n| n.extras().wrap.is_some())).count()
+}
+
+/// Take the objects' own text wrap options off. The member of a `bare` group goes in its place.
+fn drop_plain_wraps(d: &mut Document, wraps: &[PlainWrap]) -> Result<()> {
+    let mut replace = Vec::new();
+    for w in wraps {
+        let n = d.node_mut(w.id).ok_or(EngineError::NoNode(w.id))?;
+        n.extras_mut().wrap = None;
+        if w.bare {
+            replace.push(w.id);
+        }
+    }
+    replace_groups(d, &replace)
+}
+
+// ---------- Expand ----------
+
+/// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
+/// every compound shape and every group or layer with a Pathfinder effect: they are clip groups like
+/// others. Only what the edit changed is visited. The art of a symbol, a pattern or an opacity mask
+/// keeps its marks, also while it is edited, since it can be drawn inside such an object.
+pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
+    use vectorcraft_render::effects::holds_pathfinder;
+
+    fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, out: &mut Vec<NodeId>) {
+        let by_id = std::cell::OnceCell::new();
+        for (i, n) in after.iter().enumerate() {
+            let old = before.get(i).filter(|old| old.id == n.id).or_else(|| {
+                let by_id = by_id.get_or_init(|| before.iter().map(|old| (old.id, old)).collect::<HashMap<_, _>>());
+                by_id.get(&n.id).copied()
+            });
+            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) || holds_pathfinder(n) {
+                continue;
+            }
+            if n.extras().raised_copy {
+                out.push(n.id);
+            }
+            let old = old.filter(|old| !holds_pathfinder(old)).and_then(|old| old.children());
+            outside(old.map_or(&[], |ch| ch.as_slice()), n.children().map_or(&[], |ch| ch.as_slice()), editing, out);
+        }
+    }
+
+    let mut moved = vec![];
+    outside(&before.layers, &doc.layers, super::shaper::editing_layer(doc), &mut moved);
+    for id in moved {
+        if let Some(n) = Arc::make_mut(doc).node_mut(id) {
+            n.extras_mut().raised_copy = false;
+        }
+    }
+}
+
+/// Replace Intertwine group `id` by a plain group of the art it draws
+/// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
+/// clip group), keeping everything about the group itself but three things: its visible Pathfinder
+/// effects, which would combine its art, unless its 3D effect builds faces for them, a Knockout Group
+/// that would make the art knock itself out ([`vectorcraft_doc::live::group_knockout`]), and the fills
+/// and strokes of its own, which it does not draw ([`super::expand::drop_unused_paint`]). The
+/// generated art gets ids of its own. The objects of the blends that expand in the copies are taken
+/// from `left`.
+fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
+    let Some(g) = d.node(id).cloned() else { return Ok(()) };
+    let NodeKind::Intertwine { children } = &g.kind else { return Ok(()) };
+    let room = Cell::new(Some(*left));
+    let charge = |count: usize| {
+        room.set(room.get().and_then(|left| left.checked_sub(count)));
+        room.get().is_some()
+    };
+    let mut art = evaluated_for(d, id, || {
+        let art = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
+        let mut art = Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() };
+        // By the group as it was, whose effects are still those of an Intertwine group.
+        let mut own = g.clone();
+        super::expand::drop_unused_paint(d, &mut own);
+        art.appearance = own.appearance;
+        // A Pathfinder effect of the group combines faces, not shapes, so the copies of raised members
+        // are evaluated without it and get no marks for it.
+        art.appearance.effects = g.appearance.effects_on_art();
+        art.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
+        Ok(art)
+    })?;
+    art.take_effects_as_group(&g);
+    vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
+    *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
+    super::live::fix_ids(d, &mut art);
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
+    Ok(())
+}
+
+/// Object › Expand: every Intertwine group in the subtrees of `roots` but those in `kept` becomes a
+/// group of the art it draws ([`expand_group`]), inner ones first so an outer one copies plain art. Returns how
+/// many. Copies of groups in `expanded_blends` and the blends that expand in the copies take their
+/// object counts from `left`.
+/// A live Intertwine is expanded before it can be ungrouped:
 /// <https://community.adobe.com/questions-652/expand-ungroup-800281>.
-pub(crate) fn expand_intertwines(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
+pub(crate) fn expand_intertwines(
+    d: &mut Document,
+    roots: &[NodeId],
+    kept: &HashSet<NodeId>,
+    expanded_blends: &HashSet<NodeId>,
+    left: &mut usize,
+) -> Result<usize> {
     let mut groups = vec![];
     for r in roots {
         if let Some(n) = d.node(*r) {
+            if !expanded_blends.is_empty() {
+                charge_blend_copies(n, expanded_blends, 1, left)?;
+            }
             n.walk(&mut |c| {
-                if is_intertwine(c) {
+                if is_intertwine(c) && !kept.contains(&c.id) {
                     groups.push(c.id);
                 }
             });
         }
     }
-    for g in groups.iter().rev() {
-        expand_group(d, *g)?;
-    }
+    groups.reverse();
+    d.keep_envelope_sources_each(&groups, |d, g| expand_group(d, g, left))?;
     Ok(groups.len())
+}
+
+/// Reserve the additional copies of expanded blend groups before generating Intertwine art.
+fn charge_blend_copies(n: &Node, blends: &HashSet<NodeId>, copies: usize, left: &mut usize) -> Result<()> {
+    if blends.contains(&n.id) {
+        let made = expanded_count(n).saturating_mul(copies).saturating_sub(n.count_with_masks());
+        *left = left.checked_sub(made).ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
+        return Ok(());
+    }
+    for child in n.children().into_iter().flatten() {
+        let count = raised_copies(n, child).saturating_add(1);
+        charge_blend_copies(child, blends, copies.saturating_mul(count), left)?;
+    }
+    Ok(())
+}
+
+/// The number of raised copies of a member that expansion makes.
+fn raised_copies(parent: &Node, child: &Node) -> usize {
+    if is_intertwine(parent) && child.visible { vectorcraft_doc::intertwine::tier_areas(child).count() } else { 0 }
+}
+
+/// The objects in a subtree after its Intertwine groups expand, including masks and raised clips.
+fn expanded_count(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
+    let mut total = usize::from(!n.is_ruler_guide()).saturating_add(mask);
+    for child in n.children().into_iter().flatten() {
+        let count = expanded_count(child);
+        let raised = raised_copies(n, child).saturating_mul(count.saturating_add(2));
+        total = total.saturating_add(count).saturating_add(raised);
+    }
+    total
 }
 
 // ---------- Arrange ----------
@@ -331,19 +1047,16 @@ fn polygon(v: &Value) -> Option<PathData> {
     Some(PathData::single(SubPath::polyline(&pts, true)))
 }
 
-/// Area `old` with `face` added (`add`) or taken out.
-fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> Option<PathData> {
-    match (old, add) {
-        (None, true) => nonempty(face.clone()),
-        (None, false) => None,
-        (Some(a), true) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Union)),
-        (Some(a), false) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Difference)),
-    }
+/// Area `old` with `face` added (`add`) or taken out, or why the two cannot be combined.
+fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> std::result::Result<Option<PathData>, po::PathOpsError> {
+    let Some(old) = old else { return Ok(if add { nonempty(face.clone()) } else { None }) };
+    let op = if add { po::BoolOp::Union } else { po::BoolOp::Difference };
+    po::try_boolean(&old, FillRule::NonZero, face, FillRule::NonZero, op, po::DEFAULT_PRECISION).map(nonempty)
 }
 
 /// Draw `n` at `tier` in `face` (0: in its own order): `face` joins its area of that tier and
-/// leaves its areas of the other tiers.
-fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
+/// leaves its areas of the other tiers. An error leaves `n` as it was.
+fn set_tier(n: &mut Node, face: &PathData, tier: usize) -> std::result::Result<(), po::PathOpsError> {
     let e = n.extras();
     let mut areas: Vec<Option<PathData>> =
         std::iter::once(e.intertwine.as_deref().cloned()).chain(e.intertwine_tiers.iter().map(|a| (!a.is_empty()).then(|| a.clone()))).collect();
@@ -351,7 +1064,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         areas.resize(tier, None);
     }
     for (k, a) in areas.iter_mut().enumerate() {
-        *a = with_face(a.take(), face, k + 1 == tier);
+        *a = with_face(a.take(), face, k + 1 == tier)?;
     }
     while areas.len() > 1 && areas.last().is_some_and(Option::is_none) {
         areas.pop();
@@ -364,6 +1077,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         e.intertwine = first.map(Box::new);
         e.intertwine_tiers = rest;
     }
+    Ok(())
 }
 
 /// The tiers that draw members in `order` (bottom first): each member one tier above the member
@@ -406,24 +1120,28 @@ fn raised_area(face: &PathData, i: usize, areas: &[Option<PathData>]) -> PathDat
             .filter(|a| a.bounds().is_some_and(|b| b.overlaps(near)))
             .map(|a| (a, FillRule::NonZero)),
     );
-    let only = po::boolean_n(&paths, |inside| inside == [0, 1]);
+    // Where the parts beside the face cannot be found or added, `i` is raised in the face alone.
+    let Ok(only) = po::try_boolean_n(&paths, |inside| inside == [0, 1]) else { return face.clone() };
     if only.is_empty() {
         return face.clone();
     }
-    nonempty(po::boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union)).unwrap_or_else(|| face.clone())
+    let grown = po::try_boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union, po::DEFAULT_PRECISION);
+    grown.ok().and_then(nonempty).unwrap_or_else(|| face.clone())
 }
 
 /// Draw the members of `face` in `order` there (bottom first), leaving the other areas as they
-/// are (`areas`: what each member paints, [`painted_areas`]).
-fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) {
+/// are (`areas`: what each member paints, [`painted_areas`]). An error when the face and the area a
+/// member has cross too often to combine.
+fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) -> std::result::Result<(), po::PathOpsError> {
     for (i, tier) in tiers(order) {
         let Some(c) = children.get_mut(i) else { continue };
         // A member drawn in its own order there with no areas has nothing to change.
         if tier == 0 && c.extras().intertwine.is_none() && c.extras().intertwine_tiers.is_empty() {
             continue;
         }
-        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier);
+        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier)?;
     }
+    Ok(())
 }
 
 /// `drawn` (the members of an area, bottom first) with member `x` moved as `order` says.
@@ -481,7 +1199,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
     if at.is_some() == lasso.is_some() {
         return Err(bad(C, "give either at (a click) or area (a path drawn around the overlaps)"));
     }
-    let order = match str_param(p, "order").unwrap_or("toggle") {
+    let order = match super::recorded_text(p, "order", C)?.unwrap_or("toggle") {
         "toggle" => Order::Toggle,
         "front" => Order::Front,
         "forward" => Order::Forward,
@@ -546,9 +1264,220 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
         let n = d.node_mut(group).ok_or(EngineError::NoNode(group))?;
         let NodeKind::Intertwine { children } = &mut n.kind else { return Err(EngineError::NoNode(group)) };
         for (face, new) in &plans {
-            arrange_face(children, face, new, &painted);
+            arrange_face(children, face, new, &painted).map_err(|e| bad(C, e.to_string()))?;
         }
         Ok(())
     })?;
     Ok(json!({ "count": plans.len(), "top": tops }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::sync::Arc;
+
+    use craft_geom::{Point, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
+    use vectorcraft_render::effects::has_pathfinder;
+
+    use super::{Arrivals, expand_intertwines, po, refused_in_symbol, set_tier, settle_members};
+    use crate::Session;
+
+    /// An area that cannot be combined with the one an object is raised in is an error, and the object keeps
+    /// its area.
+    #[test]
+    fn a_raised_area_too_complex_to_change_stays() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let face = shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        let mut n = Node::path(NodeId(1), face.clone(), Appearance::default_art());
+        n.extras_mut().intertwine = Some(Box::new(craft_geom::PathData::new(bars)));
+        let before = n.clone();
+        for tier in [0, 1] {
+            assert_eq!(set_tier(&mut n, &face, tier), Err(po::PathOpsError::TooComplex), "tier {tier}");
+            assert!(n == before, "tier {tier}");
+        }
+        n.extras_mut().intertwine = None;
+        assert_eq!(set_tier(&mut n, &face, 1), Ok(()));
+        assert_eq!(n.extras().intertwine.as_deref(), Some(&face));
+    }
+
+    /// The plain group that Object › Expand makes of an Intertwine group, and the one that stays
+    /// when a single member is left, carry the group's effects but for its visible Pathfinder
+    /// effects. A member that is a group keeps its own.
+    #[test]
+    fn a_plain_group_for_an_intertwine_group_leaves_out_its_pathfinder_effects() {
+        let effect = |id: &str, visible| Effect { id: id.into(), params: json!({}), visible };
+        let hidden = effect("pathfinder.divide", false);
+        for members in [1, 2] {
+            let mut d = Document::new(200.0, 100.0);
+            let children = (0..members)
+                .map(|i| {
+                    let x = f64::from(i) * 50.0;
+                    let look = Appearance::default_art();
+                    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look);
+                    let mut member = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+                    member.appearance.effects = vec![effect("pathfinder.add", true)];
+                    Arc::new(member)
+                })
+                .collect();
+            let id = d.alloc_id();
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
+            d.insert(d.default_layer(), 0, group).unwrap();
+            if members == 1 {
+                let before = d.clone();
+                settle_members(&mut d, &[], &[id]).unwrap().fit(Some(&before), &mut d).unwrap();
+            } else {
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1);
+            }
+            let made = d.node(id).unwrap();
+            assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
+            assert_eq!(made.appearance.effects, std::slice::from_ref(&hidden), "{members}");
+            assert!(has_pathfinder(&made.children().unwrap()[0]), "{members}: the member still combines its own art");
+        }
+    }
+
+    /// With a 3D effect on an Intertwine group too, those plain groups keep its Pathfinder effect where
+    /// the 3D effect builds faces for it to combine. It builds none from art with an image, or in a
+    /// clipping path.
+    #[test]
+    fn a_plain_group_for_an_intertwine_group_keeps_its_pathfinder_effect_for_3d_faces() {
+        let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+        let (extrude, add) = (effect("threeD.extrude"), effect("pathfinder.add"));
+        for (members, image, clips) in [(1, false, false), (2, false, false), (1, true, false), (2, true, false), (2, false, true)] {
+            let what = format!("{members} members, image: {image}, clipping path: {clips}");
+            let mut d = Document::new(200.0, 100.0);
+            let square = |id: NodeId, x: f64| {
+                let look = Appearance::default_art();
+                Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look))
+            };
+            let mut children = vec![];
+            for i in 0..members {
+                let mut art = vec![square(d.alloc_id(), f64::from(i) * 50.0)];
+                if image {
+                    let pixels = vectorcraft_doc::ImageObject {
+                        key: "k".into(),
+                        width: 10,
+                        height: 10,
+                        xf: craft_geom::Affine::IDENTITY,
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(pixels)))));
+                }
+                children.push(Arc::new(Node::group(d.alloc_id(), art)));
+            }
+            let id = d.alloc_id();
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.appearance.effects = vec![extrude.clone(), add.clone()];
+            if clips {
+                let shown = square(d.alloc_id(), 0.0);
+                group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group), shown], clip: true });
+            }
+            d.insert(d.default_layer(), 0, group).unwrap();
+            if members == 1 {
+                let before = d.clone();
+                settle_members(&mut d, &[], &[id]).unwrap().fit(Some(&before), &mut d).unwrap();
+            } else {
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1, "{what}");
+            }
+            let made = d.node(id).unwrap();
+            assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{what}");
+            let kept = if image || clips { vec![extrude.clone()] } else { vec![extrude.clone(), add.clone()] };
+            assert_eq!(made.appearance.effects, kept, "{what}");
+            assert!(!made.extras().object_pieces, "{what}: a document holds no marked group");
+        }
+    }
+
+    /// A symbol that places another symbol's instance holds what that symbol's art holds.
+    #[test]
+    fn a_graph_in_a_nested_symbol_counts_for_the_symbol_that_places_it() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("graph.create", &json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        for name in ["Chart", "Outer"] {
+            s.execute("symbol.new", &json!({"name": name})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        for name in ["Chart", "Outer"] {
+            assert!(refused_in_symbol(d, name).contains("a graph"), "{name}");
+        }
+        assert!(refused_in_symbol(d, "Missing").is_empty());
+    }
+
+    /// A copy that a Repeat's expansion made of a graph counts for it when the graph itself has
+    /// become something else.
+    #[test]
+    fn a_copy_left_of_an_arrived_graph_is_still_refused() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let mut made = |cmd: &str, params| NodeId(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+        let square = |x: i32| json!({"x": x, "y": 100, "width": 20, "height": 20});
+        let (a, b) = (made("shape.rectangle", square(10)), made("shape.rectangle", square(20)));
+        let group = made("object.intertwine.make", json!({"ids": [a.0, b.0]}));
+        let graph = made("graph.create", json!({"type": "column", "x": 10, "y": 10, "width": 50, "height": 50}));
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let art = d.remove(graph).unwrap();
+        let repeat = d.alloc_id();
+        let spec = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::ZERO }, source: vec![art.clone()] };
+        d.insert(Some(group), usize::MAX, Node::new(repeat, NodeKind::Repeat(spec))).unwrap();
+        let arrived = Arrivals::placed(&Arc::new(d.clone()), &[group], &BTreeMap::new());
+
+        // The graph is a plain square by now, and its copy beside it is a graph.
+        let mut plain = (*d.node(a).unwrap()).clone();
+        plain.id = graph;
+        let mut copy = (*art).clone();
+        copy.id = d.alloc_id();
+        let copied = copy.id;
+        d.remove(repeat).unwrap();
+        let children = vec![Arc::new(plain), Arc::new(copy)];
+        d.insert(Some(group), usize::MAX, Node::new(repeat, NodeKind::Group { children, clip: false })).unwrap();
+        assert_eq!(arrived.still_refused(&d), BTreeSet::from([(group, "a graph")]));
+        d.remove(copied).unwrap();
+        assert_eq!(arrived.still_refused(&d), BTreeSet::new());
+    }
+
+    /// A graph beside an arrived one that became something else counts for it only when a nested
+    /// Intertwine group that holds both expands, which copies its members.
+    #[test]
+    fn a_graph_beside_an_arrived_one_counts_when_the_intertwine_group_of_both_expands() {
+        for (nested, whole, counts) in [(false, true, false), (true, true, true), (true, false, false)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let mut made = |cmd: &str, params| NodeId(s.execute(cmd, &params).unwrap()["id"].as_u64().unwrap());
+            let square = |x: i32| json!({"x": x, "y": 100, "width": 20, "height": 20});
+            let squares = [10, 20, 30, 40].map(|x| made("shape.rectangle", square(x)));
+            let group = made("object.intertwine.make", json!({"ids": [squares[0].0, squares[1].0]}));
+            let [graph, kept] = [10, 80].map(|x| made("graph.create", json!({"type": "column", "x": x, "y": 10, "width": 50, "height": 50})));
+            let around = made("object.group", json!({"ids": [squares[2].0, squares[3].0]}));
+            let mut d = (*s.doc().unwrap().doc).clone();
+            d.move_node(around, Some(group), usize::MAX).unwrap();
+            for id in [graph, kept] {
+                d.move_node(id, Some(around), usize::MAX).unwrap();
+            }
+            if nested {
+                let children = d.node(around).unwrap().children().unwrap().to_vec();
+                d.node_mut(around).unwrap().kind = NodeKind::Intertwine { children };
+            }
+            let before = BTreeMap::from([(kept, (group, "a graph")), (around, (group, "an Intertwine group"))]);
+            let arrived = Arrivals::placed(&Arc::new(d.clone()), &[if whole { around } else { graph }], &before);
+            assert_eq!(arrived.objects, [(graph, (group, "a graph"))]);
+
+            // The arrived graph is a plain square by now.
+            let mut plain = (*d.node(squares[0]).unwrap()).clone();
+            plain.id = graph;
+            d.remove(graph).unwrap();
+            d.insert(Some(around), 0, plain).unwrap();
+            let expected = if counts { BTreeSet::from([(group, "a graph")]) } else { BTreeSet::new() };
+            assert_eq!(arrived.still_refused(&d), expected, "nested: {nested}, whole: {whole}");
+        }
+    }
 }

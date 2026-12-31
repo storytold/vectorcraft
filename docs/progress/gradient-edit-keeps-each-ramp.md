@@ -1,0 +1,1 @@
+Moving a midpoint in the Gradient panel changes that midpoint on each selected gradient. Each gradient keeps its own colors, stops and placement. Picking a stop color from the Color Picker also keeps the other stops in each text run.

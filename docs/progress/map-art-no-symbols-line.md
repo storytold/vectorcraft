@@ -1,0 +1,1 @@
+Map Art in Extrude & Bevel (Classic) and Revolve (Classic) shows a line under Symbol while the document has no symbols: "Add artwork to the Symbols panel to map it here." Screen readers read it with the Symbol menu. The line is not shown once the document has a symbol. Headline numbers unchanged.

@@ -84,7 +84,7 @@ fn a_disabled_plug_in_stays_installed_and_loads_again_once_enabled_at_the_next_l
     assert_eq!(r["disabled"][0]["id"], "test.sm.x");
     assert!(installed("test.sm.x"), "disabling waits for the next launch");
     let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.x", "enabled": false})).unwrap();
-    assert_eq!(again["changed"], false, "already disabled: nothing changes");
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(true)), "already disabled: nothing changes");
 
     let mut s = launch(&dir);
     assert!(!installed("test.sm.x") && installed("test.sm.y"), "only the disabled one is skipped");
@@ -312,6 +312,24 @@ fn enabling_a_stored_plug_in_disabled_by_its_file_by_its_id_turns_it_on() {
 }
 
 #[test]
+fn enabling_by_id_is_not_saved_when_another_window_replaced_the_file_entry_with_the_id() {
+    let _f = fresh();
+    let dir = tmp_dir("enable-replaced-entry");
+    let id = "test.sm.replaced";
+    let mut s = stored_plug_in_disabled_by_file(&dir, id);
+    let path = dir.join(vectorcraft_engine::store::DISABLED_FILE);
+    let file = json!({"format": "vectorcraft-disabled-plugins", "version": 1, "items": [{"id": id}]});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let r = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": true})).unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["saved"], false);
+    let saved = safe_mode::parse_disabled_file(&std::fs::read(&path).unwrap());
+    assert_eq!(saved[0].id.as_deref(), Some(id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn set_enabled_rejects_bad_parameters() {
     let _f = fresh();
     safe_mode::set_disabled(vec![]);
@@ -347,6 +365,8 @@ fn a_disabled_list_this_version_cannot_read_is_kept() {
         std::fs::write(&file, &kept).unwrap();
         let r = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
         assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)), "{id}");
+        let again = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
+        assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "{id}: still not saved");
         assert!(std::fs::read(&file).unwrap() == kept, "{id}: the file is kept");
     }
     std::fs::write(&file, b"{\"format\": \"vectorcraft-disab").unwrap();
@@ -357,8 +377,36 @@ fn a_disabled_list_this_version_cannot_read_is_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repeating_a_disable_saves_it_once_the_later_version_file_is_gone() {
+    let _f = fresh();
+    let dir = tmp_dir("retry-disable");
+    let path = dir.join(vectorcraft_engine::store::DISABLED_FILE);
+    let id = "test.sm.retry";
+    let mut s = launch(&dir);
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&filter(id))})).unwrap();
+    assert!(installed(id));
+    let later = json!({"format": "vectorcraft-disabled-plugins", "version": 2, "items": []});
+    std::fs::write(&path, serde_json::to_vec(&later).unwrap()).unwrap();
+
+    let off = json!({"id": id, "enabled": false});
+    let r = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["saved"], false);
+    std::fs::remove_file(&path).unwrap();
+    let again = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!(again["changed"], false);
+    assert_eq!(again["saved"], true);
+
+    safe_mode::set_disabled(vec![]);
+    launch(&dir);
+    assert!(!installed(id));
+    assert_eq!(safe_mode::disabled()[0].id.as_deref(), Some(id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another window filled the list after this one read it: a plug-in turned off here has no room in
-/// the file, and `saved` says so.
+/// the file, and `saved` says so. A repeated disable of a plug-in already on disk reports it saved.
 #[test]
 fn a_disable_that_finds_the_saved_list_full_is_not_saved() {
     let _f = fresh();
@@ -369,6 +417,28 @@ fn a_disable_that_finds_the_saved_list_full_is_not_saved() {
     std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
     let r = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
     assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)));
+    let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "the full list still has no room");
+    let on_disk = s.execute("plugin.setEnabled", &json!({"id": "test.sm.full0", "enabled": false})).unwrap();
+    assert_eq!(on_disk["changed"], false);
+    assert_eq!(on_disk["saved"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another window turned a plug-in on again that this one had turned off: turning it off here once
+/// more reports that it isn't saved, and the next time saves it.
+#[test]
+fn a_disable_another_window_took_back_is_not_reported_as_saved() {
+    let _f = fresh();
+    let dir = tmp_dir("taken-back");
+    let mut s = launch(&dir);
+    let off = json!({"id": "test.sm.back", "enabled": false});
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], true);
+    let empty = json!({"format": "vectorcraft-disabled-plugins", "version": 1, "items": []});
+    std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&empty).unwrap()).unwrap();
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], false);
+    let r = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(true)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -465,6 +535,102 @@ fn expand_appearance_keeps_a_plug_in_effect_safe_mode_skips() {
     s.execute("effect.expandAppearance", &json!({})).unwrap();
 }
 
+/// In Safe Mode, Flatten Transparency refuses a transparent object whose plug-in effect it would drop,
+/// its own or in the art of the symbol it places, and flattens it as the effect draws it afterwards.
+#[test]
+fn flatten_transparency_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.flat", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    for symbol in [false, true] {
+        safe_mode::set_active(None);
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "plugin.test.sm.flat"})).unwrap();
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let before = s.execute("document.inspect", &json!({})).unwrap();
+        let err = s.execute("object.flattenTransparency", &json!({})).unwrap_err().to_string();
+        assert_eq!(err, "Flatten Transparency: a geometry effect could not be applied in full", "symbol: {symbol}");
+        assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "symbol: {symbol}, nothing changes");
+
+        safe_mode::set_active(None);
+        let flat = s.execute("object.flattenTransparency", &json!({})).unwrap();
+        assert!(flat["vector"].as_u64().unwrap() > 0, "symbol: {symbol}: {flat}");
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+    }
+}
+
+/// In Safe Mode, Object › Rasterize refuses an object whose plug-in effect its image would lose, and
+/// makes the image with the effect once Safe Mode is off.
+#[test]
+fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.raster", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 20, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.raster"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap_err().to_string();
+    assert_eq!(err, "Rasterize: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the image replaces the object");
+    let page = vectorcraft_render::Renderer::new().render(doc, 200, 200, craft_geom::Affine::IDENTITY, &Default::default());
+    assert!(page.pixel(65, 25)[3] > 128, "the image shows the triangle, which reaches past the rectangle");
+}
+
+/// In Safe Mode, Object › Vector Halftone refuses an object whose plug-in effect its dots would lose,
+/// and makes the dots of what the effect draws once Safe Mode is off.
+#[test]
+fn vector_halftone_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(50.0, 20.0), Point::new(20.0, 50.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.dots", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.dots"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({})).unwrap_err().to_string();
+    assert_eq!(err, "Vector Halftone: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    let out = s.execute("object.vectorHalftone", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the dots replace the object");
+    let dots = doc.node(vectorcraft_doc::NodeId(out["id"].as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+    assert!(dots.x1 < 60.0 && dots.y1 < 60.0, "the dots are of the triangle, not of the rectangle: {dots:?}");
+}
+
 /// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain
 /// instance in it when the instance's symbol art holds a plug-in effect.
 #[test]
@@ -546,18 +712,22 @@ fn expand_appearance_in_safe_mode_skips_symbol_art_of_a_hidden_instance_a_group_
         expand(&mut s, group).unwrap();
     }
     // Expansion still makes the image of a hidden blurred group, or of one in a hidden group, so
-    // a shown instance in it still stops it.
+    // a shown instance in it still stops it. The selection holds the groups, because a hidden group
+    // named by id is refused.
     let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 20})).unwrap()["id"].clone();
     let blurred = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
     s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [blurred], "params": {"radius": 2}})).unwrap();
-    let parent = s.execute("object.group", &json!({"ids": [blurred]})).unwrap()["id"].as_u64().unwrap();
-    hide(&mut s, parent);
-    let err = expand(&mut s, parent).unwrap_err().to_string();
-    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
-    let blurred = blurred.as_u64().unwrap();
-    hide(&mut s, blurred);
-    let err = expand(&mut s, blurred).unwrap_err().to_string();
-    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+    let parent = s.execute("object.group", &json!({"ids": [blurred]})).unwrap()["id"].clone();
+    for selected in [parent, blurred] {
+        s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+        let id = vectorcraft_engine::doc::NodeId(selected.as_u64().unwrap());
+        hide(&mut s, id.0);
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let err = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+        safe_mode::set_active(None);
+        assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().visible = true;
+    }
 }
 
 /// In Safe Mode, the image a layer's raster effect makes leaves out a template sublayer, so the symbol

@@ -3,7 +3,7 @@
 use craft_geom::Affine;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint, Swatch};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
+use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, OpacityMask, Symbol};
 use vectorcraft_svg::{ExportOptions, ImageMode, Profile, Styling, base64_encode, export_full};
 
 fn bilevel() -> Vec<u8> {
@@ -126,9 +126,9 @@ fn bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny() {
             let opts = ExportOptions { profile, artboard: Some(0), ..Default::default() };
             let embedded = export_full(&d, &opts, None);
             assert_eq!(rendered(&embedded.svg), ([255, 0, 0, 255], [255, 255, 255, 255]), "{}", embedded.svg);
-            assert!(!embedded.svg.contains("colorize-image"), "single images stay inline");
+            assert!(!embedded.svg.contains("data-vc-shared-image"), "single images stay inline");
             assert_eq!(embedded.svg.contains("<mask id=\"colorize-mask"), profile == Profile::Svg11);
-            assert!(embedded.svg.contains("image-rendering=\"pixelated\""));
+            assert!(embedded.svg.contains("image-rendering=\"optimizeSpeed\""));
             let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, ..opts }, None);
             assert_eq!(linked.linked.len(), 1);
             let file = &linked.linked[0];
@@ -237,6 +237,25 @@ fn uncolorized_and_color_image_controls_keep_original_paths() {
     assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
 }
 
+/// An image with neither pixels nor a linked file is left out with a warning. One with a linked file
+/// names that file and gives none.
+#[test]
+fn an_image_with_neither_pixels_nor_a_link_is_noted() {
+    let mut d = document(bilevel(), None);
+    d.images.remove("source");
+    let id = d.layers[0].children().unwrap()[0].id;
+    let options = ExportOptions { artboard: Some(0), ..Default::default() };
+    let out = export_full(&d, &options, None);
+    assert!(!out.svg.contains("<image"), "{}", out.svg);
+    assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
+
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("{id:?} is not an image") };
+    im.link = Some(LinkInfo::new("/original/gray.tiff"));
+    let out = export_full(&d, &options, None);
+    assert!(out.svg.contains("href=\"/original/gray.tiff\""), "{}", out.svg);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
 /// An opaque colorized image hides what is below its white pixels in both profiles: its color over
 /// white is in its pixels, with no mask.
 #[test]
@@ -280,6 +299,115 @@ fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
     }
 }
 
+/// A CMYK document draws the color of a colorized image in the inks it separates into, and each
+/// midtone of an opaque one in the inks of its own tint.
+#[test]
+fn a_colorized_image_of_a_cmyk_document_shows_the_colors_of_its_inks() {
+    let color = Color::rgb8(0, 0, 255);
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let tint = color.tinted(127.0 / 255.0);
+    assert!((0..3).any(|c| tint.to_rgba8(1.0)[c].abs_diff(tint.separated().to_rgba8(1.0)[c]) > 4), "setup: the inks show another color");
+    for (opaque, bytes, shown) in [(false, bilevel(), color), (true, bytes, tint)] {
+        let mut d = document(bytes, Some(Paint::solid(color)));
+        d.color_mode = ColorMode::Cmyk;
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = opaque;
+        let expected = shown.separated().to_rgba8(1.0);
+        for profile in [Profile::Svg11, Profile::Tiny12] {
+            let out = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None);
+            let (actual, _) = rendered(&out.svg);
+            assert!((0..3).all(|c| actual[c].abs_diff(expected[c]) <= 2), "opaque {opaque}, {profile:?}: {actual:?}, expected {expected:?}");
+        }
+    }
+}
+
+/// An opaque image in full Gray is black in an opacity mask and outside it, but its midtones are not
+/// alike in a CMYK document: each place gets pixels of its own, also in a symbol that both show,
+/// whichever comes first.
+#[test]
+fn an_opaque_gray_image_in_a_mask_keeps_its_own_midtones() {
+    let gray = Color::gray(1.0);
+    let midtone = gray.tinted(127.0 / 255.0);
+    let mut want = [midtone, midtone.separated()].map(|c| c.to_rgba8(1.0)[0]);
+    want.sort_unstable();
+    assert_ne!(want[0], want[1], "setup: the inks show another gray");
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    for (symbol, mask_first) in [(false, false), (true, false), (true, true)] {
+        let mut d = document(bytes.clone(), Some(Paint::solid(gray)));
+        d.color_mode = ColorMode::Cmyk;
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut art = (*d.layers[0].children().unwrap()[0]).clone();
+        d.remove(id).unwrap();
+        if symbol {
+            d.symbols.push(Symbol { dynamic: false, name: "Photo".into(), art: std::sync::Arc::new(art) });
+            art = Node::new(id, NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+        }
+        let mut masked = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
+        for n in if mask_first { [masked, art] } else { [art, masked] } {
+            d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        }
+        let out = export_full(&d, &ExportOptions { images: ImageMode::Link, artboard: Some(0), ..Default::default() }, None);
+        let mut got: Vec<u8> = out.linked.iter().map(|file| image::load_from_memory(&file.bytes).unwrap().to_rgba8().get_pixel(0, 0).0[0]).collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "symbol {symbol}, mask first {mask_first}");
+    }
+}
+
+/// A symbol needs its own definition for each place even when both images are already cached.
+#[test]
+fn a_symbol_with_a_cached_opaque_gray_image_keeps_both_midtones() {
+    let gray = Color::gray(1.0);
+    let midtone = gray.tinted(127.0 / 255.0);
+    let page_pixel = midtone.separated().to_rgba8(1.0);
+    let mask_pixel = midtone.to_rgba8(1.0);
+    assert_ne!(page_pixel, mask_pixel, "the inks show another gray");
+    let bytes = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    let mut d = document(bytes, Some(Paint::solid(gray)));
+    d.color_mode = ColorMode::Cmyk;
+    let id = d.layers[0].children().unwrap()[0].id;
+    let image = d.node_mut(id).unwrap();
+    image.extras_mut().colorize_opaque = true;
+    let mut symbol_art = image.clone();
+    symbol_art.id = d.alloc_id();
+    let mut mask_image = symbol_art.clone();
+    mask_image.id = d.alloc_id();
+    let masked = |d: &mut Document, art| {
+        let mut n = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 30.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+        );
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    };
+    masked(&mut d, mask_image);
+    d.symbols.push(Symbol { dynamic: false, name: "Photo".into(), art: std::sync::Arc::new(symbol_art) });
+    let instance = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Photo".into(), xf: Affine::IDENTITY });
+    let page = instance(&mut d);
+    d.insert(d.default_layer(), usize::MAX, page).unwrap();
+    let mask = instance(&mut d);
+    masked(&mut d, mask);
+
+    let out = export_full(&d, &ExportOptions { images: ImageMode::Link, ..Default::default() }, None);
+    let (defs, page) = out.svg.split_once("</defs>").unwrap();
+    let mask = defs.rsplit_once("<mask ").unwrap().1.split_once("</mask>").unwrap().0;
+    let symbols: Vec<_> = defs.split("<symbol ").skip(1).map(|s| s.split_once("</symbol>").unwrap().0).collect();
+    assert_eq!(symbols.len(), 2, "{}", out.svg);
+    for (symbol, use_site, want) in [(symbols[0], page, page_pixel), (symbols[1], mask, mask_pixel)] {
+        let id = symbol.split_once("id=\"").unwrap().1.split_once('"').unwrap().0;
+        assert!(use_site.contains(&format!("href=\"#{id}\"")), "{}", out.svg);
+        let file = out.linked.iter().find(|file| symbol.contains(&format!("href=\"{}\"", file.name))).unwrap();
+        let pixels = image::load_from_memory(&file.bytes).unwrap().to_rgba8();
+        assert_eq!(pixels.get_pixel(0, 0).0, want, "{id}");
+    }
+}
+
 /// Two opaque instances of one image, in a CMYK color and in the RGB color it converts to, write
 /// their own midtones: the samples are tints in each color's model, so they do not share pixels.
 #[test]
@@ -318,18 +446,26 @@ fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
 }
 
 /// A black-and-white colorized image (a 1-bit image mask) keeps hard pixels, as the renderer and
-/// PDF export draw it, without the Pixelated setting of its own: it asks for `crisp-edges`, which
+/// PDF export draw it, with or without the Pixelated setting of its own: it asks for `crisp-edges`, which
 /// keeps them hard at any scale, after `pixelated` for viewers without it, both in a style (as
 /// attributes, viewers ignore those CSS values), and an `optimizeSpeed` attribute, which SVG Tiny
-/// has alone. One with grey pixels asks for nothing. The node's own setting stays a `pixelated`
-/// attribute (see `bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny`).
+/// has alone. One with grey pixels asks for nothing; its own setting is a `pixelated` attribute.
 #[test]
 fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
     let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
-    for (bytes, hard) in [(bilevel(), true), (gray, false)] {
+    let d = document(gray.clone(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
+    // The attribute is on the image in the mask and on the rectangle the mask cuts out, and there is
+    // no other request.
+    let marked = svg.lines().filter(|l| l.contains(" image-rendering=\"pixelated\""));
+    let mut elements: Vec<_> = marked.filter_map(|l| l.split_whitespace().next()).collect();
+    elements.sort_unstable();
+    assert_eq!(elements, ["<image", "<rect"], "{svg}");
+    assert_eq!(svg.matches("image-rendering").count(), 2, "{svg}");
+    for (bytes, hard, marked) in [(bilevel(), true, false), (bilevel(), true, true), (gray, false, false)] {
         let mut d = document(bytes, Some(Paint::solid(Color::rgb8(255, 0, 0))));
         let id = d.layers[0].children().unwrap()[0].id;
-        d.node_mut(id).unwrap().extras_mut().pixelated = false;
+        d.node_mut(id).unwrap().extras_mut().pixelated = marked;
         for profile in [Profile::Svg11, Profile::Tiny12] {
             let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
             let style = "style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";
@@ -392,7 +528,7 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels_at_a_fractional_scale() {
         for (doc, shared) in [(&d, false), (&twice, true)] {
             let what = format!("{:?}, {:?}, shared {shared}", opts.profile, opts.styling);
             let svg = export_full(doc, &opts, None).svg;
-            assert_eq!(svg.contains("id=\"colorize-image"), shared, "{what}: {svg}");
+            assert_eq!(svg.contains("data-vc-shared-image"), shared, "{what}: {svg}");
             let hard = across(&svg, FRACTIONAL);
             assert_eq!(hard.len(), 98, "{what}");
             assert!(hard.contains(&[255, 0, 0, 255]) && hard.contains(&[255, 255, 255, 255]), "{what}: {hard:?}");

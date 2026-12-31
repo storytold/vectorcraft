@@ -1,0 +1,1 @@
+In the desktop app, Home's Recent Files show as a List or a Grid, and the app remembers the choice. Both views show the preview embedded in a recent VectorCraft document or template. The file icon stays while a preview is read, and for a file without a readable preview.

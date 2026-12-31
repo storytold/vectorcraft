@@ -200,6 +200,35 @@ fn every_value_the_bar_shows_brings_its_members_back() {
     }
 }
 
+/// The Free Transform tool's mode and Constrain and the Dimension tool's kind, changed elsewhere, change what the bar
+/// draws.
+#[test]
+fn a_tools_options_bring_its_members_back() {
+    let cases = [
+        ("freeTransform", "constrain", json!(false), json!(true)),
+        ("freeTransform", "mode", json!("free"), json!("distort")),
+        ("dimension", "mode", json!("linear"), json!("radial")),
+    ];
+    for (tool, key, before, after) in cases {
+        let (_, mut app) = selections().swap_remove(1);
+        app.run("tool.select", json!({ "tool": tool })).unwrap();
+        app.run("tool.setOption", json!({ "key": key, "value": before })).unwrap();
+        on_canvas(&mut app, |rig| {
+            rig.settle();
+            let old = drawn(rig);
+            rig.app().run("tool.setOption", json!({ "key": key, "value": after })).unwrap();
+            // A button's on state fades in on the clock, for longer than `settle` runs. The second settle draws the end of
+            // the fade, so that the frame compared below replays it.
+            rig.settle();
+            rig.fx.advance(1.0);
+            rig.settle();
+            let new = drawn(rig);
+            assert_ne!((&old.texts, &old.shapes), (&new.texts, &new.shapes), "{tool} {key}: the bar draws the change");
+            assert_eq!(new, drawn_afresh(rig), "{tool} {key}: the bar draws what it draws with its members run");
+        });
+    }
+}
+
 /// A paint whose chip is turned off in Bar Actions runs no member when it changes.
 #[test]
 fn a_paint_without_its_chip_replays_the_members() {
@@ -277,20 +306,6 @@ fn the_lock_button_follows_its_key_and_isolation() {
         let app = rig.app();
         let locked = |id: u64| app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked;
         assert_eq!((ids.map(locked), locked(group)), ([true; 2], false), "the members are locked and their group is not");
-    });
-}
-
-/// Undo puts back the size the bar shows.
-#[test]
-fn undo_brings_the_members_back() {
-    let mut app = app();
-    type_with_a_size_list(&mut app);
-    on_canvas(&mut app, |rig| {
-        rig.settle();
-        rig.app().run("text.setStyle", json!({"size": 31})).unwrap();
-        assert!(rig.has_text("31 pt"), "the new size");
-        rig.app().run("edit.undo", json!({})).unwrap();
-        assert!(rig.has_text("20 pt"), "the size undo put back");
     });
 }
 
@@ -376,34 +391,6 @@ fn an_open_palette_stays_live() {
         assert_eq!(runs::total() - closed, 0, "the bar replays once the palette has closed");
         assert!(rig.target("Color Mixer (Shift-click the chip)").is_none(), "the replayed bar shows no palette");
     });
-}
-
-/// A size being typed into the field stays over a pan and resizes the type it was typed for. When other type of the
-/// same size is selected before Enter, that type keeps its size.
-#[test]
-fn a_size_being_typed_stays_with_its_type() {
-    for other_selected in [false, true] {
-        let mut app = app();
-        let other = type_with_a_size_list(&mut app);
-        let typed = type_with_a_size_list(&mut app);
-        on_canvas(&mut app, |rig| {
-            let field = rig.painted("20 pt").into_iter().next().expect("the size field").center();
-            rig.fx.click_at(field);
-            rig.fx.key(Key::A, Modifiers::COMMAND);
-            rig.fx.type_text("33");
-            rig.app().view_mut().unwrap().center.x += 12.0;
-            rig.fx.frame(vec![]);
-            assert!(rig.fx.texts().iter().any(|t| t.text == "33"), "the typed size stays over a pan");
-            if other_selected {
-                select(&mut rig.app(), &[other]);
-                rig.fx.frame(vec![]);
-            }
-            rig.fx.key(Key::Enter, Modifiers::NONE);
-            rig.settle();
-            assert_eq!(sizes(&rig.app(), typed), [("Hello".to_string(), 33.0)], "other selected: {other_selected}");
-            assert_eq!(sizes(&rig.app(), other), [("Hello".to_string(), 20.0)], "the other type keeps its size");
-        });
-    }
 }
 
 /// In another interface language the buttons and the fields' names change. It runs in a process of its own

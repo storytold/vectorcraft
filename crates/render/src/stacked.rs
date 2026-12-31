@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use crate::images::ImageKey;
 use crate::placed_document::LayerMode;
@@ -26,7 +26,7 @@ pub(crate) struct Stack {
 
 impl Stack {
     /// The address of the stack's images, the same for each of them.
-    fn id(&self) -> usize {
+    pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.members).cast::<()>() as usize
     }
 }
@@ -56,6 +56,12 @@ pub(crate) struct StackKeys {
 }
 
 impl StackKeys {
+    /// Returns the cache key for a colorized member of a stack mip.
+    pub(crate) fn mip_key(&self, at: usize, tint: crate::images::Tint, level: u8) -> Option<ImageKey> {
+        let ((own, _), above) = (self.own.get(at)?, self.above.get(at)?);
+        Some(ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
+    }
+
     /// The keys of `own`, bottom first, with the hashes of the keys above each.
     pub(crate) fn new(own: Vec<(ImageKey, (u16, u16))>) -> Self {
         use std::hash::{Hash, Hasher};
@@ -80,8 +86,9 @@ pub(crate) struct Stacks {
     /// The document's images ([`images_state`]): whether an image takes its colorize paint
     /// depends on its pixels. Checked once a frame: with the stamp of the frame that last checked them.
     images: (u64, u64),
-    /// Templates and guides left out, the objects drawn hidden, and the layer mode.
-    view: (bool, bool, HashSet<NodeId>, LayerMode),
+    /// Templates and guides left out, the objects drawn hidden, the layer mode, and the document's
+    /// color mode, which decides the profile a CMYK image's inks show through.
+    view: (bool, bool, HashSet<NodeId>, LayerMode, ColorMode),
     /// Each stacked image by its address.
     stacks: HashMap<usize, Stack>,
     /// What each stack draws with, by its address ([`Stack::id`]), dropped with the stacks when the
@@ -138,6 +145,7 @@ impl Renderer {
                 && s.view.1 == guides
                 && s.view.2 == f.opts.hidden
                 && s.view.3 == mode
+                && s.view.4 == doc.color_mode
                 && s.layers.len() == doc.layers.len()
                 && s.layers.iter().zip(&doc.layers).all(|(h, l)| std::ptr::eq(h.as_ptr(), Arc::as_ptr(l)))
         };
@@ -152,7 +160,7 @@ impl Renderer {
         };
         if !kept {
             let stacks = find(doc, f.opts, mode);
-            let view = (templates, guides, f.opts.hidden.clone(), mode);
+            let view = (templates, guides, f.opts.hidden.clone(), mode, doc.color_mode);
             let images = (images_state(doc), stamp);
             let layers = doc.layers.iter().map(Arc::downgrade).collect();
             self.stacks = Some(Stacks { layers, images, view, stacks, memo: HashMap::new(), checked: Some(here) });
@@ -270,7 +278,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
         // clips the stack as a whole (a PDF clips each image of a separation to the page). A
         // clipping path that paints is drawn between them, so it ends the stack.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some((clip, rest)) = children.split_first() else { return };
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             let paint = clip.clip_paint();
             if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
                 return;
@@ -282,10 +290,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
             clips.pop();
         }
         NodeKind::Image(im)
-            if !n.is_distorted_image()
-                && !n.colorize_overprints()
-                && !n.extras().pixelated
-                && crate::renderer::image_tint(doc, n, Ink::Display, None).is_some() =>
+            if !n.is_distorted_image() && !n.colorize_overprints() && crate::renderer::image_tint(doc, n, Ink::Display, None).is_some() =>
         {
             out.push(((im.width, im.height, im.xf.as_coeffs().map(f64::to_bits)), clips.clone(), n.clone()));
         }

@@ -300,7 +300,7 @@ fn replace(s: &mut Session, after: Vec<KinsokuSet>, renamed: HashMap<String, usi
 
 /// The paragraph attributes graph label styles `l` keep: the value axis, the categories and the
 /// legend.
-fn label_paras(l: &mut LabelStyles) -> impl Iterator<Item = &mut ParaStyle> {
+pub(super) fn label_paras(l: &mut LabelStyles) -> impl Iterator<Item = &mut ParaStyle> {
     [&mut l.values_para, &mut l.categories_para, &mut l.legend_para].into_iter().flatten()
 }
 

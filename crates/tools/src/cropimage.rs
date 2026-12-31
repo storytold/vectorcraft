@@ -17,6 +17,15 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// The tool's id; Object › Crop Image and the image's Crop Image buttons choose it.
 pub const ID: &str = "cropImage";
 
+/// The option that names the image `rect` was set for, as [`image_key`] gives it. The session sets it after `rect` and
+/// leaves it out of the options it reports; `tool.setOption` does not take it.
+pub const RECT_IMAGE: &str = "rectImage";
+
+/// The value of [`RECT_IMAGE`] for image `id` of the document with uid `document`.
+pub fn image_key(document: u64, id: NodeId) -> Value {
+    json!([document, id.0])
+}
+
 /// The smallest the box gets, in points.
 const MIN: f64 = 1.0;
 
@@ -168,10 +177,14 @@ enum Drag {
     Move(Point, Rect),
 }
 
+/// The Crop Image tool. It keeps one box, the last dragged or set, for the image it was made for, and forgets it when
+/// the tool is left; any other image starts with its own ([`initial_box`]).
 pub struct CropImageTool {
-    /// The box, for the image it was made for (None: set from outside, for the selected image);
-    /// None until it's dragged or set.
-    rect: Option<(Option<NodeId>, Rect)>,
+    /// The box, for the image it was made for (its document's uid and its id; None: set while no
+    /// image was selected, for the first one selected after it); None until it's dragged or set.
+    rect: Option<(Option<(u64, NodeId)>, Rect)>,
+    /// [`Self::rect`] as it was at the press.
+    at_press: Option<(Option<(u64, NodeId)>, Rect)>,
     drag: Option<Drag>,
     /// Where the pointer last was on the canvas (measurement label during a drag).
     last: Point,
@@ -185,7 +198,7 @@ pub struct CropImageTool {
 
 impl Default for CropImageTool {
     fn default() -> Self {
-        Self { rect: None, drag: None, last: Point::ZERO, ppi: None, reference: CENTER, linked: false }
+        Self { rect: None, at_press: None, drag: None, last: Point::ZERO, ppi: None, reference: CENTER, linked: false }
     }
 }
 
@@ -193,7 +206,7 @@ impl CropImageTool {
     /// The selected image, its bounds and the box over it.
     fn current(&self, cx: &ToolContext) -> Option<(NodeId, Rect, Rect)> {
         let (id, _) = selected_image(cx.doc, cx.selection)?;
-        let set = self.rect.filter(|(of, _)| of.is_none_or(|of| of == id)).map(|(_, r)| r);
+        let set = self.rect.filter(|(of, _)| of.is_none_or(|of| of == (cx.revision.0, id))).map(|(_, r)| r);
         crop_box(cx.doc, cx.selection, set)
     }
 
@@ -282,6 +295,7 @@ impl Tool for CropImageTool {
         match ev.kind {
             PointerKind::Down => {
                 self.last = ev.pos;
+                self.at_press = self.rect;
                 self.drag = match hit_handle(r, ev.pos, cx.tol(5.0)) {
                     Some(h) => Some(Drag::Handle(h, r)),
                     None => r.contains(ev.pos).then_some(Drag::Move(ev.pos, r)),
@@ -297,7 +311,7 @@ impl Tool for CropImageTool {
                     }
                     None => return vec![],
                 };
-                self.rect = Some((Some(id), next));
+                self.rect = Some((Some((cx.revision.0, id)), next));
             }
             PointerKind::Up => self.drag = None,
             PointerKind::DoubleClick => return self.apply(cx),
@@ -318,12 +332,10 @@ impl Tool for CropImageTool {
         }
     }
 
-    /// A dropped press puts the box back as it was at the press; earlier changes to it stay.
-    fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
-        if let Some(Drag::Handle(_, from) | Drag::Move(_, from)) = self.drag.take()
-            && let Some((id, _, _)) = self.current(cx)
-        {
-            self.rect = Some((Some(id), from));
+    /// A dropped press puts the box back as it was at the press, also the box of another image; earlier changes to it stay.
+    fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        if self.drag.take().is_some() {
+            self.rect = self.at_press;
         }
         vec![]
     }
@@ -375,12 +387,15 @@ impl Tool for CropImageTool {
     }
 
     /// `rect`: the box as `[x, y, width, height]` once it's been dragged or set (until then it's
-    /// [`initial_box`]); `ppi` once it's been set (until then the image's own); `reference` (0..=8)
-    /// and `linked`.
+    /// [`initial_box`]), with [`RECT_IMAGE`] when it is one image's; `ppi` once it's been set (until
+    /// then the image's own); `reference` (0..=8) and `linked`.
     fn options(&self) -> Value {
         let mut o = json!({ "reference": self.reference, "linked": self.linked });
-        if let Some((_, r)) = self.rect {
+        if let Some((of, r)) = self.rect {
             o["rect"] = json!([r.x0, r.y0, r.width(), r.height()]);
+            if let Some((document, id)) = of {
+                o[RECT_IMAGE] = image_key(document, id);
+            }
         }
         if let Some(v) = self.ppi {
             o["ppi"] = json!(v);
@@ -389,7 +404,7 @@ impl Tool for CropImageTool {
     }
 
     /// `rect` `[x, y, width, height]` sets the box (kept within the selected image when used);
-    /// anything else puts it back where it starts. `ppi` a positive number sets the cropped
+    /// anything else puts it back where it starts. [`RECT_IMAGE`] ties the box to one image. `ppi` a positive number sets the cropped
     /// image's resolution (null: the image's own). `reference` a whole number 0..=8 sets the point X and Y name, and `linked`
     /// true or false the link of W and H. `tool.setOption` refuses other values of those three
     /// ([`check_options`]); one that reaches the tool anyway puts that setting back to its default.
@@ -405,6 +420,15 @@ impl Tool for CropImageTool {
             }
             "linked" => {
                 self.linked = value.as_bool().unwrap_or(false);
+                return;
+            }
+            RECT_IMAGE => {
+                let number = |i: usize| value.get(i).and_then(Value::as_u64);
+                if let Some((of, _)) = &mut self.rect
+                    && let (Some(document), Some(id)) = (number(0), number(1))
+                {
+                    *of = Some((document, NodeId(id)));
+                }
                 return;
             }
             "rect" => {}
@@ -579,6 +603,32 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 120.0, 100.0));
         assert!(t.drop_press(&cx).is_empty());
         assert_eq!(t.options()["rect"], json!([80.0, 70.0, 170.0, 90.0]));
+    }
+
+    /// A box set for one image is that image's alone: an image of the same id in another document starts with its own
+    /// box, and the first image has the set one again when it is back.
+    #[test]
+    fn a_box_set_for_an_image_is_not_used_for_another() {
+        let (d, s) = doc_with_image((50.0, 60.0));
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let (id, whole) = selected_image(&d, &s).unwrap();
+        let mut t = CropImageTool::default();
+        t.set_option("rect", &json!([60, 70, 100, 50]));
+        t.set_option(RECT_IMAGE, &image_key(cx.revision.0, id));
+        let set = Rect::new(60.0, 70.0, 160.0, 120.0);
+        assert_eq!(t.current(&cx), Some((id, whole, set)));
+        cx.revision.0 += 1;
+        assert_eq!(t.current(&cx), Some((id, whole, whole)), "the other document's image");
+        // A press dropped there, after a drag, leaves the set box.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 60.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 80.0, 70.0));
+        assert_ne!(t.current(&cx), Some((id, whole, whole)));
+        t.drop_press(&cx);
+        assert_eq!(t.current(&cx), Some((id, whole, whole)));
+        cx.revision.0 -= 1;
+        assert_eq!(t.current(&cx), Some((id, whole, set)));
+        assert!(t.check_option(RECT_IMAGE, &image_key(0, id)).is_err(), "`tool.setOption` does not take it");
     }
 
     #[test]

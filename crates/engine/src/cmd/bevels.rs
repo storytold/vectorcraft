@@ -120,7 +120,7 @@ pub fn bevels_of(doc: &Document) -> Read {
 /// [`bevels_of`] with `work` point-to-line distances to simplify the paths with.
 pub fn bevels_within(doc: &Document, mut work: u64) -> Read {
     let mut out = Read::default();
-    for (i, sym) in doc.symbols.iter().enumerate() {
+    for (i, sym) in doc.listed_symbols().enumerate() {
         if i >= MAX_BEVELS {
             out.skipped.push((sym.name.clone(), format!("only the first {MAX_BEVELS} symbols are read")));
             continue;
@@ -349,12 +349,16 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.bevels.path.clone().ok_or_else(|| bad(C, "no bevels file here"))?;
     // Checked before anything is made, brought to the front or opened.
     may_reach(&path)?;
-    if let Some(dir) = std::path::Path::new(&path).parent() {
+    if let Some(dir) = std::path::Path::new(&path).parent()
+        && !dir.is_dir()
+    {
         let dir = dir.to_string_lossy();
-        std::fs::create_dir_all(&*dir).map_err(|e| super::fileio::naming_in_error(bad(C, format!("{dir}: {e}")), &dir))?;
+        crate::file_access::unconfined(|| super::fileio::create_dir(&dir))
+            .map_err(|e| super::fileio::naming_in_error(bad(C, e.to_string()), &dir))?;
     }
     // Made only when no file is there, also when another run makes one at the same moment.
-    let bytes = vectorcraft_format::save_file(&starter());
+    let doc = starter();
+    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
     let created = match crate::file_access::unconfined(|| super::fileio::write_new_file(&path, &bytes)) {
         Ok(()) => true,
         Err(_) if std::path::Path::new(&path).exists() => false,

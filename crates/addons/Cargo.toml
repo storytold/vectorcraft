@@ -1,0 +1,43 @@
+[package]
+name = "vectorcraft-addons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft's built-in add-ons below the engine: cutting, packaging, print marks, cleanup, color masks and path tools"
+
+[lints]
+workspace = true
+
+[features]
+# The counters and internals that the engine's tests of the add-on commands read.
+test-access = []
+
+[dependencies]
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-nest = { workspace = true }
+craft-pathops = { workspace = true }
+image = { workspace = true }
+serde_json = { workspace = true }
+vectorcraft-brush = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-cut = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-graph = { workspace = true }
+vectorcraft-import = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-text = { workspace = true }
+vectorcraft-three-d = { workspace = true }
+vectorcraft-tools = { workspace = true }
+vectorcraft-trace = { workspace = true }
+
+[dev-dependencies]
+# The features the engine's tests turn on, so that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-addons = { path = ".", features = ["test-access"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
+vectorcraft-import = { workspace = true, features = ["test-access"] }

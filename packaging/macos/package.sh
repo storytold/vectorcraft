@@ -5,7 +5,9 @@
 #   $DIST/vectorcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
+#                                   [--stage all|libraries|link|package|link-package]
 # --skip-build uses prebuilt app and CLI binaries and builds the Finder extensions from this checkout.
+# --stage builds or packages a part of it (../build-stage.sh); the default does all of it.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -16,6 +18,8 @@
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+# shellcheck source=../build-stage.sh
+. "$ROOT/packaging/build-stage.sh"
 HERE="$ROOT/packaging/macos"
 
 ARCH=universal
@@ -24,10 +28,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --stage) stage_select "${2:-}"; shift 2 ;;
     -h | --help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+[[ "$SKIP_BUILD" = 0 || "$BUILD_STAGE" == all ]] || stage_die '--skip-build and --stage cannot be used together'
 case "$ARCH" in
   universal) TARGETS=(aarch64-apple-darwin x86_64-apple-darwin) ;;
   aarch64) TARGETS=(aarch64-apple-darwin) ;;
@@ -60,16 +66,19 @@ args=(-p vectorcraft-ql)
 if [[ "$SKIP_BUILD" = 0 ]]; then
   args+=(-p vectorcraft -p vectorcraft-cli)
 fi
+STAGE_PROGRAMS=()
 for t in "${TARGETS[@]}"; do
   args+=(--target "$t")
+  dir="$CARGO_TARGET_DIR/$t/release"
+  STAGE_PROGRAMS+=("$dir/vectorcraft" "$dir/vectorcraft-cli" "$dir/vectorcraft-ql-thumbnail" "$dir/vectorcraft-ql-preview")
   # The split workflow supplies only the app and CLI. Require Cargo to materialize the
   # extension executables for this checkout instead of accepting loose files by name.
   if [[ "$SKIP_BUILD" = 1 ]]; then
-    dir="$CARGO_TARGET_DIR/$t/release"
     rm -f "$dir/vectorcraft-ql-thumbnail" "$dir/vectorcraft-ql-preview"
   fi
 done
-(cd "$ROOT" && cargo build --release --locked "${args[@]}")
+stage_build "macos-$ARCH" --release --locked "${args[@]}"
+if stage_ends_before_packaging; then exit 0; fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
@@ -154,6 +163,7 @@ printf 'APPL????' >"$APP/Contents/PkgInfo"
 copy_docs "$APP/Contents/Resources"
 # The fonts the programs in Contents/MacOS read from ../Resources/fonts.
 write_font_folder "$APP/Contents/Resources/fonts" "$APP/Contents/MacOS/VectorCraft" "$APP/Contents/MacOS/vectorcraft-cli"
+bash "$HERE/scripting.sh" stage "$APP"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
 bash "$HERE/quicklook/stage.sh" "$APP" "$WORK/bin" "$VERSION"

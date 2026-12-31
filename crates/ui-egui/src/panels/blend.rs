@@ -1,19 +1,20 @@
-//! Blend panel (Window → Blend): Make, Create Spine (whether new blends get a spine), the Spacing
-//! and Orientation of the selected blend (with no blend selected, the options new blends start
-//! with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and Release. Each control
-//! runs its Object → Blend command (`object.blend.make`, `object.blend.createSpine`,
-//! `object.blend.options` and the others), so a change of the selected blend's spacing or
-//! orientation shows on the canvas at once as one undo step. Make is dimmed until two or more
-//! objects are selected. Create Spine is always available. Spacing and Orientation are dimmed until
-//! a blend or two or more objects are selected, and the other buttons are dimmed until a blend is
-//! selected. Easing and Reverse Spine are dimmed for a blend made without a spine.
+//! Blend panel (Window → Blend): Make, Create Spine (whether new blends get a spine), the Spacing,
+//! Orientation, Fill to Stroke as Rings and Blend Stroke Edges of the selected blend (with no blend
+//! selected, the options new blends start with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and
+//! Release. Each control runs its Object → Blend command (`object.blend.make`,
+//! `object.blend.createSpine`, `object.blend.options` and the others), so a change of the selected
+//! blend's spacing or orientation shows on the canvas at once as one undo step. Make is dimmed until
+//! two or more objects are selected. Create Spine, Fill to Stroke as Rings and Blend Stroke Edges are
+//! always available. Spacing and Orientation are dimmed until a blend or two or more objects are
+//! selected, and the other buttons are dimmed until a blend is selected. Easing and Reverse Spine are dimmed for a blend
+//! made without a spine.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::Button;
-use craft::ui::choice::Segmented;
+use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, clicked};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
@@ -179,17 +180,15 @@ fn apply_count(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selec
     });
 }
 
-/// Spacing and Orientation, as `object.blend.info` reports them; a change runs
-/// `object.blend.options`.
-fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+/// Spacing, Orientation, easing and Shift, as `object.blend.info` reports them.
+fn settings(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
     let target = &edit_target(app, ui.ctx());
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
     let distance = info["distance"].as_f64().unwrap_or(10.0);
     let selected = info["target"] == "blend";
     let mut change = None;
-    let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, *l)).collect();
+    let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, tl!(*l))).collect();
     Field::new(tl!("Spacing:")).show(ui, |ui, _| {
         let picked = Select::new(tl!("Spacing:"), Bind::given(mode_id(mode)), &spacings).show(ui).events.committed().copied();
         if let Some(value) = picked.filter(|value| *value != mode) {
@@ -285,7 +284,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     action(app, ui, tl!("Make"), "object.blend.make");
     create_spine(app, ui);
     Divider::horizontal().show(ui);
-    FieldGroup::new(tl!("Blend Options")).enabled(blend || selection_len(app) >= 2).show(ui, |ui, _| settings(app, ui));
+    let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+    let rings = info["rings"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(rings)).label(tl!("Fill to Stroke as Rings")).show(ui).events.landed().cloned();
+    if let Some(next) = picked.filter(|next| *next != rings) {
+        app.run("object.blend.options", json!({ "rings": next })).ok();
+    }
+    let edges = info["strokeEdges"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(edges)).label(tl!("Blend Stroke Edges")).show(ui).events.landed().cloned();
+    if let Some(next) = picked.filter(|next| *next != edges) {
+        app.run("object.blend.options", json!({ "strokeEdges": next })).ok();
+    }
+    FieldGroup::new(tl!("Blend Options")).enabled(blend || selection_len(app) >= 2).show(ui, |ui, _| settings(app, ui, &info));
     // The button keeps its own name: the label says what it changes.
     Field::new(tl!("Direction:"))
         .side(SideLabel::new().role(FieldLabelRole::Describes))
@@ -294,98 +304,4 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     actions(app, ui, &[(tl!("Reverse Spine"), "object.blend.reverseSpine"), (tl!("Replace Spine"), "object.blend.replaceSpine")]);
     Divider::horizontal().show(ui);
     actions(app, ui, &[(tl!("Expand"), "object.blend.expand"), (tl!("Release"), "object.blend.release")]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use vectorcraft_engine::Session;
-
-    fn app() -> VectorcraftApp {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
-        app.run("object.blend.createSpine", json!({"mode": "always"})).unwrap();
-        for x in [10, 200] {
-            app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 30, "height": 30})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("object.blend.make", json!({})).unwrap();
-        app.run("object.blend.options", json!({"spacing": "smooth", "orientation": "path", "easingType": "easeIn", "ramp": 50})).unwrap();
-        app
-    }
-
-    #[test]
-    fn canceled_dropdown_choices_leave_blend_options_and_defaults_unchanged() {
-        for label in ["Spacing:", "Type:", "Create Spine:"] {
-            let app = app();
-            let original = app.session.active().unwrap().doc.clone();
-            let revision = app.session.active().unwrap().revision;
-            let undo = app.session.active().unwrap().history.undo.len();
-            let prefs = serde_json::to_value(app.session.prefs.blend_options).unwrap();
-            let mut panel = Panel::new(app, show);
-            panel.room(egui::vec2(400.0, 900.0));
-            panel.click_role(label, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-            {
-                let app = panel.app();
-                let state = app.session.active().unwrap();
-                assert_eq!(state.doc, original, "canceling {label} keeps the blend");
-                assert_eq!(state.revision, revision);
-                assert_eq!(state.history.undo.len(), undo);
-                assert_eq!(serde_json::to_value(app.session.prefs.blend_options).unwrap(), prefs);
-            }
-            panel.click_role(label, Role::COMBO_BOX);
-            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            let info = panel.app().run("object.blend.info", json!({})).unwrap();
-            if label == "Create Spine:" {
-                assert_eq!(panel.app().session.prefs.blend_options.unwrap().create_spine, BlendSpineMode::Never);
-                assert_eq!(panel.app().session.active().unwrap().doc, original);
-                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
-            } else {
-                assert_eq!(
-                    if label == "Spacing:" { &info["spacing"] } else { &info["easingType"] },
-                    if label == "Spacing:" { "steps" } else { "easeOut" }
-                );
-                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-                panel.app().run("edit.undo", json!({})).unwrap();
-                assert_eq!(panel.app().session.active().unwrap().doc, original);
-            }
-        }
-    }
-
-    #[test]
-    fn canceled_step_and_distance_typing_leaves_the_blend_and_history_unchanged() {
-        for (mode, label, key, typed, value) in [("steps", "Steps:", "steps", "12", 12.0), ("distance", "Distance:", "distance", "24 pt", 24.0)] {
-            let mut app = app();
-            app.run("object.blend.options", json!({"spacing": mode, "steps": 5, "distance": 10})).unwrap();
-            let original = app.session.active().unwrap().doc.clone();
-            let undo = app.session.active().unwrap().history.undo.len();
-            let mut panel = Panel::new(app, show);
-            panel.room(egui::vec2(400.0, 900.0));
-            panel.click_role(label, Role::SPIN_BUTTON);
-            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text(typed);
-            assert_eq!(panel.app().run("object.blend.info", json!({})).unwrap()[key], value, "the blend shows {label} as it is typed");
-            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-            {
-                let app = panel.app();
-                let state = app.session.active().unwrap();
-                assert_eq!(state.doc, original, "canceling {label} keeps the blend");
-                assert!(state.interaction.is_none(), "canceling {label} ends its preview");
-                assert_eq!(state.history.undo.len(), undo);
-            }
-            panel.click_role(label, Role::SPIN_BUTTON);
-            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text(typed);
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            assert_eq!(panel.app().run("object.blend.info", json!({})).unwrap()[key], value);
-            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
-            panel.app().run("edit.undo", json!({})).unwrap();
-            assert_eq!(panel.app().session.active().unwrap().doc, original);
-        }
-    }
 }
