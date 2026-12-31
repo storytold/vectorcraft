@@ -858,6 +858,45 @@ fn typing_in_progress_around_mask_editing_is_an_edit_to_save() {
     }
 }
 
+/// Previewing entering or leaving mask editing and canceling it changes neither the undo and redo
+/// steps nor what leaving gives back, also after the preview ran again, and after another command
+/// ran while it was on show.
+#[test]
+fn canceled_previews_of_entering_and_leaving_a_mask_keep_the_history() {
+    let edit = |obj: NodeId| ("transparency.editOpacityMask", json!({"id": obj.0}));
+    let stop = || ("transparency.stopEditingOpacityMask", json!({}));
+    let canceled = |s: &mut Session, (cmd, params): (&str, Value), outside: bool| {
+        let (steps_before, in_mask) = (steps(s), doc(s).mask_edit.is_some());
+        s.begin_interaction("Mask").unwrap();
+        for _ in 0..2 {
+            s.preview(cmd, &params).unwrap();
+            assert_eq!(doc(s).mask_edit.is_some(), !in_mask, "{cmd} is on show");
+        }
+        if outside {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!((steps(s), doc(s).mask_edit.is_some()), (steps_before, in_mask), "{cmd}");
+    };
+    for outside in [false, true] {
+        let (mut s, obj) = saved_with_a_mask();
+        draw(&mut s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = steps(&s);
+        // The entering step is in Redo, and the return it saved holds the ellipse's step.
+        enter(&mut s, obj);
+        s.execute("edit.undo", &json!({})).unwrap();
+        canceled(&mut s, edit(obj), outside);
+        s.execute("edit.redo", &json!({})).unwrap();
+        canceled(&mut s, stop(), outside);
+        assert!(!dirty(&s));
+        leave(&mut s);
+        assert_eq!(steps(&s), before, "outside: {outside}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(dirty(&s), "the ellipse is back");
+    }
+}
+
 /// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
 /// batch that edits a mask is one step.
 #[test]

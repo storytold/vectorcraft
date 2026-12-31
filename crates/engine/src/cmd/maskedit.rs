@@ -216,13 +216,15 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         super::settle_interaction(s)?;
     }
     s.end_text_edit();
+    let previewing = s.previewing;
     let st = s.doc_mut()?;
     let unchanged = st.history.symbol_edit_return.before.as_ref().is_some_and(|before| st.same_art(before));
     // Saved while editing: taking the entering step back would undo what the save changed.
     // A layer saved before Undo can have the id of this one without being it.
     let saved_here = st.saved_doc.mask_edit == Some(me) && st.same_content(&st.saved_doc);
     let modified = st.doc.metadata.modified;
-    let back = if unchanged && !saved_here { super::symboledit::take_entering_back(st) } else { None };
+    // A preview keeps the entering step: canceling it puts the document back, not the steps.
+    let back = if unchanged && !saved_here && !previewing { super::symboledit::take_entering_back(st) } else { None };
     if let Some(outer) = back {
         st.history.symbol_edit_return = outer;
         // We restored the exact document we entered from. Keep any date

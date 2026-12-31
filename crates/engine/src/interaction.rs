@@ -138,6 +138,9 @@ pub struct Interaction {
     pub new_type_attrs: Arc<serde_json::Map<String, Value>>,
     pub isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
+    /// The return of symbol or opacity mask editing from before the interaction, which a preview of
+    /// entering or leaving the mode replaces. Each preview starts from it, and a cancel puts it back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
@@ -318,6 +321,8 @@ pub(crate) struct HeldInteraction {
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// The return of symbol or opacity mask editing on show with `shown`.
+    pub(crate) shown_return: crate::cmd::symboledit::Return,
     /// [`crate::DocState::rollbacks`] when the command began, before the preview was set aside.
     pub(crate) rollbacks: u64,
     /// Stamps for objects set aside with the preview, restored only with that preview.

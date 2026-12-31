@@ -1498,6 +1498,7 @@ impl DocState {
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.discard_interaction() {
+            self.history.put_back_symbol_edit_return(&it.symbol_edit_return);
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }

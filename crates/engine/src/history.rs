@@ -1189,6 +1189,13 @@ impl History {
         self.symbol_edit_return = saved;
     }
 
+    /// [`History::restore_symbol_edit_return`] unless a preview left the return as it was.
+    pub(crate) fn put_back_symbol_edit_return(&mut self, saved: &crate::cmd::symboledit::Return) {
+        if !self.symbol_edit_return.is(saved) {
+            self.restore_symbol_edit_return(saved.clone());
+        }
+    }
+
     fn step_states(&self) -> impl Iterator<Item = *const Document> + '_ {
         self.steps().chain(self.symbol_edit_return.chain().flat_map(|back| back.redo.iter())).map(|e| Arc::as_ptr(&e.doc))
     }

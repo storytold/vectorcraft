@@ -357,6 +357,15 @@ pub(crate) struct Return {
 }
 
 impl Return {
+    /// Whether this is `other` itself, held twice, and not only an equal one.
+    pub(crate) fn is(&self, other: &Return) -> bool {
+        let same = |a: &Option<Arc<Document>>, b: &Option<Arc<Document>>| a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr);
+        self.entry == other.entry
+            && Arc::ptr_eq(&self.redo, &other.redo)
+            && same(&self.before, &other.before)
+            && self.outer.as_ref().map(Arc::as_ptr) == other.outer.as_ref().map(Arc::as_ptr)
+    }
+
     /// This return and the returns it holds ([`Return::outer`]), innermost first.
     pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
