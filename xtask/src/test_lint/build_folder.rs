@@ -65,13 +65,13 @@ fn is_right<'a>(file: &File, all: &impl Fn() -> &'a [Callable], at: usize) -> bo
     })
 }
 
-/// Where the expression at the end of `head` starts: after the last `;`, `{` or `}` that is not in an argument, as the
-/// block of a closure is in `.map(|dir| { PathBuf::from(dir) })`.
+/// Where the expression at the end of `head` starts: after the last `,`, `;` or bracket that is not in the parentheses
+/// of a call in it, as the block of a closure is in `.map(|dir| { PathBuf::from(dir) })`.
 fn expression_start(head: &[u8]) -> usize {
     let mut at = head.len();
     while let Some(&c) = head[..at].last() {
         match c {
-            b';' | b'{' | b'}' => break,
+            b',' | b';' | b'(' | b'[' | b'{' | b'}' => break,
             b')' | b']' => at = enclosing_open(head, at - 1).unwrap_or(0),
             _ => at -= 1,
         }
@@ -182,6 +182,7 @@ mod tests {
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\")\n    .map_or_else(|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")), PathBuf::from);",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\").map(PathBuf::from).unwrap_or(PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\")\n    .map(|d| { PathBuf::from(d) })\n    .unwrap_or_else(|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
+            "let dirs = (\n    env::var_os(\"CARGO_MANIFEST_DIR\").map(|d| { PathBuf::from(d) }),\n    env::var_os(\"CARGO_MANIFEST_DIR\").unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into()),\n);",
             "let dir = env::var(\"CARGO_MANIFEST_DIR\").map(|d| { let d = PathBuf::from(d); d.join(\"..\") }).unwrap_or_else(|_| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = env::var_os(\"CARGO_MANIFEST_DIR\").or_else(|| env::var_os(\"FIXTURES\")).unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = match std::env::var_os(\"CARGO_MANIFEST_DIR\") { Some(dir) => dir, None => env!(\"CARGO_MANIFEST_DIR\").into() };",
