@@ -14,7 +14,7 @@ use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, Variant};
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchFill};
+use craft::ui::choice::{Radio, RadioGroup, Segmented, Swatch, SwatchFill};
 use craft::ui::contract::{Bind, Entry, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Badge, Divider, Shade, Text};
 use craft::ui::form::Field;
@@ -69,11 +69,19 @@ pub enum ScopeChoice {
 impl ScopeChoice {
     const ALL: [Self; 3] = [Self::Document, Self::Artboard, Self::Selection];
 
-    const fn label(self) -> &'static str {
+    const fn icon(self) -> &'static str {
         match self {
-            Self::Document => "Document",
-            Self::Artboard => "Artboard",
-            Self::Selection => "Selection",
+            Self::Document => "dc-file-info",
+            Self::Artboard => "dc-alignto-artboard",
+            Self::Selection => "dc-alignto-selection",
+        }
+    }
+
+    const fn tooltip(self) -> &'static str {
+        match self {
+            Self::Document => "Search in Document",
+            Self::Artboard => "Search in Artboard",
+            Self::Selection => "Search in Selection",
         }
     }
 
@@ -99,11 +107,22 @@ pub enum ReplaceField {
     Font,
     FontSize,
     Name,
+    Shape,
 }
 
 impl ReplaceField {
-    const ALL: [Self; 9] =
-        [Self::None, Self::Text, Self::FillColor, Self::StrokeColor, Self::StrokeWeight, Self::Opacity, Self::Font, Self::FontSize, Self::Name];
+    const ALL: [Self; 10] = [
+        Self::None,
+        Self::Text,
+        Self::FillColor,
+        Self::StrokeColor,
+        Self::StrokeWeight,
+        Self::Opacity,
+        Self::Font,
+        Self::FontSize,
+        Self::Name,
+        Self::Shape,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
@@ -116,6 +135,7 @@ impl ReplaceField {
             Self::Font => "Font",
             Self::FontSize => "Font Size",
             Self::Name => "Name",
+            Self::Shape => "Shape (from Selection)",
         }
     }
 
@@ -401,6 +421,8 @@ pub struct SearchReplaceUi {
     pub replace_number: Option<f64>,
     pub replace_font: String,
     pub replace_name: String,
+    pub replace_shape_id: Option<u64>,
+    pub replace_shape_label: Option<String>,
     pub find_cursor: usize,
     pub last_found_id: Option<u64>,
     /// Selection captured when entering Selection scope (or when the user changes selection),
@@ -436,6 +458,8 @@ impl Default for SearchReplaceUi {
             replace_number: Some(1.0),
             replace_font: String::new(),
             replace_name: String::new(),
+            replace_shape_id: None,
+            replace_shape_label: None,
             find_cursor: 0,
             last_found_id: None,
             selection_roots: None,
@@ -666,6 +690,10 @@ impl SearchReplaceUi {
             ReplaceField::Font => ReplaceAction::Font(self.replace_font.clone()),
             ReplaceField::FontSize => ReplaceAction::FontSize(self.replace_number.unwrap_or(12.0)),
             ReplaceField::Name => ReplaceAction::Name(self.replace_name.clone()),
+            ReplaceField::Shape => {
+                let id = self.replace_shape_id.ok_or_else(|| tl!("Capture a shape from the selection first").to_string())?;
+                ReplaceAction::Shape(id)
+            }
         })
     }
 }
@@ -720,8 +748,8 @@ fn sync_selection_roots(app: &mut VectorcraftApp) {
         return;
     }
     if panel.selection_roots.is_none() || panel.last_panel_selection.as_deref() != Some(current_sel.as_slice()) {
-        panel.selection_roots = Some(current_sel);
-        panel.last_panel_selection = None;
+        panel.selection_roots = Some(current_sel.clone());
+        panel.last_panel_selection = Some(current_sel);
         panel.find_cursor = 0;
         panel.last_found_id = None;
         panel.cache = None;
@@ -809,6 +837,7 @@ struct ColorWellAction {
 #[derive(Default)]
 struct BodyClicks {
     from_selection: bool,
+    capture_replace_shape: bool,
     add_condition: bool,
     remove_idx: Option<usize>,
     find_next: bool,
@@ -1202,15 +1231,18 @@ fn row_regex_error(row: &ConditionRow) -> Option<String> {
     validate_text_regex(&row.text, row.match_case, row.whole_word).err()
 }
 
-fn show_footer(
-    ui: &mut Ui,
+struct FooterState<'a> {
+    scope: ScopeChoice,
     match_count: usize,
     can_replace: bool,
     show_highlight: bool,
     highlight_active: bool,
-    error: Option<&str>,
-    status: Option<&(Tone, String)>,
-) -> FooterClicks {
+    error: Option<&'a str>,
+    status: Option<&'a (Tone, String)>,
+}
+
+fn show_footer(ui: &mut Ui, state: FooterState<'_>) -> FooterClicks {
+    let FooterState { scope, match_count, can_replace, show_highlight, highlight_active, error, status } = state;
     let mut clicks = FooterClicks::default();
     Divider::horizontal().show(ui);
     if let Some(err) = error {
@@ -1219,7 +1251,11 @@ fn show_footer(
         Notice::new(*tone, msg.clone()).layout(NoticeLayout::Inline).show(ui);
     }
 
-    let badge_label = tn(match_count as u64, "{n} match", "{n} matches");
+    let badge_label = match scope {
+        ScopeChoice::Document => tn(match_count as u64, "{n} match", "{n} matches"),
+        ScopeChoice::Artboard => tn(match_count as u64, "{n} match in artboard", "{n} matches in artboard"),
+        ScopeChoice::Selection => tn(match_count as u64, "{n} match in selection", "{n} matches in selection"),
+    };
     Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         Badge::new(badge_label.clone()).show(ui);
         Row::new().wrap(false).show(ui, |ui, _| {
@@ -1271,15 +1307,18 @@ fn show_footer(
     clicks
 }
 
-fn show_replace_section(
-    ui: &mut Ui,
-    panel: &mut SearchReplaceUi,
+struct ReplaceSectionCtx<'a> {
     lengths: LengthUnits,
-    fonts: &[Entry<String>],
+    fonts: &'a [Entry<String>],
     active_color_field: Option<ColorField>,
-    submitted: &mut bool,
-    color_actions: &mut ColorWellAction,
-) -> Option<ReplaceField> {
+    has_single_selection: bool,
+}
+
+fn show_replace_section(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: ReplaceSectionCtx<'_>, clicks: &mut BodyClicks) -> Option<ReplaceField> {
+    let ReplaceSectionCtx { lengths, fonts, active_color_field, has_single_selection } = ctx;
+    let submitted = &mut clicks.find_next;
+    let capture_shape = &mut clicks.capture_replace_shape;
+    let color_actions = &mut clicks.color_actions;
     let replace_entries: Vec<Entry<ReplaceField>> = ReplaceField::ALL.into_iter().map(|f| Entry::new(f, tl!(f.label()))).collect();
     let mut selected_replace = panel.replace_field;
     let mut changed = None;
@@ -1359,6 +1398,21 @@ fn show_replace_section(
                     *submitted = true;
                 }
             }
+            ReplaceField::Shape => {
+                if Button::new(tl!("Capture Selection"))
+                    .variant(Variant::SECONDARY)
+                    .text_role(TypeRole::Caption)
+                    .enabled(has_single_selection)
+                    .tooltip(tl!("Capture the selected shape to fit into each match"))
+                    .id_salt("sr-rep-shape-cap")
+                    .show(ui)
+                    .clicked()
+                {
+                    *capture_shape = true;
+                }
+                let label = panel.replace_shape_label.clone().unwrap_or_else(|| tl!("No shape captured").to_string());
+                Text::new(label).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            }
         }
     });
     changed
@@ -1422,13 +1476,17 @@ fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
     match (app.ui.search_replace_panel.build_query(active_artboard), app.ui.search_replace_panel.build_replace()) {
         (Ok(query), Ok(replace)) => match app.run("edit.findReplace", json!({ "query": query, "replace": replace })) {
             Ok(v) => {
+                let matched = v["matched"].as_u64().unwrap_or(0).to_string();
                 let updated = v["updated"].as_u64().unwrap_or(0).to_string();
                 let skipped_n = v["skipped"].as_u64().unwrap_or(0);
                 let msg = if skipped_n > 0 {
                     let skipped = skipped_n.to_string();
-                    i18n_fmt(tl!("{updated} updated · {skipped} skipped"), &[("updated", &updated), ("skipped", &skipped)])
+                    i18n_fmt(
+                        tl!("{matched} matched · {updated} updated · {skipped} skipped"),
+                        &[("matched", &matched), ("updated", &updated), ("skipped", &skipped)],
+                    )
                 } else {
-                    i18n_fmt(tl!("{updated} updated"), &[("updated", &updated)])
+                    i18n_fmt(tl!("{matched} matched · {updated} updated"), &[("matched", &matched), ("updated", &updated)])
                 };
                 app.ui.search_replace_panel.status = Some((Tone::Neutral, msg));
                 app.ui.search_replace_panel.invalidate_cache();
@@ -1447,7 +1505,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
 
     let active_artboard = app.view().map_or(0, |v| v.artboard);
-    let has_selection = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    let sel_len = app.session.active().map_or(0, |st| st.selection.objects.len());
+    let has_selection = sel_len > 0;
+    let has_single_selection = sel_len == 1;
     let color_max = color_tolerance_max(app.session.active().map(|d| d.doc.color_mode).unwrap_or_default());
     let lengths = stroke_lengths(app);
     let active_color_field = color_fields::active(app);
@@ -1460,9 +1520,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let preview = cached_matches(app, active_artboard);
     let match_count = preview.as_ref().map_or(0, |ids| ids.len());
     let preview_err = preview.as_ref().err().cloned();
-    let replace_err = app.ui.search_replace_panel.build_replace().err();
+    let replace_err =
+        (app.ui.search_replace_panel.replace_field != ReplaceField::Shape).then(|| app.ui.search_replace_panel.build_replace().err()).flatten();
     let footer_err = preview_err.or(replace_err);
-    let can_replace = preview.is_ok() && footer_err.is_none() && match_count > 0 && app.ui.search_replace_panel.replace_field != ReplaceField::None;
+    let replace_ready = match app.ui.search_replace_panel.replace_field {
+        ReplaceField::None => false,
+        ReplaceField::Shape => app.ui.search_replace_panel.replace_shape_id.is_some(),
+        _ => true,
+    };
+    let can_replace = preview.is_ok() && footer_err.is_none() && match_count > 0 && replace_ready;
+    let scope = app.ui.search_replace_panel.scope;
     let show_highlight = app.ui.search_replace_panel.show_highlight;
     let highlight_active = app.ui.search_replace_panel.highlight_active;
 
@@ -1471,13 +1538,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut field_changes: Vec<(usize, ConditionField)> = Vec::new();
     let mut new_replace_field: Option<ReplaceField> = None;
 
-    let scope_entries: Vec<Entry<ScopeChoice>> = ScopeChoice::ALL.into_iter().map(|s| Entry::new(s, tl!(s.label()))).collect();
+    let scope_entries: Vec<Entry<ScopeChoice>> =
+        ScopeChoice::ALL.into_iter().map(|s| Entry::new(s, tl!(s.tooltip())).icon(IconId::new(s.icon()))).collect();
     let status = app.ui.search_replace_panel.status.clone();
 
     Stack::new()
         .fill()
         .footer(|ui, _| {
-            footer_clicks = show_footer(ui, match_count, can_replace, show_highlight, highlight_active, footer_err.as_deref(), status.as_ref());
+            footer_clicks = show_footer(
+                ui,
+                FooterState {
+                    scope,
+                    match_count,
+                    can_replace,
+                    show_highlight,
+                    highlight_active,
+                    error: footer_err.as_deref(),
+                    status: status.as_ref(),
+                },
+            );
         })
         .show(ui, |ui, _| {
             Stack::new().label(tl!("Advanced Search & Replace")).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
@@ -1498,12 +1577,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         }
                     });
                     Stack::new().id_salt("sr-header-scope").show(ui, |ui, _| {
-                        Field::new(tl!("Search in:")).id_salt("sr-scope-f").show(ui, |ui, _| {
-                            Select::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
-                                .look(SelectLook::Caption)
-                                .id_salt("sr-scope")
-                                .show(ui);
-                        });
+                        Segmented::new(tl!("Search in:"), Bind::bound(&mut app.ui.search_replace_panel.scope), &scope_entries)
+                            .id_salt("sr-scope")
+                            .show(ui);
                     });
                 });
 
@@ -1597,9 +1673,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
                 Divider::horizontal().show(ui);
 
-                if let Some(changed) =
-                    show_replace_section(ui, panel, lengths, &fonts, active_color_field, &mut body_clicks.find_next, &mut body_clicks.color_actions)
-                {
+                if let Some(changed) = show_replace_section(
+                    ui,
+                    panel,
+                    ReplaceSectionCtx { lengths, fonts: &fonts, active_color_field, has_single_selection },
+                    &mut body_clicks,
+                ) {
                     new_replace_field = Some(changed);
                 }
             });
@@ -1641,6 +1720,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             app.session.active().and_then(|st| st.selection.objects.first().copied()).and_then(|id| app.session.active()?.doc.node(id).cloned());
         if let Some(node) = primary {
             app.ui.search_replace_panel.populate_from_node(&node);
+            repaint = true;
+        }
+    }
+    if body_clicks.capture_replace_shape {
+        let primary =
+            app.session.active().and_then(|st| st.selection.objects.first().copied()).and_then(|id| app.session.active()?.doc.node(id).cloned());
+        if let Some(node) = primary {
+            let label = node
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .or_else(|| ObjectKind::from_node(&node).map(|k| tl!(k.label()).to_string()))
+                .unwrap_or_else(|| format!("#{}", node.id.0));
+            let panel = &mut app.ui.search_replace_panel;
+            panel.replace_shape_id = Some(node.id.0);
+            panel.replace_shape_label = Some(label);
+            panel.status = None;
             repaint = true;
         }
     }
@@ -1889,7 +1985,17 @@ mod tests {
         assert!(panel.enabled("Replace All"));
         run_replace_all(&mut panel.app(), 0);
         assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), base_undo + 1);
-        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 updated".into())));
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 matched · 2 updated".into())));
+
+        // Scope-aware match badge for Artboard and Selection.
+        panel.app().ui.search_replace_panel.scope = ScopeChoice::Artboard;
+        panel.frame();
+        assert!(panel.names().iter().any(|n| n == "0 matches in artboard"), "expected artboard badge in {:?}", panel.names());
+        panel.app().session.select(|_, sel| sel.set([t1])).unwrap();
+        panel.app().ui.search_replace_panel.scope = ScopeChoice::Selection;
+        panel.app().ui.search_replace_panel.conditions[0].text = "Beta".into();
+        panel.frame();
+        assert!(panel.names().iter().any(|n| n == "1 match in selection"), "expected selection badge in {:?}", panel.names());
     }
 
     #[test]
@@ -1965,6 +2071,6 @@ mod tests {
 
         // Replace All still updates both originally selected objects.
         run_replace_all(&mut panel.app(), 0);
-        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 updated".into())));
+        assert_eq!(panel.app().ui.search_replace_panel.status, Some((Tone::Neutral, "2 matched · 2 updated".into())));
     }
 }

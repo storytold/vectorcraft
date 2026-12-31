@@ -12,14 +12,16 @@ use craft_geom::PathData;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_color::value::color_is_finite;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextKind, TextObject, TextRun, TransformedMasks};
 
 use crate::inspect::char_stroke_scale;
 
 use super::colorcmds::keeping_series_paint;
 use super::gradient::run_stroke_weight;
+use super::object::transform_node;
 use super::select::{on_artboard, walk_selectable};
 use super::stroke::STROKE_WEIGHTS;
 use super::typecmd::{TYPE_SIZES, change_font, local_type_value, refresh_bounds};
@@ -216,6 +218,25 @@ pub enum PathSubFilter {
     },
 }
 
+mod opt_color_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+    use vectorcraft_color::Color;
+    use vectorcraft_color::value::{color_is_finite, stored_color_value};
+
+    pub fn serialize<S: Serializer>(color: &Option<Color>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        color.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Color>, D::Error> {
+        let v = Value::deserialize(d)?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        stored_color_value(&v).filter(color_is_finite).map(Some).ok_or_else(|| serde::de::Error::custom(format!("invalid color value: {v}")))
+    }
+}
+
 /// Typed value payload for a [`SearchCondition`].
 ///
 /// Uses struct variants for primitive/newtype payloads so JSON serialization works cleanly with
@@ -231,6 +252,7 @@ pub enum ConditionValue {
         whole_word: bool,
     },
     Color {
+        #[serde(default, with = "opt_color_serde")]
         color: Option<Color>,
         #[serde(default = "default_color_tolerance")]
         tolerance: f64,
@@ -389,8 +411,15 @@ impl SearchCondition {
             return Err(bad(cmd, format!("condition value does not match field `{}`", self.field.label())));
         }
         match &self.value {
-            ConditionValue::Color { tolerance, .. } if !tolerance.is_finite() || *tolerance < 0.0 => {
-                return Err(bad(cmd, "color tolerance must be a finite non-negative number"));
+            ConditionValue::Color { color, tolerance } => {
+                if !tolerance.is_finite() || *tolerance < 0.0 {
+                    return Err(bad(cmd, "color tolerance must be a finite non-negative number"));
+                }
+                if let Some(c) = color
+                    && !color_is_finite(c)
+                {
+                    return Err(bad(cmd, "color components must be finite"));
+                }
             }
             ConditionValue::Number { value } if !value.is_finite() => {
                 return Err(bad(cmd, "condition number must be finite"));
@@ -460,13 +489,16 @@ pub enum ReplaceAction {
     #[default]
     None,
     Text(String),
-    FillColor(Option<Color>),
-    StrokeColor(Option<Color>),
+    FillColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    StrokeColor(#[serde(with = "opt_color_serde")] Option<Color>),
     StrokeWeight(f64),
     Opacity(f64),
     Font(String),
     FontSize(f64),
     Name(String),
+    /// Replaces each matched object in place with a copy of the template node ID fitted to the
+    /// target object's geometric bounds.
+    Shape(u64),
 }
 
 impl ReplaceAction {
@@ -485,6 +517,7 @@ impl ReplaceAction {
             Self::FontSize(sz) if !sz.is_finite() || !(TYPE_SIZES.0..=TYPE_SIZES.1).contains(sz) => {
                 Err(bad(cmd, format!("font size must be from {} to {}", TYPE_SIZES.0, TYPE_SIZES.1)))
             }
+            Self::FillColor(Some(c)) | Self::StrokeColor(Some(c)) if !color_is_finite(c) => Err(bad(cmd, "color components must be finite")),
             _ => Ok(()),
         }
     }
@@ -1053,7 +1086,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (a, b) in ranges {
         if let Some(last) = merged.last_mut()
-            && a <= last.1
+            && a < last.1
         {
             last.1 = last.1.max(b);
             continue;
@@ -1313,7 +1346,89 @@ fn apply_replace_to_node(
                 Ok(NodeReplaceOutcome::Unchanged)
             }
         }
+        ReplaceAction::Shape(_) => Ok(NodeReplaceOutcome::Skipped),
     }
+}
+
+fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_geom::Affine> {
+    let (sw, sh) = (from.width(), from.height());
+    let (tw, th) = (to.width(), to.height());
+    if !sw.is_finite() || !sh.is_finite() || !tw.is_finite() || !th.is_finite() || (sw <= NUM_EPS && sh <= NUM_EPS) {
+        return None;
+    }
+    let sx = if sw > NUM_EPS { tw / sw } else { 1.0 };
+    let sy = if sh > NUM_EPS { th / sh } else { 1.0 };
+    let s = if sw > NUM_EPS && sh > NUM_EPS { sx.min(sy) } else { sx.max(sy) };
+    if !s.is_finite() || s <= NUM_EPS {
+        return None;
+    }
+    let fc = from.center();
+    let tc = to.center();
+    Some(craft_geom::Affine::translate((tc.x, tc.y)) * craft_geom::Affine::scale(s) * craft_geom::Affine::translate((-fc.x, -fc.y)))
+}
+
+fn reassign_descendant_ids(node: &mut Node, d: &mut Document) {
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            let child_mut = std::sync::Arc::make_mut(child);
+            child_mut.id = d.alloc_id();
+            reassign_descendant_ids(child_mut, d);
+        }
+    }
+}
+
+fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], template_id: u64, cmd: &str) -> Result<SearchReplaceResult> {
+    let (template, template_bounds) = {
+        let doc = &s.doc()?.doc;
+        let node = doc.node(NodeId(template_id)).ok_or_else(|| bad(cmd, format!("template object {template_id} not found")))?;
+        if !is_art_node(node) {
+            return Err(bad(cmd, "template object must be an art object"));
+        }
+        let bounds = node.geometric_bounds().ok_or_else(|| bad(cmd, "template object has no bounds"))?;
+        (node.clone(), bounds)
+    };
+    let is_plain_path_template = matches!(template.kind, NodeKind::Path { guide: false, .. });
+
+    let matched = matches.len();
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    super::overprint::edit_counted(s, "Search & Replace", |d: &mut Document| {
+        for info in matches {
+            if info.id.0 == template_id {
+                continue;
+            }
+            let in_compound = d
+                .ancestry(info.id)
+                .into_iter()
+                .flatten()
+                .any(|aid| aid != info.id && d.node(aid).is_some_and(|a| matches!(a.kind, NodeKind::Compound { .. })));
+            if in_compound && !is_plain_path_template {
+                skipped += 1;
+                continue;
+            }
+            let Some(target_bounds) = d.node(info.id).and_then(|n| n.geometric_bounds()) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(xf) = fit_transform(template_bounds, target_bounds) else {
+                skipped += 1;
+                continue;
+            };
+            let mut replacement = template.clone();
+            let mut masks = TransformedMasks::default();
+            transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
+            reassign_descendant_ids(&mut replacement, d);
+            if let Some(target) = d.node_mut(info.id) {
+                replacement.id = target.id;
+                replacement.visible = target.visible;
+                replacement.locked = target.locked;
+                *target = replacement;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    })?;
+    Ok(SearchReplaceResult { matched, updated, skipped })
 }
 
 fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &ReplaceAction, cmd: &str) -> Result<SearchReplaceResult> {
@@ -1368,6 +1483,10 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
         return Ok(SearchReplaceResult { matched, updated: 0, skipped: 0 });
     }
 
+    if let ReplaceAction::Shape(template_id) = *replace {
+        return execute_replace_with_shape(s, &matches, template_id, cmd);
+    }
+
     let ids: Vec<NodeId> = matches.iter().map(|m| m.id).collect();
     let mut updated = 0usize;
     let mut skipped = 0usize;
@@ -1418,16 +1537,23 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`index` must be a non-negative integer"))?),
     };
     if matched == 0 {
+        if index.is_none() {
+            s.select(|_, sel| sel.set([]))?;
+        }
         return Ok(json!({ "matched": 0, "ids": [], "selectedId": Value::Null }));
     }
     if let Some(i) = index {
         let target = ids[(i % matched as u64) as usize];
         s.select(|_, sel| sel.set([target]))?;
-        let bounds = s.doc()?.doc.node(target).and_then(|n| n.geometric_bounds()).map(|r| json!([r.x0, r.y0, r.x1, r.y1]));
+        // Selection protection drops art on a locked artboard, so report the target only if it stayed selected.
+        let selected = s.doc()?.selection.objects.contains(&target);
+        let selected_id = selected.then_some(target.0);
+        let bounds =
+            if selected { s.doc()?.doc.node(target).and_then(|n| n.geometric_bounds()).map(|r| json!([r.x0, r.y0, r.x1, r.y1])) } else { None };
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
-            "selectedId": target.0,
+            "selectedId": selected_id,
             "bounds": bounds,
         }))
     } else {
@@ -2077,5 +2203,178 @@ mod tests {
         assert_eq!(evaluate_query(&s, &q(ConditionOp::Is, PathSubFilter::Length { min: Some(40.0), max: Some(60.0) })).unwrap(), vec![line]);
         assert_eq!(evaluate_query(&s, &q(ConditionOp::Is, PathSubFilter::Length { min: Some(200.0), max: None })).unwrap(), vec![rect]);
         assert_eq!(evaluate_query(&s, &q(ConditionOp::IsNot, PathSubFilter::OpenClosed { closed: true })).unwrap(), vec![line, compound]);
+    }
+
+    #[test]
+    fn shared_color_formats_and_non_finite_rejection() {
+        let (mut s, r1, _r2, t1, _t2) = setup_doc();
+        // Hex string query matches r1 and t1 (#e53935).
+        let out = s
+            .execute(
+                "edit.search",
+                &json!({ "query": { "conditions": [{ "field": "fillColor", "op": "is", "value": { "kind": "color", "color": "#e53935" } }], "joiners": [] } }),
+            )
+            .unwrap();
+        assert_eq!(out["ids"], json!([r1.0, t1.0]));
+
+        // RGB array + untagged CMYK/Gray/Lab objects + null all parse cleanly.
+        for c in [
+            json!([1.0, 0.0, 0.0]),
+            json!({"c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0}),
+            json!({"gray": 0.5}),
+            json!({"l": 50.0, "a": 10.0, "b": -20.0}),
+            Value::Null,
+        ] {
+            s.execute(
+                "edit.findReplace",
+                &json!({
+                    "query": { "conditions": [{ "field": "fillColor", "op": "is", "value": { "kind": "color", "color": c } }], "joiners": [] },
+                    "replace": { "kind": "fillColor", "value": c }
+                }),
+            )
+            .unwrap();
+        }
+
+        // Non-finite color components are rejected in both query and replacement.
+        assert!(
+            s.execute(
+                "edit.search",
+                &json!({ "query": { "conditions": [{ "field": "fillColor", "op": "is", "value": { "kind": "color", "color": { "model": "rgb", "r": 1e300, "g": 0.0, "b": 0.0 } } }], "joiners": [] } })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "edit.findReplace",
+                &json!({
+                    "query": { "conditions": [{ "field": "fillColor", "op": "is", "value": { "kind": "color", "color": "#e53935" } }], "joiners": [] },
+                    "replace": { "kind": "fillColor", "value": { "model": "rgb", "r": 1e300, "g": 0.0, "b": 0.0 } }
+                })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn adjacent_overlapping_and_noop_text_replacements() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let t_adj = NodeId(s.execute("text.create", &json!({"x": 10, "y": 40, "text": "foofoo"})).unwrap()["id"].as_u64().unwrap());
+        let t_ov = NodeId(s.execute("text.create", &json!({"x": 10, "y": 80, "text": "abc"})).unwrap()["id"].as_u64().unwrap());
+        let text_of = |s: &Session, id: NodeId| {
+            let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!() };
+            t.plain_text()
+        };
+
+        let q_foo = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::Text,
+                op: ConditionOp::Contains,
+                value: ConditionValue::Text { pattern: "foo".into(), match_case: false, whole_word: false },
+            }],
+            ..Default::default()
+        };
+        // No-op replacement leaves text unchanged with zero undo steps.
+        let base_undo = s.doc().unwrap().history.undo.len();
+        let noop = execute_search_replace(&mut s, &q_foo, &ReplaceAction::Text("foo".into())).unwrap();
+        assert_eq!(noop, SearchReplaceResult { matched: 1, updated: 0, skipped: 0 });
+        assert_eq!(s.doc().unwrap().history.undo.len(), base_undo);
+        assert_eq!(text_of(&s, t_adj), "foofoo");
+
+        // Adjacent hits stay separate: foofoo -> XX.
+        execute_search_replace(&mut s, &q_foo, &ReplaceAction::Text("X".into())).unwrap();
+        assert_eq!(text_of(&s, t_adj), "XX");
+
+        // Overlapping OR hits still merge: "ab" OR "bc" in "abc" -> "X".
+        let q_ov = SearchQuery {
+            conditions: vec![
+                SearchCondition {
+                    field: ConditionField::Text,
+                    op: ConditionOp::Contains,
+                    value: ConditionValue::Text { pattern: "ab".into(), match_case: false, whole_word: false },
+                },
+                SearchCondition {
+                    field: ConditionField::Text,
+                    op: ConditionOp::Contains,
+                    value: ConditionValue::Text { pattern: "bc".into(), match_case: false, whole_word: false },
+                },
+            ],
+            joiners: vec![LogicOp::Or],
+            ..Default::default()
+        };
+        execute_search_replace(&mut s, &q_ov, &ReplaceAction::Text("X".into())).unwrap();
+        assert_eq!(text_of(&s, t_ov), "X");
+    }
+
+    #[test]
+    fn select_all_clears_on_no_match_and_locked_artboard_reports_null() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let r = NodeId(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &json!({"ids": [r.0], "name": "Keep"})).unwrap();
+        s.select(|_, sel| sel.set([r])).unwrap();
+
+        let no_match = json!({
+            "conditions": [{ "field": "name", "op": "equals", "value": { "kind": "name", "value": "Missing" } }],
+            "joiners": []
+        });
+        let out = s.execute("edit.searchSelect", &json!({ "query": no_match })).unwrap();
+        assert_eq!(out["matched"], json!(0));
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "Select All with 0 matches must clear selection");
+
+        // Lock artboard 0, then query with includeLockedHidden + index.
+        s.execute("artboard.setProps", &json!({ "index": 0, "locked": true })).unwrap();
+        let locked_q = json!({
+            "conditions": [{ "field": "name", "op": "equals", "value": { "kind": "name", "value": "Keep" } }],
+            "joiners": [],
+            "includeLockedHidden": true
+        });
+        let locked_out = s.execute("edit.searchSelect", &json!({ "query": locked_q, "index": 0 })).unwrap();
+        assert_eq!(locked_out["matched"], json!(1));
+        assert_eq!(locked_out["selectedId"], Value::Null);
+        assert_eq!(locked_out["bounds"], Value::Null);
+    }
+
+    #[test]
+    fn replace_with_template_shape_fits_bounds_skips_self_and_undoes() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let r1 = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let r2 = NodeId(s.execute("shape.rectangle", &json!({"x": 120, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let template = NodeId(s.execute("shape.ellipse", &json!({"x": 10, "y": 120, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [r1.0, r2.0], "color": "#ff0000"})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [template.0], "color": "#0000ff"})).unwrap();
+
+        let base_undo = s.doc().unwrap().history.undo.len();
+        let q = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(Color::from_hex("#ff0000").unwrap()), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        let res = execute_search_replace(&mut s, &q, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(res, SearchReplaceResult { matched: 2, updated: 2, skipped: 0 });
+        assert_eq!(s.doc().unwrap().history.undo.len(), base_undo + 1);
+        let b1 = s.doc().unwrap().doc.node(r1).unwrap().geometric_bounds().unwrap();
+        assert!((b1.center().x - 50.0).abs() < 1e-3 && (b1.center().y - 30.0).abs() < 1e-3);
+        assert_eq!(s.doc().unwrap().doc.node(r1).unwrap().appearance.fill_paint().color(), Color::from_hex("#0000ff"));
+
+        // Self-match skips replacing the template object with itself.
+        let q_self = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(Color::from_hex("#0000ff").unwrap()), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        let self_res = execute_search_replace(&mut s, &q_self, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(self_res.updated, 2, "only r1 and r2 replaced, template itself skipped");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(r1).unwrap().appearance.fill_paint().color(), Color::from_hex("#ff0000"));
     }
 }

@@ -28710,13 +28710,16 @@ nothing changes, no undo step is recorded. An empty `find` is an error in all th
 
 For multi-condition searches across text and vector art (backing the Advanced Search & Replace panel), use
 `edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; selects all matches or `index % matched`), or
-the structured form `edit.findReplace {query, replace?}` (one undo step, returning `{matched, updated, skipped}`;
-`query` cannot be combined with the legacy parameters above). `query` is
+the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
+recorded when `replace` is omitted, set to `{"kind": "none"}`, or when nothing changes; otherwise all changes commit in
+one undo step; `query` cannot be combined with the legacy parameters above). `query` is
 `{scope?: {kind: "document"|"selection"} | {kind: "artboard", index}, conditions: [{field, op, value}], joiners?: ["and"|"or"], includeLockedHidden?: bool, roots?: [id]}`
 with 1 to 5 conditions and `joiners.len() == conditions.len() - 1` (`and` binds tighter than `or`). `value` is
-`{kind: "text", pattern, matchCase?, wholeWord?}`, `{kind: "color", color: color|null, tolerance?}`, or
+`{kind: "text", pattern, matchCase?, wholeWord?}`, `{kind: "color", color: color|null, tolerance?}` (accepting hex
+strings, RGB arrays, untagged color objects, tagged panel colors, or `null`), or
 `{kind: "number"|"font"|"name"|"objectType"|"path", value}`. `replace` is `{kind: "none"}` or
-`{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name", value}`.
+`{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}` (`shape`
+takes a template node id and fits a copy into each matched object's bounds).
 
 ```json
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true}}}
