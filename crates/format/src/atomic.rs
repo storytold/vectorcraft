@@ -130,18 +130,54 @@ pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result
     write_atomic_with_check(path, fill, || Ok(()))
 }
 
-/// Runs `before_replace` just before renaming the staged file or writing the destination in place.
-/// A refusal leaves the destination alone and removes the staging file and any backup.
-pub fn write_atomic_with_check(
-    path: &Path,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-    before_replace: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
+/// What a caller of [`write_atomic_with_check`] does as the file is put in place. A closure is its
+/// [`Self::check`].
+pub trait Replacing {
+    /// Runs just before the staged file is renamed or the destination is written in place.
+    fn check(&self) -> io::Result<()>;
+
+    /// Runs once the content is copied into the destination itself, open as `destination`, because the
+    /// folder refused the staged file or its rename.
+    fn copied(&self, _destination: &File) {}
+}
+
+impl<F: Fn() -> io::Result<()>> Replacing for F {
+    fn check(&self) -> io::Result<()> {
+        self()
+    }
+}
+
+/// Runs the check of `before_replace` just before renaming the staged file or writing the destination
+/// in place. A refusal leaves the destination alone and removes the staging file and any backup.
+pub fn write_atomic_with_check(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, before_replace: impl Replacing) -> io::Result<()> {
     // Replacing a file: its staging copy starts owner-only, so a private document is never readable
     // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
     let replacing = path.exists();
     let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, || Ok(()), before_replace, |tmp, target| std::fs::rename(tmp, target))
+    write_atomic_staged(path, fill, create, || Ok(()), before_replace, rename_over)
+}
+
+#[cfg(feature = "test-access")]
+thread_local! {
+    static REFUSE_NEXT_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the folder refuse the next rename over a file on this thread, so the content is copied into it.
+#[cfg(feature = "test-access")]
+pub fn refuse_next_rename() {
+    REFUSE_NEXT_RENAME.set(true);
+}
+
+/// Whether [`refuse_next_rename`] asked to refuse this rename.
+fn rename_refused_once() -> bool {
+    #[cfg(feature = "test-access")]
+    return REFUSE_NEXT_RENAME.replace(false);
+    #[cfg(not(feature = "test-access"))]
+    false
+}
+
+fn rename_over(tmp: &Path, target: &Path) -> io::Result<()> {
+    if rename_refused_once() { Err(io::ErrorKind::PermissionDenied.into()) } else { std::fs::rename(tmp, target) }
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -176,7 +212,7 @@ pub fn write_atomic_checked_with(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
-    before_replace: impl Fn() -> io::Result<()>,
+    before_replace: impl Replacing,
 ) -> io::Result<()> {
     write_checked_in(path, fill, allowed, before_replace, false)
 }
@@ -193,7 +229,7 @@ fn write_checked_in(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
-    before_replace: impl Fn() -> io::Result<()>,
+    before_replace: impl Replacing,
     exclusive: bool,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
@@ -344,11 +380,15 @@ fn write_checked_in(
                 let _ = keep_permissions_at(&dir, &name, &old, &f);
             }
             drop(f);
-            if let Err(e) = still_allowed().and_then(|()| before_replace()) {
+            if let Err(e) = still_allowed().and_then(|()| before_replace.check()) {
                 remove_tmp();
                 return Err(e);
             }
-            let renamed = if rename_refused() { Err(rustix::io::Errno::ACCESS) } else { rustix::fs::renameat(&dir, &tmp_name, &dir, &name) };
+            let renamed = if rename_refused() || rename_refused_once() {
+                Err(rustix::io::Errno::ACCESS)
+            } else {
+                rustix::fs::renameat(&dir, &tmp_name, &dir, &name)
+            };
             let Err(refused) = renamed else { return synced() };
             // The file as it was is copied beside the temporary file, through the open folder, or
             // to the system's folder where the open folder takes no new file.
@@ -480,12 +520,12 @@ pub fn write_atomic_checked_with(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
-    before_replace: impl Fn() -> io::Result<()>,
+    before_replace: impl Replacing,
 ) -> io::Result<()> {
     allowed(path)?;
     let replacing = path.exists();
     let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, || allowed(path), before_replace, |tmp, target| std::fs::rename(tmp, target))
+    write_atomic_staged(path, fill, create, || allowed(path), before_replace, rename_over)
 }
 
 /// Exclusive creation checked before staging and again before placement. Off Unix these checks
@@ -642,7 +682,7 @@ fn write_atomic_staged(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
     check: impl Fn() -> io::Result<()>,
-    before_replace: impl Fn() -> io::Result<()>,
+    before_replace: impl Replacing,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let resolved = resolve_link(path)?;
@@ -673,7 +713,7 @@ fn write_atomic_staged(
             // Best effort: a volume without Unix permissions (SMB, FAT) refuses them, and has none
             // to keep.
             let _ = keep_permissions(target, &tmp);
-            if let Err(e) = before_replace() {
+            if let Err(e) = before_replace.check() {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
             }
@@ -692,13 +732,7 @@ fn write_atomic_staged(
 /// error says where they are. Both stay too when `target` can't be emptied for the copy, which leaves
 /// it as it was ([`overwrite_cut_short`] is `false` then). `check` runs again right before `target` is
 /// overwritten.
-fn write_over(
-    tmp: &Path,
-    target: &Path,
-    refused: io::Error,
-    check: &dyn Fn() -> io::Result<()>,
-    before_replace: &dyn Fn() -> io::Result<()>,
-) -> io::Result<()> {
+fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>, before_replace: &dyn Replacing) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
         tmp: &|| tmp.to_path_buf(),
@@ -755,7 +789,7 @@ struct Over<'a> {
 }
 
 /// [`write_over`] through `over`.
-fn write_over_in(over: &Over<'_>, refused: io::Error, before_replace: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+fn write_over_in(over: &Over<'_>, refused: io::Error, before_replace: &dyn Replacing) -> io::Result<()> {
     // A missing target is created only after the final check.
     if let Err(e) = (over.still_allowed)() {
         (over.remove_tmp)();
@@ -798,7 +832,7 @@ fn write_over_in(over: &Over<'_>, refused: io::Error, before_replace: &dyn Fn() 
         );
         return Err(io::Error::new(refused.kind(), RecoveryError(why)));
     }
-    if let Err(e) = (over.still_allowed)().and_then(|()| before_replace()) {
+    if let Err(e) = (over.still_allowed)().and_then(|()| before_replace.check()) {
         // Nothing was overwritten: neither copy is needed.
         drop((from, to));
         (over.remove_tmp)();
@@ -827,6 +861,9 @@ fn write_over_in(over: &Over<'_>, refused: io::Error, before_replace: &dyn Fn() 
     // created is there now, so it never counts as unchanged.
     let unchanged = emptied.is_err() && len.is_some() && file_len(&to) == len;
     let copied = emptied.and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
+    if copied.is_ok() {
+        before_replace.copied(&to);
+    }
     drop((from, to));
     let Err(e) = copied else {
         // Best effort: the file is saved, so the copies are no longer needed.
@@ -1914,6 +1951,42 @@ mod tests {
         assert!(e.to_string().contains("the folder changed while it was opened"), "{e}");
         assert!(!read_only_location(&e), "{e:?}");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A caller learns of the destination itself when the content is copied into it, and not after a rename.
+    #[test]
+    fn a_copy_into_the_destination_gives_that_file_to_the_caller() {
+        struct Notes<'a>(&'a std::cell::RefCell<Vec<std::fs::Metadata>>);
+
+        impl Replacing for Notes<'_> {
+            fn check(&self) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn copied(&self, destination: &File) {
+                self.0.borrow_mut().push(destination.metadata().unwrap());
+            }
+        }
+
+        let d = vectorcraft_testkit::TempDir::new("atomic-copied");
+        let path = d.join("doc.txt");
+        std::fs::write(&path, b"original").unwrap();
+        for copies in [false, true] {
+            if copies {
+                refuse_next_rename();
+            }
+            let noted = std::cell::RefCell::default();
+            write_atomic_with_check(&path, |f| f.write_all(b"ours"), Notes(&noted)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+            let noted = noted.into_inner();
+            assert_eq!(noted.iter().map(std::fs::Metadata::len).collect::<Vec<_>>(), if copies { vec![4] } else { vec![] });
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let there = std::fs::metadata(&path).unwrap().ino();
+                assert_eq!(noted.first().map(MetadataExt::ino), copies.then_some(there));
+            }
+        }
     }
 
     #[cfg(unix)]

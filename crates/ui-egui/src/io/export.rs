@@ -10,7 +10,7 @@ use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::own_file::{OwnTarget, for_export, wait_for_own_write};
+use super::own_file::{OwnTarget, before_write_at_once, export_may_replace, for_export, wait_for_own_write};
 use super::save::{
     FreeNames, Losing, ReplaceAsk, ReplaceRules, WriteContext, ask_before_losing_with, check_source_overwrite, checks_replaced, claim_names,
     digesting_fill, export_path, is_web, loss_allowed, made_file_path, note_picked, notes_of, remember_active_artboard, replacement_window,
@@ -215,6 +215,27 @@ struct Export {
     made_at: WriteSnapshot,
 }
 
+/// Whether an export of `doc` with `params` can write a file for each of several artboards instead of the
+/// one at its path. The options are flat or nested in `svg`.
+fn names_artboard_files(doc: &vectorcraft_doc::Document, params: &Value) -> bool {
+    let several = |p: &Value| p["useArtboards"] == true || p["range"].is_string() || p["artboards"].as_array().is_some_and(|boards| boards.len() > 1);
+    doc.artboards.len() > 1 && (several(params) || several(&params["svg"]))
+}
+
+/// The own file of document `uid` for an export to `path`. An error when `path` is that file and must not be
+/// replaced, unless the export writes `several` files: those are named once they are encoded, and
+/// checked then. Also whether the export can write that file.
+fn own_file_of(app: &mut VectorcraftApp, uid: u64, path: &str, several: bool) -> Result<(OwnTarget, bool), String> {
+    // A Background Export is written behind the saves before it.
+    if app.session.prefs.background_export && app.ui.recording.is_none() && background::has_worker(app) {
+        wait_for_own_write(app, uid);
+    } else {
+        before_write_at_once(app, uid, path, several);
+    }
+    let own_file = if several { OwnTarget::capture(app, uid, false) } else { OwnTarget::of(app, uid, path, false)? };
+    Ok((own_file, export_may_replace(app, uid, path, several)))
+}
+
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
@@ -233,8 +254,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         made_at,
         document_fonts,
     } = export;
-    wait_for_own_write(app, uid);
-    let own_file = OwnTarget::of(app, uid, &path, false)?;
+    let (own_file, over_own) = own_file_of(app, uid, &path, names_artboard_files(&doc, expanded.as_ref().unwrap_or(&params)))?;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -360,7 +380,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                             with_trim_inner_lobes(trim_inner_lobes, || {
                                 fileio::write_native_with(
                                     &path,
-                                    &mut |p, fill| stream(p, &mut digesting_fill(fill, &mut hash)).map_err(writer_error),
+                                    &mut |p, fill| own_file.replacing(p, || stream(p, &mut digesting_fill(fill, &mut hash))).map_err(writer_error),
                                     &doc,
                                     f,
                                     &params,
@@ -379,7 +399,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     // Staged for the question's OK, which writes the document as this export has it.
                     let mut batch = OutputBatch::streaming(stream);
-                    batch.own_file = own_file.clone();
+                    batch.own_file = own_file.clone().answered();
                     let enc = checking_type_edges(type_edges, || {
                         with_trim_inner_lobes(trim_inner_lobes, || {
                             batch.push_with(&path, |w| {
@@ -405,6 +425,11 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             // The document portal keeps only the answered file: refused before the replace question.
             fileio::portal_grants_only(&path, named.iter().map(|(p, _)| p.as_str())).map_err(|e| e.to_string())?;
             let replaced: Vec<&String> = named.iter().map(|(p, _)| p).filter(|p| asks.asks(exists.as_ref(), &path, &allowed, p)).collect();
+            // Before the first file is written, so that a refusal leaves no part of the export. The answer about
+            // a file that is asked about decides on it.
+            for (p, _) in named.iter().filter(|(p, _)| !replaced.contains(&p)) {
+                own_file.check(p).map_err(|e| e.to_string())?;
+            }
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
@@ -423,7 +448,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     own_file.check(p).map_err(|e| e.to_string())?;
                     // The writer only creates a name that was free, so it finds one created since that check.
-                    let (done, late_there) = fileio::asking_if_taken(|| write(p, bytes));
+                    let (done, late_there) = own_file.replacing(p, || fileio::asking_if_taken(|| write(p, bytes)));
                     if late_there && done.is_err() {
                         late = Some((at, p));
                         break;
@@ -440,7 +465,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 out["files"] = json!(files);
             }
             if let Some((at, p)) = late {
-                let mut batch = OutputBatch { written: at, own_file, ..OutputBatch::default() };
+                let mut batch = OutputBatch { written: at, own_file: own_file.answered(), ..OutputBatch::default() };
                 for (p, bytes) in &named {
                     batch.push(p, bytes)?;
                 }
@@ -564,6 +589,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         };
         asking.ask_noting(app, &replaces, note, Box::new(resume))
     })?;
+    if over_own && r["background"] == true {
+        app.background.note_over_own(uid);
+    }
     if r.get("path").is_none() {
         r["path"] = json!(target);
     }
@@ -817,9 +845,9 @@ impl Output {
         may_replace()?;
         match self {
             Self::Bytes(bytes) => {
-                write_reporting(app, path, bytes)?;
-                own.written(path, || Some(content_digest(bytes)));
-                Ok(None)
+                let written = own.replacing(path, || write_reporting(app, path, bytes));
+                own.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+                written.map(|()| None)
             }
             #[cfg(not(target_arch = "wasm32"))]
             Self::Selection(selection, stream) => {
@@ -836,13 +864,16 @@ impl Output {
                     checking_type_edges(type_edges, || {
                         selection.write_with(
                             path,
-                            &mut |p, fill| stream(p, &mut digesting_fill(fill, &mut hash)).inspect_err(|e| note(e)).map_err(writer_error),
+                            &mut |p, fill| {
+                                own.replacing(p, || stream(p, &mut digesting_fill(fill, &mut hash))).inspect_err(|e| note(e)).map_err(writer_error)
+                            },
                             &check,
                         )
                     })
                 })
                 .map_err(|msg| EngineError::Internal { cmd: "document.exportSelection".into(), msg }.to_string())
                 .and_then(|written| written.map_err(|e| e.to_string()));
+                own.written_after(path, written.is_ok(), || hash.map(|hash| hash.finalize().into()));
                 if let Err(e) = &written {
                     if failed.borrow().as_ref() == Some(e) {
                         report_write_error(app, false, path, e);
@@ -853,7 +884,6 @@ impl Output {
                         *self = Self::Native(file, stream.clone(), Some(reply));
                     }
                 } else {
-                    own.written(path, || hash.map(|hash| hash.finalize().into()));
                     fileio::settle_new(path);
                 }
                 written.map(Some)
@@ -879,11 +909,11 @@ impl Output {
                     check()
                 };
                 let mut hash = None;
-                let written = stream(path, &mut digesting_fill(&mut fill, &mut hash));
+                let written = own.replacing(path, || stream(path, &mut digesting_fill(&mut fill, &mut hash)));
+                own.written_after(path, written.is_ok(), || hash.map(|hash| hash.finalize().into()));
                 refusal
                     .map_or_else(|| written.map_err(|e| writer_error(e).to_string()), Err)
                     .inspect_err(|e| report_write_error(app, false, path, e))?;
-                own.written(path, || hash.map(|hash| hash.finalize().into()));
                 fileio::settle_new(path);
                 Ok(reply.clone())
             }
@@ -1038,8 +1068,11 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
             }
             let step = written_step(app, recorded.as_ref(), path)?;
             let own = for_export(app, asked_in.map(|(uid, _)| uid), path)?;
-            let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, path, &bytes))?;
-            own.written(path, || Some(content_digest(&bytes)));
+            let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || {
+                let written = own.replacing(path, || write_reporting(app, path, &bytes));
+                own.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
+                written
+            })?;
             Ok((step, written))
         };
         write_asking_for_source(app, path, source, write, move |app, path, (step, written)| {

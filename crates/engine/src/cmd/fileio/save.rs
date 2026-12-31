@@ -2184,7 +2184,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
-    st.own_file.set(OwnFile::read(&path, stamp).or_else(|| OwnFile::now(&path)));
+    st.own_file.note_read(OwnFile::read(&path, stamp).or_else(|| OwnFile::now(&path)));
     st.svg_open_sizing = svg_open_sizing;
     st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;

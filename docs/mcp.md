@@ -35603,6 +35603,9 @@ state; multi-file saves may already have written other output files.
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The file is
 left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
+modification time or, on macOS and Linux, the file itself differs. Export for Screens and font exports do not make
+this check.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

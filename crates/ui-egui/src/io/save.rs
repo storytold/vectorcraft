@@ -311,6 +311,9 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The documents' own files that an OK of that question allowed to replace, as they were then
+    /// ([`super::own_file::note_approved`]). They count only while [`Self::replace_files_ok`] names the file.
+    pub(super) approved_own: Vec<fileio::OwnFile>,
     /// Those of them that a save wrote before it stopped to ask, with their versions then: until it
     /// writes them again, a later question's OK allows them only while they are unchanged.
     finished_before: Vec<(String, Version)>,
@@ -363,6 +366,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            approved_own: Vec::new(),
             finished_before: Vec::new(),
             free_names: fileio::NewNames::default(),
             replace_unanswered: Vec::new(),
@@ -3757,6 +3761,7 @@ fn write_claimed(
         Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
         None => OwnTarget::default(),
     };
+    let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3909,7 +3914,7 @@ fn write_claimed(
                 return Err(EngineError::Cancelled);
             }
             own_file.check(p)?;
-            let (written, taken) = fileio::asking_if_taken(write);
+            let (written, taken) = own_file.replacing(p, || fileio::asking_if_taken(write));
             if taken && written.is_err() {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
@@ -4115,6 +4120,9 @@ fn write_claimed(
         let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
         if r["background"] == true {
             app.background.note_save(source, flow);
+            if over_own {
+                app.background.note_over_own(uid);
+            }
         }
         Ok(r)
     };
