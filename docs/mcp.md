@@ -30898,9 +30898,10 @@ where the first line starts, whatever the left indent. An indent that would go p
 The call fails and changes nothing when it gives `leftIndentPosition` with `leftIndent` or `firstLineIndent`,
 `firstLinePosition` with `firstLineIndent` or with `moveFirstLine: true`, or `moveFirstLine: true` without
 `leftIndentPosition`. The Tabs panel's indent markers use these positions when the paragraphs they move have indents or
-list levels of their own, inside a `command.batch` that names the undo step after the marker. A recorded action
-therefore puts the marker at the same place in the paragraphs that are selected when it plays. An action recorded
-earlier with `paragraphIndents` still changes the paragraphs it names.
+list levels of their own: a drag sends them inside a `command.batch` that names the undo step after the marker, and the
+X field previews `text.setFormat` itself. A recorded action therefore puts the marker at the same place in the
+paragraphs that are selected when it plays. An action recorded earlier with `paragraphIndents` still changes the
+paragraphs it names.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"ids":[12],"firstLinePosition":36}}}

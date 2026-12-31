@@ -629,21 +629,26 @@ fn indents_of(app: &VectorcraftApp, id: u64) -> Vec<(f64, f64)> {
 /// the paragraph with the Type tool's caret when the action plays there.
 #[test]
 fn an_action_plays_a_marker_position_from_the_x_field_at_the_caret() {
-    let (mut app, a, b) = mixed_indents_app();
-    app.run("select.set", json!({"ids": [a]})).unwrap();
-    let began = indents_of(&app, a);
-    app.ui.tabs_panel.marker = Some(RulerItem::FirstLine);
-    let start = app.session.journal.len();
-    type_position(&mut app, 70.0);
-    assert_eq!(indents_of(&app, a), [(10.0, 60.0), (10.0, 42.0)]);
-    let steps = app.session.journal_for_action(start);
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    app.run("edit.undo", json!({})).unwrap();
-    app.run("select.set", json!({"ids": [b]})).unwrap();
-    app.select_tool("type");
-    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 7, "caret": 7}));
-    app.session.replay(&steps[0].0, &steps[0].1).unwrap();
-    assert_eq!((indents_of(&app, a), indents_of(&app, b)), (began, vec![(0.0, 0.0), (40.0, 30.0), (5.0, 0.0)]));
+    for (marker, position, typed, played) in [
+        (RulerItem::FirstLine, 70.0, [(10.0, 60.0), (10.0, 42.0)], (40.0, 30.0)),
+        (RulerItem::Hanging, 60.0, [(60.0, -44.0), (42.0, -26.0)], (60.0, -28.0)),
+    ] {
+        let (mut app, a, b) = mixed_indents_app();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let began = indents_of(&app, a);
+        app.ui.tabs_panel.marker = Some(marker);
+        let start = app.session.journal.len();
+        type_position(&mut app, position);
+        assert_eq!(indents_of(&app, a), typed);
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 7, "caret": 7}));
+        app.session.replay(&steps[0].0, &steps[0].1).unwrap();
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (began, vec![(0.0, 0.0), played, (5.0, 0.0)]));
+    }
 }
 
 /// A marker drag over paragraphs of different list levels, recorded in an action, puts the marker at the same place on
