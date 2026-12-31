@@ -774,6 +774,29 @@ fn copies_of_one_stroke_with_an_arrowhead_each_have_it() {
     let outline = Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true };
     assert!(!has_transform_art(&arrow_with_own_effects(false, vec![outline, copying(40.0, 3)])), "a stroke's outline has no end");
     assert!(!has_transform_art(&arrow_with_own_effects(false, vec![copying(40.0, 3), offset()])), "one outline of all the copies");
+    for id in ["stylize.scribble", "convertToShape.ellipse", crate::addons::path::CLOSE] {
+        let closing = Effect { id: id.into(), params: json!({}), visible: true };
+        assert!(!has_transform_art(&arrow_with_own_effects(false, vec![closing, copying(40.0, 3)])), "{id} leaves no end");
+    }
+}
+
+/// Where an effect cuts a closed path open, each copy has the stroke's arrowhead: with both effects on the
+/// stroke, both on the object, and the object's cut under the stroke's copies.
+#[test]
+fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
+    let split = || Effect { id: crate::addons::path::SPLIT.into(), params: json!({}), visible: true };
+    let copying = || transform(json!({"moveV": 40, "copies": 3}));
+    for (of_object, of_stroke) in [(vec![], vec![split(), copying()]), (vec![split(), copying()], vec![]), (vec![split()], vec![copying()])] {
+        let mut n = arrow_with_own_effects(true, of_stroke);
+        n.appearance.effects = of_object;
+        assert_eq!(heads_of(&reshape(None, &n, None).expect("each copy an object")), [1, 1, 1, 1], "{:?}", n.appearance.effects);
+    }
+    // Cut after they are made, the copies are one path.
+    let mut n = arrow_with_own_effects(true, vec![]);
+    n.appearance.effects = vec![copying(), split()];
+    assert!(!has_transform_art(&n));
+    assert!(crate::makes_separate_copies(&[split(), copying()], &n));
+    assert!(!crate::makes_separate_copies(&[copying(), split()], &n));
 }
 
 /// The raster effects of a stroke whose copies are objects only for their arrowheads paint once around all
@@ -829,7 +852,8 @@ fn raster_effects_of_copies_with_arrowheads_blend_and_blur_as_listed() {
     let blur = effect("blur.gaussian", json!({"radius": 4}));
     let n = arrow_with_own_effects(false, vec![once(40.0, false), once(200.0, true), blur]);
     let art = reshape(None, &n, None).expect("each copy an object");
-    let blurs: Vec<usize> = leaves(&art).iter().map(|c| c.appearance.stroke().map_or(0, |s| s.effects.len())).collect();
+    // The fill of no paint has a path of its own, below the copies of the stroke.
+    let blurs: Vec<usize> = stroked_leaves(&art).iter().map(|c| c.appearance.stroke().unwrap().effects.len()).collect();
     assert_eq!(blurs, [1, 1, 1, 1]);
 }
 

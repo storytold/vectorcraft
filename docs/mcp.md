@@ -16953,7 +16953,8 @@ is the stroke weight scaled by `arrowScale`, at least 0.25 pt. `LineArrow` has t
 line's weight at 100 % for lines of 0.25 pt or more) at right angles and spreads twice as wide. `NotchedArrow` is
 slender (2.4 weights across at its barbs), its sides bend in halfway back, and it has a V-shaped notch in its back.
 When a Transform effect of the object or of the stroke makes copies, each copy has the stroke's arrowheads, unless a
-later Offset Path effect of the stroke makes one outline of the copies (VectorCraft's own rule).
+later Offset Path effect of the stroke makes one outline of the copies (VectorCraft's own rule). Such copies are
+separate objects: where they overlap, a partly transparent or blended stroke paints once for each copy.
 
 Custom arrowheads come from the arrowheads file, `Arrowheads.vectorcraft` next to the preferences (none on the web or
 in runs with `VECTORCRAFT_NO_PREFS`). `stroke.arrowheads.edit` (Stroke panel menu › Edit Arrowheads…) opens it, and

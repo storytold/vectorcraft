@@ -68,12 +68,14 @@ pub fn has_gradient_copies(n: &Node) -> bool {
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies and fills and
 /// strokes that paint the copies differently as one path than as separate objects
-/// ([`paints_copies_apart`])? Such an object is drawn through its art ([`outline_art`]), each copy
-/// an object of its own below the one before ([`copy_leaf`]), as Expand Appearance makes it
-/// (#5920, #6316).
+/// ([`paints_copies_apart`], [`opened_before_copies`])? Such an object is drawn through its art
+/// ([`outline_art`]), each copy an object of its own below the one before ([`copy_leaf`]), as Expand
+/// Appearance makes it (#5920, #6316).
 pub(crate) fn has_layered_copies(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
     has_transform_copies(n)
-        && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(&n.appearance.effects)))
+        && (opened_before_copies(effects, n)
+            || leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects))))
 }
 
 /// Does a visible Transform effect in `effects` that makes copies have an explicit `stackOrder`? Then each
@@ -141,7 +143,9 @@ pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
         |e: &Effect| geometry_makes_copies(std::slice::from_ref(e)) && crate::distort::TransformOptions::of(&e.params).reach_appearance();
     geometry_makes_copies(effects)
         && (effects.iter().any(changes_paint)
-            || leaf_geometry(leaf).is_some_and(|(path, rule)| !path.is_empty() && needs_separate_copies(leaf, &path, rule, splits_brushes(effects))))
+            || leaf_geometry(leaf).is_some_and(|(path, rule)| {
+                !path.is_empty() && (opened_before_copies(effects, leaf) || needs_separate_copies(leaf, &path, rule, splits_brushes(effects)))
+            }))
 }
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
@@ -222,24 +226,41 @@ fn copies_apart(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
 }
 
 /// A Transform at `at` makes separate copies for a stroke's arrowheads unless a later Offset Path
-/// joins them, and only if a visible Scribble or live-effect plug-in precedes it after any Outline
-/// Stroke that closes the path, or the leaf itself takes arrowheads and no such Outline Stroke precedes it.
+/// joins them, and only if the path it copies can have ends. The stroke's effects before it decide that
+/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects.
 fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
     let AppearanceItem::Stroke(s) = item else { return false };
     if !has_arrowheads(s) || !s.effects.get(at).is_some_and(|e| geometry_makes_copies(std::slice::from_ref(e))) {
         return false;
     }
-    let opens = |e: &Effect| e.visible && (e.id == "stylize.scribble" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some());
-    let before = &s.effects[..at];
-    !crate::offset::offsets(s.effects.iter().skip(at + 1))
-        && match before.iter().rposition(|e| {
-            e.visible
-                && e.id == "path.outlineStroke"
-                && merged_params(&e.id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0
-        }) {
-            Some(outline) => before[outline + 1..].iter().any(opens),
-            None => before.iter().any(opens) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s)),
+    let leaf_ends =
+        || path_ends_after(&leaf.appearance.effects, s) == Some(true) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
+    !crate::offset::offsets(s.effects.iter().skip(at + 1)) && path_ends_after(&s.effects[..at], s).unwrap_or_else(leaf_ends)
+}
+
+/// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
+/// effect that can open a closed path (Dashes to Geometry, Split at Anchors, a live-effect plug-in),
+/// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Scribble, Convert
+/// to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
+fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
+    use crate::addons::path::{CLOSE, DASHES, SPLIT};
+    effects.iter().rev().filter(|e| e.visible).find_map(|e| {
+        let id = e.id.as_str();
+        if matches!(id, DASHES | SPLIT) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
+            return Some(true);
         }
+        let outlines = || merged_params(id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0;
+        let closes = matches!(id, "stylize.scribble" | CLOSE) || id.starts_with("convertToShape.") || (id == "path.outlineStroke" && outlines());
+        closes.then_some(false)
+    })
+}
+
+/// Does an effect in `effects` before one that makes copies open the path of `leaf` for the arrowheads of a
+/// stroke that draws ([`path_ends_after`])?
+fn opened_before_copies(effects: &[Effect], leaf: &Node) -> bool {
+    let Some(at) = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e))) else { return false };
+    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&effects[..at], s) == Some(true);
+    leaf.appearance.items.iter().any(|i| crate::draws(i) && matches!(i, AppearanceItem::Stroke(s) if opened(s)))
 }
 
 /// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?
