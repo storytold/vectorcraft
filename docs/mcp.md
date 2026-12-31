@@ -6422,9 +6422,9 @@ environment variable, and it reads each file once. An include's `status` is `che
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
 at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16, looks up at most 1,024
-paths for them, works through at most 64 MiB of names and folders to find them (for each path it tries, the folder
-of the file that holds the `#include` line, the `#includepath` folder and the name, also when it does not follow
-that folder), and looks in the first 64 folders an `#includepath` line names, not counting
+paths for them, works through at most 64 MiB of names and folders to find them (for each path it tries, one byte
+plus the lengths of the folder of the file that holds the `#include` line, the `#includepath` folder and the name,
+also when it does not follow that folder), and looks in the first 64 folders an `#includepath` line names, not counting
 empty names and names longer than 4,096 bytes. If the line names more than 64 such folders and the check finds the file in none of the folders it searches, the status is `limit`. A name the check
 does not follow stays `notFollowed`, and so does an include with a path the check may not read when a limit then
 ends its search. A run also looks in the later folders. The check keeps 1,000 entries in each

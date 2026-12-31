@@ -4008,6 +4008,7 @@ fn a_refused_include_is_not_followed_when_a_limit_ends_its_search() {
     want.resize(200, IncludeStatus::Limit);
     assert_eq!(statuses, want);
     assert_eq!(loader.0, 131);
+    assert_eq!(r.includes_limited, 70);
     // The limit on the paths looked up ends a search the same way.
     let mut loader = Refusing(0);
     let two = "#includepath 'lib'\n#include 'a.jsxinc'\n#include 'b.jsxinc'\n";
@@ -4042,8 +4043,12 @@ fn an_include_past_a_limit_is_reported_when_the_list_is_full() {
     assert_eq!(limited(script, &two), (checked.clone(), true, 0), "every file was read");
     assert_eq!(limited(script, &Limits { include_depth: 1, ..two.clone() }), (checked.clone(), true, 2));
     // A file's lines past the most entries are not followed.
+    let unfollowed = format!("{script}#include ''\n#include '/outside.jsxinc'\n");
+    assert_eq!(limited(&unfollowed, &two), (checked.clone(), true, 0));
     let three = format!("{script}#include 'c.jsxinc'\n");
     assert_eq!(limited(&three, &two), (checked, true, 1));
+    let one = Limits { entries: 1, ..Limits::default() };
+    assert_eq!(limited("#include 'b.jsxinc'\n", &one), (vec![IncludeStatus::Checked], true, 1));
     let r = check("main.jsx", three.as_bytes(), None, &two);
     assert_eq!((r.truncated, r.includes_limited), (true, 0), "no included file was to be read");
     // An include the report lists counts too.

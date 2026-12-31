@@ -759,11 +759,15 @@ fn the_warning_counts_the_includes_it_does_not_list() {
     let limit = script_check::status_label("limit").unwrap();
     assert!(!texts.iter().any(|t| t == limit), "{texts:?}");
     cancel(&mut app, KIND);
-    // One listed include and one not listed are files too large to read: the warning says so of the
-    // second too.
-    for name in [&names[0], &names[script_run::SHOWN_INCLUDES]] {
-        std::fs::File::create(dir.join(name)).unwrap().set_len((8 << 20) + 1).unwrap();
-    }
+    // A limit on a listed include needs no separate warning.
+    std::fs::File::create(dir.join(&names[0])).unwrap().set_len((8 << 20) + 1).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(1));
+    let texts = dialog_texts(&mut app);
+    assert!(!texts.iter().any(|t| t == limit), "{texts:?}");
+    cancel(&mut app, KIND);
+    // The warning also says when an unlisted include is too large to read.
+    std::fs::File::create(dir.join(&names[script_run::SHOWN_INCLUDES])).unwrap().set_len((8 << 20) + 1).unwrap();
     menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
     assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(2));
     let texts = dialog_texts(&mut app);

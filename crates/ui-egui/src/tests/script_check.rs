@@ -134,7 +134,7 @@ fn an_include_line_past_the_full_list_is_reported() {
     let limit = dialogs::script_check::status_label("limit").unwrap();
     let mut app = app();
     for (lines, limited) in [(1000, 0), (1001, 1)] {
-        std::fs::write(&path, "#include ''\n".repeat(lines)).unwrap();
+        std::fs::write(&path, "#include 'none.jsxinc'\n".repeat(lines)).unwrap();
         let r = menus::run_ui_command(&mut app, "ui.checkScript", &json!({"path": path.to_string_lossy()})).unwrap().unwrap();
         assert_eq!(r["includes"].as_array().map(Vec::len), Some(1000));
         assert_eq!(r["includesLimited"], json!(limited), "{lines} lines");

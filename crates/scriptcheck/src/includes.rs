@@ -169,7 +169,7 @@ pub(crate) fn follow(
             let mut limited = status == IncludeStatus::Limit;
             if found.is_none() {
                 // A folder that the `#includepath` line names past the ones kept may have the file too.
-                limited = cut.get() || (inc.paths.cut && !inc.value.is_empty() && !unfollowed(&inc.value));
+                limited = cut.get() || (inc.paths.cut && followable(&inc.value));
                 status = not_found(status, refused, limited);
             }
             acc.includes_limited = acc.includes_limited.saturating_add(usize::from(limited));
@@ -288,6 +288,11 @@ fn unfollowed(name: &str) -> bool {
     name.starts_with(['/', '\\', '~', '$']) || name.contains([':', '%']) || name.len() > MAX_PATH
 }
 
+/// Whether the name itself lets the checker look for the included file.
+pub(crate) fn followable(name: &str) -> bool {
+    !name.is_empty() && !unfollowed(name)
+}
+
 /// `rel` taken from `folder`, both inside the script's folder, as a path from that folder (empty
 /// for the folder itself): none when it leads out of it.
 fn walk(folder: &str, rel: &str) -> Option<String> {
@@ -334,7 +339,7 @@ fn candidates<'a>(
         }
         true
     };
-    let name = Some(name).filter(|n| !n.is_empty() && !unfollowed(n) && charge(folder.len().saturating_add(n.len())));
+    let name = Some(name).filter(|n| followable(n) && charge(folder.len().saturating_add(n.len())));
     let first = name.and_then(|n| join(folder, n));
     let inside = name.into_iter().flat_map(move |n| {
         paths

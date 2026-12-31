@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 use crate::catalog::{self, FeatureId};
 use crate::directives::{self, IncludePaths};
+use crate::includes::followable;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
@@ -106,7 +107,7 @@ impl Known {
 pub(crate) struct Scan {
     /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
-    /// How many more `#include` lines the file has than `includes` holds.
+    /// How many `#include` lines left out of `includes` name a file the checker could follow.
     pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,
@@ -2004,7 +2005,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "include" if self.includes.len() < self.acc.limits.entries => {
                 self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
-            "include" => self.includes_cut += 1,
+            "include" => self.includes_cut += usize::from(followable(value)),
             "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }
