@@ -1897,6 +1897,20 @@ fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSe
     names
 }
 
+/// An error for `cmd` when `dst` has no room for the graph designs `new_designs` ([`copies`]) or one of them has
+/// a name that is too long.
+fn check_new_designs(dst: &Document, new_designs: &[(&str, &str)], cmd: &str) -> Result<()> {
+    if !new_designs.is_empty() && dst.graph_designs.len() + new_designs.len() > GraphDesign::MAX {
+        return Err(vectorcraft_engine_base::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
+    }
+    // The graphs of a file can name any number of designs that it lacks, whose names are not free.
+    if let Some((name, _)) = new_designs.iter().find(|(_, new)| new.chars().count() > GraphDesign::MAX_NAME) {
+        let message = format!("no name of at most {} characters is free for the graph design {name:?}", GraphDesign::MAX_NAME);
+        return Err(vectorcraft_engine_base::bad(cmd, message));
+    }
+    Ok(())
+}
+
 /// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records, which
 /// [`same_densities`] compares.
 fn own_copy(dst: &mut Document, src: &Document, art: &Node) -> Arc<Node> {
@@ -2057,14 +2071,7 @@ pub(super) fn adopt_beside(
         );
     }
     let new_designs = copies(&designs);
-    if !new_designs.is_empty() && dst.graph_designs.len() + new_designs.len() > GraphDesign::MAX {
-        return Err(vectorcraft_engine_base::bad(cmd, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
-    }
-    // The graphs of a file can name any number of designs that it lacks, whose names are not free.
-    if let Some((name, _)) = new_designs.iter().find(|(_, new)| new.chars().count() > GraphDesign::MAX_NAME) {
-        let message = format!("no name of at most {} characters is free for the graph design {name:?}", GraphDesign::MAX_NAME);
-        return Err(vectorcraft_engine_base::bad(cmd, message));
-    }
+    check_new_designs(dst, &new_designs, cmd)?;
 
     // Nothing below fails.
     if let Some(plan) = plan {
