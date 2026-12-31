@@ -1793,20 +1793,18 @@ fn own_below(n: &Node) -> bool {
 /// Do the fills and strokes of `n`, a path, a compound path or type, become objects of their own so
 /// that they keep the blend modes that one image of them all loses ([`loses_blend`])? A path needs
 /// something to take apart: several fills and strokes, or one under a shadow of the object or with a
-/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). A stroke of no weight
-/// whose raster effects draw becomes no object, so what has one stays whole, and so does an object
-/// whose own effects draw its content as pixels, or with a fill or stroke whose image would mix blend
-/// modes ([`mixes_blends`]).
+/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). A stroke of no weight whose
+/// raster effects draw ([`effects::draws`]) counts as any other stroke. Not for an object whose own
+/// effects draw its content as pixels, or for one with a fill or stroke whose image would mix blend modes
+/// ([`mixes_blends`]).
 pub(crate) fn splits_for_blends(n: &Node) -> bool {
     let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
-    let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
+    let items = || n.appearance.items.iter().filter(|i| effects::draws(i));
     let goes_on_object = |i: &AppearanceItem| i.blend() != BlendMode::Normal && effects::hoists_blend(i);
     let apart = || items().count() > 1 || items().any(goes_on_object) || !effects::raster_effects(&n.appearance.effects).is_empty();
-    let unpainted = || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && !effects::paints(i) && raster(i));
     loses_row_or_shadow_blend(n)
         && own_below(n)
         && items().any(raster)
-        && !unpainted()
         && !mixes_blends(n)
         && match n.kind {
             NodeKind::Text(_) => !image_needs_frame(n),
@@ -1825,7 +1823,7 @@ fn mixes_blends(n: &Node) -> bool {
 
 /// [`mixes_blends`] for fill or stroke `item`, painted with `blend`.
 fn item_mixes_blends(item: &AppearanceItem, blend: BlendMode) -> bool {
-    if !effects::paints(item) {
+    if !effects::draws(item) {
         return false;
     }
     let mut fx = effects::raster_effects(item.effects());
@@ -1854,7 +1852,7 @@ fn note_split_losses(n: &Node, split: &Node, report: &mut FlattenReport) {
 /// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
 /// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
 /// object change its shadows too, and the group has none, so an object with such effects casts from
-/// itself when its lowest fill or stroke that paints has a shadow of its own ([`shadows_hold_row`]).
+/// itself when its lowest fill or stroke that draws has a shadow of its own ([`shadows_hold_row`]).
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
     effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
@@ -1874,9 +1872,9 @@ pub(crate) fn casting_group(d: &mut Document, n: &Node) -> Node {
 }
 
 /// Does the pass that draws the shadows of `n` alone ([`Holds::Shadows`]) draw those of a fill or
-/// stroke from `row` up too, the lowest one that paints?
+/// stroke from `row` up too, the lowest one that draws?
 pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
-    let Some(lowest) = n.appearance.items.iter().position(effects::paints) else { return false };
+    let Some(lowest) = n.appearance.items.iter().position(effects::draws) else { return false };
     let drawn = match n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
         NodeKind::Text(_) => lowest < n.appearance.contents_at() && !effects::has_painted_type_frame(n),
@@ -1889,22 +1887,28 @@ pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
 /// group of one path per fill and stroke (each keeping its own effects, so each gets an image of
 /// its own) under the object's transparency and effects. Also one with a single fill or stroke, and
 /// type ([`effects::split_type_rows`]), where that keeps their blend modes ([`splits_for_blends`]).
-/// `None` for other objects.
+/// Knockout Group is off on the group, whatever it is on `n`: the canvas draws the object as one element,
+/// whose fills and strokes never knock each other out. `None` for other objects.
 fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let blends = splits_for_blends(n);
-    if matches!(n.kind, NodeKind::Text(_)) {
-        return if blends { effects::split_type_rows(out, n) } else { None };
+    let mut split = if matches!(n.kind, NodeKind::Text(_)) {
+        if blends { effects::split_type_rows(out, n) } else { None }
+    } else if blends || splits_items(n) {
+        expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
+    } else {
+        None
+    }?;
+    if matches!(split.kind, NodeKind::Group { .. }) {
+        split.knockout = Knockout::Off;
     }
-    if !blends && !splits_items(n) {
-        return None;
-    }
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
+    Some(split)
 }
 
-pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool, rows_only: bool) -> Option<Node> {
+/// The group of one path per fill and stroke of `n`. With `one_element` they composite as one element in
+/// an enclosing knockout group.
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, one_element: bool, rows_only: bool) -> Option<Node> {
     let mut expanded = if rows_only { effects::expand_leaf_rows(d, n, stroke_art) } else { effects::expand_leaf(d, n, stroke_art) }?;
-    // The split rows composite as one element in an enclosing knockout group.
-    if blends
+    if one_element
         && n.knockout == Knockout::Neutral
         && matches!(expanded.kind, NodeKind::Group { clip: false, .. })
         && !effects::has_solid(n)
@@ -1915,12 +1919,13 @@ pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects:
     Some(expanded)
 }
 
-/// Whether [`split_items`] makes a path of each fill and stroke of `n`.
+/// Whether [`split_items`] makes a path of each fill and stroke of `n` that draws ([`effects::draws`]): of a
+/// stroke of no weight too, when its raster effects draw without paint.
 pub(super) fn splits_items(n: &Node) -> bool {
-    let items = &n.appearance.items;
+    let drawn = || n.appearance.items.iter().filter(|i| effects::draws(i));
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && items.iter().filter(|i| effects::paints(i)).count() >= 2
-        && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
+        && drawn().count() >= 2
+        && drawn().any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it

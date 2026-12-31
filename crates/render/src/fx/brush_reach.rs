@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, PathEl, union_opt};
@@ -822,6 +822,96 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     Some((outline, FillRule::NonZero))
 }
 
+/// The brush art bounds of objects by their address, `None` for one that is not measured yet.
+type LiveBrushArt = BTreeMap<*const Node, Option<Option<Rect>>>;
+
+thread_local! {
+    /// The objects of the measure under way whose brush art [`keep_live_brush_art`] keeps. Empty outside
+    /// [`keeping_live_brush_art`].
+    static LIVE_BRUSH_ART: RefCell<LiveBrushArt> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What `measure` returns, with the brush art of the blends, envelopes, repeats and objects with effects in
+/// `objects` made once for both parts of an output's bounds: the bounds of what the objects draw
+/// ([`super::export_cull_bounds`]), measured first, and those of all their brush art
+/// ([`brush_art_bounds_each`]). Only objects reached through plain groups and layers count, as both parts
+/// measure those where they lie in the document.
+pub(crate) fn keeping_live_brush_art<'n, T>(objects: impl IntoIterator<Item = &'n Node>, measure: impl FnOnce() -> T) -> T {
+    fn list(n: &Node, art: &mut LiveBrushArt) {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return;
+        }
+        if holds_plain_members(n) {
+            if !n.clips() {
+                n.children().into_iter().flatten().for_each(|c| list(c, art));
+            }
+        } else if super::bounds::draws_as_live(n) {
+            art.insert(std::ptr::from_ref(n), None);
+        }
+    }
+
+    struct Around(LiveBrushArt);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.set(std::mem::take(&mut self.0));
+        }
+    }
+    let mut art = LiveBrushArt::new();
+    objects.into_iter().for_each(|n| list(n, &mut art));
+    // The objects outlive `measure`, so nothing made in it has one of their addresses.
+    let _around = Around(LIVE_BRUSH_ART.replace(art));
+    measure()
+}
+
+/// Keeps `art`, the bounds of all the brush art of `n`, when [`keeping_live_brush_art`] lists `n`.
+pub(super) fn keep_live_brush_art(n: &Node, art: Option<Rect>) {
+    LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+        if let Some(slot) = kept.get_mut(&std::ptr::from_ref(n)) {
+            *slot = Some(art);
+        }
+    });
+}
+
+/// What `measure` returns, which measures `drawn`, a copy of `n` without the hidden objects, guides and
+/// template layers in it, or `n` itself. The brush art of the two is the same, so what [`keep_live_brush_art`]
+/// keeps for the copy goes to `n` when [`keeping_live_brush_art`] lists `n`. The copy is listed only while
+/// `measure` runs, so no address of a dropped copy stays in the list.
+pub(crate) fn keeping_brush_art_for<T>(n: &Node, drawn: &Node, measure: impl FnOnce() -> T) -> T {
+    /// Takes the copy off the list when dropped, and gives its brush art to the object it stands for.
+    struct StandIn {
+        of: *const Node,
+        copy: *const Node,
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+                if let Some(art) = kept.remove(&self.copy).flatten() {
+                    kept.insert(self.of, Some(art));
+                }
+            });
+        }
+    }
+
+    let (of, copy) = (std::ptr::from_ref(n), std::ptr::from_ref(drawn));
+    let listed = of != copy && LIVE_BRUSH_ART.with_borrow(|kept| kept.contains_key(&of));
+    let _stand_in = listed.then(|| {
+        LIVE_BRUSH_ART.with_borrow_mut(|kept| kept.insert(copy, None));
+        StandIn { of, copy }
+    });
+    measure()
+}
+
+/// Is `n` a group or layer without effects, whose brush art is that of its members?
+fn holds_plain_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Measure::live`] has measured an object on this thread.
+    pub(crate) static LIVE_OBJECTS_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
 fn measured<'d, R>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
     measured_with(symbols, &Cell::new(PLACEMENTS), None, f)
@@ -975,9 +1065,11 @@ impl Measure<'_, '_> {
         }
         let doc = self.symbols.document();
         // Plain groups and layers are looked into; everything below evaluates art to measure it.
-        let plain_group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n);
-        if plain_group {
+        if holds_plain_members(n) {
             return self.members(n);
+        }
+        if let Some(art) = LIVE_BRUSH_ART.with_borrow(|kept| kept.get(&std::ptr::from_ref(n)).copied().flatten()) {
+            return art;
         }
         if !self.may_draw_brush(n) {
             return None;
@@ -1135,6 +1227,8 @@ impl Measure<'_, '_> {
     /// [`Self::object`] of `n`, a blend, envelope or repeat: the brush art of its evaluated art, or an
     /// estimate from its source members and a blend's steps where that art is not made.
     fn live(&self, n: &Node) -> Option<Rect> {
+        #[cfg(test)]
+        LIVE_OBJECTS_MEASURED.set(LIVE_OBJECTS_MEASURED.get() + 1);
         let doc = self.symbols.document();
         if self.take_placement() {
             if has_object_fx(n)
@@ -2120,6 +2214,59 @@ mod tests {
         let image = brush_art_bounds(&symbols, &solid).unwrap();
         assert!((image.x0 - plain.x0).abs() < 1e-6 && (image.y0 - plain.y0).abs() < 1e-6, "{image:?} of {plain:?}");
         assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
+    }
+
+    /// The bounds of what a repeat, or a group or symbol instance with a Drop Shadow that holds one, draws
+    /// leave the bounds of all its brush art for the second measure. A repeat past the limit of
+    /// [`PLACEMENTS`] objects, or in a group with a placed file, leaves none.
+    #[test]
+    fn only_brush_art_that_is_made_in_full_is_kept_for_the_second_measure() {
+        let (mut doc, _) = inline_nib_file();
+        let (file, _) = inline_nib_file();
+        let line = file.symbols[0].art.clone();
+        let grid = |side: u32| {
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![line.clone()], 10.0, 10.0);
+            let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+            (*rows, *cols) = (side, side);
+            Node::new(NodeId(3), NodeKind::Repeat(spec))
+        };
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: Arc::new(grid(2)) });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/nib.vectorcraft"),
+            key: "nib-beside-a-repeat".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        doc.keep_placed_read(&placed, Arc::new(b"nib".to_vec()), (file, (*line).clone(), Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let shadowed = |mut n: Node| {
+            n.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 8, "y": 0, "blur": 0})));
+            n
+        };
+        let group = |members: Vec<Node>| shadowed(Node::group(NodeId(5), members.into_iter().map(Arc::new).collect()));
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::IDENTITY });
+        let file = Node::new(NodeId(6), NodeKind::PlacedDocument(Box::new(placed)));
+        for (what, n, made) in [
+            ("a repeat", grid(2), true),
+            ("a group", group(vec![grid(2)]), true),
+            ("an instance", shadowed(instance), true),
+            // 46 × 46 copies and their groups are 4,232 objects.
+            ("a repeat past the limit", grid(46), false),
+            ("a group with a placed file", group(vec![grid(2), file]), false),
+        ] {
+            let kept = keeping_live_brush_art([&n], || {
+                assert!(crate::fx::export_cull_bounds(&symbols, &n).is_some(), "{what} draws");
+                LIVE_BRUSH_ART.with_borrow(|art| art[&std::ptr::from_ref(&n)])
+            });
+            let all = brush_art_bounds(&symbols, &n);
+            assert!(all.is_some(), "{what} has brush art");
+            assert_eq!(kept, made.then_some(all), "{what}");
+        }
     }
 
     /// A document with the pattern brush Dots: a 4 pt dot in the middle of each 20 pt tile.

@@ -16699,8 +16699,14 @@ image is one of the members that knock each other out. The pieces of any other o
 stays one element of a knockout group around it. When a fill or stroke of a path, compound path or type has a blend mode, or
 a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
 art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
-stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
-fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
+stroke have its blend mode. PDF export does the same. A stroke of no weight can draw only through its effects, such as a
+Rasterize effect with a white background. Such a stroke becomes an image of its own in the same way. Without a blend mode to
+keep, Expand Appearance makes one image of the whole object, and PDF and SVG export still make a separate image of the
+stroke when the object is a path or compound path (VectorCraft's own rule). When a
+Rasterize effect is the last raster effect of the object itself, not of one of its fills or strokes, Expand Appearance
+and PDF and SVG export make one image of all its fills and strokes instead, without a separate image of a stroke. When one
+image has to hold effects with a blend mode, as for a fill with both a Multiply Drop Shadow and a Gaussian Blur, the
+image does not blend with the art behind it, and the
 result says so in `warning` and the export in its `warnings` list (VectorCraft's own rule). `file.print` and EMF, WMF and PICT export give it
 too, and each output gives it only for images it writes: not for a symbol or pattern that nothing uses, nor for art on
 artboards it leaves out. Where letters that run opposite ways overlap, the outlines of type give each run of its own
@@ -17081,6 +17087,11 @@ none): arrows (`Arrow`, `NotchedArrow`, `LineArrow`, `Barbed`, `Concave`, `Doubl
 is the stroke weight scaled by `arrowScale`, at least 0.25 pt. `LineArrow` has two arms of the head's weight (the
 line's weight at 100 % for lines of 0.25 pt or more) at right angles and spreads twice as wide. `NotchedArrow` is
 slender (2.4 weights across at its barbs), its sides bend in halfway back, and it has a V-shaped notch in its back.
+When a Transform effect of the object or of the stroke makes copies of a path with an end that takes an arrowhead, each
+copy has the stroke's arrowheads (VectorCraft's own rule). A closed path has no such end, and neither has a path after
+an effect that leaves closed outlines, such as Outline Stroke or Offset Path. A later Offset Path effect of the stroke
+makes one outline of the copies, without arrowheads. Copies with arrowheads are separate objects: where they overlap, a
+partly transparent or blended stroke paints once for each copy.
 
 Custom arrowheads come from the arrowheads file, `Arrowheads.vectorcraft` next to the preferences (none on the web or
 in runs with `VECTORCRAFT_NO_PREFS`). `stroke.arrowheads.edit` (Stroke panel menu › Edit Arrowheads…) opens it, and

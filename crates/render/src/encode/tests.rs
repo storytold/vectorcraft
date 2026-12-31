@@ -1202,6 +1202,53 @@ fn nib_grid_of_a_line() -> (Document, Node) {
     (d, grid)
 }
 
+/// The bounds that an export crops to end with the brush art of a repeat in a group, which is made once
+/// for them. The nib paints the first line from (40, 30).
+#[test]
+fn output_bounds_make_the_brush_art_of_a_repeat_once() {
+    let (mut d, grid) = nib_grid_of_a_line();
+    let group = Node::group(d.alloc_id(), vec![Arc::new(grid)]);
+    let d = holding(d, group);
+    let symbols = d.symbol_boxes();
+    let made = |measure: &dyn Fn() -> Option<Rect>| {
+        let before = fx::LIVE_OBJECTS_MEASURED.get();
+        let b = measure().unwrap();
+        assert!((b.x0 - 40.0).abs() < 0.5 && (b.y0 - 30.0).abs() < 0.5, "{b:?}");
+        fx::LIVE_OBJECTS_MEASURED.get() - before
+    };
+    assert_eq!(made(&|| output_bounds(&d)), 1, "a document");
+    assert_eq!(made(&|| output_bounds_of(&symbols, &d.layers)), 1, "a list of objects");
+    assert_eq!(made(&|| crate::bounds::output_bounds(&symbols, &d.layers[0])), 1, "one object");
+    assert_eq!(made(&|| crate::bounds::output_bounds(&symbols, &d.layers[0])), 1, "the same object again");
+}
+
+/// The brush art of a repeat in a group with a Drop Shadow is made once for the bounds that an export crops
+/// to, also when a hidden object is in the group, which the bounds leave out.
+#[test]
+fn output_bounds_make_the_brush_art_beside_a_hidden_object_once() {
+    let (mut d, grid) = nib_grid_of_a_line();
+    let mut hidden = nib_line(&mut d, Paint::solid(Color::BLACK));
+    hidden.transform(craft_geom::Affine::translate((1000.0, 0.0)), false);
+    hidden.visible = false;
+    let mut alone = Node::group(d.alloc_id(), vec![Arc::new(grid)]);
+    alone.appearance.effects.push(shadow_right());
+    let mut beside = alone.clone();
+    beside.children_mut().unwrap().push(Arc::new(hidden));
+    let made = |group: Node| {
+        let d = holding(d.clone(), group);
+        let symbols = d.symbol_boxes();
+        let counted = |measure: &dyn Fn() -> Option<Rect>| {
+            let before = fx::LIVE_OBJECTS_MEASURED.get();
+            let b = measure().unwrap();
+            (b, fx::LIVE_OBJECTS_MEASURED.get() - before)
+        };
+        [counted(&|| output_bounds(&d)), counted(&|| output_bounds_of(&symbols, &d.layers))]
+    };
+    let (alone, beside) = (made(alone), made(beside));
+    assert_eq!(alone.map(|(_, times)| times), [1, 1], "a document and a list of objects");
+    assert_eq!(beside, alone, "with a hidden object");
+}
+
 /// The brush art bounds that a renderer keeps for the next artboards do not hold for an artboard that
 /// has another part of the limit left. A 45 × 45 repeat on the first artboard takes most of it, so the
 /// repeat above it, on both artboards, keeps the room there and ends with its brush art on the second.
