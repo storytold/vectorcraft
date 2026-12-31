@@ -537,6 +537,96 @@ fn visual_text_comes_back_in_logical_order() {
     }
 }
 
+/// A line that starts with left-to-right text on the left and ends with right-to-left text on the right is
+/// read in the direction of most of its letters, and is drawn the same in either.
+#[test]
+fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
+    let read = |visual: &str| {
+        let chars: Vec<String> = visual.chars().map(String::from).collect();
+        let read = reading_order(&chars)?;
+        Some((read.order.iter().filter_map(|&i| chars.get(i)).map(String::as_str).collect::<String>(), read.right_to_left))
+    };
+    assert_eq!(read("PDF םלוע םולש"), Some(("שלום עולם PDF".to_string(), true)));
+    assert_eq!(read("Hello םולש"), Some(("Hello שלום".to_string(), false)));
+    assert_eq!(read("abc םולש def"), Some(("abc שלום def".to_string(), false)), "only one direction reads so");
+    assert_eq!(read("1 ID םלוע םולש"), Some(("1 ID שלום עולם".to_string(), false)), "right to left, the 1 would go after the letters");
+    assert_eq!(read("Hello םולש 12"), Some(("12 שלום Hello".to_string(), true)), "left to right, the 12 would go before the letters");
+    assert_eq!(read("plain text"), None);
+    let drawn = |text: &str, direction| drawn_order(text, Some(direction)).iter().filter_map(|&i| text.chars().nth(i)).collect::<String>();
+    assert_eq!(drawn("שלום עולם PDF", ParaDirection::RightToLeft), "PDF םלוע םולש");
+    assert_eq!(reading_order(&["a", "(", "ב"]).map(|read| read.turned), Some(vec![false, false, true]));
+    let whole = reading_order(&["PDF", " ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(whole, Some((vec![2, 1, 0], true)), "a unit moves whole, and all its letters count");
+    let spaced = reading_order(&["PDF ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(spaced, Some((vec![0, 1], false)), "right to left, the space would go before the word");
+}
+
+/// The first bracket is typed as its mirror in a right-to-left line, so it makes no pair with the second one,
+/// and the line needs no other direction than that of its first letter.
+#[test]
+fn a_line_is_compared_with_its_brackets_as_they_are_typed() {
+    let read = reading_order(&["א", "A", ")", "A", "("]).unwrap();
+    assert_eq!((read.order, read.right_to_left), (vec![4, 1, 2, 3, 0], true));
+    assert_eq!(read.turned, [true, false, false, false, true]);
+}
+
+#[test]
+fn the_first_strong_character_tells_how_a_unit_orders() {
+    for (text, told) in [("(ab ש)", Some('a')), ("12 ש", Some('ש')), (" 12", Some('1')), ("--", Some('-')), ("\u{2029}", Some(' ')), ("", None)] {
+        assert_eq!(direction_char(text), told, "{text:?}");
+    }
+}
+
+/// The font draws beh with a glyph for each position: isolated b, initial B, medial v and final V of Source
+/// Sans 3.
+#[test]
+fn letter_forms_are_those_of_every_position() {
+    let bytes = crate::test_fonts::joining_alternates_font().unwrap();
+    let db = FontDb::global();
+    db.add_font(bytes);
+    let face = db.face(crate::test_fonts::JOINING_ALTERNATES_FAMILY, "Regular").unwrap();
+    let latin = db.face("Source Sans 3", "Regular").unwrap();
+    let mut forms = letter_forms(&face, crate::test_fonts::JOINING_LETTERS[0]);
+    let mut expected = ['b', 'B', 'v', 'V'].map(|c| latin.glyph_for(c)).to_vec();
+    forms.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(forms, expected);
+    assert_eq!(letter_forms(&latin, 'b'), [latin.glyph_for('b')]);
+    assert!(letter_forms(&latin, '\u{0628}').is_empty(), "the font lacks it");
+    assert!(joins_letters('\u{0628}') && !joins_letters('ש') && !joins_letters('b'));
+}
+
+/// Either character of a pair gives the other one.
+#[test]
+fn both_characters_of_a_mirrored_pair_give_the_other() {
+    for (first, second) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('≪', '≫'), ('∈', '∋'), ('⊂', '⊃'), ('⟨', '⟩'), ('∼', '∽'), ('（', '）')]
+    {
+        assert_eq!((crate::mirrored_char(first), crate::mirrored_char(second)), (Some(second), Some(first)));
+    }
+    assert_eq!(crate::mirrored_char('A'), None);
+}
+
+/// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
+/// that one draws it. Set left to right, it takes another font.
+#[test]
+fn a_font_with_the_mirrored_bracket_draws_right_to_left_brackets() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = crate::test_fonts::remapped_source_sans("One Bracket", "OneBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.face("One Bracket", "Regular").unwrap();
+    let bracket = |text: &str, composer| {
+        let style = CharStyle { font_family: "One Bracket".into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let mut object = TextObject::point(Point::ZERO, text, style);
+        object.para.composer = composer;
+        let laid = layout(&db, &object);
+        let at = text.find(')').unwrap();
+        laid.glyphs.iter().find(|g| g.byte == at).map(|g| (g.font_id, g.gid)).unwrap()
+    };
+    assert_eq!(bracket("א)", Composer::EveryLine), (face.id(), face.glyph_for('(')));
+    assert_ne!(bracket("a)", Composer::EveryLine).0, face.id());
+    assert_ne!(bracket("א)", Composer::StandardEveryLine).0, face.id());
+}
+
 /// Paragraph Direction is a paragraph attribute: in one text object a right-to-left paragraph
 /// reads and aligns (Auto) right to left while the next, left to right, starts on the left.
 #[test]

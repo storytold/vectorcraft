@@ -1526,6 +1526,8 @@ struct OutputFileStamp {
     created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<vectorcraft_doc::source::FileId>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1540,6 +1542,8 @@ fn output_file_stamp(path: &str) -> Option<OutputFileStamp> {
             use std::os::unix::fs::MetadataExt;
             (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
         },
+        #[cfg(windows)]
+        identity: vectorcraft_doc::source::file_id(std::path::Path::new(path)),
     })
 }
 
@@ -4143,44 +4147,6 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     gather(&bare, used.nodes, true)
 }
 
-/// `d` without the opacity masks that an SVG Tiny 1.2 file leaves out ([`svg_tiny_source_art`]), its
-/// placed documents still placed. The masks in the art of placed files stay. `hidden`: the file keeps
-/// hidden layers and objects.
-pub(crate) fn without_svg_tiny_masks(d: &Document, hidden: bool) -> Document {
-    use super::clipboard::Clipboard;
-
-    let layers: Vec<Node> = d.layers.iter().map(|n| (**n).clone()).collect();
-    let baked = symbols_in_baked_art(d, &layers, hidden);
-    let resources = |doc: &mut Document, images: &mut Vec<Node>| {
-        for s in &mut doc.symbols {
-            s.art = vectorcraft_doc::symbol_overrides::root_shown(&s.art);
-            drop_masks_outside_images(d, hidden, baked.contains(&s.name), Arc::make_mut(&mut s.art), images);
-        }
-        let designs = doc.graph_designs.iter_mut().map(|g| &mut g.art);
-        for n in designs.chain(doc.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-            drop_masks_outside_images(d, hidden, false, Arc::make_mut(n), images);
-        }
-    };
-    let mut bare = d.clone();
-    let mut images = vec![];
-    for l in &mut bare.layers {
-        drop_masks_outside_images(d, hidden, false, Arc::make_mut(l), &mut images);
-    }
-    resources(&mut bare, &mut vec![]);
-    // Only definitions that the remaining layer art reaches can supply raster candidates.
-    let used = Clipboard::gather(&bare, bare.layers.iter().map(|n| (**n).clone()).collect());
-    let mut reached = d.clone();
-    reached.symbols = used.symbols;
-    reached.patterns = used.patterns;
-    reached.graph_designs = used.graph_designs;
-    resources(&mut reached, &mut images);
-    let drawn = Clipboard::gather(d, images);
-    restore_definitions(&mut bare.symbols, drawn.symbols, |s| &s.name);
-    restore_definitions(&mut bare.patterns, drawn.patterns, |p| &p.name);
-    restore_definitions(&mut bare.graph_designs, drawn.graph_designs, |g| &g.name);
-    bare
-}
-
 /// Put each of `drawn` in the place of the definition in `all` that its name means.
 fn restore_definitions<T>(all: &mut [T], drawn: Vec<T>, name: fn(&T) -> &str) {
     // A name means the first definition that has it, so that one goes into the map last.
@@ -5224,8 +5190,11 @@ fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
 /// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
 /// documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of the
 /// stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
-/// step per document.
-pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
+/// step per document. Placements of a missing artboard keep what they showed while the others update.
+/// If the document refuses the update, all its placements keep what they showed. Returns one warning
+/// per distinct reason per document. A missing file, or one outside the folders the caller, or else the
+/// document's opener, may read ([`caller_roots`]), gives no warning.
+pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<String> {
     let path = absolute_path(path);
     let targets: Vec<_> = s
         .documents()
@@ -5237,26 +5206,40 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
             (!found.ids.is_empty()).then_some((i, found))
         })
         .collect();
+    let mut warnings = vec![];
     if targets.is_empty() {
-        return;
+        return warnings;
     }
     // Each document is updated as the active one, through its own profiles, without switching
     // tools.
     let back = s.active;
     for (i, found) in targets {
+        let roots = caller_roots(&s.documents()[i]);
         s.active = Some(i);
         s.sync_front_profiles();
-        if found.found_elsewhere {
-            let roots = caller_roots(&s.documents()[i]);
-            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
-            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
-        } else {
-            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
-            let _ = update_where(s, None, Some(&path), None, None);
+        let mut reasons = vec![];
+        let refreshed = crate::file_access::confine(roots.as_ref(), || {
+            if crate::file_access::check_read(&path).is_err() {
+                return Ok(());
+            }
+            if found.found_elsewhere {
+                let matched = Some(Arc::new(found.links));
+                update_where(s, Some(found.ids), None, matched, None, &mut reasons)
+            } else {
+                update_where(s, None, Some(&path), None, None, &mut reasons)
+            }
+            .map(drop)
+        });
+        reasons.extend(refreshed.err().map(update_files::reason));
+        let title = s.documents()[i].title();
+        let mut told = std::collections::HashSet::new();
+        for reason in reasons.iter().filter(|reason| told.insert(*reason)) {
+            warnings.push(format!("the open document “{title}” could not be updated to show this version of the file: {reason}"));
         }
     }
     s.active = back;
     s.sync_front_profiles();
+    warnings
 }
 
 // ---------- relative paths ----------
@@ -5561,7 +5544,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = s.update_hand_off.take();
-    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead)
+    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead, &mut vec![])
 }
 
 /// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
@@ -5599,13 +5582,15 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
 /// show the same content are read again too, of the placed documents there only those with a link in
-/// `matched` when it is given. The files that `ahead` holds are not read again.
+/// `matched` when it is given. The files that `ahead` holds are not read again. `unreadable` gets why
+/// each file that is there could not be read ([`Updated::Unreadable`]).
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
     path: Option<&str>,
     matched: Option<Arc<StoredLinks>>,
     ahead: Option<UpdateRead>,
+    unreadable: &mut Vec<String>,
 ) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
@@ -5633,6 +5618,10 @@ fn update_where(
         for (group, updated) in file.parts(updated.len()).into_iter().zip(updated) {
             match updated {
                 Updated::Missing => missing.extend(ids_json(&group.ids)),
+                Updated::Unreadable(why) => {
+                    missing.extend(ids_json(&group.ids));
+                    unreadable.push(why);
+                }
                 Updated::Unchanged => unchanged.push(group),
                 Updated::Read(read) => reads.push((group, *read)),
                 Updated::Refused(why) => warnings.push(why),
@@ -7848,6 +7837,12 @@ impl Session {
         as_caller(st, || located_path(link, LinkBase::of(st)))
     }
 
+    /// [`Self::linked_file`], and `None` too for a file that can't be read.
+    pub fn readable_linked_file(&self, id: u64) -> Option<String> {
+        let st = self.active()?;
+        self.linked_file(id).filter(|path| as_caller(st, || fileio::read_file_head(path, 1).is_ok()))
+    }
+
     /// Whether Edit Original can open the file of `link`, a link of the active document: it is found
     /// ([`Self::linked_file`]) and can be read.
     pub fn edit_original_file_exists(&self, link: &LinkInfo) -> bool {
@@ -8729,6 +8724,24 @@ mod tests {
         write(&path, b"old artwork");
         files.stamps.insert(path.clone(), output_file_stamp(&path));
         assert!(!files.changed(true), "restoring the old plate is not a content change");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_notices_a_file_that_replaces_one_of_its_size_and_times() {
+        let dir = Folder::new("output-replaced-file");
+        let (path, new) = (dir.file("black.eps"), dir.file("black.new"));
+        write(&path, b"old artwork");
+        write(&new, b"new artwork");
+        let ((), files) = OutputFiles::capture(|| watch_output_file(&path));
+        assert!(!files.changed(false));
+        let meta = std::fs::metadata(&path).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(meta.modified().unwrap());
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, meta.created().unwrap());
+        std::fs::File::options().write(true).open(&new).unwrap().set_times(times).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert!(files.changed(false));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

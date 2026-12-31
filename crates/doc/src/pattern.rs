@@ -2838,16 +2838,41 @@ fn resets_envelope_frame(content: &[Arc<Node>], transform: Affine) -> bool {
     })
 }
 
+/// The object that a Repeat measures to lay out the copies of `n`, an object of its source
+/// ([`crate::NodeExtras::laid_out_as`]).
+fn laid_out(n: &Arc<Node>) -> &Arc<Node> {
+    n.extras().laid_out_as.as_ref().unwrap_or(n)
+}
+
+/// How far the art of `n` can stand from the box of the object that a Repeat measures in its place
+/// ([`crate::NodeExtras::laid_out_as`]), in any direction, with the strokes of its type
+/// ([`Node::letters_past_bounds`]) and with what the Repeats in `n` draw past the boxes of theirs
+/// ([`RepeatSpec::outlined_letters_past`]).
+fn outlines_past(n: &Node, symbols: Option<&SymbolBoxes<'_>>) -> f64 {
+    let nested = match &n.kind {
+        NodeKind::Repeat(repeat) => repeat.outlined_letters_past(symbols),
+        _ => n.children().into_iter().flatten().map(|c| outlines_past(c, symbols)).fold(0.0, f64::max),
+    };
+    let Some(measured) = &n.extras().laid_out_as else { return nested };
+    let box_of = |n: &Node| match symbols {
+        Some(symbols) => symbols.quickly(|| n.geometric_bounds_with(symbols)),
+        None => n.geometric_bounds(),
+    };
+    let past = box_of(n).zip(box_of(measured)).map_or(0.0, |(art, b)| {
+        let across = (b.x0 - art.x0).max(art.x1 - b.x1).max(0.0);
+        let down = (b.y0 - art.y0).max(art.y1 - b.y1).max(0.0);
+        across.hypot(down)
+    });
+    let past = if past.is_finite() { past } else { 0.0 };
+    nested + past.max(measured.letters_past_bounds(symbols))
+}
+
 /// Share nested layout measurements across source bounds and copy budgeting. Sets
 /// `interrupted` when a nested layout or the shared measurement allowance stopped early; the
 /// bounds returned at the document's own axes are then the nested layouts' estimates.
 fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_type: Option<bool>, interrupted: &Cell<bool>) -> Option<Rect> {
-    // A placed Grid can replace a symbol instance by a group while keeping its layout square.
-    if blank_type.is_none()
-        && let Some(b) = n.extras().layout_box
-    {
-        return Some(m.transform_rect_bbox(b));
-    }
+    // An envelope measures the art that it bends.
+    let n = if blank_type.is_none() { laid_out(n) } else { n };
     match &n.kind {
         // The Warp measures moving art into its axes before evaluating live layouts. In
         // particular a Grid Repeat still lays out along those axes after its source is rotated.
@@ -3004,6 +3029,7 @@ fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &Nested
 /// of a symbol does. The box of turned copies can be larger than their art, and flipped copies of a
 /// Grid can draw past it ([`turned_grid_excess`]).
 fn fitted_node_bounds(n: &Arc<Node>, m: Affine, drawn_repeats: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
+    let n = laid_out(n);
     match &n.kind {
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } | NodeKind::Intertwine { .. } => n
             .editing_children()
@@ -3339,7 +3365,38 @@ impl RepeatSpec {
     /// How far the paint of the sources reaches past the copies in the frame `to_frame`.
     fn paint_outset(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine) -> f64 {
         let turned = self.turns_copies() || !keeps_axes(to_frame);
-        crate::live::max_outset_reshaped(self.repeated(), Some(symbols), turned, crate::brush_room::Reshaping::by_repeat(self))
+        let strokes = crate::live::max_outset_reshaped(self.repeated(), Some(symbols), turned, crate::brush_room::Reshaping::by_repeat(self));
+        strokes + self.outlined_letters_past(Some(symbols))
+    }
+
+    /// How far the art that print outlined in the source can stand from the box of the objects that this
+    /// Repeat measures in its place ([`crate::NodeExtras::laid_out_as`]), stretched as its copies are:
+    /// the letters of area type and type on a path can leave the frame or path, also in perspective. 0
+    /// for a clipped Repeater, whose copies do not paint past its boundary, and where the copies are
+    /// measured by the outlines themselves: with `symbols`, in the layouts that do not place their
+    /// sources by box ([`Self::places_sources_by_box`]).
+    pub(crate) fn outlined_letters_past(&self, symbols: Option<&SymbolBoxes<'_>>) -> f64 {
+        let outlined = self.repeated().iter().any(|n| n.extras().laid_out_as.is_some());
+        if !outlined || self.clips_copies() || (symbols.is_some() && !self.places_sources_by_box()) {
+            return 0.0;
+        }
+        // The type that stays live beside the outlined art can leave its frame or path too.
+        let past = |n: &Node| outlines_past(n, symbols).max(n.letters_past_bounds(symbols));
+        match symbols {
+            Some(symbols) => self.reach_of_copies(symbols, past),
+            None => self.reach_of_stretched_copies(past),
+        }
+    }
+
+    /// [`Self::reach_of_copies`] without symbol boxes: the farthest that `reach` measures past a source,
+    /// times the most that a copy of a Repeater stretches it.
+    pub(crate) fn reach_of_stretched_copies(&self, reach: impl Fn(&Node) -> f64) -> f64 {
+        let most = self.repeated().iter().map(|n| reach(n)).fold(0.0, f64::max);
+        if most > 0.0 && matches!(self.kind, RepeatKind::Repeater(_)) {
+            self.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+        } else {
+            most
+        }
     }
 
     /// The farthest paint that reaches `reach` past each source ([`Self::repeated`]) can reach past
@@ -3363,12 +3420,12 @@ impl RepeatSpec {
         }
         use std::ops::ControlFlow::{Break, Continue};
         let holds = |n: &Node, test: &dyn Fn(&Node) -> bool| n.try_walk(&mut |n| if test(n) { Break(()) } else { Continue(()) }).is_break();
-        // Whether paint in a source can reach past it: only type does, also in symbol art, and an
-        // envelope can bend the type of the instances in it.
+        // Whether paint in a source can reach past it: only type does, also in symbol art and as the
+        // outlines that print made of it, and an envelope can bend the type of the instances in it.
         let can_reach = |n: &Node| match n.kind {
             NodeKind::Text(_) | NodeKind::Envelope { .. } => true,
             NodeKind::SymbolInstance { .. } => reach(n) > 0.0,
-            _ => false,
+            _ => n.extras().laid_out_as.is_some(),
         };
         // Each source, whether it shows guides, and its reach as it is. `None` for one with guides that
         // holds a Repeat and can reach past itself: measuring it here and below would double the work
@@ -3833,6 +3890,7 @@ impl RepeatSpec {
         self.repeated()
             .iter()
             .map(|node| {
+                let node = laid_out(node);
                 let bounds = measure(node, Affine::IDENTITY)?;
                 let framed = if frame == Affine::IDENTITY { Some(bounds) } else { measure(node, frame) };
                 Some(SourceBox { bounds, framed })
@@ -4058,7 +4116,16 @@ impl RepeatSpec {
         if !fits(&instances) {
             return None;
         }
-        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance, keep_source_ids)).collect();
+        // The copies are placed, so the objects that the layout measured are not copied with the art.
+        let mut plain = None;
+        if self.repeated().iter().any(|n| n.extras().laid_out_as.is_some()) {
+            let art: &mut Self = plain.insert(self.clone());
+            for n in art.source.iter_mut().filter(|n| n.extras().laid_out_as.is_some()) {
+                Arc::make_mut(n).extras_mut().laid_out_as = None;
+            }
+        }
+        let drawn = plain.as_ref().unwrap_or(self);
+        let copies: Vec<Node> = instances.into_iter().map(|instance| drawn.copy(instance, keep_source_ids)).collect();
         let mut art = match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let outline = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.clone()) };
@@ -4130,7 +4197,7 @@ impl RepeatSpec {
                 let symbols = doc.symbol_boxes();
                 let mut instances = false;
                 for n in self.repeated() {
-                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().layout_box.is_some());
+                    n.walk(&mut |c| instances |= matches!(c.kind, NodeKind::SymbolInstance { .. }) || c.extras().laid_out_as.is_some());
                 }
                 let authored = || self.repeated().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b));
                 self.copies_bounds(|| if instances { authored() } else { self.source_bounds() }, &symbols)
@@ -4600,7 +4667,7 @@ impl RepeatSpec {
                 let enclosing = |node: &Arc<Node>| {
                     let stopped = Cell::new(false);
                     let estimated = measured_node_bounds(node, Affine::IDENTITY, count.geometry(), None, &stopped);
-                    let bounds = if stopped.get() { estimated } else { symbols.quickly(|| node.geometric_bounds_with(symbols)) };
+                    let bounds = if stopped.get() { estimated } else { symbols.quickly(|| laid_out(node).geometric_bounds_with(symbols)) };
                     Some(SourceBox::enclosing(bounds?, frame))
                 };
                 boxes = self.repeated().iter().map(enclosing).collect();
@@ -7021,6 +7088,169 @@ mod tests {
                 let interrupted = stretched.interrupted_repeater_bounds(to_frame, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
                 assert!(has_finite_size(&interrupted) && interrupted.contains_rect(drawn), "{case}: {interrupted:?} {drawn:?}");
             }
+        }
+    }
+
+    /// Area type in `frame` whose letters fill the box `letters`, named "Tile".
+    fn tile_type(frame: Rect, letters: Rect) -> Node {
+        let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "H", Default::default());
+        text.kind = crate::TextKind::Area { frame: shapes::rectangle(frame) };
+        text.cached_bounds = Some(letters);
+        let mut typed = Node::new(NodeId(20), NodeKind::Text(Box::new(text)));
+        typed.name = Some("Tile".into());
+        typed
+    }
+
+    /// The outlines that print makes of `typed`, in the box `letters`.
+    fn outlined_type(typed: Node, letters: Rect) -> Arc<Node> {
+        let mut outlined = Node::path(NodeId(21), shapes::rectangle(letters), Appearance::default_art());
+        outlined.extras_mut().laid_out_as = Some(Arc::new(typed));
+        Arc::new(outlined)
+    }
+
+    /// An unclipped Repeater of `source`, with a 10-unit square beside it when they are placed "in turn".
+    fn repeater_placing(source: Arc<Node>, layout: &str) -> RepeatSpec {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+
+        let mut repeat = repeater(false);
+        repeat.source[0] = source;
+        if layout == "in turn" {
+            repeat.source.insert(1, sq(0.0, 0.0, 10.0));
+        }
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        match layout {
+            "symbol art" => grid.symbol_art = true,
+            "in turn" => grid.source_selection = SourceSelection::Cycle,
+            "Template" => {
+                let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+                grid.geometry = RepeaterGeometry::Template;
+                grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+            }
+            _ => {}
+        }
+        repeat
+    }
+
+    /// Copies laid out by area type that print outlined are drawn where its letters are, here beside its
+    /// frame, also for type in perspective. The visual box of the Repeater holds them, also along turned
+    /// axes, and so does that of a Repeat of the Repeater.
+    #[test]
+    fn visual_bounds_hold_outlined_letters_outside_the_frame_that_places_them() {
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let letters = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let flat = tile_type(Rect::new(0.0, 0.0, 10.0, 10.0), letters);
+        let mut projected = flat.clone();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        for (perspective, typed) in [(false, flat), (true, projected)] {
+            let outlined = outlined_type(typed, letters);
+            for layout in ["together", "symbol art", "in turn", "Template"] {
+                let case = format!("{layout}, in perspective: {perspective}");
+                let holds = |measured: Option<Rect>, drawn: Rect, what: &str| {
+                    let measured = measured.expect("the copies have a box");
+                    assert!(measured.inflate(1e-9, 1e-9).contains_rect(drawn), "{case}, {what}: {measured:?} {drawn:?}");
+                };
+                let repeat = repeater_placing(outlined.clone(), layout);
+                let copies = repeat.expand(Some(&doc));
+                let around = |frame: Affine| copies.iter().filter_map(|n| n.bounds_in_frame(&symbols, frame, true)).reduce(|a, b| a.union(b));
+                let drawn = around(Affine::IDENTITY).expect("the Repeater draws copies");
+                let node = Node::new(NodeId(22), NodeKind::Repeat(repeat));
+                holds(node.visual_bounds_with(&symbols), drawn, "with symbol boxes");
+                holds(node.visual_bounds(), drawn, "without symbol boxes");
+                let turn = craft_geom::rotate_deg(30.0);
+                holds(node.bounds_in_frame(&symbols, turn, true), around(turn).unwrap(), "along turned axes");
+
+                let outer = RepeatSpec::grid(vec![Arc::new(node)], 5.0, 7.0);
+                let moves = outer.transforms(Some(&doc));
+                let all = moves.iter().map(|m| m.transform_rect_bbox(drawn)).reduce(|a, b| a.union(b)).expect("the Grid draws copies");
+                let outer = Node::new(NodeId(23), NodeKind::Repeat(outer));
+                holds(outer.visual_bounds_with(&symbols), all, "in a Grid with symbol boxes");
+                holds(outer.visual_bounds(), all, "in a Grid without symbol boxes");
+            }
+        }
+    }
+
+    /// Type that print leaves live in a source beside an outlined one has room for its letters too.
+    #[test]
+    fn visual_bounds_hold_the_letters_of_live_type_beside_an_outlined_source() {
+        let doc = Document::new(200.0, 200.0);
+        let (frame, letters) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0));
+        let mut repeat = repeater_placing(outlined_type(tile_type(frame, frame), frame), "in turn");
+        repeat.source[1] = Arc::new(tile_type(frame, letters));
+        let placed = repeat.transforms_by_source(Some(&doc));
+        let live = placed.iter().filter(|(_, source)| *source == Some(1)).map(|(m, _)| m.transform_rect_bbox(letters));
+        let live = live.reduce(|a, b| a.union(b)).expect("copies of the live type");
+        let node = Node::new(NodeId(22), NodeKind::Repeat(repeat));
+        for measured in [node.visual_bounds_with(&doc.symbol_boxes()), node.visual_bounds()] {
+            let measured = measured.expect("the copies have a box");
+            assert!(measured.inflate(1e-9, 1e-9).contains_rect(live), "{measured:?} {live:?}");
+        }
+    }
+
+    /// The copies of a clipped Repeater do not paint past its boundary, so its visual box has no room for
+    /// the outlined letters that leave their frame.
+    #[test]
+    fn the_visual_bounds_of_a_clipped_repeater_have_no_room_for_outlined_letters() {
+        let letters = Rect::new(20.0, 0.0, 30.0, 10.0);
+        let outlined = outlined_type(tile_type(Rect::new(0.0, 0.0, 10.0, 10.0), letters), letters);
+        let mut plain = Node::clone(&outlined);
+        plain.extras_mut().laid_out_as = None;
+        let [measured, without] = [outlined, Arc::new(plain)].map(|source| {
+            let mut repeat = repeater(true);
+            repeat.source[0] = source;
+            Node::new(NodeId(22), NodeKind::Repeat(repeat)).visual_bounds().expect("the copies have a box")
+        });
+        assert!(near(measured, without), "{measured:?} {without:?}");
+    }
+
+    /// Once the measuring work runs out, a Repeater that places its sources one at a time still centers its
+    /// copies by the type that print outlined, whose frame is narrower than its letters here.
+    #[test]
+    fn bounds_without_work_left_center_outlined_letters_by_their_type() {
+        let doc = Document::new(200.0, 200.0);
+        let letters = Rect::new(20.0, 0.0, 60.0, 10.0);
+        let typed = tile_type(Rect::new(0.0, 0.0, 10.0, 10.0), letters);
+        let outlined = outlined_type(typed.clone(), letters);
+        let repeats = [Arc::new(typed), outlined].map(|source| repeater_placing(source, "in turn"));
+        let exact = || doc.symbol_boxes().with_exact_geometry();
+        let whole = repeats[0].bounds_in_frame(&exact(), Affine::IDENTITY, false).expect("the copies have a box");
+        let most = exact().geometric_work_left().unwrap();
+        let (mut work, mut placed) = (1, false);
+        while work < most {
+            let [canvas, print] = [&repeats[0], &repeats[1]].map(|repeat| {
+                let symbols = exact();
+                symbols.charge_repeat_measurement(most - work).unwrap();
+                let bounds = repeat.bounds_in_frame(&symbols, Affine::IDENTITY, false).expect("the copies have a box");
+                symbols.geometric_work_limit_hit().then_some(bounds)
+            });
+            if let (Some(canvas), Some(print)) = (canvas, print) {
+                assert!(near(canvas, print), "{work}: {canvas:?} {print:?}");
+                placed |= near(canvas, whole);
+            }
+            work += work / 20 + 1;
+        }
+        assert!(placed, "the work can run out after the copies are laid out");
+    }
+
+    /// A copy that turns a Repeat of type that print outlined also turns the type, which lays out the copies
+    /// of that Repeat.
+    #[test]
+    fn a_turned_repeat_of_outlined_type_lays_out_its_copies_by_the_turned_type() {
+        let doc = Document::new(200.0, 200.0);
+        let letters = Rect::new(2.0, 2.0, 8.0, 12.0);
+        let typed = tile_type(Rect::new(0.0, 0.0, 10.0, 30.0), letters);
+        let outlined = outlined_type(typed.clone(), letters);
+        let [canvas, print] = [Arc::new(typed), outlined].map(|source| {
+            let mut repeat = Node::new(NodeId(22), NodeKind::Repeat(RepeatSpec::grid(vec![source], 5.0, 7.0)));
+            place_art(&mut repeat, craft_geom::rotate_deg(90.0), false);
+            let NodeKind::Repeat(repeat) = &repeat.kind else { panic!("the Repeat stays live") };
+            repeat.transforms(Some(&doc))
+        });
+        assert_eq!((canvas.len(), print.len()), (9, 9));
+        for (canvas, print) in canvas.iter().zip(&print) {
+            let off = (canvas.translation() - print.translation()).hypot();
+            assert!(off < 1e-9, "{print:?} in print, {canvas:?} on the canvas");
         }
     }
 

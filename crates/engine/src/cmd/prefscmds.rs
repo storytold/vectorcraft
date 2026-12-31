@@ -282,6 +282,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("actionStudioAutoRecord", "General", "Options", "Start Action Studio Recording Automatically", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
+    p!(
+        at "Control bar with a key object: Transform Each",
+        "transformKeyObjectEach",
+        "General",
+        "Options",
+        "Transform Each with Key Object",
+        bool
+    ),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("alignOutsideEdges", "General", "Options", "Show Outside Edge Align Buttons", bool),
     p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),

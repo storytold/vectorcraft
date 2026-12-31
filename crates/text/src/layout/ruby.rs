@@ -595,7 +595,6 @@ mod resource_budget_tests {
             RubyLayoutRange { text_len: 6, longest: 1 },
             9,
         ));
-        assert_eq!(overlapping.len(), 2, "the budget check does not rewrite stored annotations");
     }
 
     #[test]

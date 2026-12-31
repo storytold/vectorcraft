@@ -293,7 +293,8 @@ fn a_window_in_full_screen_leaves_it_first() {
     window.app.ui.application_frame = false;
     let mut asked = || {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), ..Default::default() };
-        let out = window.ctx.run_ui(raw, |ui| assert!(!window.app.follow_frame(ui.ctx(), true, false)));
+        let mut out = window.ctx.run_ui(raw, |ui| assert!(!window.app.follow_frame(ui.ctx(), true, false)));
+        out.textures_delta.clear();
         let commands = &out.viewport_output[&ViewportId::ROOT].commands;
         assert_eq!(window.app.frame_phase(), Phase::Framed);
         commands.contains(&ViewportCommand::Fullscreen(false))
@@ -311,9 +312,10 @@ fn a_window_without_its_frame_leaves_full_screen() {
         window.settle();
         window.run(FRAME, json!({ "on": on })).unwrap();
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), ..Default::default() };
-        let out = window.ctx.run_ui(raw, |ui| {
+        let mut out = window.ctx.run_ui(raw, |ui| {
             window.app.follow_frame(ui.ctx(), true, true);
         });
+        out.textures_delta.clear();
         let commands = &out.viewport_output[&ViewportId::ROOT].commands;
         assert!(commands.contains(&ViewportCommand::Fullscreen(false)), "frame on: {on}");
     }
