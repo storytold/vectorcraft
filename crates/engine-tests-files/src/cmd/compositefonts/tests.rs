@@ -273,6 +273,100 @@ fn replacing_a_font_with_a_composite_font_names_it() {
     assert_eq!((t.runs[0].style.font_family.as_str(), t.runs[0].style.font_style.as_str()), ("CF Replace", "Bold"));
 }
 
+/// Replace Missing Fonts puts the new font in the part of a composite font that type or a Ruby reading
+/// is drawn in when that part's font is missing, whichever part it is. The type stays in the composite
+/// font, and the part keeps its size. A missing font that no type is drawn in stays as it is.
+#[test]
+fn replace_missing_fonts_changes_the_missing_parts_in_use() {
+    use vectorcraft_doc::CharClass::{self, Kanji, Roman};
+    const GONE: &str = "No Such Part Font";
+    let missing = |s: &mut Session| s.execute("text.missingFonts", &json!({})).unwrap()["count"].as_u64();
+    let part = |s: &Session, class: CharClass| {
+        let part = s.doc().unwrap().doc.composite_fonts[0].parts.get(class).clone();
+        (part.font, part.size)
+    };
+    for (lost, class, typed, reading) in [("roman", Roman, "漢Ab", ""), ("kanji", Kanji, "漢Ab", ""), ("roman", Roman, "漢字", "ab")] {
+        let mut s = session();
+        let mut f = font("CF Lost Part");
+        f["parts"][lost] = json!({"font": GONE, "size": 50});
+        s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+        let other = part(&s, if class == Roman { Kanji } else { Roman });
+        let create = json!({"x": 10, "y": 50, "text": typed, "size": 20, "font": "CF Lost Part"});
+        let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+        if !reading.is_empty() {
+            s.execute("type.ruby", &json!({"ids": [id], "text": reading, "start": 0, "end": 3})).unwrap();
+        }
+        assert_eq!(missing(&mut s), Some(1), "CONTROL: {lost}");
+        let before = steps(&s);
+        let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
+        assert_eq!((r["runs"].as_u64(), r["font"].as_str()), (Some(1), Some("Source Sans 3")), "{lost}: {r}");
+        assert_eq!(steps(&s), before + 1, "{lost}");
+        assert_eq!(missing(&mut s), Some(0), "{lost}");
+        assert_eq!(text(&s, id).runs[0].style.font_family, "CF Lost Part", "{lost}");
+        assert_eq!(part(&s, class), ("Source Sans 3".to_string(), 50.0), "{lost}");
+        assert_eq!(part(&s, if class == Roman { Kanji } else { Roman }), other, "{lost}: the other part stays");
+        let again = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap_err();
+        assert_eq!(again.to_string(), "No fonts are missing");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(part(&s, class).0, GONE, "{lost}");
+        assert_eq!(missing(&mut s), Some(1), "{lost}: Undo registers the font as it was");
+    }
+    // Only Roman type, drawn in an installed font, beside a missing Kanji part.
+    let mut s = session();
+    let mut f = font("CF Unused Part");
+    f["parts"]["kanji"]["font"] = json!(GONE);
+    f["parts"]["roman"]["font"] = json!("Inter");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [f]})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Unused Part"})).unwrap();
+    let error = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap_err();
+    assert_eq!(error.to_string(), "No fonts are missing");
+    assert_eq!(part(&s, Kanji).0, GONE);
+}
+
+/// A part can't be set in a composite font, so a composite font as the new font sets the type itself.
+/// Type already in that font can't change, and no undo step is recorded for it. The reply warns when the
+/// new font lacks a part of the type too.
+#[test]
+fn replace_missing_fonts_with_a_composite_font_sets_the_type_of_missing_parts() {
+    let mut s = session();
+    let lost = |name: &str| {
+        let mut f = font(name);
+        f["parts"]["roman"]["font"] = json!("No Such Part Font");
+        f
+    };
+    s.execute("type.compositeFonts.set", &json!({"fonts": [lost("CF Lost"), lost("CF Lost Too"), font("CF Whole")]})).unwrap();
+    let create = json!({"x": 10, "y": 50, "text": "漢Ab", "size": 20, "font": "CF Lost"});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    let before = steps(&s);
+    let error = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Lost"})).unwrap_err();
+    assert_eq!(error.to_string(), "The missing fonts are parts of the replacement font");
+    assert_eq!(steps(&s), before);
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Lost Too"})).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("No Such Part Font")), "{r}");
+    let r = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CF Whole"})).unwrap();
+    assert_eq!((r["runs"].as_u64(), r["font"].as_str()), (Some(1), Some("CF Whole")), "{r}");
+    assert!(r.get("warning").is_none(), "{r}");
+    assert_eq!(text(&s, id).runs[0].style.font_family, "CF Whole");
+    assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
+}
+
+/// The PostScript name of an installed font that a composite font of the document hides is refused, since
+/// the part would name the composite font.
+#[test]
+fn replace_missing_fonts_refuses_a_font_that_a_composite_font_hides() {
+    let mut s = session();
+    let mut lost = font("CF Hiding Lost");
+    lost["parts"]["roman"]["font"] = json!("No Such Part Font");
+    s.execute("type.compositeFonts.set", &json!({"fonts": [lost, font("CF Hiding")]})).unwrap();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": "CF Hiding Lost"})).unwrap();
+    install("CF Hiding");
+    let before = steps(&s);
+    let error = s.execute("addon.cleanup.replaceFonts", &json!({"font": "CFHiding"})).unwrap_err();
+    assert!(error.to_string().contains("is set in `CF Hiding`, a composite font"), "{error}");
+    assert_eq!(steps(&s), before);
+    assert_eq!(s.doc().unwrap().doc.composite_fonts[0].parts.roman.font, "No Such Part Font");
+}
+
 /// When a part's font is missing, though the Kanji part's is installed, text.missingFonts names
 /// that part's font for type with characters in that part, text.fonts shows the composite font as
 /// missing (resolved in the fallback font that draws that part), and setting type in it warns;

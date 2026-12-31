@@ -166,6 +166,37 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_type_in_one_symbol()
     }
 }
 
+/// Copies that a Transform effect makes of live type do not make up for warped type in the same missing
+/// font, in the art of a symbol or of a symbol inside it. Without warped type no font is named.
+#[test]
+fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol() {
+    const FONT: &str = "No Such Svg Copied Symbol Family";
+    for (warped, nested) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut create = |y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let ids = [create(60), create(160)];
+        let copies = json!({"moveH": 60, "copies": 2});
+        s.execute("effect.apply", &json!({"id": ids[0], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        if warped {
+            s.execute("effect.apply", &json!({"id": ids[1], "effect": "warp.arc", "item": null})).unwrap();
+        }
+        s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap();
+        if nested {
+            let inner = s.execute("symbol.place", &json!({"name": "Sign", "x": 200, "y": 300})).unwrap()["id"].as_u64().unwrap();
+            s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
+        }
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        let live = String::from_utf8(svg).unwrap().matches("<text").count();
+        assert!(live >= 3, "CONTROL: the copies stay live, {live}");
+        let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(named, usize::from(warped), "warped {warped}, nested {nested}: {warnings:?}");
+    }
+}
+
 /// Warped type outside the clipping path around it draws nothing, so the live type in the same missing
 /// font is all that uses it. Inside the clipping path the warped type names the font.
 #[test]

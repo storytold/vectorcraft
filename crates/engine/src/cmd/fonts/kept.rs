@@ -38,7 +38,7 @@ struct LostType<'a, 'w> {
     /// Counts the type of the document that is written.
     written: TypeCounter<'w>,
     /// The type in each [`Pair`] compared so far, by the id ([`Self::counts`]).
-    counts: HashMap<NodeId, (TypeCount, TypeCount)>,
+    counts: HashMap<NodeId, PairCount>,
     /// The fonts that the instances written as other art draw, by symbol, overrides and effects.
     drawn: HashMap<(String, String), BTreeSet<UsedFont>>,
     /// The symbols of the instances written as instances, and those whose art is still to be walked.
@@ -144,10 +144,111 @@ impl TypeCounter<'_> {
     }
 }
 
+/// The type in the two objects of a [`Pair`].
+struct PairCount {
+    source: TypeCount,
+    written: TypeCount,
+    /// The fonts of the type in the art of symbols that the written object holds as other art, however many
+    /// type objects use them there ([`SymbolType::lost`]).
+    lost: BTreeSet<FontName>,
+}
+
+/// Objects by their ids. An object inside another one with its id is left out.
+type ById<'n> = HashMap<NodeId, Vec<&'n Node>>;
+
+/// The members of `n` and its opacity mask by their ids.
+fn members_by_id(n: &Node) -> ById<'_> {
+    fn add<'n>(n: &'n Node, around: &mut HashSet<NodeId>, found: &mut ById<'n>) {
+        let outermost = around.insert(n.id);
+        if outermost {
+            found.entry(n.id).or_default().push(n);
+        }
+        add_members(n, around, found);
+        if outermost {
+            around.remove(&n.id);
+        }
+    }
+    fn add_members<'n>(n: &'n Node, around: &mut HashSet<NodeId>, found: &mut ById<'n>) {
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            add(&mask.art, around, found);
+        }
+        n.children().into_iter().flatten().for_each(|c| add(c, around, found));
+    }
+    let mut found = ById::new();
+    add_members(n, &mut HashSet::new(), &mut found);
+    found
+}
+
+/// A walk that finds the type in the art of symbols whose written object holds none. The art of a symbol
+/// keeps its ids where it is written in the place of an instance.
+struct SymbolType<'c, 'a, 'w> {
+    source: &'c mut TypeCounter<'a>,
+    written: &'c mut TypeCounter<'w>,
+    lost: BTreeSet<FontName>,
+}
+
+/// Where [`SymbolType::find`] is in the document.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// Whether the object counts also when it is hidden.
+    shown: bool,
+    /// Whether it is in the art of a symbol.
+    in_symbol: bool,
+    /// Whether it clips, which makes outlines of its type.
+    clips: bool,
+}
+
+impl SymbolType<'_, '_, '_> {
+    /// Looks for the type of `n`, which is at `place`, in `written`.
+    fn find(&mut self, n: &Node, place: Place, written: &ById<'_>) {
+        if !(n.visible || self.source.hidden || place.shown) || n.is_template() {
+            return;
+        }
+        let found = written.get(&n.id).map_or(&[][..], Vec::as_slice);
+        match &n.kind {
+            NodeKind::Text(t) if place.in_symbol && !found.is_empty() => {
+                let kept: Vec<TypeCount> = if place.clips { vec![] } else { found.iter().map(|w| self.written.count(w)).collect() };
+                let fonts = type_fonts(t).into_iter().map(|(family, style, _)| (family, style));
+                self.lost.extend(fonts.filter(|font| kept.iter().all(|count| count.of(font) == 0)));
+            }
+            NodeKind::SymbolInstance { symbol, .. } => self.find_in_symbol(n, symbol, place.clips, found),
+            _ => {}
+        }
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            self.find(&mask.art, Place { shown: false, ..place }, written);
+        }
+        let clip = n.clipping_path_index();
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            let clips = clip == Some(i);
+            self.find(c, Place { shown: clips, clips: place.clips || clips, ..place }, written);
+        }
+    }
+
+    /// Looks for the type that `instance` of `symbol` draws in each of `written`, the objects written in its
+    /// place.
+    fn find_in_symbol(&mut self, instance: &Node, symbol: &str, clips: bool, written: &[&Node]) {
+        if written.is_empty() || self.source.shared_count(true, symbol).fonts.is_empty() {
+            return;
+        }
+        let Some(s) = self.source.d.symbol(symbol) else { return };
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, instance);
+        for w in written {
+            self.find(&art, Place { shown: true, in_symbol: true, clips }, &members_by_id(w));
+        }
+    }
+}
+
 impl LostType<'_, '_> {
-    /// The type in the two objects of `pair`: that of the document, then the written.
-    fn counts(&mut self, (source, written): Pair<'_, '_>) -> &(TypeCount, TypeCount) {
-        self.counts.entry(written.id).or_insert_with(|| (self.source.count(source), self.written.count(written)))
+    /// The type in the two objects of `pair`.
+    fn counts(&mut self, (source, written): Pair<'_, '_>) -> &PairCount {
+        self.counts.entry(written.id).or_insert_with(|| {
+            let mut at = members_by_id(written);
+            at.insert(source.id, vec![written]);
+            let mut symbols = SymbolType { source: &mut self.source, written: &mut self.written, lost: BTreeSet::new() };
+            symbols.find(source, Place { shown: true, ..Place::default() }, &at);
+            let lost = symbols.lost;
+            PairCount { source: self.source.count(source), written: self.written.count(written), lost }
+        })
     }
 
     /// Whether raster effects of `n` made an image, as beside live type with a shadow.
@@ -354,7 +455,8 @@ impl<'a> Printed<'a> {
     }
 
     /// Adds the fonts of the type that `n`, which is written as other art, draws. With `pair`, only those
-    /// that fewer type objects use in its written object than in the document's.
+    /// that fewer type objects use in its written object than in the document's, and those of the type in
+    /// the art of symbols that it holds as other art.
     fn replaced(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, pair: Option<Pair<'_, '_>>, lost: &mut LostType<'a, '_>) {
         if areas.is_some_and(|a| !self.meets(n, a)) {
             return;
@@ -367,10 +469,10 @@ impl<'a> Printed<'a> {
             self.fonts.extend(fonts);
             return;
         };
-        let (source, written) = lost.counts(pair);
+        let count = lost.counts(pair);
         self.fonts.extend(fonts.into_iter().filter(|(family, style, _)| {
             let font = (family.clone(), style.clone());
-            written.of(&font) < source.of(&font).max(1)
+            count.written.of(&font) < count.source.of(&font).max(1) || count.lost.contains(&font)
         }));
     }
 
