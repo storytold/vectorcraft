@@ -369,6 +369,10 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The id of the format of the file [`Self::links_from`], also for a template, which has no
+    /// [`Self::source_file`]. `None` when it isn't known, and for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]). Not saved.
+    pub links_format: Option<&'static str>,
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
@@ -968,6 +972,7 @@ impl DocState {
             import_losses: vec![],
             other_losses: Default::default(),
             links_from: None,
+            links_format: None,
             source_file: None,
             own_file: Default::default(),
             opened_text_as: Default::default(),

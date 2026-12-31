@@ -148,7 +148,7 @@ pub(super) fn write_encoded(
         let writes = planned_writes(&files, linked_at, lossy)?;
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for &(p, bytes, linked) in &writes {
+            for &(p, bytes, linked, _) in &writes {
                 let check = || super::access::may_write_file(p);
                 let checked = if linked { write_image_again(p, bytes, check) } else { check() };
                 checked?;
@@ -158,6 +158,11 @@ pub(super) fn write_encoded(
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
+        }
+        // After the check above, which names two files of the export that are one file.
+        if let Some((source, cmd)) = lossy {
+            let by_name = source.clone().writing(None);
+            writes.iter().try_for_each(|&(path, _, _, main)| super::check_drawing_kept(if main { source } else { &by_name }, [path], cmd))?;
         }
         commit_writes(writes, lossy)?;
     }
@@ -175,28 +180,34 @@ pub(super) fn write_encoded(
     Ok(merge(out, extra))
 }
 
+/// A file an export writes: its path and bytes, whether it is a linked image, and whether it has the
+/// format of the export.
+type PlannedWrite<'a> = (&'a str, &'a [u8], bool, bool);
+
 /// Choose the writes once and check their losses before any file is written. A linked image
 /// whose file already holds its bytes stays out of the write list.
 fn planned_writes<'a>(
     files: &'a [(String, Cow<[u8]>)],
     linked_at: Range<usize>,
     lossy: Option<(&super::LossySource, &str)>,
-) -> Result<Vec<(&'a str, &'a [u8], bool)>> {
+) -> Result<Vec<PlannedWrite<'a>>> {
     let writes: Vec<_> = files
         .iter()
         .enumerate()
-        .map(|(i, (path, bytes))| (path.as_str(), bytes.as_ref(), linked_at.contains(&i)))
-        .filter(|&(path, bytes, linked)| !linked || !holds_bytes(path, bytes))
+        .map(|(i, (path, bytes))| (path.as_str(), bytes.as_ref(), linked_at.contains(&i), i < linked_at.start))
+        .filter(|&(path, bytes, linked, _)| !linked || !holds_bytes(path, bytes))
         .collect();
     if let Some((source, cmd)) = lossy {
-        super::check_files_not_lossy_overwrite(source, writes.iter().map(|&(path, _, _)| path), cmd)?;
+        super::check_losses_kept(source, writes.iter().map(|&(path, _, _, _)| path), cmd)?;
     }
     Ok(writes)
 }
 
 /// Write only the planned files, checking for a changed destination at each write.
-fn commit_writes(writes: Vec<(&str, &[u8], bool)>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
-    for (path, bytes, linked) in writes {
+fn commit_writes(writes: Vec<PlannedWrite<'_>>, lossy: Option<(&super::LossySource, &str)>) -> Result<()> {
+    let by_name = lossy.map(|(source, cmd)| (source.clone().writing(None), cmd));
+    for (path, bytes, linked, main) in writes {
+        let lossy = if main { lossy } else { by_name.as_ref().map(|(source, cmd)| (source, *cmd)) };
         let write = || super::access::write_export_file(path, bytes, None, lossy);
         if linked {
             write_image_again(path, bytes, write)?;
@@ -417,6 +428,15 @@ pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) ->
         None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
     };
     Ok(merge(out, extra))
+}
+
+/// [`write_or_return`] after checking source losses and checking the drawing against the
+/// formats of the write and the target name.
+pub(crate) fn write_kept_or_return(path: Option<&str>, bytes: &[u8], extra: Value, lossy: Option<&super::LossySource>, cmd: &str) -> Result<Value> {
+    if let (Some(path), Some(source)) = (path, lossy) {
+        super::check_files_not_lossy_overwrite(source, [path], cmd)?;
+    }
+    write_or_return(path, bytes, extra)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
