@@ -6095,6 +6095,59 @@ mod tests {
         }
     }
 
+    /// The inline graphics of type that only clips in a symbol count when something else can paint the type: an
+    /// instance that gives it a fill, or a step of a blend that takes the fill of the other key. The instances of
+    /// such a symbol are staged as groups of its art, since Offset Path reshapes the image in the graphic.
+    #[test]
+    fn a_symbol_counts_the_inline_graphics_of_type_that_an_instance_or_a_blend_can_paint() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Effect, Node, Symbol, SymbolOverride};
+
+        let (mut doc, turned) = turned_square();
+        let [mut clipped, painted] = [Paint::None, Paint::solid(Color::BLACK)].map(|fill| {
+            let mut clip = type_showing(&mut doc, "S");
+            let NodeKind::Text(text) = &mut clip.kind else { panic!("expected type") };
+            for run in &mut text.runs {
+                run.style.fill = fill.clone();
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            group
+        });
+        clipped.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        let keys = vec![Arc::new(clipped.clone()), Arc::new(painted)];
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+        for (name, art) in [("S", turned), ("Clipped", clipped), ("Blended", blend)] {
+            doc.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        }
+        let found = |doc: &vectorcraft_doc::Document| {
+            let symbols = super::StagedSymbols::of(doc, &super::overridden_symbols(doc));
+            ["S", "Clipped", "Blended"].map(|name| (symbols.moves(name), symbols.placed_apart(name, false)))
+        };
+        assert_eq!(found(&doc), [(true, false), (false, false), (true, true)]);
+
+        // Another opacity does not paint the type.
+        let faded = SymbolOverride { path: vec![0], opacity: Some(0.5), ..Default::default() };
+        let filled = SymbolOverride { path: vec![0], fill: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+        for (change, counts) in [(faded, false), (filled, true)] {
+            let kind = NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut instance = Node::new(doc.alloc_id(), kind);
+            instance.extras_mut().symbol_overrides = vec![change];
+
+            // An instance in a placed file counts as one in the layers does.
+            let key = format!("engine-painted-clip-{counts}");
+            let (host, _) = placing(&key, 61 + u8::from(counts), doc.clone(), vec![instance.clone()]);
+            let mounted = host.with_placed_art();
+            let symbols = super::StagedSymbols::of(&mounted, &super::overridden_symbols(&mounted));
+            let clipped = mounted.symbols.iter().find(|s| s.name.ends_with("Clipped")).expect("the file shows the symbol");
+            assert_eq!(symbols.placed_apart(&clipped.name, false), counts, "in a placed file");
+
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+            assert_eq!(found(&doc), [(true, false), (counts, counts), (true, true)]);
+        }
+    }
+
     /// Past the image limit, an inline graphic keeps showing its symbol, and the fallback is recorded.
     #[test]
     fn an_inline_graphic_past_the_image_limit_shows_its_symbol() {
