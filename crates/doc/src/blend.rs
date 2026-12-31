@@ -24124,7 +24124,7 @@ mod tests {
         let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
         let (a, b) = (key(&bent), key(&line));
         let most = most_step_anchors(&a, &b);
-        assert!(most >= REFINE_GROWTH * (2 + 3 - 3) + 1, "the hair-off pair was bounded by its station union: {most}");
+        assert!(most > REFINE_GROWTH * (2 + 3 - 3), "the hair-off pair was bounded by its station union: {most}");
         let pair = PathPair::new(&bent, &line, (None, None));
         for t in [0.25, 0.5, 0.75] {
             let step = &pair.at(t).subpaths[0];
