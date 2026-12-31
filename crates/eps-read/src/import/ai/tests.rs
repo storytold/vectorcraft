@@ -9397,8 +9397,10 @@ fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
     // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
     assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
     // Pairs that give no code a name are no pairs.
-    let setup = plain("SimSun").replace("\n[/", "\n[ 256/ccaron/");
-    assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\316\\304"), ["中文"]);
+    for code in ["256", "200.5"] {
+        let setup = plain("SimSun").replace("\n[/", &format!("\n[ {code}/ccaron/"));
+        assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\316\\304"), ["中文"], "{code}");
+    }
     let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
     let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
     let texts = art_texts(&read(data.as_bytes()).unwrap().doc);

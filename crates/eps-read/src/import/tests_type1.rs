@@ -283,6 +283,16 @@ fn reordered_stringwidth_agrees_with_charpath() {
     ));
 }
 
+/// Measure separate right-to-left codes by the same advances that show uses.
+#[test]
+fn right_to_left_stringwidth_agrees_with_show() {
+    let setup = required_ligature_setup();
+    check(&format!(
+        "{setup} gsave nulldevice 10 20 moveto (\\310\\311) show currentpoint pop grestore 10 sub \
+         (\\310\\311) stringwidth pop sub abs 0.01 lt"
+    ));
+}
+
 /// Start a stretch at a mark that tracking cannot reach in either writing direction.
 #[test]
 fn a_mark_beyond_tracking_starts_a_stretch() {
@@ -364,6 +374,15 @@ fn text_that_a_line_would_reorder_keeps_the_files_order() {
     assert_eq!(drawn.iter().map(|d| d.0).collect::<String>(), "A\u{5D0}1");
     let steps: Vec<f64> = drawn.windows(2).map(|w| w[1].1 - w[0].1).collect();
     assert!(steps.iter().all(|x| (x - 20.0).abs() < 0.05), "{drawn:?}");
+}
+
+/// Keep a Hebrew word together when another stretch uses separate objects.
+#[test]
+fn only_reordered_stretches_are_split() {
+    let names = "dup 200 /afii57664 put dup 201 /afii57665 put dup 202 /uni05D2 put";
+    let r = helvetica_with(names, "0.2 0.2 scale 10 20 moveto (A\\3101\\310\\311\\312) [20 20 300 20 20 20] xshow");
+    let shown: Vec<_> = texts(&r).iter().map(TextObject::plain_text).collect();
+    assert_eq!(shown, ["A", "א", "1", "גבא"]);
 }
 
 /// Keep a mark in its letter group when the text needs reordering.

@@ -1089,9 +1089,9 @@ impl Interp<'_> {
 
     /// Lay out the characters for measuring or outlining.
     fn set_text(&mut self, typed: &Typed, at: Point) -> Res<(TextObject, TextLayout, Vec2)> {
-        // `show` sets a ligature's letters apart, so they are measured and outlined that way too.
-        let ligature = typed.codes.iter().any(|&(_, n)| n > 1);
-        let (mut t, layout, moved) = if ligature { self.set_placed_text(typed, at, false) } else { self.set_text_in(typed, at, false) }?;
+        // Match how `show` places reordered letters and letters that share a code.
+        let placed = typed.is_turned() || typed.codes.iter().any(|&(_, n)| n > 1);
+        let (mut t, layout, moved) = if placed { self.set_placed_text(typed, at, false) } else { self.set_text_in(typed, at, false) }?;
         // The layout sets the spaces at the left end of a right-to-left line before its start.
         let left = layout.glyphs.iter().map(|g| g.origin.x).fold(0.0, f64::min);
         if typed.is_right_to_left() && left < 0.0 {
@@ -3248,24 +3248,18 @@ fn ordered_stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64, 
         return stretches;
     }
     let mut chars = typed.shown().chars();
-    let in_place = stretches.iter().all(|stretch| {
+    let mut ordered = Vec::with_capacity(stretches.len());
+    for stretch in stretches {
         let part = take_chars(&mut chars, stretch.chars);
         let own = typed.codes.get(stretch.codes.clone()).unwrap_or_default();
         let typed = Typed::of(part, own, vertical);
-        typed.in_place && !(kept && typed.mirrors)
-    });
-    if in_place {
-        return stretches;
+        if typed.in_place && !(kept && typed.mirrors) {
+            ordered.push(stretch);
+        } else {
+            ordered.extend(one_by_one(stretch, part, own, moves));
+        }
     }
-    let mut chars = typed.shown().chars();
-    stretches
-        .into_iter()
-        .flat_map(|stretch| {
-            let part = take_chars(&mut chars, stretch.chars);
-            let own = typed.codes.get(stretch.codes.clone()).unwrap_or_default();
-            one_by_one(stretch, part, own, moves)
-        })
-        .collect()
+    ordered
 }
 
 /// Take up to `n` characters as a slice of the original string.
@@ -3777,7 +3771,26 @@ pub(super) fn glyph_char(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_KEYS, Dict, DictRef, Key, Obj, copied, font_bytes, glyph_char};
+    use super::{COPY_KEYS, Dict, DictRef, Key, Obj, Op, PsError, SHOWN_BYTES, copied, extra_char_bytes, font_bytes, glyph_char};
+    use crate::import::tests_strings::after;
+
+    /// Release the bytes charged for the first code when the second code cannot fit.
+    #[test]
+    fn expanded_glyph_names_release_memory_when_decoding_runs_out() {
+        let mut it = after(
+            b"/Helvetica findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall\n\
+              /Encoding StandardEncoding 256 array copy dup 200 /uni00410042 put def\n\
+              currentdict end /TestEncoding exch definefont pop /TestEncoding 20 selectfont <c8c8>",
+        );
+        let room = 2 * (1 + SHOWN_BYTES) + extra_char_bytes(2);
+        it.alloc((1 << 30) - it.allocated() - room).unwrap();
+        let before = it.allocated();
+        it.peak = before;
+        assert_eq!(it.op(Op::StringWidth), Err(PsError::Limit("the program uses too much memory")));
+        assert_eq!(it.peak, before + room);
+        assert_eq!(it.allocated(), before);
+        it.release();
+    }
 
     /// A copy of a font's dictionary takes no more memory than [`font_bytes`] counts for it, also
     /// when the program has removed most of the dictionary's entries.

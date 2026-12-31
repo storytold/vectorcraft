@@ -1170,7 +1170,7 @@ fn encoding_pairs(table: &mut [NamedCode], vals: &[V]) -> bool {
     let mut paired = false;
     for v in vals {
         match v {
-            V::Num(n) => code = (0.0..256.0).contains(n).then_some(*n as usize),
+            V::Num(n) => code = ((0.0..256.0).contains(n) && n.fract() == 0.0).then_some(*n as usize),
             V::Name(name) => {
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
