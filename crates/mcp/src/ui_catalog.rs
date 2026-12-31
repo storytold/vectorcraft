@@ -263,7 +263,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.preferences.toggle",
         "Toggle Preference",
         "",
-        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on. On Linux and the BSDs, systemTitleBar and appTitleBar select the System or VectorCraft choice of Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.",
     ),
     (
         "ui.whileHeld",
@@ -2511,7 +2511,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.action.stop",
         "Stop Playing/Recording",
         "",
-        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop or a step's dialog, whose message box or dialog closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. With nothing recording or playing it changes nothing → {stopped}",
+        "{} end the Actions panel's recording and keep its steps, in the action ui.action.new or ui.action.record made for it, or the action ui.action.record named, at the place it named, as the panel's Stop Playing/Recording button does. It also ends an action playing step by step or with pauses, or one waiting at a stop or a step's dialog, whose message box or dialog closes: the steps played stay and the rest do not run. Recorded steps still past 10,000 in the action, or past 8 MiB in its set's action set file, are left out, and the status bar names the limit. While a file is read in the background for a command of the recording, such as Update Link, it is an error and the recording goes on. With nothing recording or playing it changes nothing → {stopped}",
     ),
     (
         "ui.action.insertStop",

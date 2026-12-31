@@ -149,7 +149,7 @@ A file opened from the file manager (double-click, Open With, a drop on the exec
 
 ## Linux: Wayland and X11
 
-On GNOME/Wayland, enable **Preferences › User Interface › System Title Bar** and restart to use winit's font-free Adwaita window controls (`wayland-csd-adwaita-notitle`); the app bar is the title bar by default only on a Wayland compositor that leaves the window's frame to the app, such as GNOME's, in a window not opened through XWayland (see the drop and pen items below). On X11, on a Wayland compositor that draws server-side decorations such as KDE Plasma, and in a window opened through XWayland, enable **Preferences › User Interface › VectorCraft Title Bar on Every Desktop** and restart to use the app bar as the title bar instead of the desktop's frame. `VECTORCRAFT_TITLEBAR=app`, `=system` or `=desktop` chooses the frame for one run and takes precedence over System Title Bar and VectorCraft Title Bar on Every Desktop. The variable is case-sensitive and surrounding spaces are ignored; any other value, such as `unknown`, is ignored and does not override System Title Bar.
+On GNOME/Wayland, set **Preferences › User Interface › Title Bar** to **System** and restart to use winit's font-free Adwaita window controls (`wayland-csd-adwaita-notitle`); the app bar is the title bar by default only on a Wayland compositor that leaves the window's frame to the app, such as GNOME's, in a window not opened through XWayland (see the drop and pen items below). On X11, on a Wayland compositor that draws server-side decorations such as KDE Plasma, and in a window opened through XWayland, set **Title Bar** to **VectorCraft** and restart to use the app bar as the title bar instead of the desktop's frame. `VECTORCRAFT_TITLEBAR=app`, `=system` or `=desktop` chooses the frame for one run and takes precedence over Title Bar. The variable is case-sensitive and surrounding spaces are ignored; any other value, such as `unknown`, is ignored and does not override Title Bar.
 
 The window runs natively on Wayland (eframe's `wayland` feature) and on X11. On machines with two GPUs it renders on the one the desktop runs on unless Preferences say otherwise; see [Desktop graphics processor](#desktop-graphics-processor) (#502). The system clipboard (`apps/vectorcraft/src/clipboard.rs`) is craft-libs' `SystemClipboard` (`craft::platform::clipboard`):
 
@@ -397,6 +397,11 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   own value is one. When a list that the step reads moves, the error names the file and the path to correct.
   For a new command, draw `assets/icons/dc-<name>.svg`, list it in `ASSETS.md`, and add it to `COMMAND_DRAWINGS` and
   `ICONS` in `crates/ui-egui/src/custom_toolbars/icons.rs`. Drawings for other buttons belong in `icon_data.rs`.
+  The step also renders every drawing in `assets/icons` at 10 pixels per unit. It fails when a drawing other than
+  `dc-blank` has no ink, when the ink goes past the box of 24 units, or when the longer side of the ink is under
+  20 units. Line widths count. It also fails on a filter, which it does not measure, and on a shape that reaches more
+  than 12 units past the box, even when it is clipped. A symbol that is small by design, such as a chevron, is an
+  entry of `SMALL` in `xtask/src/test_lint/icons/ink.rs` with its reason.
   A command whose button shows text by design, such as a size, is an entry of
   `crates/ui-egui/src/custom_toolbars/text_buttons.txt` with its reason, and an
   option button that shows a word is an entry of `WORD_BUTTONS` in `xtask/src/test_lint/icons.rs`. The source scan can

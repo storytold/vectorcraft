@@ -357,7 +357,7 @@ mod tests {
         let commands: std::collections::HashSet<&str> = crate::custom_toolbars::icons::COMMAND_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let resolves = |id: &str| !commands.contains(id) && has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let here = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"));
         let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -433,18 +433,24 @@ mod tests {
     // as opaque as the line, so the line vanished where it crossed the bar.
     #[test]
     fn the_cap_icons_mark_the_path_end_in_one_place_over_a_lighter_stroke() {
-        // The path ends here in the three icons. The line runs past the stroke above and below, and through it.
-        const END: f32 = 13.65;
+        // Above the stroke an icon has the line alone, so the middle of its ink there is where the path ends.
+        let end_of = |icon: &dyn Fn(f32, f32) -> i32| {
+            let inked: Vec<f32> = (0..240).map(|x| x as f32 / 10.0).filter(|&x| icon(x, 4.5) > 0).collect();
+            (inked[0] + inked[inked.len() - 1]) / 2.0
+        };
+        let end = end_of(&icon_coverage("dc-cap-butt"));
+        // The line runs past the stroke above and below, and through it.
         for name in ["dc-cap-butt", "dc-cap-round", "dc-cap-square"] {
             let icon = icon_coverage(name);
+            assert!((end_of(&icon) - end).abs() < 0.1, "{name} ends the path at {}, the butt cap at {end}", end_of(&icon));
             for (y, place) in [(4.5, "above the stroke"), (10.2, "in the stroke"), (19.5, "below the stroke")] {
-                let (line, beside) = (icon(END, y), icon(11.0, y));
+                let (line, beside) = (icon(end, y), icon(end - 2.65, y));
                 assert!(line >= beside + STANDS_OUT, "{name}: the end-of-path line ({line}) does not stand out {place} ({beside})");
             }
-            assert!(icon(11.0, 10.2) > 0, "{name} draws no stroke up to the end of the path");
+            assert!(icon(end - 2.65, 10.2) > 0, "{name} draws no stroke up to the end of the path");
         }
         // Past the end of the path: nothing for Butt, a full corner for Square, and Round's curve inside that corner.
-        let past = |name: &str| (icon_coverage(name)(16.5, 10.2) > 0, icon_coverage(name)(18.0, 8.0) > 0);
+        let past = |name: &str| (icon_coverage(name)(end + 2.85, 10.2) > 0, icon_coverage(name)(end + 4.35, 7.5) > 0);
         assert_eq!([past("dc-cap-butt"), past("dc-cap-round"), past("dc-cap-square")], [(false, false), (true, false), (true, true)]);
     }
 
@@ -636,7 +642,7 @@ mod tests {
         // The Classic set's own icons are the app's drawings of the same name.
         for (name, svg) in CLASSIC_ICONS.icons {
             let file = name.strip_prefix("classic-").unwrap_or_else(|| panic!("{name}"));
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
+            let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
             assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), *svg, "{name}");
         }
     }

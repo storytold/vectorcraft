@@ -374,8 +374,9 @@ fn clipping_type<'a>(n: &'a Node, clips: bool, out: &mut HashMap<NodeId, &'a Tex
 
 /// Whether type wraps around the same outlines with the same options in `a` and `b`. The outlines of a
 /// group's members can be together in one shape or apart, and copies can repeat them. Together and apart
-/// differ with Invert Wrap, where type keeps to the area that all shapes share, and with a negative
-/// offset, which shrinks the joined area once: such shapes compare whole.
+/// differ with Invert Wrap, where type keeps to the area that all shapes share, with a negative
+/// offset, which shrinks the joined area once, and for a group that type wraps around by its bounding
+/// rectangle ([`vectorcraft_text::wraps_by_box`]): such shapes compare whole.
 fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
     fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
         a == b || a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o))
@@ -383,10 +384,13 @@ fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
     if a == b {
         return true;
     }
-    let parts = |shapes: &[WrapShape]| -> (Vec<WrapShape>, Vec<(TextWrap, SubPath)>) {
-        let (split, whole): (Vec<&WrapShape>, Vec<&WrapShape>) = shapes.iter().partition(|s| !s.wrap.invert && s.wrap.offset >= 0.0);
-        let outlines = split.into_iter().flat_map(|s| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect();
-        (whole.into_iter().cloned().collect(), outlines)
+    // The shapes that compare whole, with whether type wraps by their box, and the outlines of the others.
+    type Parts = (Vec<(WrapShape, bool)>, Vec<(TextWrap, SubPath)>);
+    let parts = |shapes: &[WrapShape]| -> Parts {
+        let boxed = vectorcraft_text::wraps_by_box(shapes);
+        let (split, whole): (Vec<_>, Vec<_>) = shapes.iter().zip(boxed).partition(|(s, by_box)| !by_box && !s.wrap.invert && s.wrap.offset >= 0.0);
+        let outlines = split.into_iter().flat_map(|(s, _)| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect();
+        (whole.into_iter().map(|(s, by_box)| (s.clone(), by_box)).collect(), outlines)
     };
     let ((whole_a, outlines_a), (whole_b, outlines_b)) = (parts(a), parts(b));
     same(&whole_a, &whole_b) && same(&outlines_a, &outlines_b)

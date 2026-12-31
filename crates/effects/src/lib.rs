@@ -68,6 +68,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 mod tile_work;
+mod touching;
 pub mod trap;
 mod type_combine;
 mod type_overlap;
@@ -106,9 +107,10 @@ pub use bake::{
     group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
     inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends,
     keeps_spot_blends, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look,
-    paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names,
-    separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects,
-    try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips, written_anchors,
+    paints_with_a_brush, patterns_left_incomplete, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, reserved_symbol_names, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in,
+    take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips,
+    written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -191,9 +193,9 @@ pub use reshape::{
     outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece,
     painted_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
     remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked,
-    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, shares_ids, split_type_rows, stroke_boundary, take_row_copies,
-    try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_empty_type_clip, unmark_inlines,
-    unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
+    reshape_with_complete_inlines, run_effects_on_flat_art, separate_clipping_text_paint, separate_type_clip, shares_ids, split_type_rows,
+    stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
+    unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -229,6 +231,7 @@ pub use tile_work::{
     DashPen, FREE_PERIOD_COPIES, MIN_GRADIENT_BAND, PeriodCopies, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt,
     TypePieces, TypeStrokes, type_as_outlines, type_beside_text,
 };
+pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
 pub use type_overlap::glyphs_overlap;

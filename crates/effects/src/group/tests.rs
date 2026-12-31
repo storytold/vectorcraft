@@ -41,6 +41,91 @@ fn pathfinder_operations_count_their_booleans() {
     assert!(vectorcraft_three_d::within_geometry_work(least - 1, || compound_shape_area(None, &shape, None)).is_none());
 }
 
+/// The live Pathfinder effects that join shapes, and a compound shape, close a gap between their members that
+/// is too thin to see. A member that a compound shape subtracts is not put on the edge beside it.
+#[test]
+fn live_operations_that_join_members_close_a_thin_gap() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let members = || vec![sq(1, 0.0, red), sq(2, 10.004, red)];
+    let contours = |shapes: &[Arc<Node>]| shapes.iter().filter_map(|n| geometry(n)).map(|(p, _)| p.subpaths.len()).sum::<usize>();
+    for effect in ["pathfinder.add", "pathfinder.exclude", "pathfinder.merge"] {
+        let mut group = Node::group(NodeId(10), members());
+        group.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+        assert_eq!(contours(&pathfinder_children(None, &group, None).unwrap()), 1, "{effect}");
+    }
+    let mut shape = Node::group(NodeId(10), members());
+    shape.extras_mut().compound_shape = true;
+    assert_eq!(compound_shape_area(None, &shape, None).unwrap().subpaths.len(), 1);
+
+    let mut parts: Vec<(PathData, FillRule)> = members().iter().filter_map(|n| geometry(n)).collect();
+    let drawn = parts.clone();
+    close_member_gaps(&[(po::BoolOp::Union, 1), (po::BoolOp::Difference, 1)], &mut parts).unwrap();
+    assert_eq!(parts, drawn);
+}
+
+#[test]
+fn stopping_the_gap_search_keeps_the_gap_and_reports_an_incomplete_effect() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let leaves = [sq(1, 0.0, red).as_ref().clone(), sq(2, 10.004, red).as_ref().clone()];
+    let unite = || united_leaves(&leaves, po::DEFAULT_PRECISION, po::DEFAULT_PRECISION).unwrap().0;
+    assert_eq!(unite().subpaths.len(), 1);
+    // End the work limit before reading the effect state so the limit itself cannot set it.
+    let (fallback, incomplete) = crate::noting_incomplete_effects(|| vectorcraft_three_d::within_geometry_work(0, unite));
+    assert_eq!(fallback.subpaths.len(), 2);
+    assert!(incomplete);
+}
+
+/// A member that is added in front of one that cuts closes the gap to the edge of the cut, and is not put on an
+/// edge that the cut removed.
+#[test]
+fn members_close_gaps_to_what_a_cut_leaves() {
+    use po::BoolOp::{Difference, Union};
+    let bar = |x0: f64, x1: f64| (shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), FillRule::NonZero);
+    let members = [(Union, 1), (Difference, 1), (Union, 1)];
+    let mut parts = [bar(0.0, 20.0), bar(10.0, 30.0), bar(10.004, 15.0)];
+    close_member_gaps(&members, &mut parts).unwrap();
+    assert_eq!(member_area(&members, &parts).unwrap().subpaths.len(), 1);
+
+    let mut parts = [bar(0.0, 20.0), bar(10.0, 30.0), bar(20.004, 25.0)];
+    let drawn = parts.clone();
+    close_member_gaps(&members, &mut parts).unwrap();
+    assert_eq!(parts, drawn);
+}
+
+/// Past the segments that the areas after the cuts can use, a compound shape is incomplete only when a member
+/// beside an edge leaves a thin gap. Without one it is made in full, as when no gaps are looked for.
+#[test]
+fn a_compound_shape_past_the_area_limit_is_incomplete_only_with_a_gap() {
+    use vectorcraft_doc::ShapeMode::{Add, Subtract};
+    const CUTS: u32 = 5;
+    let teeth = PATHFINDER_MAX_SEGMENTS / 3;
+    let mut outline = vec![Point::new(1000.0, 0.0), Point::new(0.0, 0.0)];
+    outline.extend((0..teeth).map(|i| Point::new(1000.0 * i as f64 / teeth as f64, 100.0 + (i % 2) as f64)));
+    let back = PathData::single(craft_geom::SubPath::polyline(&outline, true));
+    // Each cut makes a hole with a square in it. The last square starts at `from` in its hole, which starts at 410.
+    let made = |from: f64| {
+        let mut shape = Node::group(NodeId(1), vec![]);
+        shape.extras_mut().compound_shape = true;
+        let mut add = |path, mode| {
+            let children = shape.children_mut().unwrap();
+            let mut member = Node::path(NodeId(2 + children.len() as u64), path, Appearance::default());
+            member.extras_mut().shape_mode = mode;
+            children.push(Arc::new(member));
+        };
+        add(back.clone(), Add);
+        for cut in 0..CUTS {
+            let x = 10.0 + 100.0 * f64::from(cut);
+            let start = if cut + 1 == CUTS { from } else { x + 2.0 };
+            add(shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Subtract);
+            add(shapes::rectangle(Rect::new(start, 12.0, x + 8.0, 18.0)), Add);
+        }
+        crate::noting_incomplete_effects(|| compound_shape_area(None, &shape, None).unwrap().subpaths.len())
+    };
+    assert_eq!(made(412.0), (11, false), "no edges beside each other");
+    assert_eq!(made(410.0), (10, false), "edges that meet");
+    assert_eq!(made(410.004), (11, true), "a thin gap");
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });

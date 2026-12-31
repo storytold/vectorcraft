@@ -56,6 +56,29 @@ fn release_returns_the_members_as_they_were() {
     assert!(s.execute("object.compoundShape.setMode", &json!({"mode": "add"})).is_err());
 }
 
+/// Expand gives the area that the canvas shows of a member group whose effects are a Transform and a plug-in that
+/// is not installed: the Transform is applied, and the reply warns about the plug-in.
+#[test]
+fn expand_applies_the_transform_of_a_member_with_a_missing_plug_in() {
+    use crate::cmd::INCOMPLETE_EFFECT_WARNING;
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let (mut s, back, front) = two_squares();
+    run(&mut s, "select.set", json!({"ids": [front.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    let effects = [effect("distort.transform", json!({"moveH": 100})), effect("plugin.test.engine.compoundabsent", json!({}))];
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(group).unwrap().appearance.effects.extend(effects);
+    run(&mut s, "select.set", json!({"ids": [back.0, group.0]}));
+    let shape = make(&mut s, "add");
+    assert!((drawn(&s, shape) - 20_000.0).abs() < 0.01);
+    let reply = run(&mut s, "object.compoundShape.expand", json!({}));
+    let expanded = NodeId(reply["ids"][0].as_u64().unwrap());
+    let warning = INCOMPLETE_EFFECT_WARNING;
+    assert_eq!(reply, json!({"ids": [expanded.0], "warning": warning, "warningDetails": [warning]}));
+    let bounds = node(&s, expanded).geometric_bounds().unwrap();
+    assert!((bounds.x0 - 0.0).abs() < 1e-6 && (bounds.x1 - 250.0).abs() < 1e-6, "{bounds:?}");
+}
+
 /// A group that holds an Intertwine adds the area of the Intertwine's members to a compound shape and
 /// gives it the paint of the frontmost one.
 #[test]

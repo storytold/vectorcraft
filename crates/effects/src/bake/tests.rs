@@ -3794,6 +3794,31 @@ fn the_layers_take_the_repeater_allowance_before_the_tiles() {
     drop(budget);
 }
 
+/// Only the patterns whose tiles find too little left of the shared limit are named, and none when a tile has room.
+#[test]
+fn patterns_with_an_incomplete_tile_are_named() {
+    let mut d = doc_with(distorted_repeater(900));
+    let layer = d.layers[0].id;
+    for (at, name) in [(1, "Tile"), (2, "Plain")] {
+        d.insert(Some(layer), at, patterned(700 + at as u64, name)).unwrap();
+    }
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(910))]));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Plain", vec![Arc::new(moved_square(800))]));
+    let named = |d: &Document, room: usize| -> Vec<String> {
+        let before = (group_effects_left_out(), crate::incomplete_bakes());
+        let mut names: Vec<_> = with_repeater_allowance(room, || patterns_left_incomplete(d, ALL)).into_iter().collect();
+        names.sort_unstable();
+        assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
+        names
+    };
+    let mut alone = d.clone();
+    alone.remove(NodeId(900)).unwrap();
+    let room = (1..1000).find(|room| named(&alone, *room).is_empty()).expect("room for one Repeater");
+    assert_eq!(named(&alone, room - 1), ["Tile"], "too little room");
+    assert_eq!(named(&d, room), ["Tile"], "the Repeater in the layer takes the room");
+    assert_eq!(named(&d, 2 * room), [""; 0], "room for both");
+}
+
 /// A symbol whose art holds an instance of itself is placed until the depth limit, and the export
 /// ends.
 #[test]
@@ -4043,6 +4068,65 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
 /// `leaf` in `levels` groups, with ids from `id` up.
 fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
     (0..levels).fold(leaf, |n, i| Node::group(NodeId(id + i), vec![Arc::new(n)]))
+}
+
+/// Run `f` on a thread with a stack of `bytes`, and give what it returns.
+fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap();
+        thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// `d`'s objects of kind `is`, in its layers and the opacity masks there.
+fn count_drawn(d: &Document, is: fn(&NodeKind) -> bool) -> usize {
+    fn count(n: &Node, is: fn(&NodeKind) -> bool) -> usize {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| count(&m.art, is));
+        usize::from(is(&n.kind)) + mask + n.children().into_iter().flatten().map(|c| count(c, is)).sum::<usize>()
+    }
+    d.layers.iter().map(|l| count(l, is)).sum()
+}
+
+/// The deepest document that can be drawn is baked in the 1 MB of stack that the main thread has on Windows,
+/// half of what a test's thread has: each object around another one keeps its frames on the stack.
+#[test]
+fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+    let plain = |id: u64, n: Node| in_groups(id, 1, n);
+    let painted = |id: u64, n: Node| {
+        let mut group = in_groups(id, 1, n);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group
+    };
+    let masked = |id: u64, n: Node| masked_square(id, n, false);
+    let as_it_is = |_: u64, n: Node| n;
+    let reshaped = |_: u64, mut n: Node| {
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        n
+    };
+    type Around<'a> = &'a dyn Fn(u64, Node) -> Node;
+    // What is around each object in the symbols, and what becomes of each instance there.
+    let cases: [(&str, Around, Around); 4] = [
+        ("groups", &plain, &as_it_is),
+        ("groups with a fill of their own", &painted, &as_it_is),
+        ("opacity masks", &masked, &as_it_is),
+        ("groups and reshaped instances", &plain, &reshaped),
+    ];
+    for (what, around, placed) in cases {
+        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds 2:
+        // 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
+        let mut d = doc_with(placed(900, instance(900, "A", Affine::IDENTITY)));
+        for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
+            let base = 1000 * (i as u64 + 1);
+            let art = (0..30).fold(placed(base + 100, instance(base + 100, next, Affine::IDENTITY)), |n, i| around(base + i, n));
+            add_symbol(&mut d, name, art);
+        }
+        add_symbol(&mut d, "E", in_groups(5000, 1, moved_square(5100)));
+        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH, "{what}");
+        let out = with_stack(1 << 20, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        assert_eq!(count_drawn(&out, |kind| matches!(kind, NodeKind::SymbolInstance { .. })), 0, "{what}: every instance is placed");
+    }
 }
 
 /// Placed art is drawn no deeper than the document may draw: an instance whose art's effects add

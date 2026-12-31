@@ -5558,10 +5558,13 @@ type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`
 `ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
-calls. Omitting a param or giving null keeps its default, with two exceptions: `ui.click`'s `count` and `ui.drag`'s
-`count` and `steps` refuse null, and a pointer event needs its `x` and `y`. A pointer event's `pressure`,
-`holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. A pointer packet
-with one malformed event sends none of its events:
+calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s
+`count` and `steps` and a pointer packet's or event's `backquote` refuse null, and a pointer event other than `leave`
+needs its `x` and `y`. A pointer event's `pressure`,
+`holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. The `mods`
+of a pointer packet or event take only `shift`, `alt`, `cmd`, `ctrl` and `space`, and those of `press_key` only the first
+four; any other name is an error. Headless `ui.key` takes only `key`, `shift`, `alt`, `cmd` (or `command`) and `ctrl`.
+A pointer packet with one malformed event sends none of its events:
 
 ```json
 {"id": "view.setZoom", "params": {"zoom": "200"}}
@@ -12353,7 +12356,9 @@ already walks Image Trace. Short agent entry points:
 - Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
   `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
   `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop or a step's dialog, whose
-  message box or dialog closes: the steps already played stay, and the rest do not play. With nothing
+  message box or dialog closes: the steps already played stay, and the rest do not play. While a file is read in
+  the background for a command of the recording, such as Update Link or a click of the place cursor, it is an error and
+  the recording goes on, so the action gets that step. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
   (0 is the top set) with their actions, by default the current set, and returns `{deleted}`. An index past the last
@@ -15836,7 +15841,17 @@ than `precision / 10000` as one point, or than the tolerance for the art's size 
 within ten times that distance of each other along their whole length as one edge; 0.01 keeps the earlier output, and
 scaling the art and the precision together gives the same pieces at the new size), `removeRedundantPoints` takes the
 anchors that don't change a result's shape off it, and `removeUnpainted` makes Divide and Outline leave out the pieces
-of objects with no fill (or only hidden fills). Both default to false; `{}` reads the options. Each Shape Mode and
+of objects with no fill (or only hidden fills). Both default to false; `{}` reads the options. Where an edge of one
+shape runs beside an edge of another with a gap of at most `precision`, and at most 10 µm (about 0.028 pt), Unite,
+Exclude and Merge (between shapes of one fill) put the edge in front on the one behind it, so the shapes become one
+path. The Unite, Exclude and Merge effects do the same, and the members that a compound shape adds or excludes close
+gaps up to 0.01 pt. Gaps inside one path stay. A search that stops at its work limit leaves the gaps it was to close,
+and direct Pathfinder commands include a `warning`. Gaps already closed inside a group stay closed. If a selected
+shape's live effect or compound shape could not be evaluated in full, the command uses the shapes as the canvas shows
+them, with the other effects applied, and warns that a geometry effect could not be applied in full. In replies from `object.pathfinder.unite`
+through `object.pathfinder.minusBack`, `warningDetails` lists each warning whenever `warning` is present. `warning`
+joins multiple warnings with `; `. Expand Appearance reports an incomplete effect as a warning if other objects
+expand or an error if nothing expands and no higher-priority error applies. Each Shape Mode and
 Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `precision`, `removeRedundantPoints` and
 `removeUnpainted` for one run; the values it used join its journal entry, so a replay or an action gives the same art
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
@@ -16157,6 +16172,8 @@ the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` s
 selection is or is in, `object.compoundShape.release` gives the members back as they were, except
 that they can take the shape's text wrap options (see Text Wrap around groups), and
 `object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area.
+If the area was made with an incomplete geometry effect, the command expands the area that the canvas shows and reports
+"a geometry effect could not be applied in full" in `warning` and `warningDetails`.
 `object.path.outlineStroke`, and `object.expand` with `stroke` on, turn a compound shape with a stroke of its own into the
 path of its area and the filled outline of that stroke, if the stroke is visible and has paint and a width above 0. The strokes its members keep paint nothing, so they are left out. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
@@ -19897,7 +19914,8 @@ Edit › Keyboard Shortcuts › Preferences has a row for each on/off preference
 current platform, grouped by its page and section in Preferences. The row's id is
 `ui.preferences.toggle {"key":"usePreciseCursors"}`, and its key turns the preference on or off for good, as
 `ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
-row on the tab.
+row on the tab. On Linux and the BSDs, `systemTitleBar` and `appTitleBar` select the System or VectorCraft choice of
+Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.
 
 Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
 Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,
@@ -20031,7 +20049,10 @@ or an export to a `path` can write artboard files, images or an image map beside
 folder there, counts when it has any extension of an export format (`.jpeg` as well as `.jpg`), `.vctemplate`, `.html` or
 `.map`. So does a file beside it with the same extension, whatever that is, and the name in the `path` with `-` or `_`
 and more after it, as an artboard file has. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. For a `file.package` step with a
+as the `path` with an extension added, since a path without one gets it as the step runs. A `document.save` step without a
+`path`, and Save and Close, save a document over its own file, so a file beside a source file or an open document's file
+that is named as one of its artboard files counts too. In a data set batch, Save and Close does not count when
+`destinationFolder` and Override Save make an earlier save give each data set its own file, which it then saves. For a `file.package` step with a
 `folder`, every file in the package folder there and in its `Links` and `Fonts` folders counts: the folder with its `name`, or without
 one any folder whose name ends in ` Folder`. Without a `name`, every existing file counts when automation may not read the
 step's `folder`, or the folder is there and the system cannot list it. For
@@ -32170,8 +32191,11 @@ Type and symbol instances in perspective are drawn on their plane first, and the
 a 3D effect of their own are not: the envelope distorts the solid of their flat art. A group with a 3D effect builds the
 solids of the type and symbol instances in it from their art on their plane, unless they have a 3D effect of their own,
 and the envelope distorts those solids. A symbol instance with a 3D effect that is directly, or in groups, in the symbol
-of an instance in perspective builds its solid from its art on the plane of the outer instance. This is VectorCraft's own
-rule.
+of an instance in perspective builds its solid from its art on the plane of the outer instance. The blends, repeats,
+envelopes, Intertwine groups and placed documents in the symbol of an instance in perspective are drawn on its plane as
+well. Those without a 3D effect run their own geometry effects first. One with a 3D effect keeps all of its effects and
+builds its solid from its art on the plane, and its Pathfinder effects combine the faces of that solid. A symbol instance
+with a 3D effect there keeps its effects except for Pathfinder effects. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of
@@ -33161,7 +33185,8 @@ object. The mesh points keep their own colors and opacity. When a gradient mesh 
 targets, the journal and a recorded action keep that list, so playing the step changes the same points whatever is
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
-points for selected characters, a type path or an object in a symbol instance. These are VectorCraft's own rules. When the first selected object is a
+points for selected characters, a type path or an object in a symbol instance, or with a `stop` of `paint.sampleColor`.
+These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control
@@ -35521,7 +35546,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 
 - `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit` and `recordingPaused`. An entry's optional `ranOnStroke` is the id of the preceding hand-drawn stroke entry that the command ran on.
 - `actionStudio.rename {id, name}` → `{id, name}`: rename an entry or group (trimmed, non-empty).
-- `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`, or `{items: [entry or group id…], lock}` → `{items, lock}` for several at once (at least one, without `id`; an unknown id is an error and changes nothing): `history` protects from automatic history-limit eviction; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item.
+- `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`, or `{items: [entry or group id…], lock}` → `{items, lock}` for several at once (at least one, without `id`; an unknown id is an error and changes nothing): `history` protects from automatic history-limit eviction; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits. A group's lock goes to all its entries; one of them unlocked on its own can be changed and deleted while the group stays locked. Unlocking applies the history limit, which can remove the item.
 - `actionStudio.setPauseType {id, paused?, sameType?}` → `{id, paused}`: pause or resume recording commands of an entry's command type. If multiple entries of the same command type are paused, every pause flag for that type must be cleared before recording resumes for that type: `paused: false` with `sameType: true` clears them all at once, and `actionStudio.clearPauseTypes` clears those of every type. `sameType: true` while `paused` is true is an error. The history limit does not remove a paused entry. Unticking applies the history limit once, which can remove the entries that were unticked. Deleting the last paused entry of a type also resumes recording for that type.
 - `actionStudio.clearPauseTypes {}` → `{cleared: true}`: untick every entry's pause-recording field, so no command type is paused. Unticking applies the history limit, which can remove those entries.
 - `actionStudio.delete {id}` → `{deleted}`: delete an entry or group (refuses items protected by `full` lock).

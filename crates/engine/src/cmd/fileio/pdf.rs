@@ -960,10 +960,17 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     m.drawn(bounds)
 }
 
-/// What `paint` draws along the outline used for clipping in PDF export.
+/// What `paint` draws along the outline used for clipping in PDF export, and past [`MAX_MEASURED_ART`]
+/// along the box of the clipping path.
 fn painted_along_clip(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Drawn {
     let Some(path) = n.clipping_path() else { return Drawn::Nothing };
-    let Some((outline, rule)) = clip_outline(path) else { return Drawn::Nothing };
+    if !m.take(art_cost(path)) {
+        if closed && !open_fills::clips_to_area(path) && !open_fills::has_closed_part(path) {
+            return Drawn::Nothing;
+        }
+        return m.drawn(path.clip_box(Some(m.symbols)).map(|b| b.inflate(paint.outset(), paint.outset())));
+    }
+    let Some((outline, rule)) = effects::measuring_effects(|| clip_outline(path)) else { return Drawn::Nothing };
     let mut outline = Node::path(path.id, PathData::from_bezpath(&outline), Appearance::default());
     if let NodeKind::Path { rule: fill_rule, .. } = &mut outline.kind {
         *fill_rule = rule;
@@ -1706,4 +1713,44 @@ fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<
 pub fn is_setting(key: &str) -> bool {
     static DEFAULTS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::to_value(PdfSettings::default()).unwrap_or_default());
     DEFAULTS.get(key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::SubPath;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::NodeId;
+
+    use super::{
+        Appearance, Arc, Cell, Document, Drawn, Effect, HashMap, Measure, Node, NodeKind, NonPrinting, PathData, RefCell, json, painted_along_clip,
+    };
+
+    /// The paint of a clip group goes along the outline that the clipping path's effects make, which counts for the
+    /// work of the measurement. Past that work it goes along the box of the clipping path, and no effect runs.
+    #[test]
+    fn paint_along_a_clipping_path_is_measured_within_the_work_limit() {
+        let points = [(0.0, 0.0), (100.0, 0.0), (50.0, 50.0)].map(craft_geom::Point::from);
+        let mut clip = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, true)]), Appearance::default());
+        // The bottom half of the clipping path's box is empty once the effect moved the path.
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 30}), visible: true });
+        let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+        let NodeKind::Group { clip: clips, .. } = &mut group.kind else { panic!("a group") };
+        *clips = true;
+        let paint = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let measured = |room: usize| {
+            let (art_left, symbol_costs) = (Cell::new(room), RefCell::new(HashMap::new()));
+            let non_printing = NonPrinting::Drawn;
+            let m = Measure { symbols: &symbols, clip: None, non_printing, group_depth: 0, art_left: &art_left, symbol_costs: &symbol_costs };
+            let Drawn::Bounds(b) = painted_along_clip(&paint, false, &group, &m) else { panic!("bounds with room for {room}") };
+            (b, art_left.get())
+        };
+        let (along_outline, left) = measured(100);
+        assert_eq!(left, 99, "the clipping path counts");
+        assert!(along_outline.y0 > 25.0 && along_outline.y1 > 80.0, "{along_outline:?}");
+        let along_box = clip.clip_box(Some(&symbols)).unwrap().inflate(paint.outset(), paint.outset());
+        assert_eq!(measured(0), (along_box, 0));
+    }
 }

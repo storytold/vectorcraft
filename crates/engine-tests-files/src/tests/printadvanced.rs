@@ -273,6 +273,116 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Two Repeaters share the limit of the distorted copies of one export. The one on the artboard is
+/// incomplete only when the other is distorted before it.
+#[test]
+fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first() {
+    use vectorcraft_doc::live::with_max_generated;
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let document = |places: &[i32]| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        for x in places {
+            let [boundary, art] = [50, 10].map(|side| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
+                made["id"].as_u64().unwrap()
+            });
+            s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+            s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+        }
+        s
+    };
+    let warned = |s: &mut Session, limit: usize| {
+        let out = with_max_generated(limit, || s.execute("document.export", &json!({"format": "cmx", "useArtboards": true})).unwrap());
+        out["warnings"].as_array().into_iter().flatten().filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    let mut alone = document(&[10]);
+    assert_eq!(warned(&mut alone, 0), 1, "a Repeater past the limit is incomplete");
+    let limit = (1..1000).find(|limit| warned(&mut alone, *limit) == 0).expect("a limit that one Repeater fits in");
+    assert_eq!(warned(&mut document(&[10, 400]), limit), 0, "the Repeater on the artboard is distorted first");
+    assert_eq!(warned(&mut document(&[400, 10]), limit), 1, "the other one takes the limit");
+    // The file leaves hidden art out, so a hidden Repeater takes nothing. The last one is incomplete beside the artboard.
+    let mut hidden = document(&[400, 10, 700]);
+    hidden
+        .edit("Hide", |d, _| {
+            let first = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(first).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(warned(&mut hidden, limit), 0, "a hidden Repeater before the one on the artboard");
+}
+
+/// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with
+/// the pattern, takes the limit from the one in the tile, so the file holds an incomplete tile and says so.
+#[test]
+fn an_export_warns_of_a_pattern_tile_that_art_beside_the_artboard_leaves_incomplete() {
+    use vectorcraft_doc::live::with_max_generated;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    // A square on the artboard, painted with the pattern or not, under a Repeater beside the artboard or none.
+    let document = |tiled: bool, beside: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let made = s.execute("shape.rectangle", &json!({"x": 60, "y": 10, "width": 80, "height": 80})).unwrap();
+        let square = NodeId(made["id"].as_u64().unwrap());
+        let [in_tile, off_page] = [10, 400].map(|x| {
+            let [boundary, art] = [50, 10].map(|side| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
+                made["id"].as_u64().unwrap()
+            });
+            s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+            let made = s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        });
+        s.edit("Set Up", |d, _| {
+            let tile = d.remove(in_tile)?;
+            d.patterns.push(PatternDef::new("Tile", vec![tile]));
+            if !beside {
+                d.remove(off_page)?;
+            }
+            let paint = if tiled { pattern_paint("Tile") } else { Paint::solid(Color::BLACK) };
+            d.node_mut(square).unwrap().appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        s
+    };
+    let warned = |s: &mut Session, (command, params): (&str, &Value), limit: usize| {
+        let out = with_max_generated(limit, || s.execute(command, params).unwrap());
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    let (mut alone, mut both, mut plain) = (document(true, false), document(true, true), document(false, true));
+    let emf = json!({"format": "emf"});
+    let limit = (1..1000).find(|limit| warned(&mut alone, ("document.export", &emf), *limit) == 0).expect("a limit that one Repeater fits in");
+    let mut got = vec![];
+    // An SVG of a chosen artboard is made from the art over it alone, so nothing takes the limit from its tile.
+    for (command, params, taken) in [
+        ("document.export", emf, 1),
+        ("document.export", json!({"format": "eps", "useArtboards": true}), 1),
+        ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false, "thumbnails": false}), 1),
+        ("file.print", json!({"format": "pdf"}), 1),
+        ("document.export", json!({"format": "svg", "artboard": 0}), 0),
+    ] {
+        let export = (command, &params);
+        let counts = [
+            warned(&mut alone, export, 0),
+            warned(&mut alone, export, limit),
+            warned(&mut both, export, limit),
+            warned(&mut both, export, 2 * limit),
+            warned(&mut plain, export, 0),
+        ];
+        // The tile past the limit, the tile alone, after the Repeater, with room for both, and no tile in the file.
+        if counts != [1, 0, taken, 0, 0] {
+            got.push(format!("{command} {params}: {counts:?}"));
+        }
+    }
+    assert!(got.is_empty(), "{got:#?}");
+}
+
 #[test]
 fn pdf_warns_of_an_incomplete_effect_when_only_raster_padding_reaches_the_artboard() {
     use vectorcraft_doc::{Effect, setup::Background};
@@ -321,6 +431,38 @@ fn a_file_with_an_editing_copy_warns_once_of_an_incomplete_effect() {
         let out = s.execute("document.export", &params).unwrap();
         let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
         assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), 1, "{params}");
+    }
+}
+
+/// A legacy .ai warns of an incomplete effect only when it holds the object with it: a hidden object that
+/// `hiddenObjects` leaves out gives no warning, but one on a hidden layer, which is written, does.
+#[test]
+fn a_legacy_ai_warns_of_an_incomplete_effect_only_for_the_objects_it_holds() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 40, "width": 20, "height": 20})).unwrap();
+    s.execute("layer.new", &json!({"name": "Other"})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let layer = s.doc().unwrap().doc.layer_of(id).unwrap();
+    let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+    // The object and its layer visible or not, and the warnings with hidden objects kept and left out.
+    for (object, on, kept, omitted) in [(true, true, 1, 1), (false, true, 1, 0), (false, false, 1, 1), (true, false, 1, 1)] {
+        s.edit("Set Up", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            n.visible = object;
+            n.appearance.effects = vec![absent.clone()];
+            d.node_mut(layer).unwrap().visible = on;
+            Ok(())
+        })
+        .unwrap();
+        for (hidden, want) in [("layer", kept), ("omit", omitted)] {
+            let out = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden})).unwrap();
+            let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+            let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+            assert_eq!(got, want, "the object visible: {object}, its layer visible: {on}, hidden objects: {hidden}");
+        }
     }
 }
 

@@ -27,13 +27,13 @@ pub(crate) use vectorcraft_flatten::outline::{
 use vectorcraft_flatten::own_paint::{PaintScope, before_leaving};
 use vectorcraft_render::effects::open_operands::{close_filled, fills_nothing, subpath_without_area};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
-use vectorcraft_render::effects::{SymbolArtBudget, offset_filled};
+use vectorcraft_render::effects::{SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, note_incomplete_effect, offset_filled};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{LEFT_AS_THEY_ARE, report_left_because};
 use super::faces::KeptFaces;
 use super::oncanvas::holding;
-use super::textwrap_results::{note_dropped, warn_dropped, warn_then_dropped, with_dropped};
+use super::textwrap_results::{append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_in, switch_or, text_param,
@@ -153,7 +153,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pathfinder Options…",
             ["Window", "Pathfinder"],
             None,
-            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
+            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped; Unite, Exclude and Merge join edges with a gap of at most it, and at most 10 µm, between them; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
             always,
             pathfinder_options
         ),
@@ -1175,13 +1175,13 @@ pub(crate) fn remove_each(d: &mut Document, ids: &[NodeId]) -> Result<()> {
 // ---------- Pathfinder ----------
 
 /// Pathfinder panel › Pathfinder Options (`object.pathfinder.options`, the `pathfinder` preference
-/// group), which every Shape Mode and Pathfinder operation of the panel uses. The defaults leave
-/// the results as they were before the options existed.
+/// group), which every Shape Mode and Pathfinder operation of the panel uses.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PathfinderOptions {
     /// How closely results follow the paths (pt): they are refit to within it and pieces thinner
-    /// than it are dropped ([`po::pathfinder_with`]).
+    /// than it are dropped ([`po::pathfinder_with`]). Unite, Exclude and Merge join edges with a gap
+    /// of at most this precision, up to 10 micrometers ([`close_gaps`]).
     pub precision: f64,
     /// Results lose the anchors that don't change their shape (to within `precision`).
     pub remove_redundant_points: bool,
@@ -1335,7 +1335,21 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
 }
 
 /// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
-const WARNING_DETAIL_COMMANDS: &[&str] = &["effect.expandAppearance", "object.flattenTransparency", "object.rasterize"];
+const WARNING_DETAIL_COMMANDS: &[&str] = &[
+    "effect.expandAppearance",
+    "object.flattenTransparency",
+    "object.pathfinder.unite",
+    "object.pathfinder.minusFront",
+    "object.pathfinder.intersect",
+    "object.pathfinder.exclude",
+    "object.pathfinder.divide",
+    "object.pathfinder.trim",
+    "object.pathfinder.merge",
+    "object.pathfinder.crop",
+    "object.pathfinder.outline",
+    "object.pathfinder.minusBack",
+    "object.rasterize",
+];
 
 /// Run with the requested trimming setting and add any outline fallback to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
@@ -1371,7 +1385,7 @@ fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Val
     Ok(result)
 }
 
-/// Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
+/// Pathfinder, Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
 /// `warningDetails`, whether it is their only warning or joins others; commands without the field
 /// do not gain it.
 #[cfg(test)]
@@ -1381,7 +1395,7 @@ fn trim_param_lists_lobe_fallback_in_warning_details() {
 
     let mut s = Session::new();
     let trim = json!({"trimInnerStrokeLobes": true});
-    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance"] {
+    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance", "object.pathfinder.unite"] {
         let alone = with_trim_param(&mut s, &trim, cmd, |_| {
             note_lobe_fallback();
             Ok(json!({"id": 1}))
@@ -1884,6 +1898,32 @@ fn no_shapes_error<'a>(label: &str, leaves: impl Iterator<Item = &'a ClippedLeaf
     EngineError::Other(format!("{label}: select paths, compound paths, groups or text"))
 }
 
+/// The warning of Unite, Exclude and Merge when the search for thin gaps between the shapes ([`close_gaps`])
+/// stops at its limit.
+const THIN_GAPS_LEFT_WARNING: &str = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
+
+/// The warning when an edit uses geometry from an incomplete effect.
+pub const INCOMPLETE_EFFECT_WARNING: &str = "a geometry effect could not be applied in full";
+
+/// Take the shapes of `n` as the canvas shows them, and report whether an effect was left incomplete.
+fn take_pf_operand(operands: &mut Operands<'_>, n: &Node) -> Result<bool> {
+    let (taken, incomplete) = operands.take_as_drawn(n);
+    if incomplete {
+        note_incomplete_effect();
+    }
+    taken.map(|()| incomplete)
+}
+
+/// `paths` with those that `moved` has by their index in place of the drawn ones.
+fn with_moved<'a>(mut paths: Vec<(&'a PathData, FillRule)>, moved: &'a [(usize, PathData)]) -> Vec<(&'a PathData, FillRule)> {
+    for (i, path) in moved {
+        if let Some(slot) = paths.get_mut(*i) {
+            slot.0 = path;
+        }
+    }
+    paths
+}
+
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let shape_mode =
         matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
@@ -1902,17 +1942,18 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
     let operand_precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
-    let combine = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, Option<&'static str>)> {
+    let combine = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, [Option<&'static str>; 3])> {
         let before = d.clone();
         let into_compound = shape_mode && shape_mode_into_compound(d, &roots, label)?;
         let mut operands = Operands::new(d, op, operand_precision, shape_mode);
         let mut prepared = Vec::new();
+        let mut incomplete_effects = false;
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
             if holds_uncombined(d, n, true) {
                 return Err(too_complex(label));
             }
-            operands.take(n, None)?;
+            incomplete_effects |= take_pf_operand(&mut operands, n)?;
             let mut leaves = std::mem::take(&mut operands.leaves);
             use_boundary_rule(d, *id, shape_mode, &mut leaves);
             prepared.push((n, leaves));
@@ -1923,6 +1964,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         }
         // Build the stack (back → front); names are separate from paint/style identity.
         let mut no_area = false;
+        let mut gaps_left = false;
         let mut styles: Vec<Style> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names = vec![];
@@ -2015,6 +2057,10 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 if grouped {
                     no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
+                    // Members that touch are one shape to the final precision, whatever the group is united at.
+                    let closed = close_gaps(&refs, joining_precision(op, options.precision));
+                    gaps_left = gaps_left || closed.is_err();
+                    let refs = with_moved(refs, closed.as_deref().unwrap_or_default());
                     let united = unite_in_runs(&refs, operand_precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
                     let keep_empty = united.is_empty();
                     if keep_empty {
@@ -2045,6 +2091,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
+        gaps_left = close_shape_gaps(op, &mut shapes, options.precision).is_err() || gaps_left;
         let (mut results, warning) = if op == PathfinderOp::Unite {
             let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
             let united = unite_in_runs(&refs, options.precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
@@ -2157,11 +2204,17 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let nid = d.wrap(&roots, |_| new_node)?;
         super::intertwine::fit_freed_wraps(&before, d, [nid])?;
         sel.set([nid]);
-        Ok((vec![nid], warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA))))
+        let warnings = [
+            warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA)),
+            gaps_left.then_some(THIN_GAPS_LEFT_WARNING),
+            incomplete_effects.then_some(INCOMPLETE_EFFECT_WARNING),
+        ];
+        Ok((vec![nid], warnings))
     };
-    let ((ids, warning), wrap_dropped) = with_dropped(|| s.edit(label, combine))?;
+    let ((ids, warnings), wrap_dropped) = with_dropped(|| s.edit(label, combine))?;
     let mut out = ids_json(&ids);
-    warn_then_dropped(&mut out, warning, wrap_dropped);
+    warnings.into_iter().flatten().for_each(|warning| append_warning(&mut out, warning));
+    warn_dropped(&mut out, wrap_dropped);
     Ok(out)
 }
 

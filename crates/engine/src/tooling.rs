@@ -352,6 +352,25 @@ pub(crate) enum HeldInput {
     Key(ToolKey, Mods),
 }
 
+/// Where the pointer went with the button up after the input held for an edit
+/// ([`Session::pointer`], [`Session::tool_hover_ended`]). The tool was told at once, and is told
+/// again when the held input is made.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldHover {
+    /// The last move and its view, or `None` when the pointer left the canvas.
+    moved: Option<(PointerEvent, ViewInfo)>,
+    /// The number of the first event after it ([`Session::input_count`]).
+    next: u64,
+}
+
+impl HeldHover {
+    /// Whether a later pointer event ends the held hover: Down after a leave, or Down, Drag or Up
+    /// after a move.
+    fn ends_at(&self, n: u64, kind: PointerKind) -> bool {
+        n >= self.next && (kind == PointerKind::Down || (self.moved.is_some() && matches!(kind, PointerKind::Drag | PointerKind::Up)))
+    }
+}
+
 /// Whether the tool `id` can hold a text selection: a type tool or the Eyedropper.
 pub(crate) fn holds_text_selection(id: &str) -> bool {
     matches!(id, "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
@@ -1403,14 +1422,11 @@ impl Session {
         }
         let n = self.next_input();
         if ev.kind != PointerKind::Move && (!self.held_input.is_empty() || self.tool_edit_pending()) {
-            if ev.kind == PointerKind::Down {
-                self.hover_left_held = false;
-            }
             self.held_input.push_back((n, HeldInput::Pointer(*ev), view));
             return Ok(vec![]);
         }
         if ev.kind == PointerKind::Move {
-            self.hover_left_held = false;
+            self.held_hover = (!self.held_input.is_empty()).then_some(HeldHover { moved: Some((*ev, view)), next: self.input_count });
         }
         let r = self.pointer_now(ev, view);
         self.note_edit_start(n);
@@ -1570,13 +1586,20 @@ impl Session {
     }
 
     /// Replays held input in order until another edit starts. If the pointer left, clears the
-    /// hover after each event with the button up.
+    /// hover after each event with the button up. If it moved, repeats its last move after the
+    /// replayed events, unless they leave the button held. A later Down ends a held leave, and a
+    /// later Down, Drag or Up ends a held move ([`HeldHover::ends_at`]).
     fn replay_held_input(&mut self) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         let mut failed = None;
         while !self.tool_edit_pending()
             && let Some((n, input, view)) = self.held_input.pop_front()
         {
+            if let HeldInput::Pointer(ev) = &input
+                && self.held_hover.is_some_and(|hover| hover.ends_at(n, ev.kind))
+            {
+                self.held_hover = None;
+            }
             let r = match input {
                 HeldInput::Pointer(ev) => self.pointer_now(&ev, view).map(|mut r| {
                     if ev.kind == PointerKind::Down {
@@ -1587,8 +1610,8 @@ impl Session {
                 HeldInput::Key(key, mods) => self.tool_key_now(key, mods, view),
             };
             self.note_edit_start(n);
-            if self.hover_left_held && !self.pointer_held {
-                self.tool_hover_ended(view);
+            if self.held_hover.is_some_and(|hover| hover.moved.is_none()) && !self.pointer_held {
+                self.clear_tool_hover(view);
             }
             match r {
                 Ok(r) => ui.extend(r),
@@ -1596,8 +1619,16 @@ impl Session {
                 Err(e) => failed = failed.or(Some(e)),
             }
         }
+        if let Some(HeldHover { moved: Some((ev, view)), .. }) = self.held_hover
+            && !self.pointer_held
+        {
+            match self.pointer_now(&ev, view) {
+                Ok(r) => ui.extend(r),
+                Err(e) => failed = failed.or(Some(e)),
+            }
+        }
         if self.held_input.is_empty() {
-            self.hover_left_held = false;
+            self.held_hover = None;
         }
         failed.map_or(Ok(ui), Err)
     }
@@ -1716,7 +1747,7 @@ impl Session {
         let mut keep = keep.into_iter();
         self.held_input.retain(|_| keep.next().unwrap_or(true));
         if self.held_input.is_empty() {
-            self.hover_left_held = false;
+            self.held_hover = None;
         }
         if held {
             return Ok(());
@@ -2283,7 +2314,7 @@ impl Session {
         let canceled = self.tool.cancel_edit() || self.lender.as_mut().is_some_and(|t| t.cancel_edit());
         if canceled {
             self.held_input.clear();
-            self.hover_left_held = false;
+            self.held_hover = None;
             self.edit_started_by = None;
         }
         canceled
@@ -2514,9 +2545,12 @@ impl Session {
 
     /// Ends the active tool's hover. Keeps it cleared on replay when held input has no unreleased press.
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
-        if !self.hover_left_held && !self.held_input.is_empty() && !self.queued_pointer_held() {
-            self.hover_left_held = true;
-        }
+        let kept = !self.held_input.is_empty() && !self.queued_pointer_held();
+        self.held_hover = kept.then_some(HeldHover { moved: None, next: self.input_count });
+        self.clear_tool_hover(view);
+    }
+
+    fn clear_tool_hover(&mut self, view: ViewInfo) {
         self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
     }
@@ -2718,6 +2752,12 @@ impl Session {
     /// `Tool::pointer_ring`).
     pub fn tool_pointer_ring(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::TipRing> {
         self.with_tool_cx(view, |t, cx| t.pointer_ring(cx))
+    }
+
+    /// The circle of the active tool's brush, drawn round the tool's own cursor (see
+    /// `Tool::pointer_circle`).
+    pub fn tool_pointer_circle(&mut self, view: ViewInfo) -> Option<vectorcraft_tools::BrushCircle> {
+        self.with_tool_cx(view, |t, cx| t.pointer_circle(cx))
     }
 
     /// The perspective grid's overlays: the grid, and the Plane Switching Widget with its Hide Grid

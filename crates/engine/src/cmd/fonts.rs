@@ -561,13 +561,15 @@ fn add_fonts(n: &Node, fonts: &mut BTreeSet<UsedFont>) {
     });
 }
 
-/// The fonts of all the runs of `t` ([`run_fonts`]) and of the Ruby readings over them, which a
-/// composite font can set in other parts than their base text.
+/// The fonts of all the runs of `t` ([`run_fonts`]), of the list markers and tab leaders at their
+/// control characters, and of the Ruby readings over them, which a composite font can set in other
+/// parts than their base text.
 pub(super) fn type_fonts(t: &TextObject) -> BTreeSet<UsedFont> {
     let db = vectorcraft_text::FontDb::global();
     let _fonts = db.lend_placed_fonts(t);
-    let readings = db.composite_ruby_fonts(t);
-    t.runs.iter().flat_map(run_fonts).chain(readings.into_iter().map(|(family, style)| (family, style, None))).collect()
+    let marks = db.composite_control_fonts(t).into_iter().flatten();
+    let parts = marks.chain(db.composite_ruby_fonts(t)).map(|(family, style)| (family, style, None));
+    t.runs.iter().flat_map(run_fonts).chain(parts).collect()
 }
 
 /// Collect the composite part fonts for readings whose setting font changed.
@@ -3625,8 +3627,9 @@ struct DrawnRuns<'a> {
 
 impl DrawnRuns<'_> {
     /// The fonts that these runs of `t` are drawn in, without those of runs drawn in a font its file
-    /// carried, which are printed as the file drew them. With a layout, a composite font counts as the
-    /// parts that the glyphs, Ruby readings and list markers use.
+    /// carried, which are printed as the file drew them. A composite font counts as the parts that its
+    /// characters, list markers and tab leaders use, and with a layout as those of the glyphs drawn and
+    /// the Ruby readings.
     fn fonts(&self, t: &TextObject) -> Vec<UsedFont> {
         let db = vectorcraft_text::FontDb::global();
         let _fonts = db.lend_placed_fonts(t);
@@ -3634,6 +3637,8 @@ impl DrawnRuns<'_> {
         let composite = |r: &TextRun| db.composite_font(&r.style.font_family).is_some();
         let uses_layout = |r: &TextRun| r.inline.is_some() || composite(r);
         let parts = self.layout.as_ref().filter(|_| self.runs.iter().any(|r| uses_layout(r))).map(|lay| db.drawn_fonts(t, lay));
+        // The fonts drawn with a layout include these.
+        let marks = if parts.is_none() { db.composite_control_fonts(t) } else { vec![] };
         let mut fonts = vec![];
         for (&r, &i) in self.runs.iter().zip(&self.places) {
             if file.contains(&(r.style.font_family.as_str(), r.style.font_style.as_str())) {
@@ -3642,7 +3647,10 @@ impl DrawnRuns<'_> {
             match parts.as_ref().and_then(|parts| parts.get(i)).filter(|_| uses_layout(r)) {
                 Some(parts) if r.inline.is_some() && !composite(r) => fonts.extend((!parts.is_empty()).then(|| font_of(&r.style))),
                 Some(parts) => fonts.extend(parts.iter().map(|(family, style)| (family.clone(), style.clone(), None))),
-                None if r.inline.is_none() => fonts.extend(run_fonts(r)),
+                None if r.inline.is_none() => {
+                    fonts.extend(run_fonts(r));
+                    fonts.extend(marks.get(i).into_iter().flatten().map(|(family, style)| (family.clone(), style.clone(), None)));
+                }
                 None => {}
             }
         }
@@ -3688,7 +3696,8 @@ fn export_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidd
     walk.fonts
 }
 
-/// The fonts in the visible backdrop within the outline of a flattened image.
+/// The fonts that the pixels of a flattened image show: those of its backdrop within its outline `clip` and
+/// of its opacity mask. `d` ends with the image.
 pub(super) fn flattened_image_fonts(d: &Document, clip: &PathData) -> BTreeSet<UsedFont> {
     let Some(bounds) = clip.bounds() else { return BTreeSet::new() };
     let bounds = d.artboards.first().map_or(bounds, |a| bounds.intersect(a.rect));
@@ -5970,6 +5979,31 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// The number of a paragraph that holds a tab alone is drawn in the tab's part of its composite font, so
+    /// exports and the lists of used fonts name that part's missing font. Without a number nothing is drawn.
+    #[test]
+    fn the_marker_of_a_lone_tab_counts_as_drawn_in_its_part_of_a_composite_font() {
+        use vectorcraft_doc::text::{NumberStyle, ParaList};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let id = NodeId(s.execute("text.create", &json!({"x": 20, "y": 50, "text": "Tab"})).unwrap()["id"].as_u64().unwrap());
+        let lost = "Marker Family 16890";
+        let mut font = vectorcraft_doc::CompositeFont::new("Marker Parts 16890", "Source Sans 3", "Regular");
+        font.parts.roman.font = lost.into();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.composite_fonts.push(font.clone());
+        for numbered in [false, true] {
+            let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+            t.runs = vec![TextRun::new("\t", CharStyle { font_family: font.name.clone(), font_style: "Regular".into(), ..Default::default() })];
+            t.para.list = numbered.then(|| ParaList::numbered(NumberStyle::Arabic));
+            let _fonts = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&font));
+            let warned = export_font_warnings(d, &d.layers, None, HiddenArtwork::Omitted).iter().any(|w| w.contains(lost));
+            assert_eq!(warned, numbered, "the export's warning, numbered: {numbered}");
+            assert_eq!(used_fonts(d).iter().any(|(family, ..)| family == lost), numbered, "the used fonts, numbered: {numbered}");
+        }
     }
 
     /// A font used only in a graph design is a missing font, a font of the document and one of

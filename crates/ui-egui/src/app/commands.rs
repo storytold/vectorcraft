@@ -39,6 +39,12 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
 /// holds without some of their stops. Deleting a library or its items warns when the file of a linked graphic stays.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
+    // A pending warning about the fonts joins `warning` also when the command lists it itself.
+    let primary = warnings.clone();
+    let added = |list: &'a Value| {
+        let notes = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+        notes.filter(|note| !note.is_empty() && !primary.iter().any(|shown| shown.contains(*note))).collect::<Vec<_>>()
+    };
     if matches!(
         id,
         "cut.export"
@@ -65,10 +71,10 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "swatch.library.save"
     ) || id.starts_with("edit.paste")
     {
-        warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["warnings"]));
     }
     if id == "text.useDocumentFonts" {
-        warnings.extend(v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["notes"]));
     }
     (!warnings.is_empty()).then_some(warnings)
 }
@@ -78,6 +84,11 @@ const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING
 
 fn is_type_reflow_warning(note: &str) -> bool {
     matches!(note, FONT_RESELECTION | vectorcraft_engine::KEPT_SHAPES | vectorcraft_engine::NOT_WRAPPED_AGAIN)
+}
+
+/// Whether `note` is a Type reflow warning or one that the engine joined with others.
+fn holds_type_reflow_warning(note: &str) -> bool {
+    [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN].iter().any(|warning| note.contains(warning))
 }
 
 fn append_unique_warnings<'a>(warnings: &mut Vec<&'a str>, notes: impl IntoIterator<Item = &'a str>) {
@@ -115,9 +126,8 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                 match &mut first {
                     // An undone paste or placement leaves no art. Report a lost text selection anyway.
                     None if discard && (source_id == "file.place" || source_id.starts_with("edit.paste")) => {
-                        let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
-                        warnings.retain(|note| *note == FONT_RESELECTION);
-                        first = (!warnings.is_empty()).then_some((warnings, id));
+                        let lost = reply_warnings(source_id, result).into_iter().flatten().any(|note| note.contains(FONT_RESELECTION));
+                        first = lost.then(|| (vec![FONT_RESELECTION], id));
                     }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
@@ -162,6 +172,20 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
     }
 }
 
+/// A warning that the reply has in both places, alone or joined with another one, shows once.
+#[cfg(test)]
+#[test]
+fn command_status_warning_shows_a_warning_listed_twice_once() {
+    let kept = vectorcraft_engine::KEPT_SHAPES;
+    let joined = format!("Preview warning {kept}");
+    for (id, list) in [("edit.paste", "warnings"), ("file.place", "warnings"), ("text.useDocumentFonts", "notes")] {
+        for warning in [kept, joined.as_str()] {
+            let reply = serde_json::json!({"warning": warning, list: [kept, "Font warning"]});
+            assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec![warning, "Font warning"], id)));
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn command_status_warning_reads_preferences_import_warnings() {
@@ -182,6 +206,33 @@ fn a_discarded_batch_does_not_report_placed_art_warnings() {
     });
     let reply = serde_json::json!({"results": [{"warnings": ["Placement warning"]}, {"warnings": ["Library note"]}]});
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Library note"], "library.use")));
+}
+
+/// A Type reflow warning that a paste joins with another one keeps the paste's notes in the status bar, and a
+/// batch that undoes the paste still reports the lost text selection.
+#[cfg(test)]
+#[test]
+fn a_joined_type_reflow_warning_of_a_paste_stays_in_sight() {
+    use serde_json::json;
+
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    for kept in [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN] {
+        let joined = format!("Preview warning; {kept}");
+        let reply = json!({"warning": joined, "warnings": [kept, "Font warning"]});
+        let before = app.ui.status_sets;
+        app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+        assert_eq!(app.ui.status, format!("{joined}; Font warning"));
+
+        let params = json!({"discard": true, "commands": [{"command": "edit.paste"}]});
+        let batch = json!({"results": [reply]});
+        let expected = (kept == FONT_RESELECTION).then(|| (vec![FONT_RESELECTION], "command.batch"));
+        assert_eq!(command_status_warning("command.batch", &params, &batch), expected);
+    }
+    // Other notes of a paste still show as the first of them with a count.
+    let reply = json!({"warning": "Preview warning", "warnings": ["Font warning"]});
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, crate::sysclip::pasted_with_notes(2, "Preview warning"));
 }
 
 #[cfg(test)]
@@ -999,7 +1050,7 @@ impl VectorcraftApp {
         // Paste shows the first note and a count, with the rest on hover. Type reflow warnings stay in sight.
         let paste = source_id.starts_with("edit.paste");
         if paste
-            && !warnings.iter().copied().any(is_type_reflow_warning)
+            && !warnings.iter().copied().any(holds_type_reflow_warning)
             && let [first, _, ..] = warnings
         {
             let notes = warnings.iter().map(|note| (*note).to_owned()).collect();

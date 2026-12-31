@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. A group's lock goes to all its entries; one of them unlocked on its own can be changed and deleted while the group stays locked. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
             has_doc,
             set_lock
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
+            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded, unless it is locked. An unknown id is an error → {deleted: whether the item went}",
             has_doc,
             delete
         ),
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group from outside; a group left with fewer than two entries is disbanded, unless it is locked; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
             has_doc,
             move_item
         ),
@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Entry Params",
             [],
             None,
-            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry (or one in a locked group) is an error → {id}",
+            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry is an error → {id}",
             has_doc,
             set_params
         ),
@@ -671,7 +671,8 @@ pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
 const EFFECT_ORIGIN_COMMANDS: [&str; 3] = ["effect.apply", "appearance.addEffect", "effect.setParams"];
 
 /// The params of `command` with each SVG filter origin relative to the object the filter is on
-/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a batch are
+/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a previewed batch take
+/// what they were converted to as they ran ([`Session::preview_effect_origins`]). Those of another batch are
 /// converted when all of them edit effects: another step can move the objects or select others.
 pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value) -> Option<Value> {
     if EFFECT_ORIGIN_COMMANDS.contains(&command) {
@@ -681,12 +682,21 @@ pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value)
         return None;
     }
     let edits_effects = |step: &Value| step["command"].as_str().is_some_and(|id| EFFECT_TARGET_COMMANDS.contains(&id));
-    let steps = params["commands"].as_array().filter(|steps| steps.iter().all(edits_effects))?;
+    let steps = params["commands"].as_array()?;
+    let only_effects = steps.iter().all(edits_effects);
+    let previewed = |i: usize, given: &Value| {
+        let mut ran = s.preview_effect_origins.iter();
+        ran.find(|(at, params, _)| *at == i && params == given).map(|(.., relative)| relative.clone())
+    };
     let relative: Vec<_> = steps
         .iter()
         .enumerate()
         .filter(|(_, step)| step["command"].as_str().is_some_and(|id| EFFECT_ORIGIN_COMMANDS.contains(&id)))
-        .filter_map(|(i, step)| Some((i, relativize_effect_origin(s, &step["params"])?)))
+        .filter_map(|(i, step)| {
+            let given = &step["params"];
+            let relative = previewed(i, given).or_else(|| only_effects.then(|| relativize_effect_origin(s, given)).flatten())?;
+            Some((i, relative))
+        })
         .collect();
     if relative.is_empty() {
         return None;

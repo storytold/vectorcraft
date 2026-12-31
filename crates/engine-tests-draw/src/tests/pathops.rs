@@ -4,6 +4,7 @@ use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
+use vectorcraft_render::effects::within_geometry_work;
 
 use crate::*;
 
@@ -297,6 +298,78 @@ fn trim_and_merge() {
     let r = ids(&s.execute("object.pathfinder.merge", &json!({})).unwrap());
     let g = node(&s, r[0]);
     assert_eq!(g.children().unwrap().len(), 1);
+}
+
+/// Shapes whose edges touch but for a gap within the Precision become one path in Unite, Exclude and Merge, in
+/// one undo step, also when they are members of a group. A wider gap stays.
+#[test]
+fn operations_that_join_shapes_close_a_thin_gap_between_them() {
+    for (gap, precision, contours) in [(0.004, 0.01, 1), (0.02, 0.01, 2), (0.02, 0.1, 1)] {
+        for (op, grouped) in [("unite", false), ("unite", true), ("exclude", false), ("merge", false)] {
+            let mut s = session();
+            let mut selected = vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0).0, rect(&mut s, 50.0 + gap, 0.0, 50.0, 50.0).0];
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            if grouped {
+                selected = vec![s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()];
+                selected.push(rect(&mut s, 200.0, 0.0, 50.0, 50.0).0);
+                s.execute("select.set", &json!({"ids": selected})).unwrap();
+            }
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            let made = ids(&s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": precision})).unwrap());
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+            let mut paths = vec![];
+            for id in made {
+                let result = node(&s, id);
+                let parts: Vec<NodeId> = if op == "merge" { result.children().unwrap().iter().map(|c| c.id).collect() } else { vec![id] };
+                paths.extend(parts.into_iter().flat_map(|part| path_of(&s, part).0.subpaths));
+            }
+            assert_eq!(paths.len(), contours + usize::from(grouped), "{op}, gap {gap}, precision {precision}, grouped {grouped}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        }
+    }
+}
+
+/// Unite keeps both contours and warns when the gap search has no steps left.
+#[test]
+fn unite_keeps_the_gap_when_the_search_stops() {
+    let mut s = session();
+    let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let front = rect(&mut s, 50.004, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [back.0, front.0]})).unwrap();
+    let reply = within_geometry_work(0, || s.execute("object.pathfinder.unite", &json!({"precision": 0.01}))).unwrap();
+    let made = ids(&reply);
+    assert_eq!(made.len(), 1);
+    assert_eq!(path_of(&s, made[0]).0.subpaths.len(), 2);
+    let warning = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
+    assert_eq!(reply, json!({"ids": [made[0].0], "warning": warning, "warningDetails": [warning]}));
+}
+
+/// A group whose effects are a Transform and a plug-in that is not installed takes part where the Transform puts
+/// it, as on the canvas, each of its shapes once, and the reply warns about the plug-in.
+#[test]
+fn pathfinder_applies_the_transform_of_a_group_with_a_missing_plug_in() {
+    use crate::cmd::INCOMPLETE_EFFECT_WARNING;
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let transform = effect("distort.transform", json!({"moveH": 100}));
+    let missing = effect("plugin.test.engine.pathfinderabsent", json!({}));
+    for effects in [[transform.clone(), missing.clone()], [missing, transform]] {
+        for (op, area) in [("unite", 4500.0), ("exclude", 4500.0), ("minusFront", 2500.0)] {
+            let mut s = session();
+            let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+            let members = [rect(&mut s, 0.0, 0.0, 20.0, 50.0), rect(&mut s, 30.0, 0.0, 20.0, 50.0)];
+            s.execute("select.set", &json!({"ids": members.map(|m| m.0)})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().appearance.effects.extend(effects.clone());
+            s.execute("select.set", &json!({"ids": [back.0, group.0]})).unwrap();
+            let reply = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap();
+            assert_eq!(reply["warningDetails"], json!([INCOMPLETE_EFFECT_WARNING]), "{op}, {effects:?}");
+            let made = area_of(&s, ids(&reply)[0]);
+            assert!((made - area).abs() < 0.01, "{op}, {effects:?}: area {made}");
+        }
+    }
 }
 
 #[test]
@@ -1498,6 +1571,7 @@ fn shape_modes_report_lines_that_enclose_no_area() {
         let r = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap_or_else(|e| panic!("{what}, {op}: {e}"));
         let warning = r.get("warning").and_then(Value::as_str);
         assert_eq!(warning, warned.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA), "{what}, {op}: {r}");
+        assert_eq!(r.get("warningDetails").cloned(), warned.then(|| json!([SHAPE_MODE_OPEN_PATH_NO_AREA])), "{what}, {op}: {r}");
         if let Some(want) = want {
             let got = area_of(&s, ids(&r)[0]);
             assert!((got - want).abs() < 1.0, "{what}, {op}: area {got}, want {want}");

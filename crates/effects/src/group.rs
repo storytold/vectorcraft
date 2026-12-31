@@ -46,6 +46,7 @@ use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 use crate::member_images::without_places;
 use crate::open_operands::close_filled;
 use crate::reshape::{ArtOf, MarkedCharacterStrokes, MeasuredArt, SymbolNodes};
+use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precision, may_leave_gaps};
 
 mod clipped;
 mod three_d;
@@ -127,7 +128,7 @@ pub const PATHFINDER_EFFECT_PRECISION: std::ops::RangeInclusive<f64> = 0.001..=1
 /// The documentation of [`PATHFINDER_OPTION_KEYS`], as a literal for `concat!`.
 macro_rules! options_doc {
     () => {
-        "precision?: pt 0.001..10 (effect.apply: Pathfinder Options › Precision; 0.01 when missing, and a stored value that is not a number evaluates as 0.01; results are refit to within it and pieces thinner than it are dropped; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (effect.apply: Pathfinder Options › Remove Redundant Points; false when missing; results lose the anchors that don't change their shape to within precision), removeUnpainted?: bool (effect.apply: Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork; false when missing; Divide and Outline leave out the pieces of members with no visible fill, a compound shape's area going by the shape's own fill, except that Divide keeps every piece when the group or compound shape has a visible fill of its own; the other operations ignore it)"
+        "precision?: pt 0.001..10 (effect.apply: Pathfinder Options › Precision; 0.01 when missing, and a stored value that is not a number evaluates as 0.01; results are refit to within it and pieces thinner than it are dropped; Unite, Exclude and Merge join edges with a gap of at most it, and at most 10 µm, between them; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (effect.apply: Pathfinder Options › Remove Redundant Points; false when missing; results lose the anchors that don't change their shape to within precision), removeUnpainted?: bool (effect.apply: Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork; false when missing; Divide and Outline leave out the pieces of members with no visible fill, a compound shape's area going by the shape's own fill, except that Divide keeps every piece when the group or compound shape has a visible fill of its own; the other operations ignore it)"
     };
 }
 
@@ -2297,7 +2298,23 @@ fn combined_members(
     if all.is_empty() {
         return Ok((PathData::default(), 0));
     }
-    let parts: Vec<(PathData, FillRule)> = all.iter().map(|l| geometry(l).unwrap_or_default()).collect();
+    let mut parts: Vec<(PathData, FillRule)> = all.iter().map(|l| geometry(l).unwrap_or_default()).collect();
+    // Combine the original leaves if gap closing stops, and report the effect as incomplete.
+    if close_member_gaps(&members, &mut parts).is_err() {
+        crate::note_incomplete_effect();
+    }
+    match member_area(&members, &parts) {
+        Ok(area) => Ok((area, all.len())),
+        Err(e) => {
+            crate::note_incomplete_effect();
+            refused(all, matches!(e, po::PathOpsError::TooComplex))
+        }
+    }
+}
+
+/// The area that `members`, back to front, make of their leaves `parts`. Each has its operation, which the
+/// backmost one does not use, and how many of the leaves are its.
+fn member_area(members: &[(po::BoolOp, usize)], parts: &[(PathData, FillRule)]) -> Result<PathData, po::PathOpsError> {
     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
     let covers = |inside: &[usize]| {
         let (mut start, mut area) = (0, false);
@@ -2309,13 +2326,66 @@ fn combined_members(
         }
         area
     };
-    match po::try_boolean_n(&refs, covers) {
-        Ok(area) => Ok((area, all.len())),
-        Err(e) => {
-            crate::note_incomplete_effect();
-            refused(all, matches!(e, po::PathOpsError::TooComplex))
+    po::try_boolean_n(&refs, covers)
+}
+
+/// Close thin gaps between added or excluded leaves and the art behind them, using the remaining area
+/// after a cut. Keep the original leaves if the search stops. Areas use at most
+/// [`PATHFINDER_MAX_SEGMENTS`] segments in total. Past that, it is an error
+/// only when one of the leaves that are left may have a gap ([`may_leave_gaps`]).
+fn close_member_gaps(members: &[(po::BoolOp, usize)], parts: &mut [(PathData, FillRule)]) -> Result<(), TooManyEdges> {
+    let leaves = |members: &[(po::BoolOp, usize)]| members.iter().map(|(_, count)| count).sum::<usize>();
+    let mut segments_left = PATHFINDER_MAX_SEGMENTS;
+    let mut so_far: Vec<(po::BoolOp, usize)> = vec![];
+    let mut behind: Vec<(PathData, FillRule)> = vec![];
+    let mut rest = &*parts;
+    let mut closed = vec![];
+    // Each run is a member that cuts, or the backmost one, and those in front of it that are added or excluded.
+    for run in members.chunk_by(|_, (op, _)| matches!(op, po::BoolOp::Union | po::BoolOp::Xor)) {
+        let (cut, joined) = run.split_at(usize::from(!so_far.is_empty()));
+        let (cutting, touching);
+        (cutting, rest) = rest.split_at(leaves(cut));
+        (touching, rest) = rest.split_at(leaves(joined));
+        so_far.extend(cut);
+        behind.extend_from_slice(cutting);
+        if joined.is_empty() {
+            continue;
+        }
+        if !cut.is_empty() {
+            let segments = behind.iter().flat_map(|(p, _)| &p.subpaths).map(|sp| sp.segment_count()).sum();
+            let Some(left) = segments_left.checked_sub(segments) else {
+                // One look at all the leaves from here on.
+                let from = parts.len() - rest.len() - touching.len();
+                let joins = members.iter().flat_map(|(op, count)| std::iter::repeat_n(matches!(op, po::BoolOp::Union | po::BoolOp::Xor), *count));
+                let joined: Vec<bool> = joins.enumerate().map(|(i, joins)| joins && i >= from).collect();
+                if may_leave_gaps(parts, &joined, po::DEFAULT_PRECISION)? {
+                    return Err(TooManyEdges);
+                }
+                break;
+            };
+            segments_left = left;
+            if !spend_union_work(&behind.iter().map(|(p, _)| p).collect::<Vec<_>>()) {
+                return Err(TooManyEdges);
+            }
+            let area = member_area(&so_far, &behind).map_err(|_| TooManyEdges)?;
+            (so_far, behind) = (vec![(po::BoolOp::Union, 1)], vec![(area, FillRule::NonZero)]);
+        }
+        let first = behind.len();
+        let start = parts.len() - rest.len() - touching.len();
+        so_far.extend(joined);
+        behind.extend_from_slice(touching);
+        let refs: Vec<(&PathData, FillRule)> = behind.iter().map(|(p, r)| (p, *r)).collect();
+        for (i, path) in close_gaps(&refs, po::DEFAULT_PRECISION)? {
+            if let Some(k) = i.checked_sub(first) {
+                closed.push((start + k, path.clone()));
+            }
+            behind[i].0 = path;
         }
     }
+    for (i, path) in closed {
+        parts[i].0 = path;
+    }
+    Ok(())
 }
 
 /// Compound shape `n` as one path of its area ([`compound_shape_area`]) with its appearance,
@@ -2912,9 +2982,20 @@ fn from_painting_end<T, R>(
 
 /// The one shape that a shape mode makes of `leaves`, the shapes of one member. It is empty when they have no
 /// area together. With the index of the leaf whose look it takes: the last one, or the last one in it when
-/// paths in front of that are left out. Fails when they cannot be united ([`unite_usable`]).
-fn united_leaves(leaves: &[Node], precision: f64) -> Result<(PathData, usize), po::PathOpsError> {
-    let (at, parts): (Vec<usize>, Vec<_>) = leaves.iter().enumerate().filter_map(|(i, l)| Some((i, geometry(l)?))).unzip();
+/// paths in front of that are left out. Thin gaps between them are closed at the precision `joining`
+/// ([`close_gaps`]). If the search stops, unite the original leaves and report the effect as incomplete.
+/// Fails when the leaves cannot be united ([`unite_usable`]).
+fn united_leaves(leaves: &[Node], joining: f64, precision: f64) -> Result<(PathData, usize), po::PathOpsError> {
+    let (at, mut parts): (Vec<usize>, Vec<_>) = leaves.iter().enumerate().filter_map(|(i, l)| Some((i, geometry(l)?))).unzip();
+    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
+    match close_gaps(&refs, joining) {
+        Ok(closed) => {
+            for (i, path) in closed {
+                parts[i].0 = path;
+            }
+        }
+        Err(_) => crate::note_incomplete_effect(),
+    }
     let (united, front) = unite_parts(&parts, precision)?;
     let left_out_front = front.filter(|i| i + 1 < parts.len());
     Ok((united, left_out_front.map_or(leaves.len().saturating_sub(1), |i| at[i])))
@@ -2928,7 +3009,8 @@ fn gives_shape(leaves: &[Node], precision: f64) -> bool {
         0 => false,
         1 => true,
         // The operation counts the steps of this union when it makes it for the result.
-        _ => !within_budget(leaves) || !united_leaves(leaves, precision).is_ok_and(|(united, _)| united.is_empty()),
+        // Closing gaps between shapes does not change whether they have an area.
+        _ => !within_budget(leaves) || !united_leaves(leaves, 0.0, precision).is_ok_and(|(united, _)| united.is_empty()),
     }
 }
 
@@ -3128,7 +3210,7 @@ fn operand_shapes(
             continue;
         }
         if shape_mode && lv.len() > 1 {
-            let (united, top) = united_leaves(&lv, precision)?;
+            let (united, top) = united_leaves(&lv, joining_precision(op, precision), precision)?;
             let key = sources.len() as u64;
             let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
             let mut top = lv.swap_remove(top);
@@ -3797,6 +3879,10 @@ fn pathfinder_pieces(
                 .collect()
         } else {
             let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
+            // Combine the original shapes if gap closing stops, and report the effect as incomplete.
+            if close_shape_gaps(op, &mut shapes, options.precision).is_err() {
+                crate::note_incomplete_effect();
+            }
             let Ok(faces) = combine_shapes(op, &shapes, &weaves, options.precision) else {
                 return past_budget(vec![], nodes, taken_in);
             };
@@ -5219,7 +5305,7 @@ pub fn solids_may_carry_raster(n: &Node) -> bool {
 /// paint when `n` holds its members as they are drawn already ([`closed_member_shapes`]). `settled`: an
 /// effect that runs on the art afterward can close an open subpath, so those fills paint the closed
 /// subpaths alone.
-fn evaluate_container_carrying(
+pub(crate) fn evaluate_container_carrying(
     doc: Option<&Document>,
     n: &Node,
     given: Option<&[(PathData, FillRule)]>,

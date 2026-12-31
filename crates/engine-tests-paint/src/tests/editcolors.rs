@@ -406,6 +406,27 @@ fn picked_mesh_points_take_the_fill_opacity_and_drag_together() {
     assert_eq!((0..9).map(|i| point(&s, i)).collect::<Vec<_>>(), before);
 }
 
+/// Sample Color into a gradient stop refuses a list of mesh points, which have no stops, and changes nothing. An
+/// empty list names none.
+#[test]
+fn a_sampled_gradient_stop_takes_no_mesh_points() {
+    let mut s = session();
+    let m = rect(&mut s, json!("#ff0000"));
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    let id = rect(&mut s, json!("#00ff00"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "gradient": {"kind": "linear"}})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.node(id).cloned(), mesh_colors(s, m), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    let sample = |points| json!({"color": "#0000ff", "stroke": false, "ids": [id.0], "stop": 0, "meshPoints": points});
+    let refused = s.execute("paint.sampleColor", &sample(json!([{"id": m.0, "points": [1]}]))).unwrap_err().to_string();
+    assert!(refused.contains("meshPoints"), "{refused}");
+    assert_eq!(state(&s), before);
+    s.execute("paint.sampleColor", &sample(json!([]))).unwrap();
+    let (now, colors, steps) = state(&s);
+    assert_ne!(now, before.0);
+    assert_eq!((colors, steps), (before.1, before.2 + 1));
+}
+
 /// The journal's step for a color or an opacity on mesh points names them, so it changes the same
 /// points when nothing is picked. One for a whole mesh changes the whole mesh when points are
 /// picked, and one played on another object changes that object whole.
@@ -463,6 +484,7 @@ fn a_journaled_paint_of_mesh_points_changes_the_same_points() {
     let (_, opacities, opacity) = state(&s);
     let faded: Vec<usize> = (0..opacities.len()).filter(|i| opacities[*i] != plain.1[*i]).collect();
     assert_eq!((faded, opacity), (vec![1], plain.2));
+    assert!((opacities[1] - 0.4).abs() < 1e-6, "{}", opacities[1]);
     assert_eq!(s.doc().unwrap().doc.node(path).unwrap().opacity, 1.0);
     s.execute("edit.undo", &json!({})).unwrap();
     // Outside a played step, the list names points of the targets.

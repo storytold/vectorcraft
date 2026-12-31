@@ -279,8 +279,7 @@ mod tests {
     /// A database whose catalog holds the bundled font files, with Inter's faces dropped from the
     /// loaded ones: Inter is installed and not loaded.
     fn inter_unloaded() -> FontDb {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let db = FontDb::with_font_dirs(vec![dir]);
+        let db = FontDb::with_font_dirs(vec![crate::tests::font_dir()]);
         db.write_faces().retain(|f| f.family != "Inter");
         db
     }

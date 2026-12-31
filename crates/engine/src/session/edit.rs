@@ -2184,6 +2184,8 @@ impl Session {
         // so the snapshot the interaction previews from and goes back to holds it.
         if !self.in_interaction() {
             self.finish_tool_edit_later()?;
+            // Those of an interaction that ended without a commit or a cancel.
+            self.preview_effect_origins.clear();
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
@@ -2295,7 +2297,12 @@ impl Session {
         let place = self.preview_text_place();
         let had_place = self.has_preview_text_place();
         self.move_dialog_text_place_to_base();
+        self.preview_effect_origins.clear();
         let r = self.apply_preview(cmd, params, stored_snap_warning);
+        if r.is_err() {
+            // A failed preview is taken off, with what its steps noted.
+            self.preview_effect_origins.clear();
+        }
         if let Some(it) = self.active_mut().and_then(|st| {
             let shown = &st.doc;
             st.interaction.as_mut().filter(|it| Arc::ptr_eq(shown, &it.doc))
@@ -2550,6 +2557,9 @@ impl Session {
         // Plug-in events wait for an open interaction only: a commit with none open ends nothing.
         let open = self.in_interaction() || self.holds_interaction();
         let r = self.commit_interaction_unwatched();
+        if !self.in_interaction() {
+            self.preview_effect_origins.clear();
+        }
         if let Some(before) = before {
             self.reveal_since(&before);
         }
@@ -2927,6 +2937,7 @@ impl Session {
         if journal_dropped {
             self.journal_dropped_preview_commands();
         }
+        self.preview_effect_origins.clear();
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();

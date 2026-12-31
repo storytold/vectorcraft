@@ -533,7 +533,7 @@ impl Session {
             let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
             (Arc::clone(&st.doc), previous)
         });
-        self.plate_scan_requested = false;
+        let plates_asked = std::mem::take(&mut self.plate_scan_requested);
         self.link_update_asked.remove(&uid);
         let previous = document_stamps(self, uid);
         if links.is_empty() {
@@ -585,9 +585,19 @@ impl Session {
             });
             *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers, plates, asked });
         });
-        if spawned.is_ok() {
-            self.link_scan = Some(slot);
+        self.scan_started(uid, spawned.is_ok().then_some(slot), asked, plates_asked);
+    }
+
+    /// Keeps the look at document `uid` that runs into `slot`. Without one, as its worker did not start, the
+    /// next look has the requests of this one: an update that was `asked` for and a look at the plates.
+    fn scan_started(&mut self, uid: u64, slot: Option<LinkScan>, asked: bool, plates_asked: bool) {
+        if slot.is_none() {
+            if asked {
+                self.link_update_asked.insert(uid);
+            }
+            self.plate_scan_requested |= plates_asked;
         }
+        self.link_scan = slot;
     }
 
     /// Apply a finished look (`None` while there is none, it is still running, or a script is
@@ -673,6 +683,11 @@ impl Session {
         self.newer_link_updates.remove(&changed.uid).unwrap_or_default()
     }
 
+    /// Whether [`Self::note_newer_updates`] keeps ids of the active document.
+    pub(crate) fn notes_newer_updates(&self) -> bool {
+        self.active().is_some_and(|st| self.newer_link_updates.contains_key(&st.uid))
+    }
+
     /// Notes that a command read the files of objects `ids` of the active document
     /// ([`Self::take_newer_updates`]).
     pub(crate) fn note_newer_updates(&mut self, ids: impl Iterator<Item = u64>) {
@@ -706,7 +721,10 @@ impl Session {
         if ids.is_empty() {
             return Ok(no_changes());
         }
-        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })))?;
+        self.updating_changed_links = changed.asked;
+        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })));
+        self.updating_changed_links = false;
+        let r = r?;
         // Not readable yet (still being written): the next look tries again.
         let unread: BTreeSet<u64> = r["missing"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         for change in changed.changed.iter().filter(|change| change.ids.iter().any(|i| unread.contains(i))) {
@@ -850,6 +868,21 @@ impl Session {
 mod plate_cache_tests {
     use super::*;
     use vectorcraft_doc::{links::LinkInfo, separated::PlateFile};
+
+    /// A look whose worker does not start leaves its requests to the next look.
+    #[test]
+    fn a_look_that_does_not_start_keeps_the_requested_update() {
+        for (started, asked, plates_asked) in [(false, true, true), (false, true, false), (false, false, true), (true, true, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let uid = s.active().unwrap().uid;
+            s.scan_started(uid, started.then(LinkScan::default), asked, plates_asked);
+            let case = format!("started {started}, asked {asked}, plates {plates_asked}");
+            assert_eq!(s.link_scan.is_some(), started, "{case}");
+            assert_eq!(s.link_update_due(), asked && !started, "{case}");
+            assert_eq!(s.plate_scan_requested, plates_asked && !started, "{case}");
+        }
+    }
 
     #[test]
     fn large_plate_scan_reuse_depends_on_links_and_scan_age() {

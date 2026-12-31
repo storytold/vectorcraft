@@ -91,6 +91,23 @@ impl<'a> Operands<'a> {
         Self { takes_no_symbols: true, ..Self::of_letters(d) }
     }
 
+    /// [`Self::take`] of `n` as the canvas shows it, and whether an effect in it was left incomplete. When one
+    /// was, `n` is taken a second time ([`effects::noting_incomplete_effects_as_drawn`]), and what the first
+    /// time added is dropped.
+    pub(super) fn take_as_drawn(&mut self, n: &Node) -> (Result<()>, bool) {
+        // Taking an object adds to these and changes nothing that is in them.
+        let (leaves, raised) = (self.leaves.len(), self.raised.len());
+        let (area_segments, compared, symbols_left_out) = (self.area_segments, self.compared.get(), self.symbols_left_out);
+        effects::noting_incomplete_effects_as_drawn(|| {
+            self.leaves.truncate(leaves);
+            self.raised.truncate(raised);
+            self.area_segments = area_segments;
+            self.compared.set(compared);
+            self.symbols_left_out = symbols_left_out;
+            self.take(n, None)
+        })
+    }
+
     /// Add [`super::pf_leaves`] of `n` to the shapes, each with the region the clip groups it is in show
     /// it through (#8093). An error when the symbol instances in an object with geometry effects hold more
     /// art than the limit of the live effects, which would leave some of it out, but not for Trap
@@ -459,12 +476,22 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
+    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
+    /// wider than a line break and has none. Vertical type and type on a path draw no such bars
+    /// ([`vectorcraft_text::decorations`]).
+    fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
+        let draws_bars = !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. });
+        t.runs.iter().filter(|r| r.inline.is_none()).any(|r| {
+            let barred = draws_bars && (r.style.underline || r.style.strikethrough);
+            !r.text.trim().is_empty() || (barred && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'))
+        })
+    }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
         if let NodeKind::Text(t) = &leaf.kind
             && out.combined
         {
-            let letters = t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty());
+            let letters = draws_letters(t);
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
             // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
@@ -477,7 +504,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             && (out.taker == OperandTaker::Pathfinder || !out.inside.is_empty() || operates_on_letters(leaf))
             && t.runs.iter().any(|r| r.inline.is_some())
         {
-            out.total += usize::from(t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty()));
+            out.total += usize::from(draws_letters(t));
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
