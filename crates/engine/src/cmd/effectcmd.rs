@@ -4928,6 +4928,9 @@ fn expand_appearance_of(
 }
 
 mod graphics;
+mod offsets;
+
+pub use offsets::OffsetRun;
 
 #[cfg(test)]
 mod three_d_source_tests;

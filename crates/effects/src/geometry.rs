@@ -1740,7 +1740,9 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+            let miter_limit = num(p, "miterLimit", 4.0).clamp(1.0, 500.0);
+            let values = crate::offset::Values { rule: ctx.rule, delta: off, join: join(p, "joins"), miter_limit };
+            match crate::offset::offset_filled_kept(path, values) {
                 Ok(offset) => offset,
                 Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
                 // A path too complex to offset stays as it is (#4145), and the effect is incomplete.
