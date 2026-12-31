@@ -130,6 +130,11 @@ pub struct Prefs {
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
     pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
+    /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
+    /// key object set, a drag of the bounding box or with a transform tool transforms each selected
+    /// object about its own center. A tool setting, not a Preferences dialog field: it has no
+    /// [`cmd::prefscmds::PREF_SPECS`] row and resetting the preferences keeps it.
+    pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
@@ -1267,6 +1272,7 @@ impl Default for Prefs {
             action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
+            transform_key_object_each: false,
             align_optical_centers: false,
             align_outside_edges: false,
             align_push_together: false,

@@ -101,6 +101,23 @@ fn a_preview_is_marked_drawn_by_the_objects_it_edits() {
     }
 }
 
+/// With `keyObjectEach`, a turned blend key scales along the canvas's axes about the center it is drawn at, as the key
+/// object of the selection does about its own.
+#[test]
+fn a_turned_key_transforms_about_its_own_center_where_it_is_drawn() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let key = rect(&mut s, (500.0, 450.0), (40.0, 20.0));
+    s.execute("select.set", &json!({"ids": [bar.0, key.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    let (bar_at, key_at) = (drawn(&s, bar), drawn(&s, key));
+    // Three times as wide about the key object's center.
+    s.execute("object.transform", &json!({"matrix": [3, 0, 0, 1, -1000, 0], "keyObjectEach": true, "drawn": true})).unwrap();
+    let widened = |at: &[Point], x: f64| at.iter().map(|p| Point::new(x + 3.0 * (p.x - x), p.y)).collect::<Vec<_>>();
+    assert_at(&drawn(&s, key), &widened(&key_at, 500.0), "the key object");
+    assert_at(&drawn(&s, bar), &widened(&bar_at, 250.0), "the turned key");
+}
+
 /// A command run while type is being typed first keeps the typing as its own step. The turned key it
 /// edits still keeps its placement.
 #[test]

@@ -1049,6 +1049,23 @@ fn the_selection_tool_shows_a_whole_paths_anchors_without_handles() {
     assert_eq!(partial.selection.anchors, vec![KnotRef::new(0, 2)]);
 }
 
+/// With the Transform Each switch on, the Selection tool's box is the key object's, and a shape tool's stays around the
+/// whole selection.
+#[test]
+fn the_selection_tool_shows_the_key_objects_box_with_transform_each() {
+    let mut app = blank();
+    let [key, other] = [10, 200].map(|x| id_of(&app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()).0);
+    app.run("select.set", json!({"ids": [key, other]})).unwrap();
+    app.run("select.key", json!({"id": key})).unwrap();
+    let width = |app: &mut VectorcraftApp, tool: &str| {
+        app.select_tool(tool);
+        super::super::widgets::bounding_box(app, tool).unwrap().obox.rect.width()
+    };
+    assert_eq!(width(&mut app, "selection"), 230.0);
+    app.run("object.transformEachByKey", json!({"on": true})).unwrap();
+    assert_eq!([width(&mut app, "selection"), width(&mut app, "rectangle")], [40.0, 230.0]);
+}
+
 /// The Selection tool and a shape tool show a large group's outline and bounding box without its members' anchors, and
 /// other tools show the anchors. With Hide Anchor Points with the Selection and Shape Tools off, every tool shows them.
 #[test]

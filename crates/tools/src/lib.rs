@@ -1191,6 +1191,7 @@ pub(crate) mod testutil {
             freeform_point: None,
             raster_sample: 1,
             preview_bounds: false,
+            transform_key_object_each: false,
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,

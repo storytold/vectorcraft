@@ -79,6 +79,12 @@ use crate::typewidget;
 use crate::xform::{shear_angle, shear_cursor, shear_for_side};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
 
+mod each;
+
+use each::{EachDrag, shown_transform_box};
+pub(crate) use each::{as_one, by_key, mark_each, transform_page_box, transform_selection_bounds};
+pub use each::{transform_key, transform_selection_box};
+
 /// Whether a selected container can give way to its members when a member is deselected.
 pub fn opens_for_deselection(n: &Node) -> bool {
     match n.kind {
@@ -273,6 +279,10 @@ pub struct SelectionTool {
     rotation_edges: Option<RotationEdges>,
     /// The levels a bounding-box rotation snaps to (Level Guides While Rotating).
     rotation_level: Option<LevelSnap>,
+    /// With Transform Each, the levels of the whole selection, which an Alt drag copies and turns as one.
+    copy_level: Option<LevelSnap>,
+    /// With Transform Each, the key object and the whole selection at the press on the bounding box.
+    each: Option<EachDrag>,
     /// What a bounding-box handle being dragged snaps to.
     targets: Option<PointSnap>,
     moving: Option<MoveSnap>,
@@ -1004,6 +1014,7 @@ struct Measured {
     /// What live art and placed files are drawn and hit with ([`outside_inputs`]).
     outside: (u64, u64),
     objects: Vec<NodeId>,
+    key: Option<NodeId>,
     measure: vectorcraft_effects::preview::Measure,
     /// [`ToolContext::square_box`].
     square_box: bool,
@@ -1013,6 +1024,12 @@ struct Measured {
     oriented: Option<Option<OrientedBox>>,
     /// [`stored_selection_box`].
     stored_oriented: Option<Option<OrientedBox>>,
+    /// [`transform_key`] with the switch on.
+    transform_key: Option<Option<NodeId>>,
+    /// [`transform_selection_bounds`], [`transform_page_box`] and [`transform_selection_box`] of the key object.
+    key_bounds: Option<Option<Rect>>,
+    key_page_box: Option<Option<Rect>>,
+    key_oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
     /// Temporarily placed selection used by the raster-margin hit test for turned keys.
     raster_doc: Option<Option<Box<vectorcraft_doc::Document>>>,
@@ -1114,6 +1131,8 @@ struct BehindKey {
     /// The zoom, which sets the mesh points' and the box handles' reach.
     zoom: f64,
     show_bbox: bool,
+    /// [`ToolContext::transform_key_object_each`], which decides whose box has the handles.
+    transform_each: bool,
     handle_reach: f64,
     screen_axes: Option<(Vec2, Vec2)>,
 }
@@ -1135,6 +1154,7 @@ impl BehindKey {
             handles_multiple: cx.handles_multiple,
             zoom: cx.zoom,
             show_bbox: cx.show_bbox,
+            transform_each: cx.transform_key_object_each,
             handle_reach: bbox_handle_reach(cx),
             screen_axes: cx.screen.map(|screen| (screen.right, screen.down)),
         }
@@ -1148,6 +1168,7 @@ impl Measured {
             && self.measure == cx.bounds_measure()
             && self.square_box == cx.square_box
             && self.objects == cx.selection.objects
+            && self.key == cx.selection.key
     }
 }
 
@@ -1177,12 +1198,17 @@ impl PreviewMemo {
             revision: cx.revision,
             outside: outside_inputs(),
             objects: cx.selection.objects.clone(),
+            key: cx.selection.key,
             measure: cx.bounds_measure(),
             square_box: cx.square_box,
             bounds: None,
             page_box: None,
             oriented: None,
             stored_oriented: None,
+            transform_key: None,
+            key_bounds: None,
+            key_page_box: None,
+            key_oriented: None,
             by_object: HashMap::new(),
             raster_doc: None,
             raster_sources: HashMap::new(),
@@ -1648,6 +1674,16 @@ pub(crate) fn corner_travel(old: &OrientedBox, new: &OrientedBox, p: Point) -> V
 /// where its center point is drawn), else the centre of `b`.
 pub(crate) fn rotate_pivot(cx: &ToolContext, b: &OrientedBox) -> Point {
     single_shape_center(cx.doc, cx.selection).unwrap_or_else(|| b.center())
+}
+
+/// The levels a rotation by the bounding box snaps to: with Transform Each those of the key object, as each other
+/// object turns about its own center, and then those of the whole selection, for a copy.
+fn rotation_levels(cx: &ToolContext) -> (Option<LevelSnap>, Option<LevelSnap>) {
+    let whole = LevelSnap::begin(cx, false);
+    match transform_key(cx) {
+        Some(key) => (by_key(cx, key, |cx| LevelSnap::begin(cx, false)), whole),
+        None => (whole, None),
+    }
 }
 
 /// The center a live rectangle, ellipse, polygon or star was drawn about
@@ -2126,12 +2162,12 @@ fn shear_strip(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Handle> {
 /// Whether the current selection's bounding-box handle is under `p`, using the same geometry as
 /// the Selection tool's press handling.
 pub fn bbox_handle_at(cx: &ToolContext, p: Point) -> bool {
-    shown_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
+    shown_transform_box(cx).is_some_and(|b| matches!(box_hit(cx, &b, p), Some(BoxHit::Handle(_))))
 }
 
 /// Where the shown bounding box's handles are, in document points: the places [`bbox_handle_at`] answers around.
 pub fn bbox_handle_points(cx: &ToolContext) -> Vec<Point> {
-    shown_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
+    shown_transform_box(cx).map(|b| crate::bbox::Handle::ALL.map(|h| b.to_doc() * h.pos(b.rect)).to_vec()).unwrap_or_default()
 }
 
 /// How near (screen points) the pointer must come to an object's centre or anchor for Smart Guides
@@ -2780,10 +2816,15 @@ impl Tool for SelectionTool {
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && cx.selection.anchors.is_empty() && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };
-                    ("object.setBounds", box_size_params(cx, nr, reference))
+                    let params = self.each.map_or_else(|| box_size_params(cx, nr, reference), |each| each.size_params(cx, nr, reference));
+                    ("object.setBounds", params)
                 } else {
-                    ("object.transform", json!({ "matrix": matrix_json(bx.conjugate(a)), "copy": false }))
+                    let matrix = self.box_matrix(bx.conjugate(a), handle, m.alt);
+                    ("object.transform", json!({ "matrix": matrix_json(matrix), "copy": false }))
                 };
+                if self.transforms_each(false) {
+                    mark_each(&mut params);
+                }
                 if areas {
                     params["typeAreas"] = json!(true);
                 }
@@ -2799,15 +2840,22 @@ impl Tool for SelectionTool {
                 let suspended = self.cmd.suspends_snapping(m);
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
-                let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
+                let levels = if copy && self.each.is_some() { &self.copy_level } else { &self.rotation_level };
+                let level = levels.as_ref().filter(|_| !suspended && !ev.backquote);
                 let (a, deg) = rotate_for_drag_ticked(center, start, to, cx.shift_turn(m.shift), ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, to, cx.rotation_tick_step);
-                self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
+                // The selection as one turns as far, about its own pivot.
+                let whole = self.each.filter(|_| !self.transforms_each(copy));
+                let (a, pivot) = whole.map_or((a, center), |each| (each.turned_whole(a), each.pivot()));
+                self.guides.extend(level.map(|l| l.overlays(cx, pivot, deg)).unwrap_or_default());
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
                 let mut params = json!({ "matrix": matrix_json(a), "copy": copy });
+                if self.transforms_each(copy) {
+                    mark_each(&mut params);
+                }
                 if copy {
                     params["drawBehind"] = json!(true);
                 }
@@ -2832,7 +2880,10 @@ impl Tool for SelectionTool {
                 self.last_box_pos = Some(p);
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
-                let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
+                let mut params = json!({"matrix": matrix_json(self.box_matrix(bx.conjugate(a), handle, m.alt)), "copy": false});
+                if self.transforms_each(false) {
+                    mark_each(&mut params);
+                }
                 // The committed shear keeps the boxes' angles (a shear slants the axes).
                 params["keepBoxAngle"] = json!(true);
                 self.last_pattern_mode.apply(&mut params);
@@ -3061,7 +3112,7 @@ impl Tool for SelectionTool {
         if typewidget::over_widget(cx, p) {
             return Cursor::TypeWidget;
         }
-        let bx = shown_box(cx);
+        let bx = shown_transform_box(cx);
         if let Some(bx) = bx {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
@@ -3184,12 +3235,13 @@ impl SelectionTool {
     }
 
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
-        let bx = shown_box(cx)?;
+        let bx = shown_transform_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
         self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.edge_click = None;
+        self.each = EachDrag::begin(cx);
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
         Some(vec![])
     }
@@ -3250,26 +3302,29 @@ impl SelectionTool {
                 (*start, *hold, *grip) = (ev.pos, ev.pos, Grip::Point);
             }
             State::Scaling { handle, bx, offset, .. } => {
-                if let Some(new) = shown_box(now) {
+                if let Some(new) = shown_transform_box(now) {
                     *offset = new.to_doc() * handle.pos(new.rect) - bx.to_doc() * handle.pos(bx.rect);
                     *bx = new;
                 }
-                let snap = PointSnap::scaling_selection(now);
+                self.each = EachDrag::begin(now);
+                let snap = PointSnap::scaling_transform_box(now);
                 self.targets = Some(if now.selection.anchors.is_empty() { snap } else { snap.by_matrix() });
             }
             State::Rotating { center, start, offset } => {
-                if let (Some(old), Some(new)) = (shown_box(shown), shown_box(now)) {
+                if let (Some(old), Some(new)) = (shown_transform_box(shown), shown_transform_box(now)) {
                     *center = rotate_pivot(now, &new);
                     *offset = corner_travel(&old, &new, ev.pos);
                     *start += *offset;
                 }
+                self.each = EachDrag::begin(now);
                 self.rotation_edges = RotationEdges::begin(now);
-                self.rotation_level = LevelSnap::begin(now, false);
+                (self.rotation_level, self.copy_level) = rotation_levels(now);
             }
             State::Shearing { bx, start, revision, .. } => {
-                if let Some(new) = shown_box(now) {
+                if let Some(new) = shown_transform_box(now) {
                     (*bx, *start) = (new, new.to_local(ev.pos));
                 }
+                self.each = EachDrag::begin(now);
                 *revision = now.revision;
                 let shear = self.state.clone();
                 let click = self.press_art(shown, ev);
@@ -3287,6 +3342,19 @@ impl SelectionTool {
             State::Loaded(text) => *text = text.pressed_on(shown),
             _ => {}
         }
+    }
+
+    /// Does the box drag transform each selected object about its own center: Transform Each applied at the press,
+    /// and the last sample transforms the objects themselves, not a copy (`copy`) or pattern tiles alone?
+    fn transforms_each(&self, copy: bool) -> bool {
+        self.each.is_some() && !copy && self.last_pattern_mode != PatternMode::Only
+    }
+
+    /// The matrix `m` of a drag of `handle` of the bounding box, about the whole selection's box when a drag of the
+    /// key object's box acts on the selection as one.
+    fn box_matrix(&self, m: Affine, handle: Handle, from_center: bool) -> Affine {
+        let whole = self.each.filter(|_| !self.transforms_each(false));
+        whole.map_or(m, |each| each.about_whole(m, handle, from_center))
     }
 
     fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -3348,7 +3416,7 @@ fn pattern_link_press(cx: &ToolContext, p: Point, mods: Mods) -> bool {
     }
     let patterned = |id| cx.doc.node(id).is_some_and(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
     let selected_pattern = || cx.selection.objects.iter().copied().any(patterned);
-    if shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some()) || hit_center(cx, p, cx.point_tol()).is_some() {
+    if shown_transform_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some()) || hit_center(cx, p, cx.point_tol()).is_some() {
         return selected_pattern();
     }
     let (hit, scope) = match selected_source_hit(cx, p) {
@@ -3390,7 +3458,7 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
     // there is lent.
     let outside = outside_inputs();
     let behind = painted_bounds(cx).is_some_and(|b| b.inflate(tol, tol).contains(p))
-        && !shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
+        && !shown_transform_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
         && {
             let stack = under_pointer(cx, p);
             stack.len() > 1 && lowest_selected(&stack).is_some()
@@ -3764,7 +3832,7 @@ impl SelectionTool {
             self.state = State::Idle;
             return Some(vec![]);
         }
-        if let Some(bx) = shown_box(cx) {
+        if let Some(bx) = shown_transform_box(cx) {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(handle)) => {
                     let is_area = |id: &NodeId| cx.doc.node(*id).is_some_and(is_area_type);
@@ -3774,9 +3842,10 @@ impl SelectionTool {
                     // What the handle moves snaps as a dragged point does: to pixels or the
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
-                    let snap = PointSnap::scaling_selection(cx);
+                    let snap = PointSnap::scaling_transform_box(cx);
                     // Selected anchors scale by a matrix, with Use Preview Bounds on too.
                     self.targets = Some(if cx.selection.anchors.is_empty() { snap } else { snap.by_matrix() });
+                    self.each = EachDrag::begin(cx);
                     self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, offset: Vec2::ZERO, areas };
@@ -3786,8 +3855,9 @@ impl SelectionTool {
                     self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_alt = false;
                     self.last_box_pos = None;
+                    self.each = EachDrag::begin(cx);
                     self.rotation_edges = RotationEdges::begin(cx);
-                    self.rotation_level = LevelSnap::begin(cx, false);
+                    (self.rotation_level, self.copy_level) = rotation_levels(cx);
                     self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p, offset: Vec2::ZERO };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }

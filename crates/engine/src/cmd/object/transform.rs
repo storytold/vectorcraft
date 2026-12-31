@@ -11,7 +11,7 @@ use crate::cmd::textwrap_results::warn_dropped;
 use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
+use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, transform_each_key};
 use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns, transform_patterns_only_with};
 use vectorcraft_doc::{AngledGuides, RepeaterExtent, TransformedMasks};
 
@@ -852,6 +852,46 @@ pub(super) fn transform_selected_guides(
     }
 }
 
+/// The switch of `object.transform` and `object.setBounds` that transforms each selected object about its own center,
+/// measured by the key object ([`transforms_each_by`]).
+pub(crate) const KEY_OBJECT_EACH: &str = "keyObjectEach";
+
+/// The key object of a transform of the selected `ids` with params `p` that gives each of them a transform of its own
+/// ([`KEY_OBJECT_EACH`]). `None` without the switch, for `ids` given by the caller, for copies and pattern tiles
+/// alone, and for a selection without a key object to measure by ([`transform_each_key`]): one transform then takes
+/// them all.
+pub(crate) fn transforms_each_by(s: &Session, p: &Value, ids: &[NodeId]) -> Result<Option<NodeId>> {
+    if !bool_or(p, KEY_OBJECT_EACH, false) || bool_or(p, "copy", false) || !transforms_objects(p) || p.get("ids").is_some_and(|ids| !ids.is_null()) {
+        return Ok(None);
+    }
+    let st = s.doc()?;
+    Ok(transform_each_key(&st.doc, &st.selection).filter(|key| ids.contains(key)))
+}
+
+/// The transform each object of a step takes on the canvas.
+struct OwnTransforms {
+    /// The transform of an object that has none of its own.
+    shared: Affine,
+    own: HashMap<NodeId, Affine>,
+}
+
+impl OwnTransforms {
+    /// `xf` for every object. With a key object (`each_key`), the key object takes `xf` and each other object of `ids`
+    /// scales, turns, slants and reflects as much about the center of its own bounding box ([`Session::box_centers`],
+    /// with `drawn` where the canvas shows it). A move goes to all of them.
+    fn new(s: &Session, ids: &[NodeId], each_key: Option<NodeId>, xf: Affine, drawn: bool) -> Self {
+        let Some(key) = each_key.filter(|_| !is_translation(xf)) else { return Self { shared: xf, own: HashMap::new() } };
+        let linear = xf.with_translation(Vec2::ZERO);
+        let others: Vec<NodeId> = ids.iter().copied().filter(|id| *id != key).collect();
+        let own = s.box_centers(&others, drawn).into_iter().map(|(id, center)| (id, about(center, linear))).collect();
+        Self { shared: xf, own }
+    }
+
+    fn of(&self, id: &NodeId) -> Affine {
+        self.own.get(id).copied().unwrap_or(self.shared)
+    }
+}
+
 /// [`apply_transform`], with the selected ruler guides moved by `placing.guides` instead of by the
 /// translation `xf` when given (a nudge along a turned Constrain Angle moves the art along it and
 /// the guides along the page's axes), and with each copy directly below its original with
@@ -877,6 +917,7 @@ fn apply_transform_moving_guides(
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     sc.patterns = transform_patterns_at(s, p, &paths)?;
+    let each_key = transforms_each_by(s, p, &ids)?;
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     if can_resize_repeater_extent(xf) {
@@ -948,6 +989,7 @@ fn apply_transform_moving_guides(
         let doc = &s.doc()?.doc;
         let frames: HashMap<NodeId, Affine> =
             if drawn && objects { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        let own = OwnTransforms::new(s, &ids, each_key, xf, drawn);
         // Where blends draw older envelopes, whose contents turn from there also without `drawn`.
         let corners = doc.corner_placements(ids.iter().copied().filter(|_| objects && !is_translation));
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
@@ -956,7 +998,7 @@ fn apply_transform_moving_guides(
             let ancestors = doc.ancestry(id)?;
             let moved = ids.iter().find(|id| ancestors.contains(id)).filter(|_| objects && !copy)?;
             let frame = frames.get(moved).copied().unwrap_or(Affine::IDENTITY);
-            Some((stored_transform_in(frame, xf), sc))
+            Some((stored_transform_in(frame, own.of(moved)), sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
@@ -1022,6 +1064,7 @@ fn apply_transform_moving_guides(
                     on_area_before.push(*id);
                 }
                 let frame = frame_for(id);
+                let xf = own.of(id);
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
                     // A frame out of reach is refused: transforming the object would scale its type.
@@ -1105,6 +1148,10 @@ fn apply_transform_moving_guides(
         s.note_journal("guideBox", json!(turn_box));
         s.note_journal("guideLines", json!(guide_lines));
     }
+    // The journal and a committed preview keep whether each object took its own transform.
+    if bool_or(p, KEY_OBJECT_EACH, false) {
+        s.note_journal(KEY_OBJECT_EACH, json!(each_key.is_some()));
+    }
     let st = s.doc_mut()?;
     if st.interaction.is_none() && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
@@ -1115,6 +1162,10 @@ fn apply_transform_moving_guides(
         // A shear's repeat keeps the boxes' angles too.
         if sc.keep_box_angle {
             options["keepBoxAngle"] = json!(true);
+        }
+        // Transform Again repeats what this step did, not a request that no key object could take.
+        if each_key.is_some() {
+            options[KEY_OBJECT_EACH] = json!(true);
         }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
@@ -1272,7 +1323,7 @@ pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 /// For a Set Bounds preview rewritten to a matrix, keep the warning context of the original edit.
 pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_snap: bool) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transform")?;
-    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind"], "object.transform")?;
+    check_switches(p, &["anchors", "releaseOutside", "interpolate", "drawBehind", KEY_OBJECT_EACH], "object.transform")?;
     // An Alt-drag copy in Draw Behind goes directly below its original.
     let below = bool_or(p, "drawBehind", false) && bool_or(p, "copy", false) && s.draw_mode == crate::DrawMode::Behind;
     let m = matrix_param(p, "matrix").ok_or_else(|| bad("object.transform", "missing matrix [a,b,c,d,e,f]"))?;
@@ -1290,8 +1341,10 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
     };
     if s.depth == s.note_depth {
         s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
-            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(&ids).and_then(|b| fixed_point_for_box(m, b)));
-            fixed.and_then(|pivot| relative_pivot(s, &ids, pivot))
+            let key = transforms_each_by(s, p, &ids)?;
+            let measured = key.as_ref().map_or(ids.as_slice(), std::slice::from_ref);
+            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(measured).and_then(|b| fixed_point_for_box(m, b)));
+            fixed.and_then(|pivot| relative_pivot(s, measured, pivot))
         } else {
             None
         };
@@ -1656,7 +1709,7 @@ fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> V
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon", KEY_OBJECT_EACH], "object.transformAgain")?;
     if let Some(again) = s.doc()?.last_perspective.clone() {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }

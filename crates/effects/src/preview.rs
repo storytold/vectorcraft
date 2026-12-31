@@ -367,6 +367,24 @@ pub fn box_bounds_with(doc: &Document, ids: &[NodeId], m: Measure, square: bool)
     measure_bounds_at(doc, ids, m, angle, false).ok().flatten()
 }
 
+/// Measure each object's own box as in [`box_bounds_with`], sharing symbol and brush caches.
+/// Yield boxes in input order, skipping IDs without bounds.
+pub fn individual_box_bounds_with<'a>(
+    doc: &'a Document,
+    ids: &'a [NodeId],
+    m: Measure,
+    square: bool,
+) -> impl Iterator<Item = (NodeId, OrientedBox)> + 'a {
+    let symbols = doc.symbol_boxes().with_exact_geometry();
+    let brushes = BrushBoxes::default();
+    ids.iter().copied().filter_map(move |id| {
+        let ids = std::slice::from_ref(&id);
+        let angle = if square { 0.0 } else { doc.bbox_angle(ids) };
+        let bounds = measure_box_at(&symbols, &brushes, ids, m, angle, false).ok().flatten()?;
+        Some((id, bounds))
+    })
+}
+
 /// Measure the oriented bounds for an exact size request, reporting when transformed symbol art
 /// or effect expansion had to fall back to an estimate.
 pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
@@ -375,9 +393,20 @@ pub fn checked_oriented_bounds_with(doc: &Document, ids: &[NodeId], m: Measure) 
 
 /// The box of `ids` in the frame turned by `angle`, measured by `m`.
 fn measure_bounds_at(doc: &Document, ids: &[NodeId], m: Measure, angle: f64, exact: bool) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
+    measure_box_at(&doc.symbol_boxes().with_exact_geometry(), &BrushBoxes::default(), ids, m, angle, exact)
+}
+
+/// Measure the box of `ids` in the frame turned by `angle` with the supplied caches.
+fn measure_box_at(
+    symbols: &SymbolBoxes,
+    brushes: &BrushBoxes,
+    ids: &[NodeId],
+    m: Measure,
+    angle: f64,
+    exact: bool,
+) -> Result<Option<OrientedBox>, BoundsWorkLimit> {
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
-    measure_selection(&doc.symbol_boxes().with_exact_geometry(), &BrushBoxes::default(), ids, m, to_local, exact)
-        .map(|bounds| bounds.map(|rect| OrientedBox { angle, rect }))
+    measure_selection(symbols, brushes, ids, m, to_local, exact).map(|bounds| bounds.map(|rect| OrientedBox { angle, rect }))
 }
 
 /// [`anchor_bounds`] with the objects selected whole measured by `m`.
@@ -4423,6 +4452,26 @@ mod tests {
     use vectorcraft_doc::color::Paint;
 
     use super::*;
+
+    #[test]
+    fn individual_boxes_match_separate_measurements() {
+        let mut doc = Document::new(400.0, 300.0);
+        let layer = doc.layers[0].id;
+        let ids = [0.0_f64, 30.0, 60.0].map(|angle| {
+            let id = doc.alloc_id();
+            let path = craft_geom::shapes::rectangle(Rect::new(20.0, 40.0, 100.0, 60.0));
+            let mut node = Node::path(id, path, Appearance::default_art());
+            node.transform(Affine::rotate(-angle.to_radians()), false);
+            doc.insert(Some(layer), 0, node).unwrap();
+            id
+        });
+        let measure = Measure { preview: true, glyphs: false };
+        for square in [false, true] {
+            let boxes: Vec<_> = individual_box_bounds_with(&doc, &ids, measure, square).collect();
+            let separate = ids.map(|id| (id, box_bounds_with(&doc, &[id], measure, square).unwrap()));
+            assert_eq!(boxes, separate);
+        }
+    }
 
     /// An instance shows the root of its symbol's art also when that is hidden, so a 3D effect of the root or
     /// of its members counts. Those of a hidden member and of a hidden instance do not.

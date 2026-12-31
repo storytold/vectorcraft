@@ -111,6 +111,15 @@ pub fn specs() -> Vec<CommandSpec> {
             transform_each
         ),
         cmd!(
+            "object.transformEachByKey",
+            "Transform Each with Key Object",
+            [],
+            None,
+            "{on?: bool (omitted: toggle)} the Control bar's Transform Each switch, shown while a key object is set (select.key); saved with the preferences, off by default. On, with two or more objects selected and a key object among them, the Selection tool's bounding box is the key object's, and a drag of its handles or with the Rotate, Scale, Shear or Reflect tool transforms the key object, and each other selected object as much about its own center (keyObjectEach of object.transform); a move, a copy (Alt), a drag of pattern tiles alone and the transform commands act on the selection as one → {on}",
+            super::always,
+            transform_each_by_key
+        ),
+        cmd!(
             "object.resetBoundingBox",
             "Reset Bounding Box",
             ["Object", "Transform"],
@@ -635,6 +644,13 @@ fn keeps_size(target: f64, current: f64) -> bool {
 /// moves are, so a hairline side can't throw coordinates past what a document can hold.
 fn scale_factor(target: f64, current: f64) -> f64 {
     if current.abs() > 1.0e-9 { (target / current).clamp(-1.0e7, 1.0e7) } else { 1.0 }
+}
+
+/// `object.transformEachByKey`: turns the Control bar's Transform Each switch on or off.
+fn transform_each_by_key(s: &mut Session, p: &Value) -> Result<Value> {
+    let on = switch_or(p, "on", !s.prefs.transform_key_object_each, "object.transformEachByKey")?;
+    s.prefs.transform_key_object_each = on;
+    Ok(json!({ "on": on }))
 }
 
 fn transform_each(s: &mut Session, p: &Value) -> Result<Value> {

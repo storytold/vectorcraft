@@ -43,6 +43,15 @@ impl Session {
         let shown = drawn_document(doc, ids.iter().copied());
         effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
     }
+    /// The center of the bounding box of each of `ids`, none inside another, less those without bounds: the box the
+    /// canvas shows with the object alone selected ([`Session::shown_box`]), or without `drawn` the box where the
+    /// object is stored.
+    pub(crate) fn box_centers(&self, ids: &[NodeId], drawn: bool) -> Vec<(NodeId, Point)> {
+        let Ok(st) = self.doc() else { return vec![] };
+        let shown = if drawn { drawn_document(&st.doc, ids.iter().copied()) } else { Cow::Borrowed(&*st.doc) };
+        let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
+        effects::preview::individual_box_bounds_with(&shown, ids, measure, square).map(|(id, bounds)| (id, bounds.center())).collect()
+    }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
     /// Selection, the bounds include the selected anchors and any objects selected whole. Returns
