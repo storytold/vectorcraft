@@ -1793,6 +1793,50 @@ fn a_symbol_made_of_a_numbered_thread_keeps_its_numbers() {
     assert_eq!(doc.layers.iter().flat_map(|l| counts(l)).collect::<Vec<_>>(), [0, 0]);
 }
 
+/// The art of a symbol made of a thread keeps each frame's count, its marks of polytonic Greek and its
+/// continued paragraph on the symbol editing layer and after an edit there. A duplicate of a frame made on
+/// that layer is a story of its own.
+#[test]
+fn editing_a_symbol_made_of_a_thread_keeps_what_its_frames_took_from_it() {
+    type FrameState = (u32, (bool, bool), bool);
+    let state = |n: &Node| -> Option<FrameState> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        Some((t.list_count, (t.polytonic_ends.first, t.polytonic_ends.last), t.first_para_continues))
+    };
+    let (mut s, frames) = greek_thread(["λέγοντες ", "ἔχοντες"]);
+    s.execute("symbol.new", &json!({"name": "Story", "ids": frames, "keepArt": true})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = std::sync::Arc::make_mut(&mut doc.symbols.iter_mut().find(|x| x.name == "Story").unwrap().art);
+    let [_, second] = art.children_mut().unwrap().as_mut_slice() else { panic!("two frames") };
+    let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(second).kind else { panic!("a frame") };
+    t.list_count = 3;
+    t.first_para_continues = true;
+    let kept = (3, (true, true), true);
+    let stored = |s: &Session| -> Vec<FrameState> {
+        let symbol = s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Story").unwrap();
+        symbol.art.children().unwrap().iter().filter_map(|n| state(n)).collect()
+    };
+    assert_eq!(stored(&s).last(), Some(&kept));
+
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Story"})).unwrap()["layer"].as_u64().unwrap());
+    let edited = |s: &Session| -> Vec<(u64, FrameState)> {
+        let children = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap();
+        children.iter().filter_map(|n| Some((n.id.0, state(n)?))).collect()
+    };
+    let entered = edited(&s);
+    let [(_, first), (id, second)] = entered.as_slice() else { panic!("two frames on the editing layer") };
+    assert_eq!(*second, kept, "entering keeps it");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(edited(&s), entered, "an edit on the layer keeps it");
+    assert_eq!(stored(&s), [*first, kept], "and so does the symbol");
+
+    let copy = s.execute("edit.duplicate", &json!({"dx": 0, "dy": 60})).unwrap()["ids"][0].as_u64().unwrap();
+    let after = edited(&s);
+    assert_eq!(after.iter().find(|(id, _)| *id == copy).map(|(_, state)| *state), Some((0, (false, false), false)));
+    assert!(after.contains(&entered[1]), "the frame it was made of keeps it");
+}
+
 /// New Symbol and Redefine Symbol on frames of threaded text replace them with an instance
 /// whose art holds the text they show, and the frames leave their thread: the other frames keep
 /// the text they hold, so each character is drawn once. Undo threads the frames again. When the

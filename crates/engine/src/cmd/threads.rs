@@ -505,7 +505,8 @@ fn holds_thread_state(t: &TextObject) -> bool {
 /// another [`TextObject::list_count`], [`TextObject::list_level_counts`] or
 /// [`TextObject::polytonic_ends`] (a copy of a frame, a frame taken out of its thread, a frame
 /// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and no
-/// mark, and is laid out again.
+/// mark, and is laid out again. The art of a symbol made of a thread keeps them, also on the layer where
+/// the symbol is edited ([`frames_of_edited_symbol`]).
 ///
 /// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
 /// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
@@ -526,10 +527,41 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
     } else {
         doc.walk(visit);
     }
-    let stale = unthreaded(stale, doc);
+    let mut stale = unthreaded(stale, doc);
+    if !stale.is_empty() && doc.symbol_edit.is_some() {
+        let kept = frames_of_edited_symbol(before, doc);
+        stale.retain(|id| !kept.contains(id));
+    }
     if !stale.is_empty() {
         restart_counts(&stale, std::sync::Arc::make_mut(doc));
     }
+}
+
+/// The type on the symbol editing layer of `doc` that keeps the numbers and marks the symbol's art has from
+/// the thread it was made of: all of it in the edit that enters the mode, and then the type that had them
+/// there in `before` without being in a thread. Type converted to point type is left out.
+fn frames_of_edited_symbol(before: &Document, doc: &Document) -> std::collections::HashSet<NodeId> {
+    let holding = |d: &Document, layer: NodeId| {
+        let mut ids = std::collections::HashSet::new();
+        if let Some(layer) = d.node(layer) {
+            layer.walk(&mut |n| {
+                if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_thread_state(t)) {
+                    ids.insert(n.id);
+                }
+            });
+        }
+        ids
+    };
+    let Some(edit) = &doc.symbol_edit else { return std::collections::HashSet::new() };
+    let mut kept = holding(doc, edit.layer);
+    if before.symbol_edit.as_ref().is_some_and(|was| was.layer == edit.layer) {
+        let mut had = holding(before, edit.layer);
+        for id in before.text_threads.iter().flatten() {
+            had.remove(id);
+        }
+        kept.retain(|id| had.contains(id));
+    }
+    kept
 }
 
 /// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
