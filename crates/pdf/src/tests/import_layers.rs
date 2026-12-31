@@ -455,8 +455,9 @@ fn deeply_nested_clips_in_a_lone_group_leave_out_the_art_of_a_hidden_layer() {
         let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         let mut found = vec![];
         colors_where(&r.document.layers, |n| n.visible, true, &mut found);
-        let blue = (Color::rgb(0.0, 0.0, 1.0), false);
-        assert_eq!(found.contains(&blue), !left_out, "{nested} clips: {found:?}");
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let shown: Vec<bool> = found.iter().filter(|(color, _)| *color == blue).map(|(_, visible)| *visible).collect();
+        assert_eq!(shown, if left_out { vec![] } else { vec![false] }, "{nested} clips: {found:?}");
         assert!(found.contains(&(Color::rgb(1.0, 0.0, 0.0), true)), "{nested} clips: {found:?}");
         assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{nested} clips: {:?}", r.warnings);
     }

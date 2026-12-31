@@ -673,7 +673,7 @@ pub(super) struct KeptGlyphs {
     /// How long the outlines of all the glyphs are, in path elements.
     length: usize,
     /// Which ways each outline that [`Self::turns_of`] looked at turns, by its [`shape_key`].
-    looked_at: std::cell::RefCell<HashMap<u128, Turns>>,
+    looked_at: std::cell::RefCell<HashMap<(u128, Vec<bool>), Turns>>,
 }
 
 impl KeptGlyphs {
@@ -855,8 +855,15 @@ impl KeptGlyphs {
 }
 
 /// [`outline_key`] of `path` from its start on, without the rounding of its place on the page: a glyph has the
-/// same one in most places.
-fn shape_key(path: &BezPath) -> u128 {
+/// same one in most places. Beside it is the way that each contour turns, which the key of a very thin outline
+/// does not tell.
+fn shape_key(path: &BezPath) -> (u128, Vec<bool>) {
+    let contours = path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)));
+    (key_from_start(path), contours.map(|contour| kurbo::Shape::area(&contour) > 0.0).collect())
+}
+
+/// [`outline_key`] of `path` from its start on, with its points rounded to a small part of its size.
+fn key_from_start(path: &BezPath) -> u128 {
     let bounds = path.control_box();
     let unit = bounds.width().max(bounds.height()).log2().floor().exp2() / f64::from(1 << 24);
     let Some(PathEl::MoveTo(start)) = path.elements().first().copied().filter(|_| unit.is_normal()) else { return outline_key(path) };
@@ -1682,6 +1689,15 @@ mod glyph_run_tests {
         let moved = Affine::translate((345.678, -90.12)) * letter.clone();
         assert_eq!(shape_key(&letter), shape_key(&moved), "the letter in another place");
         assert_ne!(shape_key(&letter), shape_key(&letter.reverse_subpaths()));
+
+        // Two bars so thin that their heights round to nothing, one up and one down from its start.
+        let kept = KeptGlyphs::default();
+        let [up, down] = [0.03125, -0.03125].map(|height| {
+            let mut bar = glyph(0.0, None);
+            bar.path = BezPath::from_svg(&format!("M0 0 L2097152 0 L2097152 {height} L0 {height} Z")).unwrap();
+            kept.turns_of(&bar)
+        });
+        assert!(up.one_way() && down.one_way() && !up.and(down).one_way(), "the thin bars wind opposite ways");
 
         let grid = |bars: i32| {
             let mut path = BezPath::new();
