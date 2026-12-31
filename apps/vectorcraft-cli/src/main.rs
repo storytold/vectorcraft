@@ -76,10 +76,10 @@ mod system_fonts;
 mod windows_cores;
 
 use craft::automation::agents::WhenAppClosed;
-use mcp_args::{McpArgs, Mode};
+use mcp_args::{Files, McpArgs, Mode};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
-use vectorcraft_mcp::agents::{LiveBackend, LiveConfig};
+use vectorcraft_mcp::agents::{AnyFileSession, LiveBackend, LiveConfig};
 use vectorcraft_mcp::{Backend, Headless, Remote, Server};
 
 /// stdout went away. A reader that stopped early (a closed pipe) ends the program quietly, as
@@ -104,7 +104,10 @@ USAGE:
   vectorcraft-cli mcp --automation-read-root DIR... --automation-write-root DIR... [--headless] [--when-closed launch|headless|error]
       Run the MCP server on stdio. It starts only with a folder that agents may open files from
       (--automation-read-root) and one that they may save files to (--automation-write-root). Both
-      must exist, and may be the same. Preferences › AI Integrations › Connect an AI App shows this
+      must exist, and may be the same. Without either, it starts only while \"Let agents use files
+      outside their folders\" is on in VectorCraft's Preferences › AI Integrations (off by default,
+      and only a person can turn it on there): the agent can then open, change and replace any file
+      that the person can, until the setting is turned off. Preferences › AI Integrations › Connect an AI App shows this
       command with the agent folders set there, ready to copy. Every tool call goes to the open VectorCraft window while AI
       agents may use it (Preferences › AI Integrations: \"Let AI agents use this window\" and Allow Agent Control on;
       with the suite's AI-MCP flag, ArtCraft Launcher › Settings › AI agents), found
@@ -117,9 +120,10 @@ USAGE:
       agent_folders tool names them. With the suite's AI-MCP flag, Preferences › AI Integrations
       shows both; without it, they keep their saved values. --headless always runs without a window.
       --connect ADDR (deprecated, removed in a later release) drives an app started with
-      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN. The app may omit one of
-      --automation-read-root and --automation-write-root and have no access of that kind.
-      Every folder the app has must lie inside a folder of the same kind given here.
+      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN. The app must have both
+      --automation-read-root and --automation-write-root, and every folder it has must lie inside a
+      folder of the same kind given here. Without folders here, the setting above must be on in
+      that app, which then has both kinds of folders or neither.
       --automation-read-root / --automation-write-root confine the files the agent's commands read
       (open, place, relink, library loads…) and write (save, export, package, library saves…) to
       DIR, links followed; each may be given more than once, a path inside any of its folders being
@@ -392,6 +396,12 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
     h
 }
 
+/// Whether “Let agents use files outside their folders” is on now in the desktop app's settings folder. A run without
+/// preferences reads none.
+fn files_outside_folders() -> bool {
+    std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() && prefs_dir::prefs_dir().is_some_and(|dir| agent_settings::files_outside_folders(&dir))
+}
+
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
@@ -400,30 +410,47 @@ const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and w
 /// (`vectorcraft_mcp::agents`). `--headless` and `--safe-mode` (`safe_mode`: a running app loads its own
 /// plug-ins) always run headless. `--connect ADDR` drives an app started with `vectorcraft --control PORT`
 /// (deprecated). Every mode needs an automation root of both kinds, checked before anything else
-/// ([`mcp_args`]): a headless session may use only those, and the open window its agent folders.
+/// ([`mcp_args`]): a headless session may use only those, and the open window its agent folders. Without either, it
+/// runs while “Let agents use files outside their folders” is on, with any file.
 fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     if help_requested(args, &mcp_args::VALUED) {
         return help();
     }
-    let McpArgs { mode, roots } = mcp_args::parse(args, safe_mode)?;
+    let McpArgs { mode, files } = mcp_args::parse(args, safe_mode, files_outside_folders)?;
+    let any_file = matches!(files, Files::Any);
+    let connects = matches!(mode, Mode::Connect(_));
+    let roots = match files {
+        Files::Folders(roots) => roots,
+        // The app opens and saves the files: this process needs none.
+        Files::Any if connects => AutomationRoots::none(),
+        Files::Any => AutomationRoots::any_file(files_outside_folders),
+    };
     // Every thread of this process, not only the server's: nothing reaches past the roots.
     file_access::confine_process(Arc::clone(&roots));
-    errln!("vectorcraft-cli: files confined: {}", roots.describe());
+    if !any_file {
+        errln!("vectorcraft-cli: files confined: {}", roots.describe());
+    }
+    let any_file_roots = (any_file && !connects).then(|| Arc::clone(&roots));
     let backend: Box<dyn Backend> = match mode {
         Mode::Headless => Box::new(confined(roots)),
         Mode::Connect(addr) => {
             errln!("{CONNECT_DEPRECATED}");
             // Explicit address: fail loudly if the app isn't there, or uses other folders.
             let token = vectorcraft_mcp::control_token()?;
-            let app = Remote::connect(&addr, &token).map_err(|e| e.to_string()).and_then(|app| app.within(roots));
+            let app = Remote::connect(&addr, &token).map_err(|e| e.to_string());
+            let app = app.and_then(|app| if any_file { app.any_file() } else { app.within(roots) });
             Box::new(app.map_err(|e| format!("cannot connect to {addr}: {e}"))?)
         }
         Mode::Live(when_closed) => match prefs_dir::prefs_dir() {
             Some(dir) => {
-                errln!(
-                    "vectorcraft-cli: calls that run in the open VectorCraft window use the agent folders set in its Preferences › AI Integrations instead"
-                );
-                Box::new(LiveBackend::new(live_config(dir, when_closed, roots)))
+                if !any_file {
+                    errln!(
+                        "vectorcraft-cli: calls that run in the open VectorCraft window use the agent folders set in its Preferences › AI Integrations instead"
+                    );
+                }
+                let mut cfg = live_config(dir, when_closed, roots);
+                cfg.any_file = any_file;
+                Box::new(LiveBackend::new(cfg))
             }
             // No settings folder (no home folder): no window can be found either, so `--when-closed error`
             // refuses rather than answering from a session the agent didn't ask for.
@@ -432,6 +459,10 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
             }
             None => Box::new(confined(roots)),
         },
+    };
+    let backend: Box<dyn Backend> = match any_file_roots {
+        Some(roots) => Box::new(AnyFileSession::new(backend, roots)),
+        None => backend,
     };
     errln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
     // The binary owns the logger, not the library: installing one here keeps an embedder that

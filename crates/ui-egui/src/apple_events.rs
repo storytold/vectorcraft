@@ -258,11 +258,14 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || app.session.plugins_loading()
             || (startup_scripts_run(app) && !request.event.only_reads())
             || (app.menus.behind() && !app.viewport_hidden(ctx))
+            || app.any_file_work_waits(ctx)
         {
             app.apple_events.held.push_front(request);
             ctx.request_repaint();
             return;
         }
+        // Events keep to the agent folders, also after a request that may use any file.
+        app.use_agent_folders();
         // One event's steps run together, so no other work changes the front document between them.
         let answer = match app.with_control_origin(|app| run(app, ctx, &request.event)) {
             Ok(Ok(Outcome::Done(value))) => Ok(value),

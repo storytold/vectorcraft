@@ -52,7 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
-pub(crate) use control::{DialogWork, TypedText};
+pub(crate) use control::{DialogWork, OutsideFolders, TypedText};
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -399,6 +399,7 @@ impl VectorcraftApp {
             prefs_changed: false,
             touch_screen: false,
             automation_roots: None,
+            outside: Default::default(),
             confined_drop: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
@@ -1163,10 +1164,14 @@ impl VectorcraftApp {
             )
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
-                self.ui.status_bar,
+                self.ui.status_bar || self.files_outside_folders(),
                 |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
-                    chrome::status_bar(app, ui);
+                    if app.ui.status_bar {
+                        chrome::status_bar(app, ui);
+                    } else {
+                        chrome::agent_files_bar(app, ui);
+                    }
                 },
             )
             .bottom(

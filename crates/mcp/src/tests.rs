@@ -1324,9 +1324,22 @@ fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
     let (given, other) = (dir.file("given"), dir.file("other"));
     std::fs::create_dir(&given).unwrap();
     std::fs::create_dir(&other).unwrap();
+    let folder = given.to_str().unwrap();
+    for (folders, why) in [
+        (json!({"read_folder": other, "write_folder": other}), "uses other folders"),
+        (json!({"read_folder": null, "write_folder": null, "unrestricted": true}), "started without folders"),
+        (json!({"read_folder": folder, "write_folder": null}), "has no --automation-write-root"),
+        (json!({"read_folder": null, "write_folder": null}), "has no --automation-read-root"),
+    ] {
+        replacement_app_gets_no_call(&given, folders, why);
+    }
+}
 
+/// Connects to an app with the folder `given`, which another app then replaces, one that answers `agent.folders` with
+/// `folders`: the next call isn't sent to it, and its error has `why`.
+fn replacement_app_gets_no_call(given: &std::path::Path, folders: Value, why: &str) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut remote = remote_after_first_app_closed(&listener, &given);
+    let mut remote = remote_after_first_app_closed(&listener, given);
 
     listener.set_nonblocking(true).unwrap();
     let app = std::thread::spawn(move || {
@@ -1343,7 +1356,7 @@ fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
         let mut reader = BufReader::new(&stream);
         accept_sign_in(&mut reader, &stream);
         let question = read_remote_request(&mut reader, "agent.folders");
-        answer_remote_folders(&stream, &question, &other);
+        writeln!(&stream, "{}", json!({"id": question["id"], "ok": true, "result": folders})).unwrap();
         let mut line = String::new();
         assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
     });
@@ -1351,7 +1364,7 @@ fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
     drop(remote);
     app.join().unwrap();
     let error = pending.unwrap_err();
-    assert!(error.contains("uses other folders") && error.contains("`document.inspect`: nothing was sent"), "{error}");
+    assert!(error.contains(why) && error.contains("`document.inspect`: nothing was sent"), "{error}");
 }
 
 fn read_remote_request(reader: &mut impl BufRead, method: &str) -> Value {

@@ -41,9 +41,9 @@ use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
+pub(crate) use status_bar::{agent_files_bar, note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
-pub(crate) use status_bar::{note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
 pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, drop_unshown_dim, show_document, window_tab};
