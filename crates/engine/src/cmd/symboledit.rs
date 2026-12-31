@@ -203,35 +203,15 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for (part, mut copy) in parts.iter().zip(d.reid_connector_parts(&parts)) {
-        keep_continued_paragraphs(part, &mut copy);
+    for mut copy in d.reid_stored_parts(&parts) {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
-    // Copied type whose layout caches `reid` dropped has them again.
+    // Type that the symbol holds without its layout gets it.
     super::typecmd::refresh_bounds_of(d, &ids);
     d.symbol_edit = Some(SymbolEdit { symbol: name.to_string(), layer, instance, xf, group, changed: false, back_isolation: None, back_layer: None });
     sel.set(ids);
     Ok(layer)
-}
-
-/// Each type object in `copy`, the art `from` with new ids, whose first paragraph goes on from another frame
-/// in `from` does so again ([`TextObject::first_para_continues`]), which a copy on its own does not. The art
-/// of a symbol made of a thread goes back into the symbol after each edit, so it stays as it is.
-fn keep_continued_paragraphs(from: &Node, copy: &mut Node) {
-    if let (NodeKind::Text(from), NodeKind::Text(copy)) = (&from.kind, &mut copy.kind)
-        && from.first_para_continues
-    {
-        copy.first_para_continues = true;
-    }
-    if let Some(from) = &from.extras().mask
-        && let Some(mask) = copy.extras_if_any().and_then(|extras| extras.mask.as_deref_mut())
-    {
-        keep_continued_paragraphs(&from.art, Arc::make_mut(&mut mask.art));
-    }
-    for (from, copy) in from.children().into_iter().flatten().zip(copy.children_mut().into_iter().flatten()) {
-        keep_continued_paragraphs(from, Arc::make_mut(copy));
-    }
 }
 
 /// Whether `a` and `b` have the same ruler guides in the same stacking order, which

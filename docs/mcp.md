@@ -27624,8 +27624,9 @@ handles scale by one factor along their own lines, as in `path.setHandle`; it ca
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
 Area type inside such a group flows around the wrap objects above it in the group and above the group.
-Guides keep no text away: neither a guide with a text wrap nor one in a group with a text wrap. A guide keeps its text
-wrap options, and text flows around it again once the guide is released.
+Guides keep no text away: neither a guide with a text wrap nor one in a group with a text wrap. The same goes for a
+compound path, a group or a live object that holds only guides. A guide keeps its text wrap options, and text flows
+around it again once the guide is released.
 When Auto Size changes the frame of that type, the type below the group is wrapped again. If that takes too much work
 for one edit, the type below keeps its shapes and the command's result has a `warning`, or a `previewWarning` beside
 the command's own `warning`. When `warning` holds the warnings of an applied preview, `warningDetails` lists each one on
@@ -29497,8 +29498,9 @@ right-to-left paragraph the number reads left to right with its period at its le
 that its earlier frames carry into it at level 1 (`listCount`, only when it is not 0) and at the levels past it
 (`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1:
 after Remove Threading or Release Selection, in a frame converted to point type, and in every copy of a frame (pasted,
-duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol made of a thread keeps the
-numbers in the symbol's art, also while `symbol.edit` has that art on its editing layer and after edits there.
+duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol, a pattern or an opacity
+mask made of a thread keeps the numbers in its art, also while `symbol.edit`, `object.pattern.edit` or
+`transparency.editOpacityMask` has that art on its editing layer and after edits there.
 
 `text.setFormat {startNumber: 1..999999999}` gives a numbered paragraph a number of its own, and
 `text.setFormat {restartNumbering: true}` gives it 1. Both are VectorCraft's own. The number goes to the first numbered

@@ -889,6 +889,20 @@ fn a_frame_saves_its_polytonic_ends_only_when_set() {
     }
 }
 
+/// A frame saves that its first paragraph goes on from another frame, and the character before it that a
+/// repeat mark can stand for, only when they are set.
+#[test]
+fn a_frame_saves_its_continued_paragraph_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "\u{3005}", CharStyle::default());
+    let plain = serde_json::to_value(&t).unwrap();
+    assert_eq!([plain.get("firstParaContinues"), plain.get("firstParaLead")], [None, None]);
+    (t.first_para_continues, t.first_para_lead) = (true, Some('\u{6642}'));
+    let saved = serde_json::to_value(&t).unwrap();
+    assert_eq!((&saved["firstParaContinues"], &saved["firstParaLead"]), (&serde_json::json!(true), &serde_json::json!("\u{6642}")));
+    let opened = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert_eq!((opened.first_para_continues, opened.first_para_lead), (true, Some('\u{6642}')));
+}
+
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
 /// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
 /// not use the number, and a paragraph in no list still starts the count again. The file saves the
@@ -1139,6 +1153,16 @@ fn a_guide_keeps_no_text_away() {
     }
     assert!(wrap_outline(&guide).is_empty());
     assert_eq!(crate::text::wrap_outline_units(&guide), 0);
+
+    // A live object wraps by its bounds, but not when it holds only guides.
+    let art = Arc::new(clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)));
+    let guide_and = |other: Option<Arc<Node>>| {
+        let children = std::iter::once(Arc::new(guide.clone())).chain(other).collect();
+        Node::new(NodeId(111), NodeKind::Intertwine { children })
+    };
+    for (live, units) in [(guide_and(None), 0), (guide_and(Some(art)), 5)] {
+        assert_eq!((wrap_outline(&live).is_empty(), crate::text::wrap_outline_units(&live)), (units == 0, units));
+    }
 
     let shape = Rect::new(60.0, 40.0, 80.0, 60.0);
     let group = Node::group(NodeId(110), vec![Arc::new(clip_member(101, shape)), Arc::new(guide)]);

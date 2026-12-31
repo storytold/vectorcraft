@@ -2030,7 +2030,7 @@ pub(super) fn adopt_beside(
             let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
             let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
             random_blend_refused |= refused && !def.dynamic;
-            def.art = Arc::new(dst.reid_with_connectors(&def.art));
+            def.art = Arc::new(dst.reid_stored(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -2053,7 +2053,7 @@ pub(super) fn adopt_beside(
                 refs(Arc::make_mut(a), &mut masks, &mut rename);
             }
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
-            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
+            def.art = dst.reid_stored_parts(&def.art).into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }
