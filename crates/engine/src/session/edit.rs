@@ -143,7 +143,9 @@ pub(super) fn refresh_repeater_dependents(
         // symbol. Refresh its dimension and connector dependents before the one
         // layout pass below, so that pass also sees any changed connector paths.
         cmd::dimension::refresh(&laid_out, Arc::make_mut(doc))?;
-        let route_changed = reroute_connectors_after_art(doc, selection)?.is_some();
+        let rerouted = reroute_connectors_after_art(doc, selection)?;
+        snapped |= rerouted.as_ref().is_some_and(|(_, snap)| *snap);
+        let route_changed = rerouted.is_some();
         let current = Arc::make_mut(doc);
         cmd::maskedit::discard_invalid_editor(current);
         wrap.refresh_layers(&laid_out, current)?;
