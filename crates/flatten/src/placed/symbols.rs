@@ -1642,7 +1642,7 @@ mod tests {
             fitter.shows(&nodes[0], MaskScope::default(), false, &mut shown);
             for degrees in [10.0, 20.0, 30.0] {
                 fitter.start(&Placement::of(turned(degrees)).unwrap());
-                fitter.resolve_all(&shown, Affine::IDENTITY, None, 0);
+                fitter.resolve_all(&shown, Affine::IDENTITY, None, 0, false);
             }
             assert_eq!(fitter.copies.len(), copies, "{id}");
         }
