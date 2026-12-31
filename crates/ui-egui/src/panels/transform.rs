@@ -529,7 +529,7 @@ pub(crate) fn show_fields(
 pub(crate) enum SizeScope {
     /// The document's selection, shared by the Transform and Properties panels, the Control bar, and Crop Image.
     Selection,
-    /// The document and the artboards that a size edit changes.
+    /// The document and its selected artboards.
     Artboards(IdSalt),
 }
 
@@ -568,13 +568,21 @@ pub(crate) fn sync_size_units(app: &mut VectorcraftApp) {
     let general = app.session.general_unit();
     let _ = picked_size_unit(app, general, SizeScope::Selection);
     if app.ui.transform_panel.artboard_size_unit.is_some() {
-        let target = app.session.active().and_then(|st| {
-            let index = tool_artboard(app).map_or_else(|| super::artboards::selected(app, st.doc.artboards.len()), |(index, _)| index);
-            st.doc.artboards.get(index)?;
-            Some((st.uid, artboard_recipient_ids(app, index)))
-        });
-        let _ = picked_size_unit(app, general, SizeScope::Artboards(IdSalt::new(target.as_ref().map(|(uid, ids)| (*uid, ids)))));
+        let count = app.session.active().map_or(0, |st| st.doc.artboards.len());
+        let index = tool_artboard(app).map_or_else(|| super::artboards::selected(app, count), |(index, _)| index);
+        let scope = artboard_size_scope(app, index);
+        let _ = picked_size_unit(app, general, scope);
     }
+}
+
+/// The scope of artboard `index`'s size unit: the active document and the artboards selected with it, locked ones
+/// included.
+fn artboard_size_scope(app: &VectorcraftApp, index: usize) -> SizeScope {
+    let selected = app.session.active().and_then(|st| {
+        st.doc.artboards.get(index)?;
+        Some((st.uid, artboard_ids(app, super::artboards::renamed_with(app, index))))
+    });
+    SizeScope::Artboards(IdSalt::new(selected))
 }
 
 /// Identifies the active document and its selection across Undo and Redo.
@@ -932,13 +940,12 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
     });
 }
 
-/// Returns the sorted IDs of the artboards that a size edit affects.
-fn artboard_recipient_ids(app: &VectorcraftApp, index: usize) -> Vec<u32> {
+/// Returns the sorted IDs of the artboards at `indices`.
+fn artboard_ids(app: &VectorcraftApp, indices: Vec<usize>) -> Vec<u32> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let mut recipients: Vec<u32> =
-        super::artboards::resized_with(app, index).into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
-    recipients.sort_unstable();
-    recipients
+    let mut ids: Vec<u32> = indices.into_iter().filter_map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Shows the fields of artboard `index` at `r` about the shared reference point.
@@ -948,9 +955,9 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     state.pivot = craft_geom::reference_point(r, refi);
     let target = document_target(app).zip(app.session.active()).and_then(|(document, st)| {
         let active = st.doc.artboards.get(index)?.id;
-        Some((document, active, artboard_recipient_ids(app, index)))
+        Some((document, active, artboard_ids(app, super::artboards::resized_with(app, index))))
     });
-    let scope = SizeScope::Artboards(IdSalt::new(target.as_ref().map(|((uid, ..), _, recipients)| (*uid, recipients))));
+    let scope = artboard_size_scope(app, index);
     let fields = fields(app, Some(state), r, panel_groups(), bar);
     let out = show_fields(app, ui, fields, IdSalt::new(target), scope);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {

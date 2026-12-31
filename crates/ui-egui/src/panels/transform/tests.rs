@@ -2013,6 +2013,30 @@ fn the_selection_and_artboard_keep_separate_size_units() {
     assert_eq!(p.value("Width"), Some(Unit::Millimeters.format(300.0)));
 }
 
+/// The artboards' unit lasts while one of the selected artboards is locked, and ends when a locked one joins them.
+#[test]
+fn the_artboards_unit_follows_the_selected_artboards_and_not_their_locks() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    for x in [400, 800] {
+        app.run("artboard.new", json!({"x": x, "y": 0, "width": 300, "height": 150})).unwrap();
+    }
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    app.session.set_tool_option("selected", &json!([0, 1]));
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+
+    p.app().run("artboard.setProps", json!({"index": 1, "locked": true})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+
+    p.app().run("artboard.setProps", json!({"index": 2, "locked": true})).unwrap();
+    p.app().session.set_tool_option("selected", &json!([0, 1, 2]));
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(300.0)));
+}
+
 /// Other anchors of the same path are another selection, whose W and H show in the General unit.
 #[test]
 fn a_unit_picked_for_some_anchors_does_not_carry_to_others() {
