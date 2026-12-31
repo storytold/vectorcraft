@@ -99,6 +99,8 @@ the window serves that channel for the whole run instead, and the page says so.
 on, an `mcp` server that is started with neither `--automation-read-root` nor `--automation-write-root` can open, change
 and replace any file that the person can, in the open window and in a session without one. With the deprecated
 `--connect`, a session started without folders uses the app's folders if the app was started with both root flags.
+The setting has the same effect on `vectorcraft --control` started with neither flag
+([Confining file access](control-protocol.md#confining-file-access)) and on [AppleScript commands](control-protocol.md#applescript).
 
 - Only a person can turn it on, in that page: VectorCraft asks once, with **Allow** and **Cancel**. `Allow` takes no
   click for the first half second, and Enter does not choose it. An agent's click or key turns nothing on, and once an
@@ -109,7 +111,7 @@ and replace any file that the person can, in the open window and in a session wi
   ends an open undo group still runs. If the change can't be saved, only this window keeps agents to their folders: the
   page says that other windows and sessions without a window can still use all files, until it is turned off again.
 - Folders on the command line still limit a session, also while the setting is on, and in the open window such a session
-  stays in the agent folders of the page.
+  stays in the agent folders of the page. The folders given with `--control` limit every client and AppleScript.
 - When the session can use any file, `mcp` reports that access on stderr and in the MCP session's `instructions`.
   The `agent_folders` tool returns `unrestricted: true` with a `note`. With `--connect` and no client folders, the
   tool returns the app's folders if the app was started with both root flags.
@@ -125,7 +127,7 @@ and replace any file that the person can, in the open window and in a session wi
   commands still run in the agent folders meanwhile, but a dialog that they answer is refused its files too.
 - An app started with `--control` does not follow the two rules above. An open dialog does not hold back the calls of a
   session without folders. After the setting is turned off, the next request of another client gives an open dialog the
-  access of the app's launch options again: its folders, or any file when the app was started without folders.
+  access of the app's launch options again: its folders, or no file when the app was started without folders.
 
 ### Command catalogue (headless vs remote)
 

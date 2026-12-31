@@ -178,7 +178,7 @@ cd vectorcraft
 
 cargo run --release -p vectorcraft                          # desktop app
 cargo run --release -p vectorcraft -- examples/dusk-poster.vectorcraft
-cargo run --release -p vectorcraft -- --control 7979        # + JSON control channel
+cargo run --release -p vectorcraft -- --control 7979 --automation-read-root examples --automation-write-root . # + JSON control channel
 cargo run --release -p vectorcraft-cli -- mcp --automation-read-root examples --automation-write-root . # MCP server (stdio)
 cargo run --release -p vectorcraft-cli -- run --in examples/ribbons.vectorcraft --export out.pdf   # headless batch
 cargo run --release -p vectorcraft-cli -- bench examples/neon-drive.vectorcraft                   # render timing

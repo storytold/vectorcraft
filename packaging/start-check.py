@@ -269,14 +269,18 @@ def check(program, save_settings=None):
         settings = folder / "settings"
         settings.mkdir()
         if save_settings is None:
-            shutil.copyfile(SETTINGS, settings / "config.toml")
+            # The app answers only with paths inside its folders, so the recent file is one in this folder.
+            name = json.dumps(folder.as_posix(), ensure_ascii=False)[1:-1]
+            text = SETTINGS.read_text(encoding="utf-8").replace("/start-check/", f"{name}/")
+            (settings / "config.toml").write_bytes(text.encode())
         document = folder / DOCUMENT
         document.write_text(DRAWING, encoding="utf-8")
         port, token = free_port(), secrets.token_hex(32)
         env = app_environment(folder, token)
         with display(folder, env):
             with (folder / "output.log").open("wb") as log:
-                app = subprocess.Popen([str(program), "--control", str(port)], stdout=log, stderr=log, env=env, cwd=folder)
+                command = [str(program), "--control", str(port), "--automation-read-root", str(folder), "--automation-write-root", str(folder)]
+                app = subprocess.Popen(command, stdout=log, stderr=log, env=env, cwd=folder)
             try:
                 exercise(app, port, token, document, saved=save_settings is None)
             except Failed as error:
@@ -287,7 +291,9 @@ def check(program, save_settings=None):
             # The recent file is named without this machine's temporary folder, which can hold the user's name.
             text = (settings / "config.toml").read_text(encoding="utf-8")
             for name in (json.dumps(str(folder), ensure_ascii=False)[1:-1], str(folder)):
-                text = text.replace(name, "/start-check")
+                # A Windows path goes on with `\`, which a TOML string can hold as `\\`.
+                for separator in ("\\\\", "\\", ""):
+                    text = text.replace(name + separator, "/start-check" + ("/" if separator else ""))
             save_settings.write_bytes(text.encode())
     finally:
         shutil.rmtree(folder, ignore_errors=True)

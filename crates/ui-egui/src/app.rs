@@ -480,6 +480,13 @@ impl VectorcraftApp {
         self.check_file_services();
     }
 
+    /// The roots of a window started with `--control` and without folders: any file while the person has “Let agents use
+    /// files outside their folders” on, and none once it is off.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_file_roots(&self) -> Arc<AutomationRoots> {
+        self.agents.as_ref().map_or_else(AutomationRoots::none, |agents| agents.any_file())
+    }
+
     /// Has the host's file services check every path against the roots in force ([`file_access`]), and
     /// `open_reader` the real path of the file it opened too.
     fn check_file_services(&mut self) {
