@@ -26,6 +26,7 @@ use super::outside::{self, ByFace};
 #[path = "retype_installed_letters.rs"]
 mod letters;
 
+use letters::KEPT_BYTES;
 pub(super) use letters::{Letters, Sample, outline_limit};
 
 /// How much one search reads.
@@ -62,7 +63,8 @@ pub(super) fn wanted(cmd: &str, p: &Value) -> Result<bool> {
 #[derive(Clone, Default)]
 pub(super) struct Installed {
     /// The faces whose glyphs match a shape, loaded now: those of the outlined shapes in the order
-    /// they were read, then those of the traced letters, the best first.
+    /// they were read (for a list, those with a stroked shape only as the outside of a glyph after the
+    /// others), then those of the traced letters, the best first.
     pub(super) faces: Vec<Arc<FontFace>>,
     /// The tolerance used for the traced letter search and fits.
     pub(super) letter_tolerance: f64,
@@ -104,6 +106,11 @@ impl Installed {
 
     pub(super) fn covers_letters(&self, face: u32, tolerance: f64) -> bool {
         self.letters_complete && self.letter_tolerance == tolerance && self.has_letter_entry(face)
+    }
+
+    /// Counts outside candidates that neither the outside search nor the letter search lists.
+    fn count_unlisted_outsides(&mut self, ids: Vec<u32>) {
+        self.skipped += ids.into_iter().filter(|&id| !self.faces.iter().any(|face| face.id() == id)).count();
     }
 
     /// As a command's result reports it.
@@ -210,7 +217,8 @@ pub(super) fn search_listed(
 /// The installed faces nothing has loaded that match one of `shapes`, whole and exactly, or one of
 /// the traced `letters` nearly, of every face within the limits, for a list of at most `faces`
 /// faces: a face found that `listed` turns down is loaded and not listed, and takes no place of the
-/// `faces`. With `script`, the fonts and characters of the script alone.
+/// `faces`. A face with a stroked shape as the outside of a glyph is found only when no face listed has the
+/// shape as a glyph, and after those faces ([`Outsides`]). With `script`, the fonts and characters of the script alone.
 pub(super) fn search_every(
     db: &FontDb,
     shapes: &[Sought],
@@ -359,8 +367,11 @@ fn search_sought(db: &FontDb, shapes: &[Sought], mut letters: Letters, how: &Sea
         return Ok(Installed::default());
     }
     letters.allow(how.limits.letters);
-    let mut out = search_files(db, &shapes, &mut letters, how)?;
+    let mut outsides = Outsides::new(db, &shapes, *how);
+    let mut out = search_files(db, &shapes, &mut letters, how, &mut outsides)?;
+    let unlisted = outsides.load(&mut out)?;
     letters.load(db, &mut out, how.limits.faces, how.listed)?;
+    out.count_unlisted_outsides(unlisted);
     Ok(out)
 }
 
@@ -383,8 +394,9 @@ fn files_to_read(db: &FontDb, script: Option<Script>) -> Result<Vec<File>> {
 }
 
 /// Read the files of [`search_sought`] one at a time and load faces that match `shapes`.
-/// Compare faces with `letters` within the search limits and keep those that match.
-fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Search) -> Result<Installed> {
+/// Compare faces with `letters` within the search limits and keep those that match, and in `outsides` those of a list
+/// that match a stroked shape by the outside of a glyph.
+fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Search, outsides: &mut Outsides) -> Result<Installed> {
     let Search { beside, tolerance, every, limits, listed } = *how;
     let mut out = Installed::default();
     let (keys, near) = keys_of(shapes, tolerance);
@@ -395,9 +407,8 @@ fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Sea
     // indexes: a later face may complete a split shape with them. The latest [`MAX_FACES`].
     let mut partial: Vec<(Arc<FontFace>, RetypeIndex)> = vec![];
     let files = files_to_read(db, limits.script)?;
-    // The shapes found: with `every`, by a glyph alone, and else by the outside of one too.
+    // The shapes found: with `every`, by a glyph of a face listed alone, and else by the outside of one too.
     let mut matched = vec![false; shapes.len()];
-    let mut outsides = ByFace::new(shapes);
     // Is there no shape left to compare a face with, the traced letters aside?
     let done = |matched: &[bool]| matched.is_empty() || (!every && matched.iter().all(|m| *m));
     // Is a split shape not found yet: only then are faces kept in `partial`.
@@ -454,9 +465,7 @@ fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Sea
                 continue;
             }
             // The stroked shapes that no glyph matches yet may be the outside of one of its glyphs.
-            let all_outsides = find_outsides(db, face, shapes, how, &mut outsides, &mut matched, &mut out.faces)?;
-            out.outsides_left.extend((!all_outsides).then(|| face.id()));
-            out.skipped += usize::from(!(complete && all_outsides));
+            outsides.compare(face, file.bytes, complete, &mut matched, &mut out)?;
             if done(&matched) && letters.is_empty() {
                 return Ok(out);
             }
@@ -556,15 +565,12 @@ fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Sea
             }
             // The faces it completes shapes with, once the match holds.
             out.faces.extend(with_loaded);
+            let id = loaded.id();
             for loaded in promoted.into_iter().chain([loaded]) {
                 keep_found(db, &mut out.faces, loaded, listed);
             }
             found.push(index);
-            for k in fits {
-                if let Some(m) = matched.get_mut(k) {
-                    *m = true;
-                }
-            }
+            outsides.found(&fits, id, &mut matched, &out.faces);
             // The traced letters take the best of all the faces, so with them the others are read.
             if done(&matched) && letters.is_empty() {
                 return Ok(out);
@@ -746,30 +752,136 @@ fn still_fit(
     (fits, index)
 }
 
-/// Compares the stroked shapes that are not `matched` with the outsides of the glyphs of `face`, read for the search
-/// `how`. A face with one that fits is loaded and added to `faces`. The shapes it fits are then matched, but with
-/// [`Search::every`] the other faces are compared with them too. Whether every glyph was compared.
-fn find_outsides(
-    db: &FontDb,
-    face: &Arc<FontFace>,
-    shapes: &[Sought],
-    how: &Search,
-    outsides: &mut ByFace,
-    matched: &mut [bool],
-    faces: &mut Vec<Arc<FontFace>>,
-) -> Result<bool> {
-    let (fits, complete) = outsides.fits(db, face, shapes, how.limits.script, |k| !matched.get(k).copied().unwrap_or(true))?;
-    if !fits.is_empty()
-        && let Some(loaded) = load_alone(db, face)
-    {
-        keep_found(db, faces, loaded, how.listed);
-        for k in fits.into_iter().filter(|_| !how.every) {
-            if let Some(m) = matched.get_mut(k) {
-                *m = true;
-            }
+/// The stroked shapes of a search compared with the outsides of the glyphs of the faces it reads. For a list
+/// ([`Search::every`]) the faces that fit are held within a byte budget until the files are read. A face takes a
+/// place in the list for an outside only when no face the list takes has the shape itself as a glyph.
+struct Outsides<'a> {
+    db: &'a FontDb,
+    shapes: &'a [Sought<'a>],
+    how: Search<'a>,
+    by_face: ByFace,
+    held: Vec<Held>,
+    max_bytes: u64,
+}
+
+/// A face read that has some of the shapes as the outsides of its glyphs.
+struct Held {
+    id: u32,
+    /// None when the byte budget or the [`MAX_FACES`] held for each of these shapes leaves no room. The face
+    /// counts as skipped if any of its shapes stays open and the list leaves it out.
+    face: Option<Arc<FontFace>>,
+    /// The bytes of its file.
+    bytes: u64,
+    /// The numbers of those shapes, in order.
+    fits: Vec<usize>,
+    /// Whether it counts in [`Installed::skipped`] already.
+    skipped: bool,
+}
+
+/// Marks the shapes `fits`, by number, as matched.
+fn mark(matched: &mut [bool], fits: &[usize]) {
+    for k in fits {
+        if let Some(m) = matched.get_mut(*k) {
+            *m = true;
         }
     }
-    Ok(complete)
+}
+
+impl<'a> Outsides<'a> {
+    fn new(db: &'a FontDb, shapes: &'a [Sought<'a>], how: Search<'a>) -> Self {
+        Self { db, shapes, how, by_face: ByFace::new(shapes), held: vec![], max_bytes: KEPT_BYTES }
+    }
+
+    /// Checks for space for `face` among the faces held for at least one of its shapes. Faces from one file
+    /// share its bytes. The first face with data fits regardless of its size.
+    fn has_room(&self, face: &FontFace, bytes: u64, fits: &[usize]) -> bool {
+        let holds = |held: &Held, k: &usize| held.face.is_some() && held.fits.binary_search(k).is_ok();
+        if !fits.iter().any(|k| self.held.iter().filter(|held| holds(held, k)).count() < MAX_FACES) {
+            return false;
+        }
+        let mut with_data = self.held.iter().filter_map(|held| Some((held.face.as_ref()?.path(), held.bytes))).peekable();
+        if with_data.peek().is_none() {
+            return true;
+        }
+        let mut paths = HashSet::new();
+        let held_bytes =
+            with_data.filter(|(path, _)| path.is_none_or(|path| paths.insert(path))).fold(0u64, |total, (_, bytes)| total.saturating_add(bytes));
+        let more = if face.path().is_some_and(|path| paths.contains(path)) { 0 } else { bytes };
+        held_bytes.saturating_add(more) <= self.max_bytes
+    }
+
+    /// Compares the shapes that are not `matched` with `face`, from a file of `bytes` bytes. The face counts
+    /// as skipped unless every glyph and, as `letters_compared` tells, every letter is compared. For a list,
+    /// a matching face is held with its data when there is room. For conversion, it is loaded and added to
+    /// the faces of `out`, and the shapes it fits are matched.
+    fn compare(&mut self, face: &Arc<FontFace>, bytes: u64, letters_compared: bool, matched: &mut [bool], out: &mut Installed) -> Result<()> {
+        let is_open = |k: usize| !matched.get(k).copied().unwrap_or(true);
+        let (fits, complete) = self.by_face.fits(self.db, face, self.shapes, self.how.limits.script, is_open)?;
+        out.outsides_left.extend((!complete).then(|| face.id()));
+        let skipped = !(letters_compared && complete);
+        out.skipped += usize::from(skipped);
+        if fits.is_empty() {
+            return Ok(());
+        }
+        if self.how.every {
+            let room = self.has_room(face, bytes, &fits);
+            self.held.push(Held { id: face.id(), face: room.then(|| face.clone()), bytes, fits, skipped });
+        } else if let Some(loaded) = load_alone(self.db, face) {
+            keep_found(self.db, &mut out.faces, loaded, self.how.listed);
+            mark(matched, &fits);
+        }
+        Ok(())
+    }
+
+    /// Marks the shapes `fits` as matched by the glyphs of the face `id`. In a list they are then no outsides, unless
+    /// the list turns the face down. The listed face and held faces with no remaining shapes release their data.
+    fn found(&mut self, fits: &[usize], id: u32, matched: &mut [bool], faces: &[Arc<FontFace>]) {
+        if self.how.every && !faces.iter().any(|f| f.id() == id) {
+            return;
+        }
+        mark(matched, fits);
+        self.held.retain_mut(|held| {
+            held.fits.retain(|k| !matched.get(*k).copied().unwrap_or(true));
+            held.id != id && !held.fits.is_empty()
+        });
+    }
+
+    /// Loads the faces held while the limit leaves room. Returns the IDs left out by a limit that do not yet
+    /// count as skipped.
+    fn load(self, out: &mut Installed) -> Result<Vec<u32>> {
+        vectorcraft_doc::cancel::check()?;
+        let mut unlisted = vec![];
+        for held in self.held {
+            if out.faces.iter().any(|f| f.id() == held.id) {
+                continue;
+            }
+            match held.face.filter(|_| out.faces.len() < self.how.limits.faces) {
+                Some(face) => {
+                    if let Some(loaded) = load_alone(self.db, &face) {
+                        keep_found(self.db, &mut out.faces, loaded, self.how.listed);
+                    }
+                }
+                None if !held.skipped => unlisted.push(held.id),
+                None => {}
+            }
+        }
+        Ok(unlisted)
+    }
+}
+
+/// Searches for list matches with a custom limit on the bytes held for outside matches.
+#[cfg(test)]
+pub(super) fn search_outsides_within(db: &FontDb, shapes: &[Sought], letters: &[&BezPath], max_bytes: u64) -> Result<Installed> {
+    let how = Search { beside: &[], tolerance: 0.0, every: true, limits: LIMITS, listed: &|_| true };
+    let mut outsides = Outsides::new(db, shapes, how);
+    outsides.max_bytes = max_bytes;
+    let mut letters = listed_letters(letters);
+    letters.allow(how.limits.letters);
+    let mut out = search_files(db, shapes, &mut letters, &how, &mut outsides)?;
+    let unlisted = outsides.load(&mut out)?;
+    letters.load(db, &mut out, how.limits.faces, how.listed)?;
+    out.count_unlisted_outsides(unlisted);
+    Ok(out)
 }
 
 /// Adds `loaded`, a face a search found, to its `faces` once. One that `listed` turns down (another version

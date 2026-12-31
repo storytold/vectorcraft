@@ -8,7 +8,7 @@ use vectorcraft_text::retype::MAX_FACES;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_font};
 
 use super::super::Piece;
-use super::super::installed::{Sought, search_for};
+use super::super::installed::{Sought, search_every, search_for, search_outsides_within};
 use super::super::touching::tests::piece;
 use super::{ByFace, Outsides, read, read_with_outside_limit, roundness};
 
@@ -196,6 +196,141 @@ fn a_search_of_the_installed_fonts_finds_the_font_whose_glyph_has_a_stroked_shap
         let loaded = db.loaded_faces().iter().any(|f| f.family == FAMILY);
         assert_eq!(loaded, stroked, "only a font that is found is loaded");
     }
+}
+
+/// A database with these fonts installed and not loaded, read in the order of their sizes.
+fn installed_fonts(tag: &str, fonts: &[(&str, Vec<u8>)]) -> FontDb {
+    let dir = vectorcraft_testkit::temp_dir(&format!("retype-outside-{tag}"));
+    for (family, data) in fonts {
+        std::fs::write(dir.join(format!("{}-Regular.ttf", family.replace(' ', ""))), data).unwrap();
+    }
+    FontDb::with_font_dirs(vec![dir])
+}
+
+/// The families of `faces`, in their order.
+fn families(faces: &[Arc<FontFace>]) -> Vec<&str> {
+    faces.iter().map(|f| f.family.as_str()).collect()
+}
+
+/// The glyphs of a font with `glyph` after as many `squares`, which make its file larger.
+fn after(squares: usize, glyph: FileGlyph) -> Vec<FileGlyph> {
+    ('\u{4E00}'..).take(squares).map(square).chain([glyph]).collect()
+}
+
+/// An H whose outline is the outside of [`letter_h`].
+fn whole_h() -> FileGlyph {
+    FileGlyph { outline: stroke_boundary(&letter_h().outline).unwrap(), ..letter_h() }
+}
+
+/// A T on its side: a stem and a bar that starts inside it.
+fn letter_t() -> FileGlyph {
+    let bars = [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(170.0, 330.0, 530.0, 470.0)];
+    FileGlyph { ch: 'T', outline: bars.iter().flat_map(|bar| bar.to_path(0.1)).collect(), advance: 700.0 }
+}
+
+/// The outside of [`letter_t`] as a page has it: 28 points high, with y down.
+fn outside_of_t() -> BezPath {
+    Affine::scale_non_uniform(0.04, -0.04) * stroke_boundary(&letter_t().outline).unwrap()
+}
+
+/// As many fonts as a list holds have one shape as an outside, and the font read after them has the other. The last one
+/// has the first shape as a glyph, so those many take no place.
+#[test]
+fn a_font_read_after_many_that_give_way_is_listed() {
+    let shapes = [outside_of_h(), outside_of_t()];
+    let sought = shapes.each_ref().map(|path| Sought { stroked: true, ..Sought::unpainted(path, &[]) });
+    let names: Vec<String> = (0..MAX_FACES).map(|i| format!("Retype Many {i:03}")).collect();
+    let mut fonts: Vec<(&str, Vec<u8>)> = names.iter().map(|name| (name.as_str(), font_of(name, &[letter_h()]))).collect();
+    fonts.push(("Retype Other", font_of("Retype Other", &after(50, letter_t()))));
+    fonts.push(("Retype Exact", font_of("Retype Exact", &after(200, whole_h()))));
+    assert!(fonts.is_sorted_by_key(|(_, data)| data.len()), "the smaller file is read first");
+    let db = installed_fonts("many", &fonts);
+    let found = search_every(&db, &sought, &[], 2, None, &|_| true).unwrap();
+    assert_eq!((families(&found.faces), found.read, found.skipped), (vec!["Retype Exact", "Retype Other"], fonts.len(), 0));
+}
+
+/// The list has room for one font. The font with the shape as a glyph takes it, whichever of the two is read first, and
+/// the other font takes it when the list turns that font down.
+#[test]
+fn a_font_with_the_stroked_shape_as_a_glyph_comes_before_one_with_it_as_an_outside() {
+    const EXACT: &str = "Retype Exact";
+    let shape = outside_of_h();
+    let sought = Sought { stroked: true, ..Sought::unpainted(&shape, &[]) };
+    for (outside_first, takes_exact) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (before_outside, before_exact) = if outside_first { (0, 200) } else { (200, 0) };
+        let overlapping = font_of(FAMILY, &after(before_outside, letter_h()));
+        let whole = font_of(EXACT, &after(before_exact, whole_h()));
+        assert_eq!(overlapping.len() < whole.len(), outside_first, "the smaller file is read first");
+        let db = installed_fonts(&format!("places-{outside_first}-{takes_exact}"), &[(FAMILY, overlapping), (EXACT, whole)]);
+        let found = search_every(&db, &[sought], &[], 1, None, &|f| takes_exact || f.family != EXACT).unwrap();
+        let case = format!("outside read first: {outside_first}, the other listed: {takes_exact}");
+        assert_eq!(families(&found.faces), [if takes_exact { EXACT } else { FAMILY }], "{case}");
+        let loaded = db.loaded_faces().iter().any(|f| f.family == FAMILY);
+        assert_eq!(loaded, !takes_exact, "only a font that is found is loaded; {case}");
+    }
+}
+
+/// Of two fonts whose glyph has the shape as its outside, the one that no place is left for counts as skipped.
+#[test]
+fn a_font_found_by_an_outside_past_the_list_counts_as_skipped() {
+    let shape = outside_of_h();
+    let sought = Sought { stroked: true, ..Sought::unpainted(&shape, &[]) };
+    let second = font_of("Retype Second", &[letter_h(), square('A')]);
+    for (places, listed, skipped) in [(1, vec![FAMILY], 1), (2, vec![FAMILY, "Retype Second"], 0)] {
+        let db = installed_fonts(&format!("past-{places}"), &[(FAMILY, font()), ("Retype Second", second.clone())]);
+        let found = search_every(&db, &[sought], &[], places, None, &|_| true).unwrap();
+        assert_eq!((families(&found.faces), found.read, found.skipped), (listed, 2, skipped), "{places}");
+    }
+}
+
+/// The first font has one shape as a glyph and the other as an outside.
+#[test]
+fn a_font_listed_for_an_exact_match_frees_space_for_an_outside_match() {
+    const SECOND: &str = "Retype Second";
+    let shapes = [outside_of_h(), outside_of_t()];
+    let sought = shapes.each_ref().map(|path| Sought { stroked: true, ..Sought::unpainted(path, &[]) });
+    let first = font_of(FAMILY, &[whole_h(), letter_t()]);
+    let second = font_of(SECOND, &after(50, letter_t()));
+    assert!(first.len() < second.len(), "the first font is read first");
+    let db = installed_fonts("bytes-exact", &[(FAMILY, first), (SECOND, second)]);
+    let found = search_outsides_within(&db, &sought, &[], 0).unwrap();
+    assert_eq!((families(&found.faces), found.read, found.skipped), (vec![FAMILY, SECOND], 2, 0));
+}
+
+#[test]
+fn a_font_found_by_an_outside_past_the_byte_limit_counts_as_skipped() {
+    const SECOND: &str = "Retype Second";
+    let shape = outside_of_h();
+    let sought = [Sought { stroked: true, ..Sought::unpainted(&shape, &[]) }];
+    let first = font();
+    let second = font_of(SECOND, &[letter_h(), square('A')]);
+    assert!(first.len() < second.len(), "the first font is read first");
+    let cases = [(Some(0), vec![FAMILY], 1), (Some(second.len() as u64), vec![FAMILY], 1), (None, vec![FAMILY, SECOND], 0)];
+    for (limit, listed, skipped) in cases {
+        let db = installed_fonts(&format!("bytes-{limit:?}"), &[(FAMILY, first.clone()), (SECOND, second.clone())]);
+        let found = match limit {
+            Some(bytes) => search_outsides_within(&db, &sought, &[], bytes),
+            None => search_every(&db, &sought, &[], 2, None, &|_| true),
+        }
+        .unwrap();
+        assert_eq!((families(&found.faces), found.read, found.skipped), (listed, 2, skipped), "limit: {limit:?}");
+    }
+}
+
+/// The second font has no room by its outside, and is listed by the traced letter it alone has.
+#[test]
+fn a_font_listed_for_a_traced_letter_counts_as_compared() {
+    const SECOND: &str = "Retype Second";
+    let shape = outside_of_h();
+    let sought = [Sought { stroked: true, ..Sought::unpainted(&shape, &[]) }];
+    let letter = outside_of_t();
+    let whole_t = FileGlyph { outline: stroke_boundary(&letter_t().outline).unwrap(), ..letter_t() };
+    let first = font();
+    let second = font_of(SECOND, &[letter_h(), whole_t]);
+    assert!(first.len() < second.len(), "the first font is read first");
+    let db = installed_fonts("bytes-letter", &[(FAMILY, first), (SECOND, second)]);
+    let found = search_outsides_within(&db, &sought, &[&letter], 0).unwrap();
+    assert_eq!((families(&found.faces), found.read, found.skipped), (vec![FAMILY, SECOND], 2, 0));
 }
 
 /// The list of fonts and the type set both take the font found, which nothing had loaded.
