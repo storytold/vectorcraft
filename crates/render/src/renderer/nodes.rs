@@ -578,10 +578,10 @@ impl Renderer {
             self.placed_reads = reads;
             self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_named_art(n));
-            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             // The Transform effects of a symbol instance turn about the box of its art.
             self.fx_stages.retain(|_, e| !measures_symbol_art(&e.0));
             self.painted_clips.clear();
@@ -591,7 +591,7 @@ impl Renderer {
             self.layout_fonts = fonts;
             self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !measures_symbol_art(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_named_art(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_named_art(n));
             // The region that a clipping path of type clips to is the outlines of its glyphs.
@@ -759,9 +759,9 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
-            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
-            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !measures_symbol_art(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // Symbol art can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0) && !holds_instance(&e.0));
