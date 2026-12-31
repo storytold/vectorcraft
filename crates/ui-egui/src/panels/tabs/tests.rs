@@ -472,7 +472,7 @@ fn indent_markers_over_many_threaded_paragraphs_send_one_format_command() {
     let commands = params["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 1, "one command for every paragraph");
     assert_eq!(commands[0]["command"], "text.setFormat");
-    assert_eq!(commands[0]["params"]["paragraphIndents"].as_array().unwrap().len(), 128);
+    assert_eq!(commands[0]["params"], json!({"ids": [a, b], "typeSelection": true, "firstLinePosition": 60.0}));
     let after = story_paragraphs(&app, &[a, b]);
     for (was, now) in before.iter().zip(&after) {
         assert_eq!((&now.0, now.1, now.2), (&was.0, was.1, 60.0), "{after:?}");
@@ -602,6 +602,101 @@ fn indent_markers_show_and_set_a_list_paragraphs_laid_out_indent() {
     assert_eq!(indent_values(&app, 0), (22.0, 30.0));
     edit_ruler(&mut app, |v| lower_to(v, 20.0));
     assert_eq!(indent_values(&app, 0), (2.0, 50.0), "the first line stays at 70 pt");
+}
+
+/// Two type objects whose paragraphs have indents and list levels of their own: one of two paragraphs, and one of three
+/// with the left and first-line indents (0, 0), (40, -8) and (5, 0). → the app and the two ids.
+fn mixed_indents_app() -> (VectorcraftApp, u64, u64) {
+    let mut app = indent_app(10.0, 6.0);
+    let a = current(&app).unwrap().0.id.0;
+    app.run("text.setFormat", json!({"ids": [a], "start": 4, "end": 4, "list": "bullet", "listLevel": 2})).unwrap();
+    let area = json!({"width": 300, "height": 100});
+    let b = app.run("text.create", json!({"x": 10, "y": 200, "text": "three\nfour\nfive", "area": area})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [b], "start": 6, "end": 6, "leftIndent": 40, "firstLineIndent": -8})).unwrap();
+    // Laid out at 41 pt: the third level is 36 pt further in.
+    app.run("text.setFormat", json!({"ids": [b], "start": 11, "end": 11, "list": "bullet", "listLevel": 3, "leftIndent": 5})).unwrap();
+    assert_eq!(indents_of(&app, b), [(0.0, 0.0), (40.0, -8.0), (5.0, 0.0)]);
+    (app, a, b)
+}
+
+/// The left and first-line indents of each paragraph of type object `id`.
+fn indents_of(app: &VectorcraftApp, id: u64) -> Vec<(f64, f64)> {
+    let t = text_of(app, id);
+    (0..t.paragraph_count()).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect()
+}
+
+/// The X field moves a marker through a live preview. Recorded over mixed indents in an action, it moves the marker in
+/// the paragraph with the Type tool's caret when the action plays there.
+#[test]
+fn an_action_plays_a_marker_position_from_the_x_field_at_the_caret() {
+    for (marker, position, typed, played) in [
+        (RulerItem::FirstLine, 70.0, [(10.0, 60.0), (10.0, 42.0)], (40.0, 30.0)),
+        (RulerItem::Hanging, 60.0, [(60.0, -44.0), (42.0, -26.0)], (60.0, -28.0)),
+    ] {
+        let (mut app, a, b) = mixed_indents_app();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let began = indents_of(&app, a);
+        app.ui.tabs_panel.marker = Some(marker);
+        let start = app.session.journal.len();
+        type_position(&mut app, position);
+        assert_eq!(indents_of(&app, a), typed);
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 7, "caret": 7}));
+        app.session.replay(&steps[0].0, &steps[0].1).unwrap();
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (began, vec![(0.0, 0.0), played, (5.0, 0.0)]));
+    }
+}
+
+/// A marker drag over paragraphs of different list levels, recorded in an action, puts the marker at the same place on
+/// the ruler in the paragraphs that are selected when the action plays, whatever their indents, list levels and number.
+#[test]
+fn an_action_moves_an_indent_marker_in_the_paragraphs_selected_when_it_plays() {
+    let (mut app, a, b) = mixed_indents_app();
+    let (a_began, b_began) = (indents_of(&app, a), indents_of(&app, b));
+    type Drag = fn(&mut RulerValues);
+    type Indents<const N: usize> = [(f64, f64); N];
+    let cases: [(Drag, Value, Indents<2>, Indents<3>); 3] = [
+        (
+            |v| upper_to(v, 70.0),
+            json!({"typeSelection": true, "firstLinePosition": 70.0}),
+            [(10.0, 60.0), (10.0, 42.0)],
+            [(0.0, 70.0), (40.0, 30.0), (5.0, 29.0)],
+        ),
+        (
+            |v| lower_to(v, 60.0),
+            json!({"typeSelection": true, "leftIndentPosition": 60.0}),
+            [(60.0, -44.0), (42.0, -26.0)],
+            [(60.0, -60.0), (60.0, -28.0), (24.0, -19.0)],
+        ),
+        (
+            |v| move_box(v, 40.0),
+            json!({"typeSelection": true, "leftIndentPosition": 50.0, "moveFirstLine": true}),
+            [(50.0, 6.0), (32.0, 6.0)],
+            [(50.0, 0.0), (50.0, -8.0), (14.0, 0.0)],
+        ),
+    ];
+    for (drag, step, dragged, played) in cases {
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let start = app.session.journal.len();
+        edit_ruler(&mut app, drag);
+        assert_eq!(indents_of(&app, a), dragged, "{step}");
+        let steps = app.session.journal_for_action(start);
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        let (command, params) = &steps[0];
+        assert_eq!((command.as_str(), &params["commands"][0]["params"]), ("command.batch", &step));
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        let undo = undo_steps(&app);
+        app.session.replay(command, params).unwrap();
+        assert_eq!((indents_of(&app, a), indents_of(&app, b)), (a_began.clone(), played.to_vec()), "{step}");
+        assert_eq!(undo_steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(indents_of(&app, b), b_began);
+    }
 }
 
 /// The X field of a selected indent marker sets the marker's absolute position: the first-line
