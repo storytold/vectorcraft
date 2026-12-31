@@ -3133,8 +3133,9 @@ pub(super) fn alike_over(
     }
 }
 
-/// Compares `live` and `drawn` over a colored backdrop to detect differences in blending.
-/// The tolerance is based on the pixels either version inks on its own.
+/// Do `live` and `drawn` draw alike over a light and over a dark filled area, where blend modes that draw
+/// alike on nothing differ? The area is `area` in the group `group`, ids no other node has.
+/// The pixels that differ are counted against those that either inks on its own.
 pub(super) fn alike_over_backdrop(
     live: &Node,
     drawn: &Node,
@@ -3148,16 +3149,19 @@ pub(super) fn alike_over_backdrop(
     };
     let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
     let scale = compare_scale(region);
-    let fill = Paint::solid(vectorcraft_color::Color::rgb(0.4, 0.7, 0.5));
-    let backdrop = Arc::new(Node::path(area, craft_geom::shapes::rectangle(region), Appearance::basic(fill, Paint::None, 0.0)));
-    let with_backdrop = |n: &Node| alone(&Node::group(group, vec![Arc::clone(&backdrop), Arc::new(n.clone())]), layer, shared);
-    let Some((any, solid, _)) = differing(&with_backdrop(live), &with_backdrop(drawn), region, scale, None) else { return false };
-    if !spent.again(cost) {
-        return false;
-    }
     let Some((_, _, inked)) = differing(&alone(live, layer, shared), &alone(drawn, layer, shared), region, scale, None) else { return false };
     let share = |n: usize| n as f64 / inked as f64;
-    inked > 0 && share(solid) <= MAX_SOLID && share(any) <= MAX_ANY
+    // Darken leaves a dark area as it is and Lighten a light one.
+    let areas = [vectorcraft_color::Color::rgb(0.8, 0.95, 0.7), vectorcraft_color::Color::rgb(0.1, 0.2, 0.3)];
+    inked > 0
+        && areas.into_iter().all(|color| {
+            let filled = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let backdrop = Arc::new(Node::path(area, craft_geom::shapes::rectangle(region), filled));
+            let over = |n: &Node| alone(&Node::group(group, vec![Arc::clone(&backdrop), Arc::new(n.clone())]), layer, shared);
+            spent.again(cost)
+                && differing(&over(live), &over(drawn), region, scale, None)
+                    .is_some_and(|(any, solid, _)| share(solid) <= MAX_SOLID && share(any) <= MAX_ANY)
+        })
 }
 
 /// All that `live` draws, effects included.
@@ -4326,18 +4330,26 @@ mod tests {
     #[test]
     fn empty_space_does_not_hide_blend_differences_over_a_backdrop() {
         let shared = Shared { patterns: &[], images: &BTreeMap::new(), brushes: &[], ppi: 72.0 };
-        let square = |id, at| {
+        let square = |id: u64, at: f64, gray: f32| {
             let path = craft_geom::shapes::rectangle(Rect::new(at, at, at + 100.0, at + 100.0));
-            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0))
+            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::rgb(gray, gray, gray)), Paint::None, 0.0))
         };
-        let near = Arc::new(square(1, 0.0));
-        let mut far = square(2, 900.0);
-        let normal = Node::group(NodeId(3), vec![Arc::clone(&near), Arc::new(far.clone())]);
-        far.blend = vectorcraft_color::BlendMode::Screen;
-        let screened = Node::group(NodeId(3), vec![near, Arc::new(far)]);
-        let alike = |a, b| alike_over_backdrop(a, b, (NodeId(4), [NodeId(5), NodeId(6)]), &shared, &mut Spent::default());
-        assert!(alike(&normal, &normal));
-        assert!(!alike(&screened, &normal));
+        let blended = |gray: f32, blend: BlendMode| {
+            let mut far = square(2, 900.0, gray);
+            far.blend = blend;
+            Node::group(NodeId(3), vec![Arc::new(square(1, 0.0, 0.0)), Arc::new(far)])
+        };
+        let alike = |a: &Node, b: &Node| alike_over_backdrop(a, b, (NodeId(4), [NodeId(5), NodeId(6)]), &shared, &mut Spent::default());
+        // Darken leaves the dark area, and Lighten the light one.
+        for (gray, blend, want) in [
+            (0.0, BlendMode::Normal, true),
+            (0.0, BlendMode::Multiply, true),
+            (0.0, BlendMode::Screen, false),
+            (0.5, BlendMode::Darken, false),
+            (0.5, BlendMode::Lighten, false),
+        ] {
+            assert_eq!(alike(&blended(gray, blend), &blended(gray, BlendMode::Normal)), want, "{gray} {blend:?}");
+        }
     }
 
     /// A file holds no map version for a Free Distort, so the reader gives each the newer map. A save

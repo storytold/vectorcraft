@@ -7,12 +7,12 @@
 //! in an envelope as a square of a fixed size instead, so the envelope is given the box it maps from
 //! ([`Shown::from_art`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::union_opt;
 use vectorcraft_doc::live::{EnvelopeSource, keep_envelope_source};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Symbol};
+use vectorcraft_doc::{Document, MAX_SLICE_GROWTH, Node, NodeId, NodeKind, Symbol};
 
 use super::envelope::saved_margin;
 use super::obj::Obj;
@@ -43,7 +43,7 @@ impl Shown {
     pub(super) fn of<'a>(
         [envelope, drawn]: [&'a Node; 2],
         doc: &'a Document,
-        guides: &[(String, Option<Grid>)],
+        guides: &'a [(String, Option<Grid>)],
         scaled: bool,
         unmade: &'a dyn Fn(&Node) -> bool,
     ) -> Option<Self> {
@@ -53,7 +53,8 @@ impl Shown {
             return None;
         }
         let symbols = doc.symbols.iter().map(|s| (s.name.as_str(), s)).collect();
-        let mut drawn = Drawn { symbols, unmade, counts: HashMap::new() };
+        let sliced = guides.iter().filter(|(_, grid)| grid.is_some()).map(|(name, _)| name.as_str()).collect();
+        let mut drawn = Drawn { symbols, unmade, sliced, counts: HashMap::new() };
         drawn.count_all(names, 0, 0)?;
         let of_shown = |name: &str| drawn.counts.contains_key(name);
         let guides: Vec<_> = guides.iter().filter(|(name, _)| of_shown(name)).cloned().collect();
@@ -145,6 +146,9 @@ fn instances_in<'a>(n: &'a Node, found: &mut Vec<&'a str>, left: &mut usize) -> 
 struct Drawn<'a> {
     symbols: HashMap<&'a str, &'a Symbol>,
     unmade: &'a dyn Fn(&Node) -> bool,
+    /// The symbols with 9-slice guides, which can draw an object in pieces: each of their objects counts
+    /// as the most it can become.
+    sliced: HashSet<&'a str>,
     /// The objects one instance of a symbol draws and how many symbols deep it nests, itself included, by
     /// the symbol's name; `None` while they are counted, which an instance of a symbol in its own art
     /// finds, and where they can't be.
@@ -173,7 +177,9 @@ impl<'a> Drawn<'a> {
         if nesting >= MAX_NESTING || (self.unmade)(&symbol.art) || !instances_in(&symbol.art, &mut names, &mut left) {
             return None;
         }
-        let counted = self.count_all(names, MAX_DRAWN - left, nesting + 1).map(|(all, deep)| (all, deep + 1));
+        let growth = if self.sliced.contains(name) { MAX_SLICE_GROWTH as usize } else { 1 };
+        let counted = self.count_all(names, MAX_DRAWN - left, nesting + 1);
+        let counted = counted.map(|(all, deep)| (all.saturating_mul(growth), deep + 1)).filter(|(all, _)| *all <= MAX_DRAWN);
         self.counts.insert(name, counted);
         counted
     }
@@ -269,8 +275,15 @@ mod tests {
         assert_eq!(doubled(20), None);
         let mut doc = with_symbols(&[("Leaf", &[])]);
         let child = Arc::clone(&doc.symbols[0].art);
-        doc.symbols[0].art = Arc::new(Node::group(NodeId(3), vec![child; MAX_DRAWN]));
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(3), vec![Arc::clone(&child); MAX_DRAWN]));
         assert_eq!(shown(&doc, &[instance(5, "Leaf")]), None);
+        // With 9-slice guides each object can be drawn in pieces.
+        doc.symbols[0].art = Arc::new(Node::group(NodeId(3), vec![child; 1000]));
+        let (envelope, drawn) = (instance(5, "Leaf"), Node::group(NodeId(8), vec![]));
+        let both: [&Node; 2] = [&envelope, &drawn];
+        let guides = [("Leaf".to_string(), Some([1.0, 3.0, 3.0, 1.0]))];
+        assert!(Shown::of(both, &doc, &[], false, &|_| false).is_some());
+        assert!(Shown::of(both, &doc, &guides, false, &|_| false).is_none());
     }
 
     /// An instance that a Transform with copies draws again isn't drawn for the comparison, whether the
