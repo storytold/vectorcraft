@@ -357,7 +357,7 @@ fn a_color_glyph_beside_a_white_letter_in_overprinting_brush_art_leaves_the_inks
             letters.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1}), visible: true });
         }
         let art = Node::group(NodeId(906), vec![Arc::new(filled(907, PAGE, Paint::None)), Arc::new(letters)]);
-        let d = under_brush(|_| KINDS[1](art), Paint::None);
+        let d = under_brush(|_| KINDS[1](art.clone()), Paint::None);
         let mut renderer = Renderer::new();
         let [cyan, magenta, red] = ["Cyan", "Magenta", "Red Ink"].map(|plate| {
             let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
