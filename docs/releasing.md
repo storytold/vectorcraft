@@ -3,7 +3,7 @@
 > **Last updated:** 2026-10-12 · **Change:** minor (RPM runtime capabilities and metadata checks, #1275)
 
 Every push to the `release` branch runs `.github/workflows/release.yml`. The workflow builds
-installers for macOS, Windows, Linux (including Flatpak bundles and a RISC-V tarball) and FreeBSD, plus the web build, and creates or updates a
+installers for macOS, Windows, Linux (including Flatpak bundles and RISC-V packages) and FreeBSD, plus the web build, and creates or updates a
 **draft** GitHub Release named `VectorCraft v<version>`. Nobody sees a draft until a maintainer
 publishes it.
 
@@ -69,14 +69,14 @@ the host Flatpak interface, and read-only access to the shared version choices.
 |---|---|---|
 | macOS 11+ (Apple silicon, Intel, and universal) | `vectorcraft-<v>-macos-<arch>.dmg`, `vectorcraft-cli-<v>-macos-<arch>.zip` | `macos-15` |
 | Windows x64 | `vectorcraft-<v>-windows-x64.msi`, `vectorcraft-<v>-windows-x64-portable.zip` | `windows-latest` |
-| Windows x86 (32-bit) | `vectorcraft-<v>-windows-x86.msi`, `vectorcraft-<v>-windows-x86-portable.zip` | `windows-latest` |
-| Windows on ARM64 | `vectorcraft-<v>-windows-arm64.msi`, `vectorcraft-<v>-windows-arm64-portable.zip` | `windows-latest` (cross-compiled) |
+| Windows on ARM64 | `vectorcraft-<v>-windows-arm64.msi`, `vectorcraft-<v>-windows-arm64-portable.zip` | `windows-11-arm` |
 | Linux x86_64 | `vectorcraft-<v>-linux-x86_64.{AppImage,deb,rpm,tar.gz}` | `ubuntu-22.04` |
 | Linux aarch64 | `vectorcraft-<v>-linux-aarch64.{AppImage,deb,rpm,tar.gz}` | `ubuntu-22.04-arm` |
-| Linux riscv64 | `vectorcraft-<v>-linux-riscv64.tar.gz` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
+| Linux riscv64 | `vectorcraft-<v>-linux-riscv64.{deb,rpm,tar.gz}` (cross-compiled, glibc >= 2.39; CLI smoke-tested under QEMU) | `ubuntu-24.04` |
 | Linux AppImage updates | `vectorcraft-<v>-linux-{x86_64,aarch64}.AppImage.zsync` | with the AppImages |
 | Flatpak x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.flatpak` | `ubuntu-24.04`, `ubuntu-24.04-arm` (repackages the Linux tarball) |
-| FreeBSD 15.1+ x86_64 | `vectorcraft-<v>-freebsd-x86_64.tar.gz` | a FreeBSD 15.1 VM on `ubuntu-latest` |
+| Arch Linux x86_64, aarch64 | `vectorcraft-<v>-linux-{x86_64,aarch64}.pkg.tar.zst` | `ubuntu-24.04` (repackages the Linux tarball) |
+| FreeBSD 15.1+ x86_64, aarch64 | `vectorcraft-<v>-freebsd-{x86_64,aarch64}.{pkg,tar.gz}` | a FreeBSD 15.1 VM on `ubuntu-latest` |
 | Web | `vectorcraft-web-<v>.zip`, a static site (see [`packaging/web/README.md`](../packaging/web/README.md)) | `ubuntu-latest` |
 
 For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
@@ -177,7 +177,8 @@ packaging/macos/package.sh --arch aarch64     # quicker, host only
 
 `packaging/windows/package.ps1 -Arch x64|x86|arm64` builds with `-C target-feature=+crt-static`,
 so neither the MSI nor the portable zip needs the Visual C++ redistributable. The flag is scoped
-to the target triple, so host build scripts aren't affected.
+to the target triple, so host build scripts aren't affected. Releases contain the x64 and arm64
+packages only; the 32-bit ones are built by hand with `-Arch x86`.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
   can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
@@ -258,32 +259,39 @@ documents and templates, `.ait` templates, Affinity files (`application/x-affini
 Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
 A test keeps both files in step with the engine's `OPEN_EXTS` and `UNASSOCIATED_EXTS`.
 
-The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need
+The x86_64 and aarch64 jobs run on Ubuntu 22.04, the oldest GitHub-hosted image, so the binaries only need
 glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and RHEL 10. Moving the job to a newer
 image raises that floor, so do it deliberately. After packaging, the job prints the `.deb`'s
 metadata and contents, runs `ldd` on the binary and runs each AppImage with `--version`.
 
-**RPM dependencies.** The x86_64 and aarch64 RPMs require 64-bit shared-library
-capabilities rather than distribution-specific package names: `libc`, libm's `GLIBC_2.35`,
-`libgcc_s`, `libxkbcommon`, and either Vulkan or EGL. Windowing and GPU
+**Libraries on X11.** A window on X11 needs `libxkbcommon-x11`. The `.deb` and `.rpm` depend on it.
+The AppImage and the `.tar.gz` use the system's copy, so it has to be installed there.
+
+**RPM dependencies.** The RPMs require 64-bit shared-library
+capabilities rather than distribution-specific package names: `libc` with the glibc floor, libm's
+`GLIBC_2.35`, `libgcc_s`, `libxkbcommon`, `libxkbcommon-x11`, and either Vulkan or EGL. Windowing and GPU
 libraries are loaded at runtime, so `ldd` alone does not list every requirement.
-The glibc capability enforces the same floor as the `.deb`; a distribution with
-an older glibc is not supported by these binaries. It names libm, whose `hypot` and `hypotf`
+The glibc capabilities enforce the same floor as the `.deb`; a distribution with
+an older glibc is not supported by these binaries. One names libm, whose `hypot` and `hypotf`
 are the binaries' GLIBC_2.35 symbols: RHEL 9's glibc 2.34 provides `libc.so.6(GLIBC_2.35)`
-through backports, so a libc capability let it install binaries that can't start. Weak
-recommendations still use package names and do not block installation.
+through backports, so a libc capability alone let it install binaries that can't start. The
+recommended windowing libraries are capabilities too. The recommended Mesa drivers and desktop portal
+are package names. Recommendations do not block installation.
+
+**Glibc floor.** `package.sh` writes `GLIBC_FLOOR` into the dependencies of the `.deb` and `.rpm`. It is
+2.39 for riscv64 and 2.35 for the others unless the environment sets it.
 
 Before publishing a Linux release:
 
-- [ ] Check `rpm -qp --requires` on both architectures for the runtime capabilities
+- [ ] Check `rpm -qp --requires` on all three architectures for the runtime capabilities
   above, including the Vulkan/EGL alternative and glibc floor.
 - [ ] Install and start the package on the target RPM distributions. Synthetic
   provider tests verify metadata resolution, not a real desktop installation.
 
 **RISC-V.** The `linux-riscv64` job cross-compiles `riscv64gc-unknown-linux-gnu` on `ubuntu-24.04`
 against riscv64 libraries from ports.ubuntu.com (so the floor there is glibc 2.39) and runs
-`package.sh --formats tar` with `CROSS_ARCH`, `CROSS_TARGET`, `CROSS_COMPILE` and
-`EMULATOR=qemu-riscv64` set: a `.tar.gz` only, with `vectorcraft-cli --version` run under QEMU.
+`package.sh --formats "deb rpm tar"` with `CROSS_ARCH`, `CROSS_TARGET`, `CROSS_COMPILE`,
+`EMULATOR=qemu-riscv64` and `GLIBC_FLOOR=2.39` set, with `vectorcraft-cli --version` run under QEMU.
 
 **AppImage updates.** Each AppImage embeds the update information
 `gh-releases-zsync|storytold|vectorcraft|latest|vectorcraft-*-linux-<arch>.AppImage.zsync`
@@ -319,7 +327,8 @@ keeps the runtime and sandbox permissions of the two manifests identical.
 The shared release workflow builds in a FreeBSD 15.1 VM on `ubuntu-latest`.
 Prebuilt archives target FreeBSD 15.1 or newer, not FreeBSD 14.x. `packaging/freebsd/package.sh` writes a
 `/usr/local`-style tree; users install it with
-`tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
+`tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`. The workflow makes
+the `.pkg` from that tree.
 
 ### Web
 
