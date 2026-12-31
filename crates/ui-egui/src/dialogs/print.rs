@@ -478,11 +478,11 @@ fn own_media_of(p: &Paper) -> Option<Media> {
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
 }
 
-/// [`own_media_of`] `p`, unless another of `papers` with a different size matches the same size: both then stay
-/// the printer's own papers.
+/// [`own_media_of`] `p`, unless another of `papers` with a different size ([`Paper::one_size_with`]) matches the same
+/// size: both then stay the printer's own papers.
 fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
     let own = own_media_of(p)?;
-    (!papers.iter().any(|q| own_media_of(q) == Some(own) && (q.width, q.height) != (p.width, p.height))).then_some(own)
+    (!papers.iter().any(|q| own_media_of(q) == Some(own) && !q.one_size_with(p))).then_some(own)
 }
 
 /// The Size choice for `p`, one of the printer's `papers`, that prints it the same way up: `printer:<keyword>`, or the
@@ -500,7 +500,8 @@ fn own_media_upright(own: Media, (width, height): (f64, f64)) -> bool {
 }
 
 /// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within half a point on each side
-/// (Windows' listed sizes are rounded to hundredths of an inch), else the dialog's own paper of that size, else Custom.
+/// (a Windows driver's settings round a side to tenths of a millimeter or hundredths of an inch), else the dialog's own
+/// paper of that size, else Custom.
 fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
     let off = |p: &Paper| (p.width - size.0).abs().max((p.height - size.1).abs());
     papers
@@ -635,12 +636,16 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
 }
 
-/// The paper of `papers` with the name and size of `old`. A Windows paper's key is its name, or its name and size when
-/// the printer lists that name at more than one size, so one printer's key can differ from another's for the same paper.
-/// A size saved in macOS has the same key on every printer.
+/// The paper of `papers` with the name of `old` and the size nearest to its own ([`same_size`]). A Windows paper's key is
+/// its name, or its name and size when the printer lists that name at more than one size, so one printer's key can differ
+/// from another's for the same paper. A size saved in macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
-    papers.iter().find(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
+    let off = |p: &Paper| (p.width - old.width).abs().max((p.height - old.height).abs());
+    papers
+        .iter()
+        .filter(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -2863,8 +2868,23 @@ mod plate_cache_tests {
         set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
         assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
         // 0.3 mm wider than A4 is not the A4 that the driver lists.
-        let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, saved: false };
+        let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, hundredths: None, saved: false };
         assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4)), Media::Custom.id());
+    }
+
+    #[test]
+    fn a_paper_of_another_printer_is_the_nearest_of_its_name() {
+        let size = |width: u32| {
+            let mut size = craft::print::WindowsPaperSize::default();
+            size.name = "Envelope".into();
+            size.width = width;
+            size.height = 241_300;
+            size
+        };
+        let old = crate::print::windows_papers(&[size(104_775)]);
+        // Both are within half a point of the paper chosen.
+        let papers = crate::print::windows_papers(&[size(104_900), size(104_775)]);
+        assert_eq!(same_paper(&old[0], &papers).map(|p| p.key.as_str()), Some("Envelope\t412x950"));
     }
 
     /// Done checks the settings without decoding the images that nothing has tried to decode.
