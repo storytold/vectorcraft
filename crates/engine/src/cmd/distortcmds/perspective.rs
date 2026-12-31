@@ -519,7 +519,7 @@ fn persp_edit(
         let mut first = None;
         let corners = d.corner_placements(targets.iter().copied());
         for id in &targets {
-            let symbols = boxes.of(d.node(*id).ok_or(EngineError::NoNode(*id))?);
+            let symbols = boxes.of_subtree(d.node(*id).ok_or(EngineError::NoNode(*id))?);
             let (plane, depth) = match g.attachment_of(d, *id) {
                 Some(a) => a,
                 None => {
@@ -580,7 +580,7 @@ fn with_fallback<'a>(d: &'a Document, ids: &[NodeId], fallback: Option<Plane>) -
     let corners = d.corner_placements(loose.iter().copied());
     for id in loose {
         let Some(node) = d.node(id) else { return Ok(std::borrow::Cow::Borrowed(d)) };
-        if attach_in(&mut out, boxes.of(node), &corners, &mut g, id, plane, None).is_err() {
+        if attach_in(&mut out, boxes.of_subtree(node), &corners, &mut g, id, plane, None).is_err() {
             return Ok(std::borrow::Cow::Borrowed(d));
         }
     }
