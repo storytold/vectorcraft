@@ -25,6 +25,7 @@ craft-geom = { workspace = true }
 craft-pathops = { workspace = true }
 # The code pages that a font's OS/2 table names.
 encoding_rs = { workspace = true }
+flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ttf-parser = "0.25.1"

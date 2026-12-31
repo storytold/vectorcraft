@@ -56,6 +56,59 @@ fn message(error: &Error) -> String {
 /// Left characters, right characters, and the adjustment of every pair of them.
 pub(crate) type PairList = (Vec<char>, Vec<char>, i16);
 
+/// The direction of the text that a character stands in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Direction {
+    LeftToRight,
+    RightToLeft,
+}
+
+/// The direction of the text that `ch` stands in, or `None` for punctuation and symbols, which take that of the text
+/// around them. Digits run from left to right in every script, unless the script has its own that do not.
+pub(crate) fn direction(ch: char) -> Option<Direction> {
+    use unicode_bidi::BidiClass::{AL, AN, EN, L, R};
+    match unicode_bidi::bidi_class(ch) {
+        R | AL => Some(Direction::RightToLeft),
+        L | EN | AN => Some(Direction::LeftToRight),
+        _ => None,
+    }
+}
+
+/// Whether the second glyph of a pair stands to the left of the first one, from the directions of the two. A pair without
+/// a direction takes the one of the text, which `rtl_text` gives. No line of text has a pair with both directions side by
+/// side.
+pub(crate) fn runs_right_to_left(first: Option<Direction>, second: Option<Direction>, rtl_text: bool) -> bool {
+    match (first, second) {
+        (None, None) => rtl_text,
+        (Some(Direction::LeftToRight), _) | (_, Some(Direction::LeftToRight)) => false,
+        _ => true,
+    }
+}
+
+/// The glyph for `ch` in text that runs from right to left. Text layout takes the mirror image of a bracket there, before
+/// it kerns, when the font has a character for it.
+pub(crate) fn mirrored_glyph(ids: &BTreeMap<char, u16>, ch: char) -> Option<u16> {
+    vectorcraft_text::mirrored_char(ch).and_then(|mirror| ids.get(&mirror)).or_else(|| ids.get(&ch)).copied()
+}
+
+/// The change of the first glyph of a pair that moves the two `amount` units apart. The space after a glyph is on its
+/// right, so in a pair that runs from right to left the glyph moves by the amount too. `can_move` gives the record room
+/// for that, which all records of a subtable need when one has it.
+pub(crate) fn pair_value(amount: i16, right_to_left: bool, can_move: bool) -> ValueRecord {
+    let value = ValueRecord::default().with_x_advance(amount);
+    if can_move { value.with_x_placement(if right_to_left { amount } else { 0 }) } else { value }
+}
+
+/// The glyphs of one direction that are in the same class, by its name. Glyphs without a class have an empty name.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct DirectedClass<'a> {
+    direction: Option<Direction>,
+    /// The class of the glyphs in a pair that runs from left to right.
+    unmirrored: &'a str,
+    /// The class of the glyphs in a pair that runs from right to left, where each bracket stands for its mirror image.
+    mirrored: &'a str,
+}
+
 /// The class adjustments of a font, ready for lookups.
 pub struct ClassAmounts<'a>(ResolvedKerning<'a>);
 
@@ -64,6 +117,40 @@ impl ClassAmounts<'_> {
     pub fn get(&self, left: char, right: char) -> Option<i16> {
         self.0.adjustment(left.encode_utf8(&mut [0; 4]), right.encode_utf8(&mut [0; 4]))
     }
+}
+
+/// The number of the class of each glyph in `classes`, and the classes by number. `split` divides a class by the direction
+/// of its glyphs. Class 0 holds the glyphs without a class, so the others start at 1.
+fn directed_classes<'a>(
+    classes: &'a [KerningClass],
+    ids: &BTreeMap<char, u16>,
+    split: bool,
+) -> Result<(BTreeMap<GlyphId16, u16>, Vec<DirectedClass<'a>>), String> {
+    let mut members = BTreeMap::<u16, DirectedClass<'a>>::new();
+    for class in classes {
+        for glyph in &class.glyphs {
+            let ch = member(glyph)?;
+            let unmapped = || message(&Error::UnknownGlyph(glyph.clone()));
+            let id = *ids.get(&ch).ok_or_else(unmapped)?;
+            let direction = if split { direction(ch) } else { None };
+            let own = members.entry(id).or_default();
+            (own.direction, own.unmirrored) = (direction, &class.name);
+            // A bracket and its mirror image both take the direction of the text, so the one glyph has one direction.
+            let mirrored = members.entry(mirrored_glyph(ids, ch).ok_or_else(unmapped)?).or_default();
+            (mirrored.direction, mirrored.mirrored) = (direction, &class.name);
+        }
+    }
+    let mut numbers = BTreeMap::from([(DirectedClass::default(), 0)]);
+    let mut directed = vec![DirectedClass::default()];
+    let mut glyphs = BTreeMap::new();
+    for (id, class) in members {
+        let number = *numbers.entry(class).or_insert_with(|| {
+            directed.push(class);
+            directed.len() as u16 - 1
+        });
+        glyphs.insert(GlyphId16::new(id), number);
+    }
+    Ok((glyphs, directed))
 }
 
 impl KerningClasses {
@@ -253,9 +340,19 @@ impl KerningClasses {
         Ok(lists)
     }
 
+    /// Whether a class pair has two characters that take the direction of the text around them.
+    pub(crate) fn has_undirected_pairs(&self) -> bool {
+        let undirected = |classes: &[KerningClass], name: &str| {
+            let members = classes.iter().filter(|class| class.name == name).flat_map(|class| &class.glyphs);
+            members.flat_map(|glyph| glyph.chars()).any(|ch| direction(ch).is_none())
+        };
+        self.pairs.iter().any(|pair| undirected(&self.left, &pair.left) && undirected(&self.right, &pair.right))
+    }
+
     /// The class pairs as the font positions them, for the glyphs `ids`; `None` when no two classes have an adjustment.
-    /// Classes without a pair are left out.
-    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Result<Option<PairPosFormat2>, String> {
+    /// Classes without a pair are left out. A class with glyphs of several directions becomes one class for each.
+    /// `rtl_text` is whether the pairs are for text that runs from right to left.
+    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>, rtl_text: bool) -> Result<Option<PairPosFormat2>, String> {
         let used = |classes: &[KerningClass], names: BTreeSet<&str>| -> Vec<KerningClass> {
             classes.iter().filter(|class| names.contains(class.name.as_str())).cloned().collect()
         };
@@ -264,32 +361,22 @@ impl KerningClasses {
         if left.is_empty() || right.is_empty() {
             return Ok(None);
         }
-        // Class 0 holds the glyphs without a class, so the classes start at 1.
-        let numbered = |classes: &[KerningClass]| -> Result<BTreeMap<GlyphId16, u16>, String> {
-            let mut glyphs = BTreeMap::new();
-            for (class, number) in classes.iter().zip(1..) {
-                for glyph in &class.glyphs {
-                    let id = ids.get(&member(glyph)?).ok_or_else(|| message(&Error::UnknownGlyph(glyph.clone())))?;
-                    glyphs.insert(GlyphId16::new(*id), number);
-                }
-            }
-            Ok(glyphs)
-        };
-        let (left_glyphs, right_glyphs) = (numbered(&left)?, numbered(&right)?);
+        let members = || left.iter().chain(&right).flat_map(|class| &class.glyphs).flat_map(|glyph| glyph.chars());
+        let can_move = rtl_text || members().any(|ch| direction(ch) == Some(Direction::RightToLeft));
+        let (left_glyphs, rows) = directed_classes(&left, ids, can_move)?;
+        let (right_glyphs, columns) = directed_classes(&right, ids, can_move)?;
         let amounts: BTreeMap<(&str, &str), i16> = self.pairs.iter().map(|pair| ((pair.left.as_str(), pair.right.as_str()), pair.amount)).collect();
         // The row and the column of class 0 adjust nothing. No class has an empty name.
-        let names = |classes: &[KerningClass]| -> Vec<String> {
-            std::iter::once(String::new()).chain(classes.iter().map(|class| class.name.clone())).collect()
-        };
-        let (row_names, columns) = (names(&left), names(&right));
-        let row = |row: &String| {
-            let record = |column: &String| {
-                let amount = amounts.get(&(row.as_str(), column.as_str())).copied().unwrap_or(0);
-                Class2Record::new(ValueRecord::default().with_x_advance(amount), ValueRecord::default())
+        let row = |first: &DirectedClass<'_>| {
+            let record = |second: &DirectedClass<'_>| {
+                let leftward = runs_right_to_left(first.direction, second.direction, rtl_text);
+                let names = if leftward { (first.mirrored, second.mirrored) } else { (first.unmirrored, second.unmirrored) };
+                let amount = amounts.get(&names).copied().unwrap_or(0);
+                Class2Record::new(pair_value(amount, leftward, can_move), ValueRecord::default())
             };
             Class1Record::new(columns.iter().map(record).collect())
         };
-        let rows = row_names.iter().map(row).collect();
+        let rows = rows.iter().map(row).collect();
         let coverage = left_glyphs.keys().copied().collect();
         Ok(Some(PairPosFormat2::new(coverage, left_glyphs.into_iter().collect(), right_glyphs.into_iter().collect(), rows)))
     }
@@ -321,6 +408,13 @@ mod tests {
                 assert_eq!(kerning.adjustment(left, right), amounts.get(left, right), "{left}{right}");
             }
         })
+    }
+
+    /// The glyph is the one that text layout draws from right to left, for either sign of a pair.
+    #[test]
+    fn a_sign_takes_the_glyph_of_its_mirror_image() {
+        let ids = BTreeMap::from([('≤', 1), ('≥', 2), ('(', 3), ('A', 4)]);
+        assert_eq!(['≤', '≥', ')', '(', 'A', ']'].map(|ch| mirrored_glyph(&ids, ch)), [Some(2), Some(1), Some(3), Some(3), Some(4), None]);
     }
 
     #[test]

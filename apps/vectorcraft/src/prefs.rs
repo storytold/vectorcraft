@@ -8,7 +8,8 @@ use craft::settings::{
     LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings, Source,
 };
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
-use vectorcraft_ui_egui::{AppSettings, from_app, opening, parse_legacy, start_notices};
+use vectorcraft_engine::Session;
+use vectorcraft_ui_egui::{AppSettings, Services, from_app, opening, parse_legacy, start_notices};
 
 use super::{VectorcraftApp, prefs_dir};
 
@@ -93,18 +94,27 @@ pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
     (SharedSettings::new(store), report)
 }
 
-pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>) {
-    if !prefs_enabled() {
-        return;
+/// With `Some(store)`, the app restores the saved preferences.
+/// With `None`, the app starts with the default preferences.
+pub(crate) fn start_app(session: Session, services: Services, store: Option<&SharedSettings<AppSettings>>) -> Box<VectorcraftApp> {
+    let mut app = VectorcraftApp::boxed(session, services);
+    if let Some(store) = store {
+        let ui = store.lock().get().ui.clone();
+        app.ui = ui.sanitized();
+        vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
+        vectorcraft_ui_egui::workspaces::sync_units(&mut app);
     }
-    let ui = store.lock().get().ui.clone();
-    app.ui = ui.sanitized();
-    vectorcraft_ui_egui::prefs_dialog::restore(app);
-    vectorcraft_ui_egui::workspaces::sync_units(app);
+    app
 }
 
 /// The status message when none of the saved preferences could be read.
 const NONE_READ: &str = "The saved preferences could not be read, so the defaults are used";
+
+/// The status message when the settings file was empty or damaged and its backup was read.
+const BACKUP_USED: &str = "The saved preferences could not be read, so their backup is used";
+
+/// The status message when single saved preferences could not be read.
+const SOME_RESET: &str = "Some saved preferences could not be read, so their defaults are used";
 
 /// What to tell the user about saved settings the start replaced by their defaults. A store that does not write the
 /// file resets nothing in it, and [`Unsaved`] tells why.
@@ -112,15 +122,24 @@ fn reset_notice(report: &LoadReport) -> Option<String> {
     if report.read_only.is_some() {
         return None;
     }
-    if let Some(kept) = &report.broken_moved_to {
-        return Some(format!("{NONE_READ}. The damaged file is kept as {}", file_name(kept)));
+    let restored = report.restored_from.is_some();
+    if restored || report.broken_moved_to.is_some() {
+        let mut notice = if restored { BACKUP_USED } else { NONE_READ }.to_string();
+        if let Some(kept) = &report.broken_moved_to {
+            notice.push_str(&format!(". The damaged file is kept as {}", file_name(kept)));
+        }
+        if restored && !report.section_errors.is_empty() {
+            notice.push_str(". ");
+            notice.push_str(SOME_RESET);
+        }
+        return Some(notice);
     }
     let (files, _) = unread(report);
     (!report.section_errors.is_empty()).then(|| {
         match report.source {
             Source::Defaults => NONE_READ,
             Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used",
-            Source::File | Source::Legacy(_) => "Some saved preferences could not be read, so their defaults are used",
+            Source::File | Source::Legacy(_) => SOME_RESET,
         }
         .to_string()
     })
@@ -144,6 +163,9 @@ pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport) {
 /// paths of recent files.
 pub(crate) fn load_problems(report: &LoadReport) -> String {
     let mut problems = Vec::new();
+    if report.restored_from.is_some() {
+        problems.push("the backup of the settings file is used".to_string());
+    }
     if let Some(kept) = &report.broken_moved_to {
         problems.push(format!("the damaged file is kept as {}", file_name(kept)));
     }
@@ -474,7 +496,7 @@ mod tests {
         fn open(dir: &Path) -> Self {
             let (store, _) = SettingsStore::<AppSettings>::open_at(dir);
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.ui = store.get().ui.clone();
+            app.ui = *store.get().ui.clone();
             Window { store, app }
         }
 
@@ -556,6 +578,40 @@ mod tests {
         assert_eq!(load_problems(&report), format!("the damaged file is kept as {kept}"));
     }
 
+    /// An empty or damaged file is restored from its backup, and the status bar and the log say so. A damaged file is
+    /// told with the name it is kept under.
+    #[test]
+    fn a_file_restored_from_its_backup_is_told() {
+        for damaged in ["", "[ui\n"] {
+            let dir = temp();
+            let file = dir.path().join("config.toml");
+            std::fs::write(&file, damaged).unwrap();
+            let good = "schema_version = 1\n[ui]\nhelp_bar = false\n";
+            std::fs::write(dir.path().join("config.toml.bak"), good).unwrap();
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            assert!(!store.get().ui.help_bar, "{damaged:?}: the backup's value");
+            let (mut notice, mut log) = (BACKUP_USED.to_string(), "the backup of the settings file is used".to_string());
+            if !damaged.is_empty() {
+                let kept = file_name(report.broken_moved_to.as_ref().unwrap());
+                notice.push_str(&format!(". The damaged file is kept as {kept}"));
+                log.push_str(&format!("; the damaged file is kept as {kept}"));
+            }
+            assert_eq!(reset_notice(&report), Some(notice), "{damaged:?}");
+            assert_eq!(load_problems(&report), log, "{damaged:?}");
+        }
+    }
+
+    /// A backup with a value that cannot be read: the notice tells the backup and the reset setting.
+    #[test]
+    fn a_backup_with_an_unreadable_setting_tells_both() {
+        let dir = temp();
+        std::fs::write(dir.path().join("config.toml"), "").unwrap();
+        std::fs::write(dir.path().join("config.toml.bak"), "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n").unwrap();
+        let (_, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+        assert_eq!(reset_notice(&report), Some(format!("{BACKUP_USED}. {SOME_RESET}")));
+        assert_eq!(load_problems(&report), "the backup of the settings file is used; defaults used for: ui.help_bar");
+    }
+
     /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
     #[test]
     fn a_file_that_is_not_written_has_no_reset_notice() {
@@ -614,6 +670,58 @@ mod tests {
         assert_eq!(name("color_panel.options.Jane"), "color_panel.options");
         assert_eq!(name("docking"), "docking");
         assert_eq!(name("ui"), "ui");
+    }
+
+    /// The stack size of the thread the window runs on in the test below. This limit is well under the 1 MB that a
+    /// Windows program reserves for its first thread by default and far under the 8 MB the app reserves.
+    const WINDOW_STACK: usize = 640 << 10;
+
+    /// The window starts, draws a document with its usual panels, saves the preferences and reads them again on a small
+    /// stack. An overflow ends the process of the test.
+    #[test]
+    fn the_window_draws_and_saves_the_preferences_on_a_small_stack() {
+        use vectorcraft_ui_egui::testing::{app_frame, window_context};
+
+        assert!(std::mem::size_of::<crate::App>() < std::mem::size_of::<VectorcraftApp>(), "The window keeps the app in a box.");
+
+        let dir = temp();
+        let start = || {
+            let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
+            let store = SharedSettings::new(store);
+            let app = start_app(Session::new(), Services::default(), Some(&store));
+            (store, Unsaved::new(&report), app)
+        };
+        let window = || {
+            let ctx = window_context();
+            let (store, mut unsaved, mut app) = start();
+            let frames = |app: &mut VectorcraftApp| {
+                for _ in 0..3 {
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+                    app_frame(app, &ctx, egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() });
+                }
+            };
+            frames(&mut app);
+            app.run("file.new", serde_json::json!({"width": 600, "height": 400})).unwrap();
+            app.run("shape.rectangle", serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap();
+            frames(&mut app);
+            for panel in ["color", "swatches", "stroke", "character", "layers", "properties"] {
+                app.run("window.panel", serde_json::json!({ "panel": panel })).unwrap();
+                frames(&mut app);
+            }
+            let mut clock = SampleClock::new();
+            save_tick(&mut app, &store, &mut unsaved, clock.now());
+            app.ui.help_bar = !app.ui.help_bar;
+            for _ in 0..2 {
+                clock.advance(Duration::from_secs(60));
+                save_tick(&mut app, &store, &mut unsaved, clock.now());
+            }
+            let (_, _, again) = start();
+            assert_eq!(again.ui.help_bar, app.ui.help_bar, "the next start reads the change");
+            assert_ne!(again.ui.help_bar, AppSettings::default().ui.help_bar);
+            let without_store = start_app(Session::new(), Services::default(), None);
+            assert_eq!(without_store.ui.help_bar, AppSettings::default().ui.help_bar);
+        };
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(WINDOW_STACK).spawn_scoped(s, window).unwrap().join().unwrap());
     }
 
     /// Another program damages the file while the app runs: the save that finds it tells the name it is kept under.

@@ -1517,28 +1517,29 @@ fn deinterlace_remakes_one_field_from_the_other() {
 
 #[test]
 fn texture_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("texture.craquelure", json!({})), PixelFx::Craquelure { spacing: 15.0, depth: 6.0, brightness: 9.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("texture.craquelure", json!({})), PixelFx::Craquelure { spacing: 15.0, depth: 6.0, brightness: 9.0, basis });
     assert_eq!(
         fx("texture.craquelure", json!({"crackSpacing": 1e9, "crackDepth": -1, "crackBrightness": "x"})),
-        PixelFx::Craquelure { spacing: 100.0, depth: 0.0, brightness: 9.0 }
+        PixelFx::Craquelure { spacing: 100.0, depth: 0.0, brightness: 9.0, basis }
     );
     assert_eq!(fx("texture.grain", json!({})), PixelFx::Grain { intensity: 40.0, contrast: 50.0, kind: Grain::Regular, basis: Affine::IDENTITY });
     assert_eq!(
         fx("texture.grain", json!({"intensity": 1e300, "contrast": -5, "grainType": "SPECKLE"})),
         PixelFx::Grain { intensity: 100.0, contrast: 0.0, kind: Grain::Speckle, basis: Affine::IDENTITY }
     );
-    assert_eq!(fx("texture.mosaicTiles", json!({})), PixelFx::MosaicTiles { tile: 12.0, grout: 3.0, lighten: 9.0 });
+    assert_eq!(fx("texture.mosaicTiles", json!({})), PixelFx::MosaicTiles { tile: 12.0, grout: 3.0, lighten: 9.0, basis });
     assert_eq!(
         fx("texture.mosaicTiles", json!({"tileSize": 0, "groutWidth": 99, "lightenGrout": 11})),
-        PixelFx::MosaicTiles { tile: 2.0, grout: 15.0, lighten: 10.0 }
+        PixelFx::MosaicTiles { tile: 2.0, grout: 15.0, lighten: 10.0, basis }
     );
-    assert_eq!(fx("texture.patchwork", json!({})), PixelFx::Patchwork { square: 4.0, relief: 8.0 });
-    assert_eq!(fx("texture.patchwork", json!({"squareSize": -1, "relief": 26})), PixelFx::Patchwork { square: 0.0, relief: 25.0 });
-    assert_eq!(fx("texture.patchwork", json!({"squareSize": 11})), PixelFx::Patchwork { square: 10.0, relief: 8.0 });
-    assert_eq!(fx("texture.stainedGlass", json!({})), PixelFx::StainedGlass { cell: 10.0, border: 4.0, light: 3.0 });
+    assert_eq!(fx("texture.patchwork", json!({})), PixelFx::Patchwork { square: 4.0, relief: 8.0, basis });
+    assert_eq!(fx("texture.patchwork", json!({"squareSize": -1, "relief": 26})), PixelFx::Patchwork { square: 0.0, relief: 25.0, basis });
+    assert_eq!(fx("texture.patchwork", json!({"squareSize": 11})), PixelFx::Patchwork { square: 10.0, relief: 8.0, basis });
+    assert_eq!(fx("texture.stainedGlass", json!({})), PixelFx::StainedGlass { cell: 10.0, border: 4.0, light: 3.0, basis });
     assert_eq!(
         fx("texture.stainedGlass", json!({"cellSize": 1, "borderThickness": 21, "lightIntensity": "1e999"})),
-        PixelFx::StainedGlass { cell: 2.0, border: 20.0, light: 3.0 }
+        PixelFx::StainedGlass { cell: 2.0, border: 20.0, light: 3.0, basis }
     );
     let canvas =
         PixelFx::Texturizer { texture: Texture::Canvas, scaling: 1.0, relief: 4.0, light: Light::Top, invert: false, basis: Affine::IDENTITY };
@@ -1914,11 +1915,11 @@ fn a_transform_turns_and_reflects_the_patterns_before_it() {
     }
 }
 
-/// Art under strokes or fibers before a Transform effect looks as those do alone, turned a quarter
-/// counterclockwise or flipped left to right with the art. After the Transform effect the filter
-/// draws along its own axes. (Rough Pastels has no relief here: its surface keeps the page's axes.)
+/// Art under strokes, fibers, a surface or a grid before a Transform effect looks as those do alone,
+/// turned a quarter counterclockwise or flipped left to right with the art. After the Transform effect
+/// the filter draws along its own axes.
 #[test]
-fn a_transform_turns_and_reflects_the_strokes_before_it() {
+fn a_transform_turns_and_reflects_the_strokes_and_surfaces_before_it() {
     let w = 64;
     let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
     let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
@@ -1945,6 +1946,16 @@ fn a_transform_turns_and_reflects_the_strokes_before_it() {
         // The line along an edge that rises to the right.
         ("sketch.charcoal", json!({}), false),
         ("sketch.waterPaper", json!({}), true),
+        ("artistic.roughPastels", json!({"strokeLength": 0}), true),
+        ("artistic.underpainting", json!({"textureCoverage": 40, "relief": 20}), true),
+        ("sketch.conteCrayon", json!({"relief": 25}), true),
+        ("sketch.notePaper", json!({}), true),
+        ("distort.glass", json!({}), true),
+        ("distort.oceanRipple", json!({}), true),
+        ("texture.craquelure", json!({}), true),
+        ("texture.mosaicTiles", json!({}), true),
+        ("texture.patchwork", json!({"relief": 25}), true),
+        ("texture.stainedGlass", json!({"cellSize": 6}), true),
     ] {
         let paint = Effect { id: id.into(), params, visible: true };
         let plain = painted_through(std::slice::from_ref(&paint), image(w, w, |x, y| art((x, y), speckled)), w);
@@ -1965,8 +1976,8 @@ fn a_transform_turns_and_reflects_the_strokes_before_it() {
 }
 
 /// An uneven scale changes the direction of the diagonals of Dark Strokes, Ink Outlines and Sumi-e, and
-/// leaves the strokes and fibers of the filters that only turn as they are. (This one keeps the area, and
-/// with it the filters' lengths.)
+/// leaves the strokes, fibers, surfaces and grids of the filters that only turn as they are. (This one
+/// keeps the area, and with it the filters' lengths.)
 #[test]
 fn an_uneven_scale_changes_the_direction_of_brush_diagonals_only() {
     let w = 64;
@@ -1981,6 +1992,15 @@ fn an_uneven_scale_changes_the_direction_of_brush_diagonals_only() {
         ("sketch.chalkCharcoal", json!({}), false),
         ("sketch.charcoal", json!({}), false),
         ("sketch.waterPaper", json!({}), false),
+        ("artistic.underpainting", json!({}), false),
+        ("sketch.conteCrayon", json!({}), false),
+        ("sketch.notePaper", json!({}), false),
+        ("distort.glass", json!({}), false),
+        ("distort.oceanRipple", json!({}), false),
+        ("texture.craquelure", json!({}), false),
+        ("texture.mosaicTiles", json!({}), false),
+        ("texture.patchwork", json!({}), false),
+        ("texture.stainedGlass", json!({}), false),
     ] {
         let paint = Effect { id: id.into(), params, visible: true };
         let plain = directional_strokes(std::slice::from_ref(&paint), w);
@@ -1989,24 +2009,42 @@ fn an_uneven_scale_changes_the_direction_of_brush_diagonals_only() {
     }
 }
 
-/// The threads of Rough Pastels' canvas run along the page's axes whatever turns its strokes. On flat
-/// art the strokes have one color, so the drawing shows only the threads.
+/// The light on a turned surface comes from its direction on the page. Rough Pastels' canvas shows the
+/// threads that run across its light, also after a quarter turn. (On flat art the strokes have one
+/// color, so the drawing shows only the threads.)
 #[test]
-fn turned_rough_pastels_strokes_leave_the_surface_on_the_page_axes() {
+fn a_turned_surface_is_lit_from_the_same_side_of_the_page() {
     let w = 64;
-    let drawn = |mut params: serde_json::Value, basis: Option<serde_json::Value>| {
-        if let Some(basis) = basis {
-            params["_textureBasis"] = basis;
-        }
+    let drawn = |light: &str, basis: serde_json::Value| {
+        let params = json!({"texture": "canvas", "relief": 20, "lightDirection": light, "_textureBasis": basis});
         directional_texture(&[Effect { id: "artistic.roughPastels".into(), params, visible: true }], w)
     };
-    let canvas = json!({"texture": "canvas", "relief": 20, "lightDirection": "bottom"});
-    let plain = drawn(canvas.clone(), None);
-    // Light from below shows the threads that run across.
-    let (across, down) = axis_variation(&plain, w);
-    assert!(down > across, "{across} across, {down} down");
-    let turned = drawn(canvas, Some(json!([0, -1, 1, 0])));
-    assert!(turned == plain, "the surface turned with the strokes");
+    for (light, threads_across) in [("bottom", true), ("right", false)] {
+        let (page, turned) = (drawn(light, json!([1, 0, 0, 1])), drawn(light, json!([0, -1, 1, 0])));
+        assert_ne!(turned, page, "{light}: the surface turns");
+        for d in [page, turned] {
+            let (across, down) = axis_variation(&d, w);
+            assert_eq!(down > across, threads_across, "{light}: {across} across, {down} down");
+        }
+    }
+}
+
+/// Stained Glass's lead runs along the object's bounds on the page, also where the panes turn by 45°.
+#[test]
+fn turned_panes_leave_the_lead_along_the_objects_bounds() {
+    let w = 64;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let leaded = |basis: serde_json::Value| {
+        let params = json!({"cellSize": 10, "borderThickness": 4, "_textureBasis": basis});
+        directional_texture(&[Effect { id: "texture.stainedGlass".into(), params, visible: true }], w)
+    };
+    let (page, turned) = (leaded(json!([1, 0, 0, 1])), leaded(json!([r, r, -r, r])));
+    assert_ne!(turned, page, "the panes turn");
+    for d in [page, turned] {
+        let sides = (0..w).flat_map(|k| [(k, 0), (k, w - 1), (0, k), (w - 1, k)]);
+        let leaded = sides.filter(|&(x, y)| at(&d, w, x, y) == grey(0)).count();
+        assert_eq!(leaded, 4 * w, "pixels along the bounds with lead");
+    }
 }
 
 /// An uneven scale neither stretches nor skews a pattern, which follows only the turn or
@@ -2758,6 +2796,7 @@ fn texture_patterns_follow_the_object_at_any_resolution() {
 
 #[test]
 fn distort_params_take_defaults_and_stay_in_range() {
+    let basis = Affine::IDENTITY;
     assert_eq!(fx("distort.diffuseGlow", json!({})), PixelFx::DiffuseGlow { graininess: 6.0, glow: 10.0, clear: 15.0 });
     assert_eq!(
         fx("distort.diffuseGlow", json!({"graininess": 1e9, "glowAmount": -3, "clearAmount": "x"})),
@@ -2765,15 +2804,18 @@ fn distort_params_take_defaults_and_stay_in_range() {
     );
     assert_eq!(
         fx("distort.glass", json!({})),
-        PixelFx::Glass { distortion: 5.0, smoothness: 3.0, texture: GlassTexture::Frosted, scaling: 1.0, invert: false }
+        PixelFx::Glass { distortion: 5.0, smoothness: 3.0, texture: GlassTexture::Frosted, scaling: 1.0, invert: false, basis }
     );
     assert_eq!(
         fx("distort.glass", json!({"distortion": 1e308, "smoothness": 0, "texture": "TINYLENS", "scaling": 1, "invert": true})),
-        PixelFx::Glass { distortion: 20.0, smoothness: 1.0, texture: GlassTexture::TinyLens, scaling: 0.5, invert: true }
+        PixelFx::Glass { distortion: 20.0, smoothness: 1.0, texture: GlassTexture::TinyLens, scaling: 0.5, invert: true, basis }
     );
     assert_eq!(fx("distort.glass", json!({"texture": "bubbles"})), fx("distort.glass", json!({})));
-    assert_eq!(fx("distort.oceanRipple", json!({})), PixelFx::OceanRipple { size: 9.0, magnitude: 9.0 });
-    assert_eq!(fx("distort.oceanRipple", json!({"rippleSize": 99, "rippleMagnitude": -1})), PixelFx::OceanRipple { size: 15.0, magnitude: 0.0 });
+    assert_eq!(fx("distort.oceanRipple", json!({})), PixelFx::OceanRipple { size: 9.0, magnitude: 9.0, basis });
+    assert_eq!(
+        fx("distort.oceanRipple", json!({"rippleSize": 99, "rippleMagnitude": -1})),
+        PixelFx::OceanRipple { size: 15.0, magnitude: 0.0, basis }
+    );
     // The object keeps its bounds; its colors come from as far as the longest shift.
     let b = Rect::new(0.0, 0.0, 100.0, 50.0);
     for id in ["distort.glass", "distort.oceanRipple", "distort.diffuseGlow"] {
@@ -2878,7 +2920,14 @@ fn glass_bends_the_image_by_a_loaded_texture() {
     assert_eq!(fx("distort.glass", json!({"texture": "LOADED", "textureImage": "not a texture"})), fx("distort.glass", json!({})));
     assert_eq!(
         fx("distort.glass", loaded),
-        PixelFx::Glass { distortion: 12.0, smoothness: 3.0, texture: GlassTexture::Loaded(texture(&rings).unwrap()), scaling: 1.0, invert: false }
+        PixelFx::Glass {
+            distortion: 12.0,
+            smoothness: 3.0,
+            texture: GlassTexture::Loaded(texture(&rings).unwrap()),
+            scaling: 1.0,
+            invert: false,
+            basis: Affine::IDENTITY,
+        }
     );
 }
 
@@ -3393,10 +3442,11 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
 
 #[test]
 fn note_paper_params_take_defaults_and_stay_in_range() {
-    assert_eq!(fx("sketch.notePaper", json!({})), PixelFx::NotePaper { balance: 25.0, graininess: 10.0, relief: 11.0 });
+    let basis = Affine::IDENTITY;
+    assert_eq!(fx("sketch.notePaper", json!({})), PixelFx::NotePaper { balance: 25.0, graininess: 10.0, relief: 11.0, basis });
     assert_eq!(
         fx("sketch.notePaper", json!({"imageBalance": -1, "graininess": 20, "relief": 100})),
-        PixelFx::NotePaper { balance: 0.0, graininess: 10.0, relief: 50.0 }
+        PixelFx::NotePaper { balance: 0.0, graininess: 10.0, relief: 50.0, basis }
     );
     let doc = crate::effect_info("sketch.notePaper").unwrap().params;
     assert!(doc.contains("imageBalance") && doc.contains("graininess") && doc.contains("relief"), "{doc}");
@@ -3717,6 +3767,7 @@ fn artistic_params_take_defaults_and_stay_in_range() {
         relief: 4.0,
         light: Light::Top,
         invert: false,
+        basis,
     };
     assert_eq!(fx("artistic.underpainting", json!({})), under);
     assert_eq!(
@@ -3732,6 +3783,7 @@ fn artistic_params_take_defaults_and_stay_in_range() {
             relief: 50.0,
             light: Light::BottomRight,
             invert: true,
+            basis,
         }
     );
     assert_eq!(
@@ -3857,6 +3909,7 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
             relief: 4.0,
             light: Light::Top,
             invert: false,
+            basis: Affine::IDENTITY,
         },
         PixelFx::RoughPastels {
             length: 6.0,
@@ -3897,6 +3950,7 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
             relief: 4.0,
             light: Light::Top,
             invert: false,
+            basis: Affine::IDENTITY,
         },
         PixelFx::Underpainting {
             brush_size: 6.0,
@@ -3906,6 +3960,7 @@ fn artistic_filters_leave_invalid_coordinate_spaces_alone() {
             relief: 4.0,
             light: Light::Top,
             invert: false,
+            basis: Affine::IDENTITY,
         },
         PixelFx::Fresco { brush_size: f64::NAN, brush_detail: 10.0, texture: 1.0 },
         PixelFx::Fresco { brush_size: 2.0, brush_detail: f64::INFINITY, texture: 1.0 },

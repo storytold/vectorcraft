@@ -29,8 +29,8 @@ use super::analysis::{
 };
 use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
-    BESIDE_PLANE, Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, REGISTRATION_PLANE, RegionSpots,
-    SPOT_PLANE, SpotInks, WHITE, clip_by_contours, grown_clip, painted_outline, smooth_region,
+    BESIDE_PLANE, Builder, CLEAR, Composer, Elem, Fill, Kind, MAX_SHOWN_PAIRS, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, REGISTRATION_PLANE,
+    RegionSpots, SPOT_PLANE, SpotInks, WHITE, clip_shown, contours_in_bounds, grown_clip, intersect, overlaps_within, painted_outline, smooth_region,
 };
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
@@ -615,6 +615,24 @@ fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rec
     }
 }
 
+/// The symbols that `n` draws, also those in the steps of blends, which show hidden keys. The symbols in
+/// opacity masks are left out. `None` when the steps hold more than `left` objects.
+fn drawn_symbols(n: &Node, left: &Cell<usize>) -> Option<HashSet<String>> {
+    let names = std::cell::RefCell::new(HashSet::new());
+    let note = |n: &Node| {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => names.borrow_mut().extend([symbol.clone()]),
+            NodeKind::Text(t) => names.borrow_mut().extend(t.runs.iter().filter_map(|run| Some(run.inline.as_ref()?.symbol.clone()))),
+            _ => {}
+        }
+        false
+    };
+    if any_shown(n, &note, left) {
+        return None;
+    }
+    Some(names.into_inner())
+}
+
 /// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
 /// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
 /// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
@@ -626,17 +644,7 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
         n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
         n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
     }
-    // An object with an opacity mask shows transparency whatever its mask holds.
-    fn symbols_in(n: &Node) -> HashSet<&str> {
-        if !n.visible {
-            return HashSet::new();
-        }
-        match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
-            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
-        }
-    }
+    let symbols_in = |n: &Node| drawn_symbols(n, &Cell::new(MAX_STEP_NODES));
     let shows_transparency = |n: &Node| {
         let mut n = n.clone();
         keep_raster_effects(&mut n);
@@ -650,10 +658,13 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
     let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
     let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
     let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
+    // Art with too many objects in the steps of its blends to look at counts as see-through.
+    let any_clear =
+        |names: Option<&HashSet<String>>, clear: &HashSet<&str>| names.is_none_or(|names| names.iter().any(|name| clear.contains(name.as_str())));
     loop {
         let before = clear.len();
         for (name, inner) in &holds {
-            if !inner.is_disjoint(&clear) {
+            if any_clear(inner.as_ref(), &clear) {
                 clear.insert(*name);
             }
         }
@@ -661,7 +672,8 @@ fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<R
             break;
         }
     }
-    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let shows_clear = |n: &Node| any_clear(symbols_in(n).as_ref(), &clear);
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || shows_clear(n));
     let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
     let mut flattened = see_through.clone();
     // A cancelled sweep leaves the order as it is: the plan stops before it is used.
@@ -4286,6 +4298,41 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, coverage_b
     Ok(outline)
 }
 
+/// The art of an image as its spot plates are made from it.
+struct Inked<'a> {
+    doc: Cow<'a, Document>,
+    /// The art of `doc` in one group. Its placed documents are replaced by the art of their files when a
+    /// spot ink could not have a plate otherwise.
+    art: Node,
+    spots: FlattenedSpots,
+    /// The Registration that misses a plate ([`FlattenedSpots::for_plates`]).
+    missed_registration: FlattenedSpots,
+}
+
+impl<'a> Inked<'a> {
+    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions) -> Self {
+        let art = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
+        let mut inked = Self { doc: Cow::Borrowed(doc), art, spots: FlattenedSpots::None, missed_registration: FlattenedSpots::None };
+        if !o.keeps_spots() {
+            return inked;
+        }
+        inked.find(o);
+        let mixed = |inked: &Self| [&inked.spots, &inked.missed_registration].into_iter().any(|spots| matches!(spots, FlattenedSpots::Mixed));
+        // A plate can't recolor what a placed document shows.
+        if mixed(&inked)
+            && let Some((opened, art)) = spots::opened::with_placed_art(doc, &inked.art)
+        {
+            (inked.doc, inked.art) = (Cow::Owned(opened), art);
+            inked.find(o);
+        }
+        inked
+    }
+
+    fn find(&mut self, o: &FlattenOptions) {
+        (self.spots, self.missed_registration) = FlattenedSpots::for_plates(&self.doc, &self.art, &o.converted_spots, &o.spot_plates);
+    }
+}
+
 /// [`draw_raster`] without the outline of the painted pixels of a gapped image, and whether the art was drawn with
 /// [`vectorcraft_render::RenderOptions::coverage_bands`].
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
@@ -4331,19 +4378,14 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let (width, height) = vectorcraft_render::region_pixels(region, scale);
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
-    let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let (spots, missed_registration) = if o.keeps_spots() {
-        let (spots, missed) = FlattenedSpots::for_plates(doc, &whole, &o.converted_spots, &o.spot_plates);
-        (spots.overprinting(overprints.clone()), missed.overprinting(overprints))
-    } else {
-        (FlattenedSpots::None, FlattenedSpots::None)
-    };
+    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o);
+    let (spots, missed_registration) = (spots.overprinting(overprints.clone()), missed_registration.overprinting(overprints));
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
     // Whether ink that belongs on a spot plate shows in an image without that plate. One with the
     // plates of `kept` still goes without that of `missed_registration`.
     let mixed_spots = |keeps_plates: bool| -> Result<bool> {
-        let prints = |spots: &FlattenedSpots| prints_spots(doc, &whole, spots, region, shown.as_ref(), scale);
+        let prints = |spots: &FlattenedSpots| prints_spots(&inked, &whole, spots, region, shown.as_ref(), scale);
         Ok(prints(&missed_registration)? || (!keeps_plates && prints(&spots)?))
     };
     let kept = match &spots {
@@ -4357,7 +4399,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         _ => None,
     };
     let process = kept.map(|s| {
-        let (d, art) = s.process(doc, &whole);
+        let (d, art) = s.process(&inked, &whole);
         isolated_doc(&d, vec![art])
     });
     // The plates of the kept spot inks that print there, by how much `cover`, premultiplied
@@ -4368,10 +4410,10 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), coverage_bands: bands, ..opts.clone() };
         let mut plates = vec![];
         for ink in spots.inks() {
-            // `doc` lacks the swatches of placed files that this art does not draw.
+            // The document lacks the swatches of placed files that this art does not draw.
             let job = || o.spot_plates.inks.iter().find(|plate| plate.name == ink).map(|plate| plate.color);
-            let Some(color) = spot_color(doc, ink).or_else(job) else { continue };
-            let (d, art) = spots.plate(doc, &whole, ink);
+            let Some(color) = spot_color(&inked, ink).or_else(job) else { continue };
+            let (d, art) = spots.plate(&inked, &whole, ink);
             let before = fallbacks();
             let mut plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale, &opts).pixels;
             vectorcraft_doc::cancel::check()?;
@@ -5288,13 +5330,13 @@ impl ClippedPage {
         }
         let whole = shapes::rectangle(clip.bounds);
         let visible = clip.outline.as_deref().unwrap_or(&whole);
-        let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+        let Ok(hit) = intersect((visible, FillRule::NonZero), (path, rule), po::DEFAULT_PRECISION) else {
             if !complex_covers_part_of(path, rule, clip.bounds) {
                 clip.bounds = Rect::ZERO;
-            } else if let Some(inside) = clip_by_contours(visible, path, rule) {
+            } else if let Some(inside) = clip_shown(visible, path, rule) {
                 // Clipping by contours can include gaps in `path` while preserving holes in `visible`.
-                clip.bounds = clip.bounds.intersect(inside.path.bounds().unwrap_or(Rect::ZERO));
-                clip.outline = Some(Arc::new(inside.path));
+                clip.bounds = clip.bounds.intersect(inside.bounds().unwrap_or(Rect::ZERO));
+                clip.outline = Some(Arc::new(inside));
             }
             return clip;
         };
@@ -6251,11 +6293,14 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 /// too complex to intersect counts as covering it when one of its edges enters the rectangle.
 fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
     let region = shapes::rectangle(rect);
-    let Ok(hit) = po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+    let Ok(hit) = intersect((path, rule), (&region, FillRule::NonZero), po::DEFAULT_PRECISION) else {
         return complex_covers_part_of(path, rule, rect);
     };
     po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
 }
+
+/// The most parts of a rectangle that [`covers_in_parts`] looks at.
+const MAX_PARTS: usize = 64;
 
 /// [`covers_part_of`] for a path that is too complex to intersect with `rect`.
 fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
@@ -6263,26 +6308,46 @@ fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
         return covers;
     }
     // Contours outside the rectangle do not affect winding inside it.
-    let subpaths: Vec<_> = path
-        .subpaths
-        .iter()
-        .cloned()
-        .filter_map(|subpath| {
-            let mut contour = PathData::single(subpath);
-            contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
-            contour.subpaths.pop()
-        })
-        .collect();
-    if subpaths.is_empty() {
-        return false;
+    contours_in_bounds(path, rect).is_none_or(|near| covers_in_parts(near, rule, rect, (MAX_SHOWN_PAIRS, MAX_PARTS)))
+}
+
+/// Whether `path` covers part of `rect`. A path with more than `pairs` pairs of overlapping edges
+/// ([`overlaps_within`]) is looked at in one half of the rectangle and then in the other, each with the
+/// contours that reach it, so that art that shows is found without all of its crossings. One part whose
+/// contours all reach both of its halves, either way, is looked at whole, as contours that cancel each
+/// other can. The path counts as covering the rectangle when there is another such part or more than
+/// `parts`.
+fn covers_in_parts(path: PathData, rule: FillRule, rect: Rect, (pairs, parts): (usize, usize)) -> bool {
+    let mut left = vec![(rect, path)];
+    let (mut covered, mut took_whole) = (0.0, false);
+    for _ in 0..parts {
+        let Some((rect, path)) = left.pop() else { return false };
+        if path.is_empty() {
+            continue;
+        }
+        if overlaps_within(&path, pairs).is_none() {
+            let middle = rect.center();
+            let across = [Rect { x1: middle.x, ..rect }, Rect { x0: middle.x, ..rect }];
+            let down = [Rect { y1: middle.y, ..rect }, Rect { y0: middle.y, ..rect }];
+            // The longer sides are halved unless every contour reaches both halves.
+            let ways = if rect.width() > rect.height() { [across, down] } else { [down, across] };
+            let mut near = ways.into_iter().map(|halves| halves.map(|half| (half, contours_in_bounds(&path, half))));
+            if let Some(halves) = near.find(|halves| halves.iter().any(|(_, near)| near.is_some())) {
+                left.extend(halves.map(|(half, near)| (half, near.unwrap_or_else(|| path.clone()))));
+                continue;
+            }
+            if took_whole {
+                return true;
+            }
+            took_whole = true;
+        }
+        let hit = intersect((&path, rule), (&shapes::rectangle(rect), FillRule::NonZero), po::DEFAULT_PRECISION);
+        covered += hit.and_then(|hit| po::try_area(&hit, FillRule::NonZero)).unwrap_or(f64::INFINITY);
+        if covered > 1e-6 {
+            return true;
+        }
     }
-    if subpaths.len() == path.subpaths.len() {
-        return true;
-    }
-    let region = shapes::rectangle(rect);
-    po::try_boolean(&PathData::new(subpaths), rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-        .and_then(|hit| po::try_area(&hit, FillRule::NonZero))
-        .map_or(true, |area| area > 1e-6)
+    !left.is_empty()
 }
 
 /// How many times a curve is halved to tell whether it enters a rectangle.
@@ -6564,8 +6629,8 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
-/// [`shows_overprint`] look at in the steps of blends.
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`],
+/// [`shows_overprint`] and [`crate::spots`] look at in the steps of blends.
 pub(super) const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
@@ -7851,7 +7916,9 @@ fn put_plan(
         }
         let _fonts = lend_opened_fonts(d, &files);
         outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
-        ids.push(outline_kept(d, &brushes, k, (o, plan.output_regions.as_deref()), &mut live_clips, &outlined_text, applied)?);
+        let enveloped = type_in_held_envelopes(d, &k);
+        let options = (o, plan.output_regions.as_deref());
+        ids.push(d.keep_envelope_sources(&enveloped, |d| outline_kept(d, &brushes, k, options, &mut live_clips, &outlined_text, applied))?);
     }
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
@@ -7860,6 +7927,17 @@ fn put_plan(
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized))
+}
+
+/// The type that [`outline_kept`] outlines in the object of `k`, when an envelope in that object can hold it: the
+/// outlines can have other bounds than the glyphs, as those of area type with a painted frame do. Leaf shapes are
+/// in groups and layers alone.
+fn type_in_held_envelopes(d: &Document, k: &Kept) -> Vec<NodeId> {
+    let mut held = false;
+    if let Some(n) = d.node(k.id) {
+        n.walk(&mut |c| held |= matches!(c.kind, NodeKind::Envelope { .. }));
+    }
+    if held { k.steps.iter().filter_map(Step::text_id).collect() } else { vec![] }
 }
 
 /// Resolve dependencies before comparing definitions with the destination. An explicit work
@@ -8251,6 +8329,9 @@ fn drop_own_overprints(n: &mut Node) {
             for r in &mut t.runs {
                 (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
             }
+            for i in t.type_path_paint.as_deref_mut().into_iter().flat_map(|frame| &mut frame.items) {
+                *i.overprint_mut() = false;
+            }
         }
         // An image keeps the flag after its color is removed, and a later color would overprint.
         if n.extras().colorize_overprint {
@@ -8263,7 +8344,8 @@ fn drop_own_overprints(n: &mut Node) {
 fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
         || n.extras().colorize_overprint
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)
+            || t.type_path_paint.as_deref().is_some_and(|frame| frame.items.iter().any(AppearanceItem::overprint)))
 }
 
 /// Whether `o` drops an overprint of `n` itself that shows ([`shows_own_overprint`]).
@@ -8318,6 +8400,11 @@ fn shows_own_overprint(d: &Document, n: &Node, reshaped: bool) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => rows.any(|i| overprint_row_has_shape(n, i, reshaped)),
         NodeKind::Text(t) => {
+            // The path or frame that holds the type has fills and strokes of its own.
+            let frame = n.type_path_shape();
+            if frame.is_some_and(|frame| frame.appearance.items.iter().any(|i| shows(i) && overprint_row_has_shape(&frame, i, reshaped))) {
+                return true;
+            }
             let own = rows.next().is_some();
             let characters = |r: &TextRun| {
                 let s = &r.style;
@@ -8760,6 +8847,69 @@ mod tests {
         }
     }
 
+    /// An object whose only transparency is in the symbol of a hidden blend key takes the room for one
+    /// distorted Repeater before an opaque object under it when the step of the blend copies that key. It does
+    /// not when the step copies the other key, nor when the hidden instance is in a group.
+    #[test]
+    fn see_through_symbols_of_hidden_blend_keys_take_the_shared_limit_first() {
+        // The symbol and the visibility of each key. The one step copies the second.
+        let (hidden_clear, solid) = (("Clear", false), ("Solid", true));
+        for (what, blended, keys, expected) in [
+            ("opaque hidden keys", true, [("Solid", false); 2], [false, true]),
+            ("see-through hidden keys", true, [hidden_clear; 2], [true, false]),
+            ("a step of the hidden key", true, [solid, hidden_clear], [true, false]),
+            ("a step of the opaque key", true, [hidden_clear, solid], [false, true]),
+            ("a group", false, [solid, hidden_clear], [false, true]),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            for (name, opacity) in [("Clear", 0.5), ("Solid", 1.0)] {
+                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+                art.opacity = opacity;
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+            }
+            let children = keys.map(|(symbol, visible)| {
+                let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+                let mut key = Node::new(d.alloc_id(), kind);
+                key.visible = visible;
+                Arc::new(key)
+            });
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            let kind = if blended {
+                NodeKind::Blend { children: children.to_vec(), spec: Box::new(spec) }
+            } else {
+                NodeKind::Group { children: children.to_vec(), clip: false }
+            };
+            let holder = Node::new(d.alloc_id(), kind);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), Arc::new(holder)]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "{what}");
+        }
+    }
+
+    /// Two blends in a group share the limit on the objects in their steps. Past it, the symbols are unknown.
+    #[test]
+    fn symbols_of_hidden_blend_keys_are_unknown_past_the_limit_on_step_objects() {
+        let blend = |id: u64, symbol: &str| {
+            let key = |id| {
+                let mut key = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                key.visible = false;
+                Arc::new(key)
+            };
+            let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+            Arc::new(Node::new(NodeId(id), NodeKind::Blend { children: vec![key(id + 1), key(id + 2)], spec: Box::new(spec) }))
+        };
+        let group = Node::group(NodeId(1), vec![blend(10, "First"), blend(20, "Second")]);
+        let both = HashSet::from(["First", "Second"].map(String::from));
+        assert_eq!(drawn_symbols(&group, &Cell::new(2)), Some(both));
+        assert_eq!(drawn_symbols(&group, &Cell::new(1)), None);
+    }
+
     /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.
     #[test]
     fn placed_bounds_hold_the_visible_art_of_symbols() {
@@ -9161,6 +9311,35 @@ mod tests {
             assert_eq!(setting_changes_art(&layer), blends, "{what} with Isolate Blending");
             (layer.isolate, layer.knockout) = (false, Knockout::On);
             assert_eq!(setting_changes_art(&layer), knocked_out, "{what} with Knockout Group");
+        }
+    }
+
+    /// The fill of a type frame has an overprint of its own. It shows where the frame has a paint and an
+    /// area, and flattening without Preserve Overprints drops it whether it shows or not.
+    #[test]
+    fn flattening_drops_the_overprint_of_a_type_frame() {
+        let d = Document::new(100.0, 100.0);
+        let drops = FlattenOptions { preserve_overprints: false, ..FlattenOptions::default() };
+        let frame_of = |n: &Node| match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref().and_then(Appearance::fill).map(|fill| fill.overprint),
+            _ => None,
+        };
+        for (what, paint, height, overprint, shown) in [
+            ("a painted frame", Paint::solid(Color::BLACK), 50.0, true, true),
+            ("a frame that knocks out", Paint::solid(Color::BLACK), 50.0, false, false),
+            ("a frame without a paint", Paint::None, 50.0, true, false),
+            ("a frame without an area", Paint::solid(Color::BLACK), 0.0, true, false),
+        ] {
+            let mut look = Appearance::basic(paint, Paint::None, 0.0);
+            look.fill_mut().unwrap().overprint = overprint;
+            let mut text = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "", Default::default());
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            text.type_path_paint = Some(Box::new(look));
+            let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            assert_eq!(drops_shown_overprint(&d, &n, &drops), shown, "{what}: the preview marks it");
+            assert_eq!(overprints(&n), overprint, "{what}");
+            drop_overprints(&mut n);
+            assert_eq!(frame_of(&n), Some(false), "{what}: the flag is dropped");
         }
     }
 
@@ -11820,6 +11999,34 @@ mod tests {
         gaps.subpaths.extend(shapes::rectangle(Rect::new(20.3, 20.3, 20.45, 20.45)).subpaths);
         assert!(!shown_on(&ClipArea::new(gaps, FillRule::NonZero).cut(vec![art.clone()]), None, usize::MAX));
         assert!(!shown_on(&region(Rect::new(0.0, 560.0, 550.0, 600.0)).cut(vec![art]), None, usize::MAX));
+    }
+
+    /// Bars drawn twice cancel under the even-odd rule and cover nothing, which halving the rectangle
+    /// tells part by part. A small square beside them covers a part of it.
+    #[test]
+    fn a_complex_path_covers_a_rectangle_by_what_its_halves_show() {
+        let rule = FillRule::EvenOdd;
+        let page = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let bar = |i: u32| {
+            let at = f64::from(i) * 4.0;
+            let bars = [Rect::new(0.0, at, 60.0, at + 1.0), Rect::new(at, 0.0, at + 1.0, 60.0)];
+            [bars, bars].concat().into_iter().flat_map(|r| shapes::rectangle(r).subpaths)
+        };
+        let twice = PathData::new((0..15).flat_map(bar).collect());
+        assert!(overlaps_within(&twice, 600).is_none());
+        assert!(!covers_in_parts(twice.clone(), rule, page, (600, MAX_PARTS)));
+        // Too few parts to look at all of it: the path counts.
+        assert!(covers_in_parts(twice.clone(), rule, page, (600, 4)));
+        for at in [Point::new(62.0, 62.0), Point::new(2.0, 2.0)] {
+            let mut path = twice.clone();
+            path.subpaths.extend(shapes::rectangle(Rect::from_center_size(at, (1.0, 1.0))).subpaths);
+            assert!(covers_in_parts(path, rule, page, (600, MAX_PARTS)), "{at:?}");
+        }
+        // Halving leaves out none of the contours of a stack, which cancel. A second stack counts.
+        let stack = |x: f64| (0..20).flat_map(move |_| shapes::rectangle(Rect::new(x, 8.0, x + 16.0, 56.0)).subpaths);
+        assert!(overlaps_within(&PathData::new(stack(8.0).collect()), 600).is_none());
+        assert!(!covers_in_parts(PathData::new(stack(8.0).collect()), rule, page, (600, MAX_PARTS)));
+        assert!(covers_in_parts(PathData::new(stack(8.0).chain(stack(40.0)).collect()), rule, page, (600, MAX_PARTS)));
     }
 
     /// See-through gradient art too complex to divide becomes an image, and the flattening notes that a

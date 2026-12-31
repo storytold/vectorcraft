@@ -318,9 +318,10 @@ impl Session {
             link_stamps: Default::default(),
             newer_link_updates: Default::default(),
             link_scan: None,
+            link_comparison: None,
             link_update_asked: Default::default(),
             plate_scan: None,
-            plate_scan_requested: false,
+            link_checks_requested: false,
             preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
@@ -798,7 +799,8 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
-            let before = (cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty()).then(|| doc.clone());
+            let compared = cmd::tile_fit::has_fitted_tiles(doc) || cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty();
+            let before = compared.then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             let mut masks = ChangedMasks::default();
             for tree in text_trees_mut(doc) {
@@ -813,6 +815,8 @@ impl Session {
             }
             if let Some(before) = &before {
                 refit_graphs(before, doc);
+                // The graphs in tiles and symbols have their new size now.
+                cmd::tile_fit::follow_measuring(before, doc);
             }
         });
         if st.interaction.is_none() {
@@ -1467,6 +1471,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> (bool, Option<&'
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
+    cmd::tile_fit::follow_measuring(&before, d);
     (true, warning)
 }
 
@@ -1666,6 +1671,7 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
+    cmd::tile_fit::follow_measuring(&before, &mut d);
     Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
@@ -1727,11 +1733,18 @@ fn sample_repeaters(
 ) -> Result<Option<Arc<Document>>> {
     let mut sampled = doc.clone();
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
-    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
-    if Arc::ptr_eq(&sampled, doc) {
-        return Ok(None);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+        if Arc::ptr_eq(&sampled, doc) {
+            return Ok(None);
+        }
+        let settled = sampled.clone();
+        cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&settled, &mut sampled) {
+            break;
+        }
     }
-    cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }

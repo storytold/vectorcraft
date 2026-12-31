@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Touch Type",
             [],
             None,
-            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?, vScale?: % 1..10000 (outside it: an error), rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for the first character of a line and a right-to-left character); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
+            "{id, start: byte (a character of it), dx?: pt, dy?: pt, hScale?, vScale?: % 1..10000 (outside it: an error), rotation?: deg counter-clockwise (0: upright)} change one character (a ligature, one glyph for several characters, as a whole) as a Touch Type tool drag does, as one undo step: dx moves it along its line in reading order by changing the kerning of the character before it on the line and its own kerning, and the characters after it stay where they are (an error for the first logical character of a line or at a reading-direction boundary; supported in either reading direction; limited to what kerning from -1000 to 10000 can give); dy raises it (baseline shift, up from its line whatever its rotation, also for a character that takes no dx); dx and dy are document points; hScale (including the object transform), vScale and rotation set its scales and rotation as text.setRangeStyle does. The kerning of the two characters also keeps the character and the ones after it where they were along the line when the font kerned them with their neighbors; a change in the character's advance from scaling or rotation moves the ones after it by that amount. An error for a character of type on an open path that is not drawn because it falls before the path's start → {id, start, end} (the character's bytes)",
             has_doc,
             touch_type
         ),
@@ -438,7 +438,7 @@ pub(crate) fn type_paste(s: &Session, p: &Value, cmd: &str) -> Result<TypePaste>
         };
         (first, vectorcraft_text::thread::joins_later(later.iter().filter(stays).filter_map(text)))
     };
-    t.first_para_continues = first_continues;
+    t.set_first_para_continues(first_continues);
     let joined = edit::joined_paragraphs(&t, a, b, &copied.text(), continues);
     let clip = s.clipboard.for_type(&copied, &joined);
     Ok(TypePaste { id, range: a..b, clear, first_continues, continues, joined, copied, clip })
@@ -473,7 +473,7 @@ fn paste_type(s: &mut Session, p: &Value) -> Result<Value> {
             clear_text(d, &clear)?;
             let type_styles = TypeStyles::of(d);
             let t = text_mut(d, id).ok_or(EngineError::NoNode(id))?;
-            t.first_para_continues = first_continues;
+            t.set_first_para_continues(first_continues);
             let f = t.fragment_from_document_at(f, if a == b { a.saturating_sub(1) } else { a });
             let around = edit::ParagraphEdit::of(t, a, b);
             let caret = edit::paste_range(t, a, b, &f, continues);
@@ -542,11 +542,7 @@ fn start_list(s: &mut Session, p: &Value) -> Result<Value> {
         let i = t.paragraphs_in(start, start).start;
         t.edit_paras(Some(i..i + 1), |para| {
             para.list = Some(list);
-            // A paragraph with no left or first-line indent gets the hanging indent.
-            if para.left_indent == 0.0 && para.first_line_indent == 0.0 {
-                para.left_indent = vectorcraft_doc::text::LIST_HANGING_INDENT;
-                para.first_line_indent = -vectorcraft_doc::text::LIST_HANGING_INDENT;
-            }
+            para.add_list_indent();
         });
         refresh_bounds(t);
         Ok(())

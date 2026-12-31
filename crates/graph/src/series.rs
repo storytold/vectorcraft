@@ -3043,7 +3043,7 @@ pub fn capture_label_text(
 /// The character fill and stroke attributes a kind of graph label keeps when a recolor, Overprint Black, or a stroke or
 /// gradient edit aimed at the characters, changes them on its labels ([`capture_label_changes`]). Each entry copies one
 /// attribute from the first style to the second and returns whether they differed.
-const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 10] = [
+const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 12] = [
     |a, b| keep(&a.fill, &mut b.fill),
     |a, b| keep(&a.stroke, &mut b.stroke),
     |a, b| keep(&a.stroke_width, &mut b.stroke_width),
@@ -3054,10 +3054,12 @@ const RUN_PAINT: [fn(&CharStyle, &mut CharStyle) -> bool; 10] = [
     |a, b| keep(&a.stroke_align, &mut b.stroke_align),
     |a, b| keep(&a.overprint_fill, &mut b.overprint_fill),
     |a, b| keep(&a.overprint_stroke, &mut b.overprint_stroke),
+    |a, b| keep(&a.fill_opacity, &mut b.fill_opacity),
+    |a, b| keep(&a.stroke_opacity, &mut b.stroke_opacity),
 ];
 
-/// The [`RUN_PAINT`] entries of the fill: its paint and its overprint.
-const RUN_FILL: [usize; 2] = [0, 8];
+/// The [`RUN_PAINT`] entries of the fill: its paint, its overprint and its opacity.
+const RUN_FILL: [usize; 3] = [0, 8, 10];
 
 /// Copy `from` to `to`. Returns whether they differed.
 fn keep<T: Clone + PartialEq>(from: &T, to: &mut T) -> bool {

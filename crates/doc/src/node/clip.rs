@@ -584,7 +584,7 @@ impl Node {
                     n.appearance.effects = n.appearance.effects_on_art();
                 }
                 if fill {
-                    remove_visible_crop_marks(&mut n);
+                    leave_marks_to_strokes(&mut n, self);
                 } else if boxed || self.appearance.has_crop_marks() {
                     keep_measured_fills(&mut n, self);
                 }
@@ -634,12 +634,13 @@ impl Node {
     /// its visual bounds ([`crate::StrokeLayer::measure_for_marks`]), and its fills stay hidden when a
     /// fill or stroke has an effect of its own that changes its shape, or when a contour fill reaches past
     /// the object. A stroked object in perspective uses its visual box, and so does
-    /// type, including the reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
-    /// clipping path. With `boxed`, for the marks of a group around this object to go around, it is there
-    /// without visible Crop Marks too, and of an image or another object that clips by its frame or its
-    /// art, the visual box. `None` for a guide or symbol instance, which clip nothing, for another object
-    /// without visible Crop Marks, and for type without a box or where the shapes of the art are taken
-    /// ([`crate::marks::MarkedFramesLeftOut`]).
+    /// type, including the reach of its type path's paint. That of type that keeps the type its marks go
+    /// around ([`crate::NodeExtras::marks_around`]) is the box of the latter. With `as_art`, it is ordinary
+    /// art without the mark of a clipping path. With `boxed`, for the marks of a group around this object
+    /// to go around, it is there without visible Crop Marks too, and of an image or another object that
+    /// clips by its frame or its art, the visual box. `None` for a guide or symbol instance, which clip
+    /// nothing, for another object without visible Crop Marks, and for type without a box or where the
+    /// shapes of the art are taken ([`crate::marks::MarkedFramesLeftOut`]).
     fn clip_marks(&self, as_art: bool, boxed: bool) -> Option<Node> {
         let shape = matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let is_type = matches!(self.kind, NodeKind::Text(_));
@@ -658,10 +659,15 @@ impl Node {
             if is_type && crate::marks::MarkedFramesLeftOut::on() {
                 return None;
             }
-            if matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
-                n.extras_mut().marks_around = Some(std::sync::Arc::new(self.clone()));
+            // Type without its paint keeps the type that the marks go around.
+            let painted = self.extras().marks_around.clone().filter(|_| is_type);
+            let measured = painted.as_deref().unwrap_or(self);
+            if matches!(&measured.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
+                n.extras_mut().marks_around = Some(std::sync::Arc::new(measured.clone()));
+            } else if n.extras().marks_around.is_some() {
+                n.extras_mut().marks_around = None;
             }
-            let frame = shapes::rectangle(self.visual_bounds()?);
+            let frame = shapes::rectangle(measured.visual_bounds()?);
             n.kind = Node::path(self.id, frame, Appearance::default()).kind;
             n.appearance.items.clear();
             n.appearance.contents_index = None;
@@ -699,17 +705,14 @@ impl Node {
     /// This group of a clipping path's pieces, in which each group with a visible effect that changes its
     /// shape keeps a copy of itself with all its pieces ([`crate::NodeExtras::measured_as`]). The
     /// effect then has the same reference box for the region, the fills and the strokes of the pieces.
-    /// The copy leaves out guides and symbol instances because they clip nothing. Trap preserves the
-    /// member shapes. Other visible Pathfinder effects and compound shapes combine the pieces of each
-    /// part first, so those groups keep no copy. Returns `None` when every group that needs a copy
-    /// already has one or no group needs one.
+    /// The copy leaves out guides and symbol instances because they clip nothing. The copy of a group with
+    /// Pathfinder effects has them too: they combine its pieces before that effect runs. Compound shapes
+    /// keep no copy. Returns `None` when every group that needs a copy already has one or no group needs
+    /// one.
     pub fn with_whole_pieces(&self) -> Option<Node> {
         fn needs(n: &Node) -> bool {
             let effects = &n.appearance.effects;
-            n.extras().measured_as.is_none()
-                && effects.iter().any(|e| e.visible && reshapes_path(&e.id))
-                && !effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap")
-                && !n.is_compound_shape()
+            n.extras().measured_as.is_none() && effects.iter().any(|e| e.visible && reshapes_path(&e.id)) && !n.is_compound_shape()
         }
         fn holds(n: &Node) -> bool {
             matches!(&n.kind, NodeKind::Group { children, clip: false } if needs(n) || children.iter().any(|c| holds(c)))
@@ -996,6 +999,23 @@ fn is_marked_piece(n: &Node, hidden: bool) -> bool {
 /// Remove the object's visible Crop Marks.
 fn remove_visible_crop_marks(n: &mut Node) {
     n.appearance.effects.retain(|e| !e.visible || e.id != crate::marks::CROP_MARKS);
+}
+
+/// Remove the visible Crop Marks of `fills`, the fills of `source`, whose marks go with its strokes. The raster
+/// effects of both then run around the copies alike ([`crate::NodeExtras::copies_together`]). A stroke of no
+/// weight counts only when its effects draw without it.
+fn leave_marks_to_strokes(fills: &mut Node, source: &Node) {
+    use crate::appearance::AppearanceItem;
+    let look = &source.appearance;
+    let draws = |i: &AppearanceItem| {
+        let weightless = matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        ((i.visible() || i.measure_for_marks()) && !i.paint().is_none() && !weightless) || i.paints_without_input()
+    };
+    let reshaped = |i: &AppearanceItem| draws(i) && i.effects().iter().any(|e| e.visible && reshapes_path(&e.id));
+    if look.has_crop_marks() && look.items.iter().any(reshaped) {
+        fills.extras_mut().copies_together = true;
+    }
+    remove_visible_crop_marks(fills);
 }
 
 /// Group `n` with `kept` in place of its members; `None` without any.
@@ -1336,7 +1356,7 @@ fn pieces_of(n: &Node, pass: PiecePass, around: RowReaders) -> Option<Node> {
     };
     // The marks of the piece and those of a group around it go around its fill too.
     if fill && is_marked_piece(n, hidden) {
-        remove_visible_crop_marks(&mut piece);
+        leave_marks_to_strokes(&mut piece, n);
     } else if !fill && opposite_draws && (boxed || is_marked_piece(n, hidden)) {
         keep_measured_fills(&mut piece, n);
     }
