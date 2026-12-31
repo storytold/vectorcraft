@@ -427,7 +427,7 @@ impl VcGlyphs {
         self.ink = ink;
         if self.face.as_ref().is_some_and(|face| face.has_colour_glyphs()) {
             let mut revision = DefaultHasher::new();
-            (self.revision, ink.to_array(), super::color_key()).hash(&mut revision);
+            (self.revision, ink.to_array(), super::picture_key()).hash(&mut revision);
             // Face-only revisions are u32 IDs. Keep these in a separate range.
             self.revision = revision.finish() | (1 << 63);
         }
