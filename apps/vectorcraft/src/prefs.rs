@@ -1,11 +1,14 @@
 //! The preferences file: opened before the window, sampled while the app runs and saved on exit.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use craft::settings::store::CONFIG_FILE;
 use craft::settings::{
-    LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsStore, SharedSettings, Source,
+    DiskFiles, LegacyFile, LoadReport, Location, OpenOptions, ReadOnlyReason, SaveStatus, SectionError, SettingsError, SettingsFiles, SettingsStore,
+    SharedSettings, Source,
 };
 use craft::window::restore::{FILE_NAME as PLACEMENT_FILE, Store};
 use vectorcraft_ui_egui::{AppSettings, from_app, opening, parse_legacy, start_notices};
@@ -79,8 +82,8 @@ fn placement_store_in(dir: Option<PathBuf>, old: Option<PathBuf>) -> Store {
 
 /// The saved preferences, opened before the window (they hold its size and position). The folder is
 /// `profile.rs`'s; the old `ui.json` files are read once when there is no `config.toml` yet. A run
-/// without preferences keeps them in memory.
-pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
+/// without preferences keeps them in memory. The last value is the copy [`keep_original`] made.
+pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport, Option<PathBuf>) {
     let (location, legacy) = match prefs_dir::prefs_dir().filter(|_| prefs_enabled()) {
         Some(dir) => {
             let file = |dir: PathBuf| LegacyFile { paths: vec![dir.join(LEGACY_FILE)], parse: parse_legacy_slot };
@@ -90,7 +93,29 @@ pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
         None => (Location::Memory, Vec::new()),
     };
     let (store, report) = SettingsStore::open_with(OpenOptions::new(location).legacy(legacy));
-    (SharedSettings::new(store), report)
+    let original = keep_original(&report);
+    (SharedSettings::new(store), report, original)
+}
+
+/// Copies `config.toml` when the load replaced some of its settings by their defaults, and returns the copy. The next
+/// save writes the defaults into the file, and the save after that into its backup.
+fn keep_original(report: &LoadReport) -> Option<PathBuf> {
+    if report.source != Source::File || report.section_errors.is_empty() || report.read_only.is_some() {
+        return None;
+    }
+    let dir = report.dir.as_deref()?;
+    copy_original(dir).inspect_err(|e| log::warn!("the preferences file with unread settings could not be copied ({})", e.kind())).ok()
+}
+
+/// Copies the `config.toml` in `dir` to a new file beside it, which only its owner can read. The name is the one the
+/// settings store gives a damaged file.
+fn copy_original(dir: &Path) -> io::Result<PathBuf> {
+    let text = DiskFiles.read(&dir.join(CONFIG_FILE))?.ok_or(io::ErrorKind::NotFound)?;
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let mut names = std::iter::once(format!("config.broken-{seconds}.toml")).chain((1..1000).map(|n| format!("config.broken-{seconds}-{n}.toml")));
+    let path = names.find_map(|name| Some(dir.join(name)).filter(|path| !path.exists())).ok_or(io::ErrorKind::AlreadyExists)?;
+    DiskFiles.write(&path, &text)?;
+    Ok(path)
 }
 
 pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSettings>) {
@@ -107,23 +132,49 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
 const NONE_READ: &str = "The saved preferences could not be read, so the defaults are used";
 
 /// What to tell the user about saved settings the start replaced by their defaults. A store that does not write the
-/// file resets nothing in it, and [`Unsaved`] tells why.
-fn reset_notice(report: &LoadReport) -> Option<String> {
+/// file resets nothing in it, and [`Unsaved`] tells why. `original` is the copy of the file [`keep_original`] made.
+fn reset_notice(report: &LoadReport, original: Option<&Path>) -> Option<String> {
     if report.read_only.is_some() {
         return None;
     }
     if let Some(kept) = &report.broken_moved_to {
         return Some(format!("{NONE_READ}. The damaged file is kept as {}", file_name(kept)));
     }
-    let (files, _) = unread(report);
-    (!report.section_errors.is_empty()).then(|| {
-        match report.source {
-            Source::Defaults => NONE_READ,
-            Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used",
-            Source::File | Source::Legacy(_) => "Some saved preferences could not be read, so their defaults are used",
+    let (files, settings) = unread(report);
+    if report.section_errors.is_empty() {
+        return None;
+    }
+    Some(match report.source {
+        Source::Defaults => NONE_READ.to_string(),
+        Source::Legacy(_) if !files.is_empty() => "The saved preferences could not be read, so older ones are used".to_string(),
+        // The old file stays as it is.
+        Source::Legacy(_) => some_read(&setting_names(settings)),
+        Source::File => {
+            let some_read = some_read(&setting_names(settings));
+            match original {
+                Some(original) => format!("{some_read}. The original file is kept as {}", file_name(original)),
+                None => format!("{some_read}. {NOT_KEPT}"),
+            }
         }
-        .to_string()
     })
+}
+
+/// The start of the status message when some of the saved preferences could not be read. The settings follow.
+const SOME_READ: &str = "Some saved preferences could not be read, so their defaults are used";
+
+/// The end of that message when [`keep_original`] could not copy the file.
+const NOT_KEPT: &str = "The original file could not be copied, and the next changes replace it";
+
+/// The most settings a status message names.
+const NAMES_SHOWN: usize = 3;
+
+/// [`SOME_READ`] with the first [`NAMES_SHOWN`] of `names` and the number of the others. The log lists all of them.
+fn some_read(names: &BTreeSet<String>) -> String {
+    let shown = names.iter().take(NAMES_SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(NAMES_SHOWN) {
+        0 => format!("{SOME_READ}: {shown}"),
+        n => format!("{SOME_READ}: {shown} and {n} more"),
+    }
 }
 
 /// The errors of `report` about an old [`LEGACY_FILE`] that could not be imported at all, and the ones about single
@@ -134,8 +185,8 @@ fn unread(report: &LoadReport) -> (Vec<&SectionError>, Vec<&SectionError>) {
 }
 
 /// Shows what the start reset ([`reset_notice`]) before the notices the status bar shows now.
-pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport) {
-    if let Some(notice) = reset_notice(report) {
+pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport, original: Option<&Path>) {
+    if let Some(notice) = reset_notice(report, original) {
         app.status_first(notice);
     }
 }
@@ -152,7 +203,7 @@ pub(crate) fn load_problems(report: &LoadReport) -> String {
         problems.push(format!("an old {LEGACY_FILE} could not be read"));
     }
     if !settings.is_empty() {
-        problems.push(format!("defaults used for: {}", setting_names(settings)));
+        problems.push(format!("defaults used for: {}", all_names(settings)));
     }
     if let Some(why) = &report.read_only {
         let why = match why {
@@ -172,10 +223,14 @@ fn file_name(path: &Path) -> String {
 }
 
 /// The settings `errors` are about, each once, without their messages: those quote the saved value.
-fn setting_names<'a>(errors: impl IntoIterator<Item = &'a SectionError>) -> String {
+fn setting_names<'a>(errors: impl IntoIterator<Item = &'a SectionError>) -> BTreeSet<String> {
     let defaults = serde_json::to_value(AppSettings::default().ui).unwrap_or_default();
-    let names: BTreeSet<String> = errors.into_iter().map(|e| setting_name(&defaults, &e.section)).collect();
-    names.into_iter().collect::<Vec<_>>().join(", ")
+    errors.into_iter().map(|e| setting_name(&defaults, &e.section)).collect()
+}
+
+/// [`setting_names`] as one list.
+fn all_names<'a>(errors: impl IntoIterator<Item = &'a SectionError>) -> String {
+    setting_names(errors).into_iter().collect::<Vec<_>>().join(", ")
 }
 
 /// The part of the key path `section` that VectorCraft named: the field of the UI state, then the keys `defaults` (the
@@ -415,7 +470,7 @@ fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings
         merge_changes::<AppSettings>(&document(last)?, &sample_document, &mut merged);
         let (next, errors) = deserialize_sections::<AppSettings>(&merged);
         if !errors.is_empty() {
-            return Err(SettingsError::Serialize(format!("these settings cannot be read back: {}", setting_names(&errors))));
+            return Err(SettingsError::Serialize(format!("these settings cannot be read back: {}", all_names(&errors))));
         }
         next
     } else {
@@ -528,8 +583,70 @@ mod tests {
         let (_, report) = SettingsStore::<AppSettings>::open_at(dir.path());
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.ui.status = shown.into();
-        tell_reset(&mut app, &report);
+        let original = keep_original(&report);
+        tell_reset(&mut app, &report, original.as_deref());
         (dir, report, app.ui.status)
+    }
+
+    /// The copies of damaged or partly read settings files in `dir`.
+    fn kept_files(dir: &Path) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|path| file_name(path).starts_with("config.broken-")).collect()
+    }
+
+    /// A file with settings that could not be read is copied as it was, and the notice names the settings and the copy.
+    /// The copy is still there once two saves have replaced the file and its backup.
+    #[test]
+    fn a_file_with_unread_settings_is_kept_and_named_with_them() {
+        let config = "# mine\nschema_version = 1\n[ui]\nhelp_bar = \"Client\"\n";
+        let (dir, _, status) = start_with(config, "");
+        let kept = kept_files(dir.path());
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(status, format!("{SOME_READ}: ui.help_bar. The original file is kept as {}", file_name(&kept[0])));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&kept[0]).unwrap().permissions().mode() & 0o777, 0o600, "only the owner reads it");
+        }
+        let mut window = Window::open(dir.path());
+        for name in ["One", "Two"] {
+            window.set_sets(&[name]);
+            window.save();
+        }
+        for file in ["config.toml", "config.toml.bak"] {
+            assert!(!std::fs::read_to_string(dir.path().join(file)).unwrap().contains("Client"), "{file}");
+        }
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), config);
+    }
+
+    /// Two copies made in one second have two names, and neither replaces the other.
+    #[test]
+    fn a_second_copy_of_the_settings_replaces_no_earlier_one() {
+        let dir = temp();
+        for text in ["one", "two"] {
+            std::fs::write(dir.path().join("config.toml"), text).unwrap();
+            copy_original(dir.path()).unwrap();
+        }
+        let mut texts: Vec<String> = kept_files(dir.path()).iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
+        texts.sort();
+        assert_eq!(texts, ["one", "two"]);
+    }
+
+    /// The status bar names a few settings and counts the others.
+    #[test]
+    fn a_notice_names_the_first_settings_and_counts_the_others() {
+        let notice = |names: &[&str]| some_read(&names.iter().map(|name| name.to_string()).collect());
+        assert_eq!(notice(&["ui.a", "ui.b", "ui.c"]), format!("{SOME_READ}: ui.a, ui.b, ui.c"));
+        assert_eq!(notice(&["ui.a", "ui.b", "ui.c", "ui.d", "ui.e"]), format!("{SOME_READ}: ui.a, ui.b, ui.c and 2 more"));
+    }
+
+    /// The notice says so when the file with the unread settings could not be copied.
+    #[test]
+    fn a_failed_copy_of_the_settings_is_told() {
+        let (dir, report, _) = start_with("schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n", "");
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        assert_eq!(keep_original(&report), None);
+        assert_eq!(reset_notice(&report, None).unwrap(), format!("{SOME_READ}: ui.help_bar. {NOT_KEPT}"));
     }
 
     /// A saved value the start cannot read is told in the status bar, before the notices already there. The log names
@@ -538,12 +655,14 @@ mod tests {
     fn a_reset_setting_is_told_and_logged_without_file_names() {
         let config = "schema_version = 1\n[ui]\nhelp_bar = \"Client\"\n[ui.recent_keys]\n\"/Users/jane/Secret.ai\" = 7\n";
         let (_dir, report, status) = start_with(config, "Safe Mode");
-        assert!(status.starts_with("Some saved preferences could not be read"), "{status}");
+        assert!(status.starts_with(&format!("{SOME_READ}: ui.help_bar, ui.recent_keys. ")), "{status}");
         assert!(status.ends_with("Safe Mode"), "{status}");
+        assert!(!status.contains("Secret") && !status.contains("Client"), "{status}");
         assert_eq!(load_problems(&report), "defaults used for: ui.help_bar, ui.recent_keys");
-        let (_dir, report, status) = start_with("schema_version = 1\n[ui]\nhelp_bar = true\n", "Safe Mode");
+        let (dir, report, status) = start_with("schema_version = 1\n[ui]\nhelp_bar = true\n", "Safe Mode");
         assert!(!report.has_problems(), "{report:?}");
         assert_eq!(status, "Safe Mode", "a readable file has nothing to tell");
+        assert!(kept_files(dir.path()).is_empty(), "and is not copied");
     }
 
     /// A damaged file is told with the name it is kept under, and the log leaves out its folder.
@@ -559,9 +678,10 @@ mod tests {
     /// A file of a newer version keeps its values, so only the notice that changes are not saved applies.
     #[test]
     fn a_file_that_is_not_written_has_no_reset_notice() {
-        let (_dir, report, status) = start_with("schema_version = 999\n[ui]\nhelp_bar = \"new\"\n", "");
+        let (dir, report, status) = start_with("schema_version = 999\n[ui]\nhelp_bar = \"new\"\n", "");
         assert_eq!(report.section_errors.len(), 1);
         assert_eq!(status, "");
+        assert!(kept_files(dir.path()).is_empty(), "the file itself stays as it is");
         let log = load_problems(&report);
         assert!(log.starts_with("defaults used for: ui.help_bar; changes are not saved: "), "{log}");
     }
@@ -597,7 +717,8 @@ mod tests {
             }
             let legacy = files.map(|path| LegacyFile { paths: vec![path], parse: parse_legacy_slot }).into();
             let (_, report) = SettingsStore::<AppSettings>::open_with(OpenOptions::new(Location::Dir(dir.path().into())).legacy(legacy));
-            assert_eq!(reset_notice(&report).as_deref(), Some(notice));
+            assert_eq!(keep_original(&report), None, "the old file is not changed");
+            assert_eq!(reset_notice(&report, None).as_deref(), Some(notice));
             assert_eq!(load_problems(&report), "an old ui.json could not be read");
         }
     }

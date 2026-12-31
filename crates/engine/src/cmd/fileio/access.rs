@@ -902,13 +902,17 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
     let mut metadata = None;
-    let written = write_checked(path, own, |f| {
-        std::io::Write::write_all(f, bytes)?;
-        if own {
-            metadata = f.metadata().ok();
-        }
-        Ok(())
-    });
+    let written = write_checked(
+        path,
+        || own_unchanged(path, own),
+        |f| {
+            std::io::Write::write_all(f, bytes)?;
+            if own {
+                metadata = f.metadata().ok();
+            }
+            Ok(())
+        },
+    );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
         && let Some(metadata) = metadata
     {
@@ -998,13 +1002,15 @@ pub(crate) fn write_export_file(
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
 /// created: a file there by now is kept, and the write after that refusal replaces it, unless the
-/// caller asks about the file first ([`super::asking_if_taken`]). An own file is compared again
-/// just before the writer replaces it.
+/// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
+/// the writer replaces the file.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_checked(path: &str, own: bool, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    let before_replace = || {
-        if own { super::own_file::may_replace(path).map(drop).map_err(std::io::Error::other) } else { Ok(()) }
-    };
+fn write_checked(
+    path: &str,
+    replaceable: impl Fn() -> Result<()>,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before_replace = || replaceable().map_err(std::io::Error::other);
     if super::expects_new(path) {
         return create_checked(path, |f| fill(f).and_then(|()| before_replace())).map_err(|e| {
             if !vectorcraft_format::name_taken(&e) {
@@ -1050,16 +1056,26 @@ fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
     }
 }
 
-/// Preserves cancellation and changed-file errors. Other errors include the path and reason.
+/// An own file (`own`) is compared again with the version the document has
+/// ([`super::own_file::may_replace`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn own_unchanged(path: &str, own: bool) -> Result<()> {
+    if own { super::own_file::may_replace(path).map(drop) } else { Ok(()) }
+}
+
+/// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
+/// reason.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_error(path: &str, error: std::io::Error) -> EngineError {
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }
-    if matches!(error.get_ref().and_then(|e| e.downcast_ref::<EngineError>()), Some(EngineError::ChangedOnDisk)) {
-        return EngineError::ChangedOnDisk;
+    match error.get_ref().and_then(|e| e.downcast_ref::<EngineError>()) {
+        Some(EngineError::ChangedOnDisk) => EngineError::ChangedOnDisk,
+        // [`refuse_read_only`]'s message has the path.
+        Some(EngineError::ReadOnlyLocation(why)) => EngineError::ReadOnlyLocation(why.clone()),
+        _ => EngineError::Other(format!("{path}: {error}")),
     }
-    EngineError::Other(format!("{path}: {error}"))
 }
 
 /// [`write_file`] with what `fill` writes into the file (a save streamed into it).
@@ -1070,15 +1086,19 @@ pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write)
     let own = super::own_file::may_replace(path)?;
     let mut hash = <sha2::Sha256 as sha2::Digest>::new();
     let mut metadata = None;
-    let written = write_checked(path, own, |f| {
-        if own {
-            fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
-            metadata = f.metadata().ok();
-            Ok(())
-        } else {
-            fill(f)
-        }
-    });
+    let written = write_checked(
+        path,
+        || own_unchanged(path, own),
+        |f| {
+            if own {
+                fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
+                metadata = f.metadata().ok();
+                Ok(())
+            } else {
+                fill(f)
+            }
+        },
+    );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
         && let Some(metadata) = metadata
     {
@@ -1099,7 +1119,18 @@ pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::W
     write_save_file_noted(path, fill, &mut None)
 }
 
-/// Records the metadata of the file put in place, including when flushing its folder fails.
+/// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only. The atomic writers put a
+/// new file at the path, which the folder allows for a read-only file too.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_read_only(path: &str) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+        return Err(save_write_error(path, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+    Ok(())
+}
+
+/// Writes a save's file, unless a read-only file is at `path`. Records the metadata of the file put
+/// in place, including when flushing its folder fails.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_save_file_noted(
     path: &str,
@@ -1108,13 +1139,20 @@ pub(super) fn write_save_file_noted(
 ) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
+    // A name taken since it was picked keeps its own refusal ([`write_checked`]).
+    let writable = || if super::expects_new(path) { Ok(()) } else { refuse_read_only(path) };
+    writable()?;
     let own = super::own_file::may_replace(path)?;
     let mut staged = None;
-    let written = write_checked(path, own, |f| {
-        fill(f)?;
-        staged = f.metadata().ok();
-        Ok(())
-    });
+    let written = write_checked(
+        path,
+        || writable().and_then(|()| own_unchanged(path, own)),
+        |f| {
+            fill(f)?;
+            staged = f.metadata().ok();
+            Ok(())
+        },
+    );
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
         *metadata = staged.map(|w| metadata_of_written(w, path));
     }

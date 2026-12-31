@@ -152,9 +152,7 @@ pub(super) fn write_encoded(
                 let check = || super::access::may_write_file(p);
                 let checked = if linked { write_image_again(p, bytes, check) } else { check() };
                 checked?;
-                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
-                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
-                }
+                super::access::refuse_read_only(p)?;
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;

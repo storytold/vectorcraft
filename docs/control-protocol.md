@@ -1758,8 +1758,8 @@ hidden tab (whose frames the browser pauses) answers when it is shown again.
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns
-`READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
 An automation-root denial, an encoding failure, and an error retaining recovery copies do
 not use this code. Choose a writable destination and explicitly save there; automation never

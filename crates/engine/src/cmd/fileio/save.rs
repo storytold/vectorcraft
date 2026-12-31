@@ -1723,13 +1723,11 @@ impl SaveJob {
                 .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })?;
         }
         // An existing destination that is a read-only file is refused before any file is written too.
+        // The writer of a save refuses the only file of a save itself.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (_, (p, _)) in &writes {
-                if std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
-                    let refused = super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-                    return Err(if self.redact_paths { super::access::naming_in_error(refused, p) } else { refused });
-                }
+                super::access::refuse_read_only(p).map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
             }
         }
         for (n, &(i, (p, bytes))) in writes.iter().enumerate() {

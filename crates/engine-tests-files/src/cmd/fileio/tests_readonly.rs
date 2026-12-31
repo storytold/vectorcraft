@@ -28,6 +28,57 @@ fn readonly_error_is_typed_and_other_writers_keep_their_error() {
     }
 }
 
+/// A save of one file, streamed (native) or encoded first (SVG), leaves a read-only file as it is. The document can
+/// still be saved under another name.
+#[test]
+fn a_save_leaves_a_read_only_file_as_it_is() {
+    let dir = vectorcraft_testkit::TempDir::new("save-readonly-file");
+    for format in ["vectorcraft", "svg"] {
+        let path = dir.join(format!("Poster.{format}")).to_string_lossy().into_owned();
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
+        session.execute("file.saveAs", &json!({"path": path})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let saved = session.execute("file.save", &json!({}));
+        let dirty = session.doc().unwrap().is_dirty();
+        let elsewhere = dir.join(format!("Copy.{format}")).to_string_lossy().into_owned();
+        let saved_elsewhere = session.execute("file.saveAs", &json!({"path": elsewhere}));
+        std::fs::set_permissions(&path, original).unwrap();
+        let error = saved.unwrap_err();
+        assert!(matches!(&error, EngineError::ReadOnlyLocation(why) if why.starts_with(&path)), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{format}");
+        assert!(dirty, "{format}: the edit is not saved");
+        saved_elsewhere.unwrap();
+        assert_ne!(std::fs::read(&elsewhere).unwrap(), before, "{format}: the edit is in the other file");
+        assert_eq!(session.doc().unwrap().path.as_deref(), Some(elsewhere.as_str()));
+    }
+}
+
+/// A file made read-only while its save is being written is left as it is too.
+#[test]
+fn a_file_made_read_only_during_its_save_is_left_as_it_is() {
+    let dir = vectorcraft_testkit::TempDir::new("save-readonly-meanwhile");
+    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let result = write_save_file_with(&path, &mut |w| {
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly)?;
+        w.write_all(b"new")
+    });
+    std::fs::set_permissions(&path, original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(&error, EngineError::ReadOnlyLocation(why) if why.starts_with(&path)), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the unfinished file is removed");
+}
+
 #[test]
 fn readonly_sidecar_leaves_every_save_destination_unchanged() {
     let dir = vectorcraft_testkit::TempDir::new("save-readonly-sidecar");
