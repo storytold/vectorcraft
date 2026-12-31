@@ -68,20 +68,22 @@ fn keeps_art(note: &str) -> bool {
 }
 
 /// The box of `art`, a placed PDF's, that is fitted to `bounds`, the box the file measures of it: that
-/// of its paths. With `clipped`, objects that reach past the PDF's page come in clipped to it, and a
-/// clip measures as the page. The box is then that of the objects in those clips where that one is as
-/// large as `bounds` and that of the clips isn't, as a file can measure either.
-fn placed_box(art: &[Node], bounds: Rect, clipped: bool) -> Option<Rect> {
+/// of its paths. An object that reaches past the PDF's page comes in clipped to it, and its clip
+/// measures as the page. With `page`, the box of a page that clips some, the box is that of the objects
+/// in those clips where that one is as large as `bounds` and that of the clips isn't, as a file can
+/// measure either.
+fn placed_box(art: &[Node], bounds: Rect, page: Option<Rect>) -> Option<Rect> {
     let sized = |b: &Rect| {
         let same = |a: f64, b: f64| (a - b).abs() <= 0.01 + 0.001 * b;
         b.width() > 0.0 && b.height() > 0.0 && same(b.width(), bounds.width()) && same(b.height(), bounds.height())
     };
     let shown = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
-    if !clipped || shown.as_ref().is_some_and(sized) {
-        return shown;
-    }
-    let inside = |n: &Node| match &n.kind {
-        NodeKind::Group { children, clip: true } if children.len() == 2 => children.last().and_then(|c| c.geometric_bounds()),
+    let Some(page) = page.filter(|_| !shown.as_ref().is_some_and(sized)) else { return shown };
+    // A clip of the art's own measures as the file measures it.
+    let clips_as_page =
+        |clip: &Node| clip.geometric_bounds().is_some_and(|b| page.inflate(0.01, 0.01).contains_rect(b) && b.inflate(0.01, 0.01).contains_rect(page));
+    let inside = |n: &Node| match (&n.kind, n.children().map(Vec::as_slice)) {
+        (NodeKind::Group { clip: true, .. }, Some([clip, object])) if clips_as_page(clip) => object.geometric_bounds(),
         _ => n.geometric_bounds(),
     };
     art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, inside(n))).filter(sized).or(shown)
@@ -477,7 +479,7 @@ impl<'a> Reader<'a> {
         }
         let mut art: Vec<Node> = shown.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
         let clipped = read.warnings.iter().any(|w| w == vectorcraft_pdf::PAST_PAGE_NOTE);
-        let bbox = placed_box(&art, bounds, clipped);
+        let bbox = placed_box(&art, bounds, shown.artboards.first().filter(|_| clipped).map(|a| a.rect));
         // Nothing is drawn.
         let Some(bbox) = bbox.filter(|b| b.width() > 0.0 || b.height() > 0.0) else {
             self.left_out_of_symbol();

@@ -16260,9 +16260,10 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
 /// Non-native art that reaches past its PDF's page is drawn at its size, clipped to the page, whether
 /// `/Bounds` measures the art or the page. A 10 × 6 point rectangle starts 5 points left of a 10-point
 /// page: its box is at 5..15 across and 63..69 down in the document, and the page's at 10..20 and 60..70.
+/// Larger art in a clip of its own on the page counts as its clip does.
 #[test]
 fn non_native_art_past_its_page_is_drawn_at_its_size() {
-    let data = ascii85_comment_lines(&tiny_pdf(10.0, "1 0 0 rg -5 1 10 6 re f"));
+    let data = ascii85_comment_lines(&tiny_pdf(10.0, "1 0 0 rg -5 1 10 6 re f q 1 2 m 4 2 l 2 5 l h W n 0 0 1 rg 0 0 9 9 re f Q"));
     for bounds in ["-5 1 5 7", "0 0 10 10"] {
         let foreign = format!(
             "/ForeignObject :\n1 /Version ,\n1 0 0 -1 0 50  /RTransform ,\n10 20  /Origin ,\n{bounds}  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
