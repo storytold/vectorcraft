@@ -111,6 +111,9 @@ fn a_bitmap_past_the_caps_or_without_a_header_is_no_image() {
             assert_eq!(db.add_font(colour_bitmap_font_with(sbix, png).unwrap()), 1);
             let l = layout(&db, &TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style(sbix)));
             assert_eq!(l.glyphs[0].image.is_some(), what == "good", "{what} (sbix {sbix})");
+            let face = db.face(colour_bitmap_family(sbix), "Regular").unwrap();
+            assert_eq!(face.is_colour_glyph(face.glyph_for(COLOUR_CHAR)), what == "good", "{what} (sbix {sbix}): what the tables say");
+            assert!(!face.is_colour_glyph(face.glyph_for('F')), "a glyph without a bitmap (sbix {sbix})");
         }
     }
 }

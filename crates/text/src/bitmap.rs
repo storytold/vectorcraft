@@ -5,7 +5,7 @@
 
 use kurbo::{Affine, Rect};
 use skrifa::GlyphId;
-use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapStrikes, Origin};
+use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, BitmapStrikes, Origin};
 use skrifa::instance::Size;
 use vectorcraft_doc::ImageBlob;
 
@@ -48,22 +48,42 @@ fn strikes<'a>(font: &skrifa::FontRef<'a>) -> Option<BitmapStrikes<'a>> {
         .find(|strikes| !strikes.is_empty())
 }
 
-/// Glyph `gid`'s image in its largest strike, if it is a PNG.
-pub(crate) fn glyph_image(font: &skrifa::FontRef<'_>, upem: f64, gid: u32) -> Option<GlyphImage> {
+/// A glyph's PNG in the largest strike of its font, checked against the limits above.
+struct StrikePng<'a> {
+    glyph: BitmapGlyph<'a>,
+    png: &'a [u8],
+    width: u32,
+    height: u32,
+    /// From an `sbix` table, not `CBDT`.
+    sbix: bool,
+}
+
+/// Glyph `gid`'s PNG in its largest strike, neither copied nor decoded.
+fn strike_png<'a>(font: &skrifa::FontRef<'a>, gid: u32) -> Option<StrikePng<'a>> {
     let strikes = strikes(font)?;
     let sbix = strikes.format() == Some(BitmapFormat::Sbix);
-    let g = strikes.glyph_for_size(Size::unscaled(), GlyphId::new(gid))?;
-    let BitmapData::Png(png) = g.data else { return None };
+    let glyph = strikes.glyph_for_size(Size::unscaled(), GlyphId::new(gid))?;
+    let BitmapData::Png(png) = glyph.data else { return None };
     // The size the PNG decodes to is its header's (`CBDT`'s own metrics may say otherwise).
-    let (w, h) = png_size(png)?;
+    let (width, height) = png_size(png)?;
+    let sized = |ppem: f32| ppem >= 1.0 && ppem.is_finite();
+    let fits = png.len() <= MAX_PNG_BYTES && width <= MAX_SIDE && height <= MAX_SIDE && sized(glyph.ppem_x) && sized(glyph.ppem_y);
+    fits.then_some(StrikePng { glyph, png, width, height, sbix })
+}
+
+/// Does glyph `gid` have an image in its largest strike? It looks at the image's header only, so
+/// [`glyph_image`] can still give none, for one with compressed metadata.
+pub(crate) fn has_image(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
+    strike_png(font, gid).is_some()
+}
+
+/// Glyph `gid`'s image in its largest strike, if it is a PNG.
+pub(crate) fn glyph_image(font: &skrifa::FontRef<'_>, upem: f64, gid: u32) -> Option<GlyphImage> {
+    let StrikePng { glyph: g, png, width: w, height: h, sbix } = strike_png(font, gid)?;
     if has_compressed_metadata(png) {
         return None;
     }
-    let (ppem_x, ppem_y) = (f64::from(g.ppem_x), f64::from(g.ppem_y));
-    if png.len() > MAX_PNG_BYTES || w > MAX_SIDE || h > MAX_SIDE || !(ppem_x >= 1.0 && ppem_y >= 1.0 && ppem_x.is_finite() && ppem_y.is_finite()) {
-        return None;
-    }
-    let (sx, sy) = (upem / ppem_x, upem / ppem_y);
+    let (sx, sy) = (upem / f64::from(g.ppem_x), upem / f64::from(g.ppem_y));
     // The image's top left in font units (y up): the outer bearings in font units, the inner ones
     // in pixels, from the bottom left corner for `sbix`.
     let left = f64::from(g.bearing_x) + f64::from(g.inner_bearing_x) * sx;

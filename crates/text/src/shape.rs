@@ -2896,17 +2896,13 @@ pub(crate) fn painted_box(db: &FontDb, g: &SGlyph) -> Option<kurbo::Rect> {
     if g.inline.is_some() || g.is_soft_hyphen() || g.ch.is_control() || g.ch == '\u{2028}' || crate::justify::is_format_control(g.ch) {
         return None;
     }
-    let image_box = |image: &crate::GlyphImage| image.xf.transform_rect_bbox(image.rect());
-    let b = match db.glyph_colour(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK.into(), None) {
+    let b = match db.colour_content(&g.face, g.gid, vectorcraft_doc::color::Color::BLACK) {
         Some(crate::colr::ColourContent::Art(art)) => art.geometric_bounds(),
-        Some(crate::colr::ColourContent::Image(image)) => Some(image_box(&image)),
-        None => match db.glyph_image(&g.face, g.gid) {
-            Some(image) => Some(image_box(&image)),
-            None => {
-                let outline = db.outline(&g.face, g.gid);
-                (!outline.elements().is_empty()).then(|| outline.bounding_box())
-            }
-        },
+        Some(crate::colr::ColourContent::Image(image)) => Some(image.xf.transform_rect_bbox(image.rect())),
+        None => {
+            let outline = db.outline(&g.face, g.gid);
+            (!outline.elements().is_empty()).then(|| outline.bounding_box())
+        }
     };
     b.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) && (b.width() > 0.0 || b.height() > 0.0))
 }

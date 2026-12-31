@@ -569,9 +569,7 @@ impl Ctx<'_> {
     fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
         let st = self.style_at(g.byte);
         let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
-        self.db
-            .glyph_colour(&g.face, g.gid, foreground, stroke_color(st))
-            .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
+        self.db.drawn_colour(&g.face, g.gid, foreground, stroke_color(st))
     }
 
     fn emit(&mut self, g: &SGlyph, pre: Affine, origin: Point, angle: f64, advance: f64, line: usize) {

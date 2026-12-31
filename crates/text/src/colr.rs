@@ -41,10 +41,10 @@ const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
 
 /// A colour glyph as VectorCraft draws it.
 #[derive(Clone)]
-pub(crate) enum ColourContent {
+pub enum ColourContent {
     /// Its layers as document nodes in font units (y down): a group.
     Art(Arc<Node>),
-    /// Its picture, for paints VectorCraft has no form for.
+    /// Its picture: a colour bitmap, or paints VectorCraft has no form for.
     Image(Arc<GlyphImage>),
 }
 

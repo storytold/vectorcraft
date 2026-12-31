@@ -410,6 +410,22 @@ impl FontFace {
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
     }
+    /// Does the face have glyphs with colours of their own: colour bitmaps, COLR layers or SVG
+    /// documents?
+    pub fn has_colour_glyphs(&self) -> bool {
+        self.colour_bitmaps || self.colour_layers || self.svg_glyphs
+    }
+    /// Does glyph `gid` have a colour bitmap, COLR layers or an SVG document? Read from the face's
+    /// tables without drawing the glyph, so [`FontDb::colour_content`] can still give none, for a
+    /// bitmap, layers or a document that do not read.
+    pub fn is_colour_glyph(&self, gid: u32) -> bool {
+        self.has_colour_glyphs()
+            && self.skrifa().is_some_and(|f| {
+                self.colour_layers && crate::colr::has_colour_glyph(&f, gid)
+                    || self.svg_glyphs && crate::svg_glyph::has_document(&f, gid)
+                    || self.colour_bitmaps && crate::bitmap::has_image(&f, gid)
+            })
+    }
     /// The face's nominal map from Unicode characters to glyphs: from a Unicode or symbol table, or
     /// from the Mac Roman table of a font with neither. Empty for a font with no table it reads,
     /// `None` when the font cannot be read. Reading it does not unpack a packed font.
