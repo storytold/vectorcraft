@@ -60,7 +60,9 @@ fn releasable(version: &str) -> Result<(), String> {
     if !version::is_dev(version) {
         return Ok(());
     }
-    Err(format!("{version} is the version of main between releases: run `cargo xtask version set` with the version to release (docs/releasing.md)"))
+    Err(format!(
+        "{version} is the version of main between releases: run `cargo xtask version set release` on the release branch, which takes the -dev off (docs/releasing.md)"
+    ))
 }
 
 /// Fails unless the list is ready for `version`.
@@ -150,8 +152,8 @@ fn pull_numbers(text: &str) -> Option<Vec<u64>> {
     text.trim().trim_end_matches('.').split(", ").map(|number| number.strip_prefix('#')?.parse().ok()).collect()
 }
 
-/// Says that the list is for another release than the one of `version`. Between releases, `main` has the version after the
-/// next release, so its list can be for an earlier one.
+/// Says that the list is for another release than the one of `version`. Between releases, `main` has the version of the
+/// next release with `-dev`, and its list can still be for an earlier one.
 fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
     let [major, minor, _] = version::numbers(version)?;
     let [list_major, list_minor, _] = version::numbers(&format!("{}.0", list.release))?;
@@ -336,7 +338,7 @@ const DRAWING: &[Feature] = &[
         }
         for args in [&[][..], &["--version", "0.29.0-dev"]] {
             let error = run(dir.path(), args).unwrap_err();
-            assert!(error.contains("between releases"), "{args:?}: {error}");
+            assert!(error.contains("`cargo xtask version set release`"), "{args:?}: {error}");
         }
         assert_eq!(run(dir.path(), &["--version", "0.28.0-rc.1"]), Ok(()));
         assert!(run(dir.path(), &["--version", "0.29.0-rc.1"]).unwrap_err().contains("set RELEASE to \"0.29\""));

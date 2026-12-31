@@ -140,6 +140,16 @@ commands:
   web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
                   interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
                   hook; a no-op without CRAFT_FONTS_DIR)
+  version [set X.Y.Z[-pre] | set release]
+                  print the workspace version, or write it to Cargo.toml and Cargo.lock; `set
+                  release` takes the -dev off the version, and fails when there is none
+  version next <file>
+                  print the version main has after the newest release: the next minor version with
+                  -dev. <file> has the tag of one published release a line
+  version set next <file>
+                  set that version, unless the workspace has it or a higher one
+  version check <file>
+                  fail unless the version is higher than the newest release in <file>
   whats-new [--dry-run | --version X.Y.Z[-pre]]
                   fail when the entries of What's New are not for the release of the workspace
                   version, or of --version, when there are none, when one has no picture, or for a

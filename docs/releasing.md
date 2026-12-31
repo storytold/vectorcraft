@@ -10,11 +10,44 @@ publishes it.
 User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
 (`vectorcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.vectorcraft`).
 
+## The version of `main`
+
+`main` has the version of the next release with `-dev`: `0.4.0-dev` after 0.3.0 or 0.3.2 is published.
+`cargo xtask version` prints it. It lives in exactly one place, `[workspace.package] version` in the
+root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there.
+
+When a release that is not a pre-release is published, the Release workflow's *Raise the version of
+main* job opens a pull request that sets the next version. The nightly run on `main` does the same when
+`main` is still behind. A patch release of an older version leaves `main` as it is.
+
+- There is one such pull request, from the branch `version/next`. The job updates it when a newer
+  version is due, when `Cargo.lock` changed on `main`, or when it conflicts with `main`, and replaces
+  what is on that branch.
+- A pull request that a workflow opens does not start CI. Close it and open it again to start CI.
+- When GitHub does not let the job open the pull request, the job's summary has a warning with the
+  command to run by hand, and the run does not fail. Workflows can open pull requests only where
+  *Settings › Actions › General › Allow GitHub Actions to create and approve pull requests* is on.
+
+To set the version by hand, write the tags of the published releases to a file and run `set next`:
+
+```sh
+mkdir -p target
+gh release list --repo storytold/vectorcraft --limit 1000 --exclude-drafts --exclude-pre-releases \
+  --json tagName --jq '.[].tagName' > target/releases
+cargo xtask version next target/releases       # prints the next version
+cargo xtask version set next target/releases   # sets it, unless main has it or a higher one
+```
+
+The nightly run also warns in the summary of the *What's New entries* job while the version of `main`
+is not higher than the newest release (`cargo xtask version check target/releases`).
+
 ## Cutting a release
 
+The examples are for a `main` at `0.4.0-dev`.
+
 1. **Update What's New** on `main`, for a new major or minor version. In
-   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the release (`0.4` for 0.4.0 and its
-   release candidates), remove the last release's entries and their pictures in `assets/whats-new/`,
+   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the major and minor number of `main`
+   (`0.4` for 0.4.0 and its release candidates), remove the last release's entries and their pictures in `assets/whats-new/`,
    and add the main new features. The comment at the top of the file says what an entry needs. A
    patch release keeps the list. Then run the check:
 
@@ -29,35 +62,29 @@ User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
    that no entry names in its `// Pull requests:` comment. A `-dev` version stops the workflow on the
    `release` branch. On `main`, the list can be for a release before the `-dev` version;
    `cargo xtask whats-new --dry-run` checks it that way.
-2. **Merge `main` into `release`** and set the version there, before you push. It lives in exactly one
-   place, `[workspace.package] version` in the root `Cargo.toml`; every crate inherits it and the
-   packaging scripts read it from there:
+2. **Merge `main` into `release`** and take the `-dev` off the version there, before you push. When the
+   merge conflicts in the version, keep the one of `main`:
 
    ```sh
-   cargo xtask version                 # prints the current version, e.g. 0.5.0-dev
-   cargo xtask version set 0.4.0       # or 0.4.0-rc.1; updates Cargo.toml and Cargo.lock
+   cargo xtask version set release     # 0.4.0-dev becomes 0.4.0, in Cargo.toml and Cargo.lock
    ```
 
-   `version set` prints a reminder when What's New is for another release. Commit the change
-   (`Cargo.toml` + `Cargo.lock`) as a `Release: VectorCraft v0.4.0` commit whose message says what
-   changed for users, and push. The workflow starts by itself.
-3. **Raise the version of `main`**, once the release has its own branch, to the version after that
-   release with `-dev`. While 0.4.0 is being finished, `main` is at `0.5.0-dev`:
-
-   ```sh
-   cargo xtask version set 0.5.0-dev
-   ```
-
-   Do not merge the release's version back into `main`. The nightly dry run compares the version of
-   `main` with the newest published release that is not a pre-release, and warns in the job's summary
-   when it is not higher (`cargo xtask version check <file>`, with one release tag a line in the file).
-4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
+   The command fails when the version has no `-dev`. For a release candidate or a patch release, name
+   the version instead: `cargo xtask version set 0.4.0-rc.1`. After a release candidate, the `release`
+   branch keeps the candidate's version in the merge, so name the version of the release too:
+   `cargo xtask version set 0.4.0`. `version set` prints a reminder when
+   What's New is for another release. Commit the change (`Cargo.toml` + `Cargo.lock`) as a
+   `Release: VectorCraft v0.4.0` commit whose message says what changed for users, and push. The
+   workflow starts by itself. Do not merge the release's version back into `main`.
+3. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
    Releases page has a draft `VectorCraft v0.4.0`, targeting the pushed commit, with every
    artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
-5. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
+4. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
    means a signing secret was missing and that artifact is unsigned.
-6. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
+5. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
    pre-release suffix (`-rc.1`) is marked as a pre-release.
+6. **Merge the pull request** that raises `main` to the next version. The Release workflow opens it
+   after a release that is not a pre-release is published.
 
 Pushing to `release` again before you publish rebuilds the same draft and replaces its assets.
 Once the draft is published, the workflow refuses to touch that version again: bump it first.

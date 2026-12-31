@@ -1,5 +1,6 @@
 //! `cargo xtask version [set X.Y.Z[-pre]]`: the workspace version, the single source of truth.
-//! `cargo xtask version check <file>` compares it with the release tags in the file.
+//! `cargo xtask version set release` takes the `-dev` off for a release. `version next <file>`, `version set next <file>`
+//! and `version check <file>` compare the version with the release tags in the file.
 //!
 //! The version lives in `[workspace.package] version` in the root `Cargo.toml`; every crate
 //! inherits it with `version.workspace = true`, and the packaging scripts read it from here.
@@ -81,45 +82,71 @@ fn find_line(manifest: &str) -> Result<(usize, &str), String> {
     Err("no `version = \"…\"` in [workspace.package] of the root Cargo.toml".into())
 }
 
-/// Runs `version` with `args`: prints the workspace version of `root`, sets it, or with `check <file>` fails unless it is
-/// higher than every release tag in the file.
+const USAGE: &str = "usage: cargo xtask version [set X.Y.Z[-pre] | set release]
+       cargo xtask version next <release tags file>
+       cargo xtask version set next <release tags file>
+       cargo xtask version check <release tags file>";
+
+/// Runs `version` with `args` on the workspace in `root`:
+///
+/// - none prints the version, and `set X.Y.Z[-pre]` sets it;
+/// - `set release` takes the `-dev` off, and fails when there is none;
+/// - `next <file>` prints the version `main` has after the newest release tag in the file, and `set next <file>` sets it
+///   unless the version is already that high;
+/// - `check <file>` fails unless the version is higher than every release tag in the file.
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let path = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let tags = |file: &str| std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"));
     match args {
-        [] => {
-            println!("{}", read(&text)?);
-            Ok(())
-        }
-        ["set", new] => {
-            let old = read(&text)?;
-            let updated = replace(&text, new)?;
-            // Write atomically: a half-written root manifest breaks every build in the workspace.
-            let tmp = root.join("target").join("Cargo.toml.xtask-version");
-            std::fs::create_dir_all(root.join("target")).map_err(|e| format!("create target/: {e}"))?;
-            std::fs::write(&tmp, updated).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-            // Refresh the workspace members' entries in Cargo.lock (no dependency upgrades).
-            let mut c = crate::cargo();
-            c.args(["update", "--workspace", "--offline"]);
-            if crate::run(c, "cargo update --workspace --offline").is_err() {
-                let mut c = crate::cargo();
-                c.args(["update", "--workspace"]);
-                crate::run(c, "cargo update --workspace")?;
+        [] => println!("{}", read(&text)?),
+        ["next", file] => println!("{}", next(newest_release(&tags(file)?)?)),
+        ["check", file] => println!("{}", above_releases(&read(&text)?, &tags(file)?)?),
+        ["set", "release"] => set(root, &text, &without_dev(&read(&text)?)?)?,
+        ["set", "next", file] => {
+            let version = read(&text)?;
+            match raised(&version, &tags(file)?)? {
+                Some(next) => set(root, &text, &next)?,
+                None => println!("version: {version} stays, it is not lower than the version after the newest release"),
             }
-            println!("version: {old} -> {new}");
-            if let Some(reminder) = crate::whats_new::reminder(root, new) {
-                println!("{reminder}");
-            }
-            Ok(())
         }
-        ["check", file] => {
-            let tags = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
-            println!("{}", above_releases(&read(&text)?, &tags)?);
-            Ok(())
-        }
-        _ => Err("usage: cargo xtask version [set X.Y.Z[-pre]]\n       cargo xtask version check <release tags file>".into()),
+        ["set", new] if *new != "next" => set(root, &text, new)?,
+        _ => return Err(USAGE.into()),
     }
+    Ok(())
+}
+
+/// Writes the version `new` to the manifest of `root`, whose text is `manifest`, and to its lock file.
+fn set(root: &Path, manifest: &str, new: &str) -> Result<(), String> {
+    let path = root.join("Cargo.toml");
+    let old = read(manifest)?;
+    let updated = replace(manifest, new)?;
+    // Write atomically: a half-written root manifest breaks every build in the workspace.
+    let tmp = root.join("target").join("Cargo.toml.xtask-version");
+    std::fs::create_dir_all(root.join("target")).map_err(|e| format!("create target/: {e}"))?;
+    let write = |text: &str| {
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))
+    };
+    write(&updated)?;
+    // Refresh the workspace members' entries in Cargo.lock (no dependency upgrades).
+    let update = |args: &[&str]| {
+        let mut c = crate::cargo();
+        c.current_dir(root).args(args);
+        crate::run(c, &format!("cargo {}", args.join(" ")))
+    };
+    if update(&["update", "--workspace", "--offline"]).is_err()
+        && let Err(error) = update(&["update", "--workspace"])
+    {
+        // The old version goes back, so that the manifest and the lock file agree and the command can run again.
+        write(manifest)?;
+        return Err(error);
+    }
+    println!("version: {old} -> {new}");
+    if let Some(reminder) = crate::whats_new::reminder(root, new) {
+        println!("{reminder}");
+    }
+    Ok(())
 }
 
 /// The numbers of the version `v`, without its pre-release tag.
@@ -130,24 +157,49 @@ pub fn numbers(v: &str) -> Result<[u64; 3], String> {
     numbers.try_into().map_err(|_| format!("`{v}` does not have three numbers"))
 }
 
-/// Whether `v` is a version `main` has between releases, like `0.29.0-dev`.
+/// Whether `v` is a version `main` has between releases, like `0.28.0-dev`.
 pub fn is_dev(v: &str) -> bool {
     v.split_once('-').is_some_and(|(_, pre)| pre == "dev" || pre.starts_with("dev."))
 }
 
-/// Says that `version` is higher than every release of `tags`, or fails. `tags` has the tag of one published release a
-/// line, without the releases GitHub marks as pre-releases. A release candidate made the latest release keeps its tag,
-/// `v1.2.3-rc.1`, and counts as 1.2.3; other tags are left out.
-fn above_releases(version: &str, tags: &str) -> Result<String, String> {
+/// The release that the `-dev` version `v` comes before.
+fn without_dev(v: &str) -> Result<String, String> {
+    match v.split_once('-') {
+        Some((release, _)) if is_dev(v) => Ok(release.into()),
+        _ => Err(format!("the version is {v}, which has no -dev to take off")),
+    }
+}
+
+/// The numbers of the newest release of `tags`, which has the tag of one published release a line, without the releases
+/// GitHub marks as pre-releases. A release candidate made the latest release keeps its tag, `v1.2.3-rc.1`, and counts as
+/// 1.2.3; other tags are left out.
+fn newest_release(tags: &str) -> Result<[u64; 3], String> {
     let newest = tags.lines().filter_map(|tag| numbers(tag.trim().strip_prefix('v')?).ok()).max();
-    let [major, minor, patch] = newest.ok_or("no release tag like v1.2.3 to compare the version with")?;
+    newest.ok_or_else(|| "no release tag like v1.2.3 to compare the version with".into())
+}
+
+/// The version of `main` after the release with the numbers `release`: the minor version after it, with `-dev`.
+fn next([major, minor, _]: [u64; 3]) -> String {
+    format!("{major}.{}.0-dev", minor.saturating_add(1))
+}
+
+/// The version after the newest release of `tags`, or `None` when `version` has its numbers or higher ones.
+fn raised(version: &str, tags: &str) -> Result<Option<String>, String> {
+    let next = next(newest_release(tags)?);
+    Ok((numbers(version)? < numbers(&next)?).then_some(next))
+}
+
+/// Says that `version` is higher than every release of `tags`, or fails and names the version after the newest one.
+fn above_releases(version: &str, tags: &str) -> Result<String, String> {
+    let release = newest_release(tags)?;
+    let [major, minor, patch] = release;
     // A pre-release comes before the release with its numbers, so only higher numbers are above it.
-    if numbers(version)? > [major, minor, patch] {
+    if numbers(version)? > release {
         return Ok(format!("version: {version} is higher than the newest release, {major}.{minor}.{patch}"));
     }
     Err(format!(
-        "the version is {version}, which is not higher than the newest release, {major}.{minor}.{patch}: run `cargo xtask version set {major}.{}.0-dev` on main (docs/releasing.md)",
-        minor.saturating_add(1)
+        "the version is {version}, which is not higher than the newest release, {major}.{minor}.{patch}: run `cargo xtask version set {}` on main (docs/releasing.md)",
+        next(release)
     ))
 }
 
@@ -229,9 +281,83 @@ mod tests {
     }
 
     #[test]
+    fn the_next_version_is_the_minor_version_after_the_newest_release() {
+        for (tags, version) in [
+            ("v0.27.0\n", "0.28.0-dev"),
+            ("v0.27.0\nv0.27.3\n", "0.28.0-dev"),
+            // A patch release of an older line, published last.
+            ("v0.26.4\nv0.27.0\nv0.26.3\n", "0.28.0-dev"),
+            ("v0.9.0\nv0.10.0\n", "0.11.0-dev"),
+            ("v0.27.0\nv1.0.0\n", "1.1.0-dev"),
+            ("v0.27.0\nnightly\n", "0.28.0-dev"),
+        ] {
+            assert_eq!(newest_release(tags).map(next).as_deref(), Ok(version), "{tags}");
+        }
+    }
+
+    #[test]
+    fn the_version_is_raised_and_never_lowered() {
+        for version in ["0.25.3", "0.27.0", "0.27.0-dev", "0.27.4-dev"] {
+            assert_eq!(raised(version, TAGS), Ok(Some("0.28.0-dev".into())), "{version}");
+        }
+        for version in ["0.28.0-dev", "0.28.0-rc.1", "0.28.0", "0.28.1-dev", "0.29.0-dev", "1.0.0"] {
+            assert_eq!(raised(version, TAGS), Ok(None), "{version}");
+        }
+    }
+
+    #[test]
+    fn only_a_dev_version_becomes_a_release() {
+        assert_eq!(without_dev("0.28.0-dev").as_deref(), Ok("0.28.0"));
+        assert_eq!(without_dev("0.28.1-dev.2").as_deref(), Ok("0.28.1"));
+        for version in ["0.28.0", "0.28.0-rc.1", "0.28.0-device"] {
+            assert!(without_dev(version).unwrap_err().contains(&format!("the version is {version},")), "{version}");
+        }
+    }
+
+    #[test]
+    fn set_next_and_set_release_write_the_manifest_and_the_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |file: &str| dir.path().join(file);
+        let manifest = "[workspace]\nmembers = [\"a\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.27.0\"\n";
+        std::fs::write(path("Cargo.toml"), manifest).unwrap();
+        std::fs::create_dir_all(path("a/src")).unwrap();
+        std::fs::write(path("a/Cargo.toml"), "[package]\nname = \"a\"\nversion.workspace = true\nedition = \"2024\"\n").unwrap();
+        std::fs::write(path("a/src/lib.rs"), "").unwrap();
+        std::fs::write(path("tags"), TAGS).unwrap();
+        let tags = path("tags");
+        let next = ["set", "next", tags.to_str().unwrap()];
+        let has = |version: &str| {
+            assert_eq!(std::fs::read_to_string(path("Cargo.toml")).unwrap(), manifest.replace("0.27.0", version));
+            let lock = std::fs::read_to_string(path("Cargo.lock")).unwrap();
+            assert!(lock.contains(&format!("name = \"a\"\nversion = \"{version}\"\n")), "{lock}");
+        };
+
+        assert!(run(dir.path(), &["set", "release"]).unwrap_err().contains("has no -dev"));
+        assert_eq!(run(dir.path(), &next), Ok(()));
+        has("0.28.0-dev");
+        assert_eq!(run(dir.path(), &["set", "release"]), Ok(()));
+        has("0.28.0");
+        assert_eq!(run(dir.path(), &next), Ok(()));
+        has("0.28.0");
+        assert_eq!(run(dir.path(), &["set", "next"]), Err(USAGE.into()));
+        has("0.28.0");
+    }
+
+    #[test]
+    fn a_failed_update_of_the_lock_file_puts_the_old_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Cargo.toml");
+        // The member has no folder, so cargo cannot read the workspace.
+        std::fs::write(&path, MANIFEST).unwrap();
+        assert!(run(dir.path(), &["set", "0.2.0"]).unwrap_err().contains("cargo update --workspace"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), MANIFEST);
+    }
+
+    #[test]
     fn versions_that_cannot_be_compared_are_errors() {
         for tags in ["", "nightly\n1.0.0\n"] {
             assert!(above_releases("0.29.0-dev", tags).unwrap_err().contains("no release tag like"), "{tags}");
+            assert!(raised("0.29.0-dev", tags).unwrap_err().contains("no release tag like"), "{tags}");
         }
         assert!(above_releases("0.29", TAGS).unwrap_err().contains("`0.29` is not a version"));
         assert!(above_releases("99999999999999999999.0.0", TAGS).unwrap_err().contains("99999999999999999999.0.0"));
