@@ -415,6 +415,10 @@
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
 //!
+//! One rule reads the Markdown files:
+//! - `stale-path`: a page that names a file or a crate which the repository does not have
+//!   ([`stale_path`]).
+//!
 //! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -561,6 +565,7 @@ mod short_limit;
 mod silent_cut;
 mod spliced_plural;
 mod split_canvas;
+mod stale_path;
 mod subset;
 mod symbol_size;
 mod tag_count;
@@ -768,6 +773,7 @@ pub enum Rule {
     MissingParam,
     MissingField,
     UnloadedFile,
+    StalePath,
     UnwalkedChunk,
     RolePick,
     NextVersion,
@@ -909,6 +915,7 @@ impl Rule {
         Rule::MissingParam,
         Rule::MissingField,
         Rule::UnloadedFile,
+        Rule::StalePath,
         Rule::UnwalkedChunk,
         Rule::RolePick,
         Rule::NextVersion,
@@ -1050,6 +1057,7 @@ impl Rule {
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
             Rule::UnloadedFile => "unloaded-file",
+            Rule::StalePath => "stale-path",
             Rule::UnwalkedChunk => "unwalked-chunk",
             Rule::RolePick => "role-pick",
             Rule::NextVersion => "next-version",
@@ -1402,6 +1410,9 @@ impl Rule {
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
             Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
+            Rule::StalePath => {
+                "write where the file is now, or leave the path out; a page about the past keeps it with `<!-- test-lint: allow stale-path <reason> -->` on the line above"
+            }
             Rule::UnwalkedChunk => {
                 "take the shapes from `painted_shapes` in `vectorcraft_ui_egui::testing::labels`, which opens both, or add an arm for `Shape::PaintChunk(shapes)` that goes through the `shape` of each"
             }
@@ -1666,6 +1677,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
+        hits.extend(stale_path::all(root, &repo)?);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
@@ -1690,6 +1702,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
     found.counted.extend(dev_dependency::since(root, &base, &files)?);
     found.counted.extend(missing_field::since(root, &base)?);
+    found.counted.extend(stale_path::since(root, &base, &repo)?);
     found.counted.extend(unloaded);
     found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {
