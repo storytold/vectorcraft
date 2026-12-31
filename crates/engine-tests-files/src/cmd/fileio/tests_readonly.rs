@@ -59,6 +59,30 @@ fn readonly_sidecar_leaves_every_save_destination_unchanged() {
     }
 }
 
+/// A document cut short by a save names the copies beside it and in the system's temporary folder when
+/// it does not open. Confined reads name only the copies that they may open.
+#[test]
+fn a_damaged_document_names_the_copies_a_save_left() {
+    use crate::file_access::{AutomationRoots, confine};
+    let dir = vectorcraft_testkit::TempDir::new("open-names-copies");
+    let name = format!("Cut short {}.vectorcraft", std::process::id());
+    let path = dir.join(&name).to_string_lossy().into_owned();
+    std::fs::write(&path, b"{\"version\": 1, \"docu").unwrap();
+    let open = || Session::new().execute("document.open", &json!({"path": path})).unwrap_err().to_string();
+    let plain = open();
+    let beside = dir.join(format!(".{name}.1-0.old"));
+    let elsewhere = std::env::temp_dir().join(format!(".{name}.1-1.old"));
+    std::fs::write(&beside, b"whole").unwrap();
+    std::fs::write(&elsewhere, b"whole").unwrap();
+    let named = open();
+    let roots = AutomationRoots::new(&[&*dir], &[]).unwrap();
+    let confined = confine(roots.as_ref(), open);
+    std::fs::remove_file(&elsewhere).unwrap();
+    let names = |message: &str| [&beside, &elsewhere].map(|copy| message.contains(copy.to_str().unwrap()));
+    assert!(named.starts_with(&plain), "{named}");
+    assert_eq!((names(&named), names(&confined)), ([true, true], [true, false]), "{named}\n{confined}");
+}
+
 #[cfg(unix)]
 #[test]
 fn confined_exclusive_writer_rechecks_the_open_directory_before_placement() {

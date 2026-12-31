@@ -55,6 +55,8 @@ mod atomic;
 mod folder_flush;
 mod legacy;
 mod stream;
+#[cfg(not(target_arch = "wasm32"))]
+mod unfinished;
 mod unpack;
 #[cfg(windows)]
 mod windows_replace;
@@ -89,6 +91,8 @@ pub use craft_vectorcraft_format::{
     PREVIEW_MAX, is_compressed, json_part, sniff,
 };
 use stream::{Counted, Out};
+#[cfg(not(target_arch = "wasm32"))]
+pub use unfinished::copies_left_by_a_save;
 use unpack::Limits;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,

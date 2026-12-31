@@ -3360,8 +3360,22 @@ pub fn read_stamped_for_open(
     read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_stamped_for_open`] of a file in memory or on disk.
+/// [`read_stamped_for_open`] of a file in memory or on disk. The error of a file that can't be read
+/// names the copies that a save cut short left of it.
 fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let path = from.path.clone();
+    read_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
+}
+
+fn read_source(
     name: &str,
     input: FileSource<'_>,
     from: ReadFrom,

@@ -249,6 +249,7 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
+use access::naming_kept_copies;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -678,7 +678,8 @@ fn write_atomic_staged(
 
 /// The content of `tmp`, which is whole and flushed, copied into `target` itself, and `tmp`
 /// removed: for a folder that `refused` the atomic replacement. When `target` can't be opened for
-/// writing it is untouched: `tmp` is removed and `refused` returned. When what it holds can't be
+/// writing it is untouched: `tmp` is removed and `refused` returned, or the system's own error when
+/// another program holds the file open ([`held_by_other`]). When what it holds can't be
 /// copied aside first ([`keep_old`]) it is untouched too: `tmp` stays and the error names it. When
 /// the copy into `target` fails it is damaged: `tmp` and the copy of the old content stay and the
 /// error says where they are. Both stay too when `target` can't be emptied for the copy, which leaves
@@ -755,10 +756,15 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         };
         Ok((from, to))
     });
-    let Ok((mut from, to)) = opened else {
-        // Best effort: the temporary file is all there is to clean up.
-        (over.remove_tmp)();
-        return Err(refused);
+    let (mut from, to) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            // Best effort: the temporary file is all there is to clean up.
+            (over.remove_tmp)();
+            // A target that another program holds open can be written once that program closes it,
+            // while `refused` says that the location denies writing.
+            return Err(if held_by_other(&e) { e } else { refused });
+        }
     };
     // Nothing to keep of a file that is new or empty. The copy is read from the file `to` writes
     // into: one put at its name meanwhile is not copied in its place.
@@ -1374,12 +1380,28 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 /// A fresh hidden name beside `target` (the same folder, so the rename stays on one volume).
 pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = target.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
+    if target.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())));
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    // Leave room for the process id and counter even at their maximum lengths.
-    let name = name.to_string_lossy();
-    let name = if name.len() > 180 { "vectorcraft" } else { &name };
+    let name = temp_stem(target).unwrap_or_else(|| SHORT_STEM.to_owned());
     Ok(target.with_file_name(format!(".{name}.{}-{n}.tmp", std::process::id())))
+}
+
+/// What [`temp_path`] writes for the name of a file whose own name is too long.
+const SHORT_STEM: &str = "vectorcraft";
+
+/// The part of [`temp_path`]'s name that says which file it is for. `None` for a file whose name leaves
+/// no room for the process id and counter at their maximum lengths, and for the name that stands for
+/// all of those.
+pub(crate) fn temp_stem(target: &Path) -> Option<String> {
+    let name = target.file_name()?.to_string_lossy();
+    (name.len() <= 180 && name != SHORT_STEM).then(|| name.into_owned())
+}
+
+/// The file that a save of `path` writes: where a link at `path` leads.
+pub(crate) fn file_there(path: &Path) -> io::Result<PathBuf> {
+    Ok(resolve_link(path)?.target)
 }
 
 /// The replacement keeps the replaced file's permissions, group and (Linux) access ACL: the same
@@ -2814,6 +2836,28 @@ mod tests {
             assert_eq!(std::fs::read(&old).ok().as_deref(), before.filter(|_| copied_aside), "{before:?}");
             assert_eq!(message.contains(&old.display().to_string()), copied_aside, "{message}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that another program holds open without sharing it is left as it was, and the error is the
+    /// system's for that. It isn't one of a location that denies writing.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_another_program_is_not_a_read_only_location() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        let d = dir("held-open");
+        let path = d.join("doc.vectorcraft");
+        std::fs::write(&path, b"original").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let e = write_atomic(&path, b"new").unwrap_err();
+        assert!(held_by_other(&e) && !read_only_location(&e), "{e:?}");
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(leftovers(&d, "doc.vectorcraft"), Vec::<String>::new());
+        write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&d);
     }
 

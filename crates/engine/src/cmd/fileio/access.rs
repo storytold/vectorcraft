@@ -1041,6 +1041,27 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
     EngineError::Other(format!("{path}: {error}"))
 }
 
+/// `error`, met while the file at `path` was opened, with the copies that a save cut short left of a file
+/// of that name ([`vectorcraft_format::copies_left_by_a_save`]): the file itself can be cut short then.
+/// Only copies that may be read are named. A canceled open and other typed errors stay as they are.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn naming_kept_copies(path: Option<&str>, error: EngineError) -> EngineError {
+    const MOST: usize = 4;
+    let (Some(path), EngineError::Other(why)) = (path, &error) else { return error };
+    let copies = vectorcraft_format::copies_left_by_a_save(std::path::Path::new(path));
+    let named: Vec<_> =
+        copies.iter().filter_map(|copy| copy.to_str()).filter(|copy| crate::file_access::check_read(copy).is_ok()).take(MOST).collect();
+    if named.is_empty() {
+        return error;
+    }
+    EngineError::Other(format!("{why}. A save that was cut short left these copies of a file with this name: {}", named.join(", ")))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn naming_kept_copies(_: Option<&str>, error: EngineError) -> EngineError {
+    error
+}
+
 /// [`write_file`] with what `fill` writes into the file (a save streamed into it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
