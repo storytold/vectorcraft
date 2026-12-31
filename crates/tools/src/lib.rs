@@ -294,6 +294,11 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Whether a drag that turns the selection (the Rotate tool's) turns only its bounding box. `None` while no such
+    /// drag runs.
+    fn rotating_box_only(&self) -> Option<bool> {
+        None
+    }
     /// Is the pointer loaded with text from a port, with no press placing it? The tool is
     /// [`Self::busy`] then, and commands still run.
     fn holds_loaded_text(&self) -> bool {

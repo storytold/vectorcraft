@@ -103,6 +103,24 @@ const BRACKETS_CURLY_DIGITS: &[Chord] = &[
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
 const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
+/// B with Alt, which turns a copy in a Rotate drag. A running gesture has the other B chords with the plain keys.
+const LETTER_B_ALT: &[Chord] =
+    &[Chord::new(craft::keymap::Mods::ALT, Key::B), Chord::new(craft::keymap::Mods { shift: true, ..craft::keymap::Mods::ALT }, Key::B)];
+/// B for a Rotate press that is no drag yet.
+const LETTER_B: &[Chord] = &[Chord::plain(Key::B), Chord::new(craft::keymap::Mods::SHIFT, Key::B), LETTER_B_ALT[0], LETTER_B_ALT[1]];
+/// [`LETTER_B`] with the perspective grid shown, whose planes have the number keys.
+const LETTER_B_PLANES: &[Chord] = &[LETTER_B[0], LETTER_B[1], LETTER_B[2], LETTER_B[3], PLANES[0], PLANES[1], PLANES[2], PLANES[3], PLANES[4]];
+
+/// The chords the canvas keeps for a tool that claims B. A running gesture has the plain keys already.
+fn rotate_b_chords(app: &mut VectorcraftApp, view: ViewInfo) -> &'static [Chord] {
+    if busy_tool(app) {
+        LETTER_B_ALT
+    } else if app.session.tool_claims_key(EngineKey::Digit(1), view) {
+        LETTER_B_PLANES
+    } else {
+        LETTER_B
+    }
+}
 
 /// The modifiers of an egui key event, as the engine's tools read them.
 pub fn mods(m: egui::Modifiers, space: bool) -> Mods {
@@ -435,6 +453,55 @@ impl<'a> SessionTool<'a> {
         take_busy_key(&mut self.app(), key, self.view)
     }
 
+    /// Whether the tool takes B now: a Rotate press, in which B switches what the drag turns.
+    fn takes_switch(&self) -> bool {
+        self.app().session.tool_claims_key(EngineKey::Letter('b'), self.view)
+    }
+
+    /// Gives a Rotate press this pass's presses of B that `which` picks by their place and modifiers; whether the pass
+    /// had a press of B at all. The repeats of a B held down switch nothing, and B with Ctrl or Cmd is a shortcut.
+    fn send_switches(&self, which: impl Fn(usize, egui::Modifiers) -> bool) -> bool {
+        use craft::ui::runtime::keys;
+        self.app().canvas.drag_took_key = true;
+        let mut saw_press = false;
+        for (place, event) in keys::pass_events(&self.ctx) {
+            let egui::Event::Key { key: egui::Key::B, pressed: true, modifiers: mods, .. } = event else {
+                continue;
+            };
+            saw_press = true;
+            if !mods.ctrl && !mods.command && which(place, mods) && keys::key_repeat_at(&self.ctx, place) == Some(false) {
+                self.send_key(EngineKey::Letter('b'), Mods { shift: mods.shift, alt: mods.alt, ..Mods::default() });
+            }
+        }
+        saw_press
+    }
+
+    /// Handles a claimed B chord, including one produced by text alone.
+    fn switch_key(&self, chord: Chord) -> bool {
+        if chord.key != Key::B || !self.takes_switch() {
+            return false;
+        }
+        if !self.send_switches(|_, mods| (mods.shift, mods.alt) == (chord.mods.shift, chord.mods.alt)) {
+            self.send_key(EngineKey::Letter('b'), Mods { shift: chord.mods.shift, alt: chord.mods.alt, ..Mods::default() });
+        }
+        true
+    }
+
+    /// Gives a Rotate press the B that went down before the button came up in the same pass. The canvas gets a pass's
+    /// keys after its pointer, when the release has ended the drag.
+    fn switch_before_release(&self) {
+        if !self.takes_switch() || !canvas_has_keys(&self.app(), self.canvas) {
+            return;
+        }
+        let up = craft::ui::runtime::keys::pass_events(&self.ctx).into_iter().find_map(|(place, event)| {
+            matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }).then_some(place)
+        });
+        if let Some(up) = up {
+            self.send_samples();
+            self.send_switches(|place, _| place < up);
+        }
+    }
+
     /// While the gesture runs, the active tool's own shortcut chooses it again between clicks, which ends the gesture
     /// (W with the Blend tool's first pick held finishes the blend); any other plain key does nothing.
     fn again(&self, chord: Chord) -> bool {
@@ -706,6 +773,7 @@ impl CanvasTool for SessionTool<'_> {
             return;
         }
         drop(app);
+        self.switch_before_release();
         // The press ends where it went up, with the keys held at its release.
         let mut up =
             self.keeping_copy(self.at_release(pointer, pointer_event(&self.ctx, PointerKind::Up, pointer, cx, self.rotate_ctrl(pointer.mods))));
@@ -844,6 +912,7 @@ impl CanvasTool for SessionTool<'_> {
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
             _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],
+            _ if claim(&mut app, EngineKey::Letter('b')) => rotate_b_chords(&mut app, view),
             _ if claim(&mut app, EngineKey::Digit(0)) => DIGITS,
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,
@@ -936,6 +1005,9 @@ impl CanvasTool for SessionTool<'_> {
                     && matches!(chord.key, Key::Up | Key::Down)
                     && cx.held(Key::Backtick)
                 {
+                    return true;
+                }
+                if self.switch_key(*chord) {
                     return true;
                 }
                 engine_key(*chord).is_some_and(|(k, shift)| {

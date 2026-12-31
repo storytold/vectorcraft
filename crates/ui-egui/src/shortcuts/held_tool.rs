@@ -42,16 +42,17 @@ pub(crate) struct HeldTool {
 /// a hold. A hold started while another key is held goes on top of it: letting go of the later key
 /// returns to the earlier key's tool, and letting go of the earlier key then returns to the tool before
 /// both. With the preference on, a key's repeats choose nothing: a key held down chooses its tool once.
-/// With it off, each repeat chooses the tool again. A key's Hold shortcut starts no hold: it chooses its
-/// tool for good.
+/// With it off, each repeat chooses the tool again, except for a key that a tool's drag took. A key's Hold
+/// shortcut starts no hold: it chooses its tool for good.
 pub(super) fn choose(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     let Some(tool) = fired.command.id.strip_prefix("tool:") else { return };
     // Only a key is held: a click on a Tools button, a menu row or the palette chooses the tool and no more.
     // A key's Hold shortcut takes priority over this preference and chooses its tool for good.
     let hold = app.session.prefs.hold_tool_keys && fired.source == FireSource::Key && !fired.from_hold;
-    if fired.phase == FirePhase::Repeat && hold {
+    if fired.phase == FirePhase::Repeat && (hold || app.canvas.drag_took_key) {
         return;
     }
+    app.canvas.drag_took_key = false;
     let previous = app.session.tool_id();
     // `select_tool` ends the holds of a tool chosen any other way; the keys held stay held here.
     let holds = std::mem::take(&mut app.held_tool);
