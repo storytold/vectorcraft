@@ -1,17 +1,40 @@
 //! The words of a command line that a person copies into a terminal: their quoting, and the option that opens a folder
 //! to a Flatpak.
 
+use std::path::{Component, Path, PathBuf};
+
+/// `folder` as a `flatpak run` command names it, both in the option of [`flatpak_folder`] and to the program: with its
+/// links followed, or only made absolute when it isn't there, since Flatpak can create it. `None` for what no such
+/// command can open: a file, the root folder and `..` in a path that isn't there, which Flatpak refuses, and a missing
+/// folder of the document portal, which it can't create.
+pub fn flatpak_path(folder: &Path) -> Option<PathBuf> {
+    match std::fs::canonicalize(folder) {
+        Ok(found) => (found.is_dir() && found.parent().is_some()).then_some(found),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let missing: PathBuf = std::path::absolute(folder).ok()?.components().collect();
+            // Without the folder nobody knows where `..` leads: a link can come before it.
+            let refused = missing.components().any(|part| part == Component::ParentDir) || in_document_portal(&missing);
+            (!refused).then_some(missing)
+        }
+        Err(_) => None,
+    }
+}
+
 /// The option of `flatpak run` that lets the program open and save files in `folder` and creates it if needed.
-/// Document portal folders are already available to the app, so they need no option.
+/// Document portal folders are already available to the app, so they need no option. Flatpak refuses some paths, which
+/// [`flatpak_path`] resolves or rejects.
 pub fn flatpak_folder(folder: &str) -> Option<String> {
-    let path = std::path::Path::new(folder);
-    let shared = path.starts_with("/run/flatpak/doc")
+    (!in_document_portal(Path::new(folder))).then(|| format!("--filesystem={}:create", folder.replace('\\', r"\\").replace(':', r"\:")))
+}
+
+/// Whether `path` is in the document portal, where a file dialog puts what a person chose for a sandboxed app.
+fn in_document_portal(path: &Path) -> bool {
+    path.starts_with("/run/flatpak/doc")
         || path.strip_prefix("/run/user").is_ok_and(|rest| {
             let mut parts = rest.iter();
             parts.next().and_then(|uid| uid.to_str()).is_some_and(|uid| uid.bytes().all(|b| b.is_ascii_digit()))
                 && parts.next().is_some_and(|part| part == "doc")
-        });
-    (!shared).then(|| format!("--filesystem={}:create", folder.replace('\\', r"\\").replace(':', r"\:")))
+        })
 }
 
 /// The shells a command line is quoted for.
@@ -63,5 +86,21 @@ mod tests {
         assert_eq!(flatpak_folder("/run/flatpak/doc/abcd/out"), None);
         assert_eq!(flatpak_folder("/run/user/1000/documents").as_deref(), Some("--filesystem=/run/user/1000/documents:create"));
         assert_eq!(flatpak_folder(r"/work/a\b:c").as_deref(), Some(r"--filesystem=/work/a\\b\:c:create"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flatpak_paths_are_ones_that_flatpak_takes() {
+        let named = |folder: &str| flatpak_path(Path::new(folder));
+        let missing = format!("/vectorcraft-test-{}", std::process::id());
+        assert_eq!(named(&format!("{missing}/./in/")), Some(PathBuf::from(format!("{missing}/in"))));
+        assert_eq!(named(&format!("{missing}/../in")), None);
+        assert_eq!(named(&format!("/run/flatpak/doc{missing}")), None);
+        for root in ["/", "/dev/.."] {
+            assert_eq!(named(root), None, "{root}");
+        }
+        for file in ["/dev/null", "/dev/null/in"] {
+            assert_eq!(named(file), None, "{file}");
+        }
     }
 }

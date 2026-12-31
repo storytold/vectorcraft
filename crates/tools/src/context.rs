@@ -372,6 +372,10 @@ pub struct ToolContext<'a> {
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// The Control bar's Transform Each switch: with a key object set, a drag of the Selection
+    /// tool's bounding box or with a transform tool measures by the key object and transforms each
+    /// selected object about its own center.
+    pub transform_key_object_each: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
     /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
