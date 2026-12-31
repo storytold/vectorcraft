@@ -222,6 +222,9 @@ pub(super) struct Lines {
     /// these points (an outside edit removed, added or reordered lines, or Undo), `line` is
     /// cleared so the next click picks the line there again.
     line_points: Option<Vec<usize>>,
+    /// Point count and all lines when the active line was last synchronized. A point deletion can
+    /// leave the active line's index and points unchanged while moving it onto another line.
+    topology: Option<(usize, Vec<Vec<usize>>)>,
     /// The paint `line` and `line_points` were last seen on; a different paint clears the active
     /// line even when its point indices happen to match.
     line_owner: Option<LineOwner>,
@@ -240,6 +243,7 @@ impl Lines {
     fn clear_line(&mut self) {
         self.line = None;
         self.line_points = None;
+        self.topology = None;
         self.line_owner = None;
     }
 
@@ -249,10 +253,11 @@ impl Lines {
         self.history_moved = false;
     }
 
-    fn restart(&mut self, owner: LineOwner, line: Option<usize>, points: Option<Vec<usize>>) {
+    fn restart(&mut self, owner: LineOwner, line: Option<usize>, points: Option<Vec<usize>>, topology: Option<(usize, Vec<Vec<usize>>)>) {
         self.open = true;
         self.line = line;
         self.line_points = points;
+        self.topology = topology;
         self.line_owner = line.map(|_| owner);
         self.history_moved = false;
     }
@@ -280,7 +285,7 @@ impl Lines {
 
     /// Clear the active line when it belongs to another paint or the gradient's lines are not the
     /// ones the tool last left.
-    pub(super) fn sync(&mut self, owner: LineOwner, lines: &[Vec<usize>]) {
+    pub(super) fn sync(&mut self, owner: LineOwner, point_count: usize, lines: &[Vec<usize>]) {
         let moved = std::mem::take(&mut self.history_moved);
         let Some(l) = self.line else {
             self.clear_line();
@@ -308,7 +313,14 @@ impl Lines {
         };
         if !same {
             self.clear_line();
+            return;
         }
+        let topology = (point_count, lines.to_vec());
+        if self.topology.as_ref().is_some_and(|seen| seen != &topology) {
+            self.clear_line();
+            return;
+        }
+        self.topology = Some(topology);
     }
 }
 
@@ -731,7 +743,8 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if !lines.open {
                     return vec![];
                 }
-                lines.restart(g.owner, Some(j.next), j.active.clone());
+                let topology = j.direct.then(|| (g.points.len(), g.lines.clone()));
+                lines.restart(g.owner, Some(j.next), j.active.clone(), topology);
                 if j.direct {
                     return select_focused(cx, &g, j.to).into_iter().collect();
                 }
@@ -745,7 +758,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if g.mode != FreeformMode::Lines {
                     lines.close();
                 } else if !(g.was_open && !lines.open) {
-                    lines.restart(g.owner, g.point_line.flatten(), g.point_line_active.clone());
+                    lines.restart(g.owner, g.point_line.flatten(), g.point_line_active.clone(), Some((g.points.len(), g.lines.clone())));
                 }
                 vec![]
             }
@@ -767,7 +780,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
             }
             let Some(j) = g.add_join.as_ref() else {
                 // The first click of a line: the new point starts one.
-                lines.restart(g.owner, None, None);
+                lines.restart(g.owner, None, None, None);
                 let params = on_press_proxy(cx, &g, json!({ "at": at, "line": false }));
                 return vec![Action::Exec("paint.freeform.addPoint".into(), params)];
             };
@@ -778,7 +791,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 params["lineIndex"] = json!(l);
             }
             let params = on_press_proxy(cx, &g, params);
-            lines.restart(g.owner, Some(j.next), j.active.clone());
+            lines.restart(g.owner, Some(j.next), j.active.clone(), None);
             vec![Action::Exec("paint.freeform.addPoint".into(), params)]
         }
         Grab::Clear => {
@@ -1423,8 +1436,8 @@ mod tests {
         let owner = LineOwner { doc: 1, id: NodeId(2), item: Some(0), stroke: false };
         let lines = vec![vec![2, 1], vec![0, 1]];
         let mut state = Lines::default();
-        state.restart(owner, Some(1), Some(vec![0, 1]));
-        state.sync(owner, &lines);
+        state.restart(owner, Some(1), Some(vec![0, 1]), Some((3, lines.clone())));
+        state.sync(owner, 3, &lines);
         assert_eq!(state.line, Some(1));
         for other in [
             LineOwner { doc: 2, ..owner },
@@ -1432,10 +1445,10 @@ mod tests {
             LineOwner { item: Some(1), ..owner },
             LineOwner { stroke: true, ..owner },
         ] {
-            state.sync(other, &lines);
+            state.sync(other, 3, &lines);
             assert_eq!(state.line, None, "another paint clears the active line ({other:?})");
-            state.restart(owner, Some(1), Some(vec![0, 1]));
-            state.sync(owner, &lines);
+            state.restart(owner, Some(1), Some(vec![0, 1]), Some((3, lines.clone())));
+            state.sync(owner, 3, &lines);
             assert_eq!(state.line, Some(1));
         }
     }

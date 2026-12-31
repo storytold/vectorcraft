@@ -903,7 +903,7 @@ impl Tool for GradientTool {
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(a.owner(cx), &a.freeform.lines);
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
                     let (actions, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
                     out.extend(actions);
@@ -916,7 +916,7 @@ impl Tool for GradientTool {
             }
             (PointerKind::Up, Some(_)) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(a.owner(cx), &a.freeform.lines);
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
                 }
                 if let Some(g) = self.free.take() {
                     let actions = freeform::release(cx, g, &mut self.lines);
@@ -939,7 +939,7 @@ impl Tool for GradientTool {
             }
             (PointerKind::Move, None) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    self.lines.sync(a.owner(cx), &a.freeform.lines);
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
                 }
                 freeform::hover(cx, &mut self.lines, ev.pos);
             }
@@ -1056,7 +1056,7 @@ impl Tool for GradientTool {
             if self.free.as_ref().is_some_and(|g| !g.still_matches(cx, &a, owner)) {
                 self.free = None;
             }
-            self.lines.sync(owner, &a.freeform.lines);
+            self.lines.sync(owner, a.freeform.points.len(), &a.freeform.lines);
             // A command can select a point that is not on the active line: the next addition then
             // continues the selected point's own line, as after a drag release.
             self.lines.keep_selected(cx.freeform_point_on(a.id, a.item, stroke));
@@ -1079,7 +1079,7 @@ impl Tool for GradientTool {
         // undo step, as outside commands do, instead of folding the key's edit into the join.
         let commit_click = self.free_click.take().is_some();
         if let Some(a) = FreeformAnnotator::of(cx) {
-            self.lines.sync(a.owner(cx), &a.freeform.lines);
+            self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
             // A held click on a point prepared a join with the point indices it saw. A key that
             // deletes a point before the release would leave the captured indices pointing at the
             // points after it: cancel the press, so the release dispatches nothing.

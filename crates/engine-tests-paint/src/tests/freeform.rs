@@ -1469,6 +1469,38 @@ fn a_command_selecting_a_point_on_another_line_ends_the_active_line() {
     assert_eq!(points(&s, id).lines, vec![vec![a, b], vec![d, c, new]], "the click extends D-C");
 }
 
+/// Deleting a point can leave the active line's index and points unchanged while replacing the
+/// rest of the topology; the active line must be cleared so the selected point picks its line.
+#[test]
+fn an_outside_point_delete_clears_an_active_line_when_the_topology_changes() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let added = run(&mut s, "paint.freeform.addPoint", json!({"at": [170.0, 150.0]}))["index"].as_u64().unwrap() as usize;
+    assert_eq!(added, 4);
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 4]}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [1, 2]}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [2, 3]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 2}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let active_at = points(&s, id).points[2].at;
+    s.pointer(&PointerEvent::new(PointerKind::Down, active_at.x, active_at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, active_at.x, active_at.y), v).unwrap();
+    assert_eq!(points(&s, id).lines, vec![vec![0, 4], vec![1, 2], vec![2, 3]]);
+
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+    assert_eq!(points(&s, id).lines, vec![vec![0, 1], vec![1, 2]]);
+    assert_eq!(s.selected_freeform_point(), Some(1));
+
+    let at = Point::new(150.0, 160.0);
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, at.x, at.y), v).unwrap();
+    }
+    let new = points(&s, id).points.len() - 1;
+    assert_eq!(points(&s, id).lines, vec![vec![0, 1, new], vec![1, 2]], "the click extends the remapped [0, 1] line");
+}
+
 /// A point double-click cancels the join from its first release and closes the open line without
 /// adding an undo step.
 #[test]
