@@ -149,7 +149,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
     let markup = Arc::new(OnceLock::new());
     for mime in clip.flavour_types(svg, pdf, emf) {
         if mime == TEXT
-            && let Some(text) = clip.text()
+            && let Some(text) = clip.plain_text()
         {
             parts.push(Flavor::text(&text).into());
             continue;

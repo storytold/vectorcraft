@@ -764,13 +764,13 @@ fn add_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle, totals: &mut
 
 /// Give the last character of `runs` (with the variation selector after it) the manual kerning
 /// `kerning` (None: automatic), in a run of its own unless its run has one character, which joins
-/// the run before it when their styles match. False when there is no character or the last one ends a
-/// paragraph: the kerning is at the start of a line. A new run's style is counted in `totals`, and
+/// the run before it when their styles match. False when there is no character or the last one ends a line (a paragraph return or
+/// U+2028): the kerning is at the start of a line. A new run's style is counted in `totals`, and
 /// that of a run joined to another no longer is: past [`MAX_STYLES`] the character stays as it is,
 /// and `left_out` is set.
 fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>, totals: &mut TypeTotals, left_out: &mut bool) -> bool {
     let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
-    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n') else { return false };
+    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n' && c != '\u{2028}') else { return false };
     if last.style.kerning == kerning {
         return true;
     }
@@ -1013,7 +1013,8 @@ impl TypeState {
                 }
                 own.and_then(|e| e.get(usize::from(b)).copied().flatten())
                     .or_else(|| if te { self.encoding.get(usize::from(b)).copied().flatten() } else { None })
-                    .unwrap_or_else(|| latin::decode(b))
+                    // A 0x03 that no encoding names is a forced line break.
+                    .unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
             .collect()
     }
