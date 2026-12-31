@@ -765,6 +765,9 @@ fn copies_of_one_stroke_with_an_arrowhead_each_have_it() {
     assert_eq!(heads_of(&expand_outlined(None, &n, None).expect("each copy an object")), [1, 1, 1, 1]);
     let twice = arrow_with_own_effects(false, vec![copying(40.0, 1), copying(200.0, 1)]);
     assert_eq!(heads_of(&reshape(None, &twice, None).expect("each copy an object")), [1, 1, 1, 1]);
+    let outline_zero = Effect { id: "path.outlineStroke".into(), params: json!({"width": 0}), visible: true };
+    let n = arrow_with_own_effects(false, vec![outline_zero, copying(40.0, 3)]);
+    assert_eq!(heads_of(&reshape(None, &n, None).expect("each copy an object")), [1, 1, 1, 1]);
 
     assert!(!has_transform_art(&arrow_with_own_effects(false, vec![copying(40.0, 0)])), "no copies");
     assert!(!has_transform_art(&arrow_with_own_effects(true, vec![copying(40.0, 3)])), "a closed path has no end");

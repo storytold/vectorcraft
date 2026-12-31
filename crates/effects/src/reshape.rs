@@ -222,8 +222,8 @@ fn copies_apart(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
 }
 
 /// A Transform at `at` makes separate copies for a stroke's arrowheads unless a later Offset Path
-/// joins them, and only if a visible Scribble or live-effect plug-in precedes it after any visible
-/// Outline Stroke, or the leaf itself takes arrowheads and no visible Outline Stroke precedes the Transform.
+/// joins them, and only if a visible Scribble or live-effect plug-in precedes it after any Outline
+/// Stroke that closes the path, or the leaf itself takes arrowheads and no such Outline Stroke precedes it.
 fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
     let AppearanceItem::Stroke(s) = item else { return false };
     if !has_arrowheads(s) || !s.effects.get(at).is_some_and(|e| geometry_makes_copies(std::slice::from_ref(e))) {
@@ -232,7 +232,11 @@ fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
     let opens = |e: &Effect| e.visible && (e.id == "stylize.scribble" || vectorcraft_plugins::effect::plugin_id(&e.id).is_some());
     let before = &s.effects[..at];
     !crate::offset::offsets(s.effects.iter().skip(at + 1))
-        && match before.iter().rposition(|e| e.visible && e.id == "path.outlineStroke") {
+        && match before.iter().rposition(|e| {
+            e.visible
+                && e.id == "path.outlineStroke"
+                && merged_params(&e.id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0
+        }) {
             Some(outline) => before[outline + 1..].iter().any(opens),
             None => before.iter().any(opens) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s)),
         }
