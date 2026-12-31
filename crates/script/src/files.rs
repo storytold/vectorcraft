@@ -2233,17 +2233,30 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         drop(out);
         // The replacement keeps the sidecar's permission bits, group and (Linux) access ACL, or is
         // readable by its owner alone, as a saved document is (`vectorcraft_format::keep_permissions`).
-        // On Windows the only permission is the read-only attribute, and a read-only temporary file
-        // could not be removed after a failed rename. The web build has no such files. Keeping them
-        // is best effort, as for a saved document: a volume without Unix permissions (SMB, FAT) refuses them, and the
-        // update still goes through.
-        #[cfg(not(target_arch = "wasm32"))]
+        // The web build has no such files. On Unix keeping them is best effort, as for a saved document: a
+        // volume without Unix permissions (SMB, FAT) refuses them, and the update still goes through.
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
         if r.is_ok() {
             let _ = vectorcraft_format::keep_permissions(&target, &temp);
         }
-        let r = r.and_then(|()| std::fs::rename(&temp, &target)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
+        let replace = || {
+            // On Windows the sidecar's access control list, attributes and streams. A sidecar that
+            // denies writing stays as it is.
+            #[cfg(windows)]
+            vectorcraft_format::keep_permissions(&target, &temp)?;
+            std::fs::rename(&temp, &target)
+        };
+        let r = r.and_then(|()| {
+            let replaced = replace();
+            // Where the temporary file can't take the sidecar's place with them, the writer of saved
+            // documents has other ways that keep them.
+            #[cfg(windows)]
+            let replaced = if safely { replaced } else { replaced.or_else(|_| vectorcraft_format::write_atomic(&target, &packet)) };
+            replaced
         });
+        if r.is_err() || cfg!(windows) {
+            let _ = std::fs::remove_file(&temp);
+        }
         let changed = r.is_ok();
         (r, changed)
     } else {

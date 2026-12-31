@@ -26,9 +26,11 @@ memchr = { workspace = true }
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 
 # A safe call of `MoveFileExW` that replaces nothing (`rename_no_replace`, atomic.rs). Already in
-# Cargo.lock.
+# Cargo.lock. winsafe's safe call of `ReplaceFileW` (windows_replace.rs), which
+# apps/vectorcraft-cli and crates/render also use (MIT).
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
 
 [features]
 test-access = []

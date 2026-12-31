@@ -56,6 +56,8 @@ mod folder_flush;
 mod legacy;
 mod stream;
 mod unpack;
+#[cfg(windows)]
+mod windows_replace;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

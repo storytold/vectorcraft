@@ -28,6 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use crate::folder_flush::flush_folder;
+#[cfg(windows)]
+pub use crate::windows_replace::keep_permissions;
+#[cfg(windows)]
+use crate::windows_replace::{create_like, put, writable};
 
 /// Reports whether a write error identifies a read-only location.
 /// It returns false for recovery errors and for errors flushing a directory after a completed write, including PermissionDenied.
@@ -126,12 +130,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// A link at `path` is followed once. When it leads to another file once `fill` is done, the write fails and replaces neither.
 /// Cleanup attempts to remove the temporary file and ignores removal errors.
 /// When the folder refuses the temporary file or the rename, the content is copied into `path` instead (see the module docs).
+/// The new file keeps the old one's permissions ([`keep_permissions`]). On Windows a file that denies writing is refused before `fill` runs.
 pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    // Replacing a file: its staging copy starts owner-only, so a private document is never readable
-    // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
-    let replacing = path.exists();
-    let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_stepping(path, fill, create, |tmp, target| std::fs::rename(tmp, target))
+    #[cfg(windows)]
+    {
+        write_keeping(path, fill, || Ok(()))
+    }
+    #[cfg(not(windows))]
+    {
+        // Replacing a file: its staging copy starts owner-only, so a private document is never readable
+        // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
+        let replacing = path.exists();
+        let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
+        write_atomic_stepping(path, fill, create, |tmp, target| std::fs::rename(tmp, target))
+    }
+}
+
+/// [`write_atomic_staged`] with a temporary file that has the replaced file's access control list,
+/// attributes and streams from the start ([`create_like`]).
+#[cfg(windows)]
+fn write_keeping(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let target = resolve_link(path)?.target;
+    writable(&target)?;
+    let replacing = target.exists();
+    let kept = std::cell::Cell::new(false);
+    let create = |tmp: &Path| if replacing { create_like(tmp, &target, &kept) } else { create_new(tmp) };
+    write_atomic_staged(path, fill, create, check, |tmp, target| put(tmp, target, kept.get()))
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -447,9 +471,16 @@ pub fn write_atomic_checked(
     allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     allowed(path)?;
-    let replacing = path.exists();
-    let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
+    #[cfg(windows)]
+    {
+        write_keeping(path, fill, || allowed(path))
+    }
+    #[cfg(not(windows))]
+    {
+        let replacing = path.exists();
+        let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
+        write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
+    }
 }
 
 /// Exclusive creation checked before staging and again before placement. Off Unix these checks
@@ -590,6 +621,7 @@ fn keep_acl_at(_: &std::os::fd::OwnedFd, _: &std::ffi::OsStr, _: &rustix::fs::St
 
 /// [`write_atomic_with`], with `create` making the temporary file beside the target and `rename`
 /// moving it over the target.
+#[cfg(any(test, not(windows)))]
 fn write_atomic_stepping(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
@@ -634,7 +666,8 @@ fn write_atomic_staged(
         Some(e) => e,
         None => {
             // Best effort: a volume without Unix permissions (SMB, FAT) refuses them, and has none
-            // to keep.
+            // to keep. On Windows `rename` keeps them ([`write_keeping`]).
+            #[cfg(not(windows))]
             let _ = keep_permissions(target, &tmp);
             let Err(e) = rename(&tmp, target) else { return sync_written_parent(target) };
             e
@@ -829,8 +862,15 @@ fn same_file(a: &File, b: &File) -> bool {
     }
 }
 
+/// Whether `error` says that another program holds the file open without sharing it, or has locked
+/// a part of it: `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION` of Windows
+/// (<https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->).
+pub(crate) fn held_by_other(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
 /// A new file for its owner only (Unix): the system's temporary folder is shared.
-fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1005,7 +1045,7 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Supplies a verbatim path for names that reach the limit of the raw Windows rename.
 #[cfg(windows)]
-fn verbatim_if_long(path: &Path) -> Option<PathBuf> {
+pub(crate) fn verbatim_if_long(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStrExt as _;
 
     const MAX_PATH: usize = 260;
@@ -1332,7 +1372,7 @@ fn still_leads_to(path: &Path, began: &Resolved) -> io::Result<()> {
 }
 
 /// A fresh hidden name beside `target` (the same folder, so the rename stays on one volume).
-fn temp_path(target: &Path) -> io::Result<PathBuf> {
+pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = target.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", target.display())))?;
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1345,9 +1385,8 @@ fn temp_path(target: &Path) -> io::Result<PathBuf> {
 /// The replacement keeps the replaced file's permissions, group and (Linux) access ACL: the same
 /// mode bits mean other people when the group differs, and an ACL can narrow who reads the file.
 /// When the group or the ACL can't be kept, the replacement is readable by its owner alone rather
-/// than by people the old file didn't let in. (Unix; Windows files have none to keep beyond
-/// read-only, which makes the save fail as writing in place would.) `tmp` is the file that is about
-/// to replace `target`.
+/// than by people the old file didn't let in. (Unix; `windows_replace.rs` has the Windows version.)
+/// `tmp` is the file that is about to replace `target`.
 #[cfg(unix)]
 pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1385,8 +1424,8 @@ fn keep_acl(_: &Path, _: &Path) -> bool {
     true
 }
 
-/// Windows files have no permissions to keep beyond read-only (see the Unix version).
-#[cfg(not(unix))]
+/// No permissions to keep on other systems (see the Unix version).
+#[cfg(not(any(unix, windows)))]
 pub fn keep_permissions(_: &Path, _: &Path) -> io::Result<()> {
     Ok(())
 }
