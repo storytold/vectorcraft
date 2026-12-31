@@ -1860,12 +1860,14 @@ pub(crate) fn export_feature_file(session: &mut crate::Session, p: &Value) -> cr
 /// The refusal to write a font over the file of an open drawing.
 pub(crate) const NOT_OVER_A_DRAWING: &str = "Choose a font destination other than an open drawing.";
 
-/// Where a font export writes its file. With no path, the reply has the bytes.
+/// Where a font export writes its file.
 pub(crate) struct Destination<'a> {
+    /// The file. With none, the reply has the bytes.
     pub(crate) path: Option<&'a str>,
     /// The command's params, whose `acknowledgeLoss` allows replacing a file that reading left something
     /// out of.
     pub(crate) params: &'a Value,
+    /// The command that the errors name.
     pub(crate) cmd: &'static str,
     /// The refusal of the file of an open drawing.
     pub(crate) refusal: &'static str,

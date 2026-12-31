@@ -44,8 +44,9 @@ pub(crate) fn write_data_file(s: &Session, path: &str, bytes: &[u8], cmd: &str) 
 }
 
 /// Refuses `path` for a data file that the app writes itself when that replaces the file of a document
-/// open in `s`: a link to it, or a file that reading into the document left something out of. A path
-/// that the file access in force does not let the app write gets that refusal.
+/// open in `s`: a link to it, or a file that reading into the document left something out of. A refused
+/// path that the file access in force does not let the app write gets the refusal of the access. The
+/// writer checks the access of every other path.
 pub fn check_data_file(s: &Session, path: &str) -> std::result::Result<(), String> {
     let Some(refusal) = refusal(&kept_files(s), path) else { return Ok(()) };
     #[cfg(not(target_arch = "wasm32"))]

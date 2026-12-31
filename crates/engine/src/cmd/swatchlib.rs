@@ -24,7 +24,7 @@ use vectorcraft_doc::source::Source;
 
 use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
 use super::colormgmt::doc_cms;
-use super::fileio::{self, DataFiles, create_dir, extension, read_file, write_file, write_new_file};
+use super::fileio::{self, DataFiles, create_dir, extension, read_file, write_new_file};
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
@@ -386,7 +386,7 @@ impl<L: LibraryFile> Libraries<L> {
 
     /// Write library file `data` as the save commands do: into the user library folder as
     /// `name`.`ext` with `user: true` (→ `path`, and `library`: its id), to `path`, else back as
-    /// `data` (text) or `dataBase64` (bytes); the results go into `out`. `files` writes the one at `path`.
+    /// `data` (text) or `dataBase64` (bytes); the results go into `out`. `files` writes the file.
     pub(crate) fn write(&mut self, p: &Value, name: &str, ext: &str, data: FileData, out: &mut Value, files: &DataFiles<'_>) -> Result<()> {
         let cmd = files.cmd();
         let bytes = match &data {
@@ -442,7 +442,7 @@ impl<L: LibraryFile> Libraries<L> {
             }
             let path = std::path::Path::new(&dir).join(&file).to_string_lossy().to_string();
             // The app's own folder, under a name made safe: no root applies.
-            crate::file_access::unconfined(|| create_dir(&dir).and_then(|()| write_file(&path, bytes)))?;
+            crate::file_access::unconfined(|| create_dir(&dir).and_then(|()| files.write(&path, bytes)))?;
             self.saved_as.insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: Sha256::digest(bytes).into() });
             self.rescan();
             // The folder is the app's own: a confined request sees the file only inside its read roots.

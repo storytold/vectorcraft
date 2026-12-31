@@ -278,6 +278,25 @@ fn a_data_file_does_not_replace_the_open_drawing_through_a_link() {
         run(&mut s, id, &p);
         assert_ne!(std::fs::read(&link).unwrap(), before, "{id} writes the file that is no link");
     }
+    // The drawing was read whole, so its own path is a file like any other.
+    run(&mut s, "prefs.export", &json!({"path": drawing}));
+    assert_ne!(std::fs::read(&drawing).unwrap(), before);
+}
+
+/// A template saved under a name in the app's own folder does not follow a hard link there.
+#[test]
+fn a_named_template_does_not_replace_the_open_drawing() {
+    let dir = TempDir::new("data-files-named");
+    let (mut s, drawing) = saved_session(&dir);
+    let before = std::fs::read(&drawing).unwrap();
+    s.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+    run(&mut s, "file.info.saveTemplate", &json!({"name": "Studio"}));
+    let template = dir.join("Metadata Templates").join("Studio.xmp");
+    std::fs::remove_file(&template).unwrap();
+    std::fs::hard_link(&drawing, &template).unwrap();
+    let e = s.execute("file.info.saveTemplate", &json!({"name": "Studio"})).unwrap_err().to_string();
+    assert!(e.contains("the file of an open document"), "{e}");
+    assert_eq!(std::fs::read(&drawing).unwrap(), before);
 }
 
 /// The documents that are not in front count too, and so does a file that reading left something out of.
