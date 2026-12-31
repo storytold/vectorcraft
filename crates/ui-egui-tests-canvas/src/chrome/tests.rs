@@ -1807,6 +1807,22 @@ fn the_isolation_bars_controls_have_screen_reader_names() {
     assert_eq!(shown(&mut bar, Role::BUTTON), ["Exit Symbol Editing Mode"]);
 }
 
+/// While a pattern is edited over a narrow canvas, the isolation bar's buttons go to a new line with their names whole.
+#[test]
+fn the_isolation_bars_buttons_wrap_with_whole_names() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+    let mut bar = isolation_shown(app);
+    bar.room(egui::vec2(150.0, 700.0)).settle();
+    let texts = bar.fixture.texts();
+    let button = |name: &str| texts.iter().find(|t| t.text == name && !t.elided).map(|t| t.rect);
+    let [copy, _, cancel] = ["Save a Copy", "Done", "Cancel"].map(|name| button(name).unwrap_or_else(|| panic!("{name} is cut or missing")));
+    assert!(cancel.top() > copy.bottom(), "Cancel is on a line under Save a Copy: {copy:?} {cancel:?}");
+}
+
 /// The Control bar's Isolate Selected Object isolates a path inside a group that Direct
 /// Selection selected, and Exit Isolation Mode leaves with the path selected. Type, symbol
 /// instances, blends, two objects and an envelope's contents get no isolate button, and pattern
