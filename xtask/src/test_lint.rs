@@ -407,10 +407,18 @@
 //! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
 //! thread ([`link_on_ui`]).
 //!
+//! `unnamed-snap` also reads code that ships: a tool whose hover snaps, and that does not name the object it
+//! snaps to, so the canvas does not outline it ([`unnamed_snap`]).
+//!
+//! `local-tag-length` also reads code that ships: the length of a local XML name taken for the length of the
+//! name with its prefix ([`local_tag_length`]).
+//!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
 //!   ([`fixed_chunks`]).
+//! - `plain-appearance`: an `Appearance` assigned to the `appearance` of a node, which holds a `Shared` one
+//!   ([`plain_appearance`]).
 //! - `test-only-fn`: a `pub(crate)` function that only test code still uses, which is dead code in the build
 //!   without the tests ([`test_only_fn`]).
 //! - `dev-dependency`: code that ships uses a crate that only the tests of its package have
@@ -543,6 +551,7 @@ mod letter_paper;
 mod link_on_ui;
 mod link_time;
 mod loaded;
+mod local_tag_length;
 mod loops;
 mod lost_setting;
 mod member_id;
@@ -564,6 +573,7 @@ mod parallel;
 mod param_in_edit;
 mod path_slash;
 mod path_word;
+mod plain_appearance;
 mod plugin_time;
 mod private_guides;
 mod random_source;
@@ -603,6 +613,7 @@ mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
 mod unmarked_paint;
+mod unnamed_snap;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -785,12 +796,15 @@ pub enum Rule {
     EnglishLabel,
     ClearedCache,
     LinkOnUi,
+    UnnamedSnap,
+    LocalTagLength,
     IdleFrame,
     UntargetedField,
     UnmarkedClipPaint,
     LostSymbolSize,
     ComplexType,
     FixedChunks,
+    PlainAppearance,
     TestOnlyFn,
     DevDependency,
     MovedFrame,
@@ -932,12 +946,15 @@ impl Rule {
         Rule::EnglishLabel,
         Rule::ClearedCache,
         Rule::LinkOnUi,
+        Rule::UnnamedSnap,
+        Rule::LocalTagLength,
         Rule::IdleFrame,
         Rule::UntargetedField,
         Rule::UnmarkedClipPaint,
         Rule::LostSymbolSize,
         Rule::ComplexType,
         Rule::FixedChunks,
+        Rule::PlainAppearance,
         Rule::TestOnlyFn,
         Rule::DevDependency,
         Rule::MovedFrame,
@@ -1079,12 +1096,15 @@ impl Rule {
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
             Rule::LinkOnUi => "link-on-ui",
+            Rule::UnnamedSnap => "unnamed-snap",
+            Rule::LocalTagLength => "local-tag-length",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
             Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
             Rule::FixedChunks => "fixed-chunks",
+            Rule::PlainAppearance => "plain-appearance",
             Rule::TestOnlyFn => "test-only-fn",
             Rule::DevDependency => "dev-dependency",
             Rule::MovedFrame => "moved-frame",
@@ -1425,6 +1445,12 @@ impl Rule {
             Rule::LinkOnUi => {
                 "run the command through `placing::update`, `placing::relink`, `placing::relink_one` or `placing::embed` of crates/ui-egui, which read the files on another thread first. In a function that one of them runs, say so in an allow comment"
             }
+            Rule::UnnamedSnap => {
+                "give the `impl Tool` a `hover_object` that names the object the hover snaps to, as in `self.snap.hover_object(cx, p)`: Smart Guides › Object Highlighting outlines it. If the tool must show no outline, say so in an allow comment"
+            }
+            Rule::LocalTagLength => {
+                "measure the name as the file has it: the text after the `<`, up to whitespace, `/` or `>`. In `<svg:feFlood>` the local name is `feFlood`. If the length is no offset into the text, say so in an allow comment"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
@@ -1440,6 +1466,9 @@ impl Rule {
             }
             Rule::FixedChunks => {
                 "take the chunks as arrays, and the rest of the slice from `.1` of `as_chunks` where the code reads `remainder()`: Clippy fails the build on a fixed size (`chunks_exact_to_as_chunks`)"
+            }
+            Rule::PlainAppearance => {
+                "end the value with `.into()`, or assign to `*n.appearance`: the `appearance` of a node is a `Shared<Appearance>`, so the plain value does not compile"
             }
             Rule::TestOnlyFn => {
                 "remove the function and test the code that ships in its place, or put `#[cfg(test)]` on it: the build without the tests fails on dead code"
@@ -1587,6 +1616,8 @@ fn route_gate_changed(
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
+/// An `unnamed-snap` hit also counts if the tool lost its `hover_object`, and a `local-tag-length` hit if the
+/// local that is measured got the local name.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1635,6 +1666,8 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::LinkOnUi
+            | Rule::UnnamedSnap
+            | Rule::LocalTagLength
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
@@ -4469,6 +4502,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
+    hits.extend(unnamed_snap::hits(&file, inherited_cfgs));
+    hits.extend(local_tag_length::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
@@ -4476,6 +4511,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
     hits.extend(name_clash::hits(&file));
+    hits.extend(plain_appearance::hits(&file));
     hits.extend(unwalked_chunk::hits(&file));
     hits.extend(role_pick::hits(&file));
     hits.extend(next_version::hits(&file));

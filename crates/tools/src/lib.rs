@@ -171,7 +171,8 @@ pub enum SurroundingUnit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
     /// The object: what the Eyedropper reads or changes, the type a Type tool edits or the path it
-    /// uses, or the object that a transform or drawing tool's click snaps to.
+    /// uses, the path the Scissors cut, or the object that the click of a transform tool, a drawing
+    /// tool or the Dimension tool snaps to.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
@@ -462,8 +463,9 @@ pub trait Tool: Send {
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
     /// pointer is there: the Eyedropper's source and the object whose anchor, center or path a
-    /// transform or drawing tool's click snaps to, as Smart Guides › Object Highlighting says, and
-    /// the type a Type tool would edit or the path it would set type in or along, whatever it says.
+    /// transform, drawing or Dimension tool's click snaps to or the Scissors cut, as Smart Guides ›
+    /// Object Highlighting says, and the type a Type tool would edit or the path it would set type in
+    /// or along, whatever it says.
     /// A snapping tool answers from its last snap, which can come from a hover, a press, or a
     /// dragged reference point. None when a click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
