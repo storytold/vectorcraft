@@ -769,7 +769,8 @@ fn replaced<'s>(
     let mut copied = 0;
     // The slot of each text, by element, for the `<use>` elements below.
     let mut slot_of = HashMap::new();
-    let mut reference_only = HashSet::new();
+    let mut switches = HashMap::new();
+    cx.numbers.borrow_mut().label_viewports = !foreign.is_empty();
     let mut inst = Instances::default();
     let mut missing = foreign.iter().filter(|v| **v != Placement::Hidden).count();
     let mut shown = foreign.iter();
@@ -795,6 +796,9 @@ fn replaced<'s>(
         }
         let built = if html {
             let Some((text, simplified)) = cx.label(style_t) else { continue };
+            if text.label_overflows() {
+                continue;
+            }
             if simplified {
                 inst.simplified.insert(slots.texts.len());
             }
@@ -808,11 +812,14 @@ fn replaced<'s>(
         let Some((text, paints)) = built else { continue };
         let mut out = String::new();
         let index = slots.texts.len();
-        if placement == Placement::ReferenceOnly {
-            // Leave the foreignObject untouched so usvg still selects the SVG fallback.
-            // Each use of this id will emit its own placeholder, even with unchanged styles.
-            reference_only.insert(t.id());
-        } else if clip_child {
+        let inline = if let Placement::Switch(selection) = placement {
+            let selected = cx.selects_label(style_t, selection);
+            switches.insert(t.id(), (selection, selected));
+            selected
+        } else {
+            true
+        };
+        if clip_child {
             let id = format!("{}{index}-c", slots.prefix);
             let props = clip_props(&cx.css, Some(style_t), None);
             clip_placeholder(&mut out, q, &id, &own_transform(&cx.css, style_t), &props, t, text.marker);
@@ -821,26 +828,26 @@ fn replaced<'s>(
             if t.attribute("id").is_some() {
                 placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
             }
-        } else {
+        } else if inline {
             placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
         }
         copied = r.end;
-        if placement != Placement::ReferenceOnly {
+        if inline {
             edits.push((r, out));
         }
         slot_of.insert(t.id(), index);
         // Where a `<use>` passes on the same as is passed on here, this slot serves.
         if let Some(around) = style_t.parent_element() {
-            inst.memo.insert((index, cx.environment(around)), None);
+            inst.memo.insert((index, cx.environment(around)), Some(index));
         }
         slots.texts.push(text);
         inst.paints.push(paints);
     }
     if !slots.texts.is_empty() {
         clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, reference_only, &mut slots, &mut inst, &mut edits, warnings);
+        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, switches, &mut slots, &mut inst, &mut edits, warnings);
     }
-    warnings.extend(foreign_object::warning(missing));
+    warnings.extend(foreign_object::warning(missing + inst.omitted.len()));
     match inst.simplified.len() {
         0 => {}
         1 => warnings.push("1 HTML label (foreignObject) was imported with simplified HTML styling".into()),
@@ -965,7 +972,10 @@ fn clip_uses(
             continue;
         }
         let style_t = style_ids.get(id).copied().filter(|s| s.tag_name() == t.tag_name());
-        let i = style_t.map_or(shared, |s| use_slot(cx, style_xml, slots, inst, shared, s, style_u, warnings));
+        let Some(i) = style_t.map_or(Some(shared), |s| use_slot(cx, style_xml, slots, inst, shared, s, style_u, warnings)) else {
+            edits.push((u.range(), String::new()));
+            continue;
+        };
         let Some(marker) = slots.texts.get(i).map(|text| text.marker) else { continue };
         let placed = use_placement(cx, u, style_u);
         let text_xf = match style_t {
@@ -1009,10 +1019,12 @@ fn clip_uses(
 struct Instances {
     /// Count a simplified XHTML label only once, even through multiple uses.
     simplified: HashSet<usize>,
+    /// Like the source warning, count a label with omitted copies only once.
+    omitted: HashSet<usize>,
     /// The `url(#…)` paints of each slot, by index.
     paints: Vec<Vec<String>>,
     /// The slot made for each text's slot and what the text inherits ([`Ctx::environment`]);
-    /// `None` where the text's own slot serves.
+    /// `None` where reusing the text's own slot would show different content.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
     /// [`Instances::most`].
@@ -1083,17 +1095,17 @@ fn use_slot(
     style_t: XNode,
     style_u: XNode,
     warnings: &mut Vec<String>,
-) -> usize {
+) -> Option<usize> {
     // A `<use>` inside the text it shows would make the text inherit from itself.
     if cx.lineage(style_u).any(|a| a == style_t) {
-        return shared;
+        return Some(shared);
     }
     instance_slot(&cx.instance(style_t, style_u), style_xml, slots, inst, shared, style_t, warnings)
 }
 
 /// The slot of text `style_t` (slot `shared`) in the styles `shown` of what a `<use>` shows. When
 /// what it inherits there changes it, it gets a new slot; otherwise the result is `shared`. Copies
-/// of the text that inherit the same share one.
+/// of the text that inherit the same share one. None omits a copy that cannot safely use the source.
 fn instance_slot(
     shown: &Ctx,
     style_xml: &roxmltree::Document,
@@ -1102,11 +1114,11 @@ fn instance_slot(
     shared: usize,
     style_t: XNode,
     warnings: &mut Vec<String>,
-) -> usize {
-    let Some(around) = shown.parent(style_t) else { return shared };
+) -> Option<usize> {
+    let Some(around) = shown.parent(style_t) else { return Some(shared) };
     let key = (shared, shown.environment(around));
     if let Some(slot) = inst.memo.get(&key) {
-        return slot.unwrap_or(shared);
+        return *slot;
     }
     let label = text_label(style_t);
     let work = if inst.work < Instances::most() {
@@ -1119,12 +1131,23 @@ fn instance_slot(
         1
     };
     if !inst.takes(work, warnings) {
-        return shared;
+        return Some(shared);
     }
     let mut found = vec![];
     let built = if is_foreign(style_t) {
-        // If the instance cannot fit, keep the shared label and report the lost styling.
-        let built = shown.label(style_t);
+        // A visible descendant can override a hidden use. Falling back to the
+        // source when the copy overflows must not bring hidden characters back.
+        let built = match shown.label(style_t) {
+            Some((text, _)) if text.label_overflows() => {
+                if slots.texts.get(shared).is_some_and(|s| s.obj.plain_text() != text.obj.plain_text()) {
+                    inst.omitted.insert(shared);
+                    inst.memo.insert(key, None);
+                    return None;
+                }
+                None
+            }
+            other => other,
+        };
         if built.as_ref().map_or_else(
             || {
                 slots.texts.get(shared).is_some_and(|t| t.force_visible)
@@ -1159,8 +1182,9 @@ fn instance_slot(
         inst.paints.push(paints);
         slots.texts.len() - 1
     });
+    let slot = Some(slot.unwrap_or(shared));
     inst.memo.insert(key, slot);
-    slot.unwrap_or(shared)
+    slot
 }
 
 /// The transform `<use>` `u` places what it shows with: its own, then its `x`/`y` offset (in its
@@ -1410,6 +1434,8 @@ struct Ctx {
 /// The numbers [`Ctx::environment`] gives.
 #[derive(Default)]
 struct Numbers {
+    /// Percentage labels inherit the viewport as well as text properties.
+    label_viewports: bool,
     /// The number of what each element read so far sets itself; `None` where it sets nothing.
     own: HashMap<roxmltree::NodeId, Option<usize>>,
     sets: HashMap<Vec<(String, String)>, usize>,
@@ -1424,7 +1450,7 @@ impl Numbers {
         let own = match self.own.get(&n.id()) {
             Some(own) => *own,
             None => {
-                let set = passed_on(n, css);
+                let set = passed_on(n, css, self.label_viewports);
                 let next = self.sets.len();
                 let own = if set.is_empty() { None } else { Some(*self.sets.entry(set).or_insert(next)) };
                 self.own.insert(n.id(), own);
@@ -1441,9 +1467,15 @@ impl Numbers {
 
 /// The attributes and properties element `n` sets, sorted, without those known to change nothing in
 /// a text that inherits from it.
-fn passed_on(n: XNode, css: &Styles) -> Vec<(String, String)> {
+fn passed_on(n: XNode, css: &Styles, label_viewports: bool) -> Vec<(String, String)> {
+    // The slot and group-copy caches both need the viewport established along
+    // this lineage. Width and height on ordinary shapes still don't inherit.
+    let svg = label_viewports && n.has_tag_name("svg");
+    let viewport = svg || label_viewports && n.has_tag_name("symbol");
     let stays = |name: &str| {
-        matches!(name, "id" | "class" | "style" | "x" | "y" | "width" | "height" | "href" | "viewBox" | "transform")
+        matches!(name, "id" | "class" | "style" | "x" | "y" | "href" | "transform")
+            || matches!(name, "width" | "height") && !svg
+            || name == "viewBox" && !viewport
             || matches!(name, "opacity" | "clip-path" | "mask" | "filter" | "mix-blend-mode" | "isolation" | "display")
             || (name.starts_with("data-") && name != FACE)
     };
@@ -1614,6 +1646,10 @@ impl Ctx {
     /// Element `n` and the elements it inherits from, nearest first.
     fn lineage<'a, 'i>(&self, n: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
         std::iter::successors(Some(n), |a| self.parent(*a))
+    }
+
+    fn selects_label(&self, label: XNode, selection: foreign_object::Selection) -> bool {
+        label.parent_element().is_some_and(|switch| selection.selects(|name| self.prop(switch, name)))
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

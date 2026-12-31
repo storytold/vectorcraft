@@ -6,7 +6,21 @@ use super::{Affine, Ctx, FontDb, Justify, Paint, PendingText, Rect, TextKind, Te
 use std::str::FromStr;
 use vectorcraft_doc::AreaFit;
 
+impl PendingText {
+    pub(super) fn label_overflows(&self) -> bool {
+        vectorcraft_text::layout(FontDb::global(), &self.obj).overflow
+    }
+}
+
 impl Ctx {
+    fn label_block(&self, n: XNode) -> bool {
+        match self.css.own(n, "display").as_deref() {
+            Some("block") => true,
+            Some("inline") => false,
+            _ => matches!(n.tag_name().name(), "div" | "p"),
+        }
+    }
+
     /// Nested SVG viewports and symbol view boxes set the percentage basis in local units.
     fn label_viewport(&self, n: XNode) -> (f64, f64) {
         let ancestors: Vec<_> =
@@ -31,9 +45,19 @@ impl Ctx {
         if w <= 0.0 || h <= 0.0 || [x, y, x + w, y + h].iter().any(|v| !(*v as f32).is_finite()) {
             return None;
         }
-        let mut label = Label::default();
-        for child in n.children() {
-            label.collect(self, child)?;
+        let collect = |hidden| {
+            let mut label = Label::default();
+            for child in n.children() {
+                label.collect(self, child, hidden)?;
+            }
+            Some(label)
+        };
+        let hidden = matches!(self.prop(n, "visibility").as_deref(), Some("hidden" | "collapse"));
+        let mut label = collect(hidden)?;
+        // A visible use may be the only place this label draws. Keep a slot for
+        // it even when the source inherits hidden. Its marker still inherits visibility.
+        if self.hosts.is_empty() && hidden && label.align.is_empty() {
+            label = collect(false)?;
         }
         let mut obj = with_runs(label.runs);
         obj.para.justify = label.align.first()?.1;
@@ -49,9 +73,6 @@ impl Ctx {
         // Wrapping and unbreakable text can both overflow with a substitute font.
         obj.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::DEFAULT_MIN_PERCENT };
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, w, h)) };
-        if vectorcraft_text::layout(FontDb::global(), &obj).overflow {
-            return None;
-        }
         obj.xf = Affine::translate((x, y));
         let marker = Rect::new(x, y, x + w, y + h);
         let servers = vec![(None, None); obj.runs.len()];
@@ -80,10 +101,10 @@ impl Label {
         self.pending = self.runs.last().filter(|r| !r.text.ends_with('\n')).map(|_| '\n');
     }
 
-    fn collect(&mut self, cx: &Ctx, n: XNode) -> Option<()> {
+    fn collect(&mut self, cx: &Ctx, n: XNode, hidden: bool) -> Option<()> {
         if n.is_text() {
             let parent = n.parent_element()?;
-            if !matches!(cx.prop(parent, "visibility").as_deref(), Some("hidden" | "collapse")) {
+            if !hidden {
                 self.append(cx, parent, n.text()?)?;
             }
         } else if n.is_element() {
@@ -96,12 +117,16 @@ impl Label {
             if n.tag_name().namespace() != Some("http://www.w3.org/1999/xhtml") {
                 return None;
             }
+            let hidden = match cx.css.own(n, "visibility").as_deref() {
+                Some("hidden" | "collapse") => true,
+                Some("visible") => false,
+                _ => hidden,
+            };
             self.simplified |= simplifies_box(&cx.css.declared(n));
             let block = match n.tag_name().name() {
-                "div" | "p" => true,
-                "span" => false,
+                "div" | "p" | "span" => cx.label_block(n),
                 "br" if !n.has_children() => {
-                    if matches!(cx.prop(n, "visibility").as_deref(), Some("hidden" | "collapse")) {
+                    if hidden {
                         return Some(());
                     }
                     if self.pending.take() == Some('\n')
@@ -124,7 +149,7 @@ impl Label {
                 self.boundary();
             }
             for child in n.children() {
-                self.collect(cx, child)?;
+                self.collect(cx, child, hidden)?;
             }
             if block {
                 self.boundary();
@@ -178,9 +203,11 @@ impl Label {
             self.force_visible =
                 parent.ancestors().take_while(|a| !is_foreign(*a)).any(|a| cx.css.own(a, "visibility").as_deref() == Some("visible"));
         }
-        // Native auto leading does not reproduce CSS line boxes. Check the effective
-        // value on the text so a descendant can reset inherited spacing to normal.
-        self.simplified |= cx.prop(parent, "line-height").is_some_and(|v| !matches!(v.as_str(), "normal" | "initial"));
+        // A span can reset its own leading, but the nearest block still sets a
+        // minimum line height (CSS 2.1 §10.8.1).
+        let spaced = |n| cx.prop(n, "line-height").is_some_and(|v| !matches!(v.as_str(), "normal" | "initial"));
+        let block = parent.ancestors().take_while(|a| !is_foreign(*a)).find(|a| cx.label_block(*a));
+        self.simplified |= spaced(parent) || block.is_some_and(|b| b != parent && spaced(b));
         // HTML glyphs take color, never an inherited SVG fill or stroke.
         let mut style = cx.elem(parent).style.clone();
         let color = cx.prop(parent, "color").unwrap_or_else(|| "black".into());

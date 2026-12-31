@@ -2398,6 +2398,27 @@ fn html_label_wrapping_fits() {
 }
 
 #[test]
+fn html_label_block_spans_start_lines() {
+    let (doc, warnings) = import_html_label("<span style='display:block'>A</span><span style='display:block'>B</span>");
+    assert_eq!(texts(&doc)[0].plain_text(), "A\nB");
+    assert!(!warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
+}
+
+#[test]
+fn html_label_inline_divs_share_a_line() {
+    let (doc, warnings) = import_html_label("<div style='display:inline'>A</div><div style='display:inline'>B</div>");
+    assert_eq!(texts(&doc)[0].plain_text(), "AB");
+    assert!(!warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
+}
+
+#[test]
+fn html_label_inline_block_warns() {
+    let (doc, warnings) = import_html_label("<span style='display:inline-block'>A</span>");
+    assert_eq!(texts(&doc)[0].plain_text(), "A");
+    assert!(warnings.iter().any(|w| w.starts_with("1 ") && w.contains("simplified")), "{warnings:?}");
+}
+
+#[test]
 fn html_label_simplified_boxes() {
     let styles = [
         "padding:4px",
@@ -2526,17 +2547,21 @@ fn html_label_xhtml_extension_survives_a_styled_copy() {
 
 #[test]
 fn html_label_inherited_line_height() {
-    for (style, simplified) in [("inherit", true), ("normal", false)] {
+    for (block, style, simplified) in
+        [("inherit", "inherit", true), ("inherit", "normal", true), ("3", "normal", true), ("normal", "inherit", false), ("normal", "1.5", true)]
+    {
         let label = foreign(
             r#"style="line-height:1.5""#,
-            &format!(r#"<div xmlns="http://www.w3.org/1999/xhtml"><span style="line-height:{style}">One<br/>Two</span></div>"#),
+            &format!(
+                r#"<div xmlns="http://www.w3.org/1999/xhtml" style="line-height:{block}"><span style="line-height:{style}">One<br/>Two</span></div>"#
+            ),
         );
         let (doc, warnings) = import_with_report(&svg(&label)).unwrap();
         assert_eq!(texts(&doc)[0].plain_text(), "One\nTwo");
         assert_eq!(
             warnings.iter().any(|w| w.starts_with("1 ") && w.contains("simplified") && vectorcraft_svg::is_loss(w)),
             simplified,
-            "{style}: {warnings:?}"
+            "{block}/{style}: {warnings:?}"
         );
     }
 }
@@ -2559,6 +2584,17 @@ fn html_label_visible_overflow_in_hidden_use() {
         import_with_report(&svg(&format!(r##"<defs><g id="a">{label}</g></defs><use href="#a" visibility="hidden" font-size="500"/>"##))).unwrap();
     assert_eq!(texts(&doc)[0].plain_text(), "Shown");
     assert!(warnings.iter().any(|w| w.starts_with("1 ") && w.contains("simplified")), "{warnings:?}");
+
+    let mixed = foreign("id='label'", r#"<div xmlns="http://www.w3.org/1999/xhtml">A<span style="visibility:visible">B</span></div>"#);
+    for id in ["group", "label"] {
+        let (doc, warnings) =
+            import_with_report(&svg(&format!("<g id='group'>{mixed}</g><use href='#{id}' visibility='hidden' font-size='500'/>"))).unwrap();
+        let items = texts(&doc);
+        assert_eq!(items.len(), 1, "{id}: {warnings:?}");
+        assert_eq!(items[0].plain_text(), "AB");
+        assert!(warnings.iter().any(|w| w.starts_with("1 object") && w.contains("left out")), "{id}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("simplified")), "{warnings:?}");
+    }
 }
 
 #[test]
@@ -2613,4 +2649,109 @@ fn html_label_symbol_percentages() {
         }
     });
     assert_eq!(labels, 1);
+}
+
+#[test]
+fn html_label_switch_keeps_source_fallback_when_use_removes_fill() {
+    let label = foreign("", LABEL);
+    let group = format!(r#"<g id="a"><switch>{label}<rect width="15" height="10"/></switch></g>"#);
+    let copy = r##"<use href="#a" x="10" fill="none"/>"##;
+    for body in [format!("{group}{copy}"), format!("{copy}{group}")] {
+        let (doc, warnings) = import_with_report(&svg(&body)).unwrap();
+        assert_eq!(rects(&doc), 1, "{warnings:?}");
+        let labels = texts(&doc);
+        assert_eq!(labels.len(), 1);
+        assert_frame(labels[0], Rect::new(30.0, 30.0, 190.0, 70.0));
+    }
+}
+
+#[test]
+fn html_label_switch_keeps_copy_fallback_when_use_restores_fill() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<g fill="none"><g id="a"><switch>{label}<rect width="15" height="10"/></switch></g></g>
+        <use href="#a" fill="red" x="10"/>"##
+    )))
+    .unwrap();
+    assert_eq!(rects(&doc), 1, "{warnings:?}");
+    let labels = texts(&doc);
+    assert_eq!(labels.len(), 1);
+    assert_frame(labels[0], Rect::new(20.0, 30.0, 180.0, 70.0));
+}
+
+#[test]
+fn html_label_switch_visibility_is_local_to_each_use() {
+    let label = foreign("", r#"<div xmlns="http://www.w3.org/1999/xhtml" style="visibility:visible">Shown</div>"#);
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<defs><g id="a"><switch>{label}<text y="20">Fallback</text></switch></g></defs>
+        <use href="#a" visibility="hidden"/><use href="#a" visibility="visible"/>"##
+    )))
+    .unwrap();
+    assert_eq!(texts(&doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Shown", "Fallback"], "{warnings:?}");
+}
+
+#[test]
+fn html_label_direct_use_outside_symbol_has_its_own_viewport() {
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<symbol id="s" viewBox="0 0 50 40">
+      <foreignObject id="label" width="100%" height="100%">{LABEL}</foreignObject>
+      </symbol><use href="#s" width="50" height="40"/><use href="#label"/>"##
+    )))
+    .unwrap();
+    assert!(art(&doc).iter().any(|n| matches!(&n.kind, NodeKind::SymbolInstance { .. })), "{warnings:?}");
+    let items = texts(&doc);
+    assert_eq!(items.len(), 1, "{warnings:?}");
+    assert_frame(items[0], Rect::new(0.0, 0.0, 200.0, 120.0));
+    let mut labels = 0;
+    doc.symbols[0].art.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            labels += 1;
+            assert_frame(t, Rect::new(0.0, 0.0, 50.0, 40.0));
+        }
+    });
+    assert_eq!(labels, 1);
+}
+
+#[test]
+fn html_label_group_uses_in_different_viewports() {
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<defs><g id="a"><foreignObject width="50%" height="50%">{LABEL}</foreignObject></g></defs>
+        <svg width="100" height="80"><use href="#a" color="red"/></svg>
+        <svg width="160" height="100"><use href="#a" color="red"/></svg>
+        <use href="#a"/>"##
+    )))
+    .unwrap();
+    let items = texts(&doc);
+    assert_eq!(items.len(), 3, "{warnings:?}");
+    assert_frame(items[0], Rect::new(0.0, 0.0, 50.0, 40.0));
+    assert_frame(items[1], Rect::new(0.0, 0.0, 80.0, 50.0));
+    assert_frame(items[2], Rect::new(0.0, 0.0, 100.0, 60.0));
+}
+
+#[test]
+fn html_label_switch_visible_instance_of_hidden_source() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<g visibility="hidden"><g id="a">
+        <switch>{label}<rect width="15" height="10"/></switch></g></g>
+        <use href="#a" fill="none" visibility="visible"/><use href="#a" visibility="visible" x="20"/>"##
+    )))
+    .unwrap();
+    assert_eq!(rects(&doc), 1);
+    assert_eq!(texts(&doc).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Label"], "{warnings:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn html_label_nested_use_switch_tracks_stroke() {
+    let label = foreign("", LABEL);
+    let (doc, warnings) = import_with_report(&svg(&format!(
+        r##"<defs>
+        <g id="a"><switch>{label}<line x2="20" y2="10"/></switch></g><g id="b"><use href="#a"/></g></defs>
+        <use href="#b" stroke="red"/><use href="#b" x="10"/>"##
+    )))
+    .unwrap();
+    assert_eq!(rects(&doc), 1, "{warnings:?}");
+    assert_eq!(texts(&doc).len(), 1);
+    assert_frame(texts(&doc)[0], Rect::new(30.0, 30.0, 190.0, 70.0));
 }

@@ -73,7 +73,7 @@ pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
 pub(super) enum Placement {
     Hidden,
     Inline,
-    ReferenceOnly,
+    Switch(Selection),
 }
 
 /// Which objects need text or a warning, in document order. The prepass can change node ids
@@ -83,15 +83,15 @@ pub(super) fn shown(xml: &roxmltree::Document) -> Vec<Placement> {
         return vec![];
     }
     let shown = Shown { measure: Measure::new(xml), drawn: RefCell::default() };
-    let mut selected = HashSet::new();
+    let mut selected = HashMap::new();
     let found = shown.foreign_objects(xml.root_element(), &mut selected);
     xml.descendants()
         .filter(|n| is_foreign(*n))
         .map(|n| {
             if !found.contains(&n.id()) {
                 Placement::Hidden
-            } else if n.parent_element().and_then(svg_name) == Some("switch") && !selected.contains(&n.id()) {
-                Placement::ReferenceOnly
+            } else if n.parent_element().and_then(svg_name) == Some("switch") {
+                Placement::Switch(selected.get(&n.id()).copied().unwrap_or_default())
             } else {
                 Placement::Inline
             }
@@ -126,6 +126,32 @@ struct Place {
     stroke: bool,
 }
 
+/// One bit for each combination of inherited visibility, fill and stroke in
+/// which the switch needs the label. A use can differ from its source.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Selection(u8);
+
+impl Selection {
+    pub(super) fn selects(self, prop: impl Fn(&str) -> Option<String>) -> bool {
+        self.0 & ROOT.with(prop).bit() != 0
+    }
+}
+
+impl Place {
+    fn bit(self) -> u8 {
+        1 << (u8::from(self.hidden) | (u8::from(self.fill) << 1) | (u8::from(self.stroke) << 2))
+    }
+
+    fn with(self, own: impl Fn(&str) -> Option<String>) -> Self {
+        let paint = |name: &str, around: bool| own(name).map_or(around, |v| !matches!(v.as_str(), "none" | "transparent"));
+        Self {
+            hidden: own("visibility").map_or(self.hidden, |v| matches!(v.as_str(), "hidden" | "collapse")),
+            fill: paint("fill", self.fill),
+            stroke: paint("stroke", self.stroke),
+        }
+    }
+}
+
 /// Where the root element stands.
 const ROOT: Place = Place { hidden: false, fill: true, stroke: false };
 
@@ -140,7 +166,7 @@ struct Shown<'a, 'i> {
 impl<'a, 'i> Shown<'a, 'i> {
     /// The `<foreignObject>`s that import doesn't replace and a browser shows, from `root` down.
     /// Each element is looked at once for each [`Place`] it has, however many `<use>`s show it.
-    fn foreign_objects(&self, root: XNode<'a, 'i>, selected: &mut HashSet<roxmltree::NodeId>) -> HashSet<roxmltree::NodeId> {
+    fn foreign_objects(&self, root: XNode<'a, 'i>, selected: &mut HashMap<roxmltree::NodeId, Selection>) -> HashSet<roxmltree::NodeId> {
         let mut found = HashSet::new();
         let mut seen = HashSet::new();
         let mut todo = vec![(root, ROOT)];
@@ -165,7 +191,7 @@ impl<'a, 'i> Shown<'a, 'i> {
                         && (browser == import || !import.is_some_and(|i| self.draws(i, place, 0)))
                     {
                         if is_foreign(c) {
-                            selected.insert(c.id());
+                            selected.entry(c.id()).or_default().0 |= place.bit();
                         }
                         todo.push((c, place));
                     }
@@ -222,13 +248,7 @@ impl<'a, 'i> Shown<'a, 'i> {
 
     /// The place inside element `n`, which stands in `around`.
     fn inside(&self, n: XNode, around: Place) -> Place {
-        let own = |name: &str| self.css().own(n, name).filter(|v| v != "inherit");
-        let paint = |name: &str, around: bool| own(name).map_or(around, |v| !matches!(v.as_str(), "none" | "transparent"));
-        Place {
-            hidden: own("visibility").map_or(around.hidden, |v| matches!(v.as_str(), "hidden" | "collapse")),
-            fill: paint("fill", around.fill),
-            stroke: paint("stroke", around.stroke),
-        }
+        around.with(|name| self.css().own(n, name).filter(|v| v != "inherit"))
     }
 
     fn css(&self) -> &Styles {
@@ -336,7 +356,7 @@ pub(super) fn simplifies_box(declared: &HashMap<String, String>) -> bool {
         || has_border(declared)
         || has_shadow(declared)
         || declared.iter().any(|(key, value)| match key.as_str() {
-            "display" => matches!(value.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid"),
+            "display" => !matches!(value.as_str(), "block" | "inline" | "none"),
             "opacity" => {
                 let (number, full) = value.strip_suffix('%').map_or((value.as_str(), 1.0), |v| (v, 100.0));
                 number.parse::<f64>().is_ok_and(|v| v > 0.0 && v < full)
