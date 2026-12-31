@@ -810,6 +810,13 @@ impl Session {
             r?;
             settled = warnings;
         }
+        // A held join is committed before the lent tool previews from the document: its interaction
+        // started before the join, so previewing from it would drop the join.
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            let (r, warnings) = self.collect_settled_warnings(|s| s.commit_interaction());
+            r?;
+            settled.extend(warnings);
+        }
         // The Selection and Group Selection tools act on the instance whole.
         self.select_whole_instance(id);
         // The lending tool does not see the press: it counts as a press elsewhere for the clicks a
@@ -3409,9 +3416,15 @@ impl Session {
             self.notify_text_tool(cmd);
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.after_command(cx));
+        let cancel = acts.iter().any(|a| matches!(a, Action::Cancel));
         // The command itself succeeded: a failure here only leaves the edit as it was.
         if let Err(e) = self.apply_actions(acts) {
             log::warn!("ending the text edit: {e}");
+        }
+        // A canceled drag restores the freeform point selection saved at its press, adjusted for
+        // any outside edit; the drag's own gesture is gone, so its release will not restore it.
+        if cancel && let Some(point) = self.press_point.take() {
+            self.freeform_point = point;
         }
     }
 

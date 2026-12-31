@@ -434,6 +434,13 @@ impl Gesture {
         self.began
     }
 
+    /// Is a drag that has begun still on the paint it edits: the same object, paint row, draw
+    /// mode, point count and lines? A colour, spread or selection change does not renumber the
+    /// points or lines the drag captured, so the drag goes on.
+    pub(super) fn still_drags(&self, a: &Annotator, owner: LineOwner) -> bool {
+        self.owner == owner && self.mode == a.freeform.mode && self.points.len() == a.freeform.points.len() && self.lines == a.freeform.lines
+    }
+
     /// Is the gradient the press saw still the annotator's: the same object and paint row, draw
     /// mode, points and lines? A command from outside the tool that changed any of them may have
     /// renumbered the points or lines the press captured, so the press is dropped. A click inside

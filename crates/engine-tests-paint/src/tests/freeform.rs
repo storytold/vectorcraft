@@ -1843,3 +1843,100 @@ fn a_dropped_drag_of_a_point_keeps_it_selected() {
         assert_eq!(s.selected_freeform_point(), Some(0), "back inside: {back}");
     }
 }
+
+/// An outside colour change during a begun point drag keeps the gesture, so the release commits
+/// the move as its own step after the colour command.
+#[test]
+fn a_color_change_during_a_point_drag_keeps_the_move_as_its_own_step() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for real_time in [true, false] {
+        let (mut s, id) = freeform_rect();
+        s.prefs.real_time_drawing = real_time;
+        run(&mut s, "paint.editGradient", json!({"mode": "points"}));
+        let p = run(&mut s, "paint.freeform.addPoint", json!({"at": [150.0, 150.0]}))["index"].as_u64().unwrap() as usize;
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": p}));
+        let before = points(&s, id);
+        let at = before.points[p].at;
+        let old = before.points[p].color.to_hex();
+        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("gradient", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 10.0, at.y + 5.0), v).unwrap();
+        assert!(s.in_interaction(), "{real_time}: the point drag is open");
+        run(&mut s, "paint.freeform.setPoint", json!({"index": p, "color": "#00ff00"}));
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 10.0, at.y + 5.0), v).unwrap();
+        assert!(!s.in_interaction(), "{real_time}: the drag is committed");
+        let moved = points(&s, id);
+        assert!(close(moved.points[p].at, Point::new(at.x + 10.0, at.y + 5.0)), "{real_time}: the point moved");
+        assert_eq!(moved.points[p].color.to_hex(), "#00ff00", "{real_time}: the colour is kept");
+        run(&mut s, "edit.undo", json!({}));
+        let undone_move = points(&s, id);
+        assert_eq!(undone_move.points[p].at, before.points[p].at, "{real_time}: Undo takes back the move");
+        assert_eq!(undone_move.points[p].color.to_hex(), "#00ff00", "{real_time}: the colour stays");
+        run(&mut s, "edit.undo", json!({}));
+        let undone_color = points(&s, id);
+        assert_eq!(undone_color.points[p].at, before.points[p].at, "{real_time}: the point stays put");
+        assert_eq!(undone_color.points[p].color.to_hex(), old, "{real_time}: Undo then takes back the colour");
+    }
+}
+
+/// Deselecting during a begun point drag ends the drag cleanly: no interaction stays open after the
+/// release.
+#[test]
+fn a_deselect_during_a_point_drag_leaves_no_interaction_open() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for real_time in [true, false] {
+        let (mut s, id) = freeform_rect();
+        s.prefs.real_time_drawing = real_time;
+        run(&mut s, "paint.editGradient", json!({"mode": "points"}));
+        let p = run(&mut s, "paint.freeform.addPoint", json!({"at": [150.0, 150.0]}))["index"].as_u64().unwrap() as usize;
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": p}));
+        let at = points(&s, id).points[p].at;
+        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("gradient", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, at.x + 10.0, at.y + 5.0), v).unwrap();
+        assert!(s.in_interaction(), "{real_time}: the point drag is open");
+        run(&mut s, "select.none", json!({}));
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 10.0, at.y + 5.0), v).unwrap();
+        assert!(!s.in_interaction(), "{real_time}: no interaction is open after the release");
+    }
+}
+
+/// A Cmd/Ctrl drag right after a joining click commits the join before the lent Selection tool
+/// previews from the document, so the line stays and Undo takes back the move and the join one at
+/// a time.
+#[test]
+fn a_cmd_drag_after_a_joining_click_keeps_the_join() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    let (a, b) = (add(&mut s, [120.0, 120.0]), add(&mut s, [180.0, 120.0]));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": a}));
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (a_at, b_at) = (points(&s, id).points[a].at, points(&s, id).points[b].at);
+    click(&mut s, a_at);
+    click(&mut s, b_at);
+    assert_eq!(points(&s, id).lines, vec![vec![a, b]]);
+    assert!(s.in_interaction(), "the join is held open after the click");
+    let joined = points(&s, id);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, b_at.x, b_at.y).with_mods(cmd), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, b_at.x + 10.0, b_at.y).with_mods(cmd), v).unwrap();
+    assert!(s.in_interaction(), "the lent Selection tool drags the art");
+    s.pointer(&PointerEvent::new(PointerKind::Up, b_at.x + 10.0, b_at.y).with_mods(cmd), v).unwrap();
+    assert!(!s.in_interaction(), "the drag and the join are committed");
+    let moved = points(&s, id);
+    assert_eq!(moved.lines, vec![vec![a, b]], "the join stays after the Cmd drag");
+    assert!(close(moved.points[b].at, Point::new(b_at.x + 10.0, b_at.y)), "the drag moves the point with the object");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(points(&s, id), joined, "Undo takes back the move and keeps the join");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(points(&s, id).lines.is_empty(), "Undo then takes back the join");
+}

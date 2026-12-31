@@ -1045,6 +1045,7 @@ impl Tool for GradientTool {
     /// point and line indices on: drop the press so its release connects nothing stale. The
     /// active line is checked against the gradient as well.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let mut out = vec![];
         // A proxy focus or Appearance row command changes cx.fill_active/appearance_item without
         // changing the paint a held press captured. Check the original paint so that these changes
         // do not discard that press.
@@ -1053,17 +1054,24 @@ impl Tool for GradientTool {
         let item = captured.map_or_else(|| paint_item(cx), |owner| owner.item());
         if let Some(a) = FreeformAnnotator::of_paint_item(cx, stroke, item) {
             let owner = a.owner_on(cx, stroke);
-            if self.free.as_ref().is_some_and(|g| !g.still_matches(cx, &a, owner)) {
-                self.free = None;
+            let mismatched = self.free.as_ref().is_some_and(|g| if g.began() { !g.still_drags(&a, owner) } else { !g.still_matches(cx, &a, owner) });
+            if mismatched {
+                // A drag that cannot continue ends its interaction as it is dropped.
+                if self.free.take().is_some_and(|g| g.began()) {
+                    out.push(Action::Cancel);
+                }
             }
             self.lines.sync(owner, a.freeform.points.len(), &a.freeform.lines);
             // A command can select a point that is not on the active line: the next addition then
             // continues the selected point's own line, as after a drag release.
             self.lines.keep_selected(cx.freeform_point_on(a.id, a.item, stroke));
-        } else if self.free.is_some() {
-            self.free = None;
+        } else if self.free.take().is_some_and(|g| g.began()) {
+            out.push(Action::Cancel);
         }
-        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
+        if self.free_click.take().is_some() {
+            out.push(Action::Commit);
+        }
+        out
     }
 
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
