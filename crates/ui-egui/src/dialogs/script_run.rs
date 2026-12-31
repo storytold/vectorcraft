@@ -1282,7 +1282,7 @@ pub(crate) fn settle_print(app: &mut VectorcraftApp, result: DialogResult<PrintA
     }
     // The dialog is closed and the jobs are taken: a failure is reported in the status bar.
     if let Err(e) = crate::print::send_script_prints(app, jobs) {
-        app.status(e);
+        crate::script_runs::prints_not_sent(app, e);
     }
 }
 

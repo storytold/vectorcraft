@@ -510,6 +510,7 @@ fn create_font_is_available_with_or_without_an_active_drawing() {
     assert!(app.run("type.createFont", json!({"unexpected":true})).is_err());
     app.run("type.createFont", json!({})).unwrap();
     assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open));
+    app.ui.font_studio = None;
 
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     assert!(enabled(&app, "type.createFont"));

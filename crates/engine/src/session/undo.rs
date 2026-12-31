@@ -355,7 +355,8 @@ impl Session {
                 {
                     self.active_appearance_item = changed.before;
                 }
-                if st.discard_interaction().is_some() {
+                if let Some(it) = st.discard_interaction() {
+                    self.caps_lock = it.caps_lock.unwrap_or(self.caps_lock);
                     self.pending_paint = None;
                     st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
@@ -992,6 +993,7 @@ impl Session {
             st.new_type_attrs.clone_from(&scope.new_type.chosen);
         }
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
+        let caps_lock = interaction.as_ref().and_then(|it| it.caps_lock);
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
@@ -1007,6 +1009,7 @@ impl Session {
         st.revision += 1;
         if discarded_preview {
             self.pending_paint = None;
+            self.caps_lock = caps_lock.unwrap_or(self.caps_lock);
         }
         if active == Some(scope.uid) {
             if scope.preview_moved_row == Some(self.appearance_item_writes) {

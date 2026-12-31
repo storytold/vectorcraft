@@ -25,6 +25,7 @@ mod persp;
 mod place;
 mod plugin_tool;
 mod protocol;
+mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
@@ -49,6 +50,51 @@ fn call(s: &mut Server, id: u64, name: &str, args: Value) -> Value {
 
 fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn list_documents_tracks_the_current_sessions_tab_indices_without_editing() {
+    let mut s = Server::new(Box::new(Headless::new()));
+    let list = |s: &mut Server| {
+        let r = call(s, 1, "list_documents", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    let run = |s: &mut Server, command, params| {
+        let r = call(s, 2, "run_command", json!({"command":command,"params":params}));
+        assert_eq!(r["isError"], false, "{r}");
+    };
+    let inspect = |s: &mut Server| {
+        let r = call(s, 3, "doc_inspect", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    assert_eq!(list(&mut s), json!({"documents":[],"activeIndex":null}));
+    run(&mut s, "file.new", json!({"name":"First"}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First","dirty":false}],"activeIndex":0}));
+    // Once saved, the displayed tab title is its basename only, not its full
+    // path. The listing never returns the file's directory.
+    let temp = TempFolder::new("list-documents");
+    let path = temp.0.join("First.vectorcraft");
+    let save = call(&mut s, 4, "save_file", json!({"path":path}));
+    assert_eq!(save["isError"], false, "{save}");
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false}],"activeIndex":0}));
+    run(&mut s, "file.new", json!({"name":"Second"}));
+    run(&mut s, "shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10}));
+    let before = inspect(&mut s);
+    let both = json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false},{"index":1,"title":"Second","dirty":true}],"activeIndex":1});
+    assert_eq!(list(&mut s), both);
+    assert_eq!(inspect(&mut s), before, "listing neither activates nor creates an undo step");
+    run(&mut s, "document.move", json!({"from":1,"to":0}));
+    assert_eq!(
+        list(&mut s),
+        json!({"documents":[{"index":0,"title":"Second","dirty":true},{"index":1,"title":"First.vectorcraft","dirty":false}],"activeIndex":0})
+    );
+    run(&mut s, "document.activate", json!({"index":1}));
+    assert_eq!(inspect(&mut s)["title"], "First.vectorcraft");
+    assert_eq!(list(&mut s)["activeIndex"], 1);
+    run(&mut s, "file.close", json!({"index":1}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"Second","dirty":true}],"activeIndex":0}));
 }
 
 #[test]
@@ -294,6 +340,7 @@ fn tool_schemas_are_valid() {
         "command_run",
         "command_batch",
         "doc_inspect",
+        "list_documents",
         "render_preview",
         "ui_inspect",
         "ui_screenshot",
@@ -309,7 +356,7 @@ fn tool_schemas_are_valid() {
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
+    assert_eq!(tools.len(), 35, "parity docs expect 35 MCP tools (list_documents: #10578)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
