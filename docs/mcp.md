@@ -9906,7 +9906,7 @@ A fill or stroke with a blur or Feather of its own has its blend mode written on
 so that it blends with the art below. The blend mode stays inside the filter's group, and the export reports a warning,
 when the fill or stroke has a shadow or glow of its own, which the canvas draws in a mode of its own, when it has an SVG
 filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. It reports the
-same warning for a stroke without a blend mode whose brush art has one, when shadows and glows are the stroke's only
+same warning for a fully opaque stroke without a blend mode whose brush art has one, when shadows and glows are the stroke's only
 raster effects: the canvas blends that brush art with the art below, and the filter's group isolates it. The export can
 report this warning for paint with nothing below it, such as that of the lowest of several members of an isolated group.
 
