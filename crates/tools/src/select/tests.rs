@@ -5638,6 +5638,82 @@ fn a_turned_objects_centre_point_stays_put() {
     assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
 }
 
+/// The center point of a selected symbol instance is found again without measuring the symbol's art
+/// again.
+#[test]
+fn a_symbol_instances_center_point_keeps_the_measurements_of_its_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let art = d.remove(rect).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    let id = d.alloc_id();
+    let mut n = vectorcraft_doc::Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    n.edit_attrs(|a| a.show_center = Some(true));
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    let first = vectorcraft_doc::art_boxes_measured();
+    assert!(first > before, "the first time measures the art");
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the second time uses the kept measurements");
+}
+
+/// The center point of an unselected group that holds a symbol instance is pressed and labeled a
+/// second time without measuring the symbol's art again, as is an interior of the group away from
+/// that point.
+#[test]
+fn an_unselected_center_point_keeps_the_measurements_of_symbol_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let unfilled = d.remove(rect).unwrap();
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let art = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+    let xf = Affine::translate((200.0, 140.0));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+    let id = d.alloc_id();
+    let mut group = Node::group(id, vec![unfilled, std::sync::Arc::new(instance)]);
+    group.edit_attrs(|a| a.show_center = Some(true));
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    // The instance widens the group from x 200 to 220, which moves its center from x 150 to 160.
+    let center = Point::new(160.0, 150.0);
+    let press = || assert_eq!(unselected_center_at(&c, center, c.point_tol(), false), Some((id, center)));
+    let label = || assert_eq!(SelectionTool::measure_hover_point(&c, center, c.tol(HOVER_REACH)), (None, Some((center, "center"))));
+    let away = || assert_eq!(SelectionTool::measure_hover_point(&c, Point::new(120.0, 180.0), c.tol(HOVER_REACH)), (None, None));
+    let measured = |f: &dyn Fn()| {
+        let before = vectorcraft_doc::art_boxes_measured();
+        f();
+        vectorcraft_doc::art_boxes_measured() - before
+    };
+    assert!(measured(&press) > 0, "the first press measures the art");
+    assert_eq!([measured(&press), measured(&label), measured(&away)], [0, 0, 0], "the next ones use the kept measurements");
+}
+
+/// An enclosing marquee measures the art of a symbol instance once for all of its moves.
+#[test]
+fn an_enclosing_marquee_keeps_the_measurements_of_symbol_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let art = d.remove(rect).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(inside(&c, Rect::new(90.0, 90.0, 210.0, 210.0), vec![id]), [id], "round the art");
+    let first = vectorcraft_doc::art_boxes_measured();
+    assert!(first > before, "the first move measures the art");
+    assert!(inside(&c, Rect::new(90.0, 90.0, 190.0, 210.0), vec![id]).is_empty(), "across the art");
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the next move uses the kept measurements");
+}
+
 /// The center point of an object inside a turned blend key takes a press where the key is drawn.
 #[test]
 fn the_center_point_of_an_object_in_a_turned_blend_key_is_where_it_is_drawn() {
