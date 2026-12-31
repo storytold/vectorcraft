@@ -505,6 +505,30 @@ fn a_restored_copy_still_counts_as_the_file_it_was_converted_from() {
     }
 }
 
+/// The restored copy of an opened template keeps the format of the template's file. One copied after
+/// the document was saved under a name has only that file.
+#[test]
+fn a_restored_copy_keeps_the_format_of_an_opened_template() {
+    const FILE: &str = "/art/Card.vctemplate";
+    for saved in [false, true] {
+        let (mut s, store) = session();
+        let st = s.doc_mut().unwrap();
+        st.links_from = Some(FILE.into());
+        st.links_format = Some("template");
+        if saved {
+            st.path = Some("/art/Named.vectorcraft".into());
+        }
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        drop(s);
+
+        let mut s = relaunch(&store);
+        assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+        let st = s.doc().unwrap();
+        let expected = if saved { (Some("/art/Named.vectorcraft"), None) } else { (Some(FILE), Some("template")) };
+        assert_eq!((st.links_from.as_deref(), st.links_format), expected, "saved: {saved}");
+    }
+}
+
 /// A file replaced between its read and its conversion has other contents than the document, so
 /// opening it again reads it.
 #[test]

@@ -1246,6 +1246,9 @@ struct Meta {
     /// [`crate::DocState::links_from`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     links_from: Option<String>,
+    /// The id of that file's format ([`crate::DocState::links_format`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links_format: Option<String>,
     /// The file it was converted from, for a copy without `path`
     /// ([`crate::DocState::source_file`]): opening that file brings the restored document to the
     /// front.
@@ -1814,6 +1817,7 @@ fn jobs_skipping(
             import_losses: st.import_losses.clone(),
             other_losses: st.other_losses.clone(),
             links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            links_format: st.links_format.filter(|_| st.path.is_none()).map(str::to_string),
             source_file: st.converted_from().cloned(),
             unresolved_fonts: save.doc().unresolved_fonts.clone(),
             before_installed_fonts,
@@ -2261,6 +2265,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         meta.links_from = meta.path.take().or(meta.links_from);
         // The original opens from its file, not as an unverified copy.
         meta.source_file = None;
+        // The format is not verified either: without it, no link to that file may be written.
+        meta.links_format = None;
         // Unverified metadata must not choose arbitrary entry names in a different, owned area.
         let mut safe = BTreeMap::new();
         meta.images.retain(|_, r| {
@@ -2329,6 +2335,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let st = s.doc_mut()?;
     st.recovered = true;
     st.links_from = links_from;
+    st.links_format = meta.links_format.as_deref().and_then(fileio::format).map(|f| f.id);
     st.source_file = meta.source_file.clone();
     st.document_fonts = fonts;
     st.looked_for_document_fonts = looked;

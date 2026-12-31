@@ -460,6 +460,103 @@ fn an_export_protects_an_image_opened_with_options() {
         assert!(e.contains(REPLACES_DRAWING), "{options}: {e}");
         assert_eq!(std::fs::read(&image).unwrap(), before, "{options}");
     }
+
+    // Options can leave out a part of a file, so a link that gets the image's own format is refused too.
+    let same = dir.join("Art.png");
+    std::fs::hard_link(&image, &same).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "document.open", &json!({"path": image, "colorMode": "rgb"}));
+    let e = s.execute("document.export", &json!({"path": same})).unwrap_err().to_string();
+    assert!(e.contains(REPLACES_DRAWING), "{e}");
+    assert_eq!(std::fs::read(&image).unwrap(), before);
+}
+
+/// An opened template has no file of its own. A link to its file may get a template, also from a new
+/// document made from its state, and no other format.
+#[test]
+fn a_template_can_be_saved_through_a_link_to_the_opened_template() {
+    for (open, from_state) in [("document.open", false), ("file.newFromTemplate", false), ("document.open", true)] {
+        let dir = TempDir::new("exports-opened-template");
+        let (drawing, link, picture) = (dir.join("drawing.vctemplate"), dir.join("alias.vctemplate"), dir.join("Art.png"));
+        run(&mut session(), "file.saveAsTemplate", &json!({"path": drawing}));
+        std::fs::hard_link(&drawing, &link).unwrap();
+        std::fs::hard_link(&drawing, &picture).unwrap();
+        let before = std::fs::read(&drawing).unwrap();
+        let mut s = Session::new();
+        run(&mut s, open, &json!({"path": drawing}));
+        if from_state {
+            run(&mut s, "edit.newDocumentFromState", &json!({}));
+        }
+        run(&mut s, "shape.rectangle", &json!({"x": 5, "y": 5, "width": 5, "height": 5}));
+
+        let e = s.execute("document.export", &json!({"path": picture})).unwrap_err().to_string();
+        assert!(e.contains(REPLACES_DRAWING), "{open}, from a state: {from_state}: {e}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), before, "{open}, from a state: {from_state}");
+
+        let written = run(&mut s, "file.saveAsTemplate", &json!({"path": link}));
+        assert_eq!(written["format"], "template", "{open}, from a state: {from_state}");
+        assert_ne!(std::fs::read(&link).unwrap(), before, "{open}, from a state: {from_state}");
+    }
+}
+
+/// A new document made from a state protects the format the source's file has now: a save under another
+/// spelling of its path may have replaced the format it was opened in, also before a Save As to another
+/// file.
+#[test]
+fn a_document_from_a_state_protects_the_format_last_saved() {
+    for save_elsewhere in [false, true] {
+        let dir = TempDir::new("exports-state-saved-format");
+        let (drawing, link) = (dir.join("drawing.svg"), dir.join("alias.svg"));
+        let art = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="60"><rect width="80" height="50"/></svg>"#;
+        std::fs::write(&drawing, art).unwrap();
+        let mut s = Session::new();
+        run(&mut s, "document.open", &json!({"path": drawing}));
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        let respelled = dir.join("sub").join("..").join("drawing.svg");
+        run(&mut s, "file.saveAs", &json!({"path": respelled, "format": "pdf"}));
+        if save_elsewhere {
+            run(&mut s, "file.saveAs", &json!({"path": dir.join("other.vectorcraft")}));
+        }
+        std::fs::hard_link(&drawing, &link).unwrap();
+        let before = std::fs::read(&drawing).unwrap();
+        run(&mut s, "edit.newDocumentFromState", &json!({}));
+
+        let e = s.execute("document.export", &json!({"path": link})).unwrap_err().to_string();
+        assert!(e.contains(REPLACES_DRAWING), "saved elsewhere: {save_elsewhere}: {e}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), before, "saved elsewhere: {save_elsewhere}");
+    }
+}
+
+/// PNG-8 and PNG-24 are PNG files, so either may be written through a link to an opened PNG. A JPEG
+/// may not.
+#[test]
+fn a_png_encoding_can_be_written_through_a_link_to_an_opened_png() {
+    /// Where a PNG file has its color type, and the type of an indexed image.
+    const COLOR_TYPE: usize = 25;
+    const INDEXED: u8 = 3;
+
+    for (id, format, indexed) in
+        [("document.export", "png8", true), ("document.exportForWeb", "png8", true), ("document.exportForWeb", "png24", false)]
+    {
+        let dir = TempDir::new("exports-png-encodings");
+        let (drawing, link) = (dir.join("drawing.png"), dir.join("alias.png"));
+        run(&mut session(), "document.export", &json!({"path": drawing, "format": "png8"}));
+        std::fs::hard_link(&drawing, &link).unwrap();
+        let before = std::fs::read(&drawing).unwrap();
+        assert_eq!(before[COLOR_TYPE], INDEXED);
+        let mut s = Session::new();
+        run(&mut s, "document.open", &json!({"path": drawing}));
+        run(&mut s, "shape.rectangle", &json!({"x": 5, "y": 5, "width": 50, "height": 50}));
+
+        let e = s.execute(id, &json!({"path": link, "format": "jpg"})).unwrap_err().to_string();
+        assert!(e.contains(REPLACES_DRAWING), "{id} {format}: {e}");
+        assert_eq!(std::fs::read(&drawing).unwrap(), before, "{id} {format}");
+
+        run(&mut s, id, &json!({"path": link, "format": format}));
+        let written = std::fs::read(&link).unwrap();
+        assert_ne!(written, before, "{id} {format}");
+        assert_eq!(written[COLOR_TYPE] == INDEXED, indexed, "{id} {format}");
+    }
 }
 
 /// An export with a file per artboard doesn't write the path it was given, so that path may be a
