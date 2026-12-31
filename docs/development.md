@@ -1053,6 +1053,18 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 `link-on-ui` reads the code of `crates/ui-egui` that ships. It reports a `run` or an `execute` of one of these commands outside the arguments of a `placing::` call. It does not report an id that is not a literal. In a function that one of the shared functions runs, write `// test-lint: allow link-on-ui <reason>` on the line above the call.
 
+### Clickable areas without a name
+
+A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.
+
+`unnamed-area` reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports unnamed areas from `interact`, `interact_opt`, `allocate_response`, `allocate_rect`, `allocate_exact_size`, `allocate_at_least` and `allocate_painter` when they take clicks, drags or keyboard focus. The rule follows a sense through at most four locals. After `response.interact(Sense::click())`, a hover area counts only if it came from one of these calls.
+
+The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call on the node that the closure in `accesskit_node_builder` gets. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself. The rule does not check that the naming call runs on every path of the function.
+
+Keep an id from `next_auto_id` or `auto_id_with` in a local because the rule counts each call as another id. After `id = id.with("a")` the local holds another id too.
+
+The rule skips a sense supplied by the caller and a response that the function returns, stores or passes on. It does not follow a response from a block, an `if` or a `match`. A hit on an unchanged line also fails the lint when the base did not have it. Removing `widget_info` can cause such a hit. When another control has the same action and a name, write `// test-lint: allow unnamed-area <reason>` on the line above the call.
+
 ### Command params of the wrong type
 
 `str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type. When a command that is recorded in actions read a param without this check in an earlier version, use `recorded_switch_or`, `recorded_text`, `recorded_number_or`, `recorded_index`, `trimmed_param` or `list_param`: they give the same error, and a saved step still plays with the default. For a list of texts, use `recorded_texts` when the earlier version left out the entries that are not strings: a saved step still leaves them out. `texts_param` refuses such an entry in a saved step too, and takes only a value that is not a list as left out. A check of the same param before one of these readers has to let the saved step through as well, unless the earlier version had that check too. A command with a parameter schema needs none of them: `Session::execute` checks new calls and saved steps against the schema before the command runs.
