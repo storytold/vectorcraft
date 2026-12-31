@@ -37,6 +37,15 @@ pub(crate) struct Entry {
     /// The plates of Separations Preview the pieces were separated for. Other plates take pieces of
     /// their own.
     separation: Option<Separation>,
+    /// The cuts at the stroke limit counted while the pieces were made. Each use of the entry counts
+    /// them again ([`add_brush_cuts`]).
+    brush_cuts: u64,
+}
+
+/// Counts `n` more brush strokes cut at the limit ([`vectorcraft_brush::strokes_cut`]), for art
+/// drawn from a cache.
+pub(crate) fn add_brush_cuts(n: u64) {
+    vectorcraft_brush::restore_strokes_cut(vectorcraft_brush::strokes_cut().wrapping_add(n));
 }
 
 /// The cache key of brush art: node id, stroke item index, [`path_key`] of the stroked path,
@@ -542,8 +551,11 @@ impl Renderer {
         {
             self.brushes.measured += 1;
         }
-        let (pieces, _) = self.brush_pieces(f, n, bp, st, source)?;
-        // Drawing the art notes any stroke lobe fallback in it.
+        // Drawing the art counts its cuts at the stroke limit and notes any stroke lobe fallback in it.
+        let cuts = vectorcraft_brush::strokes_cut();
+        let pieces = self.brush_pieces(f, n, bp, st, source);
+        vectorcraft_brush::restore_strokes_cut(cuts);
+        let (pieces, _) = pieces?;
         let area = crate::effects::stroke::without_lobe_fallback(|| {
             let bounds = crate::fx::pieces_bounds(f.symbols, &pieces)?;
             let outline = outlined.then(|| {
@@ -578,6 +590,7 @@ impl Renderer {
             && e.stroke == *st
             && e.path == *bp
         {
+            add_brush_cuts(e.brush_cuts);
             return Some((e.pieces.clone(), true));
         }
         #[cfg(test)]
@@ -587,7 +600,9 @@ impl Renderer {
         // Separations Preview has changed the stroke's paint to that of the visible plates, so the art is
         // made from the paint it had before and separated then.
         let own = st.plate_source.as_deref().filter(|_| separation.is_some()).map(|paint| StrokeLayer { paint: paint.clone(), ..st.clone() });
+        let cuts_before = vectorcraft_brush::strokes_cut();
         let mut made = vectorcraft_brush::stroke_pieces(f.doc, &brush, bp, own.as_ref().unwrap_or(st));
+        let brush_cuts = vectorcraft_brush::strokes_cut().wrapping_sub(cuts_before);
         // Separating the art gives it these modes too.
         if own.is_none() && crate::proof::shows_spot_plates_alone(f.opts) {
             made.iter_mut().for_each(crate::proof::blend_generated_on_spot_plates);
@@ -602,7 +617,7 @@ impl Renderer {
         }
         let pieces = Arc::new(pieces);
         let bytes = size_of::<Entry>() + lru::path_bytes(bp) + pieces.iter().map(|p| lru::node_bytes(p)).sum::<usize>();
-        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation };
+        let entry = Entry { path: bp.clone(), stroke: st.clone(), brush, pieces: pieces.clone(), definitions, separation, brush_cuts };
         let kept = self.brushes.entries.insert(key, entry, bytes, stamp);
         Some((pieces, kept))
     }
