@@ -107,7 +107,9 @@ impl Known {
 pub(crate) struct Scan {
     /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
-    /// How many `#include` lines left out of `includes` name a file the checker could follow.
+    /// How many `#include` lines past the file's first 1,000 ([`crate::Limits::entries`]) have a
+    /// nonempty name that is not absolute, names no environment variable and is at most 4,096 bytes.
+    /// The folder the name leads to isn't checked, so `../outside.jsxinc` counts.
     pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,

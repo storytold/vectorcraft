@@ -6431,7 +6431,10 @@ ends its search. A run also looks in the later folders. The check keeps 1,000 en
 list, follows at most 1,000 variables that hold member chains and 1,000 that hold File objects (`truncated` is true
 when an entry or a variable was left out), and follows the first 1,000 `#include` lines of a file.
 `includesLimited` is how many `#include` lines a limit kept the check from following. A line whose search a limit
-ended counts also when its status is `notFollowed`, and when the full `includes` list does not list it. The check cuts the text it echoes from the script to 120 characters.
+ended counts also when its status is `notFollowed`, and when the full `includes` list does not list it. Past a
+file's first 1,000 `#include` lines, a line counts if its name is nonempty, not absolute,
+names no environment variable and is at most 4,096 bytes. The check doesn't look at the folder it leads to, so
+`../outside.jsxinc` counts. The check cuts the text it echoes from the script to 120 characters.
 
 File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
@@ -6458,11 +6461,11 @@ the document, read without running it: each `outside` category of the report (fi
 files it opens in other apps, messages to other apps, the network, native code, environment variables, the reference
 app's preferences and code the checker can't read), the files and dialogs it needs, features only the reference app
 has, and the files its `#include` lines name (the first 20, then the count of the rest; VectorCraft's own limit). It
-says when a limit kept the check from reading an included file that is not listed, and it
-says when the script is too large to check, compiled or not a script, when the check failed, and when a list was cut
-short at its limit. The listing does not stop the run. Run checks the script again, and when the report has changed
-since the warning opened, nothing runs and the warning opens again with the new report. A script from the Scripts
-folder runs without the warning.
+adds a line when a limit kept the check from following an include that the warning leaves out or lists as
+`notFollowed`. It says when the script is too large to check, compiled or not a script, when the check failed, and
+when a list was cut short at its limit. The listing does not stop the run. Run checks the script again, and when
+the report has changed since the warning opened, nothing runs and the warning opens again with the new report.
+A script from the Scripts folder runs without the warning.
 Pass exactly one of `path` and `source`. A `path` must end in `.js`, `.mjs` or `.jsx`, in any
 case. A `.jsxbin` file or text that starts with `@JSXBIN@` is compiled and ends with an error, as does text that is
 not UTF-8. The language is ES5.1, except that identifiers take the characters Unicode's `ID_Start` and

@@ -15,9 +15,10 @@
 //! `outside` categories, such as files it writes, moves or deletes, files it opens in other apps,
 //! the network, native code, environment variables and code the checker can't read), the files
 //! and dialogs it needs, features only the reference app has, and its includes (at most
-//! [`SHOWN_INCLUDES`], then the count of the rest, and whether a limit kept one of the includes not
-//! listed from being read). It says when the script is too large to check,
-//! compiled or not a script, when the check failed, and when a list was cut short at its limit.
+//! [`SHOWN_INCLUDES`], then the count of the rest). It adds a line when a limit kept the check from
+//! following an include that the warning leaves out or lists as `notFollowed`.
+//! It says when the script is too large to check, compiled or not a script, when the check failed,
+//! and when a list was cut short at its limit.
 //! The listing is information: Run runs the script as before, after checking it again. When the
 //! report has changed since the warning opened, nothing runs and the warning opens again with the
 //! new report. The growth question

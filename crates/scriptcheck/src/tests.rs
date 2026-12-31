@@ -4057,6 +4057,18 @@ fn an_include_past_a_limit_is_reported_when_the_list_is_full() {
 }
 
 #[test]
+fn a_cached_file_limit_counts_for_each_include() {
+    let limits = Limits { file_bytes: 64, ..Limits::default() };
+    let file = "a".repeat(limits.file_bytes + 1);
+    let mut m = mem(&[("a.jsxinc", &file)]);
+    let script = "#include 'a.jsxinc'\n#include 'a.jsxinc'\n";
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &limits);
+    assert_eq!(m.asked, ["a.jsxinc"]);
+    assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::Limit, IncludeStatus::Limit]);
+    assert_eq!(r.includes_limited, 2);
+}
+
+#[test]
 fn included_files_not_checked_count_toward_the_limits() {
     use IncludeStatus::*;
     let big = "a".repeat(2000);

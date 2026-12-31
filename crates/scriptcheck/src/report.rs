@@ -116,7 +116,10 @@ pub struct Report {
     pub truncated: bool,
     /// How many `#include` lines weren't followed, or had the search for their file end early,
     /// because a limit was reached. Such a line counts also when [`Report::includes`] was too full to
-    /// list it, and when it is [`IncludeStatus::NotFollowed`]. 0 when no included file was to be read.
+    /// list it, and when it is [`IncludeStatus::NotFollowed`]. Past a file's first 1,000 `#include`
+    /// lines ([`Limits::entries`]), a line counts if its name is nonempty, not absolute, names no
+    /// environment variable and is at most 4,096 bytes. The folder it leads to isn't checked, so
+    /// `../outside.jsxinc` counts. 0 when the check was asked to leave included files unread.
     pub includes_limited: usize,
     /// The steps the check took: the tests check that they grow linearly with the input.
     pub(crate) steps: usize,
