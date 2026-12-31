@@ -249,6 +249,23 @@ impl App {
 
     fn logic_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = ctx.cumulative_frame_nr();
+        #[cfg(target_os = "linux")]
+        {
+            // Preferences › User Interface › Use Desktop Global Menu Bar (off by default); the command-line
+            // option and VECTORCRAFT_IN_WINDOW_MENUS win over it. The in-window bar stays until a host confirms.
+            let want_global = !self.in_window_menus && self.app.session.prefs.linux_global_menu;
+            if !want_global {
+                if self.app.services.native_menu.take().is_some() {
+                    ctx.request_repaint();
+                }
+                self.linux_global_menu_attempted = false;
+            } else if self.app.services.native_menu.is_none() && !self.linux_global_menu_attempted {
+                self.linux_global_menu_attempted = true;
+                let initial = vectorcraft_ui_egui::menus::native::initial_linux_bar(ctx, &mut self.app);
+                self.app.services.native_menu = craft::menu::linux::install(ctx, self.winit_window.as_ref(), &initial);
+                ctx.request_repaint();
+            }
+        }
         if let Some(why) = self.graphics_loss.take() {
             // eframe can't give a window a new device: the user saves and starts again.
             self.graphics_lost = self.app.graphics_lost(&why);

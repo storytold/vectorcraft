@@ -9,6 +9,23 @@ use crate::cmd::prefscmds::{
 use crate::*;
 
 #[test]
+fn linux_global_menu_defaults_off_and_round_trips() {
+    let key = "linuxGlobalMenu";
+    let legacy: Prefs = serde_json::from_value(json!({"menuToggleCheckmarks": false})).unwrap();
+    assert!(!legacy.linux_global_menu);
+    assert_eq!(legacy.to_json()[key], json!(false));
+
+    let mut s = Session::new();
+    assert!(!s.prefs.linux_global_menu);
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    s.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.linux_global_menu);
+    s.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert!(!s.prefs.linux_global_menu);
+}
+
+#[test]
 fn set_reports_when_tab_title_width_cannot_take_effect() {
     let mut s = Session::new();
     let key = "regularWidthTabTitles";

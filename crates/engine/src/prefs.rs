@@ -579,6 +579,10 @@ pub struct Prefs {
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
     pub menu_toggle_checkmarks: bool,
+    /// Linux: export the menu bar to the desktop's global menu bar (`com.canonical.dbusmenu`) when
+    /// a menu host is active. Off by default; `--in-window-menus` and `VECTORCRAFT_IN_WINDOW_MENUS=1`
+    /// override it.
+    pub linux_global_menu: bool,
     /// User Interface › Menus › Show All Panels in One List. Moves items from Color Tools, Object Tools, Images,
     /// Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars
     /// and Fonts and Retype in Type. Off by default.
@@ -1459,6 +1463,7 @@ impl Default for Prefs {
             compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
+            linux_global_menu: false,
             window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,

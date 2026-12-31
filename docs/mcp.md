@@ -21060,7 +21060,7 @@ on, a tool group torn off a toolbar opens as one row of tools; strips already op
 (off by default. When enabled, the Add Tool… menu of a toolbar made with New Toolbar lists any available Remove Tool
 and Remove Command entries first, followed by the Add Tool, Add Command, and Add Menu Item submenus), `menuToggleCheckmarks` (Use Checkmarks for Menu Toggles, off by default.
 When enabled, menu toggles whose labels normally change with state use fixed labels. A checkmark shows that the setting is on.
-For example, Show Grid stays labeled Show Grid while the grid is visible), `windowPanelsInOneList` (Show All Panels in
+For example, Show Grid stays labeled Show Grid while the grid is visible), `linuxGlobalMenu` (Use Desktop Global Menu Bar, off by default, shown on Linux only. When enabled on Linux, exports the menu bar over `com.canonical.dbusmenu` to a Wayland `org_kde_kwin_appmenu` or X11 `com.canonical.AppMenu.Registrar` host and hides the in-window bar only while a verified desktop menu host presents it; `--in-window-menus` and `VECTORCRAFT_IN_WINDOW_MENUS=1` override it), `windowPanelsInOneList` (Show All Panels in
 One List, off by default: the Window menu keeps specialized panels in the submenus Color Tools, Object Tools, Images,
 Output, Web and Scripting and Type, the Document Bar, Status Bar, Help Bar, Contextual Task Bar and Quick Pen Toolbar in
 Toolbars, and the library menus in Artwork Libraries. On, all of them are at the top level of the menu, except the

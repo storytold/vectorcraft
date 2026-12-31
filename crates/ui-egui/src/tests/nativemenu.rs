@@ -263,3 +263,97 @@ fn moving_a_floating_panel_leaves_the_menus_as_they_are() {
     crate::toolbar::set_shown(&mut app, false);
     assert_ne!(menus::model::state_key(&app, None), floated, "the toolbar hidden");
 }
+
+/// A backend whose host can come and go, as a Linux desktop's menu widget does.
+struct HostedFake(Rc<std::cell::Cell<bool>>);
+
+impl Backend for HostedFake {
+    fn sync(&mut self, _: &MenuBar) {}
+    fn drain(&mut self) -> Vec<MenuEvent> {
+        Vec::new()
+    }
+    fn hosted(&self) -> bool {
+        self.0.get()
+    }
+    fn attach(&mut self, _dispatch: Dispatch) {}
+}
+
+/// Without a confirmed host the in-window bar stays and `ui.inspect` reports no native menu bar; it
+/// hides while a host shows the menus and comes back when the host leaves.
+#[test]
+fn the_native_menu_bar_is_reported_only_while_a_host_shows_it() {
+    let hosted = Rc::new(std::cell::Cell::new(false));
+    let mut app = app(false);
+    app.services.native_menu = Some(NativeMenu::new(Box::new(HostedFake(Rc::clone(&hosted)))));
+    let ctx = crate::testing::ui_context();
+    for (host, expect) in [(false, false), (true, true), (false, false)] {
+        hosted.set(host);
+        assert_eq!(app.native_menu_hosted(), expect, "host present: {host}");
+        assert_eq!(crate::control::inspect(&app, &ctx)["nativeMenuBar"], json!(expect), "host present: {host}");
+    }
+}
+
+/// At first start the Linux global menu preference is off, and Preferences shows it on Linux only.
+#[test]
+fn the_linux_global_menu_preference_is_off_at_first_start_and_linux_only() {
+    let mut app = app(false);
+    assert!(!app.session.prefs.linux_global_menu);
+    crate::prefs_dialog::open(&mut app, Some("User Interface"));
+    let fields = crate::prefs_dialog::fields(&app).expect("User Interface preferences fields");
+    assert_eq!(fields["linuxGlobalMenu"], json!(false));
+    let shown = crate::prefs_dialog::switches().any(|(spec, _, _)| spec.key == "linuxGlobalMenu");
+    assert_eq!(shown, cfg!(target_os = "linux"));
+}
+
+/// Syncing a fake Linux backend lays out VectorCraft's menus with `Target::Linux`: no application
+/// menu, Quit last in File, and Preferences in Edit.
+#[test]
+fn linux_native_menu_syncs_desktop_layout_with_quit_in_file_and_preferences_in_edit() {
+    struct LinuxFake(Rc<RefCell<Option<MenuBar>>>);
+    impl Backend for LinuxFake {
+        fn sync(&mut self, bar: &MenuBar) {
+            *self.0.borrow_mut() = Some(bar.clone());
+        }
+        fn drain(&mut self) -> Vec<MenuEvent> {
+            Vec::new()
+        }
+        fn platform(&self) -> craft::keymap::Platform {
+            craft::keymap::Platform::Linux
+        }
+        fn attach(&mut self, _dispatch: Dispatch) {}
+    }
+
+    let synced = Rc::new(RefCell::new(None));
+    let mut app = app(false);
+    app.services.native_menu = Some(NativeMenu::new(Box::new(LinuxFake(Rc::clone(&synced)))));
+    let ctx = crate::testing::ui_context();
+    menus::native::sync(&mut app, &ctx);
+
+    let bar = synced.borrow().clone().expect("Linux backend synced a menu bar");
+    assert!(bar.menus.iter().all(|menu| menu.role != MenuRole::App), "Linux layout has no application menu");
+
+    let file = bar.menus.iter().find(|menu| menu.role == MenuRole::File).expect("File menu");
+    let last_file_item = file
+        .children
+        .iter()
+        .rev()
+        .find_map(|node| match node {
+            Node::Item(it) => Some(it),
+            _ => None,
+        })
+        .expect("last File item");
+    assert_eq!(last_file_item.command.id.as_str(), "app.quit");
+    assert_eq!(last_file_item.role, Some(craft::menu::ItemRole::Quit));
+    assert_eq!(last_file_item.english.as_deref(), Some("Quit"));
+
+    let edit = bar.menus.iter().find(|menu| menu.role == MenuRole::Edit).expect("Edit menu");
+    let prefs_item = edit
+        .children
+        .iter()
+        .find_map(|node| match node {
+            Node::Item(it) if it.role == Some(craft::menu::ItemRole::Settings) => Some(it),
+            _ => None,
+        })
+        .expect("Preferences item in Edit");
+    assert_eq!(prefs_item.command.id.as_str(), "edit.preferences");
+}

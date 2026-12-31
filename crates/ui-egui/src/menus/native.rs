@@ -1,8 +1,8 @@
 //! The macOS menu bar on craft-menu's native menu: installed once, polled and run before the UI
 //! each frame, and synced after it.
 
-use craft::keymap::{Chord, CommandRef};
-use craft::menu::{Gate, ItemKind, LayoutOptions, MenuBar, NativeMenu, Node, mac, mac_layout};
+use craft::keymap::{Chord, CommandRef, Platform};
+use craft::menu::{Gate, ItemKind, Layout, LayoutOptions, MenuBar, NativeMenu, Node, Target, desktop_layout, mac, mac_layout};
 use craft::ui::runtime::commands::{FirePhase, FireSource, Fired, holder};
 
 use crate::VectorcraftApp;
@@ -20,6 +20,29 @@ pub(crate) fn options() -> LayoutOptions<'static> {
 pub fn install(ctx: &egui::Context, app: &mut VectorcraftApp) -> Option<NativeMenu> {
     refresh(app, ctx);
     mac::install(ctx, &mac_layout(&stated(app), &options()).bar)
+}
+
+/// The menu layout target for an installed native menu backend.
+pub(crate) fn layout_target(menu: &NativeMenu) -> Target {
+    match menu.platform() {
+        Platform::Mac => Target::Mac,
+        _ => Target::Linux,
+    }
+}
+
+/// Lay out VectorCraft's stated menus for `target` (`Target::Mac` uses the macOS application menu
+/// layout; `Target::Linux` and other desktop targets use [`desktop_layout`]).
+pub(crate) fn layout_for(app: &VectorcraftApp, target: Target, options: &LayoutOptions<'_>) -> Layout {
+    match target {
+        Target::Mac => mac_layout(&stated(app), options),
+        other => desktop_layout(&stated(app), other, options),
+    }
+}
+
+/// Build the initial laid-out Linux desktop menu bar for `craft::menu::linux::install`.
+pub fn initial_linux_bar(ctx: &egui::Context, app: &mut VectorcraftApp) -> MenuBar {
+    refresh(app, ctx);
+    layout_for(app, Target::Linux, &options()).bar
 }
 
 /// Once per frame, before the UI: take what the native menu reported and run the clicks.
@@ -61,9 +84,10 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let options = options().keys(&keys);
     // Out of the app while the layout reads it.
     let Some(mut menu) = app.services.native_menu.take() else { return };
+    let target = layout_target(&menu);
     let read = || {
         refresh(app, ctx);
-        mac_layout(&stated(app), &options)
+        layout_for(app, target, &options)
     };
     for c in menu.sync_with(&state, read) {
         log::info!("menu: {} is {} on macOS and {} in VectorCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
