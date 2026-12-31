@@ -7908,7 +7908,6 @@ mod tests {
         let look = group_of(51, vec![leaf(52), leaf(53)], false);
         let mut reader = Reader::new(&[]);
         reader.masked_looks.insert(NodeId(50), look.clone());
-        reader.shadows_in_look.insert(NodeId(50));
         reader.open(Kind::Group, false).unwrap();
         reader.frames.last_mut().unwrap().children = vec![leaf(2), leaf(1)];
         reader.after_object = true;
@@ -7920,9 +7919,6 @@ mod tests {
         assert_eq!(reader.nodes - before, 4);
         let masked: Vec<bool> = reader.frames.last().unwrap().children.iter().map(|n| n.extras().mask.is_some()).collect();
         assert_eq!(masked, [true, true]);
-        // The copied look holds the shadows that the first one does.
-        let looks: std::collections::HashSet<NodeId> = reader.masked_looks.keys().copied().collect();
-        assert_eq!((looks.len(), &reader.shadows_in_look), (2, &looks));
 
         // Groups that make the frames too deep for the document once the file is read.
         for warped in [false, true] {
@@ -9246,13 +9242,15 @@ mod tests {
     }
 
     /// In a copy of two objects that share the art of an opacity mask, the object in each copy of the art has a copy of
-    /// the look kept for it, and type with dashes aligned to corners is over the look in the same copy.
+    /// the look kept for it, noted as one that holds the object's shadows like that look, and type with dashes aligned to
+    /// corners is over the look in the same copy.
     #[test]
     fn copies_of_mask_art_that_objects_share_each_keep_the_looks_of_their_objects() {
         let mut reader = Reader::new(&[]);
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
         let leaf = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         reader.masked_looks.insert(leaf.id, Node::path(reader.doc.alloc_id(), square.clone(), Default::default()));
+        reader.shadows_in_look.insert(leaf.id);
         let look = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         let mut text = Node::group(reader.doc.alloc_id(), vec![]);
         text.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
@@ -9285,6 +9283,8 @@ mod tests {
         assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
         let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();
         assert_eq!(ids.len(), 3);
+        let looks: HashSet<NodeId> = reader.masked_looks.keys().copied().collect();
+        assert_eq!(reader.shadows_in_look, looks);
     }
 
     /// The looks kept for copied objects take of the room for kept looks. Here there is room for one more, so the

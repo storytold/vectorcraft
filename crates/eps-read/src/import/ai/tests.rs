@@ -24490,10 +24490,11 @@ fn a_warp_envelope_opens_live() {
 }
 
 /// The warp envelope with bend 50 of the symbol instance `placed`, whose drawn art is `drawn`, in a file
-/// with the symbol definitions `defs`.
+/// with the symbol definitions `defs`, and with a template box, without which type in a symbol's art has
+/// no place and is left out.
 fn bent_instance(defs: &str, placed: &str, drawn: &str) -> Structure {
     let body = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), placed, 1, drawn);
-    read_ok(&format!("{}{}", symbols(defs), layer(&body)))
+    read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(defs), layer(&body)))
 }
 
 /// The warp of [`bent_instance`], with the bend `bend`.
@@ -24549,7 +24550,8 @@ fn an_envelope_around_an_undrawable_instance_takes_a_check() {
         envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &placed, 1, &drawn_box(&arc_bent(50.0), art_box, art_box))
     };
     for (refused, live) in [(super::envelope::MAX_CHECKED - 1, true), (super::envelope::MAX_CHECKED, false)] {
-        let r = read_ok(&format!("{}{}", symbols(&defs), layer(&(bent("Typed").repeat(refused) + &bent("Dot")))));
+        let page = layer(&(bent("Typed").repeat(refused) + &bent("Dot")));
+        let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{page}", symbols(&defs)));
         let a = art(&r.doc);
         assert_eq!(a.len(), refused + 1);
         assert_eq!(matches!(a[refused].kind, NodeKind::Envelope { .. }), live, "after {refused}: {:?}", r.warnings);

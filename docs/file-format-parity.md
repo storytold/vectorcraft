@@ -371,8 +371,8 @@ private editing data. VectorCraft:
   or with transparency or effects of their own, effects, opacity masks), where one key object has a fill or stroke of no paint
   or a stroke of no width and another has one that draws, whose spine has more than one part, whose step count is
   close to where rounding changes it, or that VectorCraft's reader wouldn't open with their settings or as they
-  are drawn (such as gradients fitted to key objects at two angles, radial ones fitted to a tall and a wide key object, or
-  a linear and a radial one, both fitted, which give steps with other gradients), are written as their steps with a warning, as are blends inside objects with geometry or Pathfinder
+  are drawn (such as gradients fitted to key objects at two angles, or radial ones fitted to a tall and a wide key object,
+  which give steps with other gradients), are written as their steps with a warning, as are blends inside objects with geometry or Pathfinder
   effects or a group's own fills and strokes, blends in opacity masks, pattern tiles, symbols and art cut to a
   clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live
   objects, brushed strokes), blends whose art would pass the most objects VectorCraft's reader reads, and blends on
