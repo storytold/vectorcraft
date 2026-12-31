@@ -485,10 +485,14 @@ pub(super) fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
     (m.get(open) == Some(&b'[')).then(|| matching(m, open)).flatten()
 }
 
-/// The declaration or macro call at `at` of masked code, after its attributes.
+/// The declaration or macro call at `at` of masked code, after its attributes. The name of a raw identifier such
+/// as `r#type` keeps its `r#`.
 pub(super) fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
     let name_from = |at: usize| {
-        let (start, end) = name_at(m, at);
+        let (start, mut end) = name_at(m, at);
+        if &m[start..end] == b"r" && m.get(end) == Some(&b'#') {
+            end = name_at(m, end + 1).1;
+        }
         (String::from_utf8_lossy(&m[start..end]).into_owned(), end)
     };
     loop {
