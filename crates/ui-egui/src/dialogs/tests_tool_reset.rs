@@ -84,7 +84,8 @@ fn reset_ends_what_is_typed_in_a_field() {
     assert_eq!(shown(&panel)["width"], default);
 }
 
-/// Each window opens on the defaults in a new app. After other options are stored, Reset shows those values again.
+/// Each window opens on the defaults in a new app. After other options are stored, Reset shows those values again and OK
+/// stores them.
 #[test]
 fn each_tool_options_window_resets_to_what_a_new_app_opens_on() {
     let cases = [
@@ -133,6 +134,10 @@ fn each_tool_options_window_resets_to_what_a_new_app_opens_on() {
         press(&mut panel, "Cancel");
         open(&mut panel, tool);
         assert_eq!(shown(&panel), stored, "{tool}: Cancel after Reset keeps the stored options");
+        press(&mut panel, "Reset");
+        press(&mut panel, "OK");
+        open(&mut panel, tool);
+        assert_eq!(shown(&panel), defaults, "{tool}: OK after Reset stores the defaults");
     }
 }
 

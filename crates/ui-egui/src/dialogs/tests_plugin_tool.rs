@@ -56,7 +56,7 @@ fn an_installed_tool_joins_the_toolbars_and_a_removed_one_leaves_them() {
 #[test]
 fn reset_gives_a_plugin_tool_the_defaults_of_its_manifest() {
     let (id, tool) = ("test.ui.tool.reset", "plugin.test.ui.tool.reset");
-    let app = app(id, "pen", json!({"size": {"type": "float", "default": 5, "min": 1, "max": 100}}));
+    let app = app(id, "pen", json!({"size": {"type": "number", "default": 5, "min": 1, "max": 100}}));
     let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
     panel.room(egui::vec2(900.0, 900.0));
     let size = |panel: &crate::tests::panel_harness::Panel| super::tests::num(&panel.app(), "size");

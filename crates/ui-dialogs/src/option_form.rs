@@ -40,8 +40,8 @@ pub struct OptionSpec {
     pub key: &'static str,
     /// The title.
     pub title: fn() -> String,
-    /// The tool whose options the dialog edits: Reset puts its defaults back. `None` for a dialog that edits something
-    /// else, which has no Reset.
+    /// The tool whose options the dialog edits: Reset puts its defaults back. A dialog that edits something else has
+    /// `None` and no Reset button; there Cancel, with Alt held, puts back the values the dialog opened with.
     pub tool: Option<&'static str>,
     /// The values the dialog edits; a field automation sets is one of them.
     pub keys: &'static [&'static str],
@@ -252,7 +252,7 @@ fn tool_values(spec: &OptionSpec, options: &Value) -> Map<String, Value> {
 /// `form` with the Reset button, which sets `defaults` and ends what is typed in a field but not yet its value.
 fn with_reset<'a>(form: FormDialog<'a, Map<String, Value>>, defaults: &'a Map<String, Value>, ctx: &Context) -> FormDialog<'a, Map<String, Value>> {
     let ctx = ctx.clone();
-    form.reset_with(|_, _, _| defaults.clone()).reset_button(true).on_reset(move |_| {
+    form.reset_with(move |_, _, _| defaults.clone()).reset_button(true).on_reset(move |_| {
         if let Some(scope) = focus::open_scope(&ctx) {
             retire_drafts(&ctx, scope, None);
         }
