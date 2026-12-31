@@ -79,6 +79,8 @@ struct OutputWork {
     /// its layout box with room for miters, and the brush art in live objects by what it paints
     /// ([`live_brush_bounds`]) instead of with the room culling leaves for it.
     letters: std::cell::Cell<bool>,
+    /// Leave out the original shapes of Shaper groups, which paint nothing. Culling keeps them.
+    without_originals: std::cell::Cell<bool>,
     /// How many inline graphics hold the art now measured ([`inline_image_bounds`]).
     inline_depth: std::cell::Cell<u32>,
     // Whether strokes are measured by the spikes and corners they draw, not by culling's room.
@@ -94,6 +96,7 @@ impl OutputWork {
             placed: Default::default(),
             symbols: Default::default(),
             letters: std::cell::Cell::new(false),
+            without_originals: std::cell::Cell::new(false),
             inline_depth: std::cell::Cell::new(0),
             drawn: false,
         }
@@ -112,6 +115,11 @@ impl OutputWork {
         let out = measure();
         self.letters.set(letters);
         out
+    }
+
+    /// How many of the first members of group `n` are left out as the original shapes of a Shaper group.
+    fn originals_left_out(&self, n: &Node) -> usize {
+        usize::from(self.without_originals.get() && n.extras().shaper.is_some())
     }
 }
 
@@ -1940,6 +1948,7 @@ fn output_bounds(symbols: &SymbolBoxes, n: &Node, work: &OutputWork) -> Option<R
     // Ordinary source geometry keeps the same conservative measure as cached viewport bounds.
     // Only boolean results and external art need the separate output traversal.
     let painted_results = crate::node_checks::holds_output_art(n);
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| cull_bounds_in(symbols, n, true, false, painted_results, work))
 }
 
@@ -2016,6 +2025,7 @@ impl LiveBrushes {
 pub(crate) fn export_clip_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let work = OutputWork::new(OUTPUT_PLACEMENTS);
     work.letters.set(!outline_view() && !sizes_image(n));
+    work.without_originals.set(true);
     crate::brush_fx::without_points(|| sharing_live_brushes(|| shown_bounds(symbols, n, true, false, &work)))
 }
 
@@ -2275,19 +2285,38 @@ fn counted_brush_art(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLo
     art
 }
 
+/// Is `n`, or an object in it, an instance of a symbol whose art draws a brushed stroke? As in
+/// [`draws_live_brushes`], art in a clip does not count, and the answer is false while
+/// [`crate::brush_fx::without_brush_art`] measures.
+fn shows_brushed_symbols(symbols: &SymbolBoxes, n: &Node) -> bool {
+    if crate::brush_fx::leaves_brush_art_out() || clips_art(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => crate::brush_fx::edge_pad(symbols, n) > 0.0,
+        _ => n.children().is_some_and(|members| members.iter().any(|c| shows_brushed_symbols(symbols, c))),
+    }
+}
+
 /// The bounds of the brush art in `n`, when `n` draws the brushed strokes of a blend, envelope, repeat or
-/// Intertwine group with effects ([`draws_live_brushes`]) and all of its brush art is made
-/// ([`counted_brush_art`]). What `n` draws is then this art and `n` with each brushed stroke measured by
-/// its width ([`crate::brush_fx::without_brush_art`]). `None` for other objects, in Outline view, where
-/// the room for brush art stays, and when `n`, an object in it or the art of a symbol it shows is
-/// [`framed`]. Call it in [`sharing_live_brushes`].
+/// Intertwine group with effects ([`draws_live_brushes`]) or of a symbol instance
+/// ([`shows_brushed_symbols`]) and all of its brush art is made ([`counted_brush_art`]). What `n` draws
+/// is then this art and `n` with each brushed stroke measured by its width
+/// ([`crate::brush_fx::without_brush_art`]). `None` for other objects, in Outline view, where the room
+/// for brush art stays, and when `n`, an object in it or the art of a symbol it shows is [`framed`] or a
+/// template layer that the measurement counts. Call it in [`sharing_live_brushes`].
 pub(crate) fn made_live_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     made_live_brush_art_with(symbols, &Default::default(), n)
 }
 
 /// [`made_live_brush_art`], with `brushes` to look up the brushes of the document of `symbols`.
-fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
-    if outline_view() || !draws_live_brushes(symbols, n) {
+pub(crate) fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
+    if outline_view() || !(draws_live_brushes(symbols, n) || shows_brushed_symbols(symbols, n)) {
+        return None;
+    }
+    // The made art leaves out template layers.
+    let counts_templates = ViewItems::now().is_none_or(|items| !items.templates);
+    if counts_templates && holds_view_items(symbols, n, ViewItems { templates: true, guides: false }) {
         return None;
     }
     let mut frames = false;
@@ -2526,6 +2555,7 @@ fn container_cull_bounds(
     } else {
         art.children()?
             .iter()
+            .skip(work.originals_left_out(art))
             .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
             .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
     }?;
@@ -2608,12 +2638,10 @@ fn measured_cull_bounds_in(
                 && !has_object_fx(n)
                 && !effects::has_pathfinder(n)
                 && n.extras().shaper.is_none();
-            // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members =
-                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
-                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
-                    craft_geom::union_opt(acc, bounds)
-                });
+            let members = children.iter().skip(work.originals_left_out(n)).fold(None, |acc, c| {
+                let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                craft_geom::union_opt(acc, bounds)
+            });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -3346,6 +3374,8 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 /// of the paint boxes and the outline contour boxes. It unites more than 16 of them within each
 /// contour first, and across neighboring contours when more than 16 are left. A hole's box repeats
 /// part of its outer contour's box. Without an outline, neither effect clips.
+/// The outline is that of all that the art paints, with its symbol instances as their symbols' art and
+/// with the bars, frames and inline graphics of its type ([`painted_outline`]).
 /// A piece with no paint left returns no boxes.
 ///
 /// Effects measured around the whole art include Rasterize on white, SVG filters and Radial Blur.
@@ -3359,7 +3389,7 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     let outline = stack
         .iter()
         .any(|fx| matches!(fx, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
-        .then(|| effects::clip_outline(art))
+        .then(|| painted_outline(symbols, art, effects::clip_outline, Rows::drawn(false)))
         .flatten()
         .map(|(outline, _)| {
             let subpaths = craft_geom::PathData::from_bezpath(&outline).subpaths;
