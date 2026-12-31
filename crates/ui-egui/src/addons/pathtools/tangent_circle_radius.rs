@@ -15,7 +15,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, NodeKind};
+use vectorcraft_doc::Document;
 use vectorcraft_tools::DrawingSelection;
 use vectorcraft_tools::addons::tangent_circle::{self, RadiusCircle};
 
@@ -184,13 +184,14 @@ fn target_refusal(app: &VectorcraftApp) -> Option<String> {
 /// isolation, or a guide while Lock Guides is on.
 fn anchor_refusal(app: &VectorcraftApp, open: &Open, circle: &RadiusCircle) -> Option<String> {
     let st = app.session.doc().ok()?;
-    let guides_locked = app.session.guides_locked();
-    let editable = |id| {
-        st.doc.is_editable(id)
-            && vectorcraft_tools::in_isolation(&st.doc, st.isolation, id)
-            && !(guides_locked && st.doc.node(id).is_some_and(|node| matches!(node.kind, NodeKind::Path { guide: true, .. })))
-    };
-    circle.refusal(&st.doc, editable, &open.click).map(str::to_string)
+    // OK replaces this dialog's preview, so its starting selection supplies the artboard
+    // exemptions. Check the locks, visibility and isolation in the document as it is now.
+    let mut locks = st.doc.locked_artboards();
+    if let Some(it) = st.interaction.as_ref().filter(|_| open.preview.owns(app)) {
+        locks = locks.with_new_art(&it.selection);
+    }
+    let editable = |id| st.doc.is_editable_with(&locks, id);
+    circle.refusal(&st.doc, editable, st.isolation, app.session.guides_locked(), &open.click).map(str::to_string)
 }
 
 /// The words the dialog shows for `why` ([`circle`]'s error), in the interface's language.
@@ -450,15 +451,15 @@ mod tests {
             frame(&mut app);
             assert_eq!(note(&app), None);
 
-            let check_refusal = |app: &mut VectorcraftApp| {
+            let check_refusal = |app: &mut VectorcraftApp, why| {
                 frame(app);
-                assert_eq!(note(app).as_deref(), add_points.then_some(tool::PATH_LOCKED));
+                assert_eq!(note(app).as_deref(), add_points.then_some(why));
                 if add_points {
                     press_ok_while_off(app);
                 }
             };
             app.run("object.isolate", json!({"id": other.0})).unwrap();
-            check_refusal(&mut app);
+            check_refusal(&mut app, tool::OUTSIDE_ISOLATION);
             app.run("object.exitIsolation", json!({})).unwrap();
             frame(&mut app);
             assert_eq!(note(&app), None);
@@ -469,7 +470,7 @@ mod tests {
             frame(&mut app);
             assert_eq!(note(&app), None);
             app.run("view.guides.lock", json!({"locked": true})).unwrap();
-            check_refusal(&mut app);
+            check_refusal(&mut app, tool::PATH_LOCKED);
             app.run("view.guides.lock", json!({"locked": false})).unwrap();
             frame(&mut app);
             assert_eq!(note(&app), None);
@@ -478,7 +479,7 @@ mod tests {
             set(&app, id, "preview", json!(true));
             frame(&mut app);
             app.run("object.setProps", json!({"ids": [touched.0], "locked": true})).unwrap();
-            check_refusal(&mut app);
+            check_refusal(&mut app, tool::PATH_LOCKED);
             if add_points {
                 app.run("object.setProps", json!({"ids": [touched.0], "locked": false})).unwrap();
                 frame(&mut app);
@@ -516,6 +517,62 @@ mod tests {
         let st = app.session.doc().unwrap();
         assert_eq!((st.current_layer(), st.highlighted_rows()), (Some(top), vec![top]));
         assert!(app.ui.status.contains("Live Corners"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn a_new_path_on_a_locked_artboard_can_be_split_with_or_without_preview() {
+        for preview in [false, true] {
+            let mut app = app_with_lines(&[140]);
+            app.run("artboard.setProps", json!({"index": 0, "height": 120})).unwrap();
+            app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": true})).unwrap();
+            let added = app.run("path.create", json!({"anchors": [{"x": 100, "y": 100}, {"x": 300, "y": 100}]})).unwrap();
+            let new_path = vectorcraft_doc::NodeId(added["id"].as_u64().unwrap());
+            let st = app.session.doc().unwrap();
+            assert!(st.selection.new_art.contains(&new_path));
+            assert!(st.doc.is_editable(new_path));
+            app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+
+            click(&mut app, 150.0, 100.0, false);
+            click(&mut app, 200.0, 140.0, false);
+            let id = dialog_id(&app);
+            set(&app, id, "preview", json!(preview));
+            frame(&mut app);
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc.is_editable(new_path), !preview, "the preview replaces the new-art selection");
+            assert_eq!(count(&app), if preview { 3 } else { 2 });
+            assert_eq!(note(&app), None, "preview {preview}");
+            assert!(press_ok(&mut app), "preview {preview}: {}", app.ui.status);
+            let doc = &app.session.doc().unwrap().doc;
+            assert_eq!(count(&app), 3);
+            assert_eq!(doc.node(new_path).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+        }
+    }
+
+    #[test]
+    fn ok_refuses_a_path_hidden_after_the_last_frame() {
+        let mut app = app_with_lines(&[100, 140]);
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "addPoints", "value": true})).unwrap();
+        click(&mut app, 150.0, 100.0, false);
+        click(&mut app, 200.0, 140.0, false);
+        let id = dialog_id(&app);
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+
+        let touched = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        app.run("object.setProps", json!({"ids": [touched.0], "visible": false})).unwrap();
+        let steps = undo_steps(&app);
+        assert!(confirm(&app, id), "OK was enabled in the last frame");
+        frame(&mut app);
+        frame(&mut app);
+
+        assert!(is_open(&app));
+        assert_eq!(note(&app).as_deref(), Some(tool::PATH_LOCKED));
+        assert_eq!((count(&app), undo_steps(&app)), (2, steps));
+        for line in app.session.doc().unwrap().doc.layers[0].children().unwrap() {
+            assert_eq!(line.path_data().unwrap().subpaths[0].anchors.len(), 2);
+        }
     }
 
     #[test]

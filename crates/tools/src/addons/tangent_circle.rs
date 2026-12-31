@@ -62,8 +62,10 @@ const STEP_PX: f64 = 4.0;
 const SLOW: f64 = 0.1;
 /// The note shown over a second segment that gives no circle.
 pub const NO_CIRCLE: &str = "No tangent circle here";
-/// Why the radius dialog cannot add an anchor point to a path it touches.
+/// Why a circle cannot add an anchor point to a locked or hidden path, including a locked guide.
 pub const PATH_LOCKED: &str = "the path is locked or hidden";
+/// Why a circle cannot add an anchor point outside isolation.
+pub const OUTSIDE_ISOLATION: &str = "the object is outside the isolated group";
 /// The dialog a click on the second segment opens with `askRadius` on: its parameters hold the two
 /// segments, the click and the circle found ([`radius_circle`]).
 pub const RADIUS_DIALOG: &str = "tangentCircleRadius";
@@ -147,9 +149,9 @@ pub struct TangentCircleTool {
     press: Option<Press>,
     /// Whether the press in progress picked the first segment.
     picking: bool,
-    /// The circle the second segment gives, and whether one was looked for.
+    /// The circle the second segment gives, and the note to show if no circle is drawn.
     found: Option<SegmentCircle>,
-    looked: bool,
+    note: Option<&'static str>,
     pointer: Point,
     /// The circles the last second segment gave (its path, subpath and segment, the radius asked
     /// for, and the shapes of the first segment and of the segments a circle may touch), so that
@@ -178,7 +180,7 @@ impl Default for TangentCircleTool {
             press: None,
             picking: false,
             found: None,
-            looked: false,
+            note: None,
             pointer: Point::ZERO,
             cache: None,
         }
@@ -292,14 +294,30 @@ fn step_paths(steps: &[Value]) -> impl Iterator<Item = NodeId> + '_ {
     steps.iter().filter_map(|s| s["params"]["id"].as_u64()).map(NodeId)
 }
 
+fn anchor_refusal(
+    doc: &Document,
+    steps: &[Value],
+    editable: impl Fn(NodeId) -> bool,
+    isolation: Option<NodeId>,
+    guides_unpickable: bool,
+) -> Option<&'static str> {
+    step_paths(steps).find_map(|id| {
+        if !crate::in_isolation(doc, isolation, id) {
+            Some(OUTSIDE_ISOLATION)
+        } else {
+            (!editable(id) || (guides_unpickable && doc.node(id).is_some_and(|node| node.is_guide()))).then_some(PATH_LOCKED)
+        }
+    })
+}
+
 /// The command that draws the circle of `circle`, the [`CIRCLE`] params, after the `steps` that add
 /// anchor points, with its params: [`CIRCLE`] itself without steps, and with them one
 /// `command.batch`, so that one undo step has the anchors and the circle, and none of them is made
 /// when a step fails. A path outside `selection` becomes the selection when it gets an anchor; the
-/// batch puts `selection`'s objects back before the circle, which Draw Behind places behind them.
-/// That step restores a selection (`restoredSelection`), so the current layer, which takes the circle,
-/// and the highlighted rows of the Layers panel stay as they are. Its `restoredNewArt` keeps the
-/// selected new art on locked artboards editable.
+/// batch puts `selection`'s objects back before drawing the circle. The circle goes on the current
+/// layer in Draw Normal, or right behind the backmost selected object in its container in Draw Behind
+/// with a selection. The `restoredSelection` step preserves the current layer and the highlighted
+/// rows of the Layers panel. Its `restoredNewArt` keeps selected new art on locked artboards editable.
 fn draw_command(circle: Value, steps: Vec<Value>, selection: &Selection) -> (&'static str, Value) {
     if steps.is_empty() {
         return (CIRCLE, circle);
@@ -473,10 +491,17 @@ impl RadiusCircle {
         }
     }
 
-    /// Why [`RadiusCircle::command`] must not run in `doc`: [`PATH_LOCKED`] when a path that gets an
-    /// anchor point fails the caller's `editable` check.
-    pub fn refusal(&self, doc: &Document, editable: impl Fn(NodeId) -> bool, p: &Value) -> Option<&'static str> {
-        (!step_paths(&self.anchor_steps(doc, p)).all(editable)).then_some(PATH_LOCKED)
+    /// Why [`RadiusCircle::command`] must not run in `doc` when a path that gets an anchor point
+    /// is uneditable, outside isolation or a locked guide.
+    pub fn refusal(
+        &self,
+        doc: &Document,
+        editable: impl Fn(NodeId) -> bool,
+        isolation: Option<NodeId>,
+        guides_locked: bool,
+        p: &Value,
+    ) -> Option<&'static str> {
+        anchor_refusal(doc, &self.anchor_steps(doc, p), editable, isolation, guides_locked)
     }
 
     /// The command OK runs for this circle in the [`RADIUS_DIALOG`] opened with parameters `p`, with
@@ -499,6 +524,10 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<RadiusCircle> {
     if !(radius.is_finite() && radius > 0.0) {
         return None;
     }
+    let tol = tol_of(p)?;
+    if let Some(add_points) = p.get("addPoints") {
+        add_points.as_bool()?;
+    }
     if p.get("radius").and_then(Value::as_f64) == Some(radius) {
         let points = p.get("points")?;
         let [a, b, c] = points.as_array()?.as_slice() else { return None };
@@ -512,7 +541,6 @@ pub fn radius_circle(p: &Value, radius: f64) -> Option<RadiusCircle> {
     // The second segment and at most one on either side of it.
     let second: Vec<CubicBez> = p.get("second")?.as_array().filter(|s| (1..=3).contains(&s.len()))?.iter().map(curve_of).collect::<Option<_>>()?;
     let at = point_of(p.get("at")?)?;
-    let tol = tol_of(p)?;
     let c = nearest_to(circles_of_radius(first, &second, radius), at, tol)?;
     Some(RadiusCircle { params: circle_params(&c, tol)?, touches: (c.first, c.second) })
 }
@@ -576,12 +604,12 @@ impl TangentCircleTool {
     /// Look for the circle the pointer at `p` would give over `hover`, before any press.
     fn look(&mut self, cx: &ToolContext, p: Point, mods: Mods) {
         self.found = None;
-        self.looked = false;
+        self.note = None;
         self.forget_if_changed(cx);
         let Some(hover) = self.hover.clone().filter(|_| self.first.is_some()) else { return };
         let found = self.circles_on(cx, &hover, mods.shift.then_some(self.radius));
         self.found = nearest_to(found, p, cx.tol(DRAW_PX));
-        self.looked = true;
+        self.note = Some(NO_CIRCLE);
     }
 
     /// The pointer at `ev` during a press on the second segment: once it is far enough from the
@@ -627,7 +655,7 @@ impl TangentCircleTool {
         self.press = None;
         self.picking = false;
         self.found = None;
-        self.looked = false;
+        self.note = None;
         self.cache = None;
     }
 }
@@ -659,13 +687,13 @@ impl Tool for TangentCircleTool {
                     self.picking = true;
                     self.hover = None;
                     self.found = None;
-                    self.looked = false;
+                    self.note = None;
                     return vec![];
                 };
                 let second = second_set(cx, &first, &pick);
                 let found = self.circles_on(cx, &pick, ev.mods.shift.then_some(self.radius));
                 self.found = nearest_to(found, ev.pos, cx.tol(DRAW_PX));
-                self.looked = true;
+                self.note = Some(NO_CIRCLE);
                 self.hover = None;
                 self.press = Some(Press { pick, second, at: ev.pos, shift: ev.mods.shift, shift_radius: self.radius, reach: 0.0, radius: None });
                 vec![]
@@ -685,7 +713,7 @@ impl Tool for TangentCircleTool {
                 let tol = cx.tol(DRAW_PX);
                 let Some(c) = self.found.take() else { return vec![] };
                 let Some(mut params) = circle_params(&c, tol) else { return vec![] };
-                self.looked = false;
+                self.note = None;
                 // Alt at the release turns `addPoints` the other way.
                 let add_points = self.add_points != ev.mods.alt;
                 // Asked for: a click, not a drag (which set the radius), opens the radius dialog,
@@ -705,6 +733,10 @@ impl Tool for TangentCircleTool {
                 };
                 if steps.is_empty() {
                     return vec![Action::Exec(CIRCLE.into(), params), Action::Notify(DRAWN.into())];
+                }
+                if let Some(why) = anchor_refusal(cx.doc, &steps, cx.doc.editable(), cx.isolation, !cx.guides_pickable) {
+                    self.note = Some(why);
+                    return vec![];
                 }
                 if !cx.select_new_art {
                     params["select"] = json!(false);
@@ -735,7 +767,7 @@ impl Tool for TangentCircleTool {
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         if self.press.take().is_some() {
             self.found = None;
-            self.looked = false;
+            self.note = None;
         } else if std::mem::take(&mut self.picking) {
             self.forget();
         }
@@ -769,7 +801,7 @@ impl Tool for TangentCircleTool {
         self.over = false;
         if self.press.is_none() {
             self.found = None;
-            self.looked = false;
+            self.note = None;
         }
     }
 
@@ -805,9 +837,9 @@ impl Tool for TangentCircleTool {
                 out.push(Overlay::Line { a: at, b: c.second, color, dashed: true });
             }
             out.push(Overlay::Measure { p: self.pointer, text: format!("R: {}", cx.len(r)) });
-        } else if self.looked {
+        } else if let Some(note) = self.note {
             // A label, which the canvas shows in the interface language.
-            out.push(Overlay::Label { p: self.pointer, text: NO_CIRCLE.into(), color });
+            out.push(Overlay::Label { p: self.pointer, text: note.into(), color });
         }
         // `addPoints` in effect, with Alt as it is now.
         if (self.over || self.press.is_some()) && self.add_points != self.mods.alt {
@@ -988,6 +1020,9 @@ mod tests {
             ("second", json!([second, second, second, second])),
             ("at", json!([1.0])),
             ("tol", json!(0)),
+            ("tol", json!("0.5")),
+            ("addPoints", json!("true")),
+            ("addPoints", Value::Null),
             ("first", json!("x")),
             ("points", json!([[0, 0]])),
             ("touches", json!([[0, 0]])),
@@ -996,6 +1031,14 @@ mod tests {
             q[key] = bad;
             let r = if matches!(key, "points" | "touches") { RADIUS } else { 10.0 };
             assert_eq!(radius_circle(&q, r), None, "{key}");
+            if matches!(key, "tol" | "addPoints") {
+                assert_eq!(radius_circle(&q, RADIUS), None, "{key} at the opening radius");
+            }
+        }
+        let mut missing_tol = p.clone();
+        missing_tol.as_object_mut().unwrap().remove("tol");
+        for r in [RADIUS, 10.0] {
+            assert_eq!(radius_circle(&missing_tol, r), None, "missing tol");
         }
         // A drag sets the radius itself: drawn at once, with no dialog.
         t.pointer(&cx, &ev(PointerKind::Down, 300.0, 350.0));
@@ -1010,6 +1053,36 @@ mod tests {
         t.pointer(&cx, &shifted(PointerKind::Down, 200.0, 139.0));
         assert!(t.pointer(&cx, &shifted(PointerKind::Up, 200.0, 139.0)).is_empty());
         assert!(t.first.is_some());
+    }
+
+    #[test]
+    fn direct_draw_refuses_to_split_a_first_pick_that_cannot_be_edited() {
+        for (lock_guide, lock_path, isolate, why) in
+            [(true, false, false, PATH_LOCKED), (false, true, false, PATH_LOCKED), (false, false, true, OUTSIDE_ISOLATION)]
+        {
+            let mut d = doc();
+            let children = d.layers[0].children().unwrap();
+            let (first, second) = (children[2].id, children[1].id);
+            if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut d.node_mut(first).unwrap().kind {
+                *guide = lock_guide;
+            }
+            let mut sel = Selection::default();
+            sel.set([first]);
+            let p = paint();
+            let mut t = TangentCircleTool::default();
+            t.set_option("addPoints", &json!(true));
+            let before = cx(&d, &sel, &p);
+            t.pointer(&before, &ev(PointerKind::Down, 150.0, 101.0));
+            t.pointer(&before, &ev(PointerKind::Up, 150.0, 101.0));
+            assert_eq!(t.first.as_ref().unwrap().id, first);
+
+            d.node_mut(first).unwrap().locked = lock_path;
+            let after = ToolContext { guides_pickable: !lock_guide, isolation: isolate.then_some(second), ..cx(&d, &sel, &p) };
+            t.pointer(&after, &ev(PointerKind::Down, 200.0, 139.0));
+            assert!(t.pointer(&after, &ev(PointerKind::Up, 200.0, 139.0)).is_empty());
+            assert!(t.overlays(&after).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == why)), "{why}");
+            assert_eq!(t.first.as_ref().unwrap().id, first);
+        }
     }
 
     #[test]
@@ -1317,7 +1390,7 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Down, 150.0, 300.0));
         t.pointer(&cx, &ev(PointerKind::Up, 150.0, 300.0));
         t.pointer(&cx, &shifted(PointerKind::Move, 200.0, 300.0));
-        assert!(t.found.is_none() && t.looked, "{:?}", t.found);
+        assert!(t.found.is_none() && t.note == Some(NO_CIRCLE), "{:?}", t.found);
         t.key(&cx, ToolKey::Escape, Mods::default());
         // Nothing under the pointer: nothing picked.
         assert!(t.pointer(&cx, &ev(PointerKind::Down, 50.0, 50.0)).is_empty());
@@ -1404,7 +1477,7 @@ mod tests {
         t.pointer(&first_during, &ev(PointerKind::Up, 150.0, 81.0));
         assert!(t.first.is_some());
         t.pointer(&cx, &ev(PointerKind::Move, 200.0, 139.0));
-        assert!(t.first.is_none() && t.found.is_none() && !t.looked);
+        assert!(t.first.is_none() && t.found.is_none() && t.note.is_none());
         // A press on a first segment that the preview changed since the press draws nothing.
         t.pointer(&first_during, &ev(PointerKind::Down, 150.0, 81.0));
         t.pointer(&first_during, &ev(PointerKind::Up, 150.0, 81.0));
@@ -1756,7 +1829,7 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Down, x, 100.0));
         t.pointer(&cx, &ev(PointerKind::Up, x, 100.0));
         t.pointer(&cx, &ev(PointerKind::Move, x, 140.0));
-        assert!(t.found.is_none() && t.looked, "{:?}", t.found);
+        assert!(t.found.is_none() && t.note == Some(NO_CIRCLE), "{:?}", t.found);
         assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == NO_CIRCLE)));
         t.pointer(&cx, &ev(PointerKind::Down, x, 140.0));
         assert!(t.pointer(&cx, &ev(PointerKind::Up, x, 140.0)).is_empty(), "nothing drawn");
