@@ -180,15 +180,46 @@ fn raster_exports_use_document_resolution_unless_overridden() {
     }
 }
 
+/// A scale, a resolution or a size that is not a finite number above 0 is refused by `convert` and
+/// `run` with the flag and the value, for a format that leaves the flag out too.
 #[test]
-fn raster_export_rejects_invalid_ppi() {
-    for ppi in ["0", "-150", "NaN", "inf", "high"] {
-        for args in [vec!["run", "--export", "unused.png", "--ppi", ppi], vec!["convert", "unused.svg", "unused.png", "--ppi", ppi]] {
-            let out = Command::new(crate::bin()).args(&args).output().unwrap();
-            assert!(!out.status.success(), "{args:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("positive finite number"), "{args:?}: {out:?}");
-        }
+fn raster_sizes_refuse_what_is_no_positive_finite_number() {
+    let cases = [
+        ("--scale", "nan"),
+        ("--scale", "inf"),
+        ("--scale", "-inf"),
+        ("--scale", "1e999"),
+        ("--scale", "0"),
+        ("--scale", "-1"),
+        ("--scale", "2x"),
+        ("--ppi", "0"),
+        ("--ppi", "-150"),
+        ("--ppi", "NaN"),
+        ("--ppi", "inf"),
+        ("--ppi", "high"),
+        ("--width", "nan"),
+        ("--height", "1e999"),
+    ];
+    let refused = |args: &[&str], wanted: &str| {
+        let out = Command::new(crate::bin()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(wanted), "{args:?}: {out:?}");
+    };
+    let (source, png, dxf) = (tmp("no-size.vectorcraft"), tmp("no-size.png"), tmp("no-size.dxf"));
+    ok(&["run", "--export", &source]);
+    for (flag, value) in cases {
+        let wanted = format!("{flag} needs a positive finite number, not {value}");
+        refused(&["run", "--export", &png, flag, value], &wanted);
+        refused(&["convert", &source, &png, flag, value], &wanted);
     }
+    refused(&["run", "--export", &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    refused(&["convert", &source, &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    for flag in ["--scale", "--ppi", "--width", "--height"] {
+        let wanted = format!("{flag} needs a positive finite number");
+        refused(&["run", "--export", &png, flag], &wanted);
+        refused(&["convert", &source, &png, flag], &wanted);
+    }
+    assert!(!std::path::Path::new(&png).exists() && !std::path::Path::new(&dxf).exists(), "nothing is written");
 }
 
 /// The pixel size in a PNG's IHDR.

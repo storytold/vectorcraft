@@ -137,7 +137,8 @@ USAGE:
       other side in proportion (--width wins over --height, and both win over --ppi and --scale),
       within 0.01 to 64 pixels per point.
       --background is transparent, none, white, black or a color such as #ff8800. Other formats
-      leave these options out. Prints one JSON result per step.
+      leave these options out, but a scale, resolution or size that is not a number above 0 is
+      always an error. Prints one JSON result per step.
       --commands reads steps from FILE, or from standard input for -, where it stands among the
       --cmd and --export steps: a JSON array of {\"command\": ID, \"params\": {...}} (or \"id\" for
       \"command\"), or one such object per line (JSON Lines), at most 64 MiB and 100000 steps.
@@ -155,7 +156,8 @@ USAGE:
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
       effects resolution. --background
       is transparent, none, white, black or a color such as #ff8800. Other formats leave these
-      options out. --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
+      options out, but a scale, resolution or size that is not a number above 0 is always an error.
+      --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
       unless one of them is given, EPS the bounds of the art, the other formats the first artboard.
       A .ait OUT is a template of every artboard, written as file.saveAsTemplate writes it (not with
       --artboard or --range).
@@ -533,7 +535,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--scale" | "-s" => size.scale = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--scale needs a number")?),
+            "--scale" | "-s" => size.scale = Some(positive("--scale", it.next())?),
             "--ppi" => size.ppi = Some(positive("--ppi", it.next())?),
             "--width" => size.width = Some(positive("--width", it.next())?),
             "--height" => size.height = Some(positive("--height", it.next())?),
@@ -656,7 +658,7 @@ struct RasterSize {
     background: Option<String>,
 }
 
-/// A pixel size or resolution flag's value: a positive finite number.
+/// The value of a scale, pixel size or resolution flag: a positive finite number.
 fn positive(flag: &str, raw: Option<&String>) -> Result<f64, String> {
     raw.and_then(|v| v.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -1052,23 +1054,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 params_for = None;
             }
             "--allow-plugin-grants" => allow_grants = true,
-            "--scale" | "-s" => {
-                let raw = val("a number")?;
-                size.scale = Some(raw.parse::<f64>().map_err(|_| format!("--scale {raw}: not a number"))?);
-            }
-            "--ppi" | "--width" | "--height" => {
-                let raw = val("a number")?;
-                let n = raw
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .ok_or_else(|| format!("{a} {raw}: needs a positive finite number"))?;
-                match a.as_str() {
-                    "--ppi" => size.ppi = Some(n),
-                    "--width" => size.width = Some(n),
-                    _ => size.height = Some(n),
-                }
-            }
+            "--scale" | "-s" => size.scale = Some(positive("--scale", it.next())?),
+            "--ppi" => size.ppi = Some(positive("--ppi", it.next())?),
+            "--width" => size.width = Some(positive("--width", it.next())?),
+            "--height" => size.height = Some(positive("--height", it.next())?),
             "--background" => size.background = Some(background_flag(Some(&val("a background")?))?),
             other => return Err(format!("unknown run option `{other}`")),
         }
