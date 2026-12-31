@@ -1663,9 +1663,12 @@ pub(super) fn can_transform_again(s: &Session) -> std::result::Result<(), String
 
 /// Whether Transform Again repeats the last transform that an earlier step of its batch or action made. A command run
 /// directly in an open preview does not know the preview's transform, so it notes `inBatch: false` for the replay of
-/// the batch that the journal makes of the two.
+/// the batch that the journal makes of the two. `inBatch: true` outside a batch is an error.
 fn repeats_batch_step(s: &mut Session, p: &Value) -> Result<bool> {
     let in_batch = s.batch_stash.is_some();
+    if !in_batch && bool_or(p, "inBatch", false) {
+        return Err(bad("object.transformAgain", "`inBatch: true` needs a step of a batch or an action"));
+    }
     if !in_batch && !s.previewing && s.doc()?.interaction.is_some() {
         s.note_journal("inBatch", json!(false));
     }

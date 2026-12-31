@@ -19054,8 +19054,9 @@ the last transform was not an artboard move, and a saved step without it transfo
 
 As a step of `command.batch` or of a played action, `object.transformAgain` repeats the last transform that the steps
 before it made, at every playback speed. When they made none, or with `inBatch: false`, it repeats the transform from
-before the batch. After the batch or action, `object.transformAgain` repeats what it did before it. Run in an open preview, it
-repeats the transform before the preview, and the journal notes `inBatch: false`.
+before the batch. After the batch or action, `object.transformAgain` repeats what it did before it. Run directly in an
+open preview, or as a step of a batch with `discard: true`, it repeats the transform before the preview, and the
+journal notes `inBatch: false`. `inBatch: true` outside a batch or action is an error.
 
 Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
 strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in

@@ -143,8 +143,36 @@ fn a_repeat_in_a_batch_can_repeat_the_transform_before_it() {
     // The move by 20 of the batch before is not one of this batch.
     s.execute("command.batch", &batch(&[step(AGAIN, &json!({}))])).unwrap();
     assert_eq!(bounds(&s, id).x0, 141.0);
-    let error = s.execute(AGAIN, &json!({"inBatch": "no"})).unwrap_err().to_string();
-    assert!(error.contains("inBatch"), "{error}");
+    for refused in [json!("no"), json!(true)] {
+        let error = s.execute(AGAIN, &json!({ "inBatch": refused })).unwrap_err().to_string();
+        assert!(error.contains("inBatch"), "{error}");
+    }
+}
+
+/// `inBatch: false` in a document that nothing was transformed in before the batch fails, and the batch rolls back.
+#[test]
+fn a_repeat_that_opts_out_of_its_batch_needs_a_transform_before_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let by_20 = step("object.move", &json!({"dx": 20, "dy": 0}));
+    let error = s.execute("command.batch", &batch(&[by_20, step(AGAIN, &json!({"inBatch": false}))])).unwrap_err().to_string();
+    assert!(error.contains("no previous transform"), "{error}");
+    assert_eq!(bounds(&s, NodeId(id)).x0, 100.0);
+}
+
+/// `artboards: false` after an artboard move in the batch repeats the transform of objects in the batch before it.
+#[test]
+fn a_repeat_in_a_batch_passes_over_its_artboard_move() {
+    let (mut s, id) = moved_square();
+    let steps = [
+        step("object.move", &json!({"dx": 20, "dy": 0})),
+        step("artboard.move", &json!({"index": 0, "dx": 900, "dy": 0, "moveArt": false})),
+        step(AGAIN, &json!({"artboards": false})),
+    ];
+    s.execute("command.batch", &batch(&steps)).unwrap();
+    assert_eq!((s.doc().unwrap().doc.artboards[0].rect.x0, bounds(&s, id).x0), (900.0, 147.0));
 }
 
 /// An action that plays step by step repeats its own transforms, and the next action does not repeat those of the first.
@@ -154,12 +182,25 @@ fn a_repeat_in_an_action_played_step_by_step_repeats_the_transform_in_it() {
     let by_20 = step("object.move", &json!({"dx": 20, "dy": 0}));
     let again = step(AGAIN, &json!({}));
     let fill = step("paint.setFill", &json!({"color": "#ff0000"}));
-    play_step_by_step(&mut s, &[&[by_20, fill, again.clone(), again.clone()], &[again]]);
+    play_step_by_step(&mut s, &[&[by_20, fill.clone(), again.clone(), again.clone()], &[fill, again]]);
     assert_eq!(bounds(&s, id).x0, 107.0 + 3.0 * 20.0 + 7.0);
     assert_eq!(bounds(&replayed(&s), id), bounds(&s, id));
 }
 
-/// A batch that runs while the action waits, and that fails or transforms nothing, leaves what the action repeats.
+/// The steps of an `action.batch` step repeat a transform of the batch it is a step of.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_repeat_in_a_nested_batch_repeats_the_transform_of_the_outer_one() {
+    let (mut s, id) = moved_square();
+    s.execute("dataset.new", &json!({"name": "One"})).unwrap();
+    let inner = json!({"source": "datasets", "commands": [step("select.set", &json!({"ids": [id.0]})), step(AGAIN, &json!({}))]});
+    let result = s.execute("command.batch", &batch(&[step("object.move", &json!({"dx": 20, "dy": 0})), step("action.batch", &inner)])).unwrap();
+    assert_eq!(result["results"][1]["failed"], 0, "{result}");
+    assert_eq!(bounds(&s, id).x0, 147.0);
+}
+
+/// A batch that runs while the action waits, and that fails, transforms nothing or is a preview that is canceled, leaves
+/// what the action repeats.
 #[test]
 fn a_batch_during_a_paused_action_leaves_what_the_action_repeats() {
     let (mut s, id) = moved_square();
@@ -169,6 +210,9 @@ fn a_batch_during_a_paused_action_leaves_what_the_action_repeats() {
     let art = s.take_action_art().unwrap();
     s.execute("command.batch", &batch(&[step("paint.setFill", &json!({"color": "#ff0000"}))])).unwrap();
     s.execute("command.batch", &batch(&[step("object.move", &json!({"dx": 1, "dy": 0})), step("no.such", &json!({}))])).unwrap_err();
+    s.begin_interaction("Preview").unwrap();
+    s.preview("command.batch", &batch(&[step("object.move", &json!({"dx": 3, "dy": 0}))])).unwrap();
+    s.cancel_interaction().unwrap();
     s.set_action_art(art);
     s.replay("command.batch", &batch(&[step(AGAIN, &json!({}))])).unwrap();
     assert_eq!(bounds(&s, id).x0, 147.0);

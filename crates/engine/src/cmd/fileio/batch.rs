@@ -60,17 +60,26 @@ fn note_continued_action(entry: &mut Value, continues: bool) {
 
 /// Sets aside the transforms that the steps of earlier batches made as a batch starts, unless it runs as a step of
 /// another one or `continues` their action: its Transform Again steps do not repeat them. Returns them with the
-/// document ([`DocState::uid`]) of each.
+/// document ([`DocState::uid`]) of each. The first batch of a new action drops them.
 fn set_aside_batch_transforms(s: &mut Session, continues: bool) -> Vec<(u64, crate::history::TransformAgain)> {
     if s.batch_stash.is_some() || continues {
         return Vec::new();
     }
-    s.docs.iter_mut().filter_map(|st| Some((st.uid, st.batch_transform_again.take()?))).collect()
+    let starts_action = s.action_art.is_some();
+    let taken = s.docs.iter_mut().filter_map(|st| Some((st.uid, st.batch_transform_again.take()?)));
+    let taken: Vec<_> = taken.collect();
+    if starts_action { Vec::new() } else { taken }
 }
 
-/// Puts back what [`set_aside_batch_transforms`] returned in the documents where the batch transformed nothing, for an
-/// action that was paused while the batch ran.
-fn put_back_batch_transforms(s: &mut Session, aside: Vec<(u64, crate::history::TransformAgain)>) {
+/// Puts back what [`set_aside_batch_transforms`] returned, for an action that was paused while the batch with params
+/// `p` ran. A document that the batch transformed keeps the new transform, unless the batch is a preview.
+fn put_back_batch_transforms(s: &mut Session, p: &Value, aside: Vec<(u64, crate::history::TransformAgain)>) {
+    let preview = s.previewing || (s.replaying && p[DISCARDED_PREVIEW] == true);
+    if preview && s.batch_stash.is_none() {
+        for st in &mut s.docs {
+            st.batch_transform_again = None;
+        }
+    }
     for (uid, again) in aside {
         if let Some(st) = s.docs.iter_mut().find(|st| st.uid == uid) {
             st.batch_transform_again.get_or_insert(again);
@@ -333,7 +342,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             if let Some(outer) = &mut s.batch_stash {
                 outer.include(stash);
             }
-            put_back_batch_transforms(s, earlier_transforms);
+            put_back_batch_transforms(s, p, earlier_transforms);
             s.notify_text_tool("batch.end");
             if !keep_shape_selection {
                 s.batch_steps = Some(grouped);
