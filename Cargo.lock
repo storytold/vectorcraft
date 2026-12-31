@@ -9652,7 +9652,6 @@ dependencies = [
  "skrifa 0.47.0",
  "ttf-parser",
  "unicode-bidi",
- "unicode-bidi-mirroring",
  "unicode-normalization",
  "unicode-script",
  "url",
