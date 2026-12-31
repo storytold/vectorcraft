@@ -212,8 +212,8 @@ to the target triple, so host build scripts aren't affected.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
   can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
-  that `vectorcraft-cli.exe` is a console program and that `vectorcraft_thumbnail_handler.dll` is
-  a DLL. When the packaging process has the package's architecture, it also loads the DLL and
+  that `vectorcraft-cli.exe` is a console program, that both programs reserve 8 MiB of stack for
+  their first thread and that `vectorcraft_thumbnail_handler.dll` is a DLL. When the packaging process has the package's architecture, it also loads the DLL and
   checks its four COM exports.
 - **Thumbnail handler:** both packages put `vectorcraft_thumbnail_handler.dll` (the Explorer
   thumbnail handler for `.vectorcraft`, `.drawcraft` and `.vctemplate` files) next to

@@ -128,14 +128,19 @@ if ($productName -cne 'VectorCraft') {
 # Check both binaries' PE headers before packaging. Machine (COFF header) must match -Arch, so an
 # x64 build can never ship labelled arm64. Subsystem (optional header): 2 = Windows GUI, 3 = console.
 # The app must be GUI (no console window opens with it); the CLI must stay console so its output
-# reaches the terminal.
+# reaches the terminal. Both must reserve 8 MiB of stack for their first thread
+# (apps/vectorcraft/windows_stack.rs): with the linker's default of 1 MiB the app can end when a
+# document opens.
 function Get-PeHeader([string] $Path) {
   $bytes = [System.IO.File]::ReadAllBytes($Path)
   $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+  # SizeOfStackReserve has 64 bits in a PE32+ file (magic 0x20B) and 32 in a PE32 one.
+  $plus = [BitConverter]::ToUInt16($bytes, $pe + 0x18) -eq 0x20B
   return @{
     Machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
     Characteristics = [BitConverter]::ToUInt16($bytes, $pe + 0x16)
     Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+    StackReserve = if ($plus) { [BitConverter]::ToUInt64($bytes, $pe + 0x60) } else { [BitConverter]::ToUInt32($bytes, $pe + 0x60) }
   }
 }
 $Machine = switch ($Arch) { 'x64' { 0x8664 } 'x86' { 0x14C } 'arm64' { 0xAA64 } }
@@ -143,7 +148,8 @@ foreach ($check in @(@('vectorcraft.exe', 2), @('vectorcraft-cli.exe', 3))) {
   $h = Get-PeHeader (Join-Path $Bin $check[0])
   if ($h.Machine -ne $Machine) { throw "$($check[0]) is for machine 0x$('{0:X}' -f $h.Machine), expected 0x$('{0:X}' -f $Machine) ($Arch)" }
   if ($h.Subsystem -ne $check[1]) { throw "$($check[0]) has PE subsystem $($h.Subsystem), expected $($check[1])" }
-  Write-Output "ok $($check[0]): $Arch, PE subsystem $($h.Subsystem)"
+  if ($h.StackReserve -ne 8MB) { throw "$($check[0]) reserves $($h.StackReserve) bytes of stack, expected $(8MB)" }
+  Write-Output "ok $($check[0]): $Arch, PE subsystem $($h.Subsystem), 8 MiB of stack"
 }
 # The thumbnail handler is a DLL (IMAGE_FILE_DLL, 0x2000) for the same machine: Explorer loads it
 # in a process of its own architecture.
