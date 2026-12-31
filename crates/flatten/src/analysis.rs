@@ -7,6 +7,7 @@ use vectorcraft_doc::placed_document::PlacedSwatchLinks;
 
 use super::apply::{clear_transparency, expand_transparent_tile_images};
 use super::clear_art::draws_nothing;
+use super::gradient_inks::{InkNotes, bake_noting_inks, in_one_set, note_inks, noting_inks};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PathData, PlacedDocument,
@@ -172,6 +173,13 @@ impl<'a> OutlineOutput<'a> {
         };
         let mut around = std::iter::successors(self.parent, |p| p.outer).map(|p| p.node).chain(enclosing.iter().map(|(n, _)| *n));
         around.any(effects_change_reach) || bounds().is_some_and(|b| regions.iter().any(|r| b.intersect(*r).area() > 0.0))
+    }
+}
+
+/// Keeps the ink notes of art that reaches the output through its clipping masks.
+fn note_output_inks(doc: &Document, n: &Node, output: Option<OutlineOutput<'_>>, inks: InkNotes) {
+    if inks != InkNotes::default() && output.is_none_or(|o| !o.misses_with_masks(doc, n)) {
+        note_inks(inks);
     }
 }
 
@@ -803,7 +811,7 @@ impl Scratch {
             if failed_bakes.borrow().contains(&c.id) {
                 return None;
             }
-            let try_bake = |c: &Node| match effects::try_bake_appearance(Some(doc), c)? {
+            let try_bake = |c: &Node| match bake_noting_inks(doc, c)? {
                 None => effects::try_live_outlines(|| effects::bake_container_appearance(Some(doc), c, true)),
                 baked => Ok(baked),
             };
@@ -821,10 +829,12 @@ impl Scratch {
                 }
             }
         };
-        let art = effects::expanded_live_group_charged_with(Some(doc), n, &bake, &mut left);
+        let (art, inks) = noting_inks(|| effects::expanded_live_group_charged_with(Some(doc), n, &bake, &mut left));
         self.doc.raise_next_id(next_id.get());
         self.symbol_nodes_left = left as u64;
-        art.and_then(|(art, _)| finish(self, art, failed_bakes.into_inner()))
+        let art = finish(self, art?.0, failed_bakes.into_inner())?;
+        note_output_inks(&self.doc, placed, output, inks);
+        Some(art)
     }
 
     /// [`effects::draw_rendered_mask_art`] for `n` where the art is being converted, which `place` moves from
@@ -1299,7 +1309,9 @@ impl Scratch {
                     self.report(n, output, EngineError::Other(crate::outline::OUTLINE_TOO_COMPLEX.into()));
                     None
                 } else {
-                    match try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n) {
+                    let (outlined, inks) = noting_inks(|| in_one_set(|| try_outline_strokes_with_retry(&mut self.doc, &self.brushes, n)));
+                    note_output_inks(&self.doc, n, output, inks);
+                    match outlined {
                         // A brush can paint a single piece that stands for the path itself: a symbol
                         // instance, type or live object, which needs converting like any other art.
                         Ok((Some(art), _)) if brushed => {
@@ -6711,6 +6723,38 @@ mod tests {
         assert!(!shapes[1].is_empty(), "the unpainted clipping path keeps its geometry");
         assert_ne!(shapes[0], shapes[1], "the geometry effect reshapes the clipping path");
         assert_eq!(shapes[1], shapes[2], "hiding the clipping path preserves its geometry");
+    }
+
+    /// Flattening an envelope reports the spot links lost when Distort Appearance bakes its gradient stroke.
+    #[test]
+    fn plain_envelopes_report_the_inks_lost_in_a_baked_stroke() {
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+        use vectorcraft_doc::{Appearance, StrokeGradientMode, live::EnvelopeOptions};
+
+        let mut d = Document::new(40.0, 40.0);
+        let stops = ["Red Ink", "Blue Ink"]
+            .into_iter()
+            .zip([Color::rgb(0.8, 0.1, 0.2), Color::rgb(0.1, 0.2, 0.8)])
+            .enumerate()
+            .map(|(i, (name, color))| {
+                let swatch = Some(name.into());
+                d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+                GradientStop { swatch, ..GradientStop::new(i as f32, color) }
+            })
+            .collect();
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut stroked = black_square(&mut d, Rect::new(-10.0, -10.0, 0.0, 0.0));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Across;
+        stroked.appearance = look.into();
+        let envelope = arched(&mut d, vec![stroked], EnvelopeOptions { distort_appearance: true, ..Default::default() });
+
+        let mut sc = Scratch::new(d, Default::default());
+        let (plain, inks) = noting_inks(|| sc.plain(&envelope));
+        let mut meshes = 0;
+        plain.walk(&mut |n| meshes += usize::from(matches!(n.kind, NodeKind::Mesh(_))));
+        assert!(meshes > 0, "the stroke was baked into meshes");
+        assert!(inks.lost);
     }
 
     #[test]

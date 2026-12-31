@@ -16,6 +16,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::appearance::{MAX_ALIGNED, ON_ART, SharedStack, align_effects};
 use vectorcraft_doc::scribble::{SCRIBBLE, turn_params};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
+use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
 
@@ -26,7 +27,7 @@ use super::appearance::{
 use super::expand::has_seeded;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::{WRAPS_DROPPED, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
+use super::textwrap_results::{WRAPS_DROPPED, append_warning, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -4647,7 +4648,12 @@ pub(super) fn expand_appearance_except(
         } else if s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        expand_appearance_of(s, roots, linked, select_paint, objects)
+        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, select_paint, objects));
+        let mut reply = reply?;
+        for note in inks.warnings() {
+            append_warning(&mut reply, note);
+        }
+        Ok(reply)
     })
 }
 

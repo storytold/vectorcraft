@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, open_fills};
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
@@ -1369,6 +1370,10 @@ fn encode_carrying_at(
         if flat_notes.spots {
             notes.push(Note::loss(SPOTS_IN_PROCESS));
         }
+    }
+    notes.extend(flat_notes.stroke_inks_lost.then(|| Note::loss(SPOTS_TO_PROCESS)));
+    if flat_notes.shifted {
+        notes.push(Note::loss(MIXES_SHIFTED));
     }
     // Convert Text to Outlines writes the type that stays as outlines too.
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));

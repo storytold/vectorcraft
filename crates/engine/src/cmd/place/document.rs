@@ -33,6 +33,7 @@ use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
+use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 use vectorcraft_render::placed_document::{copy_preview_colors, note_preview_colors, preview_shows};
@@ -2387,8 +2388,10 @@ fn expand_copies(
         let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
         // The group, its clipping path and the art as read.
         let planned = 1 + usize::from(clip.is_some()) + fitted_objects;
-        let (mut art, strokes_kept) = vectorcraft_flatten::placed::place_art(d, id, art, placements[at])?;
+        let (made, inks) = noting_inks(|| vectorcraft_flatten::placed::place_art(d, id, art, placements[at]));
+        let (mut art, strokes_kept) = made?;
         vectorcraft_flatten::placed::note_strokes_kept(&mut passes.warnings, strokes_kept);
+        inks.add_to(&mut passes.warnings);
         // Stretched strokes are outlines now, and paths whose effects can't follow the placement are the
         // art of the effects.
         charge(id, art.count_with_masks().saturating_sub(planned))?;

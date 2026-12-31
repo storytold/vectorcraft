@@ -34,6 +34,7 @@ use super::compose::{
 };
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
+use super::gradient_inks::{InkNotes, in_one_set, noting_inks};
 use super::options::FlattenOptions;
 use super::place::{Below, Carried, Fit, Places};
 use super::reach::{ClipReach, MAX_LINES, beside};
@@ -65,12 +66,21 @@ pub struct Plan {
     /// The swatches of placed documents' files that the document has none of the name of.
     swatches: Vec<Swatch>,
     output_regions: Option<Vec<Rect>>,
+    /// The objects with strokes, on [`Self::output_regions`], whose gradient changed its inks when they were outlined
+    /// to flatten them.
+    stroke_inks: HashMap<NodeId, InkNotes>,
 }
 
 impl Plan {
     /// Whether it writes art in a kept spot ink in process inks in one of `regions` (`None`: anywhere).
     pub fn mixes_spots(&self, regions: Option<&[Rect]>) -> bool {
         self.flat.iter().flat_map(|f| &f.mixed_spots).any(|path| shows_on(path, regions))
+    }
+
+    /// What outlining the strokes of the art it flattens changes about their inks.
+    fn flat_inks(&self) -> InkNotes {
+        let roots = self.flat.iter().flat_map(|f| &f.roots);
+        roots.filter_map(|id| self.stroke_inks.get(id)).fold(InkNotes::default(), |all, inks| all.and(*inks))
     }
 
     /// Links the paints and image plates that name a swatch of `placed`, the swatches of placed
@@ -802,17 +812,19 @@ fn plan_keeping(
         .zip(&mut incomplete)
         .map(|((n, &id), incomplete)| {
             // This bakes the effects in the art of symbols, live objects and placed documents.
-            let (mut plain, failed) = noting_incomplete(o, || sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id))));
+            let ((mut plain, failed), inks) =
+                noting_inks(|| noting_incomplete(o, || sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id)))));
             *incomplete |= failed;
             // What is made of the objects in a group has their options already.
             if let Some(source) = src.node(id).filter(|s| is_wrap_object(s) || !holds_objects(s)) {
                 carry_wrap(source, &mut plain);
             }
             let refused = (std::mem::take(&mut sc.live_refused), std::mem::take(&mut sc.symbols_refused));
-            (plain, (sc.outline_error.take(), refused))
+            (plain, ((sc.outline_error.take(), inks), refused))
         })
         .unzip();
-    let (mut outline_errors, refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
+    let (outlined, refused): (Vec<_>, Vec<_>) = diagnostics.into_iter().unzip();
+    let (mut outline_errors, inks): (Vec<_>, Vec<InkNotes>) = outlined.into_iter().unzip();
     let (live_refused, symbols_refused): (Vec<_>, Vec<_>) = refused.into_iter().unzip();
     // From here on, tiles are only looked at: the rasters draw `baked`.
     sc.inspect_patterns();
@@ -853,7 +865,9 @@ fn plan_keeping(
     // The Flattener Preview's transparent objects include the colorized images kept in their ink.
     let source = FlattenOptions { overprinting_colorize: Default::default(), ..o.clone() };
     let transparent = roots.iter().zip(plain.iter().zip(&see_through)).filter(|(_, (n, t))| **t || source.shows_transparency(&sc.doc, n));
+    let stroke_inks = roots.iter().copied().zip(inks).filter(|(_, inks)| *inks != InkNotes::default()).collect();
     let mut out = Plan {
+        stroke_inks,
         flat: vec![],
         kept: vec![],
         work: vec![],
@@ -5220,8 +5234,12 @@ pub struct OutputNotes {
     pub gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
     pub covers_gaps: bool,
-    /// Art in a spot ink that stays apart went into process inks.
+    /// Spot art went into process inks when flattened with transparency.
     pub spots: bool,
+    /// Outlining gradient strokes lost their spot inks ([`InkNotes::lost`]).
+    pub stroke_inks_lost: bool,
+    /// The colors beside a spot ink look different in an outlined stroke ([`InkNotes::shifted`]).
+    pub shifted: bool,
     /// An image in the art couldn't be decoded and is missing from an image.
     pub undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
@@ -6463,6 +6481,8 @@ fn flatten_expanded_with(
     notes.note_live(&d, &applied.live, note_regions);
     notes.live_anywhere |= !applied.unoutlined_clipping_text.is_empty();
     notes.unoutlined_clipping_text = applied.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
+    notes.stroke_inks_lost = applied.inks.lost;
+    notes.shifted = applied.inks.shifted;
     notes.nested = applied.nested;
     notes.nested_anywhere = applied.nested_anywhere;
     if o.no_transparency.is_some() {
@@ -7706,6 +7726,8 @@ pub struct Applied {
     pub painted_over: bool,
     /// Whether a limit on work or outlines removes text wrap options from the new art.
     pub wrap_dropped: bool,
+    /// What outlining the strokes with a gradient along or across them changed about its inks.
+    pub inks: InkNotes,
     /// What was done to art of the opened files that nested too deep, each once.
     pub(super) nested: Vec<String>,
     /// A file's art nested too deep, even if the file does not draw on the pages.
@@ -7716,11 +7738,17 @@ pub struct Applied {
 
 impl Applied {
     /// The warnings for the files that an outline option looks into, for the clipping type that it leaves as
-    /// type, and for the paint of a group around the outlines.
+    /// type, for the paint of a group around the outlines, and for the inks of outlined strokes.
     pub fn left_warnings(self) -> Vec<String> {
         let clipping_text = (!self.unoutlined_clipping_text.is_empty()).then(|| UNOUTLINED_CLIPPING_TEXT.to_owned());
         let painted_over = self.painted_over.then(|| PAINTED_OVER.to_owned());
-        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).chain(painted_over).collect()
+        self.nested
+            .into_iter()
+            .chain(unread_warning(self.unread))
+            .chain(clipping_text)
+            .chain(painted_over)
+            .chain(self.inks.warnings().map(str::to_owned))
+            .collect()
     }
 }
 
@@ -7800,6 +7828,7 @@ fn put_plan(
     applied: &mut Applied,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     applied.painted_over |= expansion.painted_over;
+    applied.inks = applied.inks.and(plan.flat_inks());
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -7897,6 +7926,7 @@ fn put_plan(
         let options = (o, plan.output_regions.as_deref());
         ids.push(d.keep_envelope_sources(&enveloped, |d| outline_kept(d, &brushes, k, options, &mut live_clips, &outlined_text, applied))?);
     }
+    applied.inks = applied.inks.and(files.inks);
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
     // One object of a live object in a clipping path can take the place of them all.
@@ -8165,7 +8195,8 @@ fn outline_kept(
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
+                let ((outlined, incomplete), inks) =
+                    noting_inks(|| noting_incomplete(o, || in_one_set(|| try_outline_strokes_with_retry(d, brushes, l))));
                 let outlined = match outlined {
                     // The outlines take the place of the shape and its geometry effects.
                     Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
@@ -8175,6 +8206,10 @@ fn outline_kept(
                 match outlined {
                     Ok((Some(mut new), _)) => {
                         applied.wrap_dropped |= new.take_text_wrap(l);
+                        // An output tells only of strokes that it shows. A command changes them all.
+                        if regions.is_none() || (d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses_with_masks(d, l)) {
+                            applied.inks = applied.inks.and(inks);
+                        }
                         put(d, l.id, new, &mut root)?;
                     }
                     Err(error) if d.is_visible(l.id) && !region_unpainted(d, l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => {
