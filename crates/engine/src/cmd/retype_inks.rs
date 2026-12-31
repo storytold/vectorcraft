@@ -373,6 +373,8 @@ fn letters_inner(
     let mut by_ground: BTreeMap<Option<usize>, Vec<BezPath>> = BTreeMap::new();
     // The groups with a part across a side of the scanned area.
     let mut crossing = HashSet::new();
+    // In an opaque crop the parts on no ground are its paper. Among clear pixels they may be light letters.
+    let clear = has_clear_pixels(raster);
     for (i, (part, ground)) in others.into_iter().zip(grounds).enumerate() {
         cropped |= ground.is_none() && !inside.contains_rect(part.bounds);
         if paper.contains(&i) {
@@ -384,6 +386,8 @@ fn letters_inner(
             let beside = Beside::of(&part, inside);
             out.cut_letter |= beside == Beside::Letter;
             cut_solid |= beside == Beside::Solid;
+            // Such a letter is reported also when the crop does not hold all of it.
+            out.across |= clear && lies.across && part.may_be_letter();
         }
         if lies.whole {
             if lies.across {
@@ -397,11 +401,10 @@ fn letters_inner(
     let mut unread = MAX_PARTS;
     let cut_off = |letters: &[BezPath]| show_lettering(letters) && letters.iter().any(|p| keep(p.bounding_box()).across);
     if cropped {
-        // In an opaque crop these parts are its paper. Among clear pixels they may be light letters.
-        let parts = by_ground.remove(&None).filter(|_| crossing.contains(&None) && has_clear_pixels(raster));
+        let parts = by_ground.remove(&None).filter(|_| clear && crossing.contains(&None));
         if let Some(parts) = parts {
             unread = unread.saturating_sub(parts.len());
-            out.across = parts.len() > MAX_PARTS || cut_off(&without_specks(grouped(parts)));
+            out.across |= parts.len() > MAX_PARTS || cut_off(&without_specks(grouped(parts)));
         }
     }
     for (ground, parts) in by_ground {
