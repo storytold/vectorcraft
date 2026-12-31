@@ -321,8 +321,8 @@ fn events_use_any_file_only_while_the_person_allows_it() {
         std::fs::write(w.folder.path().join("outside/s.js"), "vc.log('ran')").unwrap();
         let (outside, script) = (w.file("outside/c.svg"), w.file("outside/s.js"));
         let refusal = match folders {
-            Folders::Saved => "Preferences › AI Integrations",
-            Folders::Launch => "--automation-read-root and --automation-write-root",
+            Folders::Saved => SAVED_FOLDERS,
+            Folders::Launch => LAUNCH_FOLDERS,
             Folders::LaunchWithout => file_access::ANY_FILE_TURNED_OFF,
         };
         let refused = |w: &mut Window, event, params| {
@@ -377,7 +377,7 @@ fn events_without_folders_say_where_a_person_sets_them() {
         (CLOSE, vec![document, (codes::FILE_PARAM, write)]),
     ] {
         let error = w.ask(event, params).unwrap_err();
-        assert!(error.message.contains("not granted") && error.message.contains("Preferences › AI Integrations"), "{error:?}");
+        assert!(error.message.contains("not granted") && error.message.contains(SAVED_FOLDERS), "{error:?}");
     }
     let every_document = vec![(codes::DIRECT, every())];
     assert_eq!(w.ask(COUNT, every_document), Ok(Some(Desc::Int(1))));
@@ -393,7 +393,7 @@ fn a_save_to_a_file_outside_the_folders_does_not_name_it() {
     let yes = (codes::SAVING_PARAM, Desc::Code(codes::YES));
     for (event, params) in [(SAVE, vec![]), (CLOSE, vec![yes])] {
         let error = w.ask(event, [vec![(codes::DIRECT, nth(1))], params].concat()).unwrap_err();
-        assert!(error.message.contains("--automation-write-root") && !error.message.contains("c.svg"), "{error:?}");
+        assert!(error.message.contains(LAUNCH_FOLDERS) && !error.message.contains("c.svg"), "{error:?}");
     }
     assert_eq!(std::fs::read_to_string(path).unwrap(), SVG);
 }

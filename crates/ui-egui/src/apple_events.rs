@@ -396,6 +396,11 @@ fn any_file_event() -> bool {
     file_access::current().is_some_and(|roots| roots.is_any_file())
 }
 
+/// Where the folders of a window started with `--control` come from.
+const LAUNCH_FOLDERS: &str = "The folders are those VectorCraft was started with: --automation-read-root and --automation-write-root.";
+/// Where the folders of any other window are set.
+const SAVED_FOLDERS: &str = "A person sets the folders in Preferences › AI Integrations.";
+
 /// The error for a file outside the event's folders: `why`, and where the folders are set.
 fn outside(app: &VectorcraftApp, why: String) -> EventError {
     // Without folders of its own, `why` names the setting.
@@ -403,11 +408,7 @@ fn outside(app: &VectorcraftApp, why: String) -> EventError {
         return EventError::failed(why);
     }
     let launched = app.agents.as_ref().is_none_or(|agents| agents.status().launch_flags);
-    EventError::failed(if launched {
-        format!("{why}. The folders are those VectorCraft was started with: --automation-read-root and --automation-write-root.")
-    } else {
-        format!("{why}. A person sets the folders in Preferences › AI Integrations.")
-    })
+    EventError::failed(format!("{why}. {}", if launched { LAUNCH_FOLDERS } else { SAVED_FOLDERS }))
 }
 
 /// Runs `event` with the files it may use in force.
