@@ -8,7 +8,7 @@
 //! in the same file, it looks for a `hover` call on a field that holds a `DrawSnap`, and for a call of
 //! `snap_reference_point` or `snap_reference_point_onto`. It reports each of them when the `impl Tool` has no
 //! `hover_object`. A tool that snaps through a function that gets the `DrawSnap` as an argument, or through a
-//! type of another file, is not found.
+//! type of another file, is not found. The rule does not compare the `cfg` of `hover_object` with that of the snap.
 
 use super::flow::{Span, is_declared, receiver, type_name};
 use super::loops::shipped;

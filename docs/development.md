@@ -1057,7 +1057,7 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 With Smart Guides › Object Highlighting on, the canvas outlines the object that `Tool::hover_object` gives. The method of the trait gives none, so a tool that leaves it out shows the label of a snap without the outline.
 
-`unnamed-snap` reads the code of `crates/tools` that ships. It reports a `hover` call on a `DrawSnap` field of a tool, and a call of `snap_reference_point` or `snap_reference_point_onto` in its `impl` blocks, when the `impl Tool` has no `hover_object`. It does not find a tool that passes its `DrawSnap` to a function, or that snaps through a type of another file. If the tool must show no outline, write `// test-lint: allow unnamed-snap <reason>` on the line above the call.
+`unnamed-snap` reads the code of `crates/tools` that ships. It reports a `hover` call on a `DrawSnap` field of a tool, and a call of `snap_reference_point` or `snap_reference_point_onto` in its `impl` blocks, when the `impl Tool` has no `hover_object`. It does not find a tool that passes its `DrawSnap` to a function, or that snaps through a type of another file, and it does not compare the `cfg` of `hover_object` with that of the snap. If the tool must show no outline, write `// test-lint: allow unnamed-snap <reason>` on the line above the call.
 
 ### Lengths of XML names
 
