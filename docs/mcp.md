@@ -3506,9 +3506,10 @@ lists every option with its default. If `decimals` would round a positive dimens
 a warning). Clipping paths, patterns and type on a path are written as in SVG 1.1, each with a warning, since SVG
 Tiny 1.2 does not define them. `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. A font that sets Thai vowels above or below a consonant or tone marks is embedded whole too, since a subset
-has no layout features to place them. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
-warning when its file is outside the automation read roots; one that is whole only for its Thai marks is then embedded as a subset, with a
+with a warning. A font that sets the vowel, tone or joining marks of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script, or
+Mongolian or Phags-pa letters, is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
+Mongolian and Phags-pa type in a Standard composer, which doesn't use those features, takes a subset, or gets a warning when its font is embedded with those features for another reason. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
+warning when its file is outside the automation read roots; one that is whole only for such marks and letters is then embedded as a subset, with a
 warning, if its license and outlines allow it. Type drawn in a font only the document carries (kept from an opened file and not installed) is
 written as outlines with a warning, since viewers can't find that font by name. With `embedFonts: true` it is
 written as type in an installed font is, with its font embedded, unless the font's license forbids embedding or
