@@ -751,6 +751,12 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
+### Brushes a test stands in for
+
+`BrushPieces` in `crates/effects/src/addons/halftone/outline.rs` gives the art that a brush paints along a path, and `None` for a stroke without a brush. The strokes in that art are drawn as well, so they come back to the same function. The lint also fails on a hit of `unread-stroke`, which reports a closure such as `|path: &PathData, _: &StrokeLayer, _: &mut usize| Some(vec![…])`. It makes art for every stroke, also for those in the art, and the test passes with a stroke that has no brush. Start the closure with `stroke.brush.as_ref()?;`, and give the stroke of the test a brush.
+
+The rule does not report a closure that reads the stroke or one whose body does not end with `Some(…)`. It does not read a closure without the types of its parameters, or a function. To exempt a closure, write `// test-lint: allow unread-stroke <reason>` on the line above it.
+
 ### Workspaces a test saves
 
 The app refuses to save a workspace under the name of a built-in one, so `app.run("window.workspace.new", json!({"name": "Tracing"})).unwrap()` panics each time the test runs. It compiles, so only a run of the test shows it. The lint also fails on a hit of `builtin-workspace`, which reports such a call with a built-in name written out, and also `save_as(&mut app.ui, "Tracing").unwrap()`. It takes the names from `builtins` in `crates/ui-egui/src/workspaces.rs`. Use a name that no built-in workspace has, such as "Mine".

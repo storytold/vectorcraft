@@ -102,6 +102,8 @@
 //!   by that name finds the default one ([`default_swatch`]);
 //! * `builtin-workspace`: a test that saves a workspace under the name of a built-in one, which the app
 //!   refuses ([`builtin_workspace`]);
+//! * `unread-stroke`: a stand-in for a brush that makes art for every stroke, also for one without a brush
+//!   ([`unread_stroke`]);
 //! * `default-brush`: a test that takes a brush of the default library by its position, so a change
 //!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
@@ -578,6 +580,7 @@ mod unmarked_paint;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
+mod unread_stroke;
 mod unseeded_random;
 mod unseen_move;
 mod unsettled;
@@ -653,6 +656,7 @@ pub enum Rule {
     DefaultSwatch,
     DefaultBrush,
     BuiltinWorkspace,
+    UnreadStroke,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -793,6 +797,7 @@ impl Rule {
         Rule::DefaultSwatch,
         Rule::DefaultBrush,
         Rule::BuiltinWorkspace,
+        Rule::UnreadStroke,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -933,6 +938,7 @@ impl Rule {
             Rule::DefaultSwatch => "default-swatch",
             Rule::DefaultBrush => "default-brush",
             Rule::BuiltinWorkspace => "builtin-workspace",
+            Rule::UnreadStroke => "unread-stroke",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -1081,6 +1087,9 @@ impl Rule {
             }
             Rule::BuiltinWorkspace => {
                 "use a name that no built-in workspace has (`builtins` in crates/ui-egui/src/workspaces.rs), such as \"Mine\", or check the refusal with `unwrap_err()`"
+            }
+            Rule::UnreadStroke => {
+                "start the closure with `stroke.brush.as_ref()?;`, which gives no art for a stroke without a brush, and give the stroke of the test a brush"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -4287,6 +4296,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(default_swatch::hits(&file));
     hits.extend(default_brush::hits(&file));
     hits.extend(builtin_workspace::hits(&file));
+    hits.extend(unread_stroke::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));
