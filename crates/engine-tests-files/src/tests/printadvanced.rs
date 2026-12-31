@@ -302,6 +302,16 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     let limit = (1..1000).find(|limit| warned(&mut alone, *limit) == 0).expect("a limit that one Repeater fits in");
     assert_eq!(warned(&mut document(&[10, 400]), limit), 0, "the Repeater on the artboard is distorted first");
     assert_eq!(warned(&mut document(&[400, 10]), limit), 1, "the other one takes the limit");
+    // The file leaves hidden art out, so a hidden Repeater takes nothing. The last one is incomplete beside the artboard.
+    let mut hidden = document(&[400, 10, 700]);
+    hidden
+        .edit("Hide", |d, _| {
+            let first = d.layers[0].children().unwrap()[0].id;
+            d.node_mut(first).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(warned(&mut hidden, limit), 0, "a hidden Repeater before the one on the artboard");
 }
 
 /// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with

@@ -1015,6 +1015,17 @@ impl HeldArt {
     pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
         Self { hidden, masks: true, tiles: true, non_printing: true }
     }
+
+    /// The art to bake for a file that holds this.
+    fn written_layers(self) -> vectorcraft_render::effects::WrittenLayers {
+        vectorcraft_render::effects::WrittenLayers {
+            hidden: self.hidden != HiddenArtwork::Omitted,
+            non_printing: self.non_printing,
+            hidden_objects: self.hidden == HiddenArtwork::Included,
+            masks: self.masks,
+            tiles: self.tiles,
+        }
+    }
 }
 
 /// The objects of `nodes` whose ids are not in `ids`, in their plain groups and layers. A group or layer
@@ -1080,15 +1091,16 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
     use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
 
     let count = uncut_strokes();
-    // Each document baked has only the art to check, so all of it is baked.
-    let written = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
-    let incomplete = |d: &Document| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
     let after_other_art = || {
         let ids = ids_with_masks(shown);
         let baked = cut_to_layers(doc, through_last(&doc.layers, &ids));
-        incomplete(&baked) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)))
+        let written = held.written_layers();
+        incomplete(&baked, written) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)), written)
     };
-    let shows = incomplete(shown) || after_other_art() || held.tiles && shows_incomplete_tile(doc, shown, held);
+    let shows = incomplete(shown, all) || after_other_art() || held.tiles && shows_incomplete_tile(doc, shown, held);
     restore_uncut_strokes(count);
     shows
 }
@@ -1102,13 +1114,7 @@ fn shows_incomplete_tile(doc: &Document, shown: &Document, held: HeldArt) -> boo
     if painted.is_empty() {
         return false;
     }
-    let written = WrittenLayers {
-        hidden: held.hidden != HiddenArtwork::Omitted,
-        non_printing: held.non_printing,
-        hidden_objects: held.hidden == HiddenArtwork::Included,
-        masks: held.masks,
-        tiles: true,
-    };
+    let written = WrittenLayers { tiles: true, ..held.written_layers() };
     let left = vectorcraft_render::without_rasterize_band_fallbacks(|| patterns_left_incomplete(doc, written));
     !painted.is_disjoint(&left)
 }

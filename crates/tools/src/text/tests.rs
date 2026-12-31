@@ -3453,7 +3453,16 @@ fn the_marker_of_a_lone_tab_in_a_composite_font_counts_as_missing() {
     let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
     t.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
     let expected = (NO_SUCH_FAMILY.to_string(), "Regular".to_string(), vectorcraft_text::FontMatch::Missing);
-    assert_eq!(missing::unavailable_fonts(&d, id), (vec![expected], 0));
+    assert_eq!(missing::unavailable_fonts(&d, id), (vec![expected.clone()], 0));
+
+    // The marker is drawn before the type after the tab, so its font comes first.
+    let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+    let mut later = t.runs[0].clone();
+    later.text = "Later".into();
+    later.style.font_family = "Later Family 7258".into();
+    t.runs.push(later);
+    let second = ("Later Family 7258".to_string(), "Regular".to_string(), vectorcraft_text::FontMatch::Missing);
+    assert_eq!(missing::unavailable_fonts(&d, id), (vec![expected, second], 0));
 }
 
 /// Type set in a CSS generic family is edited without a question, and a press dropped while the
