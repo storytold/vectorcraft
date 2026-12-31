@@ -10,6 +10,7 @@ use vectorcraft_doc::hit::drawn_as_stored;
 use vectorcraft_doc::{NodeId, Selection};
 
 use crate::direct::Masks;
+use crate::guides::DrawSnap;
 use crate::pen;
 use crate::{Cursor, Overlay, ToolContext};
 
@@ -169,12 +170,13 @@ impl JoinEnds {
         self.start
     }
 
-    /// The path that a press at `raw`, which the snap puts at `snapped`, would continue ([`Self::press`]).
-    pub fn continues(&self, cx: &ToolContext, raw: Point, snapped: Point) -> Option<NodeId> {
+    /// The path that a press at `raw` would continue ([`Self::press`]), by an end at the pointer or else
+    /// where the last hover of `snap` put it.
+    pub fn continues(&self, cx: &ToolContext, raw: Point, snap: &DrawSnap) -> Option<NodeId> {
         if !self.on {
             return None;
         }
-        [raw, snapped].into_iter().find_map(|p| end_near(cx, p, None)).map(|end| end.id)
+        snap.end_places(cx, raw, reach(cx)).find_map(|p| end_near(cx, p, None)).map(|end| end.id)
     }
 
     /// The drawing continues `end`, which the tool found itself.

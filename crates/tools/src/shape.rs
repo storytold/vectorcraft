@@ -1159,11 +1159,14 @@ impl Tool for ShapeTool {
     fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
         !self.through.is_empty() || self.join.held().is_some()
     }
-    /// None with a path end held: the point that ends the line can lie away from the snapped one.
+    /// None during a press, and with a path end held: the point that ends the line can lie away from the
+    /// snapped one.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
-        let snapped = self.snap.hover_object(cx, p).filter(|_| self.join.held().is_none())?;
-        let end = if self.can_join(cx) && !mods.alt { self.join.continues(cx, p, self.snap.landed()) } else { None };
-        Some(end.map_or(snapped, crate::HoverTarget::object))
+        if self.busy() {
+            return None;
+        }
+        let end = if self.can_join(cx) && !mods.alt { self.join.continues(cx, p, &self.snap) } else { None };
+        end.map(crate::HoverTarget::object).or_else(|| self.snap.hover_object(cx, p))
     }
     /// The pointer left the canvas: the circle's preview through it, the line from a held path end and
     /// the Smart Guide of the hover go.

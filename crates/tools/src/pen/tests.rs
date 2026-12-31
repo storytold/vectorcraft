@@ -896,11 +896,33 @@ fn the_hover_object_is_none_where_the_snapped_press_closes_the_path() {
     assert!(at.distance(points[0]) > c.tol(5.0).max(c.point_tol()), "the pointer itself misses the anchor");
     let mut pen = PenTool { drawing: true, ..PenTool::default() };
     pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
-    assert_eq!(pen.snap.landed(), Point::new(100.0, 100.0));
+    assert_eq!(pen.snap.landed(&c, at), Some(Point::new(100.0, 100.0)));
     assert!(pen.snap.hover_object(&c, at).is_some());
     assert!(pen.hover_object(&c, at, Mods::default()).is_none());
     let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     assert_eq!(acts.first(), Some(&Action::Begin("Close Path".into())));
+}
+
+/// The artboard's center, which belongs to no object, pulls the point within reach of a path end: the
+/// press continues that path, so the hover names it. Where the end is the first one of the path being
+/// drawn, the press closes that path and the hover names nothing.
+#[test]
+fn the_hover_object_follows_a_point_that_snaps_to_no_object() {
+    let points = [Point::new(254.0, 250.0), Point::new(354.0, 250.0), Point::new(354.0, 350.0)];
+    let (d, id, s) = drawing(craft_geom::SubPath::polyline(&points, false));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(247.0, 250.0);
+    for (drawing, want) in [(false, Some(id)), (true, None)] {
+        let mut pen = PenTool { drawing, ..PenTool::default() };
+        pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&c, at), Some(Point::new(250.0, 250.0)));
+        assert!(pen.snap.hover_object(&c, at).is_none());
+        assert_eq!(pen.hover_object(&c, at, Mods::default()).map(|h| h.id), want, "drawing: {drawing}");
+        let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let first = if drawing { Action::Begin("Close Path".into()) } else { Action::Exec("path.reverse".into(), json!({"subpath": 0})) };
+        assert_eq!(acts.first(), Some(&first));
+    }
 }
 
 #[test]
