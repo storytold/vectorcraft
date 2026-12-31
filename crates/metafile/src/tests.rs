@@ -1959,19 +1959,22 @@ fn a_live_effect_in_a_tile_is_written_as_it_draws() {
 #[test]
 fn a_live_effect_in_a_brush_is_written_as_it_draws() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
-    let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
-    art.appearance.effects.push(zig_zag());
-    let none = Colorization::None;
-    let kinds = [
-        BrushKind::Scatter(Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() }),
-        BrushKind::Art(ArtBrush { art: art.clone(), colorization: none, ..Default::default() }),
-        BrushKind::Pattern(PatternBrush { side: art, scale: 50.0, colorization: none, ..Default::default() }),
-    ];
+    let kinds = |effect: &str| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: Default::default(), visible: true });
+        let none = Colorization::None;
+        [
+            BrushKind::Scatter(Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), colorization: none, ..Default::default() }),
+            BrushKind::Pattern(PatternBrush { side: art, scale: 50.0, colorization: none, ..Default::default() }),
+        ]
+    };
     let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
     let mut line = path(craft_geom::PathData::from_bezpath(&bez), Paint::None, blue(), 1.0);
     line.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
-    for brush in kinds.map(|kind| Brush { name: "Zig".into(), kind }) {
-        let label = brush.kind.label();
+    let cases = ["distort.zigZag", "path.offsetPath"].into_iter().flat_map(|effect| kinds(effect).map(|kind| (effect, kind)));
+    for (effect, brush) in cases.map(|(effect, kind)| (effect, Brush { name: "Zig".into(), kind })) {
+        let label = format!("{effect} in a {}", brush.kind.label());
         let pieces = vectorcraft_brush::stroke_pieces(&Document::new(100.0, 100.0), &brush, &bez, line.appearance.stroke().unwrap());
         assert!(!pieces.is_empty(), "{label}");
         let mut live = doc_with(100.0, 100.0, vec![line.clone()]);

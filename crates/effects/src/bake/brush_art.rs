@@ -13,13 +13,14 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use super::{
-    ART_LOST, ArtAllowance, BlendLosses, GROUP_EFFECTS_LOST, WrittenLayers, bake, bake_art_for_export_within, drawn_symbols, item_effects,
-    keeping_spot_blends, needs_bake,
+    ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, discarding_losses, drawn_symbols, item_effects, keeping_spot_blends, needs_bake,
 };
 
 /// Bakes the brush art of the strokes that a writer draws, one stroke after another. All of them share the
 /// limits on what effects may make. A stroke that the writer draws again, for a sheet copy or a second
-/// try, is baked with what was left the first time and takes nothing more.
+/// try, is baked with what was left the first time and takes nothing more. Strokes that lie in one place
+/// with the same art, whatever its paints, are not told apart from one drawn again, so they count once
+/// together ([`key`]).
 pub struct BrushArtBaker {
     clip_slices: bool,
     state: RefCell<Option<State>>,
@@ -68,20 +69,23 @@ impl BrushArtBaker {
     /// the writer writes, the same one in each call: another one is copied, and has what is left of the
     /// limits. On its print plate ([`Document::brush_plate`]) the pieces still have the colors of their art,
     /// and so has what this makes of them. Pieces past the limits stay as they are and count for the export's
-    /// warning ([`super::art_left_out`]).
+    /// warning ([`super::art_left_out`]). Incomplete effects count in [`crate::incomplete_bakes`], and
+    /// each stroke baked with any incomplete effect counts once in [`crate::incomplete_brush_art`].
+    /// On a print plate the color adjustments of pieces past the limits are hidden because they would
+    /// act on the plate's ink.
     pub fn bake(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
-        self.baked(doc, pieces, true)
+        let before = crate::incomplete_bakes();
+        let pieces = self.baked(doc, pieces, true);
+        if crate::incomplete_bakes() != before {
+            crate::geometry::note_incomplete_brush_art();
+        }
+        pieces
     }
 
-    /// [`Self::bake`] to measure the pieces before the writer draws them, if it does: nothing of it counts
-    /// toward the limits or for the warning.
+    /// Bake pieces for measurement before drawing. This uses none of the limits and leaves the
+    /// warning counts unchanged.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
-        let _blends = BlendLosses::start();
-        let lost = (ART_LOST.get(), GROUP_EFFECTS_LOST.get());
-        let pieces = self.baked(doc, pieces, false);
-        ART_LOST.set(lost.0);
-        GROUP_EFFECTS_LOST.set(lost.1);
-        pieces
+        discarding_losses(|| self.baked(doc, pieces, false))
     }
 
     fn baked(&self, doc: &Document, pieces: Vec<Node>, counts: bool) -> Vec<Node> {
@@ -114,6 +118,9 @@ impl BrushArtBaker {
             state.left = rest;
         }
         pieces.iter_mut().for_each(|piece| hold_new_images(piece, doc, &state.doc));
+        if doc.brush_plate.is_some() {
+            pieces.iter_mut().for_each(crate::hide_adjustments);
+        }
         pieces
     }
 }
@@ -161,8 +168,13 @@ impl State {
         let objects = |pieces: &[Arc<Node>]| pieces.iter().map(|piece| piece.count_with_masks()).sum::<usize>();
         self.doc.layers = pieces.into_iter().map(Arc::new).collect();
         let before = objects(&self.doc.layers);
-        let (scratch, most) = (&self.doc, self.left.symbol_nodes);
-        let baked = self.left.art.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))));
+        let (scratch, most, allowance) = (&self.doc, self.left.symbol_nodes, self.left.art);
+        let left = &mut self.left.art;
+        let baked = crate::counting_incomplete_bakes(|| {
+            // A second run starts with the same allowance.
+            *left = allowance;
+            left.spend(|| bake(scratch, Some((clip_slices, most, WRITTEN))))
+        });
         let mut pieces = std::mem::take(&mut self.doc.layers);
         if let Some(baked) = baked {
             // The next stroke's new objects get other ids, and it can use the images made here.

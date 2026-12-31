@@ -1573,6 +1573,8 @@ thread_local! {
     static INCOMPLETE_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`incomplete_bakes`].
     static INCOMPLETE_BAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`incomplete_brush_art`].
+    static INCOMPLETE_BRUSH_ART: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A geometry effect that could not be applied in full ([`try_whole_effects`]).
@@ -1650,7 +1652,7 @@ pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) ->
 }
 
 /// Warning when an effect in the art baked for a file could not be applied in full
-/// ([`incomplete_bakes`]).
+/// ([`incomplete_bakes`], [`incomplete_brush_art`]).
 pub const INCOMPLETE_EFFECTS: &str = "some live effects could not be applied in full, because their art is too complex or too large or their \
      plug-in is missing, turned off or failed: where the output holds the art that effects make, it holds what could be applied of them";
 
@@ -1663,6 +1665,28 @@ pub fn incomplete_bakes() -> u64 {
 
 pub(crate) fn note_incomplete_bake() {
     INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(1));
+}
+
+/// How many times this thread baked a stroke's brush art for a writer with an effect left incomplete
+/// ([`crate::BrushArtBaker::bake`]).
+pub fn incomplete_brush_art() -> u64 {
+    INCOMPLETE_BRUSH_ART.get()
+}
+
+/// Count one bake of a stroke's brush art with an incomplete effect.
+pub(crate) fn note_incomplete_brush_art() {
+    INCOMPLETE_BRUSH_ART.set(INCOMPLETE_BRUSH_ART.get().wrapping_add(1));
+}
+
+/// Snapshot both incomplete bake counts for a trial or measurement.
+pub(crate) fn incomplete_bake_counts() -> (u64, u64) {
+    (incomplete_bakes(), incomplete_brush_art())
+}
+
+/// Restore both counts from [`incomplete_bake_counts`].
+pub(crate) fn restore_incomplete_bake_counts((bakes, brush_art): (u64, u64)) {
+    INCOMPLETE_BAKES.set(bakes);
+    INCOMPLETE_BRUSH_ART.set(brush_art);
 }
 
 /// What `bake` makes, counted in [`incomplete_bakes`] when an effect in it was left incomplete. `bake`

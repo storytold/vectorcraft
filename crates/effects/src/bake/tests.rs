@@ -12441,6 +12441,67 @@ fn measuring_brush_art_counts_no_lost_blend_steps() {
     assert_eq!(blend_steps_left_out(), before + 1);
 }
 
+/// An effect left incomplete in brush art counts once for the warning, in a stamped symbol too, and not when
+/// the art is only measured.
+#[test]
+fn an_incomplete_effect_in_brush_art_counts_once_it_is_baked() {
+    let mut art = copied_square(0, 2);
+    art.appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+    let mut d = doc_with(copied_square(900, 1));
+    d.symbols.push(symbol("Stamp", art.clone()));
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    for (what, piece) in [("a path", art), ("a symbol instance", stamp)] {
+        let baker = BrushArtBaker::default();
+        let before = crate::incomplete_bakes();
+        let brush_before = crate::incomplete_brush_art();
+        let measured = baker.measure(&d, vec![piece.clone()]);
+        assert_eq!(crate::incomplete_bakes(), before, "{what}, measured");
+        assert_eq!(crate::incomplete_brush_art(), brush_before, "{what}, measured");
+        let baked = baker.bake(&d, vec![piece]);
+        assert_eq!(crate::incomplete_bakes(), before + 1, "{what}, baked");
+        assert_eq!(crate::incomplete_brush_art(), brush_before + 1, "{what}, baked");
+        let boxes = |pieces: &[Node]| pieces.iter().map(Node::geometric_bounds).collect::<Vec<_>>();
+        assert_eq!(boxes(&measured), boxes(&baked), "{what}");
+    }
+}
+
+/// Brush art past the limits keeps its colors on a print plate: its color adjustments are hidden, so none of
+/// them acts on the plate's ink. Those in its opacity mask stay, as the mask keeps its own colors there.
+#[test]
+fn brush_art_past_the_limits_adjusts_no_plate_ink() {
+    let green = || fx("adjust.hueSaturation", json!({"hue": 120}));
+    let mut square = copied_square(0, 50);
+    square.appearance.effects.push(green());
+    square.appearance.items[0].effects_mut().push(green());
+    let plate = vectorcraft_doc::BrushPlate::new(|_| {}, None);
+    for on_plate in [false, true] {
+        let mut d = doc_with(copied_square(900, 1));
+        d.brush_plate = on_plate.then(|| plate.clone());
+        let (before, lost) = (made::LIMIT.replace(1), art_left_out());
+        let left = BrushArtBaker::default().bake(&d, vec![square.clone()]);
+        made::LIMIT.set(before);
+        assert_eq!(art_left_out() - lost, 1, "on a plate: {on_plate}");
+        let fill = left[0].appearance.items[0].effects();
+        let shown = [&left[0].appearance.effects[0], &fill[1], &fill[0]].map(|e| e.visible);
+        assert_eq!(shown, [!on_plate, !on_plate, true], "the object's, the fill's and the effect that makes copies, on a plate: {on_plate}");
+    }
+
+    let mask = with_effects(copied_square(0, 0), &[("adjust.hueSaturation", json!({"hue": 120}))]);
+    let masked = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    let mut framed = type_node(0);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    frame.effects.push(green());
+    t.type_path_paint = Some(Box::new(frame));
+    let mut group = Node::group(NodeId(0), vec![Arc::new(masked), Arc::new(framed)]);
+    crate::hide_adjustments(&mut group);
+    let [masked, framed] = &group.children().unwrap()[..] else { panic!("two objects") };
+    assert!(!crate::has_adjustment(masked), "an object in a group");
+    assert!(crate::has_adjustment(&masked.extras().mask.as_ref().unwrap().art), "the art of its mask");
+    let NodeKind::Text(t) = &framed.kind else { panic!("type") };
+    assert!(!t.type_path_paint.as_ref().unwrap().effects[0].visible, "the frame of type");
+}
+
 /// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.
 #[test]
 fn the_brush_art_of_two_strokes_counts_apart() {

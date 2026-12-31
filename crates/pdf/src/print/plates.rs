@@ -262,13 +262,24 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     let mask_brushes = MaskBrushes::new(doc);
     let mut placed = mask_brushes.used_placed_art(doc);
     let mut masks = MaskArt::new(doc, &mask_brushes, placed.iter().map(|(_, art)| art));
-    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
-    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
-    for n in d.layers.iter_mut().chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| n)) {
+    // The effects in stamped symbols apply before the ink conversion.
+    let keep_stamp_symbols = mask_brushes.stamps_with_effects(doc);
+    let mut brush_symbols = BTreeMap::new();
+    let layers = d.layers.iter_mut().map(|n| (None, n));
+    let symbols = d.symbols.iter_mut().map(|s| (Some(s.name.as_str()), &mut s.art));
+    let tiles = d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).map(|n| (None, n));
+    for (symbol, n) in layers.chain(symbols).chain(tiles).chain(placed.iter_mut().map(|(_, n)| (None, n))) {
         keep_mask_pixels(n, &mut masks);
+        let stamped = symbol.filter(|_| keep_stamp_symbols);
+        if let Some(name) = stamped {
+            brush_symbols.entry(name.to_owned()).or_insert_with(|| n.clone());
+        }
         let n = Arc::make_mut(n);
         keep_brush_paints(n, false);
         colors.composite(doc, n);
+        if stamped.is_some() {
+            vectorcraft_effects::hide_adjustments(n);
+        }
     }
     for (key, art) in placed {
         d.set_placed_art(&key, art);
@@ -276,7 +287,7 @@ pub(super) fn in_rip_document(doc: &Document, set: &PrintSettings) -> Document {
     masks.finish(&mut d, BTreeMap::new());
     let swatches = swatch_document(doc);
     let discard_white = DiscardWhite::of(&d);
-    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, BTreeMap::new()));
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::postscript(move |piece| colors.composite(&swatches, piece), discard_white, brush_symbols));
     d
 }
 
@@ -1493,11 +1504,8 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        // The effects in the symbols that brushes stamp, and those on a stamp or around it, apply to the
-        // source colors too.
-        let needs_bake = vectorcraft_effects::needs_bake;
-        let effects = || source.symbols.iter().any(|s| needs_bake(&s.art)) || mask_brushes.art().any(needs_bake);
-        let keep_stamp_symbols = mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint || effects());
+        let effects = mask_brushes.stamps_with_effects(source);
+        let keep_stamp_symbols = effects || (mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint));
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
         if spot_ink {
@@ -1554,6 +1562,10 @@ impl<'a> Separator<'a> {
                 darken_overprints_except(n, &discard_white, &d.images, &defer_stroke);
             }
             self.node(plate, Arc::make_mut(n));
+            // A stamp past the limits on what effects make draws this art, in the plate's ink.
+            if effects && symbol.is_some() {
+                vectorcraft_effects::hide_adjustments(Arc::make_mut(n));
+            }
             keep_colorized_pixels(n, &d.images, &mut colorized, &mut masks.taken);
         }
         for (key, art) in &placed {
@@ -2042,6 +2054,13 @@ impl MaskBrushes {
             art.walk(&mut |node| found |= matches!(node.kind, NodeKind::SymbolInstance { .. }));
             found
         })
+    }
+
+    /// Whether these brushes stamp symbols of `doc`, and there are live effects in the art of its symbols, on
+    /// a stamp or around one. They apply to the source colors of the symbols.
+    fn stamps_with_effects(&self, doc: &Document) -> bool {
+        let needs_bake = vectorcraft_effects::needs_bake;
+        self.uses_symbols() && (doc.symbols.iter().any(|s| needs_bake(&s.art)) || self.art().any(needs_bake))
     }
 
     /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
@@ -4964,7 +4983,8 @@ mod mask_tests {
         let larger = ("distort.transform", serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
         let stamp = |effect: Option<&(&str, serde_json::Value)>| {
             let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
-            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
+            // The 4 pt stroke draws it at 20 x 20 pt.
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red);
             n.appearance.effects =
                 effect.map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).into_iter().collect();
             n
@@ -5010,6 +5030,38 @@ mod mask_tests {
             let what = format!("{} on {effect_on}, Discard White Overprint {discard_white}", effect.0);
             assert_eq!(inks(&brushed), inks(&objects), "{what}");
             assert_ne!(inks(&brushed), inks(&made(None).0), "the stamp prints other inks without the effect: {what}");
+        }
+    }
+
+    /// A stamp whose effects pass the limits draws the symbol in the plate's ink. The color adjustments in that
+    /// art are hidden, and stay in the source art that the effects start from.
+    #[test]
+    fn a_stamped_symbol_in_plate_ink_has_no_live_color_adjustment() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::NodeId;
+
+        let mut doc = Document::new(100.0, 60.0);
+        let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red);
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "adjust.hueSaturation".into(),
+            params: serde_json::json!({"hue": 120.0}),
+            visible: true,
+        });
+        doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let line = brush_line(doc.alloc_id(), Paint::solid(Color::BLACK), "Stamps");
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        let in_rip: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "inRipSeparations"}})).unwrap();
+        let separated = Separator::new(&doc, &PrintSettings::default(), false).plate("Cyan");
+        for (what, page) in [("a plate", separated), ("an In-RIP page", in_rip_document(&doc, &in_rip))] {
+            let (drawn, plate) = (&page.symbols[0].art, page.brush_plate.as_ref().unwrap());
+            let source = plate.source_symbol_art("Stamp").unwrap();
+            assert_eq!([drawn.as_ref(), source].map(vectorcraft_effects::has_adjustment), [false, true], "{what}");
+            assert_eq!(source.appearance.fill_paint(), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), "{what}");
+            assert_ne!(drawn.appearance.fill_paint(), source.appearance.fill_paint(), "{what}");
         }
     }
 

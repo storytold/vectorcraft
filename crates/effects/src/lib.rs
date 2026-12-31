@@ -91,8 +91,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, holds_adjustment, is_adjustment, is_channel,
-    normalized_curve_points, with_recolored_images,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment,
+    is_channel, normalized_curve_points, with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
@@ -268,10 +268,10 @@ pub use distort::{transform_from_result, transform_places, transform_translation
 pub(crate) use geometry::{Budget, HiddenArt, apply_counted, painted_run_needs_document, spend_painted_run, trial_effects};
 pub use geometry::{
     Carry, GeomContext, INCOMPLETE_EFFECTS, IncompleteEffect, STROKE_BOUNDS, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying,
-    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, counting_incomplete_bakes, incomplete_bakes, is_id_seeded, keep_parts,
-    live_outlines_failed, measuring_effects, note_incomplete_effect, noting_incomplete_effects, noting_incomplete_effects_as_drawn,
-    requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outline_region, try_live_outlines, try_whole_effects,
-    whole_effects_failed, with_outlines_placed,
+    apply_geometry_bez_showing, apply_geometry_carrying, apply_geometry_with, counting_incomplete_bakes, incomplete_bakes, incomplete_brush_art,
+    is_id_seeded, keep_parts, live_outlines_failed, measuring_effects, note_incomplete_effect, noting_incomplete_effects,
+    noting_incomplete_effects_as_drawn, requires_complete_outlines, requires_whole_effects, takes_stroke_bounds, try_live_outline_region,
+    try_live_outlines, try_whole_effects, whole_effects_failed, with_outlines_placed,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

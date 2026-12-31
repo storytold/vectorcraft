@@ -6143,6 +6143,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     let (group_effects, art, refusals) = raster_staging_losses();
     let kept = GROUP_EFFECTS_KEPT.get();
     let files = crate::live::files_shown_unbaked();
+    let incomplete = crate::geometry::incomplete_bake_counts();
     let _blends = BlendLosses::start();
     let out = bake();
     GROUP_EFFECTS_LOST.set(group_effects);
@@ -6150,6 +6151,7 @@ fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     ART_LOST.set(art);
     LEFT_OUT.set(refusals);
     crate::live::set_files_shown_unbaked(files);
+    crate::geometry::restore_incomplete_bake_counts(incomplete);
     out
 }
 
