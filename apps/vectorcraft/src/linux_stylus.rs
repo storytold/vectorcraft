@@ -238,7 +238,9 @@ mod tests {
         let mut closed = End::default();
         assert!(!closed.note(false, true));
         assert!(!closed.note(true, true));
-        assert!(matches!(closed.result(), Ok(())), "a normal quit is an error");
+        if let Err(e) = closed.result() {
+            panic!("a normal quit is an error: {e}");
+        }
     }
 
     #[test]
