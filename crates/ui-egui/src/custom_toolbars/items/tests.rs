@@ -641,7 +641,7 @@ fn a_saved_button_that_did_nothing_goes_or_opens_its_settings() {
     let mut saved = serde_json::to_value(&app.ui).unwrap();
     let dropped = ["learn.list", "print.printerOptions", CUSTOM];
     let moved = [
-        ("window.workspace.setUnits", "window.workspace.options"),
+        ("window.workspace.setOptions", "window.workspace.options"),
         ("toolbar.show", "window.editToolbar"),
         ("ui.layersFilter", "panel:layers"),
         ("ui.colorPanel", "panel:color"),
