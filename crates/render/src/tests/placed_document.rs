@@ -2656,7 +2656,7 @@ fn on_screen_a_file_placed_directly_and_in_another_file_is_drawn_as_output_in_bo
     settle();
     let loads = || [outer, inner].map(placed_document::loads);
     let before = loads();
-    assert!(before.iter().all(|&times| times > 0), "both files were loaded: {before:?}");
+    assert!(before[0] > 0 && before[1] > 0, "both files were loaded: {before:?}");
     for frame in 0..4 {
         assert_eq!(dark(&render(&d, true)), [true, true], "frame {frame}");
         settle();
