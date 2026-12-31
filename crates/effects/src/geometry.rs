@@ -1712,9 +1712,15 @@ pub(crate) fn trial_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
 
 /// Measure art whose effects are evaluated only for the measurement, such as its bounds: one left
 /// incomplete does not fail the enclosing evaluation that requires whole effects
-/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn.
+/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn. Nor do the
+/// meshes made in it count for [`crate::finding_gradient_meshes`].
 pub fn measuring_effects<T>(measure: impl FnOnce() -> T) -> T {
-    trial_effects(measure).0
+    use crate::bake::gradient_meshes;
+
+    let meshes = gradient_meshes::mark();
+    let (measured, _) = trial_effects(measure);
+    gradient_meshes::drop_since(meshes);
+    measured
 }
 
 /// Does geometry effect `id` build within the anchors it is given?

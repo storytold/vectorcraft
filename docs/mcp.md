@@ -17196,10 +17196,11 @@ without ink is a gradient of 0% of a swatch, so the inks below print and Expand 
 one of the same inks, the upper part adds its ink to that below, where the gradient replaces it. A mesh point can't
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
 look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
-wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
-the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
+wheel, in one that mixes Registration with other colors and in one whose number of stops times its number of spot inks passes 65,536
+become process colors, with a warning; PDF export writes the first two in process colors too. These warnings are only for
+colors that show in the object. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
 Flatten Transparency and exports that flatten make one set of meshes without multiplied layers. The meshes are opaque where the gradient is.
-Two inks, or an ink and process colors, become process colors there, with a warning. PDF/X-1a and EPS files flatten the
+Two inks, an ink and process colors, or a single ink with a translucent stop become process colors there, with a warning. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like

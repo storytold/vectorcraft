@@ -1742,6 +1742,35 @@ fn a_step_reports_an_unsampled_spot_ink() {
     }
 }
 
+/// Expand tells of no ink of a stop outside the object, and of no change in a Perceptual gradient of one color.
+#[test]
+fn expand_says_nothing_about_inks_that_do_not_change_in_the_object() {
+    let hard = json!([
+        {"offset": 0, "swatch": "Red Ink"}, {"offset": 0.5, "swatch": "Red Ink"},
+        {"offset": 0.5, "swatch": "Blue Ink"}, {"offset": 1, "swatch": "Blue Ink"}
+    ]);
+    let red = red_to(json!({"offset": 1, "swatch": "Red Ink"}));
+    for (what, gradient, start) in [("hard", json!({"stops": hard}), -460.0), ("even", json!({"method": "perceptual", "stops": red}), 20.0)] {
+        for to in ["objects", "mesh"] {
+            let mut s = two_inks("rgb");
+            let id = square(&mut s, 20.0, 160.0, json!({"gradient": gradient}));
+            // The gradient runs from `start` to the right side of the square.
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            for item in &mut doc.node_mut(NodeId(id)).unwrap().appearance.items {
+                if let AppearanceItem::Fill(fill) = item
+                    && let Paint::Gradient(g) = &mut fill.paint
+                {
+                    let mut geom = g.resolve(Rect::new(20.0, 20.0, 180.0, 180.0));
+                    (geom.start, geom.end) = ((start, 100.0).into(), (180.0, 100.0).into());
+                    g.geom = Some(geom);
+                }
+            }
+            let reply = run(&mut s, "object.expand", json!({"gradient": to, "steps": 4}));
+            assert!(reply["warning"].is_null(), "{what}, {to}: {reply}");
+        }
+    }
+}
+
 /// Expanding a stretched pattern reports the inks lost when its gradient stroke becomes meshes.
 #[test]
 fn a_stretched_pattern_reports_the_inks_lost_in_its_tile_stroke() {
@@ -2030,6 +2059,45 @@ fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
             let warnings = run(&mut s, command, p)["warnings"].to_string();
             assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{command}, placed, {dx}: {warnings}");
         }
+    }
+}
+
+/// A stroke in the opacity mask of an object in a placed document gives an ink-loss warning only on the pages where
+/// that object shows, not wherever the document does.
+#[test]
+fn an_export_says_nothing_about_the_inks_in_a_mask_of_an_object_outside_its_artboard() {
+    let dir = Folder::new("masks-beside-the-artboard");
+    for (dx, warns) in [(50.0, false), (-50.0, true)] {
+        let (mut s, mut source) = (two_inks("rgb"), two_inks("rgb"));
+        square(&mut source, 20.0, 60.0, json!({"color": "#808080"}));
+        let masked = square(&mut source, 70.0, 60.0, json!({"color": "#404040"}));
+        run(&mut source, "object.move", json!({"ids": [masked], "dx": dx, "dy": 0}));
+        let id = gradient_stroke(&mut source, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut source, "object.scale", json!({"sx": 40, "sy": 40}));
+        run(&mut source, "object.move", json!({"ids": [id], "dx": dx, "dy": 0}));
+        let d = std::sync::Arc::make_mut(&mut source.doc_mut().unwrap().doc);
+        let art = d.remove(NodeId(id)).unwrap();
+        d.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
+        place_stretched(&mut s, &mut source, &dir.file(&format!("{dx}.vectorcraft")), 200.0);
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let warnings = run(&mut s, "document.exportPdf", p)["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{dx}: {warnings}");
+    }
+}
+
+/// A print job tells of the spot inks that an outlined stroke loses only when the stroke is on a printed artboard.
+#[test]
+fn a_print_job_says_nothing_about_the_inks_of_a_stroke_on_another_artboard() {
+    for (range, warns) in [("1", false), ("2", true)] {
+        let mut s = two_inks("rgb");
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        square(&mut s, 20.0, 60.0, json!({"color": "#808080"}));
+        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.move", json!({"ids": [id], "dx": 300, "dy": 0}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": {"artboards": "range", "range": range}}));
+        let warnings = v["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{range}: {warnings}");
     }
 }
 

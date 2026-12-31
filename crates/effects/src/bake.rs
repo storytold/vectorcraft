@@ -20,11 +20,13 @@
 //! the caller).
 
 mod copies;
+pub(crate) mod gradient_meshes;
 mod graphics;
 mod left_clips;
 mod made;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
+pub use gradient_meshes::finding_gradient_meshes;
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 pub use left_clips::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
@@ -1370,8 +1372,10 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
             None
         })
     };
+    let meshes = gradient_meshes::mark();
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
     if baked.is_none() {
+        gradient_meshes::drop_since(meshes);
         placed.drop_since();
         graphics::discard_since(d, symbols);
     }
@@ -2880,7 +2884,10 @@ fn bake_node(d: &mut Document, n: &Node) -> Option<Node> {
     if made::refused() {
         return None;
     }
-    if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) }
+    let meshes = gradient_meshes::mark();
+    let out = if n.extras().drawn_instance { bake_drawn_instance(d, n) } else { copies::counted(d, n, |d| bake_within_limit(d, n)) };
+    gradient_meshes::settle(meshes, n, out.is_some());
+    out
 }
 
 /// [`bake_node`] for the art of an instance drawn with its own effects.
@@ -5731,9 +5738,11 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
 /// is given as the art [`reshape`] makes of it. `None` when `n` has neither a stroke to
 /// outline nor a geometry effect, so bending first changes nothing. Inside an evaluation that
 /// requires complete outlines ([`try_live_outlines`](crate::try_live_outlines)), a stroke too
-/// complex to outline completely is reported as that evaluation's failure.
+/// complex to outline completely is reported as that evaluation's failure. [`finding_gradient_meshes`] is told
+/// of the meshes it makes.
 pub fn bake_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    bake_appearance_as(doc, n, Some(|path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)))), &|_, _| {}).ok().flatten()
+    let outline: OutlineStroke = |path, rule, st| Ok(Some(crate::geometry::live_outline_region(path, rule, st)));
+    bake_appearance_as(doc, n, Some(outline), &|g, meshes| gradient_meshes::note(doc, n, g, meshes)).ok().flatten()
 }
 
 /// [`bake_appearance`] for art that effects then reshape, move or copy: a stroke with a gradient
