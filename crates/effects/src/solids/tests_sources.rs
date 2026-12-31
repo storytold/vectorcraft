@@ -3223,6 +3223,25 @@ fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
     assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
 }
 
+/// The document that commands build the solids of an object in holds the file that the object shows, in a
+/// group too, and those placed in the symbols. A file that only another object places is left out.
+#[test]
+fn only_the_files_that_the_objects_show_are_mounted_for_their_solids() {
+    let mut d = document();
+    let [shown, other, held] =
+        [("mounted-shown", 20), ("mounted-other", 21), ("mounted-symbol", 22)].map(|(key, id)| placed_document(&mut d, id, key));
+    d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(held) });
+    let shown = with(Node::group(NodeId(23), vec![Arc::new(shown)]), EXTRUDE, json!({}));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, shown.clone()).unwrap();
+    d.insert(Some(layer), 1, other).unwrap();
+    let mounted =
+        |within: &Document| ["mounted-shown", "mounted-other", "mounted-symbol"].map(|key| within.mounted_placement(&placement(key)).is_some());
+    assert_eq!(mounted(&three_d_document(&d, [&shown])), [true, false, true]);
+    assert_eq!(mounted(&d.with_placed_art()), [true; 3], "output mounts all of them");
+    assert_eq!(mounted(&three_d_document(&d, [&rect(24, 0.0, 0.0, 10.0, 10.0, 0.0)])), [false; 3], "nothing for an object without a file");
+}
+
 /// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
 /// of their art.
 #[test]
