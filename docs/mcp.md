@@ -15279,7 +15279,9 @@ made for the edit, it removes the pattern and every swatch of it, a color group'
 pattern becomes no paint: on art outside the editing layer, in opacity mask art, type runs, symbol definitions, graph
 designs, the series and label paints a graph keeps for its next redraw, other patterns' tiles, graphic and character
 styles and brush art, and in the fill, stroke and appearance new art takes. A pattern that `object.pattern.saveCopy` saved during the edit stays, with those paints cleared in its tile.
-For an existing pattern, Cancel puts the definition back as it was when editing started; when `pattern.options` renamed
+For an existing pattern, Cancel puts the definition back as it was when editing started, except that a tile with `sizeTileToArt`
+on is sized to its art when an edit gave a symbol that it shows another size meanwhile. When its type was measured
+again with other fonts, a tile that fitted its art before is sized to it too. When `pattern.options` renamed
 it during the edit, the old name comes back with its swatches and paints, unless another pattern, swatch or color group
 has taken that name. `pattern.delete {name}` clears the paints of the pattern in the same places and returns
 `{unpainted}`, the number of document paints it cleared; `names: [..]` deletes several patterns in one undo step. A `pattern.options` rename renames the paints in the same
@@ -15296,7 +15298,9 @@ keeps its default. In `pattern.options` and `object.repeat.options`, omitting a 
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` with
 `brickOffset` omitted sets the offset to 0.5; a brick `gridType` in `object.repeat.options` with `brickOffset` omitted
 keeps each selected brick grid's own offset and gives any other grid 0.5. While `sizeTileToArt` is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. The size of the art is that of its geometric bounds: paths
+and `height`, so a new `hSpacing` changes the tile's width. An edit that gives a symbol in the tile another size sizes
+the tile again as part of the same undo step. Measuring type again, for example after the fonts change, sizes it again too
+if it fitted its art before. The size of the art is that of its geometric bounds: paths
 without their strokes, the boxes of type and the frames of images. A symbol instance counts by its symbol's art, also in
 an envelope that draws that art past its own shape. Art too complex to measure that way is measured by the boxes of its
 symbols' art, and when that is too much work as well, an envelope counts by its shape. A side that is shorter than

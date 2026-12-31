@@ -15,6 +15,7 @@ use crate::cmd::inline::symbols_sized;
 use crate::cmd::repeater::refresh_stored_inline_wrap;
 use crate::cmd::swatchlib::{concealed_library_id, shown_library_id};
 use crate::cmd::textwrap::{KEPT_SHAPES, WrapRefreshBudget};
+use crate::cmd::tile_fit::original_tile;
 use crate::cmd::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use crate::cmd::{bad, ok, str_param};
 use crate::{NodeId, Result, Session};
@@ -165,8 +166,8 @@ pub(crate) fn refresh_graphs(
 /// again to give `d` and the type in the designs is wrapped ([`refit_designs`]). Area type in stored art wraps around
 /// the graphs that changed, and inline graphics take the sizes of the symbols that did, which can change another
 /// design. `wrap` wraps the type in the stored art of its second document that changed since its first and gives a
-/// warning when type keeps the shapes it had. The caller wraps the type in the layers. Tiles with Size Tile to Art on
-/// fit the graphs and the symbols in them that changed. → whether `d` changed, and the first warning.
+/// warning when type keeps the shapes it had. The caller wraps the type in the layers and fits the tiles
+/// ([`crate::cmd::tile_fit::follow_measuring`]). → whether `d` changed, and the first warning.
 pub(crate) fn refit_measured_designs(
     before: &Document,
     d: &mut Document,
@@ -177,25 +178,18 @@ pub(crate) fn refit_measured_designs(
         return (changed, warning);
     }
     let mut fitted: Option<Document> = None;
-    let (mut patterns, mut original, mut symbols) = (BTreeSet::new(), false, BTreeSet::new());
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let measured = d.clone();
-        let Some(refitted) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
+        let Some(symbols) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
         changed = true;
-        patterns.extend(refitted.patterns);
-        original |= refitted.original;
-        for (name, old) in refitted.symbols {
+        for (name, old) in symbols {
             crate::cmd::symboledit::follow_art_change(d, &name, &old);
-            symbols.insert(name);
         }
         fitted = Some(d.clone());
         d.resolve_inline_art_with(&mut refresh_bounds_for_first_frame);
         let kept = wrap(&measured, d);
         warning = warning.or(kept);
     }
-    let (tiles, original_shows) = tiles_that_show(d, &symbols);
-    patterns.extend(tiles);
-    fit_tiles(d, &patterns, original || original_shows);
     (changed, warning)
 }
 
@@ -222,11 +216,6 @@ fn tiles_that_show(d: &Document, symbols: &BTreeSet<String>) -> (BTreeSet<String
     let shows = |p: &PatternDef| p.art.iter().any(|n| art_symbol_references(n, true).iter().any(|name| showing.contains(name)));
     let patterns = d.patterns.iter().filter(|p| shows(p)).map(|p| p.name.clone()).collect();
     (patterns, original_tile(d).is_some_and(shows))
-}
-
-/// The pattern as canceling its editing brings it back.
-fn original_tile(d: &Document) -> Option<&PatternDef> {
-    d.pattern_edit.as_ref()?.original.as_ref()
 }
 
 /// Make `def` the pattern that canceling its editing brings back.
