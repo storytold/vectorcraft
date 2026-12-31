@@ -30,7 +30,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "version",
         ty: "integer",
         default: "5",
-        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas, a Pucker & Bloat amount past 100% either way or the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi needs), 5 (which VectorCraft 0.25.3 to 0.27 open), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document that needs it, else 5",
     },
     FormatOption {
         name: "preview",
@@ -219,16 +219,16 @@ const HALFTONE_LIMITED: &str =
 
 /// The warning of a file with something beyond the canvas, which opening it removes or resets.
 pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
+/// The warning of a file whose version can't hold a Mojikumi set of the document.
+const MOJIKUMI_LIMITED: &str = "the file's version can't hold the Mojikumi sets GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi: their type is saved with the closest set that version has, and its spacing changes";
 
-/// A warning for each kind of effect setting that the version of a file can't hold, and one for what
-/// lies beyond the canvas.
+/// A warning for each kind of effect or paragraph setting that the version of a file can't hold, and
+/// one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
-    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius } = limited;
-    [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, text)| text)
-        .collect()
+    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi } = limited;
+    let kinds =
+        [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED), (mojikumi, MOJIKUMI_LIMITED)];
+    kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
 }
 
 /// `Ok` holds the native bytes and warns when reopening removes or resets content.

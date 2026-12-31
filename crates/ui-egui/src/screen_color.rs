@@ -187,7 +187,7 @@ pub(crate) fn take(app: &mut VectorcraftApp, ctx: &egui::Context, owner: impl Ha
     let color = app.screen_pick.take(owner)?;
     let doc = ctx.data(|d| d.get_temp::<Option<(u64, u64)>>(doc_key())).flatten();
     if active_doc(app) != doc {
-        app.status(tl!("The active document changed while the screen color sampler was open"));
+        app.status("The active document changed while the screen color sampler was open");
         return None;
     }
     Some(color)

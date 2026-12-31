@@ -44,6 +44,8 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod art_pages;
+pub use art_pages::ArtPages;
 mod device_n;
 mod editing;
 mod encrypt;
@@ -290,6 +292,8 @@ pub struct ImportReport {
     /// `document`: in this one they are told apart, by less than any output shows. `None`: `document`
     /// has none, or its colors weren't asked for ([`ImportOptions::placed`]).
     pub apart: Option<Box<vectorcraft_doc::Document>>,
+    /// The page that drew each object of `document`.
+    pub art_pages: ArtPages,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).

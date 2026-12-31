@@ -333,10 +333,47 @@ fn fonts_only_named_list_the_glyphs_they_have() {
         "{roman} /SourceSans3-Regular findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
          /Copy exch definefont pop /Copy isroman"
     ));
+    // Names that only the Adobe Glyph List has.
+    has("SourceSans3-Regular", "afii10017");
+    check("/SourceSans3-Regular findfont /CharStrings get /ccaron get length 0 eq");
+    let strings = "/SourceSans3-Regular findfont /CharStrings get";
+    check(&format!("{strings} dup /afii10017 undef /afii10017 known not"));
+    check(&format!("save {strings} /afii10017 undef restore {strings} /afii10017 known"));
+    check(&format!("{strings} begin /afii10017 load length 0 eq /afii10017 where {{ {strings} eq }} {{ false }} ifelse and end"));
+    check("/ListedFew-Regular findfont /CharStrings get /afii10017 known not");
+    check("/SourceSans3-Regular findfont /FontInfo get /afii10017 known not");
     // A program that changes one font's list changes no other font's.
     check(&format!(
         "{roman} /SourceSans3-Regular findfont /CharStrings get /Agrave undef /SourceSans3-Regular isroman not /ABCDEF+SourceSans3-Regular isroman and"
     ));
+}
+
+/// Resolve glyph names on demand in dictionary stack order.
+#[test]
+fn listed_glyphs_follow_dictionary_stack_order() {
+    use super::tests::check;
+    let setup = "/afii10017 42 def /glyphs /SourceSans3-Regular findfont /CharStrings get def";
+    check(&format!(
+        "{setup} glyphs begin 4 dict begin /afii10017 load length 0 eq afii10017 length 0 eq and \
+         /afii10017 where {{ glyphs eq }} {{ false }} ifelse and end end /afii10017 load 42 eq and"
+    ));
+    check(&format!(
+        "{setup} glyphs begin 4 dict begin /afii10017 99 def /afii10017 load 99 eq end \
+         /afii10017 17 store glyphs /afii10017 get 17 eq and end /afii10017 load 42 eq and"
+    ));
+    check(&format!("{setup} glyphs begin glyphs /afii10017 undef /afii10017 load 42 eq end"));
+    check(&format!("{setup} glyphs begin cleardictstack 4 dict begin /afii10017 load 42 eq end"));
+}
+
+/// Charge extra lookup work only for stacked glyph dictionaries.
+#[test]
+fn only_stacked_glyph_dictionaries_add_lookup_work() {
+    use super::obj::Op;
+    use super::tests_strings::cost;
+    let setup = "/glyphs /SourceSans3-Regular findfont /CharStrings get def";
+    let ordinary = cost("4 dict begin /afii10017", Op::Where);
+    assert_eq!(cost(&format!("{setup} 4 dict begin /afii10017"), Op::Where), ordinary);
+    assert!(cost(&format!("{setup} glyphs begin /afii10017"), Op::Where) > ordinary);
 }
 
 /// `glyphshow` sets the character a glyph's name says, in a font the file only names and, by the
@@ -356,7 +393,7 @@ fn glyphshow_sets_the_character_its_name_says() {
     let set = "findfont 12 scalefont setfont 10 60 moveto";
     assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
     assert_eq!(shown(&format!("/Symbol {set} /alpha glyphshow /perpendicular glyphshow")), ["α", "⊥"]);
-    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /afii10049 glyphshow /ccaron glyphshow")), ["Я", "č"]);
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /afii10049 glyphshow /ccaron glyphshow /f_f_i glyphshow")), ["Я", "č", "ffi"]);
     let (h, _) = super::tests_composite::glyph('H');
     let carried = super::tests_type42::font(&[h]);
     assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
