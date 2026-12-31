@@ -14,7 +14,7 @@ use super::{
     Params, Point, Punct, Range, SGlyph, SingleWordJustify, TextObject, apply_desired, cap_x_heights, compose, fit_line, hyphen_glyph, is_cjk,
     is_word_space, kashida, mark_word_ends, style_metrics,
 };
-use crate::justify::is_format_control;
+use crate::justify::{flex_within, is_format_control};
 use crate::shape::{
     Turn, hyphen_source, keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range,
 };
@@ -225,14 +225,15 @@ fn compose_para(
         for (j, glyph) in sg.iter().enumerate() {
             let pair = pairs.get(j).copied().flatten();
             let start_advance = glyph.adv - start_credit(j);
-            let loss = mojikumi::scaling_loss(flex, j);
-            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance - loss, cx.vertical));
+            // The gap after the glyph is not on a line that ends with it.
+            let (start_loss, end_loss) = (mojikumi::narrowing_loss(flex, j, pair.is_some()), mojikumi::narrowing_loss(flex, j, false));
+            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance - start_loss, cx.vertical));
             let first = mojikumi::line_start_gap(pairs, sg, flex, j, start_advance - start.map_or(0.0, |gap| gap.shrink), cx.vertical);
             let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
             // The range of the space at the line's end, for a glyph with `advance` that the end takes
             // `credit` off, or `narrow` where the last mark is set at its narrow width.
             let end_range = |advance: f64, credit: f64, narrow: f64| {
-                let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, advance - credit - loss, cx.vertical));
+                let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, advance - credit - end_loss, cx.vertical));
                 let (stretch, shrink) = room(end);
                 (stretch, shrink + (narrow - credit).max(0.0))
             };
@@ -260,6 +261,17 @@ fn compose_para(
         return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
     tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, (flex, custom), &params(tolerance)))
+}
+
+/// How far a justified line may close glyph `j` of `sg`, whose flexibility on the line is `value`. A
+/// glyph that the line's start or end takes `credit` off closes no further than its advance
+/// ([`flex_within`]).
+fn edge_shrink(value: Flex, (flex, sg): (&[Flex], &[SGlyph]), j: usize, credit: f64) -> f64 {
+    if credit == 0.0 {
+        return value.shrink();
+    }
+    let within = flex_within(flex, sg, j, credit);
+    value.word.1 + value.letter.1.min(within.letter.1) + value.glyph.1.min(within.glyph.1)
 }
 
 /// How far past its room, as a share of the room, a line a file laid out may run and still be kept:
@@ -347,8 +359,8 @@ pub(super) fn source_breaks(
             .filter(|g| hyphen.is_none() && trimmed > from + 1 && para.burasagari != Burasagari::None && hangs(g, kinsoku))
             .map(|g| g.adv - end_trim);
         let body = if hang.is_some() { trimmed - 1 } else { trimmed };
+        let credit = |j: usize| if j == from { start_credit } else { 0.0 } + if j + 1 == trimmed { end_trim } else { 0.0 };
         let (opt_l, opt_r, mut held, hung) = share.map_or_else(Default::default, |share| {
-            let credit = |j: usize| if j == from { start_credit } else { 0.0 } + if j + 1 == trimmed { end_trim } else { 0.0 };
             let adv = |j: usize, g: &SGlyph| if j < marker { 0.0 } else { g.adv - credit(j) };
             let mut visible: Vec<(&SGlyph, f64)> = (from..body).filter_map(|j| sg.get(j).map(|g| (g, adv(j, g)))).collect();
             visible.extend(hyphen.as_ref().map(|h| (h, h.adv)));
@@ -383,7 +395,7 @@ pub(super) fn source_breaks(
             let (mut spaces, mut shrink) = (false, 0.0);
             for &j in free {
                 spaces |= sg.get(j).is_some_and(is_word_space);
-                shrink += flow_line_flex(j, flex, &held, &hung, false).shrink();
+                shrink += edge_shrink(flow_line_flex(j, flex, &held, &hung, false), (flex, sg), j, credit(j));
             }
             if spaces { shrink } else { 0.0 }
         } else {
@@ -561,6 +573,31 @@ impl ParagraphData<'_, '_> {
             if let (Some(full), Some(rules)) = (self.full_line_end.get_mut(index), rules.with_full_end()) {
                 *full = paired_line_end(para, glyph, (lost, wakan), pair, rules, vertical);
             }
+        } else {
+            self.limit_glyph_flex(index, 0.0);
+        }
+    }
+
+    /// Limits what glyph scaling and letter spacing take off the glyphs of the line `body` to the
+    /// advance that Mojikumi leaves them there. The line's end takes `end_trim` off glyph `last`.
+    /// Without controlled gaps, Mojikumi narrows only the first glyph, which
+    /// [`ParagraphData::start_line`] has limited, and the last one.
+    fn limit_flex(&mut self, body: Range<usize>, last: Option<usize>, end_trim: f64) {
+        if self.custom_pairs.is_some() {
+            for j in body {
+                self.limit_glyph_flex(j, if last == Some(j) { end_trim } else { 0.0 });
+            }
+        } else if let Some(last) = last.filter(|j| end_trim != 0.0 && body.contains(j)) {
+            self.limit_glyph_flex(last, end_trim);
+        }
+    }
+
+    /// Limits what glyph scaling and letter spacing take off glyph `j`, which the line takes `taken`
+    /// off, to the advance it has left ([`flex_within`]).
+    fn limit_glyph_flex(&mut self, j: usize, taken: f64) {
+        let within = flex_within(&self.flex, &self.sg, j, taken);
+        if let Some(flex) = self.flex.get_mut(j) {
+            *flex = within;
         }
     }
 
@@ -1367,14 +1404,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         (Some(g), None) if ends_drawn && g.tracking.is_finite() => g.tracking,
         _ => 0.0,
     };
-    // Glyph scaling takes no more off a character than the advance that Mojikumi leaves it on this line.
-    if paragraph.custom_pairs.is_some() {
-        for j in index..body {
-            if let (Some(flex), Some(glyph)) = (paragraph.flex.get_mut(j), paragraph.sg.get(j)) {
-                *flex = flex.within(glyph.adv - if last == Some(j) { end_trim } else { 0.0 });
-            }
-        }
-    }
+    paragraph.limit_flex(index..body, last, end_trim);
     LineGeometry {
         position,
         index,
@@ -1705,8 +1735,11 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             })
             .collect();
         preset_gaps = eligible.iter().map(|gap| gap.is_some_and(|gap| gap.preset)).collect();
-        // The advance of glyph `j` that glyph scaling leaves at its Minimum.
-        let narrowed = |j: usize| sg[j].adv - mojikumi::scaling_loss(&paragraph.flex, j);
+        // The advance of glyph `j` that glyph scaling and letter spacing leave at their Minimum.
+        let narrowed = |j: usize| {
+            let controlled = eligible.get(j - line.index).is_some_and(Option::is_some);
+            sg[j].adv - mojikumi::narrowing_loss(&paragraph.flex, j, controlled)
+        };
         let edges = para.mojikumi_set.as_ref().map_or([None, None], |set| {
             let start = (!paragraph.rtl && line.index < line.trimmed && free(line.index) && !held.contains(&line.index))
                 .then(|| mojikumi::edge_spacing(set, &sg[line.index], true, narrowed(line.index), cx.vertical))

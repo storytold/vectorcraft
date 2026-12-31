@@ -283,6 +283,14 @@ pub(super) fn scaling_loss(flex: &[Flex], index: usize) -> f64 {
     flex.get(index).map_or(0.0, |flex| flex.glyph.1.max(0.0))
 }
 
+/// How much of the advance of glyph `index` a justified line at Minimum Glyph Scaling and Minimum
+/// Letter Spacing takes off. A gap after the glyph that Mojikumi controls (`controlled`) takes no
+/// letter spacing.
+pub(super) fn narrowing_loss(flex: &[Flex], index: usize, controlled: bool) -> f64 {
+    let letter = flex.get(index).filter(|_| !controlled).map_or(0.0, |flex| flex.letter.1.max(0.0));
+    scaling_loss(flex, index) + letter
+}
+
 /// Limits each gap's shrink to the advance before it and the leading space of the mark after it,
 /// both as they are when the line sets its glyphs at Minimum Glyph Scaling.
 /// The mark can give up only the advance available both when the next gap stays on the line

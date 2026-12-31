@@ -18,7 +18,7 @@
 //!   cost least leave each line about as much: lines of about the same length. A line more leaves
 //!   a whole line's width more, so balancing doesn't add lines.
 
-use crate::justify::Flex;
+use crate::justify::{Flex, flex_within};
 use crate::shape::SGlyph;
 
 const HYPHEN_PENALTY: f64 = 50.0;
@@ -233,7 +233,8 @@ fn candidate_capacity(
         let original = flex.get(range.end - 1).copied().unwrap_or_default();
         stretch += original.word.0 + original.letter.0;
         if has_word_space {
-            shrink += original.word.1 + original.letter.1;
+            // `ordinary` counts the glyph's letter spacing ([`Narrowing::at_end`]).
+            shrink += original.word.1;
         }
     }
     if range.len() > 1 {
@@ -255,32 +256,49 @@ fn candidate_capacity(
     (stretch, shrink)
 }
 
-/// What glyph scaling at its Minimum takes off the glyphs `g`. Custom gaps, which the first `custom`
-/// glyphs have, can leave a glyph less advance than `flex` lets the scaling take off it.
-struct Scaling<'a> {
+/// What glyph scaling and letter spacing at their Minimum take off the glyphs `g`. Custom gaps and a
+/// line's start and end can leave a glyph less advance than `flex` lets the two take off it
+/// ([`flex_within`]). A gap that `custom` controls takes no letter spacing.
+struct Narrowing<'a> {
     g: &'a [SGlyph],
     flex: &'a [Flex],
-    custom: usize,
+    custom: &'a [CustomSpacing],
 }
 
-impl Scaling<'_> {
-    /// What it takes off glyph `i` where the line's start or end takes `credit` off the glyph too.
-    fn of(&self, i: usize, credit: f64) -> f64 {
-        let flex = self.flex.get(i).copied().unwrap_or_default();
-        self.g.get(i).filter(|_| i < self.custom).map_or(flex, |gl| flex.within(gl.adv - credit)).glyph.1
+impl Narrowing<'_> {
+    /// What they take off glyph `i` where the line's start or end takes `credit` off the glyph too.
+    /// `letter`: letter spacing sets the gap after the glyph.
+    fn of(&self, i: usize, credit: f64, letter: bool) -> f64 {
+        let flex = if i < self.custom.len() || credit != 0.0 {
+            flex_within(self.flex, self.g, i, credit)
+        } else {
+            self.flex.get(i).copied().unwrap_or_default()
+        };
+        flex.glyph.1 + if letter { flex.letter.1 } else { 0.0 }
     }
 
-    /// How much more it takes off glyph `first` at the start of a line, which takes `credit` off it.
+    /// Whether letter spacing sets the gap after glyph `i` inside a line.
+    fn spaces(&self, i: usize) -> bool {
+        self.custom.get(i).is_none_or(|gap| gap.pair.is_none())
+    }
+
+    /// What they take off glyph `i` inside a line.
+    fn inside(&self, i: usize) -> f64 {
+        self.of(i, 0.0, self.spaces(i))
+    }
+
+    /// How much more they take off glyph `first` at the start of a line, which takes `credit` off it.
     fn at_start(&self, first: usize, credit: f64) -> f64 {
-        self.of(first, credit) - self.of(first, 0.0)
+        self.of(first, credit, self.spaces(first)) - self.inside(first)
     }
 
-    /// How much more it takes off the last glyph of the line `range` at the line's end, which takes
-    /// `end` off it, when the line's start takes `credit` off the first glyph.
+    /// How much more they take off the last glyph of the line `range` at the line's end, which takes
+    /// `end` off it, when the line's start takes `credit` off the first glyph. A controlled gap after
+    /// it is not on the line, so its letter spacing counts there.
     fn at_end(&self, range: std::ops::Range<usize>, credit: f64, end: f64) -> f64 {
         let Some(last) = range.end.checked_sub(1).filter(|k| range.contains(k)) else { return 0.0 };
         let before = if last == range.start { credit } else { 0.0 };
-        self.of(last, before + end) - self.of(last, before)
+        self.of(last, before + end, true) - self.of(last, before, self.spaces(last))
     }
 }
 
@@ -298,7 +316,7 @@ pub(crate) fn compose_with<M: Measure>(
     if n == 0 {
         return Some(vec![]);
     }
-    let scaling = Scaling { g, flex, custom: custom.len() };
+    let narrowing = Narrowing { g, flex, custom };
     // Prefix sums of advances and of how far the glyphs may stretch and shrink.
     let mut w = vec![0.0; n + 1];
     let mut st = vec![0.0; n + 1];
@@ -312,7 +330,7 @@ pub(crate) fn compose_with<M: Measure>(
         let (stretch, shrink) = pair.map_or((f.stretch(), 0.0), |(grow, close)| (grow + f.glyph.0, close));
         st[i + 1] = st[i] + stretch + custom.get(i).map_or(0.0, |gap| gap.spread);
         sh[i + 1] = sh[i] + shrink;
-        ordinary_shrink[i + 1] = ordinary_shrink[i] + scaling.of(i, 0.0) + if pair.is_none() { f.word.1 + f.letter.1 } else { 0.0 };
+        ordinary_shrink[i + 1] = ordinary_shrink[i] + narrowing.inside(i) + if pair.is_none() { f.word.1 } else { 0.0 };
         uncontrolled_spaces[i + 1] = uncontrolled_spaces[i] + usize::from(pair.is_none() && crate::justify::is_word_space(gl));
     }
     if !w[n].is_finite() {
@@ -371,8 +389,8 @@ pub(crate) fn compose_with<M: Measure>(
             let mut stretch = st[t] - st[a.pos];
             let mut shrink = sh[t] - sh[a.pos];
             // The first glyph, and in this candidate the last one, have another advance than inside a line.
-            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos] + scaling.at_start(a.pos, credit);
-            let at_end = scaling.at_end(a.pos..t, credit, end);
+            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos] + narrowing.at_start(a.pos, credit);
+            let at_end = narrowing.at_end(a.pos..t, credit, end);
             let has_word_space = uncontrolled_spaces[t] > uncontrolled_spaces[a.pos];
             (stretch, shrink) = candidate_capacity(custom, flex, a.pos..t, (stretch, shrink, ordinary + at_end), has_word_space, hyphen);
             let ratio = adjustment_ratio(natural, lw, stretch, shrink, last, p);

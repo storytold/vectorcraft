@@ -2480,6 +2480,67 @@ fn a_mark_that_a_rule_narrowed_keeps_its_advance_nonnegative_on_a_line_with_narr
     }
 }
 
+/// A mark that a rule or a preset has taken space off gives up no more than the advance it has left
+/// when the line also closes its letter spacing: with narrowed glyphs or without, inside a line and at
+/// its start and end, in horizontal and vertical type.
+#[test]
+fn a_mark_that_mojikumi_narrowed_keeps_its_advance_nonnegative_when_letter_spacing_closes() {
+    use MojikumiClass::{Ideographic, LineEnd, LineStart, MiddleDot, OpeningBracket};
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let closed = MojikumiSpacing::new(0, 0, 0, 0).unwrap();
+    let none = Mojikumi::None;
+    let half = Mojikumi::GyomatsuYakumonoHankaku;
+    // The rule (without one, the preset GyomatsuYakumonoHankaku sets the mark flush at the line's
+    // edge), whether the type is vertical, the Minimum Glyph Scaling, the text before the mark, the
+    // mark and its tracking, the text after it, and the lines and their length without a word space.
+    // Each letter gap can close by a tenth of the word space.
+    for (rule, vertical_type, glyph_min, before, mark, tracking, after, lines, length) in [
+        (Some((Ideographic, OpeningBracket, closed)), false, 50.0, "一", "「", -750.0, "二 三", 1, 38.75),
+        (Some((LineStart, OpeningBracket, closed)), false, 50.0, "", "「", -750.0, "二 三", 1, 25.0),
+        (Some((MiddleDot, LineEnd, closed)), false, 50.0, "二 三", "・", -600.0, "四 五", 2, 20.4),
+        (None, false, 50.0, "", "「", 0.0, "二 三", 1, 20.4),
+        (None, false, 50.0, "二 三", "」", -600.0, "四 五", 2, 20.4),
+        (Some((Ideographic, OpeningBracket, closed)), true, 100.0, "一", "「", -750.0, "二三 四", 1, 74.7),
+        (None, true, 100.0, "", "「", -750.0, "二三 四", 1, 59.7),
+        // The space at the line's start or end closes too.
+        (Some((LineStart, OpeningBracket, MojikumiSpacing::new(0, 500, 500, 0).unwrap())), false, 100.0, "", "「", -750.0, "二三 四", 1, 59.7),
+        (Some((MiddleDot, LineEnd, MojikumiSpacing::new(0, 250, 250, 0).unwrap())), false, 100.0, "二三 四", "・", -800.0, "五六 一", 2, 59.7),
+    ] {
+        let set = rule.map(|(from, to, spacing)| {
+            let mut set = MojikumiSet::new("Rule".into(), none);
+            set.set_spacing(from, to, spacing);
+            std::sync::Arc::new(set)
+        });
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type(before, if set.is_some() { none } else { half }, vertical_type, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs.retain(|run| !run.text.is_empty());
+            t.runs.push(TextRun::new(mark, CharStyle { tracking, ..plain.clone() }));
+            t.runs.push(TextRun::new(after, plain));
+            t.para.mojikumi_set = set.clone();
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [-10.0, 0.0, 0.0];
+            t.para.justification.glyph_scaling = [glyph_min, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let text = format!("{before}{mark}{after}");
+        let case = format!("{text} vertical {vertical_type} {length}");
+        let at = text.chars().position(|c| c == ' ').expect("a word space");
+        let measure = lay(None).glyphs[at].advance + length;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), lines, "{case}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{case}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure * lines as f64).abs() < 0.01, "{case}: {advances:?} for {measure}");
+    }
+}
+
 /// In vertical type, a gap that closes before a middle dot moves the dot up the column, and space at
 /// the column's start moves its first character down. Neither moves a character across the column.
 #[test]
@@ -2526,9 +2587,11 @@ fn a_tracked_middle_dot_that_starts_a_line_gives_its_advance_to_the_gap_after_it
     set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::Ideographic, quarter);
     // The 8 pt dot and 二 are 28 pt long and stay together in a 24 pt frame: the gap between them
     // closes by 4 pt of its 5 pt.
+    // The scaled 一 fills the first line. A larger one would have an ascent past the frame's width,
+    // which leaves no room for a line.
     let mut t = full_width_type("一", Mojikumi::None, false, Some(24.0));
     let plain = CharStyle { no_break: true, ..t.runs[0].style.clone() };
-    t.runs[0].style.size = 24.0;
+    t.runs[0].style.h_scale = 120.0;
     t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain.clone() }));
     t.runs.push(TextRun::new("二", plain));
     t.para.kinsoku = Kinsoku::None;
