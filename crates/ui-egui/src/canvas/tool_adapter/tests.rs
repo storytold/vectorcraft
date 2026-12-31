@@ -8,6 +8,8 @@ use crate::VectorcraftApp;
 
 include!("../../tests/support/canvas/tool_adapter/tests.rs");
 
+#[cfg(not(target_arch = "wasm32"))]
+mod rotate_box;
 mod rotate_ctrl;
 
 fn context(view: CanvasView) -> ToolContext<'static> {

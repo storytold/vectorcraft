@@ -185,6 +185,17 @@ impl HoverTarget {
     }
 }
 
+/// An open subpath that a tool is drawing on from one of its ends ([`Tool::continued_end`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContinuedEnd {
+    /// The path.
+    pub path: NodeId,
+    /// The subpath's index in the document shown on the canvas.
+    pub subpath: usize,
+    /// Where the subpath's other end is.
+    pub other: Point,
+}
+
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
@@ -294,6 +305,11 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Whether a drag that turns the selection (the Rotate tool's) turns only its bounding box. `None` while no such
+    /// drag runs, or when the selection has no box that can turn on its own (a ruler guide).
+    fn rotating_box_only(&self) -> Option<bool> {
+        None
+    }
     /// Is the pointer loaded with text from a port, with no press placing it? The tool is
     /// [`Self::busy`] then, and commands still run.
     fn holds_loaded_text(&self) -> bool {
@@ -350,6 +366,12 @@ pub trait Tool: Send {
     /// in (none for a path of one point), while the tool draws one: the Quick Pen toolbar sits
     /// beside it.
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
+        None
+    }
+    /// The end of an open path that the tool is drawing on from. The tools that reverse a path to go
+    /// on from its first anchor (the Pen, Smart Pen and Quick Pen) return none: they always go on
+    /// from the last anchor of the selected path.
+    fn continued_end(&self, _cx: &ToolContext) -> Option<ContinuedEnd> {
         None
     }
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it

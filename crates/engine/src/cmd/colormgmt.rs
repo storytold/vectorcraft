@@ -575,6 +575,10 @@ pub(super) fn record_new_art_colors(s: &mut Session, before: vectorcraft_tools::
     let after = s.paint.clone();
     if before != after || s.batch_stash.is_some() || s.doc()?.undo_group.is_some() {
         let st = s.doc_mut()?;
+        if st.interaction.is_none() {
+            // An edit that left the document as it was still makes the step that keeps these paints.
+            st.record_unchanged_step();
+        }
         let slot = if let Some(it) = &mut st.interaction {
             Some(&mut it.color_mode_paints)
         } else {

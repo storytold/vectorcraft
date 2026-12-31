@@ -18,6 +18,7 @@ use vectorcraft_doc::pucker_bloat::{PUCKER_BLOAT, halve_params};
 use vectorcraft_doc::random_transform::number;
 use vectorcraft_doc::scribble::{SCRIBBLE, turn_params};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, open_fills};
+use vectorcraft_flatten::gradient_inks::noting_inks;
 use vectorcraft_render::addons::halftone::uncut_strokes;
 use vectorcraft_render::effects;
 
@@ -28,7 +29,7 @@ use super::appearance::{
 use super::expand::has_seeded;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::{WRAPS_DROPPED, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
+use super::textwrap_results::{WRAPS_DROPPED, append_warning, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -776,7 +777,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 super::intertwine::check_joining(d, &loose, C)?;
-                let gid = super::object::group_nodes(d, &loose)?;
+                let gid = super::object::group_operands(d, &loose)?;
                 d.node_mut(gid).ok_or(EngineError::NoNode(gid))?.appearance.effects.push(effect.clone());
                 sel.set([gid]);
                 Ok(gid)
@@ -4764,7 +4765,12 @@ pub(super) fn expand_appearance_except(
         } else if s.doc()?.selection.target.is_none() {
             roots = expansion_targets(s, roots)?;
         }
-        expand_appearance_of(s, roots, linked, select_paint, objects)
+        let (reply, inks) = noting_inks(|| expand_appearance_of(s, roots, linked, select_paint, objects));
+        let mut reply = reply?;
+        for note in inks.warnings() {
+            append_warning(&mut reply, note);
+        }
+        Ok(reply)
     })
 }
 

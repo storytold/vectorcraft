@@ -190,6 +190,18 @@ pub(crate) fn safe_file_name(s: &str) -> String {
     name_without_device(&file_part(s))
 }
 
+/// The most bytes [`written_stem`] keeps: file systems hold 255 in a name, with the extension and
+/// what a command adds to the stem (a date, a number).
+const MAX_WRITTEN_STEM: usize = 200;
+
+/// The name without an extension that a document's title `stem` gives a file written without asking
+/// for a name: its first [`MAX_WRITTEN_STEM`] bytes through [`safe_file_name`], or `Untitled` when
+/// nothing is left of it. The cut comes first: it can leave a Windows device name.
+pub fn written_stem(stem: &str) -> String {
+    let safe = safe_file_name(&stem[..stem.floor_char_boundary(MAX_WRITTEN_STEM)]);
+    if safe.trim().is_empty() { "Untitled".into() } else { safe }
+}
+
 /// [`safe_file_name`] without [`file_part`]: drops trailing periods and spaces and puts `-` after a
 /// Windows device name, and keeps every other character, so a source file name with `\` or `:` keeps
 /// it where the file system allows it.
@@ -905,8 +917,8 @@ pub fn naming_time(s: &Session) -> Option<i64> {
 }
 
 impl Naming {
-    /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
-    fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
+    /// The naming of params `o` for a document whose files are named `stem` ([`crate::DocState::save_stem`]).
+    fn of(o: &ScreenParams, stem: &str, default_time: Option<i64>) -> Result<Self> {
         let folders = Folders::of(o)?;
         // A prefix names files, not folders.
         let prefix = file_part(o.prefix.as_deref().unwrap_or(""));
@@ -924,13 +936,13 @@ impl Naming {
             Some("single") => true,
             Some(m) => return Err(bad(C, format!("pdfs `{m}`: single or multiple"))),
         };
-        let filename = safe_name(&super::file_stem(title)).unwrap_or_else(|| "Untitled".into());
+        let filename = safe_name(stem).unwrap_or_else(|| "Untitled".into());
         let pattern = o.name.clone().filter(|n| !n.trim().is_empty());
         Ok(Self { pattern, prefix, filename, when, counter_start: o.counter_start.unwrap_or(1), per_file, folders, single_pdf })
     }
 
-    fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
-        Self::of(o, title, naming_time(s))
+    fn for_session(o: &ScreenParams, stem: &str, s: &Session) -> Result<Self> {
+        Self::of(o, stem, naming_time(s))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -1894,7 +1906,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&st.doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
@@ -2551,7 +2563,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         let kinds = RowArt::of_rows(&rows);
         selected = selected.into_iter().find(|id| empty_rows(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
     }
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
+    let naming = Naming::of(&o, &st.save_stem(), time)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     let first = items.first().and_then(|item| Some((item, rows.iter().find(|r| !item.is_empty_in(r))?)));
     let Some((item, r)) = first else { return Err(bad(C, "nothing to export")) };
@@ -2595,7 +2607,7 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
     let st = s.doc()?;
     let doc = &st.doc;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
         rows.iter_mut().for_each(use_document_bleed);
@@ -2887,7 +2899,26 @@ pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::access::naming_in_message;
-    use super::{Output, safe_file_name};
+    use super::{Output, safe_file_name, written_stem};
+
+    /// The name of a file written without asking for one is valid on every system and leaves room
+    /// for an extension, also when the cut takes away what followed a device name.
+    #[test]
+    fn a_written_stem_is_a_valid_file_name() {
+        let device = format!("NUL{}x", " ".repeat(200));
+        let (accents, cut) = ("é".repeat(150), "é".repeat(100));
+        let rows = [
+            ("project.v2", "project.v2"),
+            ("project.v2?", "project.v2-"),
+            ("..", "Untitled"),
+            (" ", "Untitled"),
+            (device.as_str(), "NUL-"),
+            (accents.as_str(), cut.as_str()),
+        ];
+        for (stem, name) in rows {
+            assert_eq!(written_stem(stem), name, "{stem}");
+        }
+    }
 
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.

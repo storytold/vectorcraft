@@ -67,7 +67,7 @@ fn an_object_slice_follows_its_object_and_numbers_run_by_rows() {
     assert_eq!(lay.len(), 5);
     assert_eq!(lay.iter().map(|s| s.number).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     assert_eq!(own.number, 3);
-    assert_eq!(d.slice_name(own), "Untitled-1_03");
+    assert_eq!(d.slice_name(own, "project.v2"), "project.v2_03");
     // Moving the object moves its slice.
     d.node_mut(a).unwrap().transform(craft_geom::Affine::translate((-50.0, 0.0)), crate::Scaling::default());
     assert_eq!(layout(&d).iter().find(|s| s.id == Some(a)).unwrap().rect, Rect::new(50.0, 50.0, 150.0, 150.0));

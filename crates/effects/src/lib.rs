@@ -103,14 +103,14 @@ pub use bake::{
     bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance,
     blend_steps_left_out, blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster,
     drawn_definitions, drawn_files, drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art,
-    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids,
-    fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces,
-    incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines,
-    keeping_spot_blends, keeps_spot_blends, layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping,
-    paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
-    replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols,
-    without_slice_clips, written_anchors,
+    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies,
+    finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend, holds_copying_effects,
+    holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group,
+    keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, layers_left_incomplete, leaves_effect_incomplete,
+    list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids,
+    raster_staging_losses, raster_staging_work, replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path,
+    settle_document_pieces, settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance,
+    try_bake_appearance_noting_meshes, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -147,10 +147,10 @@ pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, draws_item_solids, expand_knockout_blend_mounted, expand_live,
-    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing,
-    expand_painted, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
-    expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged,
-    paint_groups_charged_where, text_outliner,
+    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed,
+    expand_live_deep_to_check, expand_live_for_drawing, expand_painted, expanded_clipping_live_group, expanded_live_group,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked,
+    outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,

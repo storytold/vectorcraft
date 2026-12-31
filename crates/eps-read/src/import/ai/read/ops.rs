@@ -1395,7 +1395,9 @@ impl<'a> Reader<'a> {
         // proportionately, one with an Art brush under effects, and one with another brush under Zig Zag or
         // Pucker & Bloat, is compared as the pieces its brush draws along the outline that the effects
         // leave ([`brushed_as_look`]), within checks of its own ([`super::super::brush::ChecksLeft`]), and
-        // does not wait in a mask.
+        // does not wait in a mask. So is one with any brush that shows, under a Transform that makes
+        // copies. In a mask, in a compound path and in a brush's art such a stroke keeps its look.
+        let compares_brushes = !(in_mask || is_part || self.in_brush_art);
         let waits = slot_of(object.name.as_deref()).is_some() && !moved;
         let kept = &self.brushes_kept.kept;
         let (dashed, appearance) = if waits { waiting_type(appearance, &self.brush_drafts, kept) } else { (None, appearance) };
@@ -1427,7 +1429,11 @@ impl<'a> Reader<'a> {
                 });
                 alike.then_some(ap)
             }
-            Some(ap) if centered || aligns_dashes(&ap) || (makes_copies(object, &ap) && put_back.is_none()) => {
+            Some(ap)
+                if centered
+                    || aligns_dashes(&ap)
+                    || (makes_copies(object, &ap) && put_back.is_none() && !(compares_brushes && copies_brushes(object, &ap))) =>
+            {
                 let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let checked = varied.is_some() == centered
                     && take_checks(object, &ap, centered || aligns_dashes(&ap), &mut self.dash_checks, &mut self.copy_checks);
@@ -3431,6 +3437,21 @@ fn brushes_apart<'a>(
     slot_of(object.name.as_deref()).is_none() && appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if apart(s)))
 }
 
+/// Do the Transforms of `appearance` make copies on `object` of a stroke that shows with a brush?
+/// [`crate::import::ai::CopyChecks`] have no room for such a stroke: its copies are compared as the
+/// pieces the brush draws ([`brushed_as_look`]). Not beside a stroke that shows with an arrowhead, which
+/// that comparison doesn't look for on each copy.
+fn copies_brushes(object: &Node, appearance: &Appearance) -> bool {
+    let strokes = || {
+        appearance.items.iter().filter_map(|i| match i {
+            AppearanceItem::Stroke(s) if i.visible() && !s.paint.is_none() => Some(s),
+            _ => None,
+        })
+    };
+    let heads = |s: &StrokeLayer| s.brush.is_none() && (s.start_arrow.is_some() || s.end_arrow.is_some());
+    makes_copies(object, appearance) && strokes().any(|s| s.brush.is_some()) && !strokes().any(heads)
+}
+
 /// Does `n`, an object of a drawn look, draw an image, or an object in it? `drawn` says which objects
 /// the look draws. Effects that paths don't draw, such as shadows and blurs, are images in a look.
 fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
@@ -3440,9 +3461,10 @@ fn draws_image(n: &Node, drawn: &dyn Fn(&Node) -> bool) -> bool {
 /// Does `object` with `appearance`, whose stroke has a brush that is checked ([`brushes_apart`]), draw as
 /// `look`, its drawn look, with the pieces the brush draws ([`drawn_with_brushes`]), on a layer id no
 /// other node has? The look is `hidden` when it is on `%_` lines itself, with `ids` and `states` as
-/// [`look_alike`] takes them. What the effects make of the outline that the brush draws along, and what
-/// the brush draws, are taken from `left`; what other geometry effects make for the comparison, those in
-/// pattern tiles and in the look, is taken from `work`.
+/// [`look_alike`] takes them. Where Transforms make copies, the look has to hold each of them
+/// ([`crate::import::ai::envelope::copies_shown`]). What the effects make of the outline that the
+/// brush draws along, and what the brush draws, are taken from `left`; what other geometry effects make
+/// for the comparison, those in pattern tiles and in the look, is taken from `work`.
 fn brushed_as_look(
     (object, look, hidden): (&Node, &Node, bool),
     appearance: &Appearance,
@@ -3472,13 +3494,17 @@ fn brushed_as_look(
         // Where the look doesn't say which of its objects have a state of their own, the hidden objects in
         // a brush's art are shown in it once it is, so they are in its pieces too.
         if !holds_hidden(&shown) {
-            show_members(&mut live.group);
+            live.each_group(show_members);
         }
     }
     let weighed = live.weighed();
     let group = &live.group;
     let mut spent = Spent::with_work(*work);
-    let alike = look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent);
+    let alike = look_alike(group, &group.appearance, &look, weighed.as_ref(), ids, states, hidden, layer, shared, &[], &mut spent)
+        && live.copies.as_ref().is_none_or(|parts| {
+            let (whole, plain) = to_compare(group, &group.appearance, &look, ids, states, hidden);
+            crate::import::ai::envelope::copies_shown(&whole, &plain, parts, weighed.as_ref(), layer, shared, &mut spent).is_some()
+        });
     *work = spent.work;
     alike
 }
@@ -3514,7 +3540,7 @@ fn drawn_with_brushes<'a>(
     if look.extras().mask.is_some()
         && let Some(mask) = &object.extras().mask
     {
-        live.group.extras_mut().mask = Some(mask.clone());
+        live.each_group(|group| group.extras_mut().mask = Some(mask.clone()));
     }
     Some(live)
 }
@@ -6818,6 +6844,64 @@ mod tests {
                 assert!(left.work < before.1);
             }
         }
+    }
+
+    /// The Transform `distort.transform` that makes `copies` copies, each 20 pt to the right of the last.
+    fn copying(copies: usize) -> Effect {
+        Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0, "copies": copies}), visible: true }
+    }
+
+    /// The copies of a path are compared as what its brush draws when a brushed stroke of it shows, but not
+    /// beside another stroke that shows with an arrowhead.
+    #[test]
+    fn copies_beside_an_arrowhead_are_not_compared_as_brush_pieces() {
+        let object = square(1, Paint::None);
+        let plain = StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        let brushed = StrokeLayer { brush: Some("Round".into()), ..plain.clone() };
+        let headed = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), ..plain.clone() };
+        let hidden = |s: &StrokeLayer| StrokeLayer { visible: false, ..s.clone() };
+        let compared = |strokes: &[&StrokeLayer], copies: usize| {
+            let items = strokes.iter().map(|s| AppearanceItem::Stroke((*s).clone())).collect();
+            copies_brushes(&object, &Appearance { items, effects: vec![copying(copies)], ..Appearance::default() })
+        };
+        assert_eq!([compared(&[&brushed], 2), compared(&[&brushed], 0), compared(&[&plain], 2)], [true, false, false]);
+        assert_eq!([compared(&[&brushed, &plain], 2), compared(&[&brushed, &headed], 2)], [true, false], "another stroke");
+        assert_eq!([compared(&[&brushed, &hidden(&headed)], 2), compared(&[&hidden(&brushed)], 2)], [true, false], "a hidden stroke");
+    }
+
+    /// Copies that each have a shadow of their own can't be drawn as the pieces of a brush, and those of an
+    /// object with one shadow for all can.
+    #[test]
+    fn copies_with_a_shadow_each_are_not_drawn_with_brushes() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let shadow = || Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        let drawn = |effects: Vec<Effect>| {
+            let appearance = Appearance { items: object.appearance.items.clone(), effects, ..Appearance::default() };
+            let mut left = ChecksLeft::all();
+            drawn_with_brushes((&object, &object), (&appearance, true), |_| None, (&sections, &art), NodeId(2), &mut left).is_some()
+        };
+        assert_eq!([drawn(vec![copying(1), shadow()]), drawn(vec![shadow(), copying(1)])], [true, false]);
+    }
+
+    /// Drawing an object with its copies is refused before any is made when they need more work than is left.
+    #[test]
+    fn copies_past_the_work_left_are_not_made() {
+        use super::super::super::brush::ChecksLeft;
+
+        let object = square(1, Paint::solid(vectorcraft_color::Color::BLACK));
+        let appearance = Appearance { items: object.appearance.items.clone(), effects: vec![copying(99)], ..Appearance::default() };
+        let (sections, art) = (HashMap::new(), HashMap::new());
+        // A square and its four anchors count 5, so it and 99 copies count 500.
+        let drawn = |work: usize| {
+            let mut left = ChecksLeft { work, ..ChecksLeft::all() };
+            let drawn = drawn_with_brushes((&object, &object), (&appearance, false), |_| None, (&sections, &art), NodeId(2), &mut left);
+            (drawn.is_some(), left.work == work)
+        };
+        assert_eq!(drawn(499), (false, true), "none is made");
+        assert_eq!(drawn(100_000), (true, false), "enough work");
     }
 
     /// A look kept for an object in a mask holds none of the other objects with a look kept: each has its

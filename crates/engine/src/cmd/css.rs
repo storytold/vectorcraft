@@ -201,7 +201,6 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     }
     let css = format!("{}\n", sheet.text());
-    let doc = &s.doc()?.doc;
     // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
@@ -234,7 +233,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => {
             let images: Vec<Value> =
                 images.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
-            Ok(json!({ "data": css, "name": default_name(doc, "css"), "rules": n, "images": images, "warnings": warnings }))
+            let name = default_name(&s.doc()?.title_file_stem(), "css");
+            Ok(json!({ "data": css, "name": name, "rules": n, "images": images, "warnings": warnings }))
         }
     }
 }
