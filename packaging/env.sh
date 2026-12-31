@@ -65,8 +65,9 @@ copy_docs() {
 # A missing or empty file is an error. packaging/windows/font-licenses.ps1 has the same list.
 notice_licenses() {
   local paths path
-  paths="$(cd "$ROOT" && find licenses -type f ! -name '.*' | LC_ALL=C sort)"
+  paths="$(cd "$ROOT" && find licenses -type f ! -name '.*')" || { echo "error: could not list $ROOT/licenses" >&2; return 1; }
   [[ -n "$paths" ]] || { echo "error: $ROOT/licenses has no files" >&2; return 1; }
+  paths="$(LC_ALL=C sort <<<"$paths")" || return 1
   while IFS= read -r path; do
     [[ -s "$ROOT/$path" ]] || { echo "error: the license file $path is missing or empty" >&2; return 1; }
     printf '%s\n' "$path"

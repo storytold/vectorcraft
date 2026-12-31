@@ -100,6 +100,11 @@ try {
   $message = ''
   try { Copy-NightlyNotices $repo $testRoot $refusedStage } catch { $message = "$_" }
   Assert ($message.Contains('CRAFT_FONTS_DIR has no fonts directory')) 'a font repository without a fonts directory was accepted'
+  Remove-Item -LiteralPath (Join-Path $repo 'licenses\example\LICENSE')
+  $message = ''
+  try { Copy-NightlyNotices $repo $fontRepo $refusedStage } catch { $message = "$_" }
+  Assert ($message.Contains('licenses has no files')) 'an empty licenses folder was accepted'
+  Set-Content -LiteralPath (Join-Path $repo 'licenses\example\LICENSE') -Value 'license'
   $lucide = Join-Path $repo 'assets\icons\LICENSE-lucide.txt'
   foreach ($break in @({ [IO.File]::WriteAllBytes($lucide, [byte[]]@()) }, { Remove-Item -LiteralPath $lucide })) {
     & $break
@@ -116,7 +121,12 @@ try {
   $noticeText = [IO.File]::ReadAllText((Join-Path $sourceRoot 'NOTICE'))
   $named = @([regex]::Matches($noticeText, '(?<![\w./:-])(?:licenses/[\w./-]+|(?:[\w.-]+/)+(?:LICENSE|OFL)-[\w.-]+)') | ForEach-Object { $_.Value.TrimEnd('.') })
   foreach ($path in @('licenses/craft-cdr/LICENSE-kaitai.txt', 'assets/icons/LICENSE-lucide.txt')) { Assert ($path -cin $named) "NOTICE does not name $path" }
-  foreach ($path in $named) { Assert (Test-Path -LiteralPath (Join-Path $docs $path)) "the package has no $path" }
+  foreach ($path in $named) {
+    $files = @($path)
+    if ($path.EndsWith('/')) { $files = @(Get-ChildItem -LiteralPath (Join-Path $sourceRoot $path) -File -Recurse -Name | ForEach-Object { "$path$_" }) }
+    Assert ($files.Count -gt 0) "NOTICE names an empty folder: $path"
+    foreach ($file in $files) { Assert (Test-Path -LiteralPath (Join-Path $docs $file) -PathType Leaf) "the package has no $file" }
+  }
   $zip = Join-Path $testRoot 'notices.zip'
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
   $archive = [IO.Compression.ZipFile]::OpenRead($zip)

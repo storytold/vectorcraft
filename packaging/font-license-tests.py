@@ -103,6 +103,8 @@ class FontLicenses(unittest.TestCase):
         license.unlink()
         self.assert_refused("assets/icons/LICENSE-lucide.txt is missing or empty")
         shutil.rmtree(self.repo / "licenses")
+        self.assert_refused("could not list")
+        (self.repo / "licenses").mkdir()
         self.assert_refused("licenses has no files")
 
     def test_a_built_in_font_without_a_license_fails_the_package(self):
@@ -155,6 +157,8 @@ class FontLicenses(unittest.TestCase):
             "flatpak": re.search(r"^ +- (.*copy_bundled_font_licences.*)$", flatpak, re.M)[1].replace("/app/", "$1/"),
             "nix": 'doc="$1"/share/doc/vectorcraft; ' + re.search(r"^ +(.*copy_bundled_font_licences.*)$", nix, re.M)[1],
         }
+        documents = re.search(r"^ +- install -Dm644 -t /app/share/doc/vectorcraft (.+)$", flatpak, re.M)[1].split()
+        self.assertLessEqual({"NOTICE", "ASSETS.md", "LICENSE-MIT", "LICENSE-APACHE"}, set(documents))
         # The Flatpak step is in single quotes, so its own shell gets the folder from the environment.
         steps["flatpak"] = 'export OUT="$1"; ' + steps["flatpak"].replace("$1/", '"$OUT"/')
         license = self.repo / "assets/fonts/OFL-Inter.txt"

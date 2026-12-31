@@ -5,7 +5,7 @@
 # empty file is an error. packaging/env.sh has the same list.
 function Get-NoticeLicenses([string] $RepositoryRoot) {
   $folder = Join-Path $RepositoryRoot 'licenses'
-  $paths = @(Get-ChildItem -LiteralPath $folder -File -Recurse -Name -ErrorAction SilentlyContinue | Sort-Object |
+  $paths = @(Get-ChildItem -LiteralPath $folder -File -Recurse -Name -ErrorAction Stop | Sort-Object |
       ForEach-Object { 'licenses/' + $_.Replace('\', '/') })
   if ($paths.Count -eq 0) { throw "$folder has no files" }
   foreach ($path in $paths + @('assets/icons/LICENSE-lucide.txt', 'docs/brand/LICENSE-brand.txt')) {
@@ -27,10 +27,16 @@ function Copy-NoticeLicenses([string] $RepositoryRoot, [string] $Destination) {
 # Append the license files that NOTICE names to the NOTICE copy $Notice, each under its path.
 function Add-NoticeLicenses([string] $RepositoryRoot, [string] $Notice) {
   $target = (Resolve-Path -LiteralPath $Notice).ProviderPath
-  foreach ($path in @(Get-NoticeLicenses $RepositoryRoot)) {
-    $license = (Resolve-Path -LiteralPath (Join-Path $RepositoryRoot $path)).ProviderPath
-    [IO.File]::AppendAllText($target, "`n===== $path =====`n`n" + [IO.File]::ReadAllText($license))
-  }
+  $paths = @(Get-NoticeLicenses $RepositoryRoot)
+  $output = [IO.File]::Open($target, [IO.FileMode]::Append)
+  try {
+    foreach ($path in $paths) {
+      $license = (Resolve-Path -LiteralPath (Join-Path $RepositoryRoot $path)).ProviderPath
+      foreach ($bytes in [Text.Encoding]::UTF8.GetBytes("`n===== $path =====`n`n"), [IO.File]::ReadAllBytes($license)) {
+        $output.Write($bytes, 0, $bytes.Length)
+      }
+    }
+  } finally { $output.Dispose() }
 }
 
 # Copy the license of each assets/fonts family to "$Prefix<family>.txt". A face without a license is an error.
