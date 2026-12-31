@@ -4080,6 +4080,7 @@ impl Session {
                 it.preview_run,
                 it.tool_preview,
                 it.preview_request.clone(),
+                it.artboards_again.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -4119,6 +4120,7 @@ impl Session {
                 it.preview_run = interaction_fields.11;
                 it.tool_preview = interaction_fields.12;
                 it.preview_request = interaction_fields.13;
+                it.artboards_again = interaction_fields.14;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

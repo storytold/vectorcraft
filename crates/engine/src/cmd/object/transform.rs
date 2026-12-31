@@ -1651,16 +1651,46 @@ fn without_turned_edges(with: Vec<Value>, turned: impl Fn(&NodeId) -> bool) -> V
     with.into_iter().filter_map(kept).collect()
 }
 
-/// The last transform on the selection, with the options `last_transform` keeps for it; an option
-/// that `p` sets to true or false (a recorded Transform Again's) takes precedence. A Transform
-/// Each is repeated by running it again (its transform is per object, about each one's bounds).
+/// Transform Again acts on the selection, except after a move or copy of artboards, which it repeats
+/// on the artboards that one left.
+pub(super) fn can_transform_again(s: &Session) -> std::result::Result<(), String> {
+    let artboards = s.active().is_some_and(|st| st.last_perspective.is_none() && matches!(st.last_transform, Some(LastTransform::Artboards(_))));
+    if artboards { Ok(()) } else { super::has_selection_or_guides(s) }
+}
+
+/// Object → Transform → Transform Again (⌘D): the last move or copy of artboards on those artboards, else the last
+/// transform of objects on the selection. `artboards: false` skips a move of artboards and repeats the transform of
+/// objects before it.
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon"], "object.transformAgain")?;
-    if let Some(again) = s.doc()?.last_perspective.clone() {
+    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon", "artboards", "lockedAndHidden"], "object.transformAgain")?;
+    let st = s.doc()?;
+    let (mut last, mut perspective) = (st.last_transform.clone(), st.last_perspective.clone());
+    if perspective.is_none()
+        && let Some(LastTransform::Artboards(again)) = last
+    {
+        // A saved step without `artboards` predates the repeat of artboard moves. A command that a filter plug-in
+        // calls cannot note it, so its replay repeats what the live call did.
+        let saved = s.replaying() && s.keeps_notes();
+        if bool_or(p, "artboards", !saved) {
+            s.note_journal("artboards", json!(true));
+            return crate::cmd::xform::artboards_again(s, &again, p);
+        }
+        super::has_selection_or_guides(s).map_err(EngineError::Other)?;
+        (last, perspective) = (again.objects, again.perspective);
+    } else if bool_or(p, "artboards", false) {
+        return Err(bad("object.transformAgain", "the last transform was not a move or copy of artboards"));
+    }
+    if let Some(again) = perspective {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }
-    let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
+    objects_again(s, p, last.ok_or_else(|| EngineError::Other("no previous transform".into()))?)
+}
+
+/// `last` on the selection, with the options it keeps; an option that `p` sets to true or false (a recorded Transform
+/// Again's) takes precedence. A Transform Each is repeated by running it again (its transform is per object, about
+/// each one's bounds).
+fn objects_again(s: &mut Session, p: &Value, last: LastTransform) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
@@ -1734,6 +1764,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             keep_whole(s, &params);
             crate::cmd::menucmds::transform_each_again(s, &params)
         }
+        LastTransform::Artboards(again) => crate::cmd::xform::artboards_again(s, &again, p),
     }
 }
 
