@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fileio::{BEYOND_CANVAS, EDITING_LEFT_OUT};
 
 /// A saved two-rectangle document as JSON, with its first rectangle 1e17 pt down when `far_object`.
 fn document(far_object: bool) -> Value {
@@ -58,6 +59,106 @@ fn an_artboard_a_guide_or_a_ruler_origin_beyond_the_canvas_no_longer_blocks_edit
     for (warning, start) in warnings.iter().zip(starts) {
         assert!(warning.starts_with(start), "{warnings:?}");
     }
+}
+
+/// An SVG file of `width` × 100 px with a square at `x`, opened.
+fn opened_svg(width: f64, x: f64) -> Session {
+    let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="100"><rect x="{x}" width="10" height="10"/></svg>"##);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "wide.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    s
+}
+
+/// A native file is not written when it could not be opened again, and what is at its path stays. An
+/// SVG file of the same document is written.
+#[test]
+fn an_artboard_larger_than_the_canvas_is_not_saved_to_a_native_file() {
+    let dir = vectorcraft_testkit::TempDir::new("wide-artboard");
+    let (native, svg) = (dir.join("wide.vectorcraft"), dir.join("wide.svg"));
+    std::fs::write(&native, "as before").unwrap();
+    let mut s = opened_svg(5e6, 10.0);
+    let e = s.execute("document.save", &json!({"path": native})).unwrap_err().to_string();
+    let refused = vectorcraft_format::FormatError::ArtboardsBeyondCanvas(vectorcraft_doc::MAX_COORD).to_string();
+    assert!(e.contains(&refused), "{e}");
+    assert_eq!(std::fs::read(&native).unwrap(), b"as before");
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+    let r = s.execute("document.export", &json!({"path": svg, "format": "svg", "preserveEditing": true})).unwrap();
+    let svg = std::fs::read_to_string(&svg).unwrap();
+    assert!(vectorcraft_svg::editing_data(&svg).is_none());
+    assert!(r["warnings"].as_array().unwrap().contains(&json!(format!("{EDITING_LEFT_OUT}{refused}"))), "{r}");
+}
+
+/// Saving art beyond the canvas gives a warning: opening the file removes it.
+#[test]
+fn saving_an_object_beyond_the_canvas_gives_a_warning() {
+    let dir = vectorcraft_testkit::TempDir::new("far-object");
+    let path = dir.join("far.vectorcraft");
+    for (x, told) in [(10.0, 0), (9e6, 1)] {
+        let r = opened_svg(100.0, x).execute("document.save", &json!({"path": path})).unwrap();
+        assert_canvas_warnings(&r, told);
+    }
+}
+
+#[test]
+fn packaging_warns_about_the_drawing_area_center_beyond_the_canvas() {
+    let dir = vectorcraft_testkit::TempDir::new("package-beyond-canvas");
+    let mut s = opened_svg(100.0, 10.0);
+    s.execute("document.save", &json!({"path": dir.join("art.vectorcraft")})).unwrap();
+    let params = json!({"copyFonts": false, "report": false});
+    assert_canvas_warnings(&s.execute("file.package", &params).unwrap(), 0);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.canvas_center = Some(craft_geom::Point::new(9e6, 0.0));
+    assert_canvas_warnings(&s.execute("file.package", &params).unwrap(), 1);
+}
+
+#[test]
+fn saving_ai_with_art_beyond_the_canvas_gives_a_warning() {
+    let dir = vectorcraft_testkit::TempDir::new("far-ai");
+    let path = dir.join("far.ai");
+    for (x, told) in [(10.0, 0), (9e6, 1)] {
+        let params = json!({"path": path, "pdfCompatible": false, "editingData": false});
+        let r = opened_svg(100.0, x).execute("document.save", &params).unwrap();
+        assert_canvas_warnings(&r, told);
+    }
+}
+
+#[test]
+fn exporting_pdf_with_editing_data_warns_about_a_ruler_origin_beyond_the_canvas() {
+    for (x, told) in [(0.0, 0), (9e6, 1)] {
+        let mut s = opened_svg(100.0, 10.0);
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).ruler_origin.x = x;
+        let r = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+        assert_canvas_warnings(&r, told);
+    }
+}
+
+#[test]
+fn exporting_svg_with_editing_data_warns_about_art_beyond_the_canvas() {
+    for format in ["svg", "svgz"] {
+        for (x, told) in [(10.0, 0), (9e6, 1)] {
+            let r = opened_svg(100.0, x).execute("document.export", &json!({"format": format, "preserveEditing": true})).unwrap();
+            assert_canvas_warnings(&r, told);
+        }
+    }
+}
+
+#[test]
+fn exporting_several_eps_files_warns_once_about_a_ruler_origin_beyond_the_canvas() {
+    for (x, told) in [(0.0, 0), (9e6, 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).ruler_origin.x = x;
+        let params = json!({"format": "eps", "useArtboards": true, "previewFormat": "none", "thumbnails": false});
+        let r = s.execute("document.export", &params).unwrap();
+        assert_eq!(r["files"].as_array().unwrap().len(), 3);
+        assert_canvas_warnings(&r, told);
+    }
+}
+
+fn assert_canvas_warnings(reply: &Value, expected: usize) {
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains(BEYOND_CANVAS)).count(), expected, "{warnings:?}");
 }
 
 #[test]

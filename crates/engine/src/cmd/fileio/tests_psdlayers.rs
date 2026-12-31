@@ -129,6 +129,7 @@ fn pixels_of(s: &Session, c: &Node) -> ((f64, f64), image::RgbaImage) {
 fn layers_open_as_layers_with_their_names_visibility_opacity_and_blend_modes() {
     let (s, r) = open(&file(8, 8, &stack(), 8, false, false), json!({}));
     assert_eq!((&r["format"], &r["warnings"]), (&json!("psd"), &json!([HIDDEN_1])), "{r}");
+    assert!(super::load::is_loss_of("psd", HIDDEN_1));
     let d = &s.doc().unwrap().doc;
     assert!((d.artboards[0].rect.width() - 8.0).abs() < 1e-9 && (d.artboards[0].rect.height() - 8.0).abs() < 1e-9);
     let names: Vec<&str> = d.layers.iter().map(|l| name(l)).collect();
@@ -810,6 +811,7 @@ fn an_adjustment_layer_takes_its_opacity_mask_and_blend_mode() {
     assert_eq!(row_of(&s, &s.doc().unwrap().doc.layers[0]), [[255, 255, 255, 255]], "{r}");
     let merged = "layers in blend modes VectorCraft doesn't have (Linear Dodge) were merged with the layers below them";
     assert_eq!(r["warnings"], json!([merged]));
+    assert!(super::load::is_loss_of("psd", merged));
 }
 
 /// Clipped to a layer, an adjustment layer changes only that layer and the layers clipped to it.
@@ -2390,6 +2392,7 @@ fn the_merged_image_in_place_of_the_layers_gives_the_profile_warning_once() {
         let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         assert_eq!(warnings.len(), 2, "{what}: {warnings:?}");
         assert!(warnings[0].starts_with(first) && warnings[1].starts_with(profile), "{what}: {warnings:?}");
+        assert!(super::load::is_loss_of("psd", warnings[0]), "{what}: {warnings:?}");
     }
 }
 
@@ -2961,6 +2964,21 @@ fn placed_layers_whose_inks_became_rgb_take_the_cmyk_space_in_force() {
 fn placed(s: &Session, r: &Value) -> Node {
     let id = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
     s.doc().unwrap().doc.node(id).unwrap().clone()
+}
+
+#[test]
+fn placing_layers_reports_a_cut_in_the_merged_image() {
+    let file = file(2, 2, &[layer("Red", [0, 0, 2, 2], [255, 0, 0, 255])], 8, false, false);
+    for (bytes, warnings) in [(file.as_slice(), json!([])), (&file[..file.len() - 1], json!([super::psdread::MERGED_CUT_SHORT]))] {
+        let (s, result) = place(bytes, json!({"layers": true}));
+        let reply = result.unwrap();
+        assert_eq!(reply["warnings"], warnings);
+        let group = placed(&s, &reply);
+        assert!(matches!(group.kind, NodeKind::Group { .. }));
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(pixels_of(&s, &children[0]).1.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
 }
 
 #[test]

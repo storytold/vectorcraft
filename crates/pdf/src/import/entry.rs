@@ -86,6 +86,12 @@ pub(crate) const WITHHELD_ART_PRINTS: &str =
 pub(crate) const HIDDEN_ART_MOVED: &str =
     "some art of a hidden layer is in one group with other art, so it went to that art's layer as a hidden object";
 
+/// Warning: hidden layers opened without their art, which showing them for the import would have changed.
+pub(super) const HIDDEN_LAYERS_LEFT_OUT: &str = "the original PDF layer visibility was kept and the art of hidden layers was left out";
+
+/// Warning: hidden layers opened without their art, as the file couldn't be read with them shown.
+pub(super) const HIDDEN_LAYERS_UNREAD: &str = "the art of hidden layers couldn't be read and was left out";
+
 /// Warning: no room was left for a copy of a clipping path on the art of each layer it cuts
 /// ([`Builder::pop_clip`]).
 pub(super) const LAYERS_CLIPPED_TOGETHER: &str = "the file cuts the art of several layers with too many clipping paths, or too long ones, \
@@ -1355,11 +1361,7 @@ fn reopen_with_groups_on(
         .filter(|p| Ocgs::read(p).list.is_empty());
     let mut notes = vec![];
     if hide && turned_on.is_none() {
-        let note = if visibility_changes {
-            "the original PDF layer visibility was kept and the art of hidden layers was left out"
-        } else {
-            "the art of hidden layers couldn't be read and was left out"
-        };
+        let note = if visibility_changes { HIDDEN_LAYERS_LEFT_OUT } else { HIDDEN_LAYERS_UNREAD };
         notes.push(note.to_string());
     }
     let all_on = turned_on.is_some();
@@ -1376,8 +1378,8 @@ fn interpreter_settings(sink: Arc<Mutex<Vec<String>>>, incomplete: Arc<AtomicBoo
     InterpreterSettings {
         warning_sink: Arc::new(move |w| {
             let msg = match w {
-                InterpreterWarning::UnsupportedFont => "a font could not be read; its text was skipped",
-                InterpreterWarning::ImageDecodeFailure => "an image could not be decoded and was skipped",
+                InterpreterWarning::UnsupportedFont => super::note_kind::FONT_SKIPPED,
+                InterpreterWarning::ImageDecodeFailure => super::note_kind::IMAGE_SKIPPED,
                 InterpreterWarning::ContentTruncated => {
                     incomplete.store(true, Ordering::Relaxed);
                     return;

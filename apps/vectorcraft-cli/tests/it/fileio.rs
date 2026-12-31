@@ -422,6 +422,11 @@ fn convert_and_run_write_ait_templates() {
     let (converted, exported) = (tmp("converted.ait"), tmp("exported.ait"));
     let r: Value = serde_json::from_str(&ok(&["convert", &pdf, &converted])).unwrap();
     assert_eq!((&r["format"], &r["path"]), (&Value::from("ait"), &Value::from(converted.as_str())), "{r}");
+    // Only an option that was given can come back in a warning.
+    let names_option = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap().contains("outlineText")));
+    assert!(!names_option(&r), "{r}");
+    let given: Value = serde_json::from_str(&ok(&["convert", &pdf, &tmp("outlined.ait"), "--outline-text"])).unwrap();
+    assert!(names_option(&given), "{given}");
     let r: Value = serde_json::from_str(ok(&["run", "--in", &pdf, "--export", &exported]).lines().nth(1).unwrap()).unwrap();
     assert_eq!(r["result"]["format"], "ait", "{r}");
     for ait in [&converted, &exported] {

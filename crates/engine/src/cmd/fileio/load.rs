@@ -23,6 +23,7 @@ use vectorcraft_import::load::{raster_image_from, raster_image_shared};
 use vectorcraft_import::psdsource::PsdSource;
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
 pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
+pub(crate) const PSD_LAYERS_UNREAD: &str = "the layers can't be read";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, GlyphNeeds};
@@ -4638,6 +4639,9 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                 notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
             }
             notes.extend(warnings);
+            if psdread::merged_cut_short(file)? {
+                notes.push(psdread::MERGED_CUT_SHORT.into());
+            }
             return Ok((doc, notes));
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
@@ -4646,7 +4650,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
         Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
         Err(e) => {
             reading.layers_unread.set(true);
-            notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+            notes.push(format!("{PSD_LAYERS_UNREAD} ({e}): the file opened as its merged image"));
         }
     }
     let mut img = psd_composite(file)?;
@@ -4655,13 +4659,14 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
 }
 
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
-        || note == PSD_KEEP_SPOTS
+    matches!(note, PSD_KEEP_SPOTS | PSD_MERGED_AFTER_SPOT_DAMAGE)
+        || note.starts_with(PSD_LAYERS_UNREAD)
         || note.starts_with(PSD_SPOTS_LEFT_OUT)
         || note.starts_with(PSD_CLIP_LEFT_OUT)
         || note == psdread::PSD_UNKNOWN_CHANNELS
         || note == psdread::MULTICHANNEL_NOTE
-        || vectorcraft_pdf::is_layer_order_note(note)
+        || vectorcraft_import::load::is_loss(note)
+        || vectorcraft_pdf::is_loss(note)
         || vectorcraft_eps::is_loss(note)
         || vectorcraft_doc::lost::is_note(note)
 }
@@ -4669,11 +4674,12 @@ fn is_loss(note: &str) -> bool {
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
 /// preview, partial-program and damaged-editing fallbacks must ask before overwriting the richer
 /// source they could not fully read. Every warning of a `.cdr` drawing or a `.cmx` file names
-/// content the import left out or changed. SVG import tells which of its warnings do.
+/// content the import left out or changed. SVG, CAD and metafile import tell which of their warnings do.
 pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
     is_loss(note)
         || match format {
             "cdr" | "cdt" | "cmx" => true,
+            "psd" | "psb" => super::psdlayers::is_loss(note),
             "eps" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE)
                     || note.starts_with("this file's PostScript couldn't be read")
@@ -4682,6 +4688,8 @@ pub(super) fn is_loss_of(format: &str, note: &str) -> bool {
             "svg" | "svgz" => {
                 matches!(note, EDITING_DAMAGED | EDITING_STALE) || note.starts_with(VARIABLE_DATA_UNREAD) || vectorcraft_svg::is_loss(note)
             }
+            "dxf" | "dwg" | "hpgl" => vectorcraft_cad::is_loss(note),
+            "emf" | "wmf" | "pict" => vectorcraft_metafile::is_loss(note),
             _ => false,
         }
 }
