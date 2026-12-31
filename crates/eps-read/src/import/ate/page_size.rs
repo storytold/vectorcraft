@@ -26,10 +26,9 @@ const EM_ROUNDING: (f64, f64) = (0.002, 1e-4);
 /// The leading of imported lines is rounded to thousandths of a point.
 const LEADING_ROUNDING: f64 = 0.001;
 
-/// Gives the type of `doc`, the pages of a file, the font size and the character scales that the text
-/// document of the file's editing data `decoded` sets it in, where the page draws the same letters in
-/// the same font as wide and as high. `units`: the sizes in points that a unit of these pages' user space
-/// has. Type that differs, or that stories of different sizes are drawn as, keeps the page's sizes.
+/// Recovers font sizes and character scales from the editing data when the letters, font, and drawn
+/// em match. `units` are the pages' user-space units in points. Ambiguous matches keep the page's sizes.
+/// Cancellation can leave some type changed. The caller checks for cancellation.
 pub fn recover_ai_page_sizes(doc: &mut Document, decoded: &[u8], units: &[f64]) {
     if holds_sized_type(doc)
         && let Some(texts) = Texts::read(decoded)
@@ -126,7 +125,16 @@ fn settings_of(text: &str, story: Option<&Story>) -> Vec<(Arc<str>, Settings)> {
             }
             all.push_str(&text);
             match run.first().and_then(|(_, i)| set.get(*i)) {
-                Some(setting) => runs.push((text.chars().count(), setting.clone())),
+                Some(setting) => {
+                    let count = text.chars().count();
+                    if let Some((length, previous)) = runs.last_mut()
+                        && *previous == *setting
+                    {
+                        *length += count;
+                    } else {
+                        runs.push((count, setting.clone()));
+                    }
+                }
                 None => known = false,
             }
         }
@@ -208,19 +216,24 @@ fn sizes_of(settings: &Settings, t: &TextObject, pieces: &[Piece<'_>], unit: f64
     Some(if fits { MatchedSizes::Fits(out) } else { MatchedSizes::Ambiguous })
 }
 
-/// The sizes of the runs of `t`, whose lines are `lines`, by the settings `stories` have for its letters,
-/// or for those of each of its lines when no story has them all: an import can join the lines of several
-/// stories in one object. A run keeps the page's sizes (`None`) when one of its lines isn't known or two
-/// of them differ. A run without letters takes the sizes of the run before it, or after it, when the page
-/// draws both in the same size.
+/// Recovers sizes from a whole story or, in its absence, from matching lines. A known line that
+/// disagrees with a whole-story match keeps the object at the page's sizes. Runs without letters can
+/// take sizes from a neighbor drawn at the same size.
 fn sizes_of_runs(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, lines: &[Vec<Piece<'_>>], units: &[f64]) -> Vec<Option<Sizes>> {
     let whole = lines.concat();
-    let parts = if stories.contains_key(&letters_of(&whole)) { std::slice::from_ref(&whole) } else { lines };
+    let has_whole = stories.contains_key(&letters_of(&whole));
+    let parts = if has_whole { std::slice::from_ref(&whole) } else { lines };
     // Of each run: whether it has letters, and the sizes of all of them so far.
     let mut runs: Vec<(bool, Option<Sizes>)> = vec![(false, None); t.runs.len()];
     for part in parts {
-        let settings = stories.get(&letters_of(part)).filter(|s| s.len() <= MAX_SETTINGS);
-        let sizes = settings.and_then(|settings| agreed_sizes(settings, t, part, units));
+        let sizes = part_sizes(stories, t, part, units);
+        if has_whole
+            && lines.len() > 1
+            && let Some(sizes) = &sizes
+            && !agrees_with_lines(stories, t, lines, units, sizes)
+        {
+            return vec![None; t.runs.len()];
+        }
         for (nth, (run, text)) in part.iter().enumerate() {
             if drawn_letters(text).is_empty() {
                 continue;
@@ -235,6 +248,27 @@ fn sizes_of_runs(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, lin
     take_from_neighbor(t.runs.iter().map(|r| &r.style).zip(&mut runs));
     take_from_neighbor(t.runs.iter().map(|r| &r.style).zip(&mut runs).rev());
     runs.into_iter().map(|(_, sizes)| sizes).collect()
+}
+
+/// Returns the agreed sizes for the letters of one part of the page text.
+fn part_sizes(stories: &HashMap<Arc<str>, Vec<Settings>>, t: &TextObject, part: &[Piece<'_>], units: &[f64]) -> Option<Vec<Option<Sizes>>> {
+    let settings = stories.get(&letters_of(part)).filter(|s| s.len() <= MAX_SETTINGS)?;
+    agreed_sizes(settings, t, part, units)
+}
+
+/// Checks a whole-story match against lines whose sizes are known.
+fn agrees_with_lines(
+    stories: &HashMap<Arc<str>, Vec<Settings>>,
+    t: &TextObject,
+    lines: &[Vec<Piece<'_>>],
+    units: &[f64],
+    mut whole: &[Option<Sizes>],
+) -> bool {
+    lines.iter().all(|line| {
+        let Some((expected, rest)) = whole.split_at_checked(line.len()) else { return false };
+        whole = rest;
+        part_sizes(stories, t, line, units).is_none_or(|sizes| same_sizes(expected, &sizes))
+    })
 }
 
 /// Gives each run without letters or sizes the sizes of the run just before it in `runs`, when both are
@@ -258,6 +292,15 @@ fn alike(a: &Sizes, b: &Sizes) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6)
 }
 
+/// Checks that the sizes agree wherever there are letters.
+fn same_sizes(a: &[Option<Sizes>], b: &[Option<Sizes>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (Some(a), Some(b)) => alike(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        })
+}
+
 /// Returns sizes when matching stories agree and their sizes fit the page's runs.
 fn agreed_sizes(settings: &[Settings], t: &TextObject, pieces: &[Piece<'_>], units: &[f64]) -> Option<Vec<Option<Sizes>>> {
     if settings.iter().any(Vec::is_empty) {
@@ -269,10 +312,7 @@ fn agreed_sizes(settings: &[Settings], t: &TextObject, pieces: &[Piece<'_>], uni
     let MatchedSizes::Fits(first) = found.next()? else { return None };
     let same = |other| {
         let MatchedSizes::Fits(other) = other else { return false };
-        first.iter().zip(&other).all(|pair| match pair {
-            (Some(a), Some(b)) => alike(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        })
+        same_sizes(&first, &other)
     };
     found.all(same).then_some(first)
 }

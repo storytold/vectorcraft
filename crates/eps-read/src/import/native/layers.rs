@@ -374,7 +374,8 @@ pub fn layered_ai_with_mismatch(
         warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
         warnings
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_units, page_frame, pdf_trim, srgb_but } = layers;
+    let units = if page_units.is_empty() { std::slice::from_ref(&unit) } else { &page_units };
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -391,7 +392,7 @@ pub fn layered_ai_with_mismatch(
     let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
-        recover_type_sizes(&mut visible, &mut text, &data, &page_widths, unit);
+        recover_type_sizes(&mut visible, &mut text, &data, &page_widths, units);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
         if board_scale(&boards, &visible, unit).is_some() {
             visible.opened_artboard = active_page(active, &visible);
@@ -413,7 +414,7 @@ pub fn layered_ai_with_mismatch(
     let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
         #[cfg(test)]
         PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
-        recover_type_sizes(&mut visible, text, &data, &page_widths, unit);
+        recover_type_sizes(&mut visible, text, &data, &page_widths, units);
         // The editing data's layers and locks, read again only here (and only when its layers could be
         // read): the layers read below are spent on the editable document, which most files open as. The
         // pages are still in a row, where none lies over another: the artboards may overlap.
@@ -589,14 +590,12 @@ pub fn layered_ai_with_mismatch(
     }
 }
 
-/// Gives the type of `visible`, the PDF part, the font sizes and character scales of the text document of
-/// its editing data `data`, read as `text` with `page_widths` ([`Texts::recover_page_sizes`]). `unit` as in
-/// [`layered_ai`].
-fn recover_type_sizes(visible: &mut Document, text: &mut ReadText, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths, unit: f64) {
+/// Recovers font sizes and character scales from the editing data using the PDF part's page units.
+fn recover_type_sizes(visible: &mut Document, text: &mut ReadText, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths, units: &[f64]) {
     if crate::holds_sized_type(visible)
         && let Some(texts) = text.texts(data, page_widths)
     {
-        texts.recover_page_sizes(visible, &[unit]);
+        texts.recover_page_sizes(visible, units);
     }
 }
 
@@ -794,6 +793,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 alone: None,
                 text: Box::default(),
                 page_widths,
+                page_units: Vec::new(),
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
                 srgb_but: None,
@@ -807,6 +807,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             alone: None,
             text: Box::default(),
             page_widths,
+            page_units: Vec::new(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -822,6 +823,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 alone: None,
                 text: Box::default(),
                 page_widths,
+                page_units: Vec::new(),
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
                 srgb_but: None,
@@ -845,6 +847,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             alone,
             text,
             page_widths,
+            page_units: Vec::new(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -858,6 +861,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             alone: None,
             text,
             page_widths,
+            page_units: Vec::new(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -868,6 +872,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             alone: None,
             text,
             page_widths,
+            page_units: Vec::new(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -899,6 +904,8 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
+    /// The units of the PDF part's pages ([`Self::with_page_units`]), empty when they aren't known.
+    page_units: Vec<f64>,
     /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
     srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
 }
@@ -938,6 +945,7 @@ impl AiLayers {
             alone: None,
             text: Box::default(),
             page_widths: Default::default(),
+            page_units: Vec::new(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -1002,6 +1010,12 @@ impl AiLayers {
             structure.page_widths = page_widths.clone();
         }
         Self { page_widths, text: Box::default(), ..self }
+    }
+
+    /// Sets the user-space units in points for text size recovery from the PDF pages.
+    pub fn with_page_units(mut self, page_units: Vec<f64>) -> Self {
+        self.page_units = page_units;
+        self
     }
 }
 

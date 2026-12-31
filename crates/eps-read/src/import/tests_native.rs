@@ -18354,6 +18354,20 @@ fn type_of_the_pdf_part_takes_the_size_of_the_text_document() {
     }
 }
 
+#[test]
+fn type_of_the_pdf_part_can_take_a_later_pages_unit() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = two_pages(None);
+    draw_type(&mut page, &[("Tall", 100.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("point type") };
+    t.xf = craft_geom::Affine::translate((120.0, 0.0)) * t.xf;
+    let layers = crate::AiLayers::decoded(Ok(native_with_text("", &doc).into_bytes())).with_page_units(vec![1.0, 2.0]);
+    let (d, _, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read);
+    assert_eq!(set_in(&d), [("Tall".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
 /// `page` with the sizes that the text document `doc` gives its type, its units `unit` points large.
 fn resized(mut page: Document, doc: &str, unit: f64) -> Vec<(String, f64, f64, f64, Option<f64>)> {
     crate::recover_ai_page_sizes(&mut page, native_with_text("", doc).as_bytes(), &[1.0, unit]);
@@ -18370,6 +18384,27 @@ fn lines_stay_where_they_are_when_their_type_takes_another_size() {
         draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, drawn)]);
         assert_eq!(resized(page, &doc, 1.0), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, leading)], "{drawn:?}");
     }
+}
+
+#[test]
+fn one_frame_area_type_recovers_sizes_and_keeps_its_lines() {
+    let story = story("One\\rTwo\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let doc = document_of(&[area_frame(0.0, 0.0, 250.0, 250.0)], &[story]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("area type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 250.0, 250.0)) };
+    let baselines = |page: &Document| {
+        let texts = text_of(&page.layers[0]);
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), texts[0]).lines.iter().map(|line| (line.x0, line.baseline)).collect::<Vec<_>>()
+    };
+    let before = baselines(&page);
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", &doc).as_bytes(), &[1.0]);
+    assert_eq!(set_in(&page), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, Some(60.0))]);
+    let after = baselines(&page);
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before.iter().zip(&after).all(|((ax, ay), (bx, by))| (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01), "{before:?}, {after:?}");
 }
 
 /// A line that the page keeps apart from the rest of its story takes the story's size, runs that differ
@@ -18418,6 +18453,47 @@ fn joined_lines_take_the_sizes_of_their_own_stories() {
     assert_eq!(joined(&two), [sized("Top\n", 40.0, 100.0, 125.0), sized("Else", 25.0, 160.0, 200.0)]);
     for kept in ["Top\nElse", "Top\nNone", "None\nTop"] {
         assert_eq!(joined(&[(kept, 50.0, 80.0, Some(60.0))]), [sized(kept, 50.0, 80.0, 100.0)]);
+    }
+}
+
+#[test]
+fn a_whole_story_match_yields_to_disagreeing_lines() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("Top\nLow", 50.0, 80.0, Some(60.0))]);
+    let whole = ("TopLow", wide);
+    let with_lines = type_document(&[whole, ("Top", tall), ("Low", tall)]);
+    assert_eq!(resized(page.clone(), &with_lines, 1.0), set_in(&page));
+
+    let with_one_line = type_document(&[whole, ("Top", wide)]);
+    assert_eq!(resized(page, &with_one_line, 1.0), [("Top\nLow".to_string(), 25.0, 160.0, 200.0, Some(60.0))]);
+}
+
+#[test]
+fn equal_settings_with_different_run_breaks_count_once() {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let count = letters.len();
+    let stories: Vec<_> = (1..count).map(|at| story_with_runs(letters, &[0], "/0 0", &[(at, tall), (count - at, tall)])).collect();
+    let doc = document_of(&[point_frame(20.0, 50.0)], &stories);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[(letters, 50.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 1.0), [(letters.to_string(), 40.0, 100.0, 125.0, None)]);
+}
+
+#[test]
+fn vertical_and_stretched_stories_keep_page_sizes() {
+    let story = story("Tall", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let point = point_frame(20.0, 50.0);
+    let vertical = point.replacen("/2 << /2 [", "/2 << /1 2 /2 [", 1);
+    let (sx, sy) = (1.00002, 0.99998);
+    let stretched = point.replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {sx} 0 0 {sy} "), 1);
+    for (frame, width, height) in [(vertical, 40.0, 50.0), (stretched, 40.0 * sx, 50.0 * sy)] {
+        let doc = document_of(&[frame], std::slice::from_ref(&story));
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", height, width / height * 100.0, None)]);
+        assert_eq!(resized(page.clone(), &doc, 1.0), set_in(&page));
     }
 }
 

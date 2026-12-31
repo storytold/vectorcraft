@@ -194,9 +194,32 @@ fn a_picked_ai_page_keeps_the_font_size_and_the_character_scales() {
     s.execute("file.place", &json!({"name": "type.ai", "dataBase64": vectorcraft_format::base64_encode(&bytes), "link": false})).unwrap();
     assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
 
-    // Without the editing data, the page's sizes are all there is.
-    open(&mut s, "type.ai", &bytes, json!({"pages": "1", "editingData": false})).unwrap();
-    assert!(shown_sizes(&s.doc().unwrap().doc).contains(&sizes("Both", [50.0, 100.0, 100.0])));
+    // Recovery requires both layers and editing data.
+    for options in [json!({"pages": "1", "editingData": false}), json!({"pages": "1", "layers": false})] {
+        open(&mut s, "type.ai", &bytes, options).unwrap();
+        assert!(shown_sizes(&s.doc().unwrap().doc).contains(&sizes("Both", [50.0, 100.0, 100.0])));
+    }
+}
+
+#[test]
+fn embedding_a_linked_ai_page_recovers_the_sizes_of_an_embedded_placement() {
+    let dir = vectorcraft_testkit::TempDir::new("embed-ai-type-size");
+    let path = dir.join("type.ai");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"path": path, "page": 1, "link": false})).unwrap();
+    let expected = shown_sizes(&s.doc().unwrap().doc);
+    assert_eq!(expected, [("Tall".to_string(), [40.0, 100.0, 125.0])]);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": path, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    let embedded = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+    assert_eq!(embedded["embedded"], placed["ids"], "{embedded}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
 }
 
 /// The lines of type at 125% Vertical Scale are where the whole file has them when one page of it is

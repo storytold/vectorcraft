@@ -476,12 +476,12 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
 /// editor's own copy of its art sets it in ([`vectorcraft_eps::recover_ai_page_sizes`]), when `opts` read
 /// layers and the editing data. → the copy, decoded, when `doc` holds type and the copy can be read.
 pub(crate) fn recover_type_sizes(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions, doc: &mut Document) -> Result<Option<Vec<u8>>> {
+    let pages = opts.pages.as_deref().map(|range| parse_range(range, opened.page_count())).transpose().map_err(|e| err(format!("pages: {e}")))?;
     if !opts.layers || !opts.editing_data || !vectorcraft_eps::holds_sized_type(doc) {
         return Ok(None);
     }
     let data = vectorcraft_eps::AiLayers::read_data(opened).and_then(std::result::Result::ok);
     if let Some(data) = &data {
-        let pages = opts.pages.as_deref().and_then(|range| parse_range(range, opened.page_count()).ok());
         vectorcraft_eps::recover_ai_page_sizes(doc, data, &opened.user_units(pages.as_deref()));
     }
     vectorcraft_doc::cancel::check()?;
@@ -2333,8 +2333,10 @@ fn loaded(
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
-                                        let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
+                                        let pdf = opened.as_ref().ok();
+                                        let sizes = pdf.map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
                                         layers
+                                            .with_page_units(pdf.map_or_else(Vec::new, |o| o.user_units(None)))
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)

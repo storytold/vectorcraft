@@ -388,8 +388,8 @@ impl Opened {
         self.pdf.pages().len()
     }
 
-    /// The different sizes in points that a unit of the user space of `pages` (0-based, `None` for every
-    /// page) has, smallest first.
+    /// Returns the distinct user-space units in points, smallest first. Page indices are zero-based.
+    /// `None` selects all pages. Indices past the last page are ignored.
     pub fn user_units(&self, pages: Option<&[usize]>) -> Vec<f64> {
         let all_pages = self.pdf.pages();
         let mut units: Vec<f64> = match pages {
