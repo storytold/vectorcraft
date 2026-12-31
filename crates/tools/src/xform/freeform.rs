@@ -123,12 +123,12 @@ impl Annotator {
         self.freeform.line_between(a, b)
     }
 
-    /// The line index and points after connecting `to` at `from` on `line` (the engine's
-    /// `connect_on`), or `None` when the connection is not valid.
-    fn line_joining(&self, from: usize, to: usize, line: Option<usize>) -> Option<(usize, Vec<usize>)> {
+    /// The line index, active line and full topology after connecting `to` at `from` on `line`
+    /// (the engine's `connect_on`), or `None` when the connection is not valid.
+    fn line_joining(&self, from: usize, to: usize, line: Option<usize>) -> Option<(usize, Vec<usize>, (usize, Vec<Vec<usize>>))> {
         let mut f = self.freeform.clone();
         let next = f.connect_on(from, to, line)?;
-        Some((next, f.lines[next].clone()))
+        Some((next, f.lines[next].clone(), (f.points.len(), f.lines)))
     }
 
     /// The line index and points after adding a point joined at `from` on `line`.
@@ -353,6 +353,9 @@ struct Join {
     /// The points of the line that continues after the release, checked against the gradient on
     /// the next event.
     active: Option<Vec<usize>>,
+    /// The point count and all lines after this connection, recorded before outside edits can
+    /// renumber the points and make a different line look like `active`.
+    topology: Option<(usize, Vec<Vec<usize>>)>,
     /// A line already joins the two points directly: the release only selects and continues from
     /// it, without `connectPoints`.
     direct: bool,
@@ -594,14 +597,17 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, lines: &Lines, p: Point) ->
                     Some(l) => (None, l),
                     None => a.connect_target(from, lines.line),
                 };
-                let active = match direct {
-                    Some(l) => a.freeform.lines.get(l).cloned(),
-                    None => a.line_joining(from, i, line).map(|(l, points)| {
-                        debug_assert_eq!(l, next);
-                        points
-                    }),
+                let (active, topology) = match direct {
+                    Some(l) => (a.freeform.lines.get(l).cloned(), Some((a.freeform.points.len(), a.freeform.lines.clone()))),
+                    None => match a.line_joining(from, i, line) {
+                        Some((l, points, topology)) => {
+                            debug_assert_eq!(l, next);
+                            (Some(points), Some(topology))
+                        }
+                        None => (None, None),
+                    },
                 };
-                (Some(Join { from, to: i, line, next, active, direct: direct.is_some() }), None, None)
+                (Some(Join { from, to: i, line, next, active, topology, direct: direct.is_some() }), None, None)
             } else {
                 // Continuing an open line keeps its active line; otherwise the line at the clicked
                 // point (when it lies on one) is the one a new line extends.
@@ -743,8 +749,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                 if !lines.open {
                     return vec![];
                 }
-                let topology = j.direct.then(|| (g.points.len(), g.lines.clone()));
-                lines.restart(g.owner, Some(j.next), j.active.clone(), topology);
+                lines.restart(g.owner, Some(j.next), j.active.clone(), j.topology.clone());
                 if j.direct {
                     return select_focused(cx, &g, j.to).into_iter().collect();
                 }

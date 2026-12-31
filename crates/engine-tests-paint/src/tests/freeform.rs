@@ -1501,6 +1501,44 @@ fn an_outside_point_delete_clears_an_active_line_when_the_topology_changes() {
     assert_eq!(points(&s, id).lines, vec![vec![0, 1, new], vec![1, 2]], "the click extends the remapped [0, 1] line");
 }
 
+/// A committed point-to-point join records the resulting full topology before an outside delete
+/// can renumber a different line to the same active index and points.
+#[test]
+fn a_committed_join_clears_its_active_line_after_an_outside_point_delete() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let add = |s: &mut Session, at: [f64; 2]| -> usize { run(s, "paint.freeform.addPoint", json!({"at": at}))["index"].as_u64().unwrap() as usize };
+    add(&mut s, [140.0, 160.0]);
+    add(&mut s, [160.0, 160.0]);
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 5]}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [1, 2]}));
+    run(&mut s, "paint.freeform.addLine", json!({"points": [2, 3, 4]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 2}));
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let click = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let (point2, point3) = (points(&s, id).points[2].at, points(&s, id).points[3].at);
+    click(&mut s, point2);
+    click(&mut s, point3);
+    assert_eq!(points(&s, id).lines, vec![vec![0, 5], vec![1, 2, 3], vec![2, 3, 4]]);
+    assert!(s.in_interaction(), "the join waits through the double-click window");
+    s.tool_tick(0.1, v).unwrap(); // The first host tick may include time from before release.
+    s.tool_tick(0.3, v).unwrap();
+    assert!(!s.in_interaction(), "the join is committed after the double-click window");
+
+    run(&mut s, "paint.freeform.deletePoint", json!({"index": 0}));
+    assert_eq!(points(&s, id).lines, vec![vec![0, 1, 2], vec![1, 2, 3]]);
+    assert_eq!(s.selected_freeform_point(), Some(2));
+    let at = Point::new(155.0, 140.0);
+    click(&mut s, at);
+    let new = points(&s, id).points.len() - 1;
+    assert_eq!(points(&s, id).lines, vec![vec![0, 1, 2, new], vec![1, 2, 3]], "the click extends the remapped [0, 1, 2] line");
+}
+
 /// A point double-click cancels the join from its first release and closes the open line without
 /// adding an undo step.
 #[test]
