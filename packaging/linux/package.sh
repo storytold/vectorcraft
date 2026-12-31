@@ -356,5 +356,10 @@ if [[ -z "${CROSS_TARGET:-}" ]]; then
 elif [[ -n "${EMULATOR:-}" ]]; then
   "$EMULATOR" "$STAGE/usr/bin/vectorcraft-cli" --version
 fi
+# Start the app with saved settings. A nightly build has no control channel to open the document over.
+if [[ -z "${CROSS_TARGET:-}" && "$IS_NIGHTLY" = 0 ]]; then
+  python3 "$ROOT/packaging/start-check.py" "$STAGE/usr/bin/vectorcraft"
+  if has appimage; then python3 "$ROOT/packaging/start-check.py" "$APPDIR/AppRun"; fi
+fi
 echo "==> done"
 ls -lh "$DIST"

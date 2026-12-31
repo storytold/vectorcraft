@@ -101,6 +101,33 @@ of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundl
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 
+### Start check
+
+At its end, a packaging script runs `packaging/start-check.py` on the app it packaged, when the
+machine can run that architecture. The app starts in a settings folder of its own that holds
+`packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and without
+`VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
+answered for 10 more seconds, and quits it. The packaging fails when the app ends before that, does
+not read the settings, does not answer or quits with an error; the message names the moment and the
+exit code and shows the end of the app's output. Signing secrets are not passed to the app.
+
+- Windows: the check starts `vectorcraft.exe` from the folder in the portable zip. It needs `python`.
+  Without it the check is skipped, and on GitHub Actions the packaging fails. A start that a graphics
+  adapter fails counts as ended, because the app then starts again as another process.
+- macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
+- Linux: the check starts the program of the deb, rpm and tar.gz, and the AppImage's `AppRun`, on an
+  Xvfb display with software rendering. Without Xvfb, `libXcursor.so.1` or `libxkbcommon-x11.so.0`
+  the check is skipped with a warning.
+
+A nightly build has no control channel, so the check does not run for it. The daily dry run of
+`release.yml` runs it for Windows and Linux on the same branch.
+
+After a stable release, save its settings for the next one with its program and commit the file:
+
+```sh
+python3 packaging/start-check.py <program> --save-settings packaging/start-check-config.toml
+```
+
 ### Build stages
 
 By default a packaging script compiles, links and packages in one run. With `--stage <name>`
