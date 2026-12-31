@@ -564,7 +564,6 @@ fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.key_object_box().is_none() {
         return;
     }
-    crate::custom_toolbars::icons::register_for(["object.transformEach"]);
     let on = app.session.prefs.transform_key_object_each;
     group(ui, rank::GROUP, |ui| {
         IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);

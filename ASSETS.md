@@ -1526,7 +1526,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-trace-preset-save.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Image Trace Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-trace-preview.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Image Trace Preview (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-tracing-presets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Tracing Presets…, on a custom toolbar |
-| `assets/icons/dc-transform-each.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Transform › Transform Each…, on a custom toolbar |
+| `assets/icons/dc-transform-each.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Transform Each in the Control bar, and Object › Transform › Transform Each… on a custom toolbar |
 | `assets/icons/dc-transform-each-key-object.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Transform Each with Key Object from the Command Palette, on a custom toolbar |
 | `assets/icons/dc-transform-panel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-transform-tool-labels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a box scaled by an arrow beside a readout | MIT OR Apache-2.0 | View › Smart Guides › Transform Tools, in the Smart Guides menu and on a custom toolbar |

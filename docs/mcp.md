@@ -10083,7 +10083,7 @@ It returns `{key}`, the key object's id or null, with `guide`, the key guide's i
 `document.inspect` (the `inspect_document` tool) reports the key object as `key`, null without one, and the key guide as `keyGuide`.
 
 `object.transformEachByKey {on?}` turns the Control bar's Transform Each switch on or off (without `on`, the other way) and returns `{on}`.
-An `on` value that is not true or false is an error. The switch is off by default, is saved with the preferences, and records no undo step. Plug-ins cannot call the command.
+An `on` value that is not true or false is an error. The switch is off by default, is saved with the preferences as `transformKeyObjectEach`, and records no undo step. `prefs.set` sets it too, and `prefs.reset` of General or of every category turns it off. Plug-ins cannot call the command.
 The Control bar's Object Options group shows the switch when the selection has at least two whole objects at the outermost selected level, no selected anchor points or ruler guides, and a key object with bounds at that level.
 While the switch is on, the Selection tool draws its bounding box and handles around the key object, and the Rotate, Scale, Shear and Reflect tools start from the key object's box, with its center as the default reference point.
 A reference point set in one of these tools with a click or a drag takes the place of that center, so a later drag with the tool transforms the key object about it. With the `reflectDragDrawsAxis` preference on, a Reflect drag reflects the key object across the line it draws instead. Each other object still transforms about its own center.

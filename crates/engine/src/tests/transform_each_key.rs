@@ -61,6 +61,23 @@ fn the_switch_is_off_at_first_and_saved_with_the_preferences() {
     assert!(!s.prefs.transform_key_object_each, "a refused value changes nothing");
 }
 
+/// The switch is the preference `transformKeyObjectEach`: `prefs.set` turns it on, `prefs.list` names the Control bar as
+/// its place, and a reset of General turns it off.
+#[test]
+fn the_switch_is_a_preference_that_a_reset_turns_off() {
+    const KEY: &str = "transformKeyObjectEach";
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": KEY, "value": true})).unwrap();
+    assert!(s.prefs.transform_key_object_each);
+    let list = s.execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|row| row["key"] == KEY).expect("listed");
+    assert_eq!((&row["value"], &row["control"]), (&json!(true), &json!("Control bar with a key object: Transform Each")));
+    s.execute("prefs.reset", &json!({"category": "Type"})).unwrap();
+    assert!(s.prefs.transform_key_object_each, "a reset of another category keeps it");
+    s.execute("prefs.reset", &json!({"category": "General"})).unwrap();
+    assert!(!s.prefs.transform_key_object_each);
+}
+
 /// A live command refuses an explicit null for `keyObjectEach`, and a saved step reads it as the key left out.
 #[test]
 fn a_null_mode_is_refused_live_and_left_out_in_a_saved_step() {

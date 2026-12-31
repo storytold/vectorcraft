@@ -36,7 +36,6 @@ fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<S
 
 /// Application preferences (Edit → Preferences). Fields exposed through `prefs.get` and
 /// `prefs.set {key, value}` use camelCase keys validated against [`cmd::prefscmds::PREF_SPECS`].
-/// Tool settings such as `transform_key_object_each` have their own commands.
 /// Deserializing `Prefs` fails on a single value of the wrong type: [`Prefs::from_saved`] reads saved
 /// preferences.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -133,8 +132,7 @@ pub struct Prefs {
     pub use_preview_bounds: bool,
     /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
     /// key object set, a drag of the bounding box or with a transform tool transforms each selected
-    /// object about its own center. A tool setting, not a Preferences dialog field: it has no
-    /// [`cmd::prefscmds::PREF_SPECS`] row and resetting the preferences keeps it.
+    /// object about its own center. The switch is its control: the Preferences window has no row for it.
     pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,

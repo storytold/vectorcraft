@@ -2103,7 +2103,6 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-trace-preset-save", include_bytes!("../../../../assets/icons/dc-trace-preset-save.svg")),
     ("dc-trace-preview", include_bytes!("../../../../assets/icons/dc-trace-preview.svg")),
     ("dc-tracing-presets", include_bytes!("../../../../assets/icons/dc-tracing-presets.svg")),
-    ("dc-transform-each", include_bytes!("../../../../assets/icons/dc-transform-each.svg")),
     ("dc-transform-each-key-object", include_bytes!("../../../../assets/icons/dc-transform-each-key-object.svg")),
     ("dc-transparency-grid", include_bytes!("../../../../assets/icons/dc-transparency-grid.svg")),
     ("dc-trim-marks", include_bytes!("../../../../assets/icons/dc-trim-marks.svg")),
