@@ -951,6 +951,12 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Art that replaces an object in an envelope
+
+An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.
+
+`kept-box` reads the commands of `crates/engine`. It reports `s.edit(…)`, `s.edit_keeping_template_sources(…)` and `s.edit_with_placed_backdrops(…)` in a function whose name has the word `expand`, `outline`, `outlines`, `rasterize` or `flatten`, when neither the function nor a function of the same file that the edit calls uses `keep_envelope_sources`, `keep_envelope_sources_each` or `keep_envelope_source`. The rule does not check which objects are given, and it does not find a command with another kind of name. When the edit leaves the bounds of the object as they are, or a function in another file keeps the box, write `// test-lint: allow kept-box <reason>` on the line above.
+
 ### Messages with a count
 
 `spliced-plural` reads the code of `crates` that ships. It reports an `if` or a `match` that gives the singular or the plural of a word, such as `if n == 1 { "" } else { "s" }` or `if n == 1 { "was" } else { "were" }`, when the value goes into the text of a `format!`, `format_args!`, `write!` or `writeln!`. The catalogs translate a message as a whole, and the list for translators shows the texts in the source. Write two whole sentences, both with the count:

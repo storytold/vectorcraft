@@ -9,7 +9,9 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Effect, ImageObject, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TRACE_NAME, TextKind, TextObject,
+};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
@@ -1722,18 +1724,108 @@ fn replacing_an_object_by_its_art_keeps_the_box_of_its_envelope() {
         ("type with a painted frame", envelope_around(102, framed), 103, "type.createOutlines", json!({})),
         ("envelope", envelope_around(102, inner), 103, "object.envelope.expand", json!({})),
         ("painted group", envelope_around(102, painted), 105, "symbol.breakLink", json!({})),
-        ("blend", envelope_around(102, around), 103, "object.blend.expand", json!({})),
+        ("blend", envelope_around(102, around.clone()), 103, "object.blend.expand", json!({})),
+        ("blend that Expand makes its steps of", envelope_around(102, around), 103, "object.expand", json!({})),
     ];
     for (what, envelope, selected, command, params) in cases {
-        let before = envelope_source(&envelope).unwrap().bounds;
-        let mut s = holding(vec![envelope], &[selected]);
-        run(&mut s, command, params);
-        let made = node(&s, NodeId(102));
-        let NodeKind::Envelope { options, .. } = &made.kind else { panic!("{what}: the envelope stays") };
-        assert_ne!(options.bounds_shift, [0.0; 4], "{what}: the art has other bounds than the object");
-        let after = envelope_source(&made).unwrap().bounds;
-        let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
-        assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{what}: {before:?} became {after:?}");
+        command_keeps_box(what, envelope, selected, command, params);
+    }
+}
+
+/// `command` on object `selected`, which `envelope` 102 is or holds, puts art with other bounds in the envelope,
+/// which maps from the same box as before.
+fn command_keeps_box(what: &str, envelope: Node, selected: u64, command: &str, params: Value) {
+    let before = envelope_source(&envelope).unwrap().bounds;
+    let mut s = holding(vec![envelope], &[selected]);
+    run(&mut s, command, params);
+    let made = node(&s, NodeId(102));
+    let NodeKind::Envelope { options, .. } = &made.kind else { panic!("{what}: the envelope stays") };
+    assert_ne!(options.bounds_shift, [0.0; 4], "{what}: the art has other bounds than the object");
+    let after = envelope_source(&made).unwrap().bounds;
+    let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+    assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{what}: {before:?} became {after:?}");
+}
+
+/// The one object that `command` makes of `nodes` or changes them to.
+fn made_by(nodes: Vec<Node>, command: &str, params: Value) -> Node {
+    let selected: Vec<u64> = nodes.iter().map(|n| n.id.0).collect();
+    let mut s = holding(nodes, &selected);
+    run(&mut s, command, params);
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let [id] = objects[..] else { panic!("{command}: {objects:?}") };
+    node(&s, id)
+}
+
+/// The commands that expand one kind of object, whose art covers less or more than the object, keep the box of the
+/// envelope around it.
+#[test]
+fn expanding_an_object_of_its_own_kind_keeps_the_box_of_its_envelope() {
+    let line = || {
+        let slope = PathData::single(SubPath::polyline(&[Point::new(90.0, 20.0), Point::new(150.0, 60.0)], false));
+        Node::path(NodeId(103), slope, red_stroke())
+    };
+    let small = |id, r| Node::path(NodeId(id), shapes::rectangle(r), blue());
+
+    // The one dash is at the start of the line.
+    let dashed = made_by(vec![line()], "stroke.set", json!({"dash": [30, 60]}));
+    let brushed = made_by(vec![line()], "brush.apply", json!({"name": "Charcoal"}));
+    let squares = || vec![Node::clone(&square(103, 110.0, 20.0)), Node::clone(&square(104, 90.0, 20.0))];
+    let cut = made_by(squares(), "object.compoundShape.make", json!({"mode": "subtract"}));
+    let mut unpainted = Node::clone(&square(104, 130.0, 40.0));
+    unpainted.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let painted = made_by(vec![Node::clone(&square(103, 90.0, 20.0)), unpainted], "livePaint.make", json!({}));
+
+    let image = ImageObject {
+        key: "synthetic".into(),
+        width: 60,
+        height: 60,
+        xf: Affine::translate((90.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut source = Node::new(NodeId(104), NodeKind::Image(Box::new(image)));
+    source.visible = false;
+    let mut traced = Node::group(NodeId(103), vec![Arc::new(source), square(105, 100.0, 30.0)]);
+    traced.name = Some(TRACE_NAME.into());
+    traced.extras_mut().trace = Some(Box::new(json!({"view": "sourceImage"})));
+
+    // Each instance of the set counts as a square around its center that is larger than the shape.
+    let shapes = vec![small(103, Rect::new(90.0, 20.0, 100.0, 28.0)), small(104, Rect::new(90.0, 20.0, 150.0, 80.0))];
+    let filled = made_by(shapes, "object.repeater.make", json!({"boundary": 104}));
+    let repeater = made_by(vec![filled], "object.repeater.options", json!({"clipped": false}));
+
+    let mut solid = Node::clone(&square(103, 90.0, 20.0));
+    solid.appearance.effects.push(effect("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 60.0, "rotationZ": 0.0})));
+
+    for (what, object, command) in [
+        ("object with a 3D effect", solid, "effect.expandAsWireframes"),
+        ("dashed line", dashed, "addon.pathtools.expandDashes"),
+        ("brushed line", brushed, "object.expandBrush"),
+        ("compound shape", cut, "object.compoundShape.expand"),
+        ("Live Paint group", painted, "livePaint.expand"),
+        ("trace that shows its source image", traced, "imageTrace.expand"),
+        ("Repeater", repeater, "object.repeater.toSymbolSet"),
+    ] {
+        let id = object.id.0;
+        command_keeps_box(what, envelope_around(102, object), id, command, json!({}));
+    }
+}
+
+/// Flatten Transparency outlines the type in an envelope, which is selected itself or holds the selected type. The
+/// envelope keeps its box when it gets the outlines, and when it gets the copies of a Repeat before that.
+#[test]
+fn flattening_type_in_an_envelope_keeps_the_box_of_the_envelope() {
+    let [(_, framed), _] = type_with_more_than_letters(103);
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 40.0, ..CharStyle::default() };
+    let letters = Node::new(NodeId(103), NodeKind::Text(Box::new(TextObject::point(Point::new(60.0, 100.0), "HE", style))));
+    let repeated = envelope_around(102, made_by(vec![letters], "object.repeat.grid", json!({"rows": 1, "cols": 2, "hSpacing": 20})));
+    for (what, envelope, selected) in [
+        ("type with a painted frame", envelope_around(102, framed), 102),
+        ("Repeat of type", repeated.clone(), 102),
+        ("type in a Repeat", repeated, 103),
+    ] {
+        command_keeps_box(what, envelope, selected, "object.flattenTransparency", json!({"ids": [selected], "textToOutlines": true}));
     }
 }
 

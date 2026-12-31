@@ -32152,7 +32152,8 @@ A command that replaces an object in an envelope by its art keeps the box that t
 place and size that the object had: `symbol.breakLink`, `symbol.delete` when it expands the instances, `links.embed` for placed
 documents (also those in the art of a symbol, graph design, pattern or opacity mask), `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
 `object.mesh.expand`, `object.expand`, `effect.expandAppearance`, `object.path.outlineStroke`, `type.createOutlines`,
-`object.rasterize` and `object.flattenTransparency`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
+`object.rasterize`, `object.flattenTransparency`, `object.expandBrush`, `object.compoundShape.expand`, `livePaint.expand`,
+`imageTrace.expand`, `addon.pathtools.expandDashes` and `effect.expandAsWireframes`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
 and `object.envelope.info` reports it: `[top, bottom, left, right]`, how far the box, which the margins
 then grow, reaches past the content's geometric bounds, along the envelope's own axes. A side past them has points, and a
 side inside them has a negative share of their height or width, as margins have, or points for point-sized bounds.

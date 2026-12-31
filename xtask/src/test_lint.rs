@@ -368,6 +368,9 @@
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
 //!
+//! `kept-box` also reads code that ships: a command that puts art in the place of an object and does not
+//! keep the box of the envelopes around it ([`kept_box`]).
+//!
 //! `untargeted-field` also reads code that ships: a number field that shows a value of the selection and
 //! keeps a value typed for one object when another is selected ([`untargeted_field`]).
 //!
@@ -502,6 +505,7 @@ mod inexact_turn;
 mod inverted_rect;
 mod joined_values;
 mod joined_warning;
+mod kept_box;
 mod kept_renderer;
 mod last_by_name;
 mod link_on_ui;
@@ -732,6 +736,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedEdit,
     DroppedNotes,
+    KeptBox,
     JoinedWarning,
     ForeignHref,
     SplicedPlural,
@@ -869,6 +874,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedEdit,
         Rule::DroppedNotes,
+        Rule::KeptBox,
         Rule::JoinedWarning,
         Rule::ForeignHref,
         Rule::SplicedPlural,
@@ -1006,6 +1012,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::KeptBox => "kept-box",
             Rule::JoinedWarning => "joined-warning",
             Rule::ForeignHref => "foreign-href",
             Rule::SplicedPlural => "spliced-plural",
@@ -1318,6 +1325,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::KeptBox => {
+                "run the edit in `Document::keep_envelope_sources` with the objects that it replaces, as in `s.edit(label, |d, sel| d.keep_envelope_sources(&ids, |d| replace(d, sel)))`. If the edit leaves the bounds of the objects as they are, or a function in another file keeps the box, say so in an allow comment"
+            }
             Rule::JoinedWarning => {
                 "set `warningDetails` to the list whose texts `warning` joins, or return the list itself: the interface translates each entry, and no catalog has the joined text. If the texts are parts of one sentence, say so in an allow comment"
             }
@@ -1488,9 +1498,9 @@ fn route_gate_changed(
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `clip-by-place`, `settled-copies`, `nested-mask`, `unsettled-look`,
 /// `unsettled-members`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `data-link`,
-/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `joined-warning`, `foreign-href`,
-/// `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and `lost-symbol-size`, and of
-/// `cleared-cache` when the function starts to make textures, which read the code that ships too, of
+/// `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`, `kept-box`, `joined-warning`,
+/// `foreign-href`, `spliced-plural`, `english-label`, `link-on-ui`, `unmarked-clip-paint` and
+/// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
@@ -1529,6 +1539,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedEdit
             | Rule::DroppedNotes
+            | Rule::KeptBox
             | Rule::JoinedWarning
             | Rule::ForeignHref
             | Rule::SplicedPlural
@@ -4334,6 +4345,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(data_link::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(kept_box::hits(&file, inherited_cfgs));
     hits.extend(joined_warning::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(spliced_plural::hits(&file, inherited_cfgs));

@@ -669,27 +669,31 @@ pub(super) fn lp_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
     check_named_editable(s, p, &targets, "livePaint.expand")?;
     s.edit_keeping_template_sources("Expand Live Paint", &targets, |d, sel| {
-        for g in &targets {
-            let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            // The default name goes; one the group was given stays.
-            if n.name.as_deref().is_some_and(|name| name.starts_with(b::LIVE_PAINT_PREFIX)) {
-                n.name = None;
+        // The box of the group holds its paths, also the faces and edges without paint.
+        d.keep_envelope_sources(&targets, |d| -> Result<()> {
+            for g in &targets {
+                let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
+                // The default name goes; one the group was given stays.
+                if n.name.as_deref().is_some_and(|name| name.starts_with(b::LIVE_PAINT_PREFIX)) {
+                    n.name = None;
+                }
+                {
+                    let mut e = n.extras_mut();
+                    e.trace = None;
+                    e.live_paint_gaps = None;
+                }
+                // Objects drawn in the group ([`others_in`]) stay, whatever they are named.
+                let src = b::sources(n).map(|c| c.id);
+                if let Some(ch) = n.children_mut() {
+                    ch.retain(|c| match c.name.as_deref() {
+                        _ if Some(c.id) == src => false,
+                        Some(FACE_NAME | EDGE_NAME) if c.path_data().is_some() => draws(c),
+                        _ => true,
+                    });
+                }
             }
-            {
-                let mut e = n.extras_mut();
-                e.trace = None;
-                e.live_paint_gaps = None;
-            }
-            // Objects drawn in the group ([`others_in`]) stay, whatever they are named.
-            let src = b::sources(n).map(|c| c.id);
-            if let Some(ch) = n.children_mut() {
-                ch.retain(|c| match c.name.as_deref() {
-                    _ if Some(c.id) == src => false,
-                    Some(FACE_NAME | EDGE_NAME) if c.path_data().is_some() => draws(c),
-                    _ => true,
-                });
-            }
-        }
+            Ok(())
+        })?;
         sel.set(targets.iter().copied());
         Ok(())
     })?;
