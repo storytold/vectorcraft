@@ -740,6 +740,42 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// When a startup script's printer goes away before Print, the message stays in the hover notes after the
+/// run that waited behind the question shows its own.
+#[test]
+fn a_startup_scripts_unsent_print_stays_in_the_notes_after_the_next_run() {
+    let (mut app, sent, names) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = vectorcraft_testkit::TempDir::new("startup-print-gone");
+    std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
+    app.session.attach_startup_scripts_dir(dir.to_path_buf());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if asking(&app) {
+            break;
+        }
+    }
+    assert!(asking(&app));
+    names.borrow_mut().retain(|n| n != "Lab");
+    click_after_delay(&mut app, 10.0, "Print");
+    let gone = "The printer Lab is no longer installed: the script's print jobs were not sent";
+    assert_eq!(app.ui.status, gone);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the round has notes");
+    assert_eq!(status, &app.ui.status);
+    assert_eq!(notes.iter().filter(|n| *n == gone).count(), 1, "{notes:?}");
+    assert!(sent.borrow().is_empty());
+    assert!(app.ui.startup_notes.is_empty(), "the round ended");
+}
+
 /// Without a service that lets scripts print (the web's), or without any, printing to a printer
 /// from a script throws and nothing is asked or sent.
 #[test]

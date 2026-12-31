@@ -42,8 +42,8 @@ User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
 4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
    Releases page has a draft `VectorCraft v0.4.0`, targeting the pushed commit, with every
    artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
-5. **Check it.** Download an installer or two and read the job summaries. A `::warning::` there
-   means a signing secret was missing and that artifact is unsigned.
+5. **Check it.** Download an installer or two, check their signatures, and read the job summaries.
+   [Secrets](#secrets) lists what a missing signing secret does on each platform.
 6. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
    pre-release suffix (`-rc.1`) is marked as a pre-release.
 
@@ -52,11 +52,10 @@ Once the draft is published, the workflow refuses to touch that version again: b
 
 **Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
-applies it with `cargo xtask version set` before building. The signing jobs (macOS, Windows) and
-the draft-release job run in the `release` environment, which only the `release` branch can use, so
-pick that branch for a full run. Run on any other branch, it is a dry run: the Linux, Flatpak,
-FreeBSD and web jobs build and upload their artifacts, the environment refuses the signing jobs,
-and no draft release is created.
+applies it with `cargo xtask version set` before building. Pick the `release` branch: on any other
+branch the build fails before it starts. With the `flatpak-oci-tag` input, the run builds nothing and
+only publishes that release's Flatpaks. The scheduled run of the Release workflow on `main` is a dry
+run: it builds everything except macOS, signs nothing and creates no draft release.
 
 Flatpak permission repairs need one update through the existing host-side installation method.
 After that update, Help > Check for Updates can inspect and update standalone bundles.
@@ -92,9 +91,13 @@ packages install those faces, and the `assets/fonts` faces other than Source San
 `cargo xtask font-folder` with the packaged programs. The command writes the folder, and fails
 before writing it if any of the programs was built for a different folder. Nightly builds compile
 every face into the program (`VECTORCRAFT_EMBED_FONTS=1`). The web build
-embeds only the UI font, BIZ UDPGothic Regular. The packages carry the craft-fonts fonts' licenses as
-`OFL-<family>.txt` (`copy_font_licences` in `packaging/env.sh`). Bump the pins deliberately, in every
-job at once.
+embeds the `assets/fonts` faces, the UI font BIZ UDPGothic Regular and a few characters of Noto Sans
+CJK SC for the language names. The site
+serves the faces listed in `crates/text/web-fonts.txt` from its `fonts` folder, each with its license
+beside it. The packages carry the craft-fonts fonts' licenses as `OFL-<family>.txt` and the licenses
+of the `assets/fonts` faces as `assets/fonts/OFL-<family>.txt`, or as `OFL-bundled-<family>.txt` beside
+`NOTICE` in the flat nightly archives and the nightly macOS app. Packaging fails when a font has no license (`packaging/env.sh`,
+`packaging/windows/font-licenses.ps1`). Bump the pins deliberately, in every job at once.
 The build option is in
 [`docs/development.md`](development.md) › Fonts.
 
@@ -138,10 +141,12 @@ stages on a small workspace.
   `LSMinimumSystemVersion` 11.0, the version and the build commit). The icon is
   `assets/app-icon/vectorcraft.icns`. `cargo xtask bundle` fills in the same template for its
   development app.
-- **Document types:** `Info.plist.in` declares every format File › Open reads, so Finder opens
-  them with VectorCraft (double-click, Open With, a drop on the Dock icon). VectorCraft owns its own
-  formats and is an alternate for the others. A test keeps the list in step with the engine's
-  `OPEN_EXTS`. AppKit hands the files to the app as open-document events, which
+- **Document types:** `Info.plist.in` declares the extensions in the engine's `OPEN_EXTS` except those
+  in `UNASSOCIATED_EXTS` (`crates/engine/src/cmd/fileio/formats.rs`), so Finder opens those files with
+  VectorCraft (double-click, Open With, a drop on the Dock icon). Finder does not offer VectorCraft
+  for the others, such as `.psd`, `.cdr` and `.heic`, or for text, RTF and Word files; File › Open
+  still reads them. VectorCraft owns its own formats and is an alternate for the others it declares.
+  A test keeps the list in step with the engine. AppKit hands the files to the app as open-document events, which
   `apps/vectorcraft/src/open_documents.rs` opens like files named on the command line.
 - **AppleScript:** `scripting.sh` puts the dictionary `VectorCraft.sdef` in `Contents/Resources` and
   checks it with `xmllint` against the system's DTD. `verify.sh` checks the app in the DMG the same
@@ -176,8 +181,8 @@ to the target triple, so host build scripts aren't affected.
 
 - Before packaging, the script checks each binary's PE machine type against `-Arch` (an x64 build
   can never ship labelled arm64), that `vectorcraft.exe` is a GUI program (no console window),
-  that `vectorcraft-cli.exe` is a console program and that `vectorcraft_thumbnail_handler.dll` is
-  a DLL. When the packaging process has the package's architecture, it also loads the DLL and
+  that `vectorcraft-cli.exe` is a console program, that both programs reserve 8 MiB of stack for
+  their first thread and that `vectorcraft_thumbnail_handler.dll` is a DLL. When the packaging process has the package's architecture, it also loads the DLL and
   checks its four COM exports.
 - **Thumbnail handler:** both packages put `vectorcraft_thumbnail_handler.dll` (the Explorer
   thumbnail handler for `.vectorcraft`, `.drawcraft` and `.vctemplate` files) next to
@@ -188,12 +193,13 @@ to the target triple, so host build scripts aren't affected.
   `HKEY_CURRENT_USER\Software\VectorCraft` is 1. The app writes that value for Preferences › File
   Handling › Show App Icon Instead of Artwork in File Explorer, and uninstalling leaves it.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
-  marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
+  marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `config.toml`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to
   `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. When `VectorCraftData`
   is created or has nothing saved in it yet, the settings already in `%APPDATA%\VectorCraft` are
   copied into it (the originals stay), so someone updating a portable zip from before the marker
-  keeps their settings. The log gives the number of skipped entries and the first reason. Files
+  keeps their settings. Without a `config.toml` in the settings folder, the app reads the settings
+  once from the `ui.json` that older versions wrote there. The log gives the number of skipped entries and the first reason. Files
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
@@ -242,7 +248,9 @@ to the target triple, so host build scripts aren't affected.
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
      `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE`).
 
-  With neither, it warns and leaves the files unsigned, so test builds still produce installers.
+  With both, it uses the `.pfx`. Without a `.pfx` and with none or only some of the Azure values, it warns and leaves the files unsigned, so
+  test builds still produce installers. With `CRAFT_ALLOW_UNSIGNED=1` the message is a notice.
+  A `signtool` failure stops the packaging, and so does a protected `.pfx` without its password.
   It is the one place to adapt when the signing setup changes; `WINDOWS_TIMESTAMP_URL` and
   `SIGNTOOL` override the timestamp server and the `signtool.exe` path.
 
@@ -254,15 +262,15 @@ to the target triple, so host build scripts aren't affected.
 AppStream metainfo, the MIME type for VectorCraft documents, the icons and the licence files.
 
 **Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
-PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, CDR, CMX, PICT
-and `.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, AVIF, JPEG XL, CDR, CMX, PICT, CGM,
+`.pcraft`, text, RTF and Word files, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
 files are listed too.
 `ai.storyteller.vectorcraft.mime.xml` declares the types that shared-mime-info lacks: VectorCraft
 documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and
 `.dwt` DWG files (subtypes of `image/vnd.dwg`), and `.plt`, `.hgl` and `.hpg` HP-GL plot files
 (`application/x-hpgl-plot`, a subtype of `application/vnd.hp-hpgl`). An `.af` file gets the
 Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
-A test keeps both files in step with the engine's `OPEN_EXTS`.
+A test keeps both files in step with the engine's `OPEN_EXTS` and `UNASSOCIATED_EXTS`.
 
 The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need
 glibc 2.35 or newer: Ubuntu 22.04+, Debian 12+, Fedora 36+ and RHEL 10. Moving the job to a newer
@@ -343,10 +351,32 @@ the job fails and asks for a version bump (`cargo xtask version set`).
 
 ## Secrets
 
-The jobs that sign (macOS, Windows) and the draft-release job run in the `release` environment,
-which only the `release` branch can use today and which holds the signing secrets. The other jobs get no
-secrets. Every secret is optional: a missing one produces unsigned artifacts and a
-warning, never a failed build.
+On the `release` branch, the Release workflow's macOS, Windows, Linux, Flatpak and draft-release jobs
+run in the `release` environment, which holds the signing secrets. The other jobs get no signing
+secrets. The Flatpak job imports the Linux key but does not sign the bundles.
+
+A run on `release` needs the macOS and Windows secrets:
+
+- **macOS:** the packaging jobs fail when `KEYCHAIN_PASSWORD` or any of the five `APPLE_*` secrets is
+  missing.
+- **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
+  `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
+  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  when switching to Azure.
+- **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
+  draft-release job shows the warning; the packaging jobs do not.
+
+The packaging scripts accept less when you run them yourself:
+
+| Missing | Result |
+|---|---|
+| `MACOS_SIGN_IDENTITY` | `package.sh` warns and signs ad hoc. It skips notarization. |
+| `APPLE_CERTIFICATE` | `import-cert.sh` warns and exits successfully. With the certificate set, it prints `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN`; export both before you run `package.sh`. |
+| `APPLE_CERTIFICATE_PASSWORD` | `import-cert.sh` tries an empty password and fails when the certificate has another one |
+| `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
+| `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
+| `WINDOWS_CERTIFICATE` and any `AZURE_*` value | warning, or a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
+| `WINDOWS_CERTIFICATE_PASSWORD` | `sign.ps1` passes no password, and signing fails when the certificate has one |
 
 The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
 which only ever fast-forwards to reviewed main commits, and the `release` environment must admit
@@ -361,6 +391,7 @@ trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`,
 | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarization (`APPLE_PASSWORD` is an app-specific password) |
 | `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Windows signing with a `.pfx` |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` | Windows signing with Azure Trusted Signing |
+| `LINUX_SIGNING_KEY` | An OpenPGP secret key without a passphrase. It signs the Linux packages and `SHA256SUMS.txt`. Only the signed `SHA256SUMS.txt` covers the Flatpak bundles. |
 
 ## Revision history
 

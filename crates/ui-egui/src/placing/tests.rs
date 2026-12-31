@@ -675,6 +675,27 @@ fn the_open_notes_show_again_after_the_question_about_modified_links() {
     }
 }
 
+/// The startup script notes that show again after an update of a link keep the script's name as it is in a translated
+/// interface.
+#[test]
+fn startup_notes_that_show_again_after_an_update_keep_the_script_s_name() {
+    use crate::i18n::LangExt as _;
+
+    let (mut app, id, _) = updating_app("update-startup-notes", true);
+    let failed = json!({"name": "script file read refused: demo.js", "error": "line 1, column 1: SyntaxError (syntax)"});
+    crate::script_runs::reply_notes(&mut app, &json!({"failed": [failed]}));
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let translated = |app: &VectorcraftApp| -> Vec<Option<String>> {
+        app.ui.status_startup_note_text.iter().map(|text| text.as_ref().map(|text| text.localized(swedish, &app.ui.status))).collect()
+    };
+    let (note, before) = (app.ui.status.clone(), translated(&app));
+    assert_eq!(before.iter().map(Option::is_some).collect::<Vec<_>>(), [true]);
+    ok_update_question(&mut app, id);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    assert_eq!(app.ui.status, note);
+    assert_eq!(translated(&app), before);
+}
+
 /// An image that automation updated from a newer file while Update Link read the earlier one keeps the
 /// newer pixels: the file is read again off the UI thread first.
 #[test]

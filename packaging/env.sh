@@ -59,17 +59,53 @@ copy_docs() {
     mkdir -p "$dest/licenses"
     cp -R "$ROOT/licenses/." "$dest/licenses/"
   fi
+  # The paths that NOTICE names.
+  copy_bundled_font_licences "$dest/assets/fonts/OFL-"
   copy_font_licences "$dest"
 }
 
+# Copy the license of each assets/fonts family to $1<family>.txt. A face without a license is an error.
+copy_bundled_font_licences() {
+  local prefix="$1" font family licence
+  for font in "$ROOT"/assets/fonts/*.[ot]t[fc]; do
+    [[ -f "$font" ]] || continue
+    family="$(basename "$font")"
+    family="${family%%-*}"
+    licence="$ROOT/assets/fonts/OFL-$family.txt"
+    [[ -s "$licence" ]] || { echo "error: $font has no license ($licence)" >&2; return 1; }
+    mkdir -p "$(dirname "$prefix")"
+    cp "$licence" "$prefix$family.txt"
+  done
+}
+
 # With CRAFT_FONTS_DIR set, the package carries the craft-fonts fonts' licenses as OFL-<family dir>.txt.
+# A CRAFT_FONTS_DIR without a fonts folder, and a family folder with a font and no license, are errors.
 copy_font_licences() {
-  local dest="$1" ofl family
+  local dest="$1" dir
   [[ -n "${CRAFT_FONTS_DIR:-}" ]] || return 0
-  for ofl in "$CRAFT_FONTS_DIR"/fonts/*/OFL.txt; do
-    [[ -f "$ofl" ]] || continue
-    family="$(basename "$(dirname "$ofl")")"
-    cp "$ofl" "$dest/OFL-$family.txt"
+  [[ -d "$CRAFT_FONTS_DIR/fonts" ]] || { echo "error: CRAFT_FONTS_DIR has no fonts folder ($CRAFT_FONTS_DIR)" >&2; return 1; }
+  for dir in "$CRAFT_FONTS_DIR"/fonts/*/; do
+    dir="${dir%/}"
+    [[ -d "$dir" ]] || continue
+    if [[ -s "$dir/OFL.txt" ]]; then
+      cp "$dir/OFL.txt" "$dest/OFL-$(basename "$dir").txt"
+    elif [[ -n "$(find -L "$dir" -type f -name '*.[ot]t[fc]')" ]]; then
+      echo "error: $dir has no license (OFL.txt)" >&2
+      return 1
+    fi
+  done
+}
+
+# Require a nonempty .txt file beside each font under $1 whose name starts with
+# OFL, UFL, LICENSE, LICENCE or COPYING, in any letter case.
+check_font_licences() {
+  local font
+  find -L "$1" -type f \( -name '*.[ot]t[fc]' -o -name '*.woff' -o -name '*.woff2' \) | while IFS= read -r font; do
+    if [[ -z "$(find "$(dirname "$font")" -maxdepth 1 -type f -size +0 \
+      \( -iname 'OFL*.txt' -o -iname 'UFL*.txt' -o -iname 'LICENSE*.txt' -o -iname 'LICENCE*.txt' -o -iname 'COPYING*.txt' \))" ]]; then
+      echo "error: $font has no license beside it" >&2
+      return 1
+    fi
   done
 }
 

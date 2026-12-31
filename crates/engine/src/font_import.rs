@@ -1352,6 +1352,26 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_degenerate_cff_contour_keeps_the_visible_ink_origin() -> Result<(), String> {
+        let mut path = Rect::new(0., 0., 200., 400.).to_path(0.1);
+        path.extend(BezPath::from_svg("M-100,100 L-100,300 Z").map_err(|error| error.to_string())?);
+        let source = export(&Letters::from([('A', (path, 520))]), "Contour Origin", "", "otf")?;
+        let face = ttf_parser::Face::parse(&source, 0).map_err(|error| error.to_string())?;
+        assert_eq!(face.glyph_hor_side_bearing(face.glyph_index('A').ok_or("Missing A")?), Some(-100));
+        let doc = import(&source, "A")?;
+        assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 0);
+        let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+        let mut letters = crate::font_export::collect_with_metrics(&doc, "", 800, false, 50, &features, "otf")?;
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Contour Origin", "", "otf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing exported A")?;
+        let bounds = face.glyph_bounding_box(id).ok_or("Missing exported outline")?;
+        assert_eq!((bounds.x_min, bounds.x_max, face.glyph_hor_advance(id)), (0, 200, Some(520)));
+        Ok(())
+    }
+
+    #[test]
     fn import_checks_the_same_contours_that_the_drawing_keeps() -> Result<(), String> {
         let mut visible = Rect::new(0., 0., 80., 120.).to_path(0.1);
         visible.extend(Rect::new(120., 0., 200., 120.).to_path(0.1).reverse_subpaths());
