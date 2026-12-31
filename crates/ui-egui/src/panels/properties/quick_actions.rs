@@ -620,14 +620,14 @@ pub(super) fn button(
     // on the button opens it while the command is off.
     let row = Row::new()
         .show(ui, |ui, _| {
-            let button = if action.id == UNITE {
-                let button = Button::new(action.label.clone());
-                if let Some(tip) = unite_tip { button.tooltip(tip.to_owned()) } else { button }
-            } else {
-                Button::command(action.run.clone()).label(action.label.clone())
-            };
+            let button =
+                if action.id == UNITE { Button::new(action.label.clone()) } else { Button::command(action.run.clone()).label(action.label.clone()) };
             let button = match action_icon(&action.id, tools) {
                 Some(icon) => button.icon(IconId::new(icon)),
+                None => button,
+            };
+            let button = match unite_tip.filter(|_| action.id == UNITE) {
+                Some(tip) => button.tooltip(tip.to_owned()),
                 None => button,
             };
             let out = button.enabled(action.enabled).show(ui);
