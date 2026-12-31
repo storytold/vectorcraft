@@ -1026,6 +1026,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
     doc.migrate_scribble_angles();
+    // A file for an earlier app holds a known preset beside a paragraph style's custom Mojikumi set.
+    doc.restore_style_mojikumi();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -2469,17 +2471,21 @@ mod tests {
             d.insert(Some(l), 0, n).unwrap();
             d
         };
-        for (d, version, limited) in [
-            (doc(100.0, Mojikumi::YakumonoHankaku), 5, Limited::default()),
-            (doc(-100.5, Mojikumi::LineEndHalf), 6, Limited { pucker_bloat: true, ..Limited::default() }),
-            (doc(50.0, Mojikumi::TsumeGumi), 6, Limited { mojikumi: true, ..Limited::default() }),
+        let mojikumi = Limited { mojikumi: true, ..Limited::default() };
+        for (d, version, limited, set) in [
+            (doc(100.0, Mojikumi::YakumonoHankaku), 5, Limited::default(), Mojikumi::YakumonoHankaku),
+            (doc(-100.5, Mojikumi::LineEndHalf), 6, Limited { pucker_bloat: true, ..Limited::default() }, Mojikumi::LineEndHalf),
+            (doc(50.0, Mojikumi::TsumeGumi), 6, mojikumi, Mojikumi::YakumonoHankaku),
+            (doc(50.0, Mojikumi::GyomatsuYakumonoZenkakuOrHankaku), 6, mojikumi, Mojikumi::LineEndHalf),
         ] {
             assert_eq!(load_info(&save(&d, false)).unwrap().1.version, version, "{limited:?}");
             assert_eq!(save_to(&d, &SaveOptions { version: 6, ..SaveOptions::default() }, Vec::new()).unwrap(), Limited::default());
             let mut five = Vec::new();
             assert_eq!(save_to(&d, &SaveOptions { version: 5, ..SaveOptions::default() }, &mut five).unwrap(), limited);
-            assert!(!String::from_utf8_lossy(&five).contains("tsumeGumi"), "earlier apps refuse a name they don't know");
-            assert_eq!(version_for(&load(&five).unwrap()), 5, "the values it was given fit");
+            let back = load(&five).unwrap();
+            assert_eq!(version_for(&back), 5, "the values it was given fit");
+            let NodeKind::Text(type_object) = &back.layers[0].children().unwrap()[0].kind else { panic!("the type") };
+            assert_eq!(type_object.para.mojikumi, set, "a set earlier apps know");
         }
     }
 

@@ -98,8 +98,20 @@ impl Document {
             || self
                 .para_styles
                 .iter()
-                .any(|s| s.attrs.get("mojikumi_set").is_none_or(Value::is_null) && s.attrs.iter().any(|(k, v)| json_has_late(k, v)))
+                .any(|s| s.attrs.get("mojikumi_set").is_none_or(Value::is_null) && s.attrs.get(MOJIKUMI).is_some_and(|v| known_name(v).is_some()))
             || self.unknown.get(BRUSHES).is_some_and(|b| json_has_late(BRUSHES, b))
+    }
+
+    /// Put the base of a paragraph style's custom set back in its preset, where
+    /// [`Document::store_known_mojikumi`] wrote the fallback of that base.
+    pub fn restore_style_mojikumi(&mut self) {
+        for s in &mut self.para_styles {
+            let Some(base) = s.attrs.get("mojikumi_set").and_then(|set| set.get("base")).cloned() else { continue };
+            let Some(fallback) = known_name(&base) else { continue };
+            if let Some(preset) = s.attrs.get_mut(MOJIKUMI).filter(|v| **v == json!(fallback)) {
+                *preset = base;
+            }
+        }
     }
 
     /// Store Mojikumi preset fallbacks for older apps, including for custom paragraph styles.
@@ -107,7 +119,9 @@ impl Document {
     pub fn store_known_mojikumi(&mut self) -> bool {
         let has_late = self.has_late_mojikumi();
         for s in &mut self.para_styles {
-            s.attrs.iter_mut().for_each(|(k, v)| store_json(k, v));
+            if let Some(v) = s.attrs.get_mut(MOJIKUMI) {
+                store_json(MOJIKUMI, v);
+            }
         }
         if !has_late {
             return false;
@@ -167,7 +181,24 @@ mod tests {
         symbol.symbols.push(Symbol { name: "S".into(), art: Arc::new(text(50, with_set(Mojikumi::BetaGumi))), dynamic: false });
         let mut brush = blank();
         brush.unknown.insert(BRUSHES.into(), json!([{"name": "B", "art": text(50, with_set(Mojikumi::BetaGumi))}]));
-        for (place, mut d) in [("type", typed), ("a mask", masked), ("graph labels", labeled), ("a symbol", symbol), ("a brush", brush)] {
+        let tile = |id| crate::PatternDef::new("T", vec![Arc::new(text(id, with_set(Mojikumi::BetaGumi)))]);
+        let mut pattern = blank();
+        pattern.patterns.push(tile(50));
+        let mut edited = blank();
+        let layer = edited.layers[0].id;
+        edited.pattern_edit = Some(crate::PatternEdit { pattern: "T".into(), layer, original: Some(tile(50)) });
+        let mut design = blank();
+        design.graph_designs.push(crate::GraphDesign { name: "D".into(), art: Arc::new(text(50, with_set(Mojikumi::BetaGumi))) });
+        for (place, mut d) in [
+            ("type", typed),
+            ("a mask", masked),
+            ("graph labels", labeled),
+            ("a symbol", symbol),
+            ("a pattern", pattern),
+            ("a pattern before its edit", edited),
+            ("a graph design", design),
+            ("a brush", brush),
+        ] {
             assert!(d.has_late_mojikumi(), "{place}");
             assert!(d.store_known_mojikumi(), "{place}");
             assert!(!d.has_late_mojikumi(), "{place}");
@@ -206,9 +237,14 @@ mod tests {
         assert_eq!(effect_brush.para_styles[0].attrs[MOJIKUMI], "lineEndHalf");
         assert_eq!(effect_brush.para_styles[0].attrs["mojikumi_set"], custom_value);
         assert_eq!(effect_brush.unknown, before.unknown);
+        effect_brush.restore_style_mojikumi();
+        assert_eq!(effect_brush.para_styles[0].attrs[MOJIKUMI], "betaGumi", "the base of its set again");
+        effect_brush.para_styles[0].attrs[MOJIKUMI] = json!("none");
+        effect_brush.restore_style_mojikumi();
+        assert_eq!(effect_brush.para_styles[0].attrs[MOJIKUMI], "none", "not the fallback");
 
         let mut preset_style = blank();
-        let attrs = [(MOJIKUMI.to_string(), json!("betaGumi"))];
+        let attrs = [(MOJIKUMI.to_string(), json!("betaGumi")), ("other".to_string(), json!({"mojikumi": "none"}))];
         preset_style.para_styles.push(TextStyleDef::new("P", attrs.into_iter().collect()));
         assert!(preset_style.has_late_mojikumi());
         assert!(preset_style.store_known_mojikumi());

@@ -165,5 +165,12 @@ mod tests {
             let want = if version < 4 { 45.0 } else { -45.0 };
             assert_eq!(angles(&file.to_string()), [Some(want); 3], "version {version}");
         }
+        // A Pucker & Bloat amount past 100% makes it a version 4 file, whose angles stay as they are.
+        let mut capped = lib;
+        let amount = Effect { id: "distort.puckerBloat".into(), params: json!({"amount": 150.0}), visible: true };
+        capped.styles[0].appearance.effects.push(amount);
+        let text = crate::style_libs::write(&capped);
+        assert_eq!(text.matches(r#""angle": 45.0"#).count(), 3, "{text}");
+        assert_eq!(angles(&text), [Some(45.0); 3]);
     }
 }

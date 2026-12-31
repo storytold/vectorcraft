@@ -266,6 +266,13 @@ struct NativeFile {
     library: StyleLibrary,
 }
 
+/// Does `lib` have a Pucker & Bloat amount past 100% either way? [`write`] then writes a version 4
+/// file, which VectorCraft 0.27 and earlier open with their own meaning of the amounts and of
+/// Scribble angles.
+pub fn draws_differently_in_earlier_apps(lib: &StyleLibrary) -> bool {
+    crate::pucker_bloat::double_library(&mut lib.clone())
+}
+
 /// `lib` as a `.vcstyles` file: a version 2 file, with the Scribble angles and Pucker & Bloat amounts
 /// as earlier apps count them, or a version 4 file when an amount is past 100% either way.
 pub fn write(lib: &StyleLibrary) -> String {

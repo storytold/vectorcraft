@@ -2170,8 +2170,8 @@ while that version goes with the document (6 for one that needs it, 5 for any ot
 With no such version (a file reopened does not bring back the version it was saved in), in another format (a `.vctemplate` of a `.vectorcraft` document),
 with `useRememberedOptions: false`, or with other options the format reads but no `version`, it writes version 6 for a document that needs it and version 5 for any other. A document needs version 6 when it has an infinite canvas,
 a Pucker & Bloat amount past 100% either way or the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi.
-A file of version 5 or lower holds Scribble angles clockwise and Pucker & Bloat amounts doubled, as VectorCraft 0.27 and earlier read them,
-and opening it converts them back. `document.inspect` reports `canvas`.
+A save as version 5 or lower writes Scribble angles clockwise and Pucker & Bloat amounts doubled, as VectorCraft 0.27 and earlier read them,
+in a version 3 or earlier document, and opening it converts them back. A version 5 file that holds a version 5 document opens with its values as they are. `document.inspect` reports `canvas`.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value
@@ -14317,7 +14317,8 @@ the styles unlinked from swatches, with their opacity, blend mode, isolate and k
 they paint with, the brushes the strokes in those patterns' tiles use included). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
 their source swatches. A gradient between two spot inks in a style or in brush art keeps the colors of the inks printed
 over each other. The file is version 2, which earlier releases draw with the same Scribble angles and Pucker & Bloat
-anchors, or version 4 when a Pucker & Bloat amount is past 100% either way.
+anchors, or version 4 when a Pucker & Bloat amount is past 100% either way (earlier releases draw that file differently,
+and the reply has a warning).
 Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
 (category `user`, User Defined). A style whose pattern tile holds an object other than a path, compound path or group (an
 image or placed document, for example) causes the library save to stop before writing. So does one whose tile uses a

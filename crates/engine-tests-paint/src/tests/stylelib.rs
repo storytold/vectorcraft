@@ -710,6 +710,15 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     let d = doc(&s);
     assert_eq!(d.graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots 2"));
     assert_eq!(d.patterns.len(), 2);
+    // A Pucker & Bloat amount past 100% makes a file that earlier apps draw differently.
+    for (amount, warned) in [(100, false), (150, true)] {
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.puckerBloat", "params": {"amount": amount}}));
+        run(&mut s, "graphicStyle.new", json!({"name": "Puckered"}));
+        let r = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Puckered"]}));
+        assert_eq!(r["warnings"].is_array(), warned, "{amount}%: {r}");
+    }
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"names": ["Nope"]})).is_err());
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"user": true})).is_err(), "no user folder in a headless session");
 }
