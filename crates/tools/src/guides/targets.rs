@@ -2378,6 +2378,11 @@ impl Targets {
             .iter()
             .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
             .take(32)
+            // A segment passing through the reconstructed center can solve to a crossing
+            // just past the center exclusion below; skip it before solving, so the next
+            // legitimate crossing is preserved within the bounded search. The take above
+            // bounds the proximity candidates first, so this screen cannot widen the window.
+            .filter(|(_, c)| except.is_none_or(|center| c.nearest(center, 1e-6).distance_sq > CENTER_EPS * CENTER_EPS))
             .flat_map(|(_, c)| crossings(&along, c, p))
             .filter(|q| q.distance(p) <= tol && except.is_none_or(|center| q.distance(center) > CENTER_EPS))
             .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
@@ -3328,6 +3333,35 @@ mod angled_crossing_tests {
         assert_eq!(targets.crossing_on(normal, p, 4.0, None), Some(center));
         let crossing = targets.crossing_on(normal, p, 4.0, Some(center)).unwrap();
         assert!(crossing.distance(Point::new(0.0, 6.0)) < 1e-6);
+    }
+
+    #[test]
+    fn the_centre_screen_keeps_the_32_segment_window() {
+        let along = PathSeg::Line(Line::new((0.0, 0.0), (0.0, 6.0)));
+        let p = Point::new(0.0, 2.0);
+        let build = |intervening: usize| {
+            let mut targets = Targets::default();
+            targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, 0.0), (8.0, 0.0)))));
+            for i in 0..intervening {
+                let y = 3.0 + 0.01 * i as f64;
+                targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, y), (8.0, y)))));
+            }
+            targets
+        };
+        // 31 intervening lines fill the window with the centre segment; y=2 is the 33rd
+        // proximity candidate and stays outside, so the nearest in-window crossing wins.
+        let mut targets = build(31);
+        targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, 2.0), (8.0, 2.0)))));
+        assert_eq!(targets.crossing_on(along, p, 3.0, Some(Point::ORIGIN)), Some(Point::new(0.0, 3.0)));
+        // With 30 intervening lines, y=2 is the 32nd candidate: the centre screen drops
+        // only the centre segment and the later crossing is preserved.
+        let mut targets = build(30);
+        targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, 2.0), (8.0, 2.0)))));
+        assert_eq!(targets.crossing_on(along, p, 3.0, Some(Point::ORIGIN)), Some(Point::new(0.0, 2.0)));
+        // A shallow slanted crossing in range, as the 32nd candidate, is likewise retained.
+        let mut targets = build(30);
+        targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, 1.5), (8.0, 3.5)))));
+        assert_eq!(targets.crossing_on(along, p, 3.0, Some(Point::ORIGIN)), Some(Point::new(0.0, 2.5)));
     }
 
     #[test]

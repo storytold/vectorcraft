@@ -1017,10 +1017,21 @@ impl WidthTool {
             let at = (st.profile_t(raw_t, sp.closed), p, n);
             if round { Self::off_seam(st, st.profile.as_ref(), sp, at) } else { at }
         };
-        let snapped = profile_at(self.snap.on_stroke(cx, owner, sp, (seg, u, q)));
+        let mut snapped = profile_at(self.snap.on_stroke(cx, owner, sp, (seg, u, q)));
+        // A press just off a hidden weight seam's corner snaps onto the corner, whose
+        // placeholders stay hidden; the unindexed edit there rejoins the pair.
+        if Self::hidden_weight_seam(cx, owner) {
+            let end_t = if snapped.0 <= 0.5 { 0.0 } else { 1.0 };
+            if let Some((ep, tan)) = eval_fraction(sp, end_t)
+                // Curve projection can put a press exactly 3 px away a few ulps beyond the boundary.
+                && snapped.1.distance(ep) <= cx.tol(3.0 + 1e-9)
+            {
+                snapped = (end_t, ep, left_normal(tan));
+            }
+        }
         // Only an explicit hit may edit an existing point. A new point near a taken crossing
         // keeps its unsnapped position instead of replacing both entries of a discontinuity.
-        let (t, p, n) = if snapped.1 != q && occupied_width_position(st, snapped.0) {
+        let (t, p, n) = if snapped.1 != q && occupied_width_position(st, snapped.0) && !Self::hidden_seam_place(cx, owner, snapped.0) {
             profile_at((fraction_at(sp, seg, u), q, left_normal(tangent(&sp.segment(seg), u))))
         } else {
             snapped
@@ -1068,14 +1079,11 @@ impl WidthTool {
         }
         // `hidden_seam` already requires a matched pair on a closed stroke and reports both
         // entries only when both are hidden; a round seam keeps its off-seam path in `spot_at`.
+        if !Self::hidden_weight_seam(cx, owner) {
+            return false;
+        }
         let [Some(a), Some(b)] = Self::hidden_seam(cx, owner) else { return false };
-        if runs_round(cx.doc, owner) {
-            return false;
-        }
         let Some(pr) = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()) else { return false };
-        if !pr.seam_is_weight() {
-            return false;
-        }
         let mut count = 0;
         for (i, q) in pr.points.iter().enumerate() {
             if (q.0 - t).abs() <= SAME_T {
@@ -1086,6 +1094,29 @@ impl WidthTool {
             }
         }
         count == 1
+    }
+
+    /// Both seam entries are hidden, matched, weight-valued placeholders of a closed stroke
+    /// whose widths do not run round, so the corner is edited unindexed.
+    fn hidden_weight_seam(cx: &ToolContext, owner: NodeId) -> bool {
+        let [Some(_), Some(_)] = Self::hidden_seam(cx, owner) else { return false };
+        !runs_round(cx.doc, owner) && stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.seam_is_weight())
+    }
+
+    /// The single profile entry at `t`, when exactly one entry sits there. A discontinuity
+    /// has two entries at one place and returns `None`, so both stay protected.
+    fn unique_entry_at(cx: &ToolContext, owner: NodeId, t: f64) -> Option<usize> {
+        let pr = stroke_of(cx.doc, owner)?.profile.as_ref()?;
+        let mut found = None;
+        for (i, q) in pr.points.iter().enumerate() {
+            if (q.0 - t).abs() <= SAME_T {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+            }
+        }
+        found
     }
 
     /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
@@ -1619,7 +1650,16 @@ impl Tool for WidthTool {
                     if stroke_of(cx.doc, spot.owner).is_some_and(|st| occupied_width_position(st, spot.t))
                         && !Self::hidden_seam_place(cx, spot.owner, spot.t)
                     {
-                        return vec![];
+                        // A press clear of the point and its handle ends edits the one
+                        // entry there by index; a discontinuity keeps both entries shut.
+                        let Some(index) = Self::unique_entry_at(cx, spot.owner, spot.t) else {
+                            return vec![];
+                        };
+                        self.selected = Some((spot.owner, vec![spot.t]));
+                        return vec![Action::Dialog(
+                            "widthPoint".into(),
+                            json!({"id": spot.owner.0, "index": index, "adjustAdjoining": ev.mods.shift}),
+                        )];
                     }
                     self.selected = Some((spot.owner, vec![spot.t]));
                     return vec![Action::Dialog("widthPoint".into(), json!({"id": spot.owner.0, "t": spot.t}))];
@@ -1726,12 +1766,16 @@ impl Tool for WidthTool {
                     None => {
                         let side = (p - spot.p).dot(spot.n) >= 0.0;
                         let raw_occupied = stroke_of(cx.doc, spot.owner).is_some_and(|st| occupied_width_position(st, spot.t));
-                        let at_existing = raw_occupied && !Self::hidden_seam_place(cx, spot.owner, spot.t);
+                        let hidden = Self::hidden_seam_place(cx, spot.owner, spot.t);
+                        // A press clear of the point and handle ends edits the one entry
+                        // there by index; a discontinuity keeps both entries protected.
+                        let unique = if hidden { None } else { Self::unique_entry_at(cx, spot.owner, spot.t) };
+                        let at_existing = raw_occupied && !hidden && unique.is_none();
                         self.selected = Some((spot.owner, vec![spot.t]));
                         let mode = Mode::Width(ev.mods.alt.then_some(side));
                         Drag {
                             spot,
-                            index: None,
+                            index: unique,
                             mode,
                             left: spot.left,
                             right: spot.right,
@@ -2162,7 +2206,10 @@ mod tests {
             let t = params["t"].as_f64().unwrap();
             assert!(t <= SAME_T || (1.0 - t) <= SAME_T, "{params}");
         }
+    }
 
+    #[test]
+    fn an_unmatched_seam_edits_its_visible_side_by_index() {
         // A mismatched seam shows its first entry, so the corner press stays indexed.
         let (d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.375, 1.0, 1.0), (1.0, 1.0, 1.0)]);
         let (s, p) = (Selection::default(), paint());
@@ -2205,7 +2252,10 @@ mod tests {
         assert!((widths["t"].as_f64().unwrap() - SAME_T).abs() < 1e-12, "{widths}");
         assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
         assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, target.x, target.y)), vec![Action::Commit]);
+    }
 
+    #[test]
+    fn a_missed_press_preserves_both_sides_of_an_interior_jump() {
         // An interior discontinuity keeps the occupied protection when the press misses handles.
         let (mut d, id) = doc_line();
         let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
@@ -2253,6 +2303,157 @@ mod tests {
         assert_eq!(widths["t"], 0.0, "{widths}");
         assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
         assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, target.x, target.y)), vec![Action::Commit]);
+    }
+
+    /// A press clear of a point and its handle ends still edits the one entry at the
+    /// snapped place by index, on an open endpoint and in an interior handle gap; a
+    /// discontinuity keeps both entries protected, and a hidden seam corner 3 pt away
+    /// snaps onto the corner for an unindexed edit.
+    #[test]
+    fn a_missed_press_edits_the_unique_entry_by_index() {
+        let (mut d, id) = doc_line();
+        let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 40.0;
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        // Past the open endpoint: 7 pt from the centre, far from both handle ends.
+        let mut tool = WidthTool::default();
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 93.0, 200.0)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 93.0, 187.0));
+        let (command, widths) = preview(&acts);
+        assert_eq!(
+            (command, &widths["id"], &widths["index"], &widths["t"]),
+            ("stroke.widthPoint.set", &json!(id.0), &json!(0), &json!(0.0)),
+            "{widths}"
+        );
+        assert!((widths["left"].as_f64().unwrap() - 13.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 13.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 93.0, 187.0)), vec![Action::Commit]);
+        let mut tool = WidthTool::default();
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 93.0, 200.0));
+        let [Action::Dialog(name, params)] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!((name.as_str(), &params["id"], &params["index"]), ("widthPoint", &json!(id.0), &json!(0)), "{params}");
+        // Interior handle gap: 7 pt from the centre, at least 13 pt from every handle end.
+        let mut tool = WidthTool::default();
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 193.0)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 187.0));
+        let (command, widths) = preview(&acts);
+        assert_eq!((command, &widths["id"], &widths["index"]), ("stroke.widthPoint.set", &json!(id.0), &json!(1)), "{widths}");
+        assert!((widths["t"].as_f64().unwrap() - 0.25).abs() < 1e-12, "{widths}");
+        assert!((widths["left"].as_f64().unwrap() - 13.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 13.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 187.0)), vec![Action::Commit]);
+        let mut tool = WidthTool::default();
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 150.0, 193.0));
+        let [Action::Dialog(name, params)] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!((name.as_str(), &params["id"], &params["index"]), ("widthPoint", &json!(id.0), &json!(1)), "{params}");
+
+        // A discontinuity at the same press keeps both entries protected.
+        let (mut d, id) = doc_line();
+        let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 40.0;
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.5), (0.25, 2.0, 0.75), (1.0, 1.0, 1.0)] });
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool::default();
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 193.0)), vec![Action::Begin("Width Point".into())]);
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 187.0)).is_empty());
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 187.0)), vec![Action::Commit]);
+        assert!(WidthTool::default().pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 150.0, 193.0)).is_empty());
+
+        // A hidden seam corner 3 pt along the edge snaps onto the corner.
+        let (d, _) = doc_square(vec![(0.0, 1.0, 1.0), (0.375, 2.0, 2.0), (1.0, 1.0, 1.0)]);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool::default();
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 103.0, 100.0)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 85.0, 85.0));
+        let (command, widths) = preview(&acts);
+        assert_eq!(command, "stroke.widthPoint.set");
+        assert!(widths.get("index").is_none(), "hidden placeholders take an unindexed edit: {widths}");
+        assert!(widths["t"].as_f64().unwrap() <= SAME_T, "{widths}");
+        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 85.0, 85.0)), vec![Action::Commit]);
+        let acts = WidthTool::default().pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 103.0, 100.0));
+        let [Action::Dialog(name, params)] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!(name, "widthPoint");
+        assert!(params.get("index").is_none(), "{params}");
+        assert!(params["t"].as_f64().unwrap() <= SAME_T, "{params}");
+    }
+
+    /// A radial guide through a radius-60 circle's centre must not collapse a handle
+    /// dragged to 2 pt; a transverse guide crossing the normal still snaps to it.
+    #[test]
+    fn a_radial_guide_does_not_collapse_a_handle_dragged_to_two_points() {
+        let circle = craft_geom::shapes::ellipse(Rect::new(140.0, 140.0, 260.0, 260.0));
+        let (mut d, id) = doc_line();
+        let node = d.node_mut(id).unwrap();
+        let NodeKind::Path { path, .. } = &mut node.kind else { panic!("width stroke path") };
+        *path = circle;
+        let center = Point::new(200.0, 200.0);
+        let dir = Vec2::new(40.0f64.to_radians().cos(), 40.0f64.to_radians().sin());
+        let crossing = center + dir * 60.0;
+        // A 1.5 degree offset at radius 60 stays within the default 2 pt snap tolerance.
+        let place_at = center + Vec2::new(41.5f64.to_radians().cos(), 41.5f64.to_radians().sin()) * 60.0;
+        let (a, b) = (crossing - dir * 12.0, crossing + dir * 12.0);
+        let guide = add_line(&mut d, (a.x, a.y), (b.x, b.y));
+        let guide = d.node_mut(guide).unwrap();
+        guide.locked = true;
+        let NodeKind::Path { guide, .. } = &mut guide.kind else { panic!("radial guide path") };
+        *guide = true;
+        let (s, paint) = (Selection::default(), paint());
+        let c = ToolContext { width_start_arrow: false, guides_visible: true, ..cx(&d, &s, &paint) };
+        let mut tool = WidthTool::default();
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, place_at.x, place_at.y)), vec![Action::Begin("Width Point".into())]);
+        let placed = tool.drag.as_ref().unwrap().spot;
+        // The ellipse uses cubic arcs. Check its intersection with the 40 degree guide.
+        let radial = Line::new(a, b);
+        let outline = &c.doc.node(id).unwrap().path_data().unwrap().subpaths[0];
+        let hit = (0..outline.segment_count())
+            .find_map(|i| PathSeg::Cubic(outline.segment(i)).intersect_line(radial).first().map(|hit| radial.eval(hit.line_t)))
+            .expect("radial crossing");
+        assert!(placed.p.distance(hit) < 1e-5, "{placed:?}");
+        let handle = placed.p + placed.n * 6.0;
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, handle.x, handle.y));
+        let (command, widths) = preview(&acts);
+        assert_eq!(command, "stroke.widthPoint.set");
+        assert!(widths.get("index").is_none());
+        let t = widths["t"].as_f64().unwrap();
+        let left = widths["left"].as_f64().unwrap() / 5.0;
+        let right = widths["right"].as_f64().unwrap() / 5.0;
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, handle.x, handle.y)), vec![Action::Commit]);
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile =
+            Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (t, left, right), (t + 0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let c = ToolContext { width_start_arrow: false, guides_visible: true, ..cx(&d, &s, &paint) };
+        let point = WidthTool::points_of(&c, id, id, 0, [None, None])[1];
+        for from in [point.left, -point.right] {
+            let mut tool = WidthTool::default();
+            let (press, drag) = (point.p + point.n * from, point.p + point.n * 2.0);
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Width Point".into())]);
+            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+            let (command, widths) = preview(&acts);
+            assert_eq!((command, &widths["id"], &widths["index"]), ("stroke.widthPoint.set", &json!(id.0), &json!(1)), "{widths}");
+            for side in ["left", "right"] {
+                assert!((widths[side].as_f64().unwrap() - 2.0).abs() < 1e-6, "{widths}");
+            }
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y)), vec![Action::Commit]);
+        }
+        // Control: a transverse guide crossing the normal 4 pt from the centre still snaps.
+        let across = point.p + point.n * 4.0;
+        let tan = Vec2::new(-point.n.y, point.n.x);
+        let (a, b) = (across - tan * 12.0, across + tan * 12.0);
+        let guide = add_line(&mut d, (a.x, a.y), (b.x, b.y));
+        let guide = d.node_mut(guide).unwrap();
+        guide.locked = true;
+        let NodeKind::Path { guide, .. } = &mut guide.kind else { panic!("transverse guide path") };
+        *guide = true;
+        let c = ToolContext { width_start_arrow: false, guides_visible: true, ..cx(&d, &s, &paint) };
+        let mut tool = WidthTool::default();
+        let (press, drag) = (point.p + point.n * point.left, point.p + point.n * 4.5);
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, drag.x, drag.y));
+        let (_, widths) = preview(&acts);
+        assert!((widths["left"].as_f64().unwrap() - 4.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 4.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, drag.x, drag.y)), vec![Action::Commit]);
     }
 
     #[test]
