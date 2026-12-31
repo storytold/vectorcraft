@@ -4726,7 +4726,9 @@ so. Symbols in pattern tiles that are written as vector art become their art wit
 Effects in that art and the fills and strokes of its groups can be missing there, and this warning is not given. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
 instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in blends,
-envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. With
+envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
+after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
+warning, and later instances that fit are still written. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
@@ -25157,6 +25159,11 @@ image that can't be decoded, the image is left out, and `warnings` carries "an i
 from the picture" once for all such images.
 Colorized grayscale and 1-bit images use their process or spot ink; the flattener leaves them alone unless they have opacity, a blending mode, an opacity mask or effects, or overlap other transparent art. Binary coverage leaves underlying art untouched. For a grayscale image, Level 3 leaves white (zero-coverage) pixels out, Level 2 writes them white, and gray midtones are written over white at both levels.
 
+The symbol instances of one page, those inside symbols included, are written with at most 16,000,000 objects in all. An
+instance whose art could pass the limit is left out, and later instances that fit are still written. Symbols nested more than 8
+deep in symbols and brush art are left out too. `warnings` says when either happened. Instances whose art is expanded first
+for the live effects in it, and those in the tiles of overprinting pattern fills, are counted apart, with limits of their own.
+
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
 `object.flattenTransparency`). An image with partly transparent pixels, and at Level 2 one with fully clear pixels, is
@@ -25626,6 +25633,11 @@ freeform gradient that has points) is at 0% opacity, draw nothing and are left o
 mode, clipping, shadows or blurs. The art of a brush draws under such a gradient too, so it is written. A stroke without
 a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
 paint without art, still give a warning.
+
+The symbol instances of one picture, those inside symbols included, are written with at most 16,000,000 objects in all. An
+instance whose art could pass the limit is left out, with a warning, and later instances that fit are still written. Instances
+whose art is expanded first for the live effects in it are counted apart, with a limit of their own. The same limits and
+warning apply to a PICT picture and to each page of a CMX file.
 
 The warning that raster effects are left out is given when an effect is left out of the file and the art it applies to
 draws something. EMF, WMF and PICT export write the effects of such art as images, a drop shadow for example, and an
