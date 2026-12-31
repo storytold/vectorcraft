@@ -228,7 +228,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/svg.rs",
-                function: "padding_sources_report_outline",
+                function: "padding_sources_report_warning",
                 why: "the copy is searched for warnings",
             },
         ],
