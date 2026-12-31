@@ -1292,9 +1292,10 @@ fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
 }
 
 /// Type drawn as outlines alone, with `outlineText` or a stroke and no fill, warns of such a glyph too. A
-/// joiner, which draws nothing, gives no warning.
+/// joiner, which draws nothing, gives no warning. A list's number E warns, and its tab does not.
 #[test]
 fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
     use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
     const FAMILY: &str = "Pdfoutlined Bare";
     let font = colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap();
@@ -1303,9 +1304,18 @@ fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
     let filled = CharStyle { font_family: FAMILY.into(), size: 24.0, fill: black.clone(), ..CharStyle::default() };
     let stroked = CharStyle { fill: Paint::None, stroke: black, stroke_width: 1.0, ..filled.clone() };
     for (style, outline_text) in [(filled, true), (stroked, false)] {
-        for (text, warnings) in [(format!("{COLOUR_CHAR}F"), 1), (format!("{COLOUR_CHAR}\u{200D}F"), 1), ("\u{200D}F".to_string(), 0)] {
+        // Number 5 of a list in capital letters is E, and 6 is F.
+        let numbered = |start| Some(ParaList::numbered(NumberStyle::UpperLetters).starting_at(Some(start)));
+        for (text, list, warnings) in [
+            (format!("{COLOUR_CHAR}F"), None, 1),
+            (format!("{COLOUR_CHAR}\u{200D}F"), None, 1),
+            ("\u{200D}F".to_string(), None, 0),
+            ("F".to_string(), numbered(5), 1),
+            ("F".to_string(), numbered(6), 0),
+        ] {
             let mut d = doc(300.0, 100.0);
-            let t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
+            let mut t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
+            t.para.list = list;
             add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
             let mut options = PdfOptions::uncompressed();
             options.settings.advanced.outline_text = outline_text;
