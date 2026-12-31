@@ -797,6 +797,14 @@ fn holds_white_image(n: &Node) -> bool {
     holds
 }
 
+/// Whether `n` holds what a clipping path leaves out of its region and a drawing paints: a symbol
+/// instance, or type with more than its letters ([`crate::paints_beside_letters`]).
+fn holds_painted_parts(n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    let part = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) || crate::paints_beside_letters(c);
+    n.try_walk(&mut |c| if part(c) { Break(()) } else { Continue(()) }).is_break()
+}
+
 fn transparent_rasterize(fx: &RasterFx) -> bool {
     matches!(fx, RasterFx::Rasterize(z) if !z.white)
 }
@@ -3119,9 +3127,65 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let art = self.art_of(n);
         let art = art.as_deref().unwrap_or(n);
-        let (mut g, _) = crate::clip_outline(art)?;
+        let (mut g, _) = self.painted_outline(art)?;
         self.add_images(n, &mut |(image, _)| g.extend(image.iter()));
         Some(g)
+    }
+
+    /// The outline, with its fill rule, of all that `art` paints, for measuring: its clipping region
+    /// ([`crate::clip_outline`]) with what a region leaves out ([`holds_painted_parts`]). `None` when
+    /// nothing in it has an outline, and when no work is left to make those parts.
+    fn painted_outline(&self, art: &Node) -> Option<(BezPath, FillRule)> {
+        let region = crate::clip_outline(art);
+        if !holds_painted_parts(art) {
+            return region;
+        }
+        let has_region = region.is_some();
+        let (mut g, rule) = region.unwrap_or_else(|| (BezPath::new(), FillRule::NonZero));
+        self.apart(|| self.add_painted_parts(art, &mut g))?;
+        (has_region || !g.elements().is_empty()).then_some((g, rule))
+    }
+
+    /// Adds to `g` the outlines of the symbol instances in `n` as their symbols' art, and of its type with
+    /// the bars, frame and inline graphics. A clip group shows nothing past its region. An instance whose
+    /// art is not made adds its box.
+    fn add_painted_parts(&self, n: &Node, g: &mut BezPath) {
+        let add = |art: &Node, g: &mut BezPath| {
+            let drawn = self.drawn_art(art);
+            let art = drawn.as_ref().unwrap_or(art);
+            if let Some((outline, _)) = crate::clip_outline(art) {
+                g.extend(outline.iter());
+            }
+            self.add_images(art, &mut |(image, _)| g.extend(image.iter()));
+            self.add_painted_parts(art, g);
+        };
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => {
+                if let Some(art) = self.raster_art(n) {
+                    add(&art, g);
+                } else if let Some(b) = n.geometric_bounds_with(self.symbols) {
+                    g.extend(b.path_elements(0.1));
+                }
+            }
+            NodeKind::Text(_) if crate::paints_beside_letters(n) => {
+                let rows = crate::TypeRowLayout::default();
+                let made = crate::reshape_type_rows_as(self.symbols.document(), n, rows);
+                if let Some(art) = made.filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
+                    add(&art, g);
+                }
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if holds_painted_parts(n) => {
+                if let Some(art) = self.live_art(n) {
+                    self.add_painted_parts(&art, g);
+                }
+            }
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && !c.is_guide()) {
+                    self.add_painted_parts(c, g);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The path of path or compound path `n`, or of its fill or stroke `item`, with the geometry effects.
@@ -3207,7 +3271,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn stage_outline(&self, stage: &Node) -> Option<(BezPath, FillRule)> {
         let own_shape = leaf_geometry(stage).is_some() && !images_transform_art(stage);
         let art = if own_shape { None } else { self.art_of(stage) };
-        let outline = crate::clip_outline(art.as_deref().unwrap_or(stage))?;
+        let outline = self.painted_outline(art.as_deref().unwrap_or(stage))?;
         Some(self.with_white_images(stage, outline))
     }
 
@@ -3237,7 +3301,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn images_together(&self, group: &Node) -> Option<(BezPath, FillRule)> {
         crate::members_outline(group, &|c| match self.image_places(c) {
             Some((outline, maps)) => Some(crate::placed_outline(&outline, &maps)),
-            None => crate::clip_outline(self.art_of(c).as_deref().unwrap_or(c)).map(|outline| self.with_white_images(c, outline)),
+            None => self.painted_outline(self.art_of(c).as_deref().unwrap_or(c)).map(|outline| self.with_white_images(c, outline)),
         })
     }
 
