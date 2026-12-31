@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, ParaStyle};
 
-use crate::justify::is_format_control;
+use crate::justify::{Flex, is_format_control};
 use crate::shape::{Punct, SGlyph, is_cjk, punct};
 
 use super::super::vertical::is_japanese_letter;
@@ -185,6 +185,9 @@ pub(super) struct PairSpacing {
     /// a justified line that closes the gap closes this first, then the mark's. `None` before any
     /// other character.
     pub before_mark: Option<f64>,
+    /// `shrink` and `before_mark` by the rule alone, before the advances of the characters beside the
+    /// gap limit them.
+    unlimited: (f64, Option<f64>),
 }
 
 /// The gap before glyph `index` in `pairs`, which holds the gap after each glyph.
@@ -199,25 +202,34 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
     let rule = if start { set.spacing(MojikumiClass::LineStart, class)? } else { set.spacing(class, MojikumiClass::LineEnd)? };
     let em = edge_em(glyph, vertical);
     let [minimum, desired, maximum] = rule.ems().map(|value| value * em);
+    let shrink = (desired - minimum).max(0.0).min(advance.max(0.0));
     [minimum, desired, maximum, advance].into_iter().all(f64::is_finite).then(|| PairSpacing {
         change: 0.0,
         stretch: (maximum - desired).max(0.0),
-        shrink: (desired - minimum).max(0.0).min(advance.max(0.0)),
+        shrink,
         priority: rule.priority(),
         preset: false,
         own_lead: None,
         before_mark: None,
+        unlimited: (shrink, None),
     })
 }
 
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
 /// so it can be removed when those characters end up on different lines. `rules` holds whether the
-/// type is vertical ([`punct_half`]).
+/// type is vertical ([`punct_half`]), and `flex` how far a justified line may scale each glyph.
 ///
 /// In a left-to-right paragraph (`rtl` false) the space before an opening bracket or a middle dot
 /// comes off that mark, once the space after the character before it is used up: each keeps its ink
 /// in its own advance, where the caret and the selection are.
-pub(super) fn space_pairs(rules: PairRules<'_>, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64], rtl: bool) -> Vec<Option<PairSpacing>> {
+pub(super) fn space_pairs(
+    rules: PairRules<'_>,
+    sg: &mut [SGlyph],
+    flex: &[Flex],
+    compressed: &[bool],
+    wakan: &[f64],
+    rtl: bool,
+) -> Vec<Option<PairSpacing>> {
     let vertical = rules.vertical;
     let mut pairs = vec![None; sg.len()];
     for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
@@ -247,32 +259,42 @@ pub(super) fn space_pairs(rules: PairRules<'_>, sg: &mut [SGlyph], compressed: &
             right.adv -= from_right;
             right.lead += from_right;
             let actual = existing + change - from_right;
+            let closes = (actual - minimum).max(0.0);
+            let shrink = closes.min((available + change).max(0.0) + own - from_right);
+            let before_mark = (own > from_right).then_some((after_left + change).max(0.0));
             *pair = Some(PairSpacing {
                 change,
                 stretch: (maximum - actual).max(0.0),
-                shrink: (actual - minimum).max(0.0).min((available + change).max(0.0) + own - from_right),
+                shrink,
                 priority: spacing.priority(),
                 preset,
                 own_lead,
-                before_mark: (own > from_right).then_some((after_left + change).max(0.0)),
+                before_mark,
+                unlimited: (if rtl_pair { shrink } else { closes }, before_mark),
             });
         }
     }
-    keep_advances(&mut pairs, sg, vertical);
+    keep_advances(&mut pairs, sg, flex, vertical);
     pairs
 }
 
-/// Limits each gap's shrink to the advance before it and the leading space of the mark after it.
+/// How much of the advance of glyph `index` a justified line at Minimum Glyph Scaling takes off.
+pub(super) fn scaling_loss(flex: &[Flex], index: usize) -> f64 {
+    flex.get(index).map_or(0.0, |flex| flex.glyph.1.max(0.0))
+}
+
+/// Limits each gap's shrink to the advance before it and the leading space of the mark after it,
+/// both as they are when the line sets its glyphs at Minimum Glyph Scaling.
 /// The mark can give up only the advance available both when the next gap stays on the line
 /// and when a line break removes that gap's change and trims the mark's trailing space.
 /// The next gap can use any advance that this gap cannot take from the mark.
-fn keep_advances(pairs: &mut [Option<PairSpacing>], sg: &[SGlyph], vertical: bool) {
+fn keep_advances(pairs: &mut [Option<PairSpacing>], sg: &[SGlyph], flex: &[Flex], vertical: bool) {
     let mut reserved = 0.0;
     for index in 0..pairs.len() {
         let before = std::mem::take(&mut reserved);
-        let from_mark = mark_room(pairs, sg, index, vertical);
+        let from_mark = mark_room(pairs, sg, flex, index, vertical);
         let (Some(Some(pair)), Some(left)) = (pairs.get_mut(index), sg.get(index)) else { continue };
-        let room = (left.adv - before).max(0.0);
+        let room = (left.adv - scaling_loss(flex, index) - before).max(0.0);
         if let (Some(after), Some(mark)) = (pair.before_mark, sg.get(index + 1)) {
             let after = after.min(room);
             pair.before_mark = Some(after);
@@ -286,23 +308,35 @@ fn keep_advances(pairs: &mut [Option<PairSpacing>], sg: &[SGlyph], vertical: boo
 }
 
 /// How much of its leading space the mark after gap `index` can give up, whether or not a line ends
-/// after the mark.
-fn mark_room(pairs: &[Option<PairSpacing>], sg: &[SGlyph], index: usize, vertical: bool) -> f64 {
+/// after the mark, and with its letter spacing and glyph scaling at their Minimum.
+fn mark_room(pairs: &[Option<PairSpacing>], sg: &[SGlyph], flex: &[Flex], index: usize, vertical: bool) -> f64 {
     let Some(mark) = sg.get(index + 1) else { return 0.0 };
     let next_change = pairs.get(index + 1).and_then(Option::as_ref).map_or(0.0, |pair| pair.change);
-    let advance = mark.adv.min(mark.adv - next_change - trailing_space(mark, false, vertical)).max(0.0);
-    leading_space(mark, vertical).min(advance)
+    let range = flex.get(index + 1).copied().unwrap_or_default();
+    let loss = scaling_loss(flex, index + 1);
+    let scale = if range.width > 0.0 { (1.0 - loss / range.width).max(0.0) } else { 1.0 };
+    let narrowed = mark.adv - loss - range.letter.1.max(0.0);
+    let advance = narrowed.min(narrowed - next_change - trailing_space(mark, false, vertical)).max(0.0);
+    (leading_space(mark, vertical) * scale).min(advance)
 }
 
-/// The gap after glyph `index` when that glyph starts a line and has `advance` left there, which can
-/// be less than inside a line: the gap closes no further than that advance and the space it takes
-/// off the mark after it.
-pub(super) fn line_start_gap(pairs: &[Option<PairSpacing>], sg: &[SGlyph], index: usize, advance: f64, vertical: bool) -> Option<PairSpacing> {
+/// The gap after glyph `index` when that glyph starts a line and has `advance` left there. The gap
+/// closes no further than that advance at Minimum Glyph Scaling and the space it takes off the mark
+/// after it. The gap before the glyph is not on the line, so nothing of the advance is kept for it.
+pub(super) fn line_start_gap(
+    pairs: &[Option<PairSpacing>],
+    sg: &[SGlyph],
+    flex: &[Flex],
+    index: usize,
+    advance: f64,
+    vertical: bool,
+) -> Option<PairSpacing> {
     let mut gap = pairs.get(index).copied().flatten()?;
-    let advance = advance.max(0.0);
-    let from_mark = gap.before_mark.map_or(0.0, |after| (gap.shrink - after).max(0.0).min(mark_room(pairs, sg, index, vertical)));
-    gap.before_mark = gap.before_mark.map(|after| after.min(advance));
-    gap.shrink = gap.shrink.min(advance + from_mark);
+    let advance = (advance - scaling_loss(flex, index)).max(0.0);
+    let from_mark = gap.before_mark.map_or(0.0, |after| (gap.shrink - after).max(0.0).min(mark_room(pairs, sg, flex, index, vertical)));
+    let (shrink, before_mark) = gap.unlimited;
+    gap.before_mark = before_mark.map(|after| after.min(advance));
+    gap.shrink = shrink.min(advance + from_mark);
     Some(gap)
 }
 
@@ -453,7 +487,8 @@ mod tests {
     #[test]
     fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
         let gap = |stretch, shrink, priority| {
-            Some(PairSpacing { change: 0.0, stretch, shrink, priority, preset: false, own_lead: None, before_mark: None })
+            let unlimited = (shrink, None);
+            Some(PairSpacing { change: 0.0, stretch, shrink, priority, preset: false, own_lead: None, before_mark: None, unlimited })
         };
         let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];
         assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);

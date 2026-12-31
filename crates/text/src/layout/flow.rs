@@ -217,9 +217,10 @@ fn compose_para(
         for (j, glyph) in sg.iter().enumerate() {
             let pair = pairs.get(j).copied().flatten();
             let start_advance = glyph.adv - start_credit(j);
-            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance, cx.vertical));
-            let first = mojikumi::line_start_gap(pairs, sg, j, start_advance - start.map_or(0.0, |gap| gap.shrink), cx.vertical);
-            let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1), cx.vertical));
+            let loss = mojikumi::scaling_loss(flex, j);
+            let start = set.filter(|_| !rtl).and_then(|set| mojikumi::edge_spacing(set, glyph, true, start_advance - loss, cx.vertical));
+            let first = mojikumi::line_start_gap(pairs, sg, flex, j, start_advance - start.map_or(0.0, |gap| gap.shrink), cx.vertical);
+            let end = set.and_then(|set| mojikumi::edge_spacing(set, glyph, false, glyph.adv - end_credit(j + 1) - loss, cx.vertical));
             let room = |gap: Option<mojikumi::PairSpacing>| gap.map_or((0.0, 0.0), |gap| (gap.stretch, gap.shrink));
             let (end_stretch, end_shrink) = room(end);
             let mark = (line_end.get(j).copied().unwrap_or(0.0) - end_credit(j + 1)).max(0.0);
@@ -554,9 +555,9 @@ impl ParagraphData<'_, '_> {
         let glyph = self.sg.get(index)?;
         let pairs = self.custom_pairs.as_deref_mut()?;
         let set = self.para.mojikumi_set.as_deref().filter(|_| !self.rtl);
-        let start = set.and_then(|set| mojikumi::edge_spacing(set, glyph, true, glyph.adv, vertical));
+        let start = set.and_then(|set| mojikumi::edge_spacing(set, glyph, true, glyph.adv - mojikumi::scaling_loss(&self.flex, index), vertical));
         let advance = glyph.adv - start.map_or(0.0, |start| start.shrink);
-        let gap = mojikumi::line_start_gap(pairs, &self.sg, index, advance, vertical)?;
+        let gap = mojikumi::line_start_gap(pairs, &self.sg, &self.flex, index, advance, vertical)?;
         *pairs.get_mut(index)? = Some(gap);
         Some(gap.shrink)
     }
@@ -636,7 +637,7 @@ fn prepare_paragraph<'a, 'text>(
         *w *= f.scale;
     }
     let mut custom_pairs = mojikumi::PairRules::of(para, cx.vertical)
-        .map(|rules| mojikumi::space_pairs(rules, &mut sg, &compressed, &wakan, rtl))
+        .map(|rules| mojikumi::space_pairs(rules, &mut sg, &flex, &compressed, &wakan, rtl))
         .filter(|pairs| para.mojikumi_set.is_some() || pairs.iter().any(Option::is_some));
     // Threaded text: a first paragraph that continues from the frame before has its first
     // line, first-line indent and list marker there.
@@ -1668,15 +1669,17 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             })
             .collect();
         preset_gaps = eligible.iter().map(|gap| gap.is_some_and(|gap| gap.preset)).collect();
+        // The advance of glyph `j` that glyph scaling leaves at its Minimum.
+        let narrowed = |j: usize| sg[j].adv - mojikumi::scaling_loss(&paragraph.flex, j);
         let edges = para.mojikumi_set.as_ref().map_or([None, None], |set| {
             let start = (!paragraph.rtl && line.index < line.trimmed && free(line.index) && !held.contains(&line.index))
-                .then(|| mojikumi::edge_spacing(set, &sg[line.index], true, sg[line.index].adv, cx.vertical))
+                .then(|| mojikumi::edge_spacing(set, &sg[line.index], true, narrowed(line.index), cx.vertical))
                 .flatten();
             let end = line
                 .trimmed
                 .checked_sub(1)
                 .filter(|&j| line.hyphen.is_none() && j >= line.index && free(j) && !held.contains(&j))
-                .and_then(|j| mojikumi::edge_spacing(set, &sg[j], false, sg[j].adv - line.end_trim, cx.vertical));
+                .and_then(|j| mojikumi::edge_spacing(set, &sg[j], false, narrowed(j) - line.end_trim, cx.vertical));
             [start, end]
         });
         eligible.extend(edges);

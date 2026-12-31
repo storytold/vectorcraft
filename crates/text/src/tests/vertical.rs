@@ -2392,6 +2392,105 @@ fn a_tracked_middle_dot_alone_on_a_line_loses_all_the_space_after_it() {
     assert_eq!(rounded_advances(&l), [30.0, 3.0]);
 }
 
+/// A line that closes a gap and also scales its glyphs down leaves the character before the gap an
+/// advance of at least 0: the gap closes only as far as that character and the bracket have room at
+/// the Minimum glyph scaling.
+#[test]
+fn a_gap_that_closes_on_a_line_with_narrowed_glyphs_leaves_no_negative_advance() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Closing".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::OpeningBracket, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+    let set = std::sync::Arc::new(set);
+    // 一 has an advance of 0 pt, then of 8 pt.
+    for tracking in [-1000.0, -600.0] {
+        let lay = |measure: Option<f64>| {
+            let mut t = full_width_type("一", Mojikumi::None, false, measure);
+            let plain = t.runs[0].style.clone();
+            t.runs[0].style.tracking = tracking;
+            t.runs.push(TextRun::new("「二 三", plain));
+            t.para.mojikumi_set = Some(set.clone());
+            t.para.composer = Composer::EveryLine;
+            t.para.justification.word_spacing = [100.0; 3];
+            t.para.justification.letter_spacing = [0.0; 3];
+            t.para.justification.glyph_scaling = [50.0, 100.0, 100.0];
+            if measure.is_some() {
+                t.para.justify = Justify::JustifyAll;
+            }
+            layout(&db, &t)
+        };
+        let space = lay(None).glyphs[3].advance;
+        // 1 pt more than the line's narrowest: the word space and 25 pt.
+        let measure = space + 26.0;
+        let l = lay(Some(measure));
+        assert_eq!(l.lines.len(), 1, "{tracking}");
+        let advances: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
+        assert!(advances.iter().all(|&advance| advance > -1e-6), "{tracking}: {advances:?}");
+        assert!((advances.iter().sum::<f64>() - measure).abs() < 0.01, "{tracking}: {advances:?} for {measure}");
+    }
+}
+
+/// In vertical type, a gap that closes before a middle dot moves the dot up the column, and space at
+/// the column's start moves its first character down. Neither moves a character across the column.
+#[test]
+fn a_justified_column_moves_upright_characters_only_along_it() {
+    use vectorcraft_doc::{Composer, Justify, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, SingleWordJustify};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let lay = |text: &str, m, set: Option<&MojikumiSet>, measure| {
+        let mut t = full_width_type(text, m, true, Some(measure));
+        t.para.mojikumi_set = set.map(|set| std::sync::Arc::new(set.clone()));
+        t.para.composer = Composer::EveryLine;
+        t.para.justify = Justify::JustifyAll;
+        t.para.justification.single_word = SingleWordJustify::FullJustify;
+        let l = layout(&db, &t);
+        assert_eq!(l.lines.len(), 1, "{text} {measure}");
+        l
+    };
+    let moved = |from: &TextLayout, to: &TextLayout, glyph: usize| {
+        let [from, to] = [from, to].map(|l| l.glyphs[glyph].outline.bounding_box());
+        (to.x0 - from.x0, to.y0 - from.y0)
+    };
+    let (natural, closed) = (lay("一・二", Mojikumi::BetaGumi, None, 60.0), lay("一・二", Mojikumi::BetaGumi, None, 50.0));
+    assert_eq!(rounded_advances(&closed), [20.0, 10.0, 20.0]);
+    let (across, along) = moved(&natural, &closed, 1);
+    assert!(across.abs() < 0.01 && (along + 5.0).abs() < 0.01, "the dot moved {across} across and {along} along");
+
+    let mut set = MojikumiSet::new("Start".into(), Mojikumi::None);
+    set.set_spacing(MojikumiClass::LineStart, MojikumiClass::Ideographic, MojikumiSpacing::new(0, 0, 500, 0).unwrap());
+    let (natural, spaced) = (lay("一二", Mojikumi::None, Some(&set), 40.0), lay("一二", Mojikumi::None, Some(&set), 45.0));
+    let (across, along) = moved(&natural, &spaced, 0);
+    assert!(across.abs() < 0.01 && (along - 5.0).abs() < 0.01, "the first character moved {across} across and {along} along");
+}
+
+/// A middle dot that starts a line keeps none of its advance for the gap before it, which is not on
+/// the line: the gap after the dot closes by all the space after the dot.
+#[test]
+fn a_tracked_middle_dot_that_starts_a_line_gives_its_advance_to_the_gap_after_it() {
+    use vectorcraft_doc::{Composer, Justify, Kinsoku, Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(crate::test_fonts::full_width_font().expect("test font"));
+    let mut set = MojikumiSet::new("Dots".into(), Mojikumi::None);
+    let quarter = MojikumiSpacing::new(0, 250, 250, 0).unwrap();
+    set.set_spacing(MojikumiClass::Ideographic, MojikumiClass::MiddleDot, quarter);
+    set.set_spacing(MojikumiClass::MiddleDot, MojikumiClass::Ideographic, quarter);
+    // The 8 pt dot and 二 are 28 pt long and stay together in a 24 pt frame: the gap between them
+    // closes by 4 pt of its 5 pt.
+    let mut t = full_width_type("一", Mojikumi::None, false, Some(24.0));
+    let plain = CharStyle { no_break: true, ..t.runs[0].style.clone() };
+    t.runs[0].style.size = 24.0;
+    t.runs.push(TextRun::new("・", CharStyle { tracking: -600.0, ..plain.clone() }));
+    t.runs.push(TextRun::new("二", plain));
+    t.para.kinsoku = Kinsoku::None;
+    t.para.mojikumi_set = Some(std::sync::Arc::new(set));
+    t.para.composer = Composer::EveryLine;
+    t.para.justify = Justify::JustifyAll;
+    let l = layout(&db, &t);
+    assert_eq!(l.lines.len(), 2);
+    assert_eq!(rounded_advances(&l), [24.0, 4.0, 20.0]);
+}
+
 /// The every-line composer counts the room a line spreads over its Japanese characters: two lines a
 /// half em short each stay so, instead of a first line four ems short that lets the next one fill.
 #[test]
