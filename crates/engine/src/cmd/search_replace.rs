@@ -2202,7 +2202,7 @@ mod tests {
         let (mut s, target, _, _, _) = setup_doc();
         let spot = Color::from_hex("#00aa66").unwrap();
         s.edit("Add spot swatch", |d, _| {
-            d.swatches.push(vectorcraft_doc::Swatch { name: "Spot Green".into(), paint: Paint::solid(spot), global: true, spot: true });
+            d.swatches.push(vectorcraft_color::Swatch { name: "Spot Green".into(), paint: Paint::solid(spot), global: true, spot: true });
             Ok(())
         })
         .unwrap();

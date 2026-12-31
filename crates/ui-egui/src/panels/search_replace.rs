@@ -2355,9 +2355,7 @@ mod tests {
         row.number = None;
         assert!(row.to_condition(255.0).unwrap_err().contains("number"));
 
-        let mut panel = SearchReplaceUi::default();
-        panel.replace_field = ReplaceField::StrokeWeight;
-        panel.replace_number = None;
+        let mut panel = SearchReplaceUi { replace_field: ReplaceField::StrokeWeight, replace_number: None, ..SearchReplaceUi::default() };
         assert!(panel.build_replace().unwrap_err().contains("number"));
         panel.replace_field = ReplaceField::Opacity;
         assert!(panel.build_replace().unwrap_err().contains("number"));
