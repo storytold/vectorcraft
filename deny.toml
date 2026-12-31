@@ -1,0 +1,20 @@
+# cargo-deny: the locked crates against the RustSec advisories. Run by .github/workflows/advisories.yml.
+
+[graph]
+all-features = true
+
+[advisories]
+# Notices about unmaintained and unsound crates count for indirect dependencies too, not only for direct ones.
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+# Each of these crates is reported as unmaintained, without a flaw, and has no safe upgrade.
+ignore = [
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error arrives through fmt-derive (winprint). It runs only at compile time. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser arrives through rustybuzz, and the engine, font and text crates depend on it. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz arrives through krilla. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant arrives through zbus, atspi-common and accesskit_atspi_common. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names arrives through zbus and atspi-common. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive arrives through zvariant. Remove when nothing depends on it." },
+    { id = "RUSTSEC-2026-0543", reason = "Several crates of the workspace depend on chrono. Remove when nothing depends on it." },
+]

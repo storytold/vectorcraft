@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Vec2};
 
 use super::{PlacedBlend, placed_chain, placed_key_transform, placed_keys};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind, Selection};
 
 /// Whether `n` is a blend that can draw its keys away from where they are stored: one with a stored
 /// spine, or with Align to Path.
@@ -23,7 +23,7 @@ pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
 }
 
 /// [`lineage`] of the object at the index path `path` of `doc`.
-fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
+pub(super) fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
     let (first, rest) = path.split_first()?;
     let mut nodes: Vec<&Node> = vec![doc.layers.get(*first)?];
     for &i in rest {
@@ -75,6 +75,13 @@ pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -
     paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
 }
 
+/// Whether the canvas draws object `id` of `doc` where it is stored, but for rounding: no blend moves or
+/// turns it. A single point of a turned object can still be drawn where it is stored.
+pub fn drawn_as_stored(doc: &Document, id: NodeId) -> bool {
+    let m = super::drawn_transform(doc, id).as_coeffs();
+    m.into_iter().zip(Affine::IDENTITY.as_coeffs()).all(|(c, i)| (c - i).abs() < 1e-9)
+}
+
 /// `doc` with the objects `ids` where the blends that hold them draw them ([`super::drawn_transform`]),
 /// for what measures a selection as the canvas shows it. `doc` itself when no blend moves one. An
 /// object inside another of `ids` goes with that one, and the keys of a blend in `ids` stay as
@@ -94,6 +101,35 @@ pub fn drawn_document(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> 
         }
     }
     Cow::Owned(out)
+}
+
+/// `ids` in the order given, less those inside another of them: the objects to measure together in
+/// their [`drawn_document`]. A key of a blend in `ids` stays as stored there, and the blend's bounds
+/// hold it where it is drawn.
+pub fn outermost(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    if ids.len() < 2 {
+        return ids.to_vec();
+    }
+    let listed: HashSet<NodeId> = ids.iter().copied().collect();
+    let paths = doc.index_paths(ids.iter().copied());
+    let inside_another = |id: &NodeId| {
+        let ancestors = paths.get(id).and_then(|path| doc.ancestry_at(path)).unwrap_or_default();
+        ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| listed.contains(ancestor))
+    };
+    ids.iter().copied().filter(|id| !inside_another(id)).collect()
+}
+
+/// The key object that Transform Each measures a drag of `selection` by, when each selected object can
+/// transform about a center of its own: two or more whole objects are selected, with no anchors and no
+/// ruler guides, and the key object is one of them and not inside another. A key object without bounds,
+/// such as an empty group, has no box to drag and counts as no key object.
+pub fn transform_each_key(doc: &Document, selection: &Selection) -> Option<NodeId> {
+    let key = selection.key?;
+    if !selection.anchors.is_empty() || !selection.guides.is_empty() || selection.objects.len() < 2 {
+        return None;
+    }
+    let roots = outermost(doc, &selection.objects);
+    (roots.len() > 1 && roots.contains(&key) && doc.oriented_bounds(&[key], false).is_some()).then_some(key)
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.

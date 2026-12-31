@@ -1,27 +1,43 @@
+use std::collections::BTreeMap;
+
+use super::super::path::{Followed, SegmentBend, SegmentMotion, keeping_shared};
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
     add_look, bad, check_numbers, f64_or, json, number_or, object_param, ok, po, str_param, switch_or,
 };
+use crate::cmd::oncanvas::{holding, stored_offset};
+use vectorcraft_doc::hit::drawn_transform;
 
 // ---------- Curvature ----------
 
 pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.curvature";
     let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(C, "missing points"))?;
-    let pts: Vec<(Point, bool)> = arr.iter().map(|v| Ok((point_entry(v, C)?, switch_or(v, "corner", false, C)?))).collect::<Result<_>>()?;
+    let mut pts: Vec<(Point, bool)> = arr.iter().map(|v| Ok((point_entry(v, C)?, switch_or(v, "corner", false, C)?))).collect::<Result<_>>()?;
     if pts.is_empty() {
         return Err(bad(C, "need at least one point"));
     }
-    let sp = vectorcraft_tools::draw2::curvature_spline(&pts, switch_or(p, "closed", false, C)?);
+    let closed = switch_or(p, "closed", false, C)?;
+    let on_canvas = switch_or(p, "drawn", false, C)?;
     if let Some(id) = crate::cmd::object_param(p, "id", C)? {
-        s.edit("Curvature", |d, sel| {
-            *path_mut(d, id)? = PathData::single(sp);
-            sel.set([id]);
-            Ok(())
+        if on_canvas {
+            let back = drawn_transform(&s.doc()?.doc, id).inverse();
+            pts.iter_mut().for_each(|(at, _)| *at = back * *at);
+        }
+        let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);
+        holding(s, on_canvas.then_some(id), |s| {
+            let fit = s.swatch_fit(id);
+            s.edit("Curvature", |d, sel| {
+                *path_mut(d, id)? = PathData::single(sp);
+                fit.refit(d);
+                sel.set([id]);
+                Ok(())
+            })
         })?;
         return Ok(json!({ "id": id.0 }));
     }
+    let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);
     let mut look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     let ap = &mut look.appearance;
     if ap.stroke_paint().is_none() && ap.fill_paint().is_none() {
@@ -50,12 +66,12 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "x and y must be finite numbers")),
     };
     let to = || at.ok_or_else(|| bad(C, "missing x, y"));
-    let start = match str_param(p, "end") {
+    let start = match crate::cmd::recorded_text(p, "end", C)? {
         None | Some("end") => false,
         Some("start") => true,
         Some(e) => return Err(bad(C, format!("unknown end {e:?}"))),
     };
-    let how = match str_param(p, "from") {
+    let how = match crate::cmd::recorded_text(p, "from", C)? {
         None => EndCurve::Keep,
         Some(f) => EndCurve::parse(f).ok_or_else(|| bad(C, format!("unknown from {f:?}")))?,
     };
@@ -69,6 +85,8 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(C, format!("unknown op {o:?}"))),
         None => return Err(bad(C, "missing op")),
     };
+    // The path is still being drawn.
+    let fit = matches!(op, CurvatureOp::Extend(_) | CurvatureOp::Close).then(|| s.swatch_fit(id));
     let anchor = s.edit("Curvature", |d, sel| {
         let live_shape = d.node(id).is_some_and(|node| matches!(&node.kind, NodeKind::Path { live: Some(_), .. }));
         let path = path_mut(d, id)?;
@@ -100,6 +118,9 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 if start { sp.anchors.len() - 1 } else { 0 }
             }
         };
+        if let Some(fit) = &fit {
+            fit.refit(d);
+        }
         sel.set([id]);
         sel.anchors.insert(id, [(si, ai)].into());
         Ok(ai)
@@ -109,16 +130,41 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- anchor tools ----------
 
+/// `path.removeAnchor`: removes an anchor, and the ones `with` lists of other paths, as one undo step.
 pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.removeAnchor";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
     let curvature = switch_or(p, "curvature", false, C)?;
-    let removed = s.edit("Delete Anchor Point", |d, sel| {
-        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            // Type on a path keeps its path: the anchor goes only while two or more stay.
-            with_anchor_path(d, id, |path| {
+    let listed = crate::cmd::path::listed_with(s, p, C, |w, path, i| crate::cmd::path::listed_anchors(w, path, ("with", i), C))?;
+    // Each path once, with all its anchors that go: removing one numbers the others anew.
+    let mut anchors: BTreeMap<NodeId, BTreeSet<(usize, usize)>> = BTreeMap::from([(id, BTreeSet::from([(si, ai)]))]);
+    for (id, more) in listed.into_iter().filter(|(_, more)| !more.is_empty()) {
+        anchors.entry(id).or_default().extend(more);
+    }
+    let ids: Vec<NodeId> = anchors.keys().copied().collect();
+    let remove = |d: &mut Document, sel: &mut Selection| -> Result<bool> {
+        let mut gone = false;
+        for (&path, refs) in &anchors {
+            let removed = remove_anchors_from(d, sel, path, refs, curvature)?;
+            gone |= removed && path == id;
+        }
+        Ok(gone)
+    };
+    let removed = holding(s, ids.iter().copied(), |s| {
+        // The curve refitted where the anchor was can reach farther than it did.
+        s.edit_with_unselected_geometry("Delete Anchor Point", remove, |_| ids.iter().copied())
+    })?;
+    Ok(json!({ "removedObject": removed }))
+}
+
+/// Removes the anchors `refs` of `id`, a path or type on a path. True when the path went with them.
+fn remove_anchors_from(d: &mut Document, sel: &mut Selection, id: NodeId, refs: &BTreeSet<(usize, usize)>, curvature: bool) -> Result<bool> {
+    if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        // Type on a path keeps its path: the anchor goes only while two or more stay.
+        with_anchor_path(d, id, |path| {
+            for &(si, ai) in refs.iter().rev() {
                 let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
                 if ai >= sp.anchors.len() {
                     return Err(EngineError::Other("no such anchor".into()));
@@ -128,30 +174,31 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     po::remove_anchors(sp, &[ai]);
                 }
-                Ok(())
-            })?;
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            return Ok(false);
-        }
-        let path = match d.node(id).map(|n| &n.kind) {
-            Some(NodeKind::Path { path, .. }) => path,
-            Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
-            None => return Err(EngineError::NoNode(id)),
-        };
+            }
+            Ok(())
+        })?;
+        sel.anchors.remove(&id);
+        sel.segments.remove(&id);
+        return Ok(false);
+    }
+    let path = match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => path,
+        Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
+        None => return Err(EngineError::NoNode(id)),
+    };
+    for &(si, ai) in refs {
         let sp = path.subpaths.get(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
         if ai >= sp.anchors.len() {
             return Err(EngineError::Other("no such anchor".into()));
         }
-        let mut emptied = Beside::replacing(d, &[id]);
-        let removed = remove_anchors_of(d, sel, &mut emptied, id, vec![(si, ai)], curvature)?;
-        emptied.finish(d)?;
-        if removed {
-            sel.remove(id);
-        }
-        Ok(removed)
-    })?;
-    Ok(json!({ "removedObject": removed }))
+    }
+    let mut emptied = Beside::replacing(d, &[id]);
+    let removed = remove_anchors_of(d, sel, &mut emptied, id, refs.iter().copied().collect(), curvature)?;
+    emptied.finish(d)?;
+    if removed {
+        sel.remove(id);
+    }
+    Ok(removed)
 }
 
 pub(super) fn remove_anchors(s: &mut Session, _: &Value) -> Result<Value> {
@@ -387,7 +434,12 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
-    let smooth = str_param(p, "to") == Some("smooth");
+    // A saved step whose `to` is not "smooth" retracts both handles, as when it was recorded.
+    let smooth = if crate::cmd::is_reading_saved_step() {
+        p.get("to").is_some_and(|to| to == "smooth")
+    } else {
+        crate::cmd::object::choice(p, C, "to", &["corner", "smooth"])?.ok_or_else(|| bad(C, "missing `to`"))? == "smooth"
+    };
     check_numbers(p, &["x", "y"], C)?;
     let target = match (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) {
         (Some(x), Some(y)) => Some(Point::new(x, y)),
@@ -397,58 +449,138 @@ pub(super) fn convert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     if target.is_some_and(|q| !within_input_bound(q)) {
         return Err(bad(C, "x and y must be finite"));
     }
-    s.edit("Convert Anchor Point", |d, _| {
-        with_anchor_path(d, id, |path| {
-            let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            if smooth && target.is_none() {
-                if ai >= sp.anchors.len() {
-                    return Err(EngineError::Other("no such anchor".into()));
+    let at = crate::cmd::path::anchor_at_param(p, C)?;
+    s.edit_with_unselected_geometry(
+        "Convert Anchor Point",
+        |d, _| {
+            with_anchor_path(d, id, |path| {
+                let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
+                if let Some(to) = at {
+                    let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                    crate::cmd::path::place_anchor(a, to);
                 }
-                // Without a handle position the anchor curves as the Curvature tool curves a point; one
-                // with no direction to take stays as it is.
-                vectorcraft_tools::draw2::curvature_smooth(sp, ai);
-                return Ok(());
-            }
-            let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
-            match target {
-                Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
-                _ => a.retract(),
-            }
-            Ok(())
-        })
-    })?;
+                if smooth && target.is_none() {
+                    if ai >= sp.anchors.len() {
+                        return Err(EngineError::Other("no such anchor".into()));
+                    }
+                    // Without a handle position the anchor curves as the Curvature tool curves a point; one
+                    // with no direction to take stays as it is.
+                    vectorcraft_tools::draw2::curvature_smooth(sp, ai);
+                    return Ok(());
+                }
+                let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+                match target {
+                    Some(t) if smooth && t.distance(a.p) > 1e-9 => *a = Anchor::smooth(a.p, t),
+                    _ => a.retract(),
+                }
+                Ok(())
+            })
+        },
+        |_| Some(id),
+    )?;
     ok()
 }
 
+/// The segments the `with` of `cmd` (`path.reshapeSegment`, `path.insertAnchor`, `path.editSegment`)
+/// lists: object, subpath, segment, and whether it runs the other way.
+pub(in super::super) fn listed_segments(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, usize, usize, bool)>> {
+    let listed = crate::cmd::path::listed_with(s, p, cmd, |w, _, i| {
+        let segment = usize_opt(w, "segment", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing segment")))?;
+        Ok((usize_opt(w, "subpath", cmd)?.unwrap_or(0), segment, switch_or(w, "reversed", false, cmd)?))
+    })?;
+    Ok(listed.into_iter().map(|(id, (si, seg, reversed))| (id, si, seg, reversed)).collect())
+}
+
+/// `path.reshapeSegment`: bends a segment so that its point at `t` moves by `(dx, dy)`, and the
+/// segments `with` lists alike, as one undo step. Handles that ended at one place at the segments' ends still do
+/// ([`keeping_shared`]), those of the anchors in `follow` too.
 pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reshapeSegment";
+    let drawn = switch_or(p, "drawn", false, C)?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = usize_req(p, "segment", C)?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.05, 0.95);
+    // A point too near an end of the segment can't bend it, so the bend is at 0.05 to 0.95.
+    let t = crate::cmd::number_in(p, "t", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);
     let dv = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < MAX_INPUT) {
         return Err(bad(C, "invalid delta"));
     }
-    let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
-    s.edit("Reshape", |d, _| {
+    let bend = SegmentBend::from_params(s, p, C)?;
+    let mut listed = BTreeSet::from([(id, si, seg)]);
+    // Each segment once, with where on it the point that moves is and the move as its path is stored.
+    let mut bends = vec![(id, si, seg, false, dv)];
+    for (id, si, seg, reversed) in listed_segments(s, p, C)? {
+        if listed.insert((id, si, seg)) {
+            bends.push((id, si, seg, reversed, dv));
+        }
+    }
+    if drawn {
+        let doc = &s.doc()?.doc;
+        for (id, .., dv) in &mut bends {
+            *dv = stored_offset(doc, *id, *dv);
+            let within = dv.hypot() < MAX_INPUT;
+            if !within {
+                return Err(bad(C, "invalid delta"));
+            }
+        }
+    }
+    let doc = &s.doc()?.doc;
+    let ends = |&(id, si, seg, ..): &ReshapeTarget| {
+        let count = doc.node(id).and_then(|n| n.anchor_path()?.subpaths.get(si).map(|sp| sp.anchors.len()));
+        count.filter(|n| seg < *n).map(|n| [((id, si, seg), true), ((id, si, (seg + 1) % n), false)])
+    };
+    let edited = bends.iter().filter_map(ends).flatten().collect();
+    let followed = Followed { cmd: C, edited, mirrored: BTreeSet::new(), between_edited: bends.len() > 1, turns: true, in_steps: false };
+    let edit = |s: &mut Session| {
+        s.edit_with_unselected_geometry(
+            "Reshape",
+            |d, _| reshape_segments(d, &bends, bend, t, drawn),
+            |()| bends.iter().map(|b| b.0).collect::<Vec<_>>(),
+        )
+    };
+    keeping_shared(s, p, followed, |s| {
+        if drawn {
+            holding(s, bends.iter().map(|b| b.0), edit)?;
+        } else {
+            edit(s)?;
+        }
+        ok()
+    })
+}
+
+/// Segment `.2` of subpath `.1` of a path, whether it runs the other way, and the move as its path is stored.
+type ReshapeTarget = (NodeId, usize, usize, bool, Vec2);
+
+/// Bend each of `bends`, the main segment first, so its point at `t` moves. With Keep Handle Angles, one that nearly
+/// lies on the main segment takes the changes of its handles, so the two stay as near each other.
+fn reshape_segments(d: &mut Document, bends: &[ReshapeTarget], bend: SegmentBend, t: f64, drawn: bool) -> Result<()> {
+    let mut primary: Option<SegmentMotion> = None;
+    let keep = bend == SegmentBend::KeepAngles && bends.len() > 1;
+    for &(id, si, seg, reversed, dv) in bends {
+        let frame = if drawn && keep { drawn_transform(d, id) } else { craft_geom::Affine::IDENTITY };
         with_anchor_path(d, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            let bent = if perpendicular {
-                sp.bend_segment_perpendicular(seg, t, dv)
-            } else if keep_angles {
-                sp.bend_segment_keeping_angles(seg, t, dv)
-            } else {
-                sp.bend_segment(seg, t, dv)
-            };
-            if !bent {
+            if seg >= sp.segment_count() {
                 return Err(EngineError::Other("no such segment".into()));
             }
+            if let Some(motion) = primary {
+                let motion = if reversed { motion.reversed() } else { motion };
+                if motion.apply(sp, seg, frame, false) {
+                    return Ok(());
+                }
+            }
+            let before = frame * sp.segment(seg);
+            if !bend.apply(sp, seg, if reversed { 1.0 - t } else { t }, dv) {
+                return Err(EngineError::Other("no such segment".into()));
+            }
+            if keep && primary.is_none() {
+                primary = Some(SegmentMotion { before, after: frame * sp.segment(seg) });
+            }
             Ok(())
-        })
-    })?;
-    ok()
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

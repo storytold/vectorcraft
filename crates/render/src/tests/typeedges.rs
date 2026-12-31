@@ -862,6 +862,31 @@ fn type_outside_its_frame_is_drawn() {
     assert!(outside(&page(TypeAntiAlias::None)) > 20, "None type draws it there too");
 }
 
+/// Pixels of type are not kept when the cells of its contour gradient depend on the frame's size.
+#[test]
+fn type_with_a_contour_gradient_of_larger_cells_is_drawn_again() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+    let d = page(TypeAntiAlias::Crisp, Some(FillLayer::new(Paint::Gradient(Box::new(paint)))));
+    // Fonts that change between the two frames would draw the type again too.
+    let frames = crate::contour::with_cell_limit(1000, || {
+        crate::tests_fontchange::with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            ["first", "second"].map(|frame| {
+                r.render(&d, W, H, Affine::IDENTITY, &RenderOptions::default());
+                (frame, r.stats)
+            })
+        })
+    });
+    for (frame, stats) in frames {
+        assert!(stats.view_sized > 0 && stats.contour_fallbacks == 0, "the {frame} frame has larger cells");
+        assert_eq!(stats.type_edges, 1, "the {frame} frame draws the type");
+    }
+}
+
 /// A frame draws Crisp type from the pixels an earlier frame kept when the view only moved by
 /// whole pixels, and they are the pixels a new renderer draws. Another zoom, another method, a pan
 /// that brings more of the type into view, a pan by part of a pixel and other edge smoothing draw
@@ -961,6 +986,25 @@ fn discarded_white_character_overprints_keep_the_selected_type_edges() {
         let yellow = with_ink(TypeAntiAlias::Crisp, stroke, Color::rgb(1.0, 1.0, 0.0), true, true);
         assert_eq!(alphas(&yellow, &opts), sharp, "overprinting ink uses Sharp");
     }
+}
+
+/// A character stroke at 0% opacity draws nothing, so its overprint doesn't turn off the edge method of the fill.
+#[test]
+fn an_invisible_overprinting_character_stroke_keeps_the_selected_type_edges() {
+    let stroked = |anti_alias, stroke_opacity| {
+        let mut d = page(anti_alias, None);
+        let art = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut art[0]).kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.stroke = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+        (style.stroke_width, style.stroke_opacity, style.overprint_stroke) = (2.0, stroke_opacity, true);
+        d
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    let plain = alphas(&page(TypeAntiAlias::Crisp, None), &opts);
+    assert_eq!(alphas(&stroked(TypeAntiAlias::Crisp, 0.0), &opts), plain);
+    let [crisp, sharp] = [TypeAntiAlias::Crisp, TypeAntiAlias::Sharp].map(|a| alphas(&stroked(a, 1.0), &opts));
+    assert_eq!(crisp, sharp, "a visible overprinting stroke uses Sharp");
 }
 
 /// The warm draw count and source reads on a cached separation redraw with stable font inputs.

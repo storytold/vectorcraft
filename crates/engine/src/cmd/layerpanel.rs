@@ -3,15 +3,21 @@
 //! counterparts, Locate Object. Rows default to the highlighted ones, else the current layer (see
 //! [`super::layer`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::SubPath;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, TextKind, TextObject, TextWrap, WrapShape};
 
-use super::layer::{NewLayers, row_roots, rows_param};
+use super::buildcmds::LivePaintMove;
+use super::intertwine::SettledWraps;
+use super::layer::{MAX_ROWS, NewLayers, can_leave, refuse_on_locked_artboard, row_roots, rows_param};
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
+use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -20,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), or for the sources group of a Live Paint group or a Shaper Group. Rows that leave a Live Paint group's paths or an Intertwine group change that group, and an object that leaves a live object or compound path takes its text wrap options along, and a path that leaves a compound path takes its look, as layer.move does. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id, warning? (objects that left a live object or a released clipping path lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             merge
         ),
@@ -29,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             flatten
         ),
@@ -38,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up; an error when the copies would hold more than 250,000 objects in all, the art of their opacity masks included. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. Also refused when area type in a clipping path would wrap around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go to the top of the layer. One undo step → {ids, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             release
         ),
@@ -47,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Build)",
             ["Window", "Layers"],
             None,
-            "{id?} layer.releaseToLayers with build: true → {ids}",
+            "{id?} layer.releaseToLayers with build: true; also refused in a clipping path when the copies can change its shape: a Pathfinder effect other than Trap combines its objects, or one of the objects to copy is or holds a threaded text frame that takes a paragraph, list numbers or polytonic Greek from the rest of its story, or area type with an object below it, or in the same group, that has text wrap options → {ids}",
             has_doc,
             |s, p| {
                 let mut p = p.clone();
@@ -64,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reverse Order",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group; each keeps the places the others held. One undo step",
+            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group, or of two or more top-level layers; each keeps the places the others held. A clipping path, the sources group of a Shaper Group and the boundary of a Repeater keep their places and do not count as rows. Ruler guides stay above the art and are reversed apart from it. One undo step",
             has_doc,
             reverse
         ),
@@ -230,14 +236,193 @@ fn template(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "on": on }))
 }
 
+/// Whether `id` is the clipping path of the clip group or clipping layer that holds it.
+pub(super) fn is_clipping_path(d: &Document, id: NodeId) -> bool {
+    d.position(id).is_some_and(|(parent, i, _)| parent.and_then(|p| d.node(p)).and_then(Node::clipping_path_index) == Some(i))
+}
+
+/// The clipping paths that the art of a layer or group is in.
+pub(super) struct ClippingPathsAround {
+    holder: Option<NodeId>,
+    /// From the outermost to the innermost, which may be the holder.
+    paths: Vec<NodeId>,
+    /// Whether the innermost clipping path takes its shape from every shown object of the holder, as
+    /// that object is. Each container below the clipping path is a shown layer or plain group without
+    /// effects. A live object, such as a compound shape or a Live Paint group, is not a plain group.
+    /// The clipping path and those containers have no clipping masks of their own. The clipping path
+    /// has no Pathfinder effect other than Trap that combines its objects.
+    direct: bool,
+    /// Whether a container from the outermost clipping path through the holder, inclusive,
+    /// has a Pathfinder effect other than Trap.
+    combined: bool,
+}
+
+impl ClippingPathsAround {
+    /// Of the art directly in `holder` (`None`: the top level).
+    pub(super) fn of(d: &Document, holder: Option<NodeId>) -> Self {
+        let chain = holder.and_then(|id| d.ancestry(id)).unwrap_or_default();
+        let paths: Vec<NodeId> = chain.iter().copied().filter(|id| is_clipping_path(d, *id)).collect();
+        let innermost = paths.last().copied();
+        let combines = |id: Option<NodeId>| id.and_then(|id| d.node(id)).is_some_and(vectorcraft_render::effects::cuts_members);
+        let plain = |id: &NodeId| {
+            d.node(*id).is_some_and(|n| {
+                (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && !super::flatten::is_live_group(n))
+                    && n.visible
+                    && !n.clips()
+                    && n.appearance.effects.is_empty()
+                    && n.appearance.items.iter().all(|item| item.effects().is_empty())
+            })
+        };
+        let path_clips = innermost.and_then(|id| d.node(id)).is_some_and(Node::clips);
+        let direct = !path_clips && !combines(innermost) && chain.iter().rev().take_while(|id| Some(**id) != innermost).all(plain);
+        let combined = paths.first().is_some_and(|outermost| chain.iter().skip_while(|id| *id != outermost).any(|id| combines(Some(*id))));
+        Self { holder, paths, direct, combined }
+    }
+
+    /// Whether art can go from `from` into this layer, or into a new layer in it, with every clipping
+    /// path keeping its shape. Both can be outside every clipping path. Inside clipping paths, they
+    /// must share the same clipping paths and be the same layer or both be direct. The destination
+    /// must also have no combining Pathfinder effect in its clipping path ancestry.
+    /// Hidden art and guides made from paths count as art: they join the shape once shown or released.
+    pub(super) fn keep_shape(&self, from: &Self) -> bool {
+        self.paths == from.paths && (self.paths.is_empty() || !self.combined && (self.holder == from.holder || self.direct && from.direct))
+    }
+}
+
+/// Whether the objects of group `id` can go into sublayers of the layer holding it with every clipping
+/// path keeping its shape. The clipping path that `id` is or is in would lose them, and a clipping
+/// path that `id` is a clip group in would also take its shape from the art that `id` clips.
+fn release_keeps_clipping_paths(d: &Document, id: NodeId) -> bool {
+    ClippingPathsAround::of(d, d.layer_containing(id)).keep_shape(&ClippingPathsAround::of(d, Some(id)))
+}
+
+/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its
+/// clipping path.
+fn releasable_objects(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let clip = n.clipping_path_index().filter(|_| n.is_layer());
+    let objects = n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != clip).map(|(_, c)| c);
+    objects.filter(|c| !c.is_layer() && !c.is_ruler_guide())
+}
+
+/// Whether the copies that Build makes of the objects of layer or group `id` keep the shape of every
+/// clipping path `id` is or is in. A Pathfinder effect takes each copy as another object, and the glyphs
+/// of copied type can lie elsewhere ([`copies_keep_glyphs`]).
+fn build_keeps_clipping_paths(d: &Document, id: NodeId) -> bool {
+    let around = ClippingPathsAround::of(d, Some(id));
+    if around.paths.is_empty() {
+        return true;
+    }
+    let objects: Vec<&Arc<Node>> = d.node(id).into_iter().flat_map(releasable_objects).collect();
+    // The top layer keeps the originals.
+    let copied = objects.split_last().map_or(&[][..], |(_, copied)| copied);
+    copied.is_empty() || !around.combined && copies_keep_glyphs(copied)
+}
+
+/// Whether type in the copies that Build makes of `copied`, bottom first, is laid out as in the
+/// originals. The copy of a frame that takes list numbers, a paragraph or polytonic Greek from its thread
+/// starts a story of its own. Area type wraps around objects above it only, and an object with text wrap
+/// options that lies below the type is above the copy of that type in a lower layer.
+fn copies_keep_glyphs(copied: &[&Arc<Node>]) -> bool {
+    let mut wraps_below = false;
+    copied.iter().all(|o| {
+        let (mut threaded, mut area) = (false, false);
+        o.walk(&mut |c| {
+            let wraps = c.extras().wrap.is_some();
+            wraps_below |= wraps;
+            if let NodeKind::Text(t) = &c.kind {
+                threaded |= super::threads::holds_frame_state(t);
+                area |= !wraps && matches!(t.kind, TextKind::Area { .. });
+            }
+        });
+        !(threaded || area && wraps_below)
+    })
+}
+
+/// Refuses an edit of the art in top-level layer `layer` after which type in a clipping path wraps around
+/// other shapes than before.
+fn keep_clipping_type_wrap(stage: EditValidation<'_>, layer: Option<NodeId>) -> Result<()> {
+    let EditValidation::BeforeCommit { before, doc, .. } = stage else { return Ok(()) };
+    let (mut was, mut now) = (HashMap::new(), HashMap::new());
+    if let Some(layer) = layer.and_then(|id| before.node(id)) {
+        clipping_type(layer, false, &mut was);
+    }
+    if was.is_empty() {
+        return Ok(());
+    }
+    if let Some(layer) = layer.and_then(|id| doc.node(id)) {
+        clipping_type(layer, false, &mut now);
+    }
+    if was.iter().any(|(id, t)| now.get(id).is_some_and(|now| !same_wrap(&t.wrap, &now.wrap))) {
+        return Err(bad(
+            "layer.releaseToLayers",
+            "type in a clipping path would wrap around objects in another way; release the clipping mask first",
+        ));
+    }
+    Ok(())
+}
+
+/// The type objects of `n` that are clipping paths or in one. `clips`: `n` is one or in one.
+fn clipping_type<'a>(n: &'a Node, clips: bool, out: &mut HashMap<NodeId, &'a TextObject>) {
+    if clips && let NodeKind::Text(t) = &n.kind {
+        out.insert(n.id, t);
+    }
+    let path = n.clipping_path_index();
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        clipping_type(c, clips || Some(i) == path, out);
+    }
+}
+
+/// Whether type wraps around the same outlines with the same options in `a` and `b`. The outlines of a
+/// group's members can be together in one shape or apart, and copies can repeat them. Together and apart
+/// differ with Invert Wrap, where type keeps to the area that all shapes share, with a negative
+/// offset, which shrinks the joined area once, and for a group that type wraps around by its bounding
+/// rectangle ([`vectorcraft_text::wraps_by_box`]): such shapes compare whole.
+fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
+    fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+        a == b || a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o))
+    }
+    if a == b {
+        return true;
+    }
+    // The shapes that compare whole, with whether type wraps by their box, and the outlines of the others.
+    type Parts = (Vec<(WrapShape, bool)>, Vec<(TextWrap, SubPath)>);
+    let parts = |shapes: &[WrapShape]| -> Parts {
+        let boxed = vectorcraft_text::wraps_by_box(shapes);
+        let (split, whole): (Vec<_>, Vec<_>) = shapes.iter().zip(boxed).partition(|(s, by_box)| !by_box && !s.wrap.invert && s.wrap.offset >= 0.0);
+        let outlines = split.into_iter().flat_map(|(s, _)| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect();
+        (whole.into_iter().map(|(s, by_box)| (s.clone(), by_box)).collect(), outlines)
+    };
+    let ((whole_a, outlines_a), (whole_b, outlines_b)) = (parts(a), parts(b));
+    same(&whole_a, &whole_b) && same(&outlines_a, &outlines_b)
+}
+
+/// Whether [`can_release_to_layers`] allows Release to Layers (Build) for `id` too: its copies keep the
+/// shape of every clipping path.
+pub fn can_build_layers(d: &Document, id: NodeId) -> bool {
+    can_release_to_layers(d, id) && build_keeps_clipping_paths(d, id)
+}
+
+/// Whether `id` is a layer or group with objects to release. A group whose release could change the
+/// shape of a clipping path is excluded. The command also refuses a release that changes how type in a
+/// clipping path wraps, which it finds out from the result.
+pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| {
+        (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && release_keeps_clipping_paths(d, id)) && releasable_objects(n).next().is_some()
+    })
+}
+
 /// Move the contents of `others` (layers give their children, anything else itself; none inside
 /// another) into layer `into`, keeping the document's stacking order, then delete the emptied
-/// layers.
-fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
+/// layers. Their clipping masks are released, and so is that of `into` when an object or
+/// sublayer comes in from outside it. Objects that leave an Intertwine group, another live object or
+/// a compound path are settled as `layer.move` settles them ([`super::intertwine::settle_members`]).
+/// Returns the roots to fit and the document before the edit when those roots may need fitting.
+fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<(SettledWraps, Option<Document>)> {
     let listed: HashSet<NodeId> = others.iter().copied().collect();
     let own: Vec<NodeId> =
         d.node(into).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).filter(|c| !listed.contains(c)).collect()).unwrap_or_default();
-    let (mut moved, mut emptied) = (vec![], vec![]);
+    // `rows`: the listed rows that are not layers.
+    let (mut moved, mut emptied, mut rows) = (vec![], vec![], vec![]);
     for id in others {
         let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
         if n.is_layer() {
@@ -245,7 +430,27 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
             emptied.push(*id);
         } else {
             moved.push(*id);
+            rows.push(*id);
         }
+    }
+    let placed = super::intertwine::Placed::leaving(d, &rows, Some(into));
+    let left = super::intertwine::groups_of(d, others);
+    // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
+    // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
+    let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
+    let released = moved.iter().any(outside).then_some(into);
+    let unclipped: Vec<NodeId> = emptied.iter().copied().chain(released).collect();
+    // A clipping path that clipped to where its members, or those of a group in it, overlap has the
+    // outline of all of them after it.
+    let masks: Vec<NodeId> = unclipped
+        .iter()
+        .filter_map(|id| d.node(*id)?.clipping_path())
+        .filter(|c| c.holds_clip_overlap() && c.holds_text_wrap())
+        .map(|c| c.id)
+        .collect();
+    let before = (!masks.is_empty() || super::intertwine::Placed::needs_before(&placed, &left)).then(|| d.clone());
+    for id in unclipped {
+        super::object::release_clip(d, id);
     }
     // Where everything is now: the merged layer stacks its contents in this order.
     let keys: HashMap<NodeId, Vec<usize>> = own.iter().chain(&moved).filter_map(|id| Some((*id, d.index_path(*id)?))).collect();
@@ -258,14 +463,14 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
     all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
-    Ok(())
+    let wraps = super::intertwine::settle_members(d, &placed, &left)?.with(masks);
+    Ok((wraps, before))
 }
 
-fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+/// The layer the rows `ids` merge into, the other rows, none inside another, and what the merge does
+/// to the Live Paint groups whose paths are among them, or why `layer.merge` does not take the rows.
+fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>, LivePaintMove)> {
     const C: &str = "layer.merge";
-    let ids = rows_param(s, p, C)?;
-    let st = s.doc()?;
-    let d = &st.doc;
     let mut seen = HashSet::new();
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some() && seen.insert(*id)).collect();
     if ids.len() < 2 {
@@ -291,16 +496,95 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     if others.iter().any(|o| around.contains(o)) {
         return Err(bad(C, "a layer can't be merged into its own sublayer"));
     }
-    s.edit("Merge Selected", |d, sel| {
-        merge_into(d, into, &others)?;
-        sel.prune(d);
-        sel.deselect_uneditable(d);
-        Ok(())
+    // Keep clipping paths in their containers. The target layer's own path can be included if it
+    // stays in place. Merging a sublayer moves its children up and removes the sublayer.
+    if others.iter().any(|o| is_clipping_path(d, *o) && (d.parent_of(*o) != Some(into) || is_layer(o))) {
+        return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
+    }
+    // A listed layer gives the art in it, and another row leaves its layer or group. An empty layer
+    // gives none.
+    let target = ClippingPathsAround::of(d, Some(into));
+    let keeps = |o: &NodeId| {
+        let node = d.node(*o);
+        if node.is_some_and(Node::is_ruler_guide) {
+            return true;
+        }
+        let layer = node.filter(|n| n.is_layer());
+        let holder = if layer.is_some() { Some(*o) } else { d.parent_of(*o) };
+        // An object directly in the target keeps its place as an operand of the clipping path.
+        if holder == Some(into) {
+            return true;
+        }
+        let empty = layer.is_some_and(|n| n.children().is_none_or(|c| c.iter().all(|c| c.is_ruler_guide())));
+        empty || target.keep_shape(&ClippingPathsAround::of(d, holder))
+    };
+    if !others.iter().all(keeps) {
+        return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
+    }
+    super::shaper::keep_source_groups(d, &others)?;
+    super::object::check_moved_masks(d, &others, Some(into))?;
+    let live_paint = LivePaintMove::plan(d, &others, Some(into), false)?;
+    Ok((into, others, live_paint))
+}
+
+/// Merge `others` into layer `into` as [`merge_plan`] planned it.
+fn merge_rows(d: &mut Document, sel: &mut Selection, into: NodeId, others: &[NodeId], live_paint: LivePaintMove) -> Result<()> {
+    let (wraps, before) = d.keep_template_sources(others, |d| merge_into(d, into, others))?;
+    live_paint.finish(d, sel, others)?;
+    wraps.fit(before.as_ref(), d)
+}
+
+/// Whether `layer.merge` and `layer.reverse` take the highlighted rows `ids` (their first [`MAX_ROWS`]).
+#[derive(Clone, Copy)]
+pub struct RowsTaken {
+    pub merge: bool,
+    pub reverse: bool,
+}
+
+/// Checks the highlighted rows `ids`, in order, for `layer.merge` and `layer.reverse`.
+pub fn rows_taken(d: &Arc<Document>, ids: &[NodeId]) -> RowsTaken {
+    TAKEN.with_borrow_mut(|kept| {
+        if let Some((doc, rows, taken)) = kept.as_ref()
+            && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(d))
+            && rows == ids
+        {
+            return *taken;
+        }
+        let first: Vec<NodeId> = ids.iter().copied().take(MAX_ROWS).collect();
+        let reverse = reverse_plan(d, &first).is_ok();
+        let merge = merge_plan(d, first).is_ok_and(|(into, others, live_paint)| {
+            can_leave(d, &others, |copy| merge_rows(copy, &mut Selection::default(), into, &others, live_paint))
+        });
+        let taken = RowsTaken { merge, reverse };
+        *kept = Some((Arc::downgrade(d), ids.to_vec(), taken));
+        taken
+    })
+}
+
+/// Holds the last document version weakly, along with its ordered rows and what takes them.
+type KeptRows = Option<(std::sync::Weak<Document>, Vec<NodeId>, RowsTaken)>;
+
+thread_local! {
+    static TAKEN: std::cell::RefCell<KeptRows> = const { std::cell::RefCell::new(None) };
+}
+
+fn merge(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = rows_param(s, p, "layer.merge")?;
+    let (into, others, live_paint) = merge_plan(&s.doc()?.doc, ids)?;
+    let ((), wrap_dropped) = with_dropped(|| {
+        s.edit("Merge Selected", |d, sel| {
+            merge_rows(d, sel, into, &others, live_paint)?;
+            sel.prune(d);
+            sel.deselect_uneditable(d);
+            Ok(())
+        })
     })?;
     let st = s.doc_mut()?;
     st.active_layer = Some(into);
     st.layer_rows = vec![into];
-    Ok(json!({ "id": into.0 }))
+    let mut reply = json!({ "id": into.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
@@ -317,18 +601,55 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let others: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && l.visible && !l.is_template()).map(|l| l.id).collect();
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
-    s.edit("Flatten Artwork", |d, sel| {
-        // Hidden layers are discarded with their guides.
-        d.remove_many(&hidden)?;
-        merge_into(d, into, &others)?;
-        sel.prune(d);
-        sel.deselect_uneditable(d);
-        Ok(())
+    refuse_on_locked_artboard(d, &hidden, C)?;
+    let ((), wrap_dropped) = with_dropped(|| {
+        // test-lint: allow kept-box no envelope holds a layer
+        s.edit("Flatten Artwork", |d, sel| {
+            // Hidden layers are discarded with their guides.
+            d.remove_many(&hidden)?;
+            let (wraps, before) = merge_into(d, into, &others)?;
+            wraps.fit(before.as_ref(), d)?;
+            sel.prune(d);
+            sel.deselect_uneditable(d);
+            Ok(())
+        })
     })?;
     let st = s.doc_mut()?;
     st.active_layer = Some(into);
     st.layer_rows = vec![into];
-    Ok(json!({ "id": into.0, "discarded": hidden.len() }))
+    let mut reply = json!({ "id": into.0, "discarded": hidden.len() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// The members of group `n` as they go to the layer it is in, and whether the group gave them text wrap
+/// options ([`Node::members_with_text_wrap`]): its own, or those it takes along from a live object it is
+/// in ([`super::textwrap::wrap_to_take_along`]). The clipping path of a clip group comes first, for the
+/// lowest layer: above the type it clipped, that type would wrap around it.
+fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
+    let along = d.parent_of(n.id).and_then(|from| super::textwrap::wrap_to_take_along(d, n.id, from, d.layer_containing(n.id)));
+    let mut n = Cow::Borrowed(n);
+    if along.is_some() {
+        n.to_mut().extras_mut().wrap = along;
+    }
+    let mut members = n.members_with_text_wrap();
+    if let Some(clip) = n.clipping_path_index() {
+        members[..=clip].rotate_right(1);
+    }
+    (members, n.text_wrap_for_members().is_some())
+}
+
+/// Object `o` in a layer that Build makes. When a layer below holds it too, with the text wrap options its
+/// group gave it (`again`), it goes without them, so type wraps around it once. Area type keeps them:
+/// without them it would wrap around the objects above it. So does hidden area type, which can be shown
+/// later.
+fn built(mut o: Arc<Node>, again: bool) -> Arc<Node> {
+    let mut holds_area_type = false;
+    o.walk(&mut |c| holds_area_type |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
+    if again && !holds_area_type {
+        Arc::make_mut(&mut o).clear_shown_text_wrap();
+    }
+    o
 }
 
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
@@ -345,80 +666,146 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let n = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
     let group = match n.kind {
         NodeKind::Layer { .. } => false,
+        NodeKind::Group { .. } if !release_keeps_clipping_paths(&st.doc, id) => {
+            return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
+        }
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
-    // Its objects, bottom first (sublayers and ruler guides stay as they are).
-    let objects: Vec<NodeId> = n.children().into_iter().flatten().filter(|c| !c.is_layer() && !c.is_ruler_guide()).map(|c| c.id).collect();
+    if build && !build_keeps_clipping_paths(&st.doc, id) {
+        return Err(bad(C, "copies can change the shape of a clipping path; release the clipping mask first"));
+    }
+    // The bottom of the layer, over a clipping path that lies there.
+    let layer_insert_index = usize::from(n.clipping_path_index() == Some(0));
+    // Its objects, bottom first (sublayers, ruler guides and a layer's clipping path stay as they are).
+    let (objects, wraps): (Vec<Arc<Node>>, bool) = if group {
+        let (members, wraps) = group_members(&st.doc, n);
+        (members.into_iter().filter(|c| !c.is_layer() && !c.is_ruler_guide()).collect(), wraps)
+    } else {
+        (releasable_objects(n).cloned().collect(), false)
+    };
+    // Whether a guide in the group has the group's text wrap options too, as its clipping path does.
+    let guides_too = n.holds_only_guides() || n.clipping_path_index().is_some();
+    let ids: Vec<NodeId> = objects.iter().map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
-    let new = s.edit(if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" }, |d, sel| {
+    if build {
+        // Each object is copied into every new layer above its own but the top one, which keeps the objects.
+        super::object::check_copied_objects(objects.iter().rev().enumerate().map(|(above, o)| (&**o, above)))?;
+    }
+    // A group's objects leave the live object it is in.
+    let into = st.doc.layer_containing(id);
+    let freed = group && st.doc.parent_of(id).is_some_and(|from| super::textwrap::leaves_live_object(&st.doc, from, into));
+    // The layers that keep separated clipping paint out of their effect bounds, when this is such paint.
+    let kept_out = super::addons::layers_keeping_out(&st.doc, id);
+    let top = st.doc.layer_of(id);
+    let to_layers = |d: &mut Document, sel: &mut Selection| -> Result<Vec<NodeId>> {
+        let before = freed.then(|| d.clone());
         // A group's objects go into sublayers of the layer holding it, where it was.
         let (parent, index) = if group {
             let layer = d.layer_containing(id).ok_or(EngineError::NoNode(id))?;
             let (par, i, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
             if par == Some(layer) { (layer, i) } else { (layer, usize::MAX) }
         } else {
-            (id, 0)
+            (id, layer_insert_index)
         };
-        let originals = d.remove_many(&objects)?;
-        if group {
-            d.remove(id)?;
-        }
-        let mut names = NewLayers::of(d);
-        let mut layers = Vec::with_capacity(originals.len());
-        let last = originals.len().saturating_sub(1);
-        for k in 0..originals.len() {
-            let mut layer = names.make(d, None);
-            let held: Vec<Arc<Node>> = if build {
-                // Copies of the objects below and itself; the top layer keeps the originals.
-                (0..=k).filter_map(|j| originals.get(j)).map(|o| if k == last { o.clone() } else { Arc::new(d.reid(o)) }).collect()
+        let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
+            // test-lint: allow unsettled-members the objects leave a layer, or a group whose text wrap `group_members` gives them
+            let removed = d.remove_many(&ids)?;
+            let originals = if group {
+                d.remove(id)?;
+                &objects
             } else {
-                originals.get(k).cloned().into_iter().collect()
+                &removed
             };
-            if let Some(ch) = layer.children_mut() {
-                ch.extend(held);
+            let mut names = NewLayers::of(d);
+            let mut layers = Vec::with_capacity(originals.len());
+            let last = originals.len().saturating_sub(1);
+            for k in 0..originals.len() {
+                let mut layer = names.make(d, None);
+                let held: Vec<Arc<Node>> = if build {
+                    // Copies of the objects below and itself; the top layer keeps the originals.
+                    let all = originals.get(..=k).unwrap_or_default();
+                    let all = if k == last { all.to_vec() } else { d.reid_connector_parts(all).into_iter().map(Arc::new).collect() };
+                    // A guide among artwork has its own options, which the group did not give it.
+                    let given = |o: &Node| wraps && (guides_too || !o.holds_only_guides());
+                    let again = all.iter().enumerate().map(|(i, o)| i < k && given(o)).collect::<Vec<_>>();
+                    all.into_iter().zip(again).map(|(o, again)| built(o, again)).collect()
+                } else {
+                    originals.get(k).cloned().into_iter().collect()
+                };
+                if let Some(ch) = layer.children_mut() {
+                    ch.extend(held);
+                }
+                names.add(&layer);
+                layers.push(Arc::new(layer));
             }
-            names.add(&layer);
-            layers.push(Arc::new(layer));
-        }
-        let new: Vec<NodeId> = layers.iter().map(|l| l.id).collect();
-        let ch = d.children_mut(Some(parent))?;
-        // Below the parent's ruler guides.
-        let at = index.min(Node::guide_run_start(ch));
-        ch.splice(at..at, layers);
+            let new: Vec<NodeId> = layers.iter().map(|l| l.id).collect();
+            let ch = d.children_mut(Some(parent))?;
+            // Below the parent's ruler guides.
+            let at = index.min(Node::guide_run_start(ch));
+            ch.splice(at..at, layers);
+            super::addons::keep_out(d, &kept_out, id, &new);
+            Ok(new)
+        })?;
         // Copied type whose layout caches `reid` dropped has them again.
         if build {
             super::typecmd::refresh_bounds_of(d, &new);
         }
+        if let Some(before) = &before {
+            super::intertwine::fit_freed_wraps(before, d, new.iter().copied())?;
+        }
         sel.prune(d);
         Ok(new)
-    })?;
+    };
+    let label = if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" };
+    let (new, wrap_dropped) = with_dropped(|| s.edit_validated(label, to_layers, |stage| keep_clipping_type_wrap(stage, top)))?;
     s.doc_mut()?.layer_rows = new.clone();
-    Ok(json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    let mut reply = json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
+}
+
+/// The places that Reverse Order turns around among the rows `ids`, for each layer or group holding two
+/// or more of them (None: the top-level layers), or why `layer.reverse` does not take them. A row whose
+/// place gives it its role ([`keeps_place`]) is left out. A layer's ruler guides (true in the key) lie
+/// above its art, so they are turned around apart from it.
+fn reverse_plan(d: &Document, ids: &[NodeId]) -> Result<ReversedSlots> {
+    let mut by_parent = ReversedSlots::new();
+    for id in row_roots(d, ids).into_iter().filter(|id| !keeps_place(d, *id)) {
+        if let Some((parent, i, _)) = d.position(id) {
+            by_parent.entry((parent, d.node(id).is_some_and(Node::is_ruler_guide))).or_default().push(i);
+        }
+    }
+    by_parent.retain(|_, slots| slots.len() >= 2);
+    if by_parent.is_empty() {
+        return Err(bad(
+            "layer.reverse",
+            "highlight two or more objects, sublayers or ruler guides of one layer or group, or two or more top-level layers; a clipping path, a Shaper Group's sources group and a Repeater's boundary keep their places, and ruler guides are reversed apart from the art",
+        ));
+    }
+    Ok(by_parent)
+}
+
+/// The places [`reverse_plan`] finds, by the container and whether they hold ruler guides.
+type ReversedSlots = HashMap<(Option<NodeId>, bool), Vec<usize>>;
+
+/// Whether another object in the place of `id` would take over its role: the clipping path of a clip
+/// group or clipping layer, the sources group of a Shaper Group, or the boundary of a Repeater.
+fn keeps_place(d: &Document, id: NodeId) -> bool {
+    let boundary = || match d.parent_of(id).and_then(|p| d.node(p)).map(|p| &p.kind) {
+        Some(NodeKind::Repeat(r)) => r.boundary().is_some_and(|b| b.id == id),
+        _ => false,
+    };
+    is_clipping_path(d, id) || super::shaper::is_source_group(d, id) || boundary()
 }
 
 fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "layer.reverse";
-    let ids = rows_param(s, p, C)?;
-    let d = &s.doc()?.doc;
-    let ids = row_roots(d, &ids);
-    // Rows grouped by the layer or group holding them (None: top-level layers).
-    let mut by_parent: Vec<(Option<NodeId>, Vec<usize>)> = vec![];
-    for id in &ids {
-        let Some((par, i, _)) = d.position(*id) else { continue };
-        match by_parent.iter_mut().find(|(p, _)| *p == par) {
-            Some((_, v)) => v.push(i),
-            None => by_parent.push((par, vec![i])),
-        }
-    }
-    by_parent.retain(|(_, v)| v.len() >= 2);
-    if by_parent.is_empty() {
-        return Err(bad(C, "highlight two or more rows in one layer or group"));
-    }
+    let ids = rows_param(s, p, "layer.reverse")?;
+    let by_parent = reverse_plan(&s.doc()?.doc, &ids)?;
     s.edit("Reverse Order", |d, _| {
-        for (par, mut slots) in by_parent {
+        for ((par, _), mut slots) in by_parent {
             slots.sort_unstable();
             let ch = d.children_mut(par)?;
             let nodes: Vec<Arc<Node>> = slots.iter().filter_map(|i| ch.get(*i).cloned()).collect();

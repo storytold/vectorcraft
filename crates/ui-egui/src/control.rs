@@ -9,9 +9,9 @@
 //! - `ui.menu.list`: flattened menu tree
 //! - `ui.contextMenu.list`: the canvas context menu for the current selection, flattened
 //! - `ui.tool.select {tool}`, `ui.tool.list`
-//! - `ui.pointer {events:[{kind: down|drag|up|move|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
-//!   drive the active tool through the same path as the mouse; the reply waits for an edit the
-//!   gesture started on another thread
+//! - `ui.pointer {events:[{kind: down|drag|up|move|leave|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
+//!   drive the active tool through the same path as the mouse (`leave`, which needs no `x` and `y`, is the pointer
+//!   leaving the canvas); the reply waits for an edit the gesture started on another thread
 //! - `ui.key`, `ui.type` (`ui.text`), `ui.move`, `ui.click`, `ui.wheel`, `ui.release`, `ui.ime`,
 //!   `ui.capsLock`: real input queued on the window host ([`synthetic::input_method`]), answered
 //!   once it was processed; `ui.drag {x, y, toX, toY, steps?}` is a held click, moves and a release
@@ -44,6 +44,10 @@
 //!   Background Save or Background Export on. A `wait` other than true, false or null is refused
 
 use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use vectorcraft_ui_dialogs::control::leave_out_unreadable_step;
+use vectorcraft_ui_dialogs::control::{
+    DIALOG_PATHS, file_url_path, leave_out_unreadable_folders, path_member, percent_decoded, readable, readable_value, unreadable_path_like,
+};
 
 use craft::automation::control::JobId;
 use craft::automation::dialogs::MAX_DIALOG_FIELDS;
@@ -57,8 +61,10 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_engine::cmd::links::LinkBase;
+use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
+pub(crate) use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
 
@@ -135,16 +141,68 @@ fn ok(v: Value) -> Reply {
 pub(crate) fn err(e: impl std::fmt::Display) -> Reply {
     Reply::from_result(Err(e.to_string()))
 }
+/// Why a request in [`ANY_FILE_METHOD`] is refused while the window still shows something from another agent.
+pub(crate) const ANY_FILE_HELD: &str = "a dialog or a field in the VectorCraft window may hold a file from an agent that is kept to its folders: close it in the window first, then try again; nothing was run";
+
+/// Takes the request in `req` out of [`ANY_FILE_METHOD`] and says whether it was in one. A wrong one stays as it is, and
+/// is then refused as an unknown method.
+pub(crate) fn take_any_file(req: &mut ControlRequest) -> bool {
+    if req.method != ANY_FILE_METHOD {
+        return false;
+    }
+    let Some(given) = req.params.as_object() else { return false };
+    let known = given.keys().all(|key| matches!(key.as_str(), "method" | "params")) && given.get("params").is_none_or(Value::is_object);
+    let Some(method) = given.get("method").and_then(Value::as_str).filter(|method| known && *method != ANY_FILE_METHOD).map(str::to_owned) else {
+        return false;
+    };
+    req.method = method;
+    req.params = req.params.get_mut("params").map_or_else(|| json!({}), Value::take);
+    true
+}
+
+/// Whether `req` closes an undo group, as the last request of an atomic batch does.
+pub(crate) fn closes_undo_group(req: &ControlRequest) -> bool {
+    req.method == "engine.execute" && req.params["command"] == "edit.undoGroup.end"
+}
+
+/// How the error of a request that stopped with a panic starts.
+pub(crate) const INTERNAL_ERROR: &str = "internal error: ";
+/// The reply to a request that stopped with the panic `msg`.
+pub(crate) fn panicked(msg: &str) -> Reply {
+    err(format!("{INTERNAL_ERROR}{msg} (please report this bug)"))
+}
 fn wrap(r: Result<Value, String>) -> Reply {
     Reply::from_result(r)
 }
 
+/// The hosted dialogs open on `host` as a reply lists them (`ui.inspect`, `ui.dialog.set`), without the whole paths of
+/// files the request may not see.
+fn shown_dialogs(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost) -> Value {
+    let mut open = craft::automation::dialogs::inspect(host);
+    crate::dialogs::javascript_files::show_selected(app, &mut open);
+    crate::dialogs::save_for_web::output_settings::show_background(&mut open);
+    show_export_folder(&mut open);
+    open
+}
+
+/// Empties the folder of an open Export for Screens in the list of open `dialogs` a reply shows when the request may not
+/// read it: the window opens on a folder the document or the last export kept.
+fn show_export_folder(dialogs: &mut Value) {
+    for dialog in dialogs.as_array_mut().into_iter().flatten().filter(|d| d["key"] == crate::dialogs::export_for_screens::KIND) {
+        if let Some(Value::String(folder)) = dialog.pointer_mut("/fields/folder")
+            && !readable(folder.trim())
+        {
+            folder.clear();
+        }
+    }
+}
+
 /// The hosted dialog that `params` names (`dialog`: an id as a decimal string or a number, or `"top"` for the top
 /// one) as `ui.inspect` lists it, `{id, parent, key, fields}`, or null when none is open.
-fn set_dialog(host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
+fn set_dialog(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Value {
     let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Value::Null };
     let id = id.value().to_string();
-    let open = craft::automation::dialogs::inspect(host);
+    let open = shown_dialogs(app, host);
     open.as_array().and_then(|list| list.iter().find(|d| d["id"] == id.as_str())).cloned().unwrap_or(Value::Null)
 }
 
@@ -180,8 +238,7 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         }
         leave_out_unreadable_paths(fields);
     }
-    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
-    crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| shown_dialogs(app, host)));
     crate::dialogs::find_replace::show_action(app, &mut dialogs);
     // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
     if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
@@ -190,6 +247,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     if let (Some(open), Some(options)) = (dialogs.as_array_mut(), crate::prefs_dialog::inspect_options(app)) {
         open.push(options);
     }
+    // Until the first frame of a document is drawn, the canvas holds the last one of another.
+    let active = app.session.active().map(|st| st.uid as usize);
+    let own_frame = app.canvas.key.as_ref().is_some_and(|key| Some(key.doc) == active);
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -204,9 +264,12 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "taskBar": {"pinned": app.ui.task_bar_place.place.pinned},
         // The Quick Pen toolbar: pinned (not saved either); `ui.locate` finds where it shows.
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
+        // The checkboxes of the Asset Export panel and its menu, as they show for the active document (null without one).
+        "assetExport": crate::panels::asset_export::inspected(app),
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
-        "contourGradientFallback": app.canvas.key.is_some() && app.canvas.contour_fallback,
+        "contourGradientFallback": own_frame && app.canvas.contour_fallback,
+        "contourGradientReduced": own_frame && app.canvas.contour_reduced,
         // The display profile the canvas is drawn through, or why none (Preferences ›
         // User Interface › Use Monitor Profile for Canvas).
         "displayProfile": app.display_profile.status(app.session.prefs.monitor_profile_display),
@@ -257,8 +320,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "graphicsAdapter": app.graphics_adapter,
         // The menus are in the macOS menu bar rather than the window.
         "nativeMenuBar": app.services.native_menu.is_some(),
-        // Saves and exports still being written in the background (Background Save / Export).
-        "background": app.background.jobs.iter().filter(|j| !j.label.is_empty()).map(|j| j.label.as_str()).collect::<Vec<_>>(),
+        // Saves and exports still being written in the background (Background Save / Export), then those that wait for them.
+        "background": app.background.jobs.iter().map(|j| j.label.as_str()).filter(|l| !l.is_empty()).chain(app.background.queued_labels()).collect::<Vec<_>>(),
         // Current plug-in filter runs, separate from background saves and exports. Reading them
         // does not poll a worker or apply its output.
         "pluginRuns": crate::plugin_runs::inspect(app),
@@ -266,8 +329,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
         // Files still being read off the UI thread for Place (the Place dialog's OK, drops): their
-        // names, in the order they are placed.
-        "placing": app.placing.pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        // names, in the order they are placed. Linked files that changed on disk follow them, without those
+        // that only try again a file that could not be read.
+        "placing": app.placing.busy().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         // The screen color sampler is shown, waiting for the person at the computer
         // (`ui.sampleScreenColor`).
         // PLAN: assumed `ScreenPick::busy(&self) -> bool` on `app.screen_pick` (shell C2)
@@ -333,7 +397,7 @@ fn unreadable_library_ids(app: &VectorcraftApp) -> Hiding {
         .collect();
     // The longest first, so that an id that begins another one does not replace part of it.
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new() }
+    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new(), plug_in_params: false }
 }
 
 /// What a reply hides ([`hide_library_ids`]).
@@ -351,6 +415,8 @@ pub(crate) struct Hiding {
     /// The recovery folders in use and those a failure message named: a reply hides each, and each folder on the way
     /// to one that it writes as a whole path ([`Hiding::hide`]).
     folders: Vec<String>,
+    /// The request sets fields of a dialog whose fields are a plug-in's params ([`sets_plug_in_params`]).
+    plug_in_params: bool,
 }
 
 impl Hiding {
@@ -363,7 +429,11 @@ impl Hiding {
         written_paths(sent, ParamsPlace::top(None), false, &mut given);
         let kept = kept_written_paths(reply, &given);
         let mut paths = Vec::new();
-        sent_paths(sent, &mut paths);
+        if self.plug_in_params {
+            sent_paths(&without_own_fields(sent), &mut paths);
+        } else {
+            sent_paths(sent, &mut paths);
+        }
         for folder in &self.folders {
             collect_sent_paths(&json!(folder), ParamsPlace::top(None), true, &mut paths);
             for on_the_way in std::path::Path::new(folder).ancestors().skip(1).map(|p| p.to_string_lossy()) {
@@ -389,10 +459,12 @@ impl Hiding {
         reply["error"].as_str().map_or_else(|| error.to_owned(), str::to_owned)
     }
 
-    /// Adds the hidden and readable ids of `other` that this one does not hold.
+    /// Adds the hidden and readable ids of `other` that this one does not hold, and whether its request sets a
+    /// plug-in's params.
     fn merge(&mut self, other: Hiding) {
         self.add_hidden(other.hidden);
         self.readable.extend(other.readable);
+        self.plug_in_params |= other.plug_in_params;
     }
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
@@ -435,12 +507,43 @@ impl Hiding {
 /// ([`unreadable_path_like`]) or held by a path param, a relative one too, each as a hidden library id
 /// (`loaded/<path>`) with `loaded/<file name>` shown. A param is a path param as the command it is
 /// for reads it ([`ParamsPlace`]: `engine.execute`'s `params`, a `command.batch` step's and a
-/// recorded step's), so a web link or an export's folder grouping is not one. A reply hides them as
+/// recorded step's), and a dialog field's `value` as its `field` names it ([`path_member`]), so a web
+/// link or an export's folder grouping is not one. A reply hides them as
 /// it hides a hidden library's path, with that file name also for a hidden library shown as
 /// `loaded/<file name> (2)`, so that it reads the same whether or not a library was loaded from one
 /// of them.
 fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     collect_sent_paths(v, ParamsPlace::top(None), false, out);
+}
+
+/// Does a `ui.dialog.set` with `params` set the fields of a dialog whose fields are a plug-in's params: a plug-in's
+/// own dialog, or the dialog of an effect without Load Texture… ([`crate::dialogs::effect_params::loads_texture`])?
+fn sets_plug_in_params(app: &VectorcraftApp, params: &Value) -> bool {
+    let effect = app.effect_dialogs.effect.as_ref().filter(|open| !crate::dialogs::effect_params::loads_texture(&open.cx.id));
+    let own = [effect.map(|open| open.id), app.plugin_dialog.as_ref().map(|open| open.id())];
+    if own == [None, None] {
+        return false;
+    }
+    let dialog = params.get("dialog").filter(|d| !d.is_null()).cloned().unwrap_or_else(|| json!("top"));
+    let target = app.dialogs().and_then(|d| d.with(|host| craft::automation::dialogs::dialog_id(host, &json!({ "dialog": dialog })).ok()));
+    target.is_some_and(|id| own.contains(&Some(id)))
+}
+
+/// `sent`, a `ui.dialog.set` on a plug-in's params, without the names of the fields that hold a path only in the
+/// app's own dialogs ([`DIALOG_PATHS`], a scratch disk preference): under such a name a plug-in's param holds any text. A
+/// field with a path param's name keeps it, as `effect.apply` reads a plug-in effect's `path` as a path too.
+fn without_own_fields(sent: &Value) -> Value {
+    let mut sent = sent.clone();
+    let unname = |set: &mut Value| {
+        let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
+        let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
+        if set.get("field").and_then(Value::as_str).is_some_and(|f| own(f) && !names_path(f)) {
+            set["field"] = Value::Null;
+        }
+    };
+    unname(&mut sent);
+    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(unname);
+    sent
 }
 
 /// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
@@ -474,10 +577,11 @@ fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut
         }
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
+            let field = fields.get("field").and_then(Value::as_str);
             for (key, item) in fields {
                 add(key, false, out);
-                let (below, location) = place.member(key, carried);
-                collect_sent_paths(item, below, location.is_some(), out);
+                let (below, names_file) = path_member(place, field, key, item, carried);
+                collect_sent_paths(item, below, names_file, out);
             }
         }
         _ => {}
@@ -962,101 +1066,6 @@ fn names_a_loaded_library(v: &Value) -> bool {
     }
 }
 
-/// May the request being served read `path`? Under an automation read root (a control client's
-/// request), `ui.inspect` leaves out a path outside the root, as `ui.menu.list` leaves out a recent
-/// file or a listed script outside it. Another platform's absolute path
-/// ([`vectorcraft_engine::file_access::written_elsewhere`]) is never readable under a read root.
-fn readable(path: &str) -> bool {
-    !vectorcraft_engine::file_access::written_elsewhere(path) && vectorcraft_engine::file_access::check_read(path).is_ok()
-}
-
-/// Is `s` a path the request may not read, written as an absolute path (either separator, with or
-/// without a drive) or a `file:` URL ([`file_url_path`])? Under a read root, a `file:` URL that names
-/// another host is never readable.
-fn unreadable_absolute(s: &str) -> bool {
-    match file_url_path(s) {
-        Some(path) => !readable_url_path(path),
-        None => {
-            let absolute = s.starts_with(['/', '\\']) || matches!(s.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
-            absolute && !readable(s)
-        }
-    }
-}
-
-/// Is `s` written as a path that the request may not read: an absolute path or a `file:` URL
-/// ([`unreadable_absolute`]), as written or with surrounding whitespace trimmed, `~` or a path under
-/// it, or a path that starts with `.` or `..` and a separator? It is checked as the file access check
-/// reads it, relative to the working folder. Other text with a separator (`a/b`) stays.
-fn unreadable_path_like(s: &str) -> bool {
-    if unreadable_absolute(s) || unreadable_absolute(s.trim()) {
-        return true;
-    }
-    let t = s.trim_start();
-    let relative = t.trim_end() == "~" || ["~/", "~\\", "./", ".\\", "../", "..\\"].iter().any(|p| t.starts_with(p));
-    relative && !readable_value(s)
-}
-
-/// May the request read the path `s` names, a path or a `file:` URL ([`file_url_path`])?
-fn readable_value(s: &str) -> bool {
-    match file_url_path(s) {
-        Some(path) => readable_url_path(path),
-        None => readable(s),
-    }
-}
-
-/// May the request read the local path a `file:` URL names ([`file_url_path`])? A URL that names
-/// another host may be read only without a read root in force.
-fn readable_url_path(path: Option<String>) -> bool {
-    match path {
-        Some(path) => readable(&path),
-        None => vectorcraft_engine::file_access::current().is_none(),
-    }
-}
-
-/// The local path that `s` names when it is a `file:` URL, with the scheme in any case and its `%XX`
-/// escapes decoded: `Some(None)` for a URL that names another host (`file://host/share`).
-/// `file:///C:/x` names `C:/x`.
-fn file_url_path(s: &str) -> Option<Option<String>> {
-    let rest = s.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).map(|_| &s[5..])?;
-    let Some(rest) = rest.strip_prefix("//") else { return Some(Some(percent_decoded(rest))) };
-    let rest = if rest.get(..9).is_some_and(|host| host.eq_ignore_ascii_case("localhost")) { &rest[9..] } else { rest };
-    if !rest.starts_with('/') {
-        return Some(None);
-    }
-    let path = match rest.as_bytes() {
-        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[1..],
-        _ => rest,
-    };
-    Some(Some(percent_decoded(path)))
-}
-
-/// `s` with `%XX` escapes decoded, as the SVG importer decodes an href.
-fn percent_decoded(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_string();
-    }
-    let mut out = Vec::with_capacity(s.len());
-    let mut rest = s.as_bytes();
-    while let Some((&b, tail)) = rest.split_first() {
-        let hex = tail
-            .get(..2)
-            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(v) if b == b'%' => {
-                out.push(v);
-                rest = tail.get(2..).unwrap_or_default();
-            }
-            _ => {
-                out.push(b);
-                rest = tail;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// The command and params of each step of each action of action set `set` (`ui.action_sets`).
 fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::Map<String, Value>)> {
     let actions = set.get_mut("actions").and_then(Value::as_array_mut).into_iter().flatten();
@@ -1067,89 +1076,10 @@ fn steps_mut(set: &mut Value) -> impl Iterator<Item = (String, &mut serde_json::
     })
 }
 
-/// Takes out of the params of a recorded step running `command` the paths the request may not read:
-/// the folder preferences' values [`leave_out_unreadable_pref_steps`] takes out, and what
-/// [`leave_out_unreadable_params`] takes out, each in one pass over the params.
-pub(crate) fn leave_out_unreadable_step(command: &str, params: &mut serde_json::Map<String, Value>) {
-    leave_out_unreadable_pref_steps(command, params);
-    leave_out_unreadable_params(params, ParamsPlace::of(command));
-}
-
-/// Takes out of the params of a step running `command` the folder preferences' values the request
-/// may not read ([`shows_folder`]): in a `prefs.set` step, given as `{key, value}` or in `values`; in
-/// a `command.batch` step, the same in each of its commands, at any depth.
-fn leave_out_unreadable_pref_steps(command: &str, params: &mut serde_json::Map<String, Value>) {
-    match command {
-        "prefs.set" => {
-            if let Some(Value::Object(values)) = params.get_mut("values") {
-                leave_out_unreadable_folders(values);
-            }
-            if let (Some(key), Some(value)) = (params.get("key").and_then(Value::as_str), params.get("value").and_then(Value::as_str))
-                && !shows_folder(key, value)
-            {
-                params.remove("value");
-            }
-        }
-        "command.batch" => {
-            for step in params.get_mut("commands").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
-                let command = step.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
-                if let Some(Value::Object(params)) = step.get_mut("params") {
-                    leave_out_unreadable_pref_steps(&command, params);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Takes out of a recorded step's params at `place`, at any depth (the commands of a `command.batch`
-/// step), the paths the request may not read: the value of a path param as the command reads it
-/// ([`ParamsPlace`]: `path`, `file`, `diffPath`, `destinationFolder` and the like, but not a key that
-/// names part of the document in that command), each path of a list under such a param, and under
-/// any other param, as a key too, a string written as a path ([`unreadable_path_like`]). A web link,
-/// a choice or a switch whose name ends like a path param's (`alignToPath`, `linksFolder`) stays, and
-/// so does an empty or blank value, which names no path.
-fn leave_out_unreadable_params(params: &mut serde_json::Map<String, Value>, place: ParamsPlace) {
-    let shown = |p: &str| p.trim().is_empty() || readable_value(p);
-    let carried = ParamsPlace::carried(params);
-    params.retain(|key, v| {
-        !unreadable_path_like(key)
-            && match v.as_str() {
-                Some(p) => !unreadable_path_like(p) && !(place.member(key, carried).1.is_some() && !shown(p)),
-                None => true,
-            }
-    });
-    let carried = ParamsPlace::carried(params);
-    for (key, v) in params.iter_mut() {
-        let (below, location) = place.member(key, carried);
-        if let Value::Array(paths) = v
-            && location.is_some()
-        {
-            paths.retain(|p| p.as_str().is_none_or(shown));
-        }
-        leave_out_unreadable_values(v, below);
-    }
-}
-
-/// [`leave_out_unreadable_params`] on each object `v`, found at `place`, holds, and a string written
-/// as a path that the request may not read ([`unreadable_path_like`]) taken out of each list.
-fn leave_out_unreadable_values(v: &mut Value, place: ParamsPlace) {
-    match v {
-        Value::Object(fields) => leave_out_unreadable_params(fields, place),
-        Value::Array(items) => {
-            items.retain(|item| !item.as_str().is_some_and(unreadable_path_like));
-            let step = ParamsPlace::step(items);
-            for (i, item) in items.iter_mut().enumerate() {
-                leave_out_unreadable_values(item, place.item(i, step));
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Takes out of `ui.inspect`'s copy of the UI state the paths the request may not read: recent files
 /// and their cached resolved path strings, a library panel's file, folder preferences (saved and in
-/// an open Preferences dialog), and paths in recorded action steps. The filter edits only the copy.
+/// an open Preferences dialog), the page background images of Save for Web's settings and presets, the
+/// folders of the export presets and of the last Export for Screens, and paths in recorded action steps. The filter edits only the copy.
 fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     if let Some(Value::Array(files)) = ui.get_mut("recent_files") {
         files.retain(|f| f.as_str().is_some_and(readable));
@@ -1169,6 +1099,8 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     }
     if let Some(Value::Object(prefs)) = ui.get_mut("engine_prefs") {
         leave_out_unreadable_folders(prefs);
+        vectorcraft_engine::cmd::webexport::leave_out_hidden_backgrounds(prefs);
+        vectorcraft_engine::cmd::prefscmds::leave_out_hidden_export_folders(prefs);
     }
     if let Some(Value::Object(dialog)) = ui.get_mut("dialog")
         && dialog.get("kind").and_then(Value::as_str) == Some("preferences")
@@ -1176,24 +1108,6 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
     {
         leave_out_unreadable_folders(fields);
     }
-}
-
-/// Takes out of `prefs` the folder preferences
-/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]).
-fn leave_out_unreadable_folders(prefs: &mut serde_json::Map<String, Value>) {
-    for key in vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS {
-        if prefs.get(key).and_then(Value::as_str).is_some_and(|written| !shows_folder(key, written)) {
-            prefs.remove(key);
-        }
-    }
-}
-
-/// May the request see `written` as the value of preference `key`? Yes unless it names a folder
-/// ([`vectorcraft_engine::cmd::prefscmds::names_a_folder`]: an empty value and a scratch disk choice
-/// do not) that the request may not read as written, or trimmed as the app uses it, also as a `file:`
-/// URL ([`readable_value`]).
-fn shows_folder(key: &str, written: &str) -> bool {
-    !vectorcraft_engine::cmd::prefscmds::names_a_folder(key, written) || (readable(written) && readable_value(written.trim()))
 }
 
 /// An optional number param of a control request as `f32`, `default` when it is omitted or null.
@@ -1242,15 +1156,6 @@ pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Opt
     }
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(m) if !m.is_object() => Err("`mods` must be an object of true or false values".to_string()),
-        Some(m) => serde_json::from_value(m.clone()).map(Some).map_err(|e| format!("`mods` must be an object of true or false values: {e}")),
-    }
-}
-
 /// The params that name a library or a library panel, at any depth of a request (`ui.set {panel}`,
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
@@ -1279,7 +1184,9 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
     app.held_before = Hiding::default();
     // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
     crate::dialogs::save_pdf::observe(app);
-    let reply = handle_observed(app, ctx, req);
+    // A request writes the paths given to it, and a name that an open dialog holds stays noted as free. The save or
+    // export of a dialog whose OK the request presses runs in the dialogs' pump, outside this call.
+    let reply = vectorcraft_engine::cmd::fileio::NewNames::apart(|| handle_observed(app, ctx, req));
     crate::dialogs::save_pdf::observe(app);
     reply
 }
@@ -1292,7 +1199,9 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     }
     // Pointer, key and text input does not load, close or rename a library: the libraries hidden after
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
-    let before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
+    let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
+    // Read before the request runs: its `action` may close the dialog it sets.
+    before.plug_in_params = method == "ui.dialog.set" && sets_plug_in_params(app, &req.params);
     let shown: Vec<_> = before.hidden.iter().map(|(id, shown)| (shown.as_str(), id.as_str())).collect();
     let mut params = req.params.clone();
     let swapped = !shown.is_empty() && names_a_loaded_library(&req.params) && swap_library_params(&mut params, &shown);
@@ -1301,7 +1210,7 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
         Ok(reply) => reply,
         Err(msg) => {
             app.session.set_replaying(false);
-            err(format!("internal error: {msg} (please report this bug)"))
+            panicked(&msg)
         }
     };
     let mut reply = match reply {
@@ -1378,7 +1287,7 @@ impl HeldConfirm {
 /// `sent`, the request's params, holds ([`handle`]), and the recovery folders outside the read root
 /// that are in use or that a failure message named, with each folder on the way to one that the reply
 /// writes as a whole path ([`writes_whole_path`]): a failure names a file or a missing folder there.
-/// The `path` and `files` entries of the reply's
+/// The `path`, `errorLogPath` and `files` entries of the reply's
 /// `result`, at any depth, that name a file the request gave inside the write roots, the file it
 /// wrote, stay as given ([`written_paths`]).
 fn hide_in_reply(app: &VectorcraftApp, reply: &mut Value, sent: &Value, before: Hiding) {
@@ -1423,7 +1332,9 @@ fn writes_whole_path(v: &Value, path: &str) -> bool {
 
 /// The strings that `v`'s path params hold at any depth, as the command they are for reads them
 /// ([`ParamsPlace`]), that name a file inside the write roots; `v`, found at `place`, is a path
-/// param's value when `path_param` is set.
+/// param's value when `path_param` is set. The files `xrefPaths` gives are only read
+/// ([`ParamsPlace::holds_named_files`]), and a dialog field's name does not tell whether its dialog reads
+/// or writes the file its `value` names, so both are left out.
 fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<String>) {
     use vectorcraft_engine::file_access::{Access, current};
     match v {
@@ -1437,8 +1348,11 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
         Value::Object(fields) => {
             let carried = ParamsPlace::carried(fields);
             for (key, item) in fields {
+                let dialog_value = key == "value" && fields.get("field").is_some_and(Value::is_string);
                 let (below, location) = place.member(key, carried);
-                written_paths(item, below, location.is_some(), out);
+                if !dialog_value && !below.holds_named_files() {
+                    written_paths(item, below, location.is_some(), out);
+                }
             }
         }
         _ => {}
@@ -1446,7 +1360,8 @@ fn written_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<
 }
 
 /// The entries under `reply`'s `result`, at any depth (a `command.batch` step's result too), that a
-/// `path` key or a `files` list holds and that are one of `given`: each entry's JSON pointer and text.
+/// `path` or `errorLogPath` key or a `files` list holds and that are one of `given`, or a relative one made absolute:
+/// each entry's JSON pointer and the path as given.
 fn kept_written_paths(reply: &Value, given: &[String]) -> Vec<(String, String)> {
     let mut kept = Vec::new();
     if !given.is_empty() {
@@ -1455,9 +1370,17 @@ fn kept_written_paths(reply: &Value, given: &[String]) -> Vec<(String, String)> 
     kept
 }
 
+/// Whether `text` is `given`, a path a request holds, as it is or made absolute.
+fn names_given(text: &str, given: &str) -> bool {
+    text == given || std::path::absolute(given).is_ok_and(|path| path.to_string_lossy() == text)
+}
+
 /// [`kept_written_paths`] for `v`, found at the JSON pointer `at`.
 fn kept_under(v: &Value, at: &str, given: &[String], out: &mut Vec<(String, String)>) {
-    let is_given = |v: &Value| v.as_str().filter(|s| given.iter().any(|g| g == s)).map(str::to_string);
+    let is_given = |v: &Value| {
+        let s = v.as_str()?;
+        given.iter().find(|g| *g == s).or_else(|| given.iter().find(|g| names_given(s, g))).cloned()
+    };
     match v {
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -1468,7 +1391,7 @@ fn kept_under(v: &Value, at: &str, given: &[String], out: &mut Vec<(String, Stri
             for (key, item) in fields {
                 let here = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
                 match (key.as_str(), is_given(item), item.as_array()) {
-                    ("path", Some(path), _) => out.push((here, path)),
+                    ("path" | "errorLogPath", Some(path), _) => out.push((here, path)),
                     ("files", _, Some(rows)) => {
                         for (i, row) in rows.iter().enumerate() {
                             match is_given(row) {
@@ -1485,10 +1408,12 @@ fn kept_under(v: &Value, at: &str, given: &[String], out: &mut Vec<(String, Stri
     }
 }
 
-/// Writes back in `reply` the entries [`kept_written_paths`] took from it.
+/// Writes back in `reply` the entries [`kept_written_paths`] took from it that hiding changed.
 fn restore_written_paths(reply: &mut Value, kept: Vec<(String, String)>) {
     for (at, path) in kept {
-        if let Some(slot) = reply.pointer_mut(&at) {
+        if let Some(slot) = reply.pointer_mut(&at)
+            && !slot.as_str().is_some_and(|text| names_given(text, &path))
+        {
             *slot = json!(path);
         }
     }
@@ -1555,6 +1480,19 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// `ui.menu.invoke` of Other Angle Tick Step… or Other Shift Step While Rotating…, whose command is `id`: opens the dialog
+/// that asks for the step, or says why it is dimmed; `None` for any other command.
+fn invoke_step_row(app: &mut VectorcraftApp, id: &str) -> Option<Reply> {
+    use crate::menus::smart_guides::{dialog, off_reason, step};
+    step(id)?;
+    let prefs = &app.session.prefs;
+    if let Some(why) = off_reason(prefs, id) {
+        return Some(err(why));
+    }
+    let dialog = dialog(prefs, id)?;
+    Some(wrap(app.run("ui.paramDialog", dialog)))
+}
+
 /// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
 /// command as `engine.execute` does.
 fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
@@ -1567,19 +1505,41 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
+    // A set of construction guide angles or a step of the angle ticks is refused while its row is dimmed. Other commands
+    // with params run as they are.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    if let Some(reply) = invoke_step_row(app, id) {
+        return Some(reply);
+    }
+    // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
+    // still computing.
+    if let Some(open) = crate::menus::snapping_options_opener(id) {
+        crate::unsaved::finish_tool_edit(app);
+        return Some(wrap(open(app).map(|()| Value::Null)));
+    }
     // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
     // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
     // on the document.
-    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
-        return None;
-    }
     if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
         return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
+/// The control a `ui.find` request asks for.
+fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+        Some(r) => wrap(r),
+        None => err(format!("unknown method `{method}`")),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    if let Err(e) = crate::menus::check_request_path(method, p) {
+        return err(e);
+    }
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -1589,6 +1549,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // A key the command's description doesn't name is an error, not a default (#1442).
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
+            }
+            // The app's own commands are not in that check: params that aren't an object would run them
+            // with their defaults.
+            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
+                return err(e.to_string());
             }
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
@@ -1610,9 +1575,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
-        // limit with `forget`.
+        // limit with `forget`. The second name is taken for a dialog request.
         #[cfg(test)]
-        "test.panic" => {
+        "test.panic" | "ui.dialog.testPanic" => {
             if p.get("forget").and_then(Value::as_bool) == Some(true) {
                 app.ui.color_guide_limit.clear();
             }
@@ -1624,10 +1589,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.contextMenu.list" => ok(serde_json::to_value(crate::menus::context_entries(app)).unwrap_or_default()),
         "ui.tool.select" => wrap(app.run("tool.select", json!({"tool": s("tool").unwrap_or("")}))),
-        "ui.tool.list" => {
-            let groups: Vec<_> = vectorcraft_tools::TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-            ok(serde_json::to_value(groups).unwrap_or_default())
-        }
+        "ui.tool.list" => ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
         "ui.pointer" => pointer_events(app, ctx, p),
         "ui.text" => synthetic_input(app, ctx, "ui.type", p),
         "ui.drag" => match queue_drag(app, ctx, &input_params(method, p)) {
@@ -1637,13 +1599,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-            Some(r) => wrap(r),
-            None => err(format!("unknown method `{method}`")),
-        },
+        "ui.find" => find_control(ctx, method, p),
         "ui.set" => set_ui(app, p),
+        "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" if !p.is_object() && !p.is_null() => err("params must be an object"),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
-            // Create Object Mosaic and Width Point convert against the selection as it is now.
+            // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
+            // moves by the canvas as it is now.
             crate::dialogs::host::sync(app);
             let Some(dialogs) = app.dialogs() else { return err("no window") };
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
@@ -1711,11 +1672,16 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open.
+                // it was open. The Edit or Add New question refuses Edit of an effect that changed. Missing Fonts refuses a
+                // download that can't start and a document's Fonts folder that can't be read, and Save for Web a background
+                // the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::effect::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                        .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
-                    return Some(wrap(Err(reason)));
+                    return Some(err(reason));
                 }
                 // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
                 if method == "ui.dialog.confirm"
@@ -1749,7 +1715,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         Some(set) => Some(set.map(|()| Value::Null)),
                         // A confirm that files a dialog's held OK replies once the app accepts or refuses it.
                         None if method != "ui.dialog.set" => return craft::automation::dialogs::dialog_reply(host, ctx, method, &params),
-                        None => craft::automation::dialogs::dialog_method(host, ctx, method, &params),
+                        None => crate::dialogs::export_as::set_inline_batch(host, &params)
+                            .or_else(|| craft::automation::dialogs::dialog_method(host, ctx, method, &params)),
                     }
                 } else {
                     Some(Ok(Value::Null))
@@ -1758,7 +1725,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
-                        let dialog = set_dialog(host, &params);
+                        if answer == "ui.dialog.confirm"
+                            && let Err(reason) = crate::dialogs::effect::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
+                                .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
+                        {
+                            return Some(err(reason));
+                        }
+                        let dialog = set_dialog(app, host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
                         {
@@ -1782,11 +1756,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         }
                     }
                     // A set answers with the dialog it set, `{id, parent, key, fields}`, as production did.
-                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(host, &params))),
+                    (Some(Ok(_)), None) if method == "ui.dialog.set" => Some(ok(set_dialog(app, host, &params))),
                     (set, _) => set.map(wrap),
                 }
             });
             app.held_set = held_set;
+            // Continue in a stop's message box plays on here, where the steps left keep to the request's file access. The
+            // frame's dialog pump runs outside the request.
+            crate::dialogs::actions::take_stop_answer(app);
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {
@@ -1851,8 +1828,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             opts.trace_views = trace_views == Some(true);
             // Linked images and placed documents are drawn from their files, the artboard's background
             // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
+            let base = LinkBase::of(st);
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
+            let edges = app.session.prefs.warn_type_over_artboard_edge;
+            let (img, warnings) = checking_type_edges(edges, || {
+                with_png_export_warnings(&doc, base, index, Some(&opts), |full| renderer.render_region_with(full, r, scale, &opts))
+            });
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
@@ -1890,7 +1871,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
         },
         "app.save" | "app.export" => {
-            let mut p = if p.is_object() { p.clone() } else { json!({}) };
+            // The key check below refuses params that aren't an object.
+            let mut p = if p.is_null() { json!({}) } else { p.clone() };
             // `wait: true`: the file is written before the reply, whatever Background Save and
             // Background Export are set to, so the reply is the written file or the error.
             let wait = match crate::menus::opt_bool(&p, "wait") {
@@ -2049,28 +2031,15 @@ fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: cr
     Ok(())
 }
 
-/// A Rotate View packet accepts only the documented boolean modifier fields.
-fn validate_rotate_view_mods(value: Option<&Value>) -> Result<(), String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(()) };
-    let Some(fields) = value.as_object() else { return Err("Rotate View `mods` must be an object of booleans".into()) };
-    if fields.iter().any(|(key, value)| !matches!(key.as_str(), "shift" | "alt" | "cmd" | "ctrl" | "space") || !value.is_boolean()) {
-        return Err("Rotate View `mods` accepts only boolean shift, alt, cmd, ctrl and space".into());
-    }
-    Ok(())
-}
-
-/// Reject malformed coordinates and modifiers before any event can change the angle or press.
-fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), String> {
-    validate_rotate_view_mods(params.get("mods"))?;
+/// Reject malformed coordinates before any event can change the angle or press.
+fn validate_rotate_view_events(events: &[Value]) -> Result<(), String> {
     for event in events {
-        for axis in ["x", "y"] {
+        // A `leave` needs no position.
+        let axes = if event.get("kind").and_then(Value::as_str) == Some("leave") { [].as_slice() } else { ["x", "y"].as_slice() };
+        for axis in axes {
             if event.get(axis).and_then(Value::as_f64).filter(|value| value.is_finite()).is_none() {
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
-        }
-        validate_rotate_view_mods(event.get("mods"))?;
-        if event.get("space").is_some_and(|space| !matches!(space.as_str(), Some("doc" | "screen"))) {
-            return Err("Rotate View `space` must be doc or screen".into());
         }
     }
     Ok(())
@@ -2092,31 +2061,35 @@ fn pointer_events(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> R
     outcome
 }
 
+/// Refuses a pointer event whose screen position is beyond [`synthetic::MAX_SCREEN_POINT`], as the real input methods
+/// do: a screen point has 32-bit coordinates, which a larger number can overflow to infinity.
+fn check_screen_position(event: &Value) -> Result<(), String> {
+    let limit = synthetic::MAX_SCREEN_POINT;
+    match ["x", "y"].into_iter().find(|axis| event.get(axis).and_then(Value::as_f64).is_some_and(|v| !(-limit..=limit).contains(&v))) {
+        Some(axis) => Err(format!("`{axis}` must be from -{limit} to {limit} on the screen")),
+        None => Ok(()),
+    }
+}
+
 /// Apply a pointer packet after Rotate View validation; other tools retain their existing routing.
 fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
     let rotating = app.session.tool_id() == "rotateView";
-    if rotating && let Err(error) = validate_rotate_view_events(p, events) {
+    if rotating && let Err(error) = validate_rotate_view_events(events) {
         return err(error);
     }
+    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
     // Every event is read before any is sent, so a malformed packet sends none of them.
-    let read = packet_mods(p.get("mods")).and_then(|base| {
+    let read = PointerEvent::json_mods(p).and_then(|base| {
         let base = base.unwrap_or_default();
         events
             .iter()
             .map(|e| {
-                let kind = match e.get("kind").and_then(Value::as_str).unwrap_or("") {
-                    "down" => PointerKind::Down,
-                    "drag" => PointerKind::Drag,
-                    "up" => PointerKind::Up,
-                    "move" => PointerKind::Move,
-                    "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-                    "tripleclick" => PointerKind::TripleClick,
-                    other => return Err(format!("unknown pointer kind `{other}`")),
-                };
-                PointerEvent::json_check(e)?;
-                let at = |k: &str| crate::menus::opt_number(e, k).map(|n| n.unwrap_or(0.0));
-                Ok((kind, at("x")?, at("y")?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                let step = PointerEvent::json_step(e)?;
+                if screen(e) {
+                    check_screen_position(e)?;
+                }
+                Ok((step, PointerEvent::json_mods(e)?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2126,8 +2099,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     };
     let view = app.view_info();
     let canvas = app.canvas_view();
-    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
-    if !rotating && canvas.is_none() && events.iter().any(screen) {
+    if !rotating && canvas.is_none() && events.iter().zip(&read).any(|(e, (step, _))| step.is_some() && screen(e)) {
         return err("no canvas yet");
     }
     let from = app.session.input_count();
@@ -2137,21 +2109,25 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (step, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
+        let Some((kind, at)) = step else {
+            app.session.pointer_left(view);
+            continue;
+        };
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);
             }
             continue;
         }
         let pos = if screen {
             match canvas {
-                Some(canvas) => canvas.to_doc(egui::pos2(x as f32, y as f32)),
+                Some(canvas) => canvas.to_doc(egui::pos2(at.x as f32, at.y as f32)),
                 None => return err("no canvas yet"),
             }
         } else {
-            craft_geom::Point::new(x, y)
+            at
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {

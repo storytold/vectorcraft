@@ -1,0 +1,1 @@
+On Windows a toolbar or a tool panel that floats in a window of its own stays above the main window when another app takes the focus. It went behind the main window before (#13176). The window of the active app still covers it where the two overlap. Tests: `crates/ui-egui/src/panel_docking/native_tests.rs`.

@@ -473,18 +473,35 @@ fn an_image_reaching_far_past_the_frame_keeps_its_columns_in_place() {
 
 #[test]
 fn a_non_zero_fill_too_complex_to_resolve_is_reported() {
-    let squares: Vec<BezPath> = (0..1000).map(|_| square(10.0, 10.0, 50.0, 50.0, true)).collect();
+    // The bar turns the other way, so it cancels the squares where it lies over them and they can't be
+    // united in parts.
+    let mut squares: Vec<BezPath> = (0..1000).map(|_| square(10.0, 10.0, 50.0, 50.0, true)).collect();
+    squares.push(square(5.0, 20.0, 55.0, 30.0, false));
     let out = pict(&doc_with(100.0, 100.0, vec![compound(&squares, FillRule::NonZero)]));
     assert!(out.warnings.iter().any(|w| w.contains("written even-odd")), "{:?}", out.warnings);
-    // The same for a stroke whose outline can't be resolved: it is still written, not left out.
+    assert!(!fills(&read(&out)).is_empty(), "it is still written, not left out");
+}
+
+/// An even number of copies leaves nothing painted when their overlaps are filled even-odd.
+#[test]
+fn a_fill_or_stroke_of_a_thousand_copies_is_painted_whole() {
+    // `start` and `end` lie near the two ends of what shows in the frame.
+    let painted_whole = |n: Node, start: (f64, f64), end: (f64, f64)| {
+        let out = pict(&doc_with(100.0, 100.0, vec![n]));
+        assert!(!out.warnings.iter().any(|w| w.contains("written even-odd")), "{:?}", out.warnings);
+        let pic = read(&out);
+        assert!(fills(&pic).iter().all(|(bp, _)| bp.bounding_box().x1 < 110.0), "it is cut to the frame");
+        [start, (30.0, 50.0), end].map(|p| painted(&pic, p))
+    };
+    let squares: Vec<BezPath> = (0..1000).map(|_| square(10.0, 10.0, 160.0, 60.0, true)).collect();
+    assert_eq!(painted_whole(compound(&squares, FillRule::NonZero), (12.0, 12.0), (98.0, 58.0)), [true; 3]);
     let mut lines = BezPath::new();
     for _ in 0..1000 {
         lines.move_to((10.0, 50.0));
         lines.line_to((90.0, 50.0));
     }
-    let out = pict(&doc_with(100.0, 100.0, vec![path(PathData::from_bezpath(&lines), Paint::None, blue(), 4.0)]));
-    assert!(out.warnings.iter().any(|w| w.contains("written even-odd")), "{:?}", out.warnings);
-    assert!(!fills(&read(&out)).is_empty());
+    let stroked = path(PathData::from_bezpath(&lines), Paint::None, blue(), 4.0);
+    assert_eq!(painted_whole(stroked, (12.0, 50.0), (88.0, 50.0)), [true; 3]);
 }
 
 #[test]

@@ -1,0 +1,1 @@
+Opening picked PDF pages from disk can skip image data used only by other pages. The ranged reader checks cross-reference stream sizes and row counts before decoding, verifies stream length references against the object's generation, and checks for cancellation while walking objects. Unsupported structures fall back to a whole-file read. Read errors stop the import.

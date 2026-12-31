@@ -2,14 +2,13 @@ name: SonarCloud
 
 # Main is analyzed once a day, at the commit the nightly builds: Stage 2 admits a nightly only on
 # that commit's own analysis, and nightly-dispatch.yml waits for it before dispatching the signer.
+# Pull requests are not analyzed.
 on:
   workflow_dispatch:
   workflow_run:
     workflows: [VectorCraft unsigned nightly]
     types: [requested]
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -50,6 +49,9 @@ jobs:
     # archive stays within hosted-runner memory (craft-common-actions#333).
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # The instrumented build has taken 66-133 min and twice hit the 150-min default
+      # (runs 52070004221, 52242495459), which left the nightly's commit without an analysis.
+      timeout-minutes: 240
       python-coverage-source: .github/scripts
-      python-coverage-script: .github/scripts/tests/test_release_rpm_smoke.py
+      python-coverage-script: .github/scripts/tests/all.py
     secrets: inherit

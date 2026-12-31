@@ -34,10 +34,24 @@ fn a_restart_hands_on_the_files_it_was_asked_to_open() {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    assert_eq!(read_open_handoff(&second).unwrap(), paths);
-    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert_eq!(read_open_handoff(dir.path(), &second).unwrap(), paths);
+    assert_eq!(read_open_handoff(dir.path(), &file).unwrap(), paths);
     assert!(!file.exists());
-    assert!(read_open_handoff(&file).unwrap().is_empty());
+    assert!(read_open_handoff(dir.path(), &file).unwrap().is_empty());
+}
+
+/// The environment can name any file. One with another name or in another folder is refused and not removed.
+#[test]
+fn a_file_no_restart_wrote_is_not_taken_as_a_handoff() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let inner = dir.path().join("drawings");
+    std::fs::create_dir(&inner).unwrap();
+    for file in [dir.path().join("notes.txt"), inner.join("vectorcraft-open-1-2-0")] {
+        std::fs::write(&file, b"kept").unwrap();
+        let refused = read_open_handoff(dir.path(), &file).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{file:?}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept", "{file:?}");
+    }
 }
 
 /// A handoff file that exists but can't be read (here a folder in its place) is an error, not
@@ -47,8 +61,33 @@ fn an_unreadable_handoff_file_is_an_error() {
     let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
     let file = dir.path().join("vectorcraft-open-folder");
     std::fs::create_dir(&file).unwrap();
-    assert!(read_open_handoff(&file).is_err());
+    assert!(read_open_handoff(dir.path(), &file).is_err());
     assert!(file.exists());
+}
+
+/// A start that can't write the handoff file (here to a folder that is not there) gives the new start the error to
+/// report. A written file is named instead, and a start asked to open nothing gives neither.
+#[test]
+fn a_restart_that_cannot_hand_over_its_files_passes_on_the_error() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let paths = ["/tmp/a b.ai".to_string()];
+    let handed = |dir: &Path, paths: &[String]| {
+        let mut c = std::process::Command::new("vectorcraft");
+        let file = hand_over_files(&mut c, dir, paths);
+        let set: Vec<_> = c.get_envs().map(|(key, value)| (key.to_owned(), value.unwrap().to_owned())).collect();
+        (file, set)
+    };
+    let (file, set) = handed(&dir.path().join("gone"), &paths);
+    assert_eq!(file, None);
+    let [(key, error)] = set.as_slice() else { panic!("{set:?}") };
+    assert_eq!(key, OPEN_HANDOFF_ERROR_ENV);
+    assert!(!error.is_empty());
+
+    let (file, set) = handed(dir.path(), &paths);
+    let file = file.unwrap();
+    assert_eq!(read_open_handoff(dir.path(), &file).unwrap(), paths);
+    assert_eq!(set, [(OPEN_HANDOFF_ENV.into(), file.into_os_string())]);
+    assert_eq!(handed(dir.path(), &[]), (None, Vec::new()));
 }
 
 /// A restart keeps requests the first UI frame took before presentation and requests still queued.
@@ -732,6 +771,23 @@ fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice(
     assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
 }
 
+/// Without a graphics driver, Linux starts again on the software renderer. When that fails too, the
+/// app ends with an error that says what the driver needs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_failed_on_linux_is_a_graphics_failure() {
+    let (why, graphics) = failure(&eframe::Error::AppCreation(Box::new(crate::linux_stylus::WindowFailed)));
+    assert!(graphics);
+    assert_eq!(why, crate::linux_stylus::WindowFailed.to_string());
+    assert_eq!(next(Some(why.clone()), graphics, 0, None, vec![], Software::Possible), Next::Restart { skip: vec![], software: true });
+    let Next::Stop(stopped) = next(Some(why), graphics, 0, None, vec![], Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(stopped.contains(NEEDS), "{stopped}");
+    let bug = eframe::Error::AppCreation("a bug".into());
+    assert_eq!(failure(&bug), (bug.to_string(), false));
+}
+
 fn egui_wgpu_error(message: &str) -> eframe::Error {
     eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(message.into()))
 }
@@ -749,6 +805,7 @@ fn linux_starts_again_on_mesa_through_wgpu() {
 /// ("power preference LowPower, 0 adapters") and the app ended without a window. Such a start now
 /// starts again with eframe's OpenGL renderer, and only when that fails too does the app end,
 /// saying the window needs Metal or OpenGL.
+// test-lint: allow never-run macOS only; CI runs tests on Linux, FreeBSD and Windows
 #[cfg(target_os = "macos")]
 #[test]
 fn a_mac_without_a_metal_adapter_starts_again_with_opengl() {
@@ -803,6 +860,7 @@ fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
     starting.track(&dir, None, false);
     let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
     assert!(copy.is_some(), "the start holds the file");
+    assert!(matches!(StartFile::open(&dir), Ok(None)), "no other start takes the file while this one runs");
     starting.ended();
     assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
     drop(copy);

@@ -1,0 +1,1 @@
+`.ai` and EPS editing data: a path with a Calligraphic or Art brush in the opacity mask of a symbol's art or of a pattern's tile is written as its brush's art, with the warning for brushed strokes. The save gave such a path a live style with the brush, which opens without the brush there, and gave no warning. The same path in an opacity mask on a layer keeps its brush.

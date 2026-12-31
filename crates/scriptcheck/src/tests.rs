@@ -115,9 +115,10 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("xml", "var x = new XML(s);", "var x = new Xml(s);"),
     ("xmp", "var m = new XMPMeta();", "var m = new Meta();"),
     ("xmp", "var ns = XMPConst.NS_DC;", "var f = new XMPFile(p, 0, 0);"),
+    ("xmp", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
     ("xmp.file", "var f = new XMPFile(p, 0, 0);", "var m = new XMPMeta();"),
-    ("xmp.other", "var d = new XMPDateTime();", "var m = new XMPMeta();"),
-    ("xmp.other", "var s = XMPUtils.catenateArrayItems(m, ns, 'a');", "var s = Utils.catenateArrayItems(m, ns, 'a');"),
+    ("xmp", "var d = new XMPDateTime();", "var d = new Date();"),
+    ("xmp", "XMPUtils.composeArrayItemPath(ns, 'a', 1);", "Utils.composeArrayItemPath(ns, 'a', 1);"),
 ];
 
 #[test]
@@ -214,7 +215,8 @@ fn the_dollar_objects_localize_property_is_not_the_global_localize_function() {
 #[test]
 fn features_are_listed_in_alphabetical_order_of_their_ids() {
     let ids: Vec<&str> = FeatureId::ALL.iter().map(|f| f.id()).collect();
-    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    assert!(ids.len() > 1 && ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    // test-lint: allow all-unguarded ids, asserted above, holds one id for each entry
     assert!(FeatureId::ALL.windows(2).all(|w| w[0] < w[1]), "the enum is declared in the order of its ids");
 }
 
@@ -257,8 +259,72 @@ fn modules_are_not_scripts() {
         assert_eq!(r.kind, Kind::Module, "{src}");
         assert!(r.features.is_empty() && r.problems.is_empty() && r.needs.is_empty(), "{r:?}");
     }
+    for src in [
+        "import Acme",
+        "import Acme, { b } from 'acme';",
+        "export",
+        "export async function f() {}",
+        "export default a;",
+        "export let a = 1;",
+        "export let\na;",
+        "export let [a] = b;",
+        "export let {a} = b;",
+    ] {
+        assert_eq!(report(src).kind, Kind::Module, "{src}");
+    }
     let r = report("var o = { import: 1 };\no.export(2);\nimport('x');\nexport.y = 3;\n");
     assert_eq!(r.kind, Kind::Script);
+}
+
+/// The statements that share names between script engines leave a file a script.
+#[test]
+fn a_script_that_shares_names_between_engines_is_a_script() {
+    for src in [
+        "export random, libVersion;\nvar a = 1;",
+        "export random\nvar a = 1;",
+        "export random",
+        "export async;",
+        "export let;",
+        "export let, a;",
+        "export let",
+        "import library.random, library.libVersion;",
+        "import library.*",
+        "import library.random\nrandom(2);",
+        "import BridgeTalk.version, app.name;",
+        "import File.openDialog, ExternalObject.*, library.BridgeTalk;",
+        "export BridgeTalk, ExternalObject, app;",
+        "function collect() { import File.openDialog; export BridgeTalk, ExternalObject; }",
+        "export File\n[1].map(function (n) { return n; });",
+        "import if.value;",
+        "export \\u0064efault;",
+        "export /* name */ l\\u0065t\na;",
+        "export let\nvar a = 1;",
+        "export let\nexport a;",
+    ] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert!(r.problems.is_empty() && r.features.is_empty() && r.needs.is_empty(), "{src}: {r:?}");
+    }
+    // The engine line counts by itself, and the statement after it adds nothing.
+    let (named, plain) = (report("#engine library\nexport random;"), report("#engine library\nvar a = 1;"));
+    assert_eq!((named.kind, named.problems.len()), (Kind::Script, 0), "{named:?}");
+    assert_eq!((named.features, named.needs), (plain.features, plain.needs));
+    // An unfinished statement in a function makes no module, so the bracket is reported.
+    for src in ["function f(){ import", "function f(){ import Acme", "function f(){ export"] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.problems.iter().map(|p| p.code).collect::<Vec<_>>(), [crate::report::UNCLOSED_BRACKET], "{src}");
+    }
+    let expected = report("\nFile.openDialog();");
+    for src in
+        ["import File.openDialog, File.*;\nFile.openDialog();", "export BridgeTalk, File\nFile.openDialog();", "import File.*\nFile.openDialog();"]
+    {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert_eq!(r.features, expected.features, "{src}");
+        assert_eq!(r.needs, expected.needs, "{src}");
+        assert_eq!(feature(&r, "file.dialog").unwrap().lines, [2], "{src}");
+    }
 }
 
 #[test]
@@ -309,6 +375,129 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
     assert_eq!(includes, [("lib/a.jsxinc", 3, IncludeStatus::NotRead)]);
     assert_eq!(problems(&r), [("unknownDirective", Some(8), Some("#pragma")), ("unknownDirective", Some(9), Some("#!"))]);
     assert_eq!(r.needs, [Need::Language], "VectorCraft runs #targetengine");
+}
+
+#[test]
+fn directive_values_a_run_does_not_take_are_problems() {
+    let (long, fits) = ("a".repeat(65), "a".repeat(64));
+    for line in [
+        "#targetengine",
+        "#targetengine 9a",
+        "#targetengine a b",
+        "#targetengine größe",
+        "#targetengine session//the shared one",
+        "#targetengine \"a\"b\"",
+        "//@targetengine 'a'; b // c",
+        "#targetengine \"a\u{1}b\"",
+        "#targetengine \"\"",
+        "#engine 9a",
+        "#engine \"my lib\"",
+        "#engine \\u0061",
+        "#engine ;",
+        "#strict",
+        "#strict maybe",
+        "#include",
+        "#script ''",
+        "#target",
+        "#includepath \"lib",
+        &format!("#targetengine {long}"),
+        &format!("#engine {long}"),
+        &format!("#target {}", "a".repeat(4097)),
+    ] {
+        let limits = Limits { echo: 5000, ..Limits::default() };
+        let r = check("t.jsx", format!("  {line}\nvar a = 1;\n").as_bytes(), None, &limits);
+        assert_eq!(problems(&r), [("refusedDirective", Some(1), Some(line))]);
+    }
+    for line in [
+        "#targetengine _a1",
+        "#targetengine 'my lib;'",
+        "#targetengine \"größe\"",
+        "#targetengine session;",
+        "//@targetengine session // the shared one",
+        "#engine größe",
+        "//@engine \"$lib\"",
+        "#engine 'library' ; /* shared */ /* by all */; // runs",
+        "#strict 'OFF'",
+        "#strict on;// checks",
+        "#includepath",
+        "#target acme; // the app",
+        &format!("#targetengine {fits}"),
+        &format!("#target {}", "a".repeat(4096)),
+        &format!("#target \"{}\"; // the app", "a".repeat(4096)),
+    ] {
+        assert_eq!(problems(&report(&format!("{line}\nvar a = 1;\n"))), [], "{line}");
+    }
+}
+
+#[test]
+fn a_directive_value_ends_at_its_quote_or_before_the_comment_after_it() {
+    for (rest, want) in [
+        ("'a.jsxinc';", "a.jsxinc"),
+        ("\"a // b;.jsxinc\" // c", "a // b;.jsxinc"),
+        ("'a.jsxinc' and 'more'", "a.jsxinc"),
+        ("a.jsxinc ; // c", "a.jsxinc"),
+        ("a.jsxinc; ;  ", "a.jsxinc"),
+        ("a.jsxinc;/* c */", "a.jsxinc"),
+        ("a.jsxinc /* c */; /* d */ // e", "a.jsxinc"),
+        ("a.jsxinc /* c *//* d */// e", "a.jsxinc"),
+        ("a /* // c */ b.jsxinc // d", "a /* // c */ b.jsxinc"),
+        ("a.jsxinc /* c // d", "a.jsxinc /* c // d"),
+        ("my lib//a.jsxinc", "my lib//a.jsxinc"),
+        ("//host/a.jsxinc", "//host/a.jsxinc"),
+    ] {
+        let r = report(&format!("#include {rest}\n"));
+        let includes: Vec<_> = r.includes.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(includes, [want], "{rest}");
+        assert_eq!(problems(&r), [], "{rest}");
+    }
+    let r = report("#script Release /* beta */ Candidate // label\n#target // b\n");
+    let values: Vec<_> = r.directives.iter().map(|d| d.value.as_str()).collect();
+    assert_eq!(values, ["Release /* beta */ Candidate", "// b"]);
+    assert_eq!(problems(&r), []);
+}
+
+#[test]
+fn engine_lines_a_run_ends_at_for_their_place_are_problems() {
+    let first = "// a comment\n/* and\n another */\n#target acme\n#script Tidy\n  #targetengine a\nvar x;\n";
+    assert_eq!(problems(&report(first)), [], "blanks, comments and other directives may come first");
+    for (src, want) in [
+        ("var x;\n#targetengine a\n", vec![("misplacedEngine", Some(2), Some("#targetengine a"))]),
+        ("/* a */ 1;\n//@engine a\n", vec![("misplacedEngine", Some(2), Some("//@engine a"))]),
+        ("#include 'a.jsxinc'\n#engine 9a\n", vec![("misplacedEngine", Some(2), Some("#engine 9a"))]),
+        ("function f() {\n#targetengine a\n}\n", vec![("misplacedEngine", Some(2), Some("#targetengine a"))]),
+        // A run reads the line's text before it looks at the line's place.
+        ("var x;\n#engine \"a\n", vec![("refusedDirective", Some(2), Some("#engine \"a"))]),
+        ("#engine a\n#engine a\n", vec![("repeatedEngine", Some(2), Some("#engine a"))]),
+        ("#targetengine a\nvar x;\n#engine b\n", vec![("repeatedEngine", Some(3), Some("#engine b"))]),
+        (
+            "#engine 9a\n#targetengine b\n",
+            vec![("refusedDirective", Some(1), Some("#engine 9a")), ("repeatedEngine", Some(2), Some("#targetengine b"))],
+        ),
+    ] {
+        assert_eq!(problems(&report(src)), want, "{src}");
+    }
+    let mut m = mem(&[("lib.jsxinc", "\n#targetengine lib\n")]);
+    let r = check("main.jsx", b"#targetengine e\n#include 'lib.jsxinc'\n", Some(&mut m), &Limits::default());
+    let found: Vec<_> = r.problems.iter().map(|p| (p.code, p.line, p.file.as_deref(), p.detail.as_deref())).collect();
+    assert_eq!(found, [("misplacedEngine", Some(2), Some("lib.jsxinc"), Some("#targetengine lib"))]);
+}
+
+#[test]
+fn the_engine_line_is_a_directive_the_language_has() {
+    let r = report("#engine library\nvar a = 1;\n");
+    let directives: Vec<_> = r.directives.iter().map(|d| (d.name, d.value.as_str(), d.line, d.form)).collect();
+    assert_eq!(directives, [("engine", "library", 1, "#")]);
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    assert_eq!(feature(&r, "directive.other").map(|f| f.lines.clone()), Some(vec![1]));
+    assert_eq!(r.needs, [Need::Language]);
+    // A comment whose first word only starts with the name is a comment, as in a run.
+    let r = report("//@engine_version 2\n//@engine2\n//@target_app\nvar a = 1;\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert!(problems(&r).is_empty(), "{:?}", problems(&r));
+    // A class's private member with the name is not a preprocessor line.
+    let r = report("class Car {\n  #engine = 1;\n}\n");
+    assert!(r.directives.is_empty(), "{:?}", r.directives.iter().map(|d| d.name).collect::<Vec<_>>());
+    assert_eq!(problems(&r), [("newerSyntax", Some(1), Some("class")), ("newerSyntax", Some(2), Some("#engine"))]);
 }
 
 #[test]
@@ -534,6 +723,7 @@ fn braced_name_escape_reports_later_syntax_and_member() {
     ] {
         let r = report(src);
         assert!(r.members.iter().all(|m| !m.name.starts_with("app")), "{src:?}: {:?}", r.members);
+        // test-lint: allow all-unguarded a source with no name to report may have no problems at all
         assert!(r.problems.iter().all(|p| p.detail.as_deref().is_none_or(|d| !d.starts_with("\\u{"))), "{src:?}: {:?}", r.problems);
     }
     // In an included file, the report names the file.
@@ -686,6 +876,27 @@ fn export_variables_in_brackets_writes_a_file() {
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
+}
+
+/// A document's `exportPerspectiveGridPreset` writes the file it is given, called directly or by its
+/// name in brackets, and an object of the script's own that defines the method writes nothing.
+/// `importPerspectiveGridPreset` adds to the saved presets, which are kept with the preferences.
+#[test]
+fn perspective_grid_preset_files_reach_outside_the_document() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument.importPerspectiveGridPreset(f, 'Street');\n",
+        "app.activeDocument.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['exportPerspectiveGridPreset'](f);\n",
+        "var local = {exportPerspectiveGridPreset: function () {}};\n",
+        "local.exportPerspectiveGridPreset(f);\n",
+        "app.activeDocument['importPerspectiveGridPreset'](f);\n",
+        "var n = app.activeDocument.importPerspectiveGridPreset;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2, 7][..]));
+    let outside: Vec<_> = r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect();
+    assert_eq!(outside, [("filesWritten", &[3, 4][..]), ("preferences", &[2, 7][..])]);
 }
 
 /// A document's `exportForScreens` writes files into the folder it is given, called directly or by
@@ -1736,6 +1947,35 @@ fn a_variable_read_just_before_a_function_body_closes_ends_the_own_save_as() {
     }
 }
 
+/// Each script writes a file on the line given, by a receiver found in another way.
+#[test]
+fn writes_are_found_through_each_form_of_receiver() {
+    let cases: [(&str, usize); _] = [
+        ("var f = new File(p), d = {saveAs: function () {}};\nthis.d['saveAs'] = app.activeDocument.saveAs;\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d;\nchoose();\nd.exportVariables(f);\nfunction choose() { d = app.activeDocument; }\n", 3),
+        ("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'].Draft.print(o);\n", 2),
+        ("var f = new File(p);\nfunction save(d) { d = app.activeDocument;\nd.saveAs(f); }\nsave();\n", 3),
+        ("var f = new File(p), d = app.activeDocument, o = {};\nif (d in o) {}\nd.saveAs(f);\n", 3),
+        ("var f = new File(p), d = app.activeDocument;\nfor (var i = 0; i < 2; i++) {\nd.saveAs(f);\nd = app.documents[i]; }\n", 3),
+        ("var f = new File(p), d = {saveAs: function () {}};\nfunction own(d) { d.saveAs(f); }\nown(app.activeDocument);\n", 2),
+        ("var f = new File(p), a = app;\na.documents[0].saveAs(f);\n", 2),
+    ];
+    for (source, line) in cases {
+        let r = report(source);
+        let lines = feature(&r, "file.write").map_or(&[][..], |f| f.lines.as_slice());
+        assert!(lines.contains(&line), "{source}: {lines:?}");
+    }
+}
+
+/// A file made in the call itself is read by `app.open`, and a length read in brackets is no document.
+#[test]
+fn an_inline_file_is_read_and_a_length_in_brackets_is_no_document() {
+    let r = report("app.open(new File(p));\n");
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[1][..]));
+    let r = report("var o = new PrintOptions(); o.jobOptions.file = new File(p);\napp['documents'][('length')].print(o);\n");
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), None);
+}
+
 /// `$.global.local.saveAs = …` in a function whose parameter is named `local` replaces the global
 /// variable's method; the parameter alone leaves the outer literal's `saveAs` the script's own.
 #[test]
@@ -1864,7 +2104,7 @@ fn writer_calls_after_many_assignment_loops_have_bounded_work() {
         let mut acc = report::Acc::new(&limits);
         let declared = analyze::declarations(&src, &mut acc);
         let before = declared.loop_span_reads();
-        analyze::scan(&src, &declared, &[], None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+        analyze::scan(&src, &declared, &[], None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
         let reads = declared.loop_span_reads() - before;
         if reinitialize {
             assert!(reads < 16 * 2048, "{reads} span accesses for 2048 calls on d");
@@ -2661,7 +2901,9 @@ fn a_value_in_grouping_parentheses_is_what_the_name_holds() {
         "sel.length;\n",
     )
     .to_string();
-    let r = report(&(src + &deep));
+    // A small stack: following the parentheses once per level would overflow it.
+    let checked = std::thread::Builder::new().stack_size(256 << 10).spawn(move || report(&(src + &deep)));
+    let r = checked.unwrap().join().unwrap();
     let (lines, members) = written_lines_and_members(&r);
     assert_eq!(lines, [2, 4, 8, 9, 11, 12, 13, 17]);
     assert_eq!(members, ["app.activeDocument", "app.activeDocument.acmeLayers", "selection", "selection.length"]);
@@ -3380,7 +3622,7 @@ fn step_bound(bytes: &[u8]) -> usize {
     let (text, _) = decode(bytes);
     let (text, braced) = analyze::unescaped(text, &mut acc);
     let declared = analyze::declarations(&text, &mut acc);
-    let known = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc).known;
+    let known = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc).known;
     let scans = if known.no_names() { 1 } else { 5 };
     (2 + 3 * scans) * bytes.len() + 16
 }
@@ -3561,6 +3803,25 @@ fn files_that_include_each_other_are_cycles_wherever_they_were_found() {
     assert_eq!(m.asked, ["a.jsxinc", "b.jsxinc"], "each file is read once");
 }
 
+/// The folders are those a run looks in: without the comment after them, and with quotes inside the
+/// value kept.
+#[test]
+fn an_include_path_line_names_folders_as_a_run_reads_them() {
+    let mut m = mem(&[("lib/a.jsxinc", "1;\n")]);
+    let r = check("main.jsx", b"#includepath \"'none';lib\"; // folders\n#include a.jsxinc; // a\n", Some(&mut m), &Limits::default());
+    assert_eq!(includes(&r), [("a.jsxinc", 2, None, IncludeStatus::Checked, Some("lib/a.jsxinc"))]);
+    assert_eq!(m.asked, ["a.jsxinc", "'none'/a.jsxinc", "lib/a.jsxinc"]);
+}
+
+#[test]
+fn an_empty_include_name_does_not_probe_the_include_path() {
+    let mut m = mem(&[]);
+    let r = check("main.jsx", b"#includepath lib\n#include\n", Some(&mut m), &Limits::default());
+    assert!(m.asked.is_empty(), "{:?}", m.asked);
+    assert_eq!(includes(&r), [("", 2, None, IncludeStatus::Missing, None)]);
+    assert_eq!(problems(&r), [("refusedDirective", Some(2), Some("#include"))]);
+}
+
 #[test]
 fn include_lines_share_the_folders_of_the_include_path_before_them() {
     let folders: Vec<String> = (0..64).map(|i| format!("{}{i}", "d".repeat(4000))).collect();
@@ -3571,10 +3832,55 @@ fn include_lines_share_the_folders_of_the_include_path_before_them() {
     let limits = Limits::default();
     let mut acc = report::Acc::new(&limits);
     let declared = analyze::declarations(&src, &mut acc);
-    let scan = analyze::scan(&src, &declared, &[], None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    let scan = analyze::scan(&src, &declared, &[], None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
     let (first, rest) = scan.includes.split_first().unwrap();
-    assert_eq!((first.paths.len(), rest.len()), (64, 999));
+    assert_eq!((first.paths.folders.len(), first.paths.cut, rest.len()), (64, false, 999));
     assert!(rest.iter().all(|i| std::rc::Rc::ptr_eq(&i.paths, &first.paths)), "one list of folders, not a copy for each line");
+}
+
+/// `o.var` reads a property, so the name on the next line is not a variable of the function.
+#[test]
+fn a_property_named_var_declares_nothing() {
+    for src in ["var out = File(p); function f(o) { o.var\nout.open('w'); }", "var d = app.activeDocument; function f(o) { o.var\nd.print(opts); }"] {
+        let r = check("main.jsx", src.as_bytes(), None, &Limits::default());
+        let written: Vec<_> = r.outside.iter().filter(|o| o.id == "filesWritten").map(|o| (o.count, o.lines.clone())).collect();
+        assert_eq!(written, [(1, vec![2])], "{src}");
+    }
+}
+
+/// A run looks in every folder an `#includepath` line names, and the check in the first 64.
+#[test]
+fn a_file_the_kept_include_folders_lack_is_past_a_limit_when_more_folders_are_named() {
+    let folders = |n: usize| (1..=n).map(|i| format!("d{i}")).collect::<Vec<_>>().join(";");
+    let status = |n: usize, name: &str| {
+        let mut m = mem(&[("d64/kept.jsxinc", "1;\n"), ("d65/late.jsxinc", "1;\n"), ("d1/secret.jsxinc", "1;\n")]);
+        m.refused = vec!["d1/secret.jsxinc"];
+        let src = format!("#includepath '{}'\n#include '{name}'\n", folders(n));
+        let r = check("main.jsx", src.as_bytes(), Some(&mut m), &Limits::default());
+        r.includes.iter().map(|i| i.status).collect::<Vec<_>>()
+    };
+    assert_eq!(status(65, "late.jsxinc"), [IncludeStatus::Limit]);
+    assert_eq!(status(65, "kept.jsxinc"), [IncludeStatus::Checked]);
+    assert_eq!(status(64, "late.jsxinc"), [IncludeStatus::Missing], "no folder was left out");
+    // These have their status whatever the folders left out hold.
+    assert_eq!(status(65, "secret.jsxinc"), [IncludeStatus::NotFollowed]);
+    assert_eq!(status(65, "/late.jsxinc"), [IncludeStatus::NotFollowed]);
+    assert_eq!(status(65, ""), [IncludeStatus::Missing]);
+    // A name that leads out of the script's folder from every kept folder may lead into it from a
+    // later one.
+    let up = |n: usize| {
+        let src = format!("#includepath '{}lib'\n#include '../kept.jsxinc'\n", ".;".repeat(n));
+        let r = check("main.jsx", src.as_bytes(), Some(&mut mem(&[("kept.jsxinc", "1;\n")])), &Limits::default());
+        (r.includes[0].status, r.includes_limited)
+    };
+    assert_eq!(up(63), (IncludeStatus::Checked, 0));
+    assert_eq!(up(64), (IncludeStatus::Limit, 1));
+    // An included file starts with the folders of the line that includes it, and may name its own.
+    let mut m = mem(&[("d1/child.jsxinc", "#include 'x.jsxinc'\n#includepath 'd1'\n#include 'y.jsxinc'\n")]);
+    let src = format!("#includepath '{}'\n#include 'child.jsxinc'\n", folders(65));
+    let r = check("main.jsx", src.as_bytes(), Some(&mut m), &Limits::default());
+    let nested = |name: &str| r.includes.iter().find(|i| i.value == name).map(|i| i.status);
+    assert_eq!((nested("x.jsxinc"), nested("y.jsxinc")), (Some(IncludeStatus::Limit), Some(IncludeStatus::Missing)));
 }
 
 #[test]
@@ -3654,6 +3960,112 @@ fn include_limits_stop_the_following() {
     // Each file is found at the first path looked up.
     let two_lookups = Limits { lookups: 2, ..Limits::default() };
     assert_eq!(statuses(&two_lookups), [IncludeStatus::Checked, IncludeStatus::Checked, IncludeStatus::Limit]);
+}
+
+/// Names and `#includepath` folders the checker doesn't look up cost nothing at the loader, but
+/// each is still worked through for every `#include`: that work is bounded, and the includes past
+/// it are reported as limit, instead of the script's size times its folders being worked through.
+#[test]
+fn includes_whose_folders_are_refused_have_bounded_work() {
+    let folder = format!("/{}", "d".repeat(4000));
+    let paths = vec![folder; 64].join(";");
+    let name = "n".repeat(4000);
+    let mut script = format!("#includepath '{paths}'\n");
+    for i in 0..1000 {
+        script.push_str(&format!("#include '{name}{i}'\n"));
+    }
+    let mut m = mem(&[]);
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &Limits::default());
+    // Every folder is absolute, so none is followed: each include is looked up only as named.
+    assert!(m.asked.len() < 1000, "direct lookups should also stop: {}", m.asked.len());
+    assert!(r.includes.iter().any(|i| i.status == IncludeStatus::Limit), "the work stopped");
+    assert!(r.includes.iter().take(10).all(|i| i.status != IncludeStatus::Limit), "the first includes were followed");
+}
+
+/// An include with a path the loader refuses is `notFollowed` when a limit then ends its search, and
+/// `limit` when the limit ends the search before any path is tried.
+#[test]
+fn a_refused_include_is_not_followed_when_a_limit_ends_its_search() {
+    /// Refuses every path, and counts them.
+    struct Refusing(usize);
+    impl Loader for Refusing {
+        fn load(&mut self, _: &str, _: usize) -> Loaded {
+            self.0 += 1;
+            Loaded::Refused
+        }
+    }
+    // Each include works through 516,129 bytes: 4,001 for its name and 8,002 for each of 64 absolute
+    // folders. The 64 MiB run out in the folders of the 131st, whose name was looked up before.
+    let folder = format!("/{}", "d".repeat(4000));
+    let mut script = format!("#includepath '{}'\n", vec![folder; 64].join(";"));
+    for i in 0..200 {
+        script += &format!("#include '{}{i:03}'\n", "n".repeat(3997));
+    }
+    let mut loader = Refusing(0);
+    let r = check("main.jsx", script.as_bytes(), Some(&mut loader), &Limits::default());
+    let statuses: Vec<IncludeStatus> = r.includes.iter().map(|i| i.status).collect();
+    let mut want = vec![IncludeStatus::NotFollowed; 131];
+    want.resize(200, IncludeStatus::Limit);
+    assert_eq!(statuses, want);
+    assert_eq!(loader.0, 131);
+    assert_eq!(r.includes_limited, 70);
+    // The limit on the paths looked up ends a search the same way.
+    let mut loader = Refusing(0);
+    let two = "#includepath 'lib'\n#include 'a.jsxinc'\n#include 'b.jsxinc'\n";
+    let r = check("main.jsx", two.as_bytes(), Some(&mut loader), &Limits { lookups: 1, ..Limits::default() });
+    assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::NotFollowed, IncludeStatus::Limit]);
+    // The report says that a limit ended the search also when every include has another status: the
+    // limit on the paths looked up, and the one on the folders of an `#includepath` line.
+    let not_followed = |script: &str, limits: &Limits| {
+        let r = check("main.jsx", script.as_bytes(), Some(&mut Refusing(0)), limits);
+        assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::NotFollowed]);
+        r.includes_limited
+    };
+    let one = "#includepath 'lib'\n#include 'a.jsxinc'\n";
+    assert_eq!(not_followed(one, &Limits::default()), 0);
+    assert_eq!(not_followed(one, &Limits { lookups: 1, ..Limits::default() }), 1);
+    let folders: Vec<String> = (0..65).map(|i| format!("d{i}")).collect();
+    assert_eq!(not_followed(&format!("#includepath '{}'\n#include 'a.jsxinc'\n", folders.join(";")), &Limits::default()), 1);
+}
+
+/// The report says that a limit kept an include from being read also when its list is full.
+#[test]
+fn an_include_past_a_limit_is_reported_when_the_list_is_full() {
+    let files = [("a.jsxinc", "1;\n"), ("b.jsxinc", "#include 'c.jsxinc'\n#include 'd.jsxinc'\n"), ("c.jsxinc", "1;\n"), ("d.jsxinc", "1;\n")];
+    let limited = |script: &str, limits: &Limits| {
+        let mut m = mem(&files);
+        let r = check("main.jsx", script.as_bytes(), Some(&mut m), limits);
+        (r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), r.truncated, r.includes_limited)
+    };
+    let script = "#include 'a.jsxinc'\n#include 'b.jsxinc'\n";
+    let checked = vec![IncludeStatus::Checked; 2];
+    let two = Limits { entries: 2, ..Limits::default() };
+    assert_eq!(limited(script, &two), (checked.clone(), true, 0), "every file was read");
+    assert_eq!(limited(script, &Limits { include_depth: 1, ..two.clone() }), (checked.clone(), true, 2));
+    // A file's lines past the most entries are not followed.
+    let unfollowed = format!("{script}#include ''\n#include '/outside.jsxinc'\n");
+    assert_eq!(limited(&unfollowed, &two), (checked.clone(), true, 0));
+    let three = format!("{script}#include 'c.jsxinc'\n");
+    assert_eq!(limited(&three, &two), (checked, true, 1));
+    let one = Limits { entries: 1, ..Limits::default() };
+    assert_eq!(limited("#include 'b.jsxinc'\n", &one), (vec![IncludeStatus::Checked], true, 1));
+    let r = check("main.jsx", three.as_bytes(), None, &two);
+    assert_eq!((r.truncated, r.includes_limited), (true, 0), "no included file was to be read");
+    // An include the report lists counts too.
+    let listed = limited("#include 'a.jsxinc'\n", &Limits { include_depth: 0, ..Limits::default() });
+    assert_eq!(listed, (vec![IncludeStatus::Limit], false, 1));
+}
+
+#[test]
+fn a_cached_file_limit_counts_for_each_include() {
+    let limits = Limits { file_bytes: 64, ..Limits::default() };
+    let file = "a".repeat(limits.file_bytes + 1);
+    let mut m = mem(&[("a.jsxinc", &file)]);
+    let script = "#include 'a.jsxinc'\n#include 'a.jsxinc'\n";
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &limits);
+    assert_eq!(m.asked, ["a.jsxinc"]);
+    assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::Limit, IncludeStatus::Limit]);
+    assert_eq!(r.includes_limited, 2);
 }
 
 #[test]
@@ -3923,7 +4335,7 @@ fn a_script_that_is_only_unsure_is_scanned_once() {
     let (text, _) = decode(bytes);
     let (text, braced) = analyze::unescaped(text, &mut acc);
     let declared = analyze::declarations(&text, &mut acc);
-    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &analyze::Known::default(), &mut acc);
     assert!(scan.known.unsure && scan.known.bound.is_empty() && scan.known.files.is_empty());
     let r = check("a.jsx", bytes, None, &limits);
     assert_eq!(r.steps, acc.steps);
