@@ -891,6 +891,9 @@ impl ImagePolicies {
     }
 }
 
+/// The note for a linked image whose recorded intent and black-point compensation could not be used.
+const OTHER_INTENT: &str = "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: its own could not be used";
+
 /// `cms` with the rendering intent `intent` and black-point compensation `bpc`. `cms` itself when it
 /// has them already, or when its profiles can't be loaded again.
 fn converting(cms: Arc<Cms>, intent: Intent, bpc: bool) -> Arc<Cms> {
@@ -922,8 +925,8 @@ fn unloaded_profile(cms: &Cms, pixels: &LinkedPixels, img: &RasterImage) -> Opti
 
 /// `img`, the image of a linked file as the file has it, with the colors that `pixels`, what its link
 /// says, makes from it → a note when they could not be made, so that the image has its file's pixels,
-/// when the profile the link names is not loaded, or when its inks converted without the black-point
-/// compensation the link asks for. An error when the work is canceled.
+/// when the profile the link names is not loaded, or when its inks converted without the rendering
+/// intent or black-point compensation the link asks for. An error when the work is canceled.
 pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(RasterImage, Option<String>)> {
     let as_file = |img: RasterImage| RasterImage { untagged: false, ..img };
     let cmyk = img.blob.is_cmyk();
@@ -934,6 +937,8 @@ pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(
         _ => return Ok((as_file(img), None)),
     };
     let unloaded = unloaded_profile(&cms, pixels, &img);
+    let used = (cms.settings().intent, cms.settings().bpc);
+    let other_intent = matches!(pixels, LinkedPixels::Converted { intent, bpc, .. } if used != (*intent, *bpc));
     let policies = ImagePolicies { rgb: Policy::Off, cmyk: Policy::Convert, ..ImagePolicies::with(cms) };
     let mut bpc_skipped = false;
     let made = match policies.plan_of(&img) {
@@ -946,7 +951,8 @@ pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(
     Ok(match made {
         Ok(made) => {
             let made = RasterImage { note: img.note, gray: img.gray, embedded_profile: img.embedded_profile, ..made };
-            (made, unloaded.or_else(|| bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())))
+            let note = unloaded.or_else(|| other_intent.then(|| OTHER_INTENT.to_owned()));
+            (made, note.or_else(|| bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())))
         }
         Err(why) => (as_file(img), Some(format!("the linked image keeps its file's colors: {why}"))),
     })
