@@ -755,6 +755,19 @@ fn the_warning_counts_the_includes_it_does_not_list() {
     assert!(!listed(&names[script_run::SHOWN_INCLUDES]), "{texts:?}");
     assert!(texts.iter().any(|t| t == "Included files not listed: 3"), "{texts:?}");
     assert_eq!(fields(&app, KIND)["reaches"]["includes"].as_array().map(Vec::len), Some(names.len()));
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(0));
+    let limit = script_check::status_label("limit").unwrap();
+    assert!(!texts.iter().any(|t| t == limit), "{texts:?}");
+    cancel(&mut app, KIND);
+    // One listed include and one not listed are files too large to read: the warning says so of the
+    // second too.
+    for name in [&names[0], &names[script_run::SHOWN_INCLUDES]] {
+        std::fs::File::create(dir.join(name)).unwrap().set_len((8 << 20) + 1).unwrap();
+    }
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(2));
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t == limit), "{texts:?}");
     cancel(&mut app, KIND);
     finish(&mut app);
     let _ = std::fs::remove_dir_all(&dir);

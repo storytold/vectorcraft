@@ -104,7 +104,10 @@ impl Known {
 
 /// What [`scan`] found besides the tallies it added to.
 pub(crate) struct Scan {
+    /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
+    /// How many more `#include` lines the file has than `includes` holds.
+    pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,
     pub lines: usize,
@@ -149,13 +152,14 @@ pub(crate) fn scan<'s>(
     if let Some(line) = lexer.unclosed_xml {
         a.problem(report::UNTERMINATED_XML, line);
     }
+    let includes_cut = a.includes_cut;
     let (includes, module, known) = a.finish();
     acc.steps = acc.steps.saturating_add(lexer.steps);
     let b = lexer.breaks;
     if usize::from(b.lf) + usize::from(b.crlf) + usize::from(b.cr) > 1 {
         acc.problem(report::MIXED_LINE_ENDINGS, None, file, None);
     }
-    Scan { includes, module, lines: lexer.lines(), known }
+    Scan { includes, includes_cut, module, lines: lexer.lines(), known }
 }
 
 /// A `\u{…}` escape in a name, which ECMAScript 3 does not have: its line and its text.
@@ -833,6 +837,8 @@ struct Analyzer<'s, 'a, 'l> {
     module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
+    /// [`Scan::includes_cut`].
+    includes_cut: usize,
     /// The folders the last `#includepath` named.
     paths: Rc<IncludePaths>,
     /// Code or an `#include` line was read.
@@ -905,6 +911,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
+            includes_cut: 0,
             paths,
             code_seen: false,
             engine_named: false,
@@ -1997,6 +2004,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "include" if self.includes.len() < self.acc.limits.entries => {
                 self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
+            "include" => self.includes_cut += 1,
             "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }

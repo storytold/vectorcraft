@@ -6422,11 +6422,16 @@ environment variable, and it reads each file once. An include's `status` is `che
 weren't read: no `includes`, no path, or the web app), `limit` (one of the limits below was reached) or `unreadable`
 (a compiled file, or not text), and its `path` is the file found, relative to the script's folder. The check reads
 at most 8 MiB of a file and 32 MiB in all, follows 64 included files to a depth of 16, looks up at most 1,024
-paths for them, and looks in the first 64 folders an `#includepath` line names, not counting
+paths for them, works through at most 64 MiB of names and folders to find them (for each path it tries, the folder
+of the file that holds the `#include` line, the `#includepath` folder and the name, also when it does not follow
+that folder), and looks in the first 64 folders an `#includepath` line names, not counting
 empty names and names longer than 4,096 bytes. If the line names more than 64 such folders and the check finds the file in none of the folders it searches, the status is `limit`. A name the check
-does not follow stays `notFollowed`. A run also looks in the later folders. The check keeps 1,000 entries in each
+does not follow stays `notFollowed`, and so does an include with a path the check may not read when a limit then
+ends its search. A run also looks in the later folders. The check keeps 1,000 entries in each
 list, follows at most 1,000 variables that hold member chains and 1,000 that hold File objects (`truncated` is true
-when an entry or a variable was left out), and cuts the text it echoes from the script to 120 characters.
+when an entry or a variable was left out), and follows the first 1,000 `#include` lines of a file.
+`includesLimited` is how many `#include` lines a limit kept the check from following. A line whose search a limit
+ended counts also when its status is `notFollowed`, and when the full `includes` list does not list it. The check cuts the text it echoes from the script to 120 characters.
 
 File › Scripts › Check Script… picks a `.js`, `.mjs`, `.jsx`, `.jsxinc` or `.jsxbin` file and shows its report. File › Open and
 drag-and-drop show the report for those files too; the web app checks the script without its included files. Over
@@ -6453,6 +6458,7 @@ the document, read without running it: each `outside` category of the report (fi
 files it opens in other apps, messages to other apps, the network, native code, environment variables, the reference
 app's preferences and code the checker can't read), the files and dialogs it needs, features only the reference app
 has, and the files its `#include` lines name (the first 20, then the count of the rest; VectorCraft's own limit). It
+says when a limit kept the check from reading an included file that is not listed, and it
 says when the script is too large to check, compiled or not a script, when the check failed, and when a list was cut
 short at its limit. The listing does not stop the run. Run checks the script again, and when the report has changed
 since the warning opened, nothing runs and the warning opens again with the new report. A script from the Scripts

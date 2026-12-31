@@ -10,7 +10,8 @@
 //! `JSINCLUDE`. Each file is read once. A queue holds the files still to follow, in the order they
 //! were read, and nothing recurses: each file is reached first at its smallest depth. At most
 //! [`crate::Limits::lookups`] paths are looked up, in the first 64 folders an `#includepath` line
-//! names. Once every file is read, an
+//! names, and at most [`MAX_CANDIDATE_BYTES`] of names and folders are worked through to find them.
+//! Once every file is read, an
 //! `#include` line is a cycle when the file it names includes the file the line is in, directly or
 //! through other files.
 
@@ -22,10 +23,11 @@ use crate::analyze::{self, IncludeRef, Known};
 use crate::directives::{IncludePaths, MAX_PATH};
 use crate::report::{Acc, IncludeStatus};
 
-/// The most bytes of names and `#includepath` folders worked through, in all, to find the paths
-/// the `#include` lines may mean (a folder or name the checker doesn't follow counts too: it is
-/// still read to be refused). A script of a few hundred includes with a few folders each uses a
-/// thousandth of it; past it the includes not yet followed are [`IncludeStatus::Limit`].
+/// The most bytes of names and folders worked through, in all, to find the paths the `#include`
+/// lines may mean. Each path tried counts the including file's folder, the `#includepath` folder
+/// and the name, also when that folder is one the checker doesn't follow. A script of a few hundred
+/// includes with a few folders each uses a thousandth of it. An include whose search it ends is
+/// [`IncludeStatus::Limit`], or [`IncludeStatus::NotFollowed`] when a path tried before was refused.
 const MAX_CANDIDATE_BYTES: usize = 64 << 20;
 
 /// An included file that was read and is checked: its path inside the script's folder, its bytes,
@@ -108,6 +110,7 @@ pub(crate) fn follow(
             let mut status = if inc.value.is_empty() { IncludeStatus::Missing } else { IncludeStatus::NotFollowed };
             let (mut found, mut to): (Option<String>, Option<usize>) = (None, None);
             let mut refused = false;
+            // A limit ended the search before every path was tried.
             let cut = Cell::new(false);
             for path in candidates(&folder, &inc.value, &inc.paths.folders, &examined, &cut) {
                 acc.steps = acc.steps.saturating_add(1);
@@ -116,7 +119,7 @@ pub(crate) fn follow(
                     break;
                 }
                 if w.depth + 1 > limits.include_depth || loaded >= limits.includes || total >= limits.total_bytes || lookups >= limits.lookups {
-                    (status, found) = (IncludeStatus::Limit, None);
+                    cut.set(true);
                     break;
                 }
                 lookups += 1;
@@ -155,6 +158,7 @@ pub(crate) fn follow(
                 let (text, _) = analyze::unescaped(text, &mut tallies);
                 let declared = analyze::declarations(&text, &mut tallies);
                 let scan = analyze::scan(&text, &declared, &[], Some(&path), Rc::clone(&inc.paths), known, &mut tallies);
+                acc.includes_limited = acc.includes_limited.saturating_add(scan.includes_cut);
                 acc.steps = acc.steps.saturating_add(tallies.steps);
                 known.add(scan.known, limits.entries);
                 checked.push(ReadFile { path: path.clone(), bytes: b, paths: Rc::clone(&inc.paths) });
@@ -162,11 +166,13 @@ pub(crate) fn follow(
                 (found, to) = (Some(path), Some(file));
                 break;
             }
-            if cut.get() {
-                status = IncludeStatus::Limit;
-            } else if status == IncludeStatus::Missing {
-                status = not_found(&inc, refused);
+            let mut limited = status == IncludeStatus::Limit;
+            if found.is_none() {
+                // A folder that the `#includepath` line names past the ones kept may have the file too.
+                limited = cut.get() || (inc.paths.cut && !inc.value.is_empty() && !unfollowed(&inc.value));
+                status = not_found(status, refused, limited);
             }
+            acc.includes_limited = acc.includes_limited.saturating_add(usize::from(limited));
             if let Some(to) = to {
                 edges.insert((w.file, to));
             }
@@ -188,15 +194,16 @@ pub(crate) fn follow(
     checked
 }
 
-/// The status of an `#include` line whose file is at none of the paths looked up, one of them
-/// `refused`: a folder that the `#includepath` line names past the ones kept may have it.
-fn not_found(inc: &IncludeRef, refused: bool) -> IncludeStatus {
+/// The status of an `#include` line whose file is at none of the paths looked up. `refused`: the
+/// loader refused one of them. `cut`: a limit ended the search before every path was tried.
+/// `status`: what the line is otherwise, missing or not followed.
+fn not_found(status: IncludeStatus, refused: bool, cut: bool) -> IncludeStatus {
     if refused {
         IncludeStatus::NotFollowed
-    } else if inc.paths.cut && !inc.value.is_empty() {
+    } else if cut {
         IncludeStatus::Limit
     } else {
-        IncludeStatus::Missing
+        status
     }
 }
 
@@ -308,8 +315,9 @@ fn join(folder: &str, rel: &str) -> Option<String> {
 /// is tried. Names and folders the checker doesn't follow, and names or folders that lead out of
 /// the script's folder, give none. An empty name also gives none.
 ///
-/// Every folder looked at is charged to `examined` by its length and the name's, the ones refused
-/// too, and once that is past [`MAX_CANDIDATE_BYTES`] no more paths are given.
+/// The name itself and each `#includepath` folder looked at, the ones refused too, are charged to
+/// `examined` by the lengths of `folder`, that folder and the name. Once that is past
+/// [`MAX_CANDIDATE_BYTES`], no more paths are given and `cut` is set.
 fn candidates<'a>(
     folder: &'a str,
     name: &'a str,
