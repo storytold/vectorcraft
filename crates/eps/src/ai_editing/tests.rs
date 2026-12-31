@@ -24478,17 +24478,50 @@ fn a_group_over_a_thread_with_a_frame_of_its_own_appearance_keeps_that_appearanc
     }
 }
 
+/// A group with a drop shadow around type and a grid, radial or mirror repeat of a square comes back
+/// with the shadow, the type and a group of the repeat's copies. The warning for the repeat stays.
+#[test]
+fn a_group_around_a_repeat_keeps_its_effect() {
+    // GUARDS: the group lost its drop shadow, with the warning for effects.
+    use vectorcraft_doc::RepeatSpec;
+    type Make = fn(Vec<Arc<Node>>) -> RepeatSpec;
+    let cases: [(&str, usize, Make); _] = [
+        ("grid", 9, |source| RepeatSpec::grid(source, 8.0, 12.0)),
+        ("radial", 5, |source| RepeatSpec::radial(source, 5, Some(20.0))),
+        ("mirror", 2, |source| RepeatSpec::mirror(source, 90.0, 5.0)),
+    ];
+    for (what, copies, make) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let source = square(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF);
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(make(vec![Arc::new(source)])));
+        let members = vec![label(&mut doc, 100.0, 80.0, "Beside"), repeat];
+        let held = group(&mut doc, members, false);
+        put(&mut doc, with_effects(held, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(warnings.iter().any(|w| w == writer::LIVE), "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program), 1, "{what}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert_eq!(got.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{what}");
+        let kids = got.children().unwrap();
+        assert_eq!(type_in(kids), [("Beside".to_string(), true)], "{what}: {got:#?}");
+        assert_eq!(paths_held(kids), copies, "{what}: {got:#?}");
+    }
+}
+
 /// A group with an effect over a member that can't be written with it, and in an opacity mask over
-/// type, is written without the effect, with the warning, and with its other art as it is: a repeat,
-/// an image with a random Transform, one with a blur and a drop shadow, a path whose fill has an effect,
-/// and type the text document can't hold.
+/// type, is written without the effect, with the warning, and with its other art as it is: a repeat of
+/// art with an opacity mask, an image with a random Transform, one with a blur and a drop shadow, a path
+/// whose fill has an effect, and type the text document can't hold.
 #[test]
 fn a_group_with_an_effect_over_other_members_loses_it_with_the_warning() {
     type Make = fn(&mut Document) -> Node;
-    let cases: [(&str, Make); 5] = [
-        ("a repeat", |d| {
-            let a = Arc::new(square(d, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF));
-            Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![a], 8.0, 12.0)))
+    let cases: [(&str, Make); _] = [
+        ("a repeat of art with an opacity mask", |d| {
+            let mut a = square(d, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF);
+            let mask = square(d, Rect::new(10.0, 10.0, 15.0, 20.0), Color::WHITE);
+            a.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(a)], 8.0, 12.0)))
         }),
         // GUARDS: the group kept its effect and the image was written moved, its Transform gone.
         ("an image with a random Transform", |d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "random": true}))])),

@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
 };
 
 use super::blends::LiveBlend;
@@ -1443,7 +1443,8 @@ fn group_members(children: &[Arc<Node>], clip: bool, bent: bool, nesting: bool) 
 /// May `n` be a member of a group written with an art style, written as it is and read back as it is: a
 /// path, a compound path, a symbol instance, or (unless the group's effects change its members'
 /// outlines, `bent`) type, an image that isn't distorted, a gradient mesh, a blend or an envelope
-/// ([`live_art_reads`]), or a group of these? Whether type is written as type and live art live is
+/// ([`live_art_reads`]), a repeat of plain art, which is written as a group of its copies
+/// ([`plain_copies`]), or a group of these? Whether type is written as type and live art live is
 /// known once it is ([`Writer::at_group`]). Unless the group is `bent`, a member may have live effects
 /// of its own that its own art style holds ([`styled_member`]). Not a graph: on `%_` lines it would be
 /// its art, without its data.
@@ -1463,8 +1464,22 @@ fn group_member(n: &Node, bent: bool, nesting: bool) -> bool {
             NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => !bent && live_art_reads(n),
             NodeKind::Text(_) => !bent,
             NodeKind::Image(_) => !bent && !n.is_distorted_image(),
+            NodeKind::Repeat(r) => !bent && plain_copies(r),
             _ => false,
         }
+}
+
+/// Is repeat `r`, a radial, grid or mirror one, of paths, compound paths and groups of them alone
+/// ([`plain_member`]), without opacity masks and without an art style of their own ([`needs_style`])?
+/// In a group written with an art style its copies are then the same art in the group's drawn look and
+/// in the group itself.
+fn plain_copies(r: &RepeatSpec) -> bool {
+    let masked = |n: &Node| {
+        let mut found = false;
+        n.walk(&mut |m| found |= m.extras().mask.is_some());
+        found
+    };
+    !matches!(r.kind, RepeatKind::Repeater(_)) && r.source.iter().all(|s| plain_member(s) && !needs_style(s) && !masked(s))
 }
 
 /// May `n`, a member of a group written with an art style, be written with an art style of its own for
