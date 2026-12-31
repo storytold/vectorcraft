@@ -8306,6 +8306,9 @@ fn drop_own_overprints(n: &mut Node) {
             for r in &mut t.runs {
                 (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
             }
+            for i in t.type_path_paint.as_deref_mut().into_iter().flat_map(|frame| &mut frame.items) {
+                *i.overprint_mut() = false;
+            }
         }
         // An image keeps the flag after its color is removed, and a later color would overprint.
         if n.extras().colorize_overprint {
@@ -8318,7 +8321,8 @@ fn drop_own_overprints(n: &mut Node) {
 fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
         || n.extras().colorize_overprint
-        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke)
+            || t.type_path_paint.as_deref().is_some_and(|frame| frame.items.iter().any(AppearanceItem::overprint)))
 }
 
 /// Whether `o` drops an overprint of `n` itself that shows ([`shows_own_overprint`]).
@@ -8373,6 +8377,13 @@ fn shows_own_overprint(d: &Document, n: &Node, reshaped: bool) -> bool {
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => rows.any(|i| overprint_row_has_shape(n, i, reshaped)),
         NodeKind::Text(t) => {
+            // The path or frame that holds the type has fills and strokes of its own. The effects of the type
+            // reshape it too, and `type_path_shape` gives it without them.
+            let reshaped = reshaped || n.appearance.effects.iter().any(|e| e.visible && changes_shape(e));
+            let frame = n.type_path_shape();
+            if frame.is_some_and(|frame| frame.appearance.items.iter().any(|i| shows(i) && overprint_row_has_shape(&frame, i, reshaped))) {
+                return true;
+            }
             let own = rows.next().is_some();
             let characters = |r: &TextRun| {
                 let s = &r.style;
@@ -9279,6 +9290,40 @@ mod tests {
             assert_eq!(setting_changes_art(&layer), blends, "{what} with Isolate Blending");
             (layer.isolate, layer.knockout) = (false, Knockout::On);
             assert_eq!(setting_changes_art(&layer), knocked_out, "{what} with Knockout Group");
+        }
+    }
+
+    /// The fill of a type frame has an overprint of its own. It shows where the frame has a paint and an
+    /// area, and flattening without Preserve Overprints drops it whether it shows or not.
+    #[test]
+    fn flattening_drops_the_overprint_of_a_type_frame() {
+        let d = Document::new(100.0, 100.0);
+        let drops = FlattenOptions { preserve_overprints: false, ..FlattenOptions::default() };
+        let frame_of = |n: &Node| match &n.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref().and_then(Appearance::fill).map(|fill| fill.overprint),
+            _ => None,
+        };
+        let effect = |id: &str, visible| vec![Effect { id: id.into(), params: serde_json::json!({}), visible }];
+        for (what, paint, height, effects, overprint, shown) in [
+            ("a painted frame", Paint::solid(Color::BLACK), 50.0, vec![], true, true),
+            ("a frame that knocks out", Paint::solid(Color::BLACK), 50.0, vec![], false, false),
+            ("a frame without a paint", Paint::None, 50.0, vec![], true, false),
+            ("a frame without an area", Paint::solid(Color::BLACK), 0.0, vec![], true, false),
+            ("such a frame that an effect of the type reshapes", Paint::solid(Color::BLACK), 0.0, effect("distort.roughen", true), true, true),
+            ("such a frame with a hidden effect", Paint::solid(Color::BLACK), 0.0, effect("distort.roughen", false), true, false),
+            ("such a frame with a shadow", Paint::solid(Color::BLACK), 0.0, effect("stylize.dropShadow", true), true, false),
+        ] {
+            let mut look = Appearance::basic(paint, Paint::None, 0.0);
+            look.fill_mut().unwrap().overprint = overprint;
+            let mut text = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "", Default::default());
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            text.type_path_paint = Some(Box::new(look));
+            let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+            n.appearance.effects = effects;
+            assert_eq!(drops_shown_overprint(&d, &n, &drops), shown, "{what}: the preview marks it");
+            assert_eq!(overprints(&n), overprint, "{what}");
+            drop_overprints(&mut n);
+            assert_eq!(frame_of(&n), Some(false), "{what}: the flag is dropped");
         }
     }
 

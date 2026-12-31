@@ -3086,6 +3086,10 @@ fn a_reshaped_placed_document_draws_with_a_brush_that_shows_a_symbol_of_its_file
         assert!(img.pixel(44, 60)[0] > 192, "own brush {own}: the document's brush: {:?}", img.pixel(44, 60));
         let bounds = crate::drawn_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap();
         assert!(bounds.y1 < 53.0, "own brush {own}: measured as drawn: {bounds:?}");
+        let (boxes, art) = (d.symbol_boxes(), d.node(NodeId(60)).unwrap());
+        let shared = crate::drawn_bounds_with_brush_art_each(&boxes, |measure| measure(art)).unwrap();
+        let apart = crate::drawn_bounds_with_brush_art_apart(|measure| measure(&boxes, art)).unwrap();
+        assert!(shared.y1 < 53.0 && apart.y1 < 53.0, "own brush {own}: with the file's brush art: {shared:?}, {apart:?}");
         let made_once = r.brushes.made;
         assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == img.pixels, "own brush {own}: the next frame draws the same");
         assert_eq!(r.brushes.made, made_once, "own brush {own}: the next frame keeps the brush art");
