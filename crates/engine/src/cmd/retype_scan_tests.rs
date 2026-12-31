@@ -669,7 +669,7 @@ fn a_shape_all_around_an_area_traced_alone_may_hold_a_light_letter_that_is_cut_o
 
 /// A black cross through all of the art traced around an area. The paper between its arms goes on past that art and is
 /// no letter. A light shape on the cross that goes on past it is reported when it has a bend, or when a letter lies
-/// on the cross too, so that it may be an I.
+/// on the cross too, so that it may be an I. A letter on the cross tells nothing about a bar on a dark shape beside it.
 #[test]
 fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_paper() {
     use super::super::image::{LeftOut, letters_around};
@@ -696,15 +696,18 @@ fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_pape
             // A shape with a hole, so that the light pixels are read for letters.
             let in_square = |from: u32, to: u32| (from..to).contains(&x) && (from..to).contains(&y);
             let ring = ring && in_square(400, 430) && !in_square(408, 422);
-            if cross && !light || ring { [0, 0, 0, 255] } else { [255; 4] }
+            // A black shape below the arm, with a white bar from its left end into the area.
+            let bar_beside = (100..262).contains(&x) && (312..330).contains(&y);
+            let beside = cut == "bar beside" && (100..275).contains(&x) && (296..346).contains(&y) && !bar_beside;
+            if cross && !light || ring || beside { [0, 0, 0, 255] } else { [255; 4] }
         });
         letters_around(&source, seen, around, 90_000, true, &mut LeftOut::default()).unwrap().1.across
     };
     for ring in [false, true] {
-        for (cut, across) in [("", false), ("L", true), ("bar", false), ("band", false), ("corner", true)] {
+        for (cut, across) in [("", false), ("L", true), ("bar", false), ("band", false), ("corner", true), ("bar beside", false)] {
             assert_eq!(reported(cut, false, ring), across, "cut: {cut:?}, ring: {ring}");
         }
-        for (cut, across) in [("", false), ("bar", true)] {
+        for (cut, across) in [("", false), ("bar", true), ("bar beside", false)] {
             assert_eq!(reported(cut, true, ring), across, "beside a letter, cut: {cut:?}, ring: {ring}");
         }
     }

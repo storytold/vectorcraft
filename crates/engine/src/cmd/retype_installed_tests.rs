@@ -2194,6 +2194,13 @@ fn the_letter_refit_allowance_counts_each_incomplete_face_once() {
     let fits = |found: &super::Installed| found.letter_matches.iter().map(|m| m.glyphs.len()).collect::<Vec<_>>();
     assert_eq!(fits(&found), [8, 8]);
 
+    // One face counts already, for its glyphs' outsides.
+    let mut counted = found.clone();
+    counted.skipped = 1;
+    counted.outsides_left.insert(counted.faces[0].id());
+    super::super::complete_installed_letters(&db, &paths, &mut counted, tolerance, None, &[], 2).unwrap();
+    assert_eq!(counted.skipped, 2, "no face counts twice");
+
     super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], 2).unwrap();
     assert_eq!((found.faces.len(), found.skipped), (2, 2), "each face has two unchecked letters");
     assert_eq!(fits(&found), [8, 8], "verified fits remain available");
@@ -2228,16 +2235,19 @@ fn a_partial_sample_counts_once_until_the_refit_finishes() {
     let tolerance = super::super::image::DEFAULT_TOLERANCE;
     let limits = Limits { file: u64::MAX, read: u64::MAX, glyphs: usize::MAX, letters: 1 << 16, faces: 1, script: None };
     let how = super::Search { beside: &[], tolerance: 0.0, every: true, limits, listed: &|_| true };
-    for (tag, work, skipped) in [("partial", 0, 1), ("complete", super::super::LETTER_REFIT_WORK, 0)] {
+    let all = super::super::LETTER_REFIT_WORK;
+    // `outsides`: a limit left out some of the outsides of the face's glyphs too, so it stays counted.
+    for (tag, work, outsides, skipped, fits) in [("partial", 0, false, 1, 1), ("complete", all, false, 0, 2), ("outsides", all, true, 1, 2)] {
         let db = FontDb::with_font_dirs(vec![slanted_dir(tag, &[("Retype Partial Sample T", "T", SLANT)]).0]);
         let letters = super::Letters::new(&paths, tolerance, true);
         let mut found = super::search_sought(&db, &[], letters, &how).unwrap();
         assert_eq!((found.read, found.skipped, found.faces.len()), (1, 1, 1));
         assert_eq!(found.letter_matches[0].glyphs.len(), 1);
+        found.outsides_left.extend(outsides.then(|| found.faces[0].id()));
 
         super::super::complete_installed_letters(&db, &paths, &mut found, tolerance, None, &[], work).unwrap();
         assert_eq!(found.skipped, skipped, "{tag}");
-        assert_eq!(found.letter_matches[0].glyphs.len(), 2 - skipped, "{tag}");
+        assert_eq!(found.letter_matches[0].glyphs.len(), fits, "{tag}");
     }
 }
 
@@ -2623,6 +2633,11 @@ fn a_loaded_font_with_a_stroked_shape_as_the_outside_of_a_glyph_is_handed_in() {
     assert_ne!(other.id(), face.id());
     let faces = super::faces_with_outsides(&db, &[other, face.clone()], std::iter::once(&stroked.path), None).unwrap();
     assert_eq!(faces.iter().map(|f| f.id()).collect::<Vec<_>>(), [face.id()]);
+
+    // Of a few fonts more glyphs are compared than a search draws of each.
+    let (db, face, stroked) = super::super::outside::tests::loaded_with_late_outline();
+    let faces = super::faces_with_outsides(&db, std::slice::from_ref(&face), std::iter::once(&stroked.path), None).unwrap();
+    assert_eq!(faces.iter().map(|f| f.id()).collect::<Vec<_>>(), [face.id()], "a late glyph");
 }
 
 #[test]

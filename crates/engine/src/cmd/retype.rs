@@ -2625,12 +2625,13 @@ fn keep_letter_fits(glyphs: &mut Vec<GlyphMatch>) {
 /// Shared point comparisons for fitting letters to faces confirmed by the letter search.
 const LETTER_REFIT_WORK: u64 = 2_000_000_000;
 
-/// Fit unchecked pairs and update the count of incomplete faces.
+/// Fit unchecked pairs and update the count of incomplete faces. With each face comes whether it stays
+/// counted however its letters fit ([`installed::Installed::outsides_left`]).
 /// Each fit considers at most 24 outlines, fewer for letters with multiple contours. Selection
 /// and search limits bound the number of letters and faces, and each index bounds glyph sampling.
 fn refit_installed_letters<'a>(
     db: &FontDb,
-    faces: impl Iterator<Item = (&'a Arc<vectorcraft_text::FontFace>, &'a installed::LetterMatches)>,
+    faces: impl Iterator<Item = (&'a Arc<vectorcraft_text::FontFace>, &'a installed::LetterMatches, bool)>,
     letters: &mut [(&BezPath, Vec<GlyphMatch>)],
     tolerance: f64,
     script: Option<Script>,
@@ -2641,7 +2642,7 @@ fn refit_installed_letters<'a>(
         return Ok(());
     }
     let (keys, near) = lookup_keys(letters.iter().map(|(path, _)| (*path, &[][..])), tolerance);
-    for (face, sample) in faces {
+    for (face, sample, stays_counted) in faces {
         vectorcraft_doc::cancel::check()?;
         let mut index = None;
         let mut incomplete = false;
@@ -2661,7 +2662,9 @@ fn refit_installed_letters<'a>(
             candidates.extend(traced_painted(index, fits, path, tolerance));
             incomplete |= !complete;
         }
-        *skipped = *skipped - usize::from(sample.incomplete) + usize::from(incomplete);
+        if !stays_counted {
+            *skipped = *skipped - usize::from(sample.incomplete) + usize::from(incomplete);
+        }
     }
     Ok(())
 }
@@ -2685,7 +2688,7 @@ fn complete_installed_letters(
     let sample = |face| installed.letter_matches.iter().find(|entry| installed.letter_tolerance == tolerance && entry.face == face);
     let mut letters: Vec<_> = paths.iter().map(|&path| (path, Vec::new())).collect();
     add_verified_letters(&mut letters, installed, tolerance);
-    let confirmed = faces.iter().filter_map(|&f| sample(f.id()).map(|entry| (f, entry)));
+    let confirmed = faces.iter().filter_map(|&f| sample(f.id()).map(|entry| (f, entry, installed.outsides_left.contains(&f.id()))));
     let mut skipped = installed.skipped;
     refit_installed_letters(db, confirmed, &mut letters, tolerance, script, work, &mut skipped)?;
     let outline_faces: Vec<_> = faces.iter().copied().filter(|f| sample(f.id()).is_none()).cloned().collect();

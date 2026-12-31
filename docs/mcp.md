@@ -28267,7 +28267,9 @@ A search of the installed fonts for `type.retypeFonts` compares the stroked outl
 loads a font with a glyph whose outside one of them is. The search for `type.retype` does so only with the stroked outlines that
 match nothing in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
 loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
-4,096 attempts. A font that these limits leave incompletely compared counts in `skipped`.
+4,096 attempts. A font that these limits leave incompletely compared counts once in `skipped`, also when all the letters of an
+image are compared with it. Every font that the search finds is then compared, with the shares and limits of the first 96 loaded
+fonts, so among 32 or more fonts a glyph after the first 4,096 of its font is not found.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
@@ -30163,7 +30165,10 @@ out of it are read whole from the art around it, where the rows of parts that re
 parts, or because the art around the area cannot be traced or is read with the two inks swapped. A letter in the other ink that
 the area cuts is not completed then, and `truncated` is also true when there may be one. On a shape that lies around the
 area on all four sides, a light part that goes on past the traced art counts as such a letter unless it covers a corner
-of that art, as the paper beside a cross does, or is a plain solid shape with no letters beside it.
+of that art, as the paper beside a cross does, or is a plain solid shape with no letters on the same shape. The shape such a
+part lies on is the one with the smallest bounding box around the middle of the part. A letter made of several parts, such as
+an i, counts also when the side of the area passes between them. Among parts that a limit leaves unread, only the first 4,096
+are put together into letters for this, and past those a letter counts only when the side cuts one of its parts.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
 `installed` is false, as `type.retypeFonts` searches them. These

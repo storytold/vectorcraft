@@ -48,9 +48,35 @@ fn overlapping() -> (FontDb, Arc<FontFace>) {
 
 /// A database with [`font`] installed and not loaded, its file in a folder of its own.
 fn installed(tag: &str) -> FontDb {
+    installed_font(tag, font())
+}
+
+/// [`installed`] with the font `data`.
+fn installed_font(tag: &str, data: Vec<u8>) -> FontDb {
     let dir = vectorcraft_testkit::temp_dir(&format!("retype-outside-{tag}"));
-    std::fs::write(dir.join("RetypeOutside-Regular.ttf"), font()).unwrap();
+    std::fs::write(dir.join("RetypeOutside-Regular.ttf"), data).unwrap();
     FontDb::with_font_dirs(vec![dir])
+}
+
+/// A square of a font, under `ch`.
+fn square(ch: char) -> FileGlyph {
+    FileGlyph { ch, outline: Rect::new(0.0, 0.0, 500.0, 500.0).to_path(0.1), advance: 500.0 }
+}
+
+/// A font named `Retype Late` whose H comes after `before` squares.
+fn late_font(before: usize) -> Vec<u8> {
+    let mut glyphs: Vec<FileGlyph> = ('\u{4E00}'..).take(before).map(square).collect();
+    glyphs.push(letter_h());
+    font_of("Retype Late", &glyphs)
+}
+
+/// A database with a loaded font whose H comes after as many glyphs as a search draws of a font, its face, and the
+/// outside of its H as an outline with a stroke.
+pub(in super::super) fn loaded_with_late_outline() -> (FontDb, Arc<FontFace>, Piece) {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(late_font(super::MAX_DRAWN_OF_FACE)), 1);
+    let face = db.face("Retype Late", "Regular").unwrap();
+    (db, face, outline(&outside_of_h(), true))
 }
 
 /// The outside of the H of [`font`], 28 points high.
@@ -121,12 +147,8 @@ fn a_limit_can_skip_glyphs_after_every_outline_matches() {
 /// The H comes after more glyphs than an equal share of the glyphs drawn for as many fonts as one command compares.
 #[test]
 fn a_late_glyph_of_one_of_many_fonts_is_compared() {
-    let square = |ch: char| FileGlyph { ch, outline: Rect::new(0.0, 0.0, 500.0, 500.0).to_path(0.1), advance: 500.0 };
-    let before = super::MAX_DRAWN / MAX_FACES + 1;
-    let mut glyphs: Vec<FileGlyph> = ('\u{4E00}'..).take(before).map(square).collect();
-    glyphs.push(letter_h());
     let db = FontDb::with_font_dirs(vec![]);
-    assert_eq!(db.add_font(font_of("Retype Late", &glyphs)), 1);
+    assert_eq!(db.add_font(late_font(super::MAX_DRAWN / MAX_FACES + 1)), 1);
     assert_eq!(db.add_font(font_of("Retype Square", &[square('A')])), 1);
     let [late, plain] = ["Retype Late", "Retype Square"].map(|family| db.face(family, "Regular").unwrap());
     let mut faces = vec![plain; MAX_FACES - 1];
@@ -134,6 +156,31 @@ fn a_late_glyph_of_one_of_many_fonts_is_compared() {
     let outsides = read(&db, &[outline(&outside_of_h(), true)], |_| true, &faces, None).unwrap();
     let matched: Vec<(&str, char)> = outsides.found.iter().flat_map(|(_, glyphs)| glyphs).map(|m| (m.face.family.as_str(), m.ch)).collect();
     assert_eq!((matched, outsides.limited), (vec![("Retype Late", 'H')], false));
+}
+
+/// The search for `type.retype` can hand in more fonts than one index holds.
+#[test]
+fn every_font_past_the_faces_of_one_index_is_compared() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let families: Vec<String> = (0..=MAX_FACES).map(|i| format!("Retype Many {i:03}")).collect();
+    let load = |family: &String| {
+        assert_eq!(db.add_font(font_of(family, &[letter_h()])), 1);
+        db.face(family, "Regular").unwrap()
+    };
+    let faces: Vec<Arc<FontFace>> = families.iter().map(load).collect();
+    let outsides = read(&db, &[outline(&outside_of_h(), true)], |_| true, &faces, None).unwrap();
+    let matched: Vec<&str> = outsides.found.iter().flat_map(|(_, glyphs)| glyphs).map(|m| m.face.family.as_str()).collect();
+    assert_eq!((matched, outsides.limited), (families.iter().map(String::as_str).collect(), false));
+}
+
+/// Its H comes after as many glyphs as the search draws of a font.
+#[test]
+fn a_search_notes_the_installed_font_whose_outsides_it_leaves_partly_compared() {
+    let shape = outside_of_h();
+    let sought = Sought { stroked: true, ..Sought::unpainted(&shape, &[]) };
+    let db = installed_font("search-late", late_font(super::MAX_DRAWN_OF_FACE));
+    let found = search_for(&db, &[sought], 0.0, false).unwrap();
+    assert_eq!((found.faces.len(), found.read, found.skipped, found.outsides_left.len()), (0, 1, 1, 1));
 }
 
 #[test]

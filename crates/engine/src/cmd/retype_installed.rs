@@ -10,7 +10,7 @@
 //! with the outsides of the glyphs too ([`outside`]), and so are the letters traced from placed images
 //! with the glyphs ([`Letters`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use kurbo::{BezPath, Rect};
@@ -77,6 +77,9 @@ pub(super) struct Installed {
     /// Faces the search limits leave out or the shared letter-fitting allowance leaves incomplete.
     /// Faces read for the search also count here when limits leave sampled letters unchecked.
     pub(super) skipped: usize,
+    /// The ids of the faces read that a limit kept from being compared with every stroked shape ([`ByFace::fits`]).
+    /// Each counts once in `skipped`, however far its letters are compared.
+    pub(super) outsides_left: HashSet<u32>,
     /// For a search made away from its command, the ids of the loaded faces it compared: the
     /// command does not compare them again.
     pub(super) scanned: Vec<u32>,
@@ -89,7 +92,7 @@ pub(super) struct LetterMatches {
     pub(super) face: u32,
     /// Slots whose sample comparisons finish, including misses.
     pub(super) checked: Vec<usize>,
-    /// Whether this face already counts as skipped.
+    /// Whether some sample comparisons did not finish, so that this face already counts as skipped.
     pub(super) incomplete: bool,
     pub(super) glyphs: Vec<(usize, super::GlyphMatch)>,
 }
@@ -451,8 +454,9 @@ fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Sea
                 continue;
             }
             // The stroked shapes that no glyph matches yet may be the outside of one of its glyphs.
-            complete &= find_outsides(db, face, shapes, how, &mut outsides, &mut matched, &mut out.faces)?;
-            out.skipped += usize::from(!complete);
+            let all_outsides = find_outsides(db, face, shapes, how, &mut outsides, &mut matched, &mut out.faces)?;
+            out.outsides_left.extend((!all_outsides).then(|| face.id()));
+            out.skipped += usize::from(!(complete && all_outsides));
             if done(&matched) && letters.is_empty() {
                 return Ok(out);
             }
@@ -1121,7 +1125,7 @@ fn faces_with_outsides<'a>(
     script: Option<Script>,
 ) -> Result<Vec<Arc<FontFace>>> {
     let shapes: Vec<Sought> = stroked.map(|path| Sought { stroked: true, ..Sought::unpainted(path, &[]) }).collect();
-    let mut outsides = ByFace::new(&shapes);
+    let mut outsides = ByFace::among(&shapes, faces.len());
     let mut out = vec![];
     for face in faces {
         let (fits, _) = outsides.fits(db, face, &shapes, script, |_| true)?;
@@ -1318,8 +1322,9 @@ impl RetypeSearch {
                 let outlines = shapes.iter().copied().filter(|path| stroked.contains(&Hit::address(path)));
                 others = faces_with_outsides(db, &picked, outlines, self.script)?;
             }
+            let mut ids: HashSet<u32> = faces.iter().map(|f| f.id()).collect();
             for f in others.into_iter().chain(std::mem::take(&mut found.faces)) {
-                if !faces.iter().any(|k| k.id() == f.id()) {
+                if ids.insert(f.id()) {
                     faces.push(f);
                 }
             }
@@ -1361,8 +1366,9 @@ impl RetypeSearch {
         // The first faces that match are handed in too: loading the faces found can move one
         // past the first 96 the command compares.
         let mut first: Vec<Arc<FontFace>> = vec![];
+        let mut first_ids = HashSet::new();
         for m in parts.into_iter().flatten().flatten().chain(outside) {
-            if !first.iter().any(|f| f.id() == m.face.id()) {
+            if first_ids.insert(m.face.id()) {
                 first.push(m.face);
             }
         }

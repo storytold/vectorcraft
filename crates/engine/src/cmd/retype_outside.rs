@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use kurbo::{BezPath, PathEl, Shape};
-use vectorcraft_text::retype::{GlyphMatch, MAX_ELEMENTS, RetypeIndex, Script, glyphs_of_several_contours, is_plain};
+use vectorcraft_text::retype::{GlyphMatch, MAX_ELEMENTS, MAX_FACES, RetypeIndex, Script, glyphs_of_several_contours, is_plain};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::super::Result;
@@ -23,8 +23,13 @@ const MAX_DRAWN: usize = 1 << 17;
 /// installed fonts draws for its other comparisons.
 const MAX_DRAWN_IN_ALL: usize = 500_000;
 
-/// Those it draws of one font, at most: a font of thousands of ideographs leaves some to the fonts after it.
+/// Those a search draws of one font, at most: a font of thousands of ideographs leaves some to the fonts after it.
 const MAX_DRAWN_OF_FACE: usize = 1 << 12;
+
+/// The glyphs drawn of each of `faces` fonts compared together, at most.
+fn share_of(faces: usize) -> usize {
+    (MAX_DRAWN / faces.max(1)).max(MAX_DRAWN_OF_FACE)
+}
 
 /// The attempts to work out a glyph's outside, at most.
 const MAX_OUTSIDES: usize = 4096;
@@ -130,14 +135,22 @@ pub(super) struct ByFace {
     wanted: Vec<(usize, f64)>,
     /// The glyphs left to draw.
     drawn: usize,
+    /// Those drawn of one face, at most.
+    of_face: usize,
     /// The outsides left to work out.
     attempts: usize,
 }
 
 impl ByFace {
+    /// For a search, which reads any number of faces.
     pub(super) fn new(shapes: &[Sought]) -> Self {
         let wanted = shapes.iter().enumerate().filter(|(_, s)| s.stroked && !is_plain(s.path)).filter_map(|(k, s)| Some((k, roundness(s.path)?)));
-        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_IN_ALL, attempts: MAX_OUTSIDES }
+        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_IN_ALL, of_face: MAX_DRAWN_OF_FACE, attempts: MAX_OUTSIDES }
+    }
+
+    /// For `faces` faces, each compared as far as [`read`] compares it among as many.
+    pub(super) fn among(shapes: &[Sought], faces: usize) -> Self {
+        Self { of_face: share_of(faces), ..Self::new(shapes) }
     }
 
     /// Which of `shapes` whose number is `open` are the outside of a glyph of `face`, by number, and whether every
@@ -155,7 +168,7 @@ impl ByFace {
             return Ok((vec![], true));
         }
         let hulls: Vec<f64> = wanted.iter().map(|(_, own)| *own).collect();
-        let share = self.drawn.min(MAX_DRAWN_OF_FACE);
+        let share = self.drawn.min(self.of_face);
         let mut drawn = share;
         let (outsides, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut self.attempts)?;
         self.drawn -= share - drawn;
@@ -194,22 +207,29 @@ fn read_with_outside_limit(
     let mut limited = false;
     let mut attempts = max_outsides;
     let mut left = MAX_DRAWN_IN_ALL;
-    let mut outsides = vec![];
-    for face in faces {
-        vectorcraft_doc::cancel::check()?;
-        // At least as many as a search draws of a font, which may have loaded this one for a late glyph.
-        let share = (MAX_DRAWN / faces.len()).max(MAX_DRAWN_OF_FACE).min(left);
-        let mut drawn = share;
-        let (of_face, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut attempts)?;
-        left -= share - drawn;
-        outsides.extend(of_face);
-        limited |= !complete;
+    // One index holds at most `MAX_FACES` faces. All of them share the limits.
+    let mut indexes = vec![];
+    for group in faces.chunks(MAX_FACES) {
+        let mut outsides = vec![];
+        for face in group {
+            vectorcraft_doc::cancel::check()?;
+            // At least as many as a search draws of a font, which may have loaded this one for a late glyph.
+            let share = share_of(faces.len()).min(left);
+            let mut drawn = share;
+            let (of_face, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut attempts)?;
+            left -= share - drawn;
+            outsides.extend(of_face);
+            limited |= !complete;
+        }
+        if !outsides.is_empty() {
+            indexes.push(RetypeIndex::of_outlines(outsides));
+        }
     }
-    let index = RetypeIndex::of_outlines(outsides);
+    let indexes: Vec<&RetypeIndex> = indexes.iter().collect();
     let mut found = vec![];
     for (i, pc, _) in &wanted {
         vectorcraft_doc::cancel::check()?;
-        let glyphs = super::candidates(&[&index], &pc.path, false, false, pc.filled.then_some(pc.nonzero), 0.0);
+        let glyphs = super::candidates(&indexes, &pc.path, false, false, pc.filled.then_some(pc.nonzero), 0.0);
         if !glyphs.is_empty() {
             found.push((*i, glyphs));
         }

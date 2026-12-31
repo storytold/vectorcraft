@@ -89,6 +89,12 @@ impl Groups {
         }
     }
 
+    /// Takes over whether a letter lies across a side of the scanned area from `margin`, the groups of a wider crop. A
+    /// margin that hit a limit may lack that letter, so what these groups show counts too.
+    pub(super) fn take_across(&mut self, margin: &Self) {
+        self.across = margin.across || (margin.limited && self.across);
+    }
+
     /// Whether a limit left some letters out, or the groups were traced from the area alone and its side cuts off a
     /// letter.
     pub(super) fn truncated(&self) -> bool {
@@ -335,6 +341,53 @@ fn hole_across(first: &[BezPath], keep: impl Fn(Rect) -> InCrop) -> bool {
     })
 }
 
+/// Whether one of the groups `unread`, which are not read, is lettering with a letter `across` a side of the scanned
+/// area. The parts are grouped first, since the side can pass between a dot and its stem. At most [`MAX_PARTS`] parts are
+/// grouped, whole groups at a time. A group past that counts when one of its parts lies across a side, which comes with it.
+fn letter_across(unread: Vec<(bool, Vec<BezPath>)>, across: impl Fn(Rect) -> bool) -> Result<bool> {
+    let mut room = MAX_PARTS;
+    for (crossing, parts) in unread {
+        vectorcraft_doc::cancel::check()?;
+        // The box of a group with such a letter lies across the side too.
+        if !parts.iter().map(|p| p.bounding_box()).reduce(|a, b| a.union(b)).is_some_and(&across) {
+            continue;
+        }
+        let Some(left) = room.checked_sub(parts.len()) else {
+            if crossing {
+                return Ok(true);
+            }
+            continue;
+        };
+        room = left;
+        let letters = without_specks(grouped(parts));
+        if show_lettering(&letters) && letters.iter().any(|p| across(p.bounding_box())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of the solid shapes that the crop cuts off, with these middles, lies on one of the `lettered` parts of
+/// `first`, whose letters show that it may be a letter too. Cut off, it is a notch in the part it lies on: the one with
+/// the smallest box around its middle. `true` when looking for those parts takes more than `work` steps.
+fn solid_beside_letters(first: &[Part], lettered: &HashSet<usize>, solids: &[Point], work: usize) -> Result<bool> {
+    if lettered.is_empty() || solids.is_empty() {
+        return Ok(false);
+    }
+    if solids.len().saturating_mul(first.len()) > work {
+        return Ok(true);
+    }
+    for middle in solids {
+        vectorcraft_doc::cancel::check()?;
+        let holders = first.iter().enumerate().filter(|(_, part)| part.bounds.contains(*middle));
+        let smallest = holders.min_by(|(_, a), (_, b)| a.bounds.area().total_cmp(&b.bounds.area()));
+        if smallest.is_some_and(|(i, _)| lettered.contains(&i)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn letters_inner(
     raster: &tr::Raster,
     ink: Ink,
@@ -369,52 +422,49 @@ fn letters_inner(
             paper.insert(i);
         }
     }
-    let (mut out, mut cropped, mut cut_solid) = (Groups::default(), false, false);
+    let (mut out, mut cropped) = (Groups::default(), false);
+    // The middles of the solid shapes that the crop cuts off.
+    let mut solids = vec![];
     let mut by_ground: BTreeMap<Option<usize>, Vec<BezPath>> = BTreeMap::new();
     // The groups with a part across a side of the scanned area.
     let mut crossing = HashSet::new();
     // In an opaque crop the parts on no ground are its paper. Among clear pixels they may be light letters.
     let clear = has_clear_pixels(raster);
     for (i, (part, ground)) in others.into_iter().zip(grounds).enumerate() {
-        cropped |= ground.is_none() && !inside.contains_rect(part.bounds);
+        let loose_at_edge = ground.is_none() && !inside.contains_rect(part.bounds);
+        cropped |= loose_at_edge;
         if paper.contains(&i) {
             continue;
         }
         let lies = keep(part.bounds);
-        let beside = (lies.goes_on || lies.across && ground.is_none()).then(|| Beside::of(&part, inside));
+        let beside = (lies.goes_on || loose_at_edge).then(|| Beside::of(&part, inside));
         if lies.goes_on {
             out.goes_on = true;
             out.cut_letter |= beside == Some(Beside::Letter);
-            cut_solid |= beside == Some(Beside::Solid);
+            solids.extend((beside == Some(Beside::Solid)).then(|| part.bounds.center()));
             // Such a letter is reported also when the crop does not hold all of it.
             out.across |= clear && lies.across && beside != Some(Beside::Paper) && part.may_be_letter();
         }
-        if lies.whole {
-            // Paper with a clear hole or corner is no letter across the side.
-            if lies.across && beside != Some(Beside::Paper) {
+        // Paper with a clear hole or corner is in no group.
+        if lies.whole && beside != Some(Beside::Paper) {
+            if lies.across {
                 crossing.insert(ground);
             }
             by_ground.entry(ground).or_default().push(part.path);
         }
     }
-    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
-    // The parts of groups that are not read which are still grouped, to tell whether they are lettering.
-    let mut unread = MAX_PARTS;
-    let cut_off = |letters: &[BezPath]| show_lettering(letters) && letters.iter().any(|p| keep(p.bounding_box()).across);
+    // The groups that are not read, or only in part.
+    let mut unread = vec![];
     if cropped {
-        let parts = by_ground.remove(&None).filter(|_| clear && crossing.contains(&None));
-        if let Some(parts) = parts {
-            unread = unread.saturating_sub(parts.len());
-            out.across |= parts.len() > MAX_PARTS || cut_off(&without_specks(grouped(parts)));
-        }
+        unread.extend(by_ground.remove(&None).filter(|_| clear).map(|parts| (crossing.contains(&None), parts)));
     }
+    let mut room = MAX_PARTS.saturating_sub(first.iter().filter(|part| keep(part.bounds).whole).count());
+    // The parts of the first ink all around the area with letters on them.
+    let mut lettered = HashSet::new();
     for (ground, parts) in by_ground {
         vectorcraft_doc::cancel::check()?;
-        let across = crossing.contains(&ground);
-        // A letter across the side of the area is reported also when its group does not fit.
-        if across && !out.across && parts.len() > room {
-            out.across = parts.len() > unread || cut_off(&without_specks(grouped(parts.clone())));
-            unread = unread.saturating_sub(parts.len());
+        if !out.across && parts.len() > room {
+            unread.push((crossing.contains(&ground), parts.clone()));
         }
         // Limit the raw parts by whole rows so grouping has bounded work and keeps dots with stems.
         let (parts, cut) = kept_parts(parts, room)?;
@@ -423,12 +473,14 @@ fn letters_inner(
         room = room.saturating_sub(parts.len());
         let letters = without_specks(grouped(parts));
         if show_lettering(&letters) {
-            out.across |= across && cut_off(&letters);
-            // Letters on a part all around the area show that a cut solid shape may be one of them.
-            out.cut_letter |= cut_solid && ground.and_then(|i| first.get(i)).is_some_and(|part| keep(part.bounds).all_around);
+            out.across |= letters.iter().any(|p| keep(p.bounding_box()).across);
+            lettered.extend(ground.filter(|i| first.get(*i).is_some_and(|part| keep(part.bounds).all_around)));
             out.groups.push(reading_order(letters));
         }
     }
+    // A letter across the side of the area is reported also when its group does not fit.
+    out.across = out.across || letter_across(unread, |b| keep(b).across)?;
+    out.cut_letter = out.cut_letter || solid_beside_letters(&first, &lettered, &solids, work)?;
     // From the top of the image, as the letters of each.
     out.groups.sort_by_cached_key(|letters| {
         let top = letters.iter().map(|p| p.bounding_box().y0).fold(f64::INFINITY, f64::min);
