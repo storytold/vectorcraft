@@ -195,8 +195,17 @@ rustPlatform.buildRustPackage {
     if [ -d licenses ]; then cp -r licenses $doc/; fi
   ''
   + lib.optionalString (craft-fonts != null) ''
-    for lic in ${toString craft-fonts}/fonts/*/OFL.txt; do
-      install -Dm644 "$lic" "$doc/OFL-$(basename "$(dirname "$lic")").txt"
+    for dir in "${toString craft-fonts}"/fonts/*; do
+      [ -d "$dir" ] || continue
+      for font in "$dir"/*.[ot]t[fc]; do
+        [ -f "$font" ] || continue
+        if [ ! -f "$dir/OFL.txt" ] || [ ! -s "$dir/OFL.txt" ]; then
+          echo "error: $dir has no license (OFL.txt)" >&2
+          exit 1
+        fi
+        install -Dm644 "$dir/OFL.txt" "$doc/OFL-$(basename "$dir").txt"
+        break
+      done
     done
   ''
   + lib.optionalString isLinux ''

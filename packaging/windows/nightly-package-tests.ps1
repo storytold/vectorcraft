@@ -63,17 +63,30 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path $stage $name)) "missing staged notice $name"
   }
   Assert ((Get-Content -LiteralPath (Join-Path $stage 'OFL-bundled-ExampleFamily.txt')) -ceq 'bundled-notice-example') 'wrong license of the repository face'
-  # A font without a license is refused, from either place.
+  # Both font sources require a nonempty license.
   $refusedStage = Join-Path $testRoot 'refused'
   New-Item -ItemType Directory -Force -Path $refusedStage | Out-Null
-  foreach ($font in @((Join-Path $assets 'Unlicensed-Regular.ttf'), (Join-Path $fontRepo 'fonts\Unlicensed\Unlicensed-Regular.otf'))) {
+  $unlicensedFamily = Join-Path $fontRepo 'fonts\Unlicensed'
+  foreach ($pair in @(
+    @((Join-Path $assets 'Unlicensed-Regular.ttf'), (Join-Path $assets 'OFL-Unlicensed.txt')),
+    @((Join-Path $unlicensedFamily 'Unlicensed-Regular.otf'), (Join-Path $unlicensedFamily 'OFL.txt'))
+  )) {
+    $font, $license = $pair
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $font) | Out-Null
     Set-Content -LiteralPath $font -Value 'face'
     $message = ''
     try { Copy-NightlyNotices $repo $fontRepo $refusedStage } catch { $message = "$_" }
     Assert ($message.Contains('has no license')) "a font without a license was accepted: $font"
-    Remove-Item -LiteralPath $font
+    [IO.File]::WriteAllBytes($license, [byte[]]@())
+    $message = ''
+    try { Copy-NightlyNotices $repo $fontRepo $refusedStage } catch { $message = "$_" }
+    Assert ($message.Contains('has no license')) "a font with an empty license was accepted: $font"
+    Remove-Item -LiteralPath $font, $license
   }
+  Remove-Item -LiteralPath $unlicensedFamily
+  $message = ''
+  try { Copy-NightlyNotices $repo $testRoot $refusedStage } catch { $message = "$_" }
+  Assert ($message.Contains('CRAFT_FONTS_DIR has no fonts directory')) 'a font repository without a fonts directory was accepted'
   $zip = Join-Path $testRoot 'notices.zip'
   Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
   $archive = [IO.Compression.ZipFile]::OpenRead($zip)

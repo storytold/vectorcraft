@@ -337,9 +337,9 @@ the job fails and asks for a version bump (`cargo xtask version set`).
 
 ## Secrets
 
-On the `release` branch, the Release workflow's signing jobs (macOS, Windows, Linux, Flatpak) and its
-draft-release job run in the `release` environment, which holds the signing secrets. The other jobs
-get no signing secrets.
+On the `release` branch, the Release workflow's macOS, Windows, Linux, Flatpak and draft-release jobs
+run in the `release` environment, which holds the signing secrets. The other jobs get no signing
+secrets. The Flatpak job imports the Linux key but does not sign the bundles.
 
 A run on `release` needs the macOS and Windows secrets:
 
@@ -347,6 +347,8 @@ A run on `release` needs the macOS and Windows secrets:
   missing.
 - **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
   `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
+  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  when switching to Azure.
 - **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
   draft-release job shows the warning; the packaging jobs do not.
 
@@ -354,7 +356,8 @@ The packaging scripts accept less when you run them yourself:
 
 | Missing | Result |
 |---|---|
-| `APPLE_CERTIFICATE` | warning; ad-hoc signed, not notarized |
+| `MACOS_SIGN_IDENTITY` | `package.sh` warns and signs ad hoc. It skips notarization. |
+| `APPLE_CERTIFICATE` | `import-cert.sh` warns and exits successfully. With the certificate set, it prints `MACOS_SIGN_IDENTITY` and `MACOS_KEYCHAIN`; export both before you run `package.sh`. |
 | `APPLE_CERTIFICATE_PASSWORD` | `import-cert.sh` tries an empty password and fails when the certificate has another one |
 | `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
 | `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
@@ -374,7 +377,7 @@ trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`,
 | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | notarization (`APPLE_PASSWORD` is an app-specific password) |
 | `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Windows signing with a `.pfx` |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_CERT_PROFILE` | Windows signing with Azure Trusted Signing |
-| `LINUX_SIGNING_KEY` | signing the Linux packages, the Flatpak bundles and `SHA256SUMS.txt` (an OpenPGP secret key without a passphrase) |
+| `LINUX_SIGNING_KEY` | An OpenPGP secret key without a passphrase. It signs the Linux packages and `SHA256SUMS.txt`. Only the signed `SHA256SUMS.txt` covers the Flatpak bundles. |
 
 ## Revision history
 
