@@ -683,7 +683,7 @@ mod image_cache_tests {
         // budget, so they're made here.
         let image = || {
             let blob = vectorcraft_doc::ImageBlob::png(vec![0; crate::bitmap::MAX_PNG_BYTES]);
-            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY }))
+            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY, from_other_glyph: false }))
         };
         let mut cache = GlyphCache::default();
         for gid in 0..20 {

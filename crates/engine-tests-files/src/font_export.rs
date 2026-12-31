@@ -242,8 +242,26 @@ mod tests {
         let rows = report["sets"].as_array().unwrap();
         assert_eq!(rows.len(), CHARACTER_SETS.len() + 1);
         assert_eq!(rows[5], json!({"name": "Digits", "custom": false, "total": 10, "mapped": 10, "missing": 0}));
-        assert_eq!(rows[6], json!({"name": "Punctuation", "custom": true, "total": 3, "mapped": 3, "missing": 0}));
+        // A document can have a saved set with the name of a built-in set, which its own set stands in front of.
+        assert_eq!(rows.last(), Some(&json!({"name": "Punctuation", "custom": true, "total": 3, "mapped": 3, "missing": 0})));
         assert_eq!(rows[0], json!({"name": "Basic Latin", "custom": false, "total": 52, "mapped": 0, "missing": 52}));
+        session.execute("document.setFontSettings", &json!({"family": "Draft"})).unwrap();
+        let coverage = session.execute("document.fontCoverage", &json!({"characterSet": "Punctuation"})).unwrap();
+        assert!(coverage["missing"].as_array().unwrap().contains(&json!("„")), "{coverage}");
+    }
+
+    #[test]
+    fn built_in_character_sets_have_the_letters_and_signs_of_european_text() {
+        for (name, characters) in [
+            ("Latin Additions", "ŒœȘșȚțẞ"),
+            ("Cyrillic Additions", "Ґґ"),
+            ("Punctuation", ".,:;!?¡¿-–—…'\"‘’‚“”„‹›«»()[]&@"),
+            ("Currency", "$¢£¥€₴₽₺₪₹"),
+        ] {
+            let set = builtin_character_set(name).unwrap_or_default();
+            let missing: String = characters.chars().filter(|&ch| !set.contains(ch)).collect();
+            assert_eq!(missing, "", "{name}");
+        }
     }
 
     #[test]
@@ -291,11 +309,12 @@ mod tests {
     }
 
     #[test]
-    fn built_in_character_sets_hold_only_letters_or_digits() {
+    fn built_in_character_sets_hold_only_letters_digits_or_signs() {
         for (name, _) in CHARACTER_SETS {
             let characters = builtin_character_set(name).unwrap();
-            assert!(characters.chars().all(|ch| ch.is_alphanumeric()), "{name}");
-            assert!(characters.chars().is_sorted(), "{name}");
+            let signs = matches!(name, "Punctuation" | "Currency");
+            assert!(characters.chars().all(|ch| !ch.is_whitespace() && ch.is_alphanumeric() != signs), "{name}");
+            assert!(characters.chars().is_sorted_by(|a, b| a < b), "{name}");
         }
         assert_eq!(builtin_character_set("Greek").unwrap().chars().count(), 69);
         assert_eq!(builtin_character_set("Cyrillic").unwrap().chars().count(), 96);

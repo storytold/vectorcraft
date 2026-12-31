@@ -322,6 +322,14 @@ impl TextObject {
     pub fn set_list_counts(&mut self, counts: ListCounts) {
         (self.list_count, self.list_level_counts) = counts.parts();
     }
+    /// Set whether the first paragraph goes on from another frame ([`Self::first_para_continues`]). One
+    /// that starts here has no [`Self::first_para_lead`].
+    pub fn set_first_para_continues(&mut self, on: bool) {
+        self.first_para_continues = on;
+        if !on {
+            self.first_para_lead = None;
+        }
+    }
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }

@@ -183,6 +183,11 @@ pub struct NodeExtras {
     /// While effects run on art: this group holds an object and, last, the crop marks that it carries,
     /// also where the objects of the art have the id 0. Copies keep it. Documents do not save it.
     pub carries_marks: bool,
+    /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
+    /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
+    /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
+    /// Documents do not save it.
+    pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
     /// document. Copies keep it. Documents do not save it.
@@ -554,6 +559,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     image_marks: None,
     measured_by_last: false,
     carries_marks: false,
+    copies_together: false,
     marks_around: None,
     measured_as: None,
     told_pieces: false,
@@ -749,7 +755,8 @@ impl Node {
         let boundary = usize::from(self.repeater_boundary().is_some());
         let sources = self.children().map_or(0, Vec::len).saturating_sub(boundary);
         // Measuring a Repeater lays out its copies, so it waits until there are options to move.
-        if self.children().is_none_or(|children| shared_text_wrap(&children[..sources]).is_none()) {
+        let shared = |sources: &[Arc<Node>]| shared_text_wrap(sources, shows_only_guides(sources));
+        if self.children().is_none_or(|children| shared(&children[..sources]).is_none()) {
             return;
         }
         let units = crate::text::wrap_outline_units(self);
@@ -758,19 +765,20 @@ impl Node {
         self.extras_mut().wrap = wrap;
     }
 
-    /// Take the text wrap options that the shown objects of `sources` all have off them, for the
-    /// object made of them, whose outline is `units` large ([`crate::text::wrap_outline_units`]).
+    /// Take the text wrap options that the shown objects of `sources` other than guides all have off
+    /// them, for the object made of them, whose outline is `units` large ([`crate::text::wrap_outline_units`]).
     /// `None`, with `sources` as they are, when the options differ, when one has none, or when either
     /// the new object or the sources together have an outline that is over
     /// [`crate::text::MAX_TAKEN_WRAP`] and larger than the other's. The options of what a group
-    /// holds do not count as the group's.
+    /// holds do not count as the group's. An object without an outline, made only of guides, takes theirs.
     pub fn move_text_wrap(units: usize, sources: &mut [Arc<Node>]) -> Option<crate::TextWrap> {
-        let wrap = shared_text_wrap(sources)?;
+        let guides = units == 0 && shows_only_guides(sources);
+        let wrap = shared_text_wrap(sources, guides)?;
         let all = shown_outline_units(sources.iter().map(Arc::as_ref));
         if !wrap_fits(units, all) || !wrap_fits(all, units) {
             return None;
         }
-        for n in sources.iter_mut().filter(|n| n.visible) {
+        for n in sources.iter_mut().filter(|n| counts_for_wrap(n, guides)) {
             Arc::make_mut(n).extras_mut().wrap = None;
         }
         Some(wrap)
@@ -795,12 +803,37 @@ impl Node {
         n
     }
 
-    /// Give the shown objects of `objects`, which take the place of this live object, compound path
-    /// or compound shape, its text wrap options ([`Self::text_wrap_to_give`]). They keep their own
-    /// when it has none to give. The boundary of a Repeater gets none.
+    /// Whether `n`, which leaves this object, takes its text wrap options when it has some to give: a shown
+    /// object does. A guide, or an object that holds only guides, takes them only from an object that holds
+    /// only guides too, and else keeps what it has.
+    pub fn gives_text_wrap_to(&self, n: &Node) -> bool {
+        counts_for_wrap(n, false) || n.visible && self.holds_only_guides()
+    }
+
+    /// `parts`, which leave this object together, each with its text wrap options
+    /// ([`Self::text_wrap_to_give`]) when it takes them ([`Self::gives_text_wrap_to`]), else as it is. A
+    /// guide beside artwork in `parts` does not take them, also when that was hidden in this object, as the
+    /// paths of a Live Paint group are.
+    pub fn parts_with_text_wrap(&self, mut parts: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+        if let Some(wrap) = self.text_wrap_to_give(parts.iter().map(Arc::as_ref)) {
+            let guides = shows_only_guides(&parts) && self.holds_only_guides();
+            for n in parts.iter_mut().filter(|n| counts_for_wrap(n, guides)) {
+                Arc::make_mut(n).extras_mut().wrap = Some(wrap);
+            }
+        }
+        parts
+    }
+
+    /// Give the objects of `objects`, which take the place of this live object, compound path or compound
+    /// shape, its text wrap options ([`Self::text_wrap_to_give`]) when they take them
+    /// ([`Self::gives_text_wrap_to`]). They keep their own when it has none to give. The boundary of a
+    /// Repeater gets none.
     pub fn give_text_wrap(&self, objects: &mut [Node]) {
-        let boundary = self.repeater_boundary();
-        let takes = |n: &Node| n.visible && Some(n.id) != boundary;
+        if self.extras().wrap.is_none() {
+            return;
+        }
+        let (boundary, guides) = (self.repeater_boundary(), self.holds_only_guides());
+        let takes = |n: &Node| counts_for_wrap(n, guides) && Some(n.id) != boundary;
         if let Some(wrap) = self.text_wrap_to_give(objects.iter().filter(|n| takes(n))) {
             for n in objects.iter_mut().filter(|n| takes(n)) {
                 n.extras_mut().wrap = Some(wrap);
@@ -810,33 +843,37 @@ impl Node {
 
     /// The members of this group or compound path, bottom first, each with whether it takes the text
     /// wrap options of the group: type wraps around the clipping path of a clip group, so only that
-    /// takes them.
+    /// takes them. In any other group, the guides take them only when it holds nothing else.
     fn members_by_text_wrap(&self) -> impl Iterator<Item = (bool, &Arc<Node>)> {
         let clip = self.clipping_path_index();
-        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (clip.is_none_or(|clip| clip == i), c))
+        let guides = clip.is_none() && self.holds_only_guides();
+        let takes = move |i: usize, c: &Node| clip.map_or_else(|| guides || !c.holds_only_guides(), |clip| clip == i);
+        self.children().into_iter().flatten().enumerate().map(move |(i, c)| (takes(i, c), c))
     }
 
     /// The text wrap options this group or compound path gives its shown members when they take its
     /// place ([`Self::text_wrap_to_give`]). A clip group gives them to its clipping path, and has none to
     /// give when that is hidden.
     pub fn text_wrap_for_members(&self) -> Option<crate::TextWrap> {
+        self.extras().wrap?;
         let taking = || self.members_by_text_wrap().filter(|(takes, _)| *takes).map(|(_, n)| &**n);
         self.text_wrap_to_give(taking()).filter(|_| taking().any(|n| n.visible))
     }
 
     /// The members of this group or compound path as they are when they take its place: the shown ones
-    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. In a
-    /// clip group only the clipping path has the options, and the shown art it clipped has none. The
-    /// members are as they were when it has none to give ([`Self::text_wrap_for_members`]). They stay in
-    /// their stacking order.
+    /// have its text wrap options, also in place of their own, so type goes on wrapping around them. A guide
+    /// among artwork keeps its own. In a clip group only the clipping path has the options, and the shown art
+    /// it clipped has none. The members are as they were when it has none to give
+    /// ([`Self::text_wrap_for_members`]). They stay in their stacking order.
     pub fn members_with_text_wrap(&self) -> Vec<Arc<Node>> {
         let Some(wrap) = self.text_wrap_for_members() else { return self.children().cloned().unwrap_or_default() };
+        let clips = self.clipping_path_index().is_some();
         let given = |(takes, n): (bool, &Arc<Node>)| {
             if takes {
                 return Self::with_text_wrap(n, Some(wrap));
             }
             let mut n = Arc::clone(n);
-            if n.shows_text_wrap() {
+            if clips && n.shows_text_wrap() {
                 Arc::make_mut(&mut n).clear_shown_text_wrap();
             }
             n
@@ -869,19 +906,23 @@ impl Node {
 
     /// Give this object, the one result of combining `sources`, the text wrap options they share. A
     /// source without options of its own that is a group counts with those its shown members share.
+    /// Guides, and objects that hold only guides, keep no text away: they count among the sources only when
+    /// this object is one of them too.
     /// Nothing changes when the options differ, when a shown source has none, or when the outline
     /// of this object is over [`crate::text::MAX_TAKEN_WRAP`] and larger than those of the sources
     /// together. Returns whether that limit drops the options.
+    #[must_use = "a command warns when the outline limit drops the options"]
     pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) -> bool {
-        let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
+        let guides = self.holds_only_guides();
+        let sources: Vec<&Node> = sources.iter().copied().filter(|n| counts_for_wrap(n, guides)).collect();
+        let shared = same_text_wrap(sources.iter().map(|n| n.found_text_wrap()));
         if shared.is_none() {
             return false;
         }
         let units = crate::text::wrap_outline_units(self);
         // The sources can be in different layers, so each is measured on its own. Measuring one can
         // take the overlap of its clipping path, so it waits until the size matters.
-        let shown = sources.iter().filter(|n| n.visible);
-        let from = || shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
+        let from = || sources.iter().fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
         let fits = units <= crate::text::MAX_TAKEN_WRAP || units <= from();
         if fits {
             self.extras_mut().wrap = shared;
@@ -890,12 +931,13 @@ impl Node {
     }
 
     /// The text wrap options of this object, else those that the shown members of a group share. The
-    /// clipping path of a clip group does not count.
+    /// clipping path of a clip group does not count, and guides count only in a group that holds nothing
+    /// else.
     pub fn found_text_wrap(&self) -> Option<crate::TextWrap> {
         self.extras().wrap.or_else(|| match &self.kind {
             NodeKind::Group { children, .. } => {
-                let clip = self.clipping_path_index();
-                let shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible);
+                let (clip, guides) = (self.clipping_path_index(), self.holds_only_guides());
+                let shown = children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && counts_for_wrap(c, guides));
                 same_text_wrap(shown.map(|(_, c)| c.found_text_wrap()))
             }
             _ => None,
@@ -938,8 +980,8 @@ impl Node {
         if self.extras().wrap.is_some() {
             found.push(self);
         } else if let NodeKind::Group { children, .. } = &self.kind {
-            let clip = self.clipping_path_index();
-            for (_, c) in children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+            let (clip, guides) = (self.clipping_path_index(), self.holds_only_guides());
+            for (_, c) in children.iter().enumerate().filter(|(i, c)| Some(*i) != clip && counts_for_wrap(c, guides)) {
                 c.found_wrap_objects(found);
             }
         }
@@ -947,11 +989,11 @@ impl Node {
 
     /// Set the options that [`Self::found_text_wrap`] finds to `wrap`.
     fn set_found_text_wrap(&mut self, wrap: crate::TextWrap) {
-        let clip = self.clipping_path_index();
+        let (clip, guides) = (self.clipping_path_index(), self.holds_only_guides());
         if self.extras().wrap.is_some() {
             self.extras_mut().wrap = Some(wrap);
         } else if let NodeKind::Group { children, .. } = &mut self.kind {
-            for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && c.visible) {
+            for (_, c) in children.iter_mut().enumerate().filter(|(i, c)| Some(*i) != clip && counts_for_wrap(c, guides)) {
                 Arc::make_mut(c).set_found_text_wrap(wrap);
             }
         }
@@ -1038,9 +1080,21 @@ fn same_text_wrap(mut wraps: impl Iterator<Item = Option<crate::TextWrap>>) -> O
     wraps.all(|w| w == Some(first)).then_some(first)
 }
 
-/// The text wrap options that every shown object of `objects` has itself, when there is one.
-fn shared_text_wrap(objects: &[Arc<Node>]) -> Option<crate::TextWrap> {
-    same_text_wrap(objects.iter().filter(|n| n.visible).map(|n| n.extras().wrap))
+/// Whether `n` counts for the text wrap options that objects share: it is shown, and it can keep text away,
+/// as a guide or an object that holds only guides cannot. Those count too with `guides`.
+fn counts_for_wrap(n: &Node, guides: bool) -> bool {
+    n.visible && (guides || !n.holds_only_guides())
+}
+
+/// Whether the shown objects of `objects` are all guides or hold only guides.
+fn shows_only_guides(objects: &[Arc<Node>]) -> bool {
+    objects.iter().filter(|n| n.visible).all(|n| n.holds_only_guides())
+}
+
+/// The text wrap options that every shown object of `objects` that counts ([`counts_for_wrap`]) has
+/// itself, when there is one.
+fn shared_text_wrap(objects: &[Arc<Node>], guides: bool) -> Option<crate::TextWrap> {
+    same_text_wrap(objects.iter().filter(|n| counts_for_wrap(n, guides)).map(|n| n.extras().wrap))
 }
 
 /// The anchors and subpaths of the outlines type would wrap around with each shown object of
