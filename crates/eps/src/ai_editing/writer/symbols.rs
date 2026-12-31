@@ -80,7 +80,7 @@ pub(super) struct OmissionFacts {
     /// The first omitted child's index. Overrides targeting this child or later children are unsafe.
     first: Option<usize>,
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
-    /// regardless of its state.
+    /// regardless of its state. A clipping root stays a group.
     root_collapses: bool,
     mask_order: MaskOrder,
 }
@@ -110,7 +110,7 @@ impl OmissionFacts {
                 kept_count += 1;
             }
         }
-        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
+        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { clip: false, .. });
         let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
             && let Some(children) = n.children()
         {

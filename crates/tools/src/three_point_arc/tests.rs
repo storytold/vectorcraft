@@ -54,6 +54,81 @@ fn too_large(o: &[Overlay]) -> bool {
     o.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == TOO_LARGE))
 }
 
+#[test]
+fn only_the_arc_ends_name_their_snap_targets() {
+    let (d, id) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut t = ThreePointArcTool::default();
+    let mods = Mods::default();
+    for at in [(100.0, 100.0), (200.0, 100.0)] {
+        hover(&mut t, &cx, at, mods);
+        assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), Some(id), "{at:?}");
+        assert!(click(&mut t, &cx, at).is_empty());
+    }
+    let third = (200.0, 200.0);
+    hover(&mut t, &cx, third, mods);
+    assert_eq!(t.snap.hover_object(&cx, third.into()).map(|h| h.id), Some(id));
+    assert!(t.hover_object(&cx, third.into(), mods).is_none());
+}
+
+/// With `join` on, the open path whose end takes the arc's point is outlined also where the pointer
+/// snaps to nothing, and nothing is where the second point would land on the first.
+#[test]
+fn a_joined_path_is_outlined_without_a_snapped_object() {
+    let (mut d, id) = doc_with_rect();
+    let line = craft_geom::shapes::line(Point::new(100.0, 100.0), Point::new(200.0, 100.0));
+    *d.node_mut(id).unwrap().path_data_mut().unwrap() = line;
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snapping_tolerance: 1.0, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let by_end = (203.0, 103.0);
+    let named = |t: &mut ThreePointArcTool, at: (f64, f64)| {
+        hover(t, &cx, at, mods);
+        t.hover_object(&cx, at.into(), mods).map(|h| h.id)
+    };
+    let mut t = ThreePointArcTool::default();
+    assert_eq!(named(&mut t, by_end), None, "join off");
+    t.join = true;
+    assert_eq!(named(&mut t, by_end), Some(id));
+    t.pointer(&cx, &ev(PointerKind::Down, by_end, mods));
+    assert!(t.hover_object(&cx, by_end.into(), mods).is_none(), "during the press");
+    t.pointer(&cx, &ev(PointerKind::Up, by_end, mods));
+    assert_eq!(t.start, Some(Point::new(200.0, 100.0)));
+    assert_eq!(named(&mut t, (200.0, 100.0)), None, "the first point again");
+    assert_eq!(named(&mut t, (97.0, 103.0)), Some(id), "the other end");
+}
+
+/// An end that the arc cannot join, on a clipping path, hides no object: the second point beside it stays
+/// where it snaps, on another path.
+#[test]
+fn an_end_the_arc_cannot_join_hides_no_snapped_object() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let node = |d: &mut vectorcraft_doc::Document, a: (f64, f64), b: (f64, f64)| {
+        let path = craft_geom::shapes::line(a.into(), b.into());
+        vectorcraft_doc::Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art())
+    };
+    let first = node(&mut d, (100.0, 300.0), (100.0, 100.0));
+    let mask = node(&mut d, (102.0, 100.0), (300.0, 100.0));
+    let across = node(&mut d, (104.0, 60.0), (104.0, 200.0));
+    let across_id = across.id;
+    let group = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Group { children: vec![mask.into()], clip: true });
+    let layer = d.layers[0].id;
+    for n in [first, group, across] {
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snapping_tolerance: 1.0, ..cx(&d, &s, &p) };
+    let mods = Mods::default();
+    let mut t = ThreePointArcTool { join: true, ..ThreePointArcTool::default() };
+    click(&mut t, &cx, (100.0, 100.0));
+    let at = (104.5, 97.0);
+    hover(&mut t, &cx, at, mods);
+    let found = open_end(&cx, t.snap.landed(&cx, at.into()).unwrap()).unwrap();
+    assert!(!t.can_join_end(&cx, found), "{found:?}");
+    assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), Some(across_id));
+}
+
 /// A drag places the two ends; a click on a third point then draws the arc through it. Until
 /// then, nothing is drawn.
 #[test]

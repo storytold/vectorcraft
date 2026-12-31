@@ -356,13 +356,15 @@ fn canon(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
     canon_parts(dst, parts, |own, parts| parts.iter().map(|n| own.reid_with_connectors(n)).collect())
 }
 
-/// [`canon`] with the connectors of the art attached to the objects among `parts`
-/// ([`Document::reid_connector_parts`]), as `dst` copies symbol and pattern art in.
+/// [`canon`] with the connectors of the art attached to the objects among `parts`, and with the paragraphs
+/// that go on from another frame ([`Document::reid_stored_parts`]), as `dst` copies the art of symbols and
+/// patterns in.
 fn canon_linked(dst: &Document, parts: &[Arc<Node>]) -> ArtTrees {
-    canon_parts(dst, parts, Document::reid_connector_parts)
+    canon_parts(dst, parts, Document::reid_stored_parts)
 }
 
-/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own.
+/// [`canon`] with the objects of `parts` copied by `copy` into a document of their own, and the art of their
+/// opacity masks by [`Document::reid_stored`].
 fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document, &[Arc<Node>]) -> Vec<Node>) -> ArtTrees {
     let mut own = canon_document(dst, parts.iter().map(|n| &**n));
     let whole = Arc::new(Node::group(NodeId(0), parts.to_vec()));
@@ -371,7 +373,7 @@ fn canon_parts(dst: &Document, parts: &[Arc<Node>], copy: impl Fn(&mut Document,
             let copies = copy(&mut own, tree.children().map_or(&[][..], Vec::as_slice));
             Node::group(NodeId(0), copies.into_iter().map(Arc::new).collect())
         } else {
-            own.reid_with_connectors(&tree)
+            own.reid_stored(&tree)
         };
         clear_layout_caches(&mut copied);
         numbered_by_place(Arc::new(copied))
@@ -535,14 +537,17 @@ fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
-/// the art, whatever ids it has ([`canon_linked`]), and with symbol sets of the same densities
-/// ([`same_densities`])? `docs` are the documents that hold `a` and `b`.
+/// the art, whatever ids it has, and with symbol sets of the same densities ([`same_densities`])? `docs` are
+/// the documents that hold `a` and `b`. A graph starts the first paragraph of the type in a design's art, but
+/// not in the opacity masks there ([`Document::reid_connector_parts`]), so only the masks are compared by the
+/// paragraphs that go on from another frame.
 fn same_design(dst: &Document, docs: [&Document; 2], a: &GraphDesign, b: &GraphDesign) -> bool {
     if Arc::ptr_eq(&a.art, &b.art) {
         return same_densities(docs, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art));
     }
     let [a, b] = [a, b].map(|design| [settled_one(&design.art, &mut vectorcraft_doc::live::max_generated())]);
-    canon_linked(dst, &a).same(&canon_linked(dst, &b)) && same_densities(docs, &a, &b)
+    let linked = |art: &[Arc<Node>]| canon_parts(dst, art, Document::reid_connector_parts);
+    linked(&a).same(&linked(&b)) && same_densities(docs, &a, &b)
 }
 
 /// [`settled`] for the one object `art`.
@@ -1927,10 +1932,10 @@ fn check_new_designs(dst: &Document, new_designs: &[(&str, &str)], cmd: &str) ->
     Ok(())
 }
 
-/// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records, which
-/// [`same_densities`] compares.
-fn own_copy(dst: &mut Document, src: &Document, art: &Node) -> Arc<Node> {
-    let copy = dst.reid_with_connectors(art);
+/// The art `art` of a definition of `src` as `reid` copies it with ids of `dst`, with the Symbol Set Densities
+/// `src` records, which [`same_densities`] compares.
+fn own_copy(dst: &mut Document, src: &Document, art: &Node, reid: impl FnOnce(&mut Document, &Node) -> Node) -> Arc<Node> {
+    let copy = reid(dst, art);
     dst.carry_set_densities(art, &copy, &src.set_densities_in([art]));
     Arc::new(copy)
 }
@@ -2117,7 +2122,7 @@ pub(super) fn adopt_beside(
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
             random_blend_refused |= super::settle_symbol(&mut def, &mut remaining);
             plain_transforms(Arc::make_mut(&mut def.art));
-            def.art = own_copy(dst, src, &def.art);
+            def.art = own_copy(dst, src, &def.art, Document::reid_stored);
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -2140,7 +2145,7 @@ pub(super) fn adopt_beside(
                 refs(Arc::make_mut(a), &mut masks, &mut rename);
             }
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
-            let copies = dst.reid_connector_parts(&def.art);
+            let copies = dst.reid_stored_parts(&def.art);
             for (art, copy) in def.art.iter().zip(&copies) {
                 dst.carry_set_densities(art, copy, &src.set_densities_in([&**art]));
             }
@@ -2153,7 +2158,8 @@ pub(super) fn adopt_beside(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             random_blend_refused |= super::settle_random_parts(std::slice::from_mut(&mut def.art), &mut remaining);
-            def.art = own_copy(dst, src, &def.art);
+            // A graph starts the first paragraph of the type in a design's art ([`same_design`]).
+            def.art = own_copy(dst, src, &def.art, Document::reid_with_connectors);
             dst.graph_designs.push(def);
         }
     }

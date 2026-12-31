@@ -408,6 +408,84 @@ fn load_actions_reports_steps_with_unknown_commands() {
     assert_eq!(r["unknownCommands"][0]["action"], "A 2", "Replace Actions… reports the name the action got too");
 }
 
+/// An action whose function key or color in the file is not one loads without it: the answer of
+/// Load Actions… and Replace Actions… lists each one, and the status bar names the first action and
+/// how many there are, after the unknown commands. An action with no key or color, or with `null` or
+/// an empty color, is not reported.
+#[test]
+fn load_and_replace_actions_report_unknown_function_keys_and_colors() {
+    let file = |actions: Value| json!({"format": "vcactions", "version": 1, "name": "Print", "actions": actions}).to_string();
+    let odd = file(json!([
+        {"name": "Known", "steps": [], "key": {"key": 5, "shift": true}, "color": "green"},
+        {"name": "None", "steps": [], "key": null, "color": null},
+        {"name": "Empty", "steps": [], "color": ""},
+        {"name": "Both", "steps": [], "key": {"key": 16}, "color": "te\nal"},
+        {"name": "Types", "steps": [], "key": "F5", "color": 3},
+    ]));
+    let want = |both: &str, types: &str| {
+        json!([
+            {"action": both, "actionIndex": 3, "option": "key", "value": "{\"key\":16}"},
+            {"action": both, "actionIndex": 3, "option": "color", "value": "te\u{fffd}al"},
+            {"action": types, "actionIndex": 4, "option": "key", "value": "F5"},
+            {"action": types, "actionIndex": 4, "option": "color", "value": "3"},
+        ])
+    };
+    let mut app = app_with_sets();
+    let r = app.run(LOAD_SET, json!({"data": odd})).unwrap();
+    assert_eq!(r, json!({"set": 3, "name": "Print", "actions": 5, "unknownOptions": want("Both", "Types"), "unknownOptionCount": 4}));
+    assert_eq!(app.ui.status, "Loaded “Print”: 4 unknown function keys and colors were left out; the first: “Both”");
+    let options = |app: &VectorcraftApp, set: usize| {
+        set_actions(app, set).iter().map(|a| (model::function_key(a), a.color.name().to_string())).collect::<Vec<_>>()
+    };
+    let none = (None, String::new());
+    let known = (Some(FunctionKey { key: 5, cmd: false, shift: true }), "green".to_string());
+    let loaded = [known, none.clone(), none.clone(), none.clone(), none];
+    assert_eq!(options(&app, 3), loaded);
+
+    let r = app.run(LOAD_SET, json!({"data": odd})).unwrap();
+    assert_eq!(r["unknownOptions"], want("Both 2", "Types 2"), "the actions under the names they got");
+    let files = with_files(&mut app, "/sets/Print.vcactions");
+    files.borrow_mut().insert("/sets/Print.vcactions".into(), odd.clone().into_bytes());
+    app.run(LOAD_SET, json!({})).unwrap();
+    poll_picks(&mut app);
+    assert_eq!(
+        app.ui.status, "Loaded “Print 3”: 4 unknown function keys and colors were left out; the first: “Both 3”",
+        "a picked file is reported once its dialog answers"
+    );
+    let r = app.run(REPLACE_SET, json!({"data": odd})).unwrap();
+    assert_eq!((r["unknownOptions"].clone(), r["unknownOptionCount"].clone()), (want("Both", "Types"), json!(4)));
+    assert_eq!(options(&app, 0), loaded);
+
+    app.ui.status.clear();
+    let saved = set_file(&app, 0);
+    let r = app.run(LOAD_SET, json!({"data": saved})).unwrap();
+    assert_eq!(r, json!({"set": 1, "name": "Print 2", "actions": 5}), "a saved set holds no unknown key or color");
+    assert_eq!(app.ui.status, "");
+
+    let both = file(json!([{"name": "Export", "steps": [{"command": "example.unknown"}], "color": "teal"}]));
+    let r = app.run(REPLACE_SET, json!({"data": both})).unwrap();
+    assert_eq!((r["unknownCount"].clone(), r["unknownOptionCount"].clone()), (json!(1), json!(1)));
+    let notes = [
+        "Loaded “Print”: 1 step has an unknown command and was kept: “Export”, step 1, `example.unknown`",
+        "Loaded “Print”: 1 unknown function key or color was left out: “Export”",
+    ];
+    assert_eq!(app.status_parts(), notes);
+
+    let many = file(json!(vec![json!({"name": "A", "steps": [], "key": 0, "color": "teal"}); 501]));
+    let r = app.run(REPLACE_SET, json!({"data": many})).unwrap();
+    assert_eq!((r["unknownOptions"].as_array().map(Vec::len), r["unknownOptionCount"].clone()), (Some(1000), json!(1002)));
+
+    let odd = file(json!([
+        {"name": "A", "steps": [], "key": {"alt": true, "key": 5}, "color": "x".repeat(200)},
+        {"name": "B", "steps": [], "key": [5, false, true]},
+    ]));
+    let r = app.run(REPLACE_SET, json!({"data": odd})).unwrap();
+    assert_eq!(model::function_key(&set_actions(&app, 0)[0]), None, "a key with another modifier does not load as F5");
+    assert_eq!(model::function_key(&set_actions(&app, 0)[1]), Some(FunctionKey { key: 5, cmd: false, shift: true }));
+    assert_eq!(r["unknownOptions"][0]["value"], "{\"alt\":true,\"key\":5}");
+    assert_eq!(r["unknownOptions"][1]["value"], json!(format!("{}…", "x".repeat(80))), "a long value is cut");
+}
+
 /// Where the host can read part of a file, Load Actions… reads one byte past 8 MiB: a larger
 /// file is refused without reading all of it, and a smaller one loads.
 #[test]
@@ -713,8 +791,14 @@ fn a_saved_filter_origin_of_four_numbers_requires_version_14() {
 #[test]
 fn a_saved_step_that_paints_mesh_points_requires_version_14() {
     let points = json!([{"id": 12, "points": [1, 4]}]);
-    let steps =
-        [("paint.setFill", points.clone()), ("paint.sampleColor", points.clone()), ("paint.lastColor", json!([])), ("transparency.set", points)];
+    let steps = [
+        ("paint.setFill", points.clone()),
+        ("paint.sampleColor", points.clone()),
+        ("paint.lastColor", json!([])),
+        ("library.use", points.clone()),
+        ("swatch.library.add", json!([])),
+        ("transparency.set", points),
+    ];
     for (command, meshes) in steps {
         let params = json!({"opacity": 40, "meshPoints": meshes});
         let nested = json!({"commands": [{"command": command, "params": params}]});

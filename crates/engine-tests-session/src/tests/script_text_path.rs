@@ -883,6 +883,11 @@ fn set_anchors_takes_the_path_of_type() {
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": path(&[10.0, 90.0])})).unwrap();
     assert_eq!(undo_steps(&s), steps + 1);
+    // A selected anchor the type path does not have leaves the selection, with no undo step.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 99]]})).unwrap();
+    s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": path(&[10.0, 90.0])})).unwrap();
+    let selected: Vec<_> = s.doc().unwrap().selection.anchors[&id].iter().copied().collect();
+    assert_eq!((selected, undo_steps(&s)), (vec![(0, 1)], steps + 1));
     for (id, subpaths, part) in [
         (id, path(&[10.0]), "at least two anchors"),
         (id, json!([]), "at least two anchors"),

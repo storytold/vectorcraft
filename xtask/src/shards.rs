@@ -576,12 +576,17 @@ pub fn check_features(target: Option<&str>, members: &[Member], selections: &[(S
     Ok(())
 }
 
-/// The trimmed lines of the first `shard-members: |` block in `workflow`.
-pub fn shard_members(workflow: &str) -> Vec<&str> {
+/// The lines of the first `shard-members: |` block in `workflow`, each with one space between its
+/// words. Blank lines are left out, as the gate that reads the block leaves them out.
+pub fn shard_members(workflow: &str) -> Vec<String> {
     let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
     let Some(key) = lines.next() else { return Vec::new() };
     let indent = |l: &str| l.len() - l.trim_start().len();
-    lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
+    lines
+        .filter(|l| !l.trim().is_empty())
+        .take_while(|l| indent(l) > indent(key))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
 }
 
 /// The line of a `shard-members` block for the crates of `group`.
@@ -959,6 +964,7 @@ lib v0.1.0 (/w/lib)|count,default
             [Group::Part(&SPLIT, 1), Group::Targets(&[(Targets::All, &["b", "c"])]), Group::Rest].iter().map(members_line).collect();
         assert_eq!(lines, ["a", "b c", "(rest)"]);
         assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
+        assert_eq!(shard_members("    shard-members: |\n      a   b\n\n      (rest)\n\n    next: 1\n"), ["a b", "(rest)"]);
         assert!(shard_members("test-shards: 6\n").is_empty());
     }
 }
