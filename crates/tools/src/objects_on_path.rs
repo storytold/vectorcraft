@@ -176,7 +176,8 @@ fn top(m: &Member) -> Vec2 {
 /// The point `gap` (points) beyond the bounds of the object `m` (one of `children`), from its
 /// attachment point `from` in the direction `dir`. `None` when it is not finite.
 fn beside(doc: &Document, children: &[std::sync::Arc<Node>], m: &Member, from: Point, dir: Vec2, gap: f64) -> Option<Point> {
-    let b = children.iter().find(|c| c.id == m.id)?.geometric_bounds_with(&doc.symbol_boxes())?;
+    let member = children.iter().find(|c| c.id == m.id)?;
+    let b = member.geometric_bounds_with(doc.node_boxes().of(member))?;
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)];
     let reach = corners.iter().map(|c| (*c - from).dot(dir)).fold(0.0, f64::max);
     let at = from + dir * (reach + gap);
@@ -349,7 +350,8 @@ impl SpaceWidget {
         let (last, angle) = g.measured.stop(count, rec.spacing, rec.start, count - 1)?;
         let dir = Vec2::new(angle.cos(), angle.sin());
         let m = rec.members.last()?;
-        let b = g.children.iter().find(|c| c.id == m.id)?.geometric_bounds_with(&doc.symbol_boxes())?;
+        let member = g.children.iter().find(|c| c.id == m.id)?;
+        let b = member.geometric_bounds_with(doc.node_boxes().of(member))?;
         let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)];
         let reach = corners.iter().map(|c| (*c - last).dot(dir)).fold(0.0, f64::max);
         let at = last + dir * (reach + SPACE_OFFSET_PX / zoom);

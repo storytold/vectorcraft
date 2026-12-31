@@ -1613,7 +1613,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         && paint.color().is_some()
         && !paint.is_registration()
     {
-        app.status(tl!("A linked color swatch can only be applied in its own document."));
+        app.status("A linked color swatch can only be applied in its own document.");
         return;
     }
     let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
@@ -2820,7 +2820,7 @@ mod tests {
                 if different_drawing {
                     assert_eq!(current_paints(&app), initial, "spot={spot}, collision={collision}");
                     assert_eq!(target.history.undo.len(), initial_undo);
-                    assert_eq!(app.ui.status, tl!("A linked color swatch can only be applied in its own document."));
+                    assert_eq!(app.ui.status, "A linked color swatch can only be applied in its own document.");
                 } else {
                     let linked = target.doc.tint_paint(name, 1.0).unwrap();
                     assert_eq!(current_paints(&app), (linked.clone(), linked));

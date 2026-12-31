@@ -9,8 +9,10 @@ use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
 mod around;
 mod sides;
+mod stored;
 
 pub use sides::CORNER_RADIUS;
+pub use stored::{Before, MovedRoutes, Space, Targets, ends, same_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +73,12 @@ impl Binding {
         let node = doc.node(self.object)?;
         let found = PortFrame::new(doc, node, symbols, true)?.attachment(node, self.port)?;
         Some((found.at, found.direction))
+    }
+
+    /// The position and outward direction of the port on `target`, the bound object in art that is not on
+    /// the layers, in the coordinates of that art.
+    pub fn resolve_on(self, target: &Node, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
+        PortFrame::of(target, symbols)?.resolve(self.port)
     }
 
     /// Resolve the ports on one object, measuring its frame once.

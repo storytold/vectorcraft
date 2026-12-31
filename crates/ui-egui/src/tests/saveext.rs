@@ -1291,6 +1291,28 @@ fn an_export_keeps_a_typed_extension_of_the_format_it_writes() {
     assert_eq!(last(&w), "/tmp/sel.pdf", "Export Selection takes its format from the typed name");
 }
 
+/// Save As suggests the whole name of a document without a file, less a file extension the app
+/// knows. A recovered document's name has none left to take off, and a folder in a title goes.
+#[test]
+fn save_as_suggests_every_part_of_a_name_with_a_dot() {
+    let rows = [
+        ("project.v2", false, "project.v2"),
+        ("art.png", false, "art"),
+        ("logo.svg", true, "logo.svg"),
+        ("a/project.v2", true, "project.v2"),
+        ("drafts/.svg", false, ".svg"),
+        ("drafts/..svg", false, "."),
+    ];
+    for (title, recovered, name) in rows {
+        let (mut app, picker, _) = saving_app();
+        let st = app.session.doc_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title = title.into();
+        st.recovered = recovered;
+        let _ = app.run("file.saveAs", json!({}));
+        assert_eq!(suggested_name(&picker), Some(format!("{name}.vectorcraft")), "{title}, recovered: {recovered}");
+    }
+}
+
 /// Save As in the document portal with PDF picked and the suggested `Untitled-1.vectorcraft` kept:
 /// the save panel opens again suggesting `Untitled-1.pdf` with PDF as the file type, and the PDF
 /// options and the write follow its answer.

@@ -75,6 +75,8 @@ struct On {
     truncated: bool,
     /// The installed fonts the search of the whole selection did not fully compare.
     skipped: u64,
+    /// The selected images it did not read.
+    not_read: Vec<u64>,
     picked: Picked,
 }
 
@@ -345,9 +347,9 @@ pub(crate) fn exit(app: &mut VectorcraftApp) -> bool {
         app.ui.retype.favorites_only = true;
         app.retype_scan.filtered = true;
     }
-    let message = tl!("Retype scan mode ended");
+    let message = "Retype scan mode ended";
     if let Some(ctx) = &app.ui_ctx {
-        announce(ctx, message, Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
         ctx.request_repaint();
     }
     app.status(message);
@@ -398,11 +400,12 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
     let mut groups = groups(r);
     let truncated = r["truncated"].as_bool().unwrap_or(false);
     let skipped = r["installed"]["skipped"].as_u64().unwrap_or(0);
+    let not_read: Vec<u64> = r["imagesNotRead"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     let first = groups.first();
     let shapes = first.map_or_else(|| r["shapes"].as_u64().unwrap_or(0), |g| g.shapes);
     let fonts = first.map(|g| g.fonts.clone()).unwrap_or_default();
     clear_exit_filter(app);
-    super::list_fonts(app, fonts, shapes, truncated, skipped);
+    super::list_fonts(app, fonts, shapes, truncated, skipped, not_read.clone());
     app.retype_scan.waiting = None;
     let marquee = p.get("area").filter(|a| !a.is_null()).and_then(|_| {
         let mut group = groups.pop()?;
@@ -431,6 +434,7 @@ pub(super) fn found(app: &mut VectorcraftApp, p: &Value, r: &Value) {
         groups,
         truncated,
         skipped,
+        not_read,
     });
     announce_found(app);
 }
@@ -491,7 +495,7 @@ fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<()
     let listed = matches!(on.picked, Picked::Words { group: was, .. } if was == group);
     let picked = Picked::Words { group, area };
     let changed = std::mem::replace(&mut on.picked, picked) != picked;
-    let (truncated, skipped) = (on.truncated, on.skipped);
+    let (truncated, skipped, not_read) = (on.truncated, on.skipped, on.not_read.clone());
     let script = on.script.clone();
     let words = on.groups.get(group).filter(|_| !listed).map(|g| (g.fonts.clone(), g.shapes, g.members.clone()));
     app.retype_scan.waiting = None;
@@ -499,7 +503,7 @@ fn pick_border(app: &mut VectorcraftApp, group: usize, area: usize) -> Result<()
     crate::retype_runs::drop_panel_search(app);
     let left_out = super::left_out(&app.ui.retype);
     if let Some((fonts, shapes, members)) = words {
-        super::list_fonts(app, fonts, shapes, truncated, skipped);
+        super::list_fonts(app, fonts, shapes, truncated, skipped, not_read);
         look_similar(app, &script, None, &members);
     }
     if super::left_out(&app.ui.retype) != left_out {

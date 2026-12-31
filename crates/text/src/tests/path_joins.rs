@@ -34,7 +34,7 @@ fn on(path: craft_geom::PathData, s: &str, style: CharStyle) -> TextLayout {
     layout(FontDb::global(), &t)
 }
 
-/// The largest gap between neighbouring bent glyphs of a word at the baseline and `h` above it,
+/// The largest gap between neighbouring bent letters of a word at the baseline and `h` above it,
 /// where their bends put their edges; and how many glyphs were bent.
 fn bent_gaps(l: &TextLayout, text: &str, path: &craft_geom::PathData, h: f64) -> (f64, f64, usize) {
     let ap = craft_geom::ArcPath::new(path);
@@ -43,7 +43,9 @@ fn bent_gaps(l: &TextLayout, text: &str, path: &craft_geom::PathData, h: f64) ->
         p + kurbo::Vec2::new(-d.y, d.x) * (y + b.rise)
     };
     let word = |byte: usize| text.get(..byte).map_or(0, |t| t.chars().filter(|c| c.is_whitespace()).count());
-    let bent: Vec<(&GlyphBend, usize)> = l.glyphs.iter().filter_map(|g| g.bend.as_ref().map(|b| (b, g.byte))).collect();
+    // A mark, such as the dots of a letter, has no advance and bends with its letter.
+    let letters = l.glyphs.iter().filter(|g| g.advance > 0.0);
+    let bent: Vec<(&GlyphBend, usize)> = letters.filter_map(|g| g.bend.as_ref().map(|b| (b, g.byte))).collect();
     let (mut base, mut join) = (0.0f64, 0.0f64);
     for w in bent.windows(2) {
         let ((a, ab), (b, bb)) = (w[0], w[1]);

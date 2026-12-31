@@ -2639,7 +2639,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     }
     if output.error.is_some() {
         Arc::make_mut(&mut app.ui.dock_workspace).replace(default_workspace(&[]));
-        app.status(tl!("Invalid panel layout; restored the default dock").to_string());
+        app.status("Invalid panel layout; restored the default dock");
     }
     let pending_strip_closures = std::mem::take(&mut app.dock_rt.pending_strip_closures);
     // A refused change shows no panel, now or later.

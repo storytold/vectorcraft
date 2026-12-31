@@ -1587,6 +1587,49 @@ fn an_imported_pdf_preset_drops_tagged_and_a_tagged_export_can_use_it() {
     }
 }
 
+/// The settings that a presets file holds can be given to `pdf.preset.save`, which refuses `tagged`. The
+/// preferences leave it out too.
+#[test]
+fn written_pdf_presets_leave_out_tagged() {
+    let mut s = session(1);
+    s.execute("pdf.preset.save", &json!({"name": "Mine", "description": "For the web", "createLayers": true})).unwrap();
+    let data = s.execute("pdf.preset.export", &json!({})).unwrap()["data"].as_str().unwrap().to_string();
+    let exported: Value = serde_json::from_str(&data).unwrap();
+    for preset in [&exported["presets"][0], &s.prefs.to_json()["pdfPresets"][0]] {
+        assert_eq!((&preset["name"], &preset["description"]), (&json!("Mine"), &json!("For the web")));
+        assert_eq!((preset["settings"].get("tagged"), &preset["settings"]["createLayers"]), (None, &json!(true)));
+    }
+
+    let mut settings = exported["presets"][0]["settings"].clone();
+    settings["name"] = json!("Again");
+    s.execute("pdf.preset.save", &settings).unwrap();
+    assert_eq!(s.prefs.pdf_presets[1].settings, s.prefs.pdf_presets[0].settings);
+
+    let mut other = session(1);
+    other.execute("pdf.preset.import", &json!({"data": data})).unwrap();
+    assert_eq!(other.prefs.pdf_presets, s.prefs.pdf_presets[..1]);
+}
+
+#[test]
+fn a_pdf_presets_file_with_an_option_given_twice_is_refused() {
+    let mut s = session(1);
+    let file =
+        |settings: &str| json!({"data": format!(r#"{{"format": "vcpdfpresets", "presets": [{{"name": "Mine", "settings": {{{settings}}}}}]}}"#)});
+    for (settings, why) in [
+        (r#""createLayers": "invalid", "createLayers": true"#, "invalid type: string"),
+        (r#""createLayers": true, "tagged": false, "createLayers": true"#, "duplicate field `createLayers`"),
+        (r#""marks": {"trim": false, "trim": true}"#, "duplicate field `trim`"),
+        (r#""tagged": false, "tagged": true"#, "duplicate field `tagged`"),
+    ] {
+        let e = s.execute("pdf.preset.import", &file(settings)).unwrap_err().to_string();
+        assert!(e.contains(why), "{settings}: {e}");
+    }
+    assert!(s.prefs.pdf_presets.is_empty(), "nothing is imported");
+
+    s.execute("pdf.preset.import", &file(r#""tagged": "yes", "createLayers": true"#)).unwrap();
+    assert!(s.prefs.pdf_presets[0].settings.create_layers);
+}
+
 #[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();
