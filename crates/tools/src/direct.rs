@@ -5071,8 +5071,9 @@ impl DirectSelectionTool {
         }
         // Objects without anchors to pick (type, images, symbols…) are selected whole when
         // the marquee touches them, as with the Selection tool (#927).
-        let mut taken: HashSet<NodeId> =
-            sel.iter().map(|(s, _)| *s).chain(framed.iter().map(|(f, _)| *f)).chain(meshed.iter().copied()).chain(spined).collect();
+        let mut taken: HashSet<NodeId> = sel.iter().map(|(s, _)| *s).chain(framed.iter().map(|(f, _)| *f)).chain(spined).collect();
+        // Neither is a blend that has one of these meshes as a key: selected whole, it would drop the key's picks.
+        taken.extend(meshed.iter().flat_map(|id| cx.doc.ancestry(*id).unwrap_or_else(|| vec![*id])));
         for id in vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides_pickable) {
             let whole = cx.doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
             if whole && taken.insert(id) {

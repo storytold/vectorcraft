@@ -434,20 +434,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 ctx.request_repaint();
             }
             let document = dialog.document;
-            (dialog.held.take().map(|style| (style, document)), dialog.font_change())
+            let filed = dialog.held.take().map(|style| {
+                let picked = (style.font_family != dialog.opened.font_family).then(|| style.font_family.clone());
+                (style, document, picked)
+            });
+            (filed, dialog.font_change())
         }
         None => (None, None),
     });
     if let Some((before, after)) = font {
         store_picker_settings(app, &before, after);
     }
-    if let Some((style, document)) = filed {
+    if let Some((style, document, picked)) = filed {
         let active = app.session.active().map(|state| (state.uid, state.reverts));
         let answer = if app.session.prefs.dimension_options_per_document && document != active {
             Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
         } else {
             app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
         };
+        // `tool.setOption` is none of the commands that note a font as recent.
+        if let (Ok(()), Some(family)) = (&answer, picked) {
+            app.note_recent_font(&family);
+        }
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);
@@ -953,18 +961,25 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
     if app.session.tool_id() != "dimension" || app.any_dialog_open() {
         return;
     }
-    let across = (area.width() - STRIP_OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
+    // On a canvas too narrow for the wider control beside the offset, the offset gives way before the hint does.
+    let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
+    let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+    let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+    let chooser = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| mode_control(app, ui)).x;
+    let options = Row::new().measure_in(&room, Proposal::Ideal, |ui, _| options_button(app, ui)).x;
+    let inset = (area.width() - padding - chooser.max(options).ceil()).clamp(0.0, STRIP_OFFSET.x);
+    let across = (area.width() - inset).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
     Popover::new(tl!("Dimension Tool"), Bind::given(true))
-        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + STRIP_OFFSET))
+        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + egui::vec2(inset, STRIP_OFFSET.y)))
         .max_width(LeastWidth::Points(across))
         .dismiss(Dismiss::new().outside(Outside::Keep))
         .escape(false)
         .show(ui, |ui, _| {
             Text::new(tl!("Dimension Tool")).show(ui);
+            // The popover's own room: its text can be styled unlike the canvas's.
             let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
             let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
-            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
-            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
+            let available = (area.width() - inset - padding).max(0.0);
             let mut controls = |ui: &mut Ui| {
                 mode_control(app, ui);
                 options_button(app, ui);
@@ -1119,6 +1134,33 @@ mod tests {
         let documents = app.session.documents();
         assert_eq!(documents.len(), 2);
         assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
+    }
+
+    /// A family picked for the dimension text becomes the newest recent font once Save is accepted, not on Cancel and
+    /// not when the family stayed.
+    #[test]
+    fn a_family_saved_in_tool_options_becomes_the_newest_recent_font() {
+        let (app, fx) = driven();
+        app.borrow_mut().ui.recent_fonts = vec!["Inter".into()];
+        let host = WindowDialogs::of(fx.ctx(), &WindowKey::main());
+        let pick = |family: &str| {
+            let id = reopen(&app, &host);
+            host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.font_family = family.into());
+            id
+        };
+        let id = pick("Source Serif 4");
+        pump(&mut app.borrow_mut(), fx.ctx());
+        assert!(host.with(|h| h.cancel_by_id(fx.ctx(), id)));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Inter"], "Cancel applies no font");
+
+        let id = pick("Source Serif 4");
+        assert!(save(&app, &host, fx.ctx(), id));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Source Serif 4", "Inter"]);
+
+        app.borrow_mut().ui.recent_fonts = vec!["Inter".into()];
+        let id = reopen(&app, &host);
+        assert!(save(&app, &host, fx.ctx(), id));
+        assert_eq!(app.borrow().ui.recent_fonts, ["Inter"], "the family stayed");
     }
 
     /// The controls of Tool Options that share a caption have names that start with it and add their part.
@@ -1739,6 +1781,21 @@ mod tests {
         assert!(narrow.contains_rect(modes), "the chooser fits its canvas: {modes:?} in {narrow:?}");
         assert!(narrow.contains_rect(options), "the options button fits its canvas: {options:?} in {narrow:?}");
         assert!(options.top() >= modes.bottom(), "the options button wraps below the chooser: {options:?}, {modes:?}");
+
+        // Without room for the offset beside the wider control, the strip moves left and the hint keeps that width.
+        let tight = Rect::from_min_size(wide.min, egui::vec2((padding + one).ceil() + 2.0, wide.height()));
+        area.set(tight);
+        panel.frame();
+        panel.frame();
+        let frame = panel.rect_role("Dimension Tool", Role::DIALOG);
+        assert!(tight.contains_rect(frame), "the strip fits its canvas: {frame:?} in {tight:?}");
+        let lines: Vec<_> = panel.texts().into_iter().filter(|(text, _)| HINTS[0].contains(text.trim()) && text.trim().len() > 1).collect();
+        let hint = lines.iter().fold(Rect::NOTHING, |all, (_, line)| all.union(*line));
+        assert!(hint.width() > 0.5 * one, "the hint keeps the room of the controls: {lines:?}, {one}");
+        assert!(frame.contains_rect(hint), "the hint stays in the strip: {hint:?} in {frame:?}");
+        area.set(narrow);
+        panel.frame();
+        panel.frame();
         panel.click("Tool Options…");
         assert!(panel.app().any_dialog_open(), "the wrapped button still opens the options");
     }

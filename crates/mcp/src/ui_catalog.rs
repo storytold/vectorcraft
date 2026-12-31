@@ -227,7 +227,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} shows the Home screen (new file presets, Open) over the open documents, and choosing a document tab returns to it. While Home covers the active document, menus, shortcuts, and the command palette disable commands that require the document to be visible. File and Window commands remain available, and an edit to the covered document (from a File command, a panel, a script, a placed file, or an automation call) closes the Home screen",
     ),
-    ("edit.preferences", "Preferences…", "Cmd+K", "{category?} open Preferences (engine: prefs.get / prefs.set / prefs.list)"),
+    (
+        "edit.preferences",
+        "Preferences…",
+        "Cmd+K",
+        "{category?, setting?} open Preferences on the page `category` or at the row with the key `setting` in the window. The row's control takes focus if it can (engine: prefs.get / prefs.set / prefs.list)",
+    ),
     (
         "prefs.agents",
         "AI Integrations",
@@ -547,6 +552,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
+        "view.objectCenters",
+        "Show Object Centers",
+        "",
+        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses, polygons and stars), selected or not, while edges show. Marks use the layer color and Selection & Anchor Display › Size. Locked objects and art in clipping groups have marks. The content of envelopes and repeats and what an Image Trace object hides behind its source image have none. With more than 20,000 centers in view, one is marked in each square of the page as big as a mark. In isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View hides marks for deselected objects whose centers fall outside the artboards, if there are any. A selected object keeps its own mark. Presentation Mode, 3D editing, and Halftone Preview show no marks from this setting. The setting belongs to the view and makes no undo step → true when on",
+    ),
+    (
         "type.hiddenCharacters",
         "Show Hidden Characters",
         "Cmd+Alt+I",
@@ -578,7 +589,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.bulletsAndNumbering",
         "Bullets and Numbering…",
         "",
-        "{tab?: \"bullets\"|\"numbers\"} open Bullets and Numbering (More Options in the Paragraph panel's Bullets and Numbered List presets) on the paragraphs the Paragraph panel acts on, filled in with the values it shows, on that tab (without it, Numbers when the paragraphs are a numbered list, else Bullets) (dialog `bulletsAndNumbering`: tab (bullets|numbers), list (none|bullet|number: the kind of the preset picked), bullet (dot|dash|circle|square), number (arabic|upperLetters|lowerLetters|upperRoman|lowerRoman|twoDigits|threeDigits), listAlign (left|right), listLevel (1..9; 1 for paragraphs in no list), leftIndent, firstLineIndent (pt), startAt (bool: the Numbers tab's Start at box, on when the paragraphs have the same number of their own, blank when those differ; on sends startNumber, off sends restartNumbering false), startNumber (1..999999999: its number, 1 until one is typed)): the type shows the dialog's values while it is open, OK runs text.setFormat with the values that changed (and the indents it shows when a preset puts the paragraphs in a list), as one undo step, and Cancel puts the type back; a preset picked for paragraphs in no list whose indents are 0 fills in 18 and -18 pt; an error with no type selected or an unknown tab",
+        "{tab?: \"bullets\"|\"numbers\"} open Bullets and Numbering (More Options in the Paragraph panel's Bullets and Numbered List presets) on the paragraphs the Paragraph panel acts on, filled in with the values it shows, on that tab (without it, Numbers when the paragraphs are a numbered list, else Bullets) (dialog `bulletsAndNumbering`: tab (bullets|numbers), list (none|bullet|number: the kind of the preset picked), bullet (dot|dash|circle|square), number (arabic|upperLetters|lowerLetters|upperRoman|lowerRoman|twoDigits|threeDigits), listAlign (left|right), listLevel (1..9; 1 for paragraphs in no list), leftIndent, firstLineIndent (pt), startAt (bool: the Numbers tab's Start at box, on when the paragraphs have the same number of their own, blank when those differ; on sends startNumber, off sends restartNumbering false), startNumber (1..999999999: its number, 1 until one is typed)): the type shows the dialog's values while it is open, OK runs text.setFormat with the values that changed (and the indents it shows when a preset puts the paragraphs in a list), as one undo step, and Cancel puts the type back; a preset picked for paragraphs in no list whose indents are 0 fills in 18 and -18 pt; None shows the indents the paragraphs have without their list, 0 for both where they were exactly 18 and -18 pt; an indent set in the dialog stays through both; an error with no type selected or an unknown tab",
     ),
     (
         "type.convertListToText",
@@ -922,6 +933,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Angle Ticks While Rotating",
         "",
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
+        "view.smartGuides.rotationCtrlAxisLock",
+        "Ctrl Locks the Rotation Line to an Axis",
+        "",
+        "{} toggle Smart Guides › Ctrl Locks the Rotation Line to an Axis (the rotationCtrlAxisLock preference); it has no effect while view.smartGuides or view.allowSnapping is off or view.pixelPreview is on → true when on",
     ),
     (
         "view.smartGuides.rotationTickStep",
@@ -1574,7 +1591,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.paramDialog",
         "Command Dialog",
         "",
-        "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. For a selection-scoped plug-in command, ids: null opens the dialog for the current selection. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
+        "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. For a selection-scoped plug-in command, ids: null opens the dialog for the current selection. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error. A dialog with Preview given no __doc holds to the document active when it opened in the same way. The command of a panel's menu can be given too. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
     ),
     (
         "ui.quickActions.add",
@@ -1994,6 +2011,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Set Panel View",
         "",
         "{panel: swatches|graphicStyles|symbols, view?, popup?: bool (default false)} set a panel's view, as the view items of its panel menu do: for swatches smallThumb|mediumThumb (the default)|largeThumb|smallList|largeList, for graphicStyles and symbols thumbnail (the default)|smallList|largeList; without `view`, answer the current one. With `popup` true, it is the view of the Swatches pop-up of the Fill and Stroke chips or of the Graphic Styles pop-up of the Control bar's Style link, which they keep apart from the panel's; symbols has no pop-up. The view lasts the session and does not change the document; an unknown panel or view, or `popup` with symbols, is an error and changes nothing → {panel, view}",
+    ),
+    (
+        "ui.libraries.thumbnails",
+        "Set Library Thumbnail Size",
+        "",
+        "{size: small|medium|large} set how large the Libraries panel's thumbnail view draws colors, color themes, gradients, patterns, text and graphics, as Small, Medium (the default) and Large Thumbnails in its panel menu do. The size is saved with the preferences; text styles and the rows of the list view keep their height. A missing or unknown size is an error and changes nothing → {size}",
     ),
     (
         "ui.tileEdgeColor",

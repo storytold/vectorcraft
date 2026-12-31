@@ -87,6 +87,32 @@ fn check_fullwidth_punctuation(alternates: bool) {
     }
 }
 
+/// Every character that Unicode stands upright (Vertical_Orientation U) stands upright, in a cell at
+/// least one em long; format controls and the symbols Unicode turns do not.
+#[test]
+fn symbols_unicode_stands_upright_stand_upright() {
+    use crate::test_fonts::{SIDEWAYS_SYMBOLS, SYMBOLS_FAMILY, UPRIGHT_SYMBOLS, symbols_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(symbols_font().unwrap());
+    let face = db.face(SYMBOLS_FAMILY, "Regular").unwrap();
+    let style = CharStyle { font_family: SYMBOLS_FAMILY.into(), size: 20.0, ..CharStyle::default() };
+    let first = |t: &TextObject| layout(&db, t).glyphs.remove(0);
+    let checked = UPRIGHT_SYMBOLS.map(|ch| (ch, true)).into_iter().chain(SIDEWAYS_SYMBOLS.map(|ch| (ch, false)));
+    for (ch, upright) in checked {
+        let h = first(&TextObject::point(Point::ZERO, &ch.to_string(), style.clone()));
+        let v = first(&vertical_styled(&ch.to_string(), style.clone()));
+        assert_eq!((h.font_id, v.font_id), (face.id(), face.id()), "U+{:04X}: the test font", ch as u32);
+        assert_eq!(v.upright, upright, "U+{:04X}", ch as u32);
+        let expected = if upright { h.xf } else { craft_geom::rotate_deg(90.0) * h.xf };
+        for (a, b) in v.xf.as_coeffs().iter().zip(expected.as_coeffs()).take(4) {
+            assert!((a - b).abs() < 1e-9, "U+{:04X}: {:?} vs {expected:?}", ch as u32, v.xf);
+        }
+        if upright {
+            assert!(v.advance >= 20.0 - 1e-9, "U+{:04X}: a cell of one em: {}", ch as u32, v.advance);
+        }
+    }
+}
+
 #[test]
 fn caret_and_selection_turn_with_the_columns() {
     let l = layout(FontDb::global(), &vertical("§§§"));
@@ -1218,6 +1244,23 @@ fn standard_vertical_roman_alignment_stands_half_width_characters_upright() {
     let plain_row = layout(FontDb::global(), &TextObject::point(Point::ZERO, "lA", plain));
     assert_eq!(row.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), plain_row.glyphs.iter().map(|g| g.advance).collect::<Vec<_>>());
     assert!((ink(&row, 0).height() - hl.height()).abs() < 0.01, "horizontal type stays as it is");
+}
+
+#[test]
+fn standard_vertical_roman_alignment_gives_format_controls_no_cell() {
+    use crate::test_fonts::{SYMBOLS_FAMILY, symbols_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(symbols_font().unwrap()), 1);
+    let text = "∞\u{1D173}∴";
+    let style = CharStyle { font_family: SYMBOLS_FAMILY.into(), size: 20.0, tracking: 200.0, ..CharStyle::default() };
+    let plain = layout(&db, &vertical_styled(text, style.clone()));
+    let marked = layout(&db, &vertical_styled(text, CharStyle { standard_vertical_roman: true, ..style }));
+    assert_eq!((plain.glyphs.len(), marked.glyphs.len()), (3, 3));
+    let control = &marked.glyphs[1];
+    assert_eq!(control.byte, '∞'.len_utf8());
+    assert!(control.outline.elements().is_empty());
+    assert!((control.advance - plain.glyphs[1].advance).abs() < 1e-9, "the control adds no cell");
+    assert!(!control.upright);
 }
 
 /// A combining mark shaped as a glyph of its own turns upright with its letter and stays over it,

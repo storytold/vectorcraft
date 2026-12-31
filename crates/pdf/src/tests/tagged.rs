@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
-    SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, ColorMode, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan,
+    SliceKind, SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -1021,6 +1021,36 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
             let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
             assert_eq!(p.actual.as_deref(), actual, "{family}: {p:?}");
         }
+        // They are drawn after the soft mask of a gradient without ink that fades.
+        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        for (opacity, actual) in [(1.0, None), (0.0, Some(text.as_str()))] {
+            let stops = vec![GradientStop::new(0.0, none), GradientStop { opacity, ..GradientStop::new(1.0, none) }];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let st = CharStyle { font_family: family.into(), fill, overprint_fill: true, ..style() };
+            let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
+            let mut d = doc(vec![Node { blend: BlendMode::Multiply, ..Node::new(NodeId(0), NodeKind::Text(Box::new(t))) }]);
+            d.color_mode = ColorMode::Cmyk;
+            let pdf = tagged(&d, json!({}));
+            let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+            assert_eq!(p.actual.as_deref(), actual, "{family}, second stop at {opacity}: {p:?}");
+        }
+    }
+}
+
+/// The character of a bitmap glyph that is another glyph's picture is written after the rest of its
+/// run: the paragraph gives the reading order.
+#[test]
+fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdftagged Flip";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    for (text, actual) in [("FG", Some("FG")), ("EG", None)] {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), text, st))))]);
+        let paragraphs = read(&tagged(&d, json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text}");
     }
 }
 
