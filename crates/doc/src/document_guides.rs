@@ -1228,7 +1228,7 @@ impl Document {
 
     /// Records `densities` for the symbol sets in `art` that still have one of the ids `kept`. One id cannot
     /// hold two densities. A set gets none if its id already has a density or is used by another object in
-    /// this document's art or by a symbol set in its stored brushes.
+    /// this document's art, also a set of other symbols, or by a symbol set in its stored brushes.
     fn add_kept_set_densities(&mut self, art: &Node, kept: &HashSet<NodeId>, densities: &BTreeMap<NodeId, serde_json::Value>) {
         let mut sets: HashMap<NodeId, &Node> = HashMap::new();
         crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
@@ -1242,7 +1242,7 @@ impl Document {
         let mut masks = HashSet::new();
         for root in self.art_roots() {
             crate::swatches::walk_with_masks_once(root, &mut masks, &mut |n| {
-                if sets.get(&n.id).is_some_and(|set| !same_set(n, set)) {
+                if sets.get(&n.id).is_some_and(|set| !same_set(n, set) || set_members(n) != set_members(set)) {
                     sets.remove(&n.id);
                 }
             });

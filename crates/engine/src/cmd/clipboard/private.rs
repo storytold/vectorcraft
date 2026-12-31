@@ -452,6 +452,28 @@ mod tests {
         assert_eq!(private_note(false, &FormatError::TooMuchArt), TOO_MUCH_FOR_PRIVATE);
     }
 
+    /// The layer that a copy's document puts the objects on takes no id of an object in an opacity mask: that
+    /// object would get a new one, and a symbol set would lose its density with it.
+    #[test]
+    fn the_layer_of_a_copy_leaves_the_ids_in_opacity_masks() {
+        let mut set = Node::group(NodeId(101), vec![]);
+        set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+        let mut masked = Node::path(NodeId(10), PathData::default(), Default::default());
+        masked.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { art: Arc::new(set), clip: true, invert: false, disabled: false, linked: true }));
+        let clip = Clipboard {
+            nodes: vec![masked.clone()],
+            set_densities: BTreeMap::from([(NodeId(101), Value::from(2.0))]),
+            stored_set_densities: BTreeMap::from([(NodeId(100), Value::from(3.0))]),
+            ..Clipboard::default()
+        };
+        let d = clip.own_document();
+        assert_eq!(d.layers[0].id, NodeId(102));
+        let copied = &*d.layers[0].children().unwrap()[0];
+        assert_eq!(copied, &masked);
+        assert_eq!(d.set_densities_of(std::slice::from_ref(copied)), clip.set_densities);
+    }
+
     /// A copy is encoded only when its document fits the limit a read has. Profiles add to that document,
     /// so a copy with no room for them there is encoded without them.
     #[test]
