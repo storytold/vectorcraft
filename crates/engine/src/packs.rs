@@ -14,6 +14,7 @@
 //! own ([`run_in_background`]) and [`crate::Session::poll_language_packs`] lays out the documents
 //! again when one ends; elsewhere they return once installed.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -397,8 +398,8 @@ pub fn remove(locale: &str) -> Result<(), String> {
 /// Most languages [`missing`] reports for one document.
 const MAX_MISSING: usize = 16;
 
-/// A language the document's type is in that has no spelling dictionary yet: what the missing-pack
-/// bar offers.
+/// A language the document's type is in that has no spelling dictionary yet, or only the pack of another
+/// region: what the missing-pack bar offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
     /// The type's language tag (`hi`, `sr-Latn`).
@@ -410,7 +411,7 @@ pub struct Missing {
     pub hyphenation: bool,
 }
 
-/// Whether type in the language `tag` hyphenates only once its Language pack is installed: it has
+/// Whether type in the language `tag` hyphenates only once a Language pack is installed: it has
 /// no break points of its own in this build, and `pack` gives it some. With no `pack`, before the
 /// index is first fetched, that is only known of the languages whose pack is known to have patterns.
 pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
@@ -419,9 +420,89 @@ pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
     !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_pack_has_patterns(Some(tag)), from_pack)
 }
 
+/// Where the installed languages read their spelling from now.
+struct SpelledFrom {
+    installed: Vec<craft_proof::packs::InstalledPack>,
+    /// The dictionary of each language that is not read as a pack's locale, looked up on first use: the
+    /// lookup reads the dictionary folders of every one of them.
+    built_in: OnceCell<Vec<(craft_proof::ProofLang, Option<PathBuf>)>>,
+}
+
+impl SpelledFrom {
+    fn now() -> Self {
+        SpelledFrom { installed: craft_proof::packs::installed(), built_in: OnceCell::new() }
+    }
+
+    /// The locale of the installed pack that `lang` is spelled from; `None` when its dictionary is
+    /// the system's or built in.
+    fn pack_of(&self, lang: craft_proof::ProofLang) -> Option<&str> {
+        let file = craft_proof::pack_dictionary_file(lang).or_else(|| {
+            let files = self.built_in.get_or_init(craft_proof::installed_dictionaries);
+            files.iter().find(|(l, _)| *l == lang).and_then(|(_, file)| file.clone())
+        })?;
+        self.installed.iter().find(|p| Some(p.path.as_path()) == file.parent()).map(|p| p.locale.as_str())
+    }
+
+    /// The pack of `index` for type tagged `tag` that names a region and is spelled from the installed
+    /// pack of another one: the best of its [`pack_locales`] that would spell it once installed. `None`
+    /// where none would. Plain Portuguese is spelled from either pack, so it has none.
+    fn region_pack<'a>(&self, tag: &str, index: &'a [Pack]) -> Option<&'a Pack> {
+        let locale = tag.trim().split(['.', '@']).next().unwrap_or("");
+        if region_of(locale).is_none() || is_plain_portuguese(tag) {
+            return None;
+        }
+        let lists = |locale: &String| index.iter().find(|p| p.spelling && p.locale == *locale);
+        let not_installed = |p: &&Pack| !self.installed.iter().any(|i| i.locale == p.locale);
+        let lang = craft_proof::ProofLang::from_tag(Some(tag));
+        let named = read_first(lang);
+        let read_before = |p: &Pack, other: &str| read_rank(&named, &p.locale) < read_rank(&named, other);
+        // Only an installed pack of the language that is read later can be the one to replace.
+        let language = |locale: &str| locale.split('-').next().map(str::to_string);
+        let replaces_one = |p: &&Pack| self.installed.iter().any(|i| language(&i.locale) == language(&p.locale) && read_before(p, &i.locale));
+        let better: Vec<&Pack> = pack_locales(tag).iter().filter_map(lists).filter(not_installed).filter(replaces_one).collect();
+        if better.is_empty() {
+            return None;
+        }
+        let used = self.pack_of(lang)?;
+        better.into_iter().find(|p| read_before(p, used))
+    }
+}
+
+/// The pack locales that craft-proof looks for by name to spell `lang`, best first. It reads the
+/// language's other packs after them, in the order of their locales.
+fn read_first(lang: craft_proof::ProofLang) -> Vec<String> {
+    use craft_proof::ProofLang;
+
+    let locales: &[&str] = match lang {
+        ProofLang::Pack(_) => return pack_candidates(&lang.tag()),
+        ProofLang::De => &["de-de"],
+        ProofLang::Es => &["es-es"],
+        ProofLang::EsMx => &["es-mx", "es-419"],
+        ProofLang::Es419 => &["es-419", "es-us", "es-mx", "es-ar"],
+        ProofLang::EsUy => &["es-uy", "es-ar", "es-419"],
+        ProofLang::Pt => &["pt-br", "pt"],
+        _ => &[],
+    };
+    locales.iter().map(ToString::to_string).collect()
+}
+
+/// Where the pack `locale` stands in the order craft-proof reads packs in, after the `named` ones of
+/// [`read_first`]. The packs `es` and `de` are Spain's and Germany's.
+fn read_rank<'a>(named: &[String], locale: &'a str) -> (usize, &'a str) {
+    let region = match locale {
+        "es" => "es-es",
+        "de" => "de-de",
+        other => other,
+    };
+    (named.iter().position(|n| n == region).unwrap_or(named.len()), locale)
+}
+
 /// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
 /// dictionary: each with the pack the index lists for it, or, before the index is first fetched,
-/// with none. A language the fetched index has no pack for is left out, and so is any language
+/// with none. A tag that names a region and is spelled from the installed pack of another region is
+/// listed too, with a pack the index lists for its own that would replace it (`pt-PT` while only
+/// `pt-br` is installed).
+/// A language the fetched index has no pack for is left out, and so is any language
 /// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags). At most
 /// [`MAX_MISSING`] are listed. When plain Portuguese is one of them, a region of Portuguese that comes
 /// after the last is listed too, and the plain one makes room.
@@ -430,6 +511,7 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
         return Vec::new();
     }
     let index = available();
+    let spelled_from = SpelledFrom::now();
     let mut out: Vec<Missing> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for tag in tags {
@@ -442,11 +524,13 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
         }
         // English spells from built-in data; a tag that is no language (`und`, `zxx`) has none.
         let lang = craft_proof::ProofLang::from_tag(Some(tag));
-        if lang == craft_proof::ProofLang::Other || lang.is_english() || craft_proof::missing_dictionary(Some(tag)).is_none() {
+        if lang == craft_proof::ProofLang::Other || lang.is_english() {
             continue;
         }
-        let pack = pack_for_tag(tag, &index).cloned();
-        if pack.is_none() && !index.is_empty() {
+        let missing = craft_proof::missing_dictionary(Some(tag)).is_some();
+        let found = if missing { pack_for_tag(tag, &index) } else { spelled_from.region_pack(tag, &index) };
+        let pack = found.cloned();
+        if pack.is_none() && !(missing && index.is_empty()) {
             continue;
         }
         // Two tags of one pack (`nl`, `nl-BE`) offer it once.
@@ -485,7 +569,7 @@ fn names_portuguese_region(tag: &str) -> bool {
 }
 
 /// Moves the offers for plain Portuguese behind those for Portuguese of a region. Either pack serves
-/// plain Portuguese, and one installed for it would end the region's offer.
+/// plain Portuguese, so the one installed for the region ends both offers.
 fn regions_before_plain_portuguese(offers: &mut [Missing]) {
     let last = offers.iter().rposition(|m| names_portuguese_region(&m.tag));
     if let Some(up_to_region) = last.and_then(|last| offers.get_mut(..=last)) {

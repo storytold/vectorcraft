@@ -28626,12 +28626,14 @@ between orthographic syllables without a pack and take only a pack's exception w
   failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
-  dictionary (`missing`: each `lang` with the `locale` of the pack that has one, `null` before the index is first
-  fetched, and `hyphenation`, `true` when the language has no break points without the pack and gets them from it,
-  which before the index is first fetched is known only for German, Italian, Polish and Portuguese; a language the
-  fetched index has no dictionary for is left out). `missing` holds at most 16 languages, in the order of the type,
-  except that other Portuguese (`pt`, `pt-US`) comes after Portuguese of Brazil or of a region that writes as Portugal
-  does (`pt-PT`, `pt-AO`), which takes its place when the list is full. `refresh: true` fetches the index again.
+  dictionary, or that name a region (`pt-PT`) and are spelled with the installed pack of another one (`pt-br`) while
+  the index lists their own (`missing`: each `lang` with the `locale` of the pack that has its dictionary, `null`
+  before the index is first fetched, and `hyphenation`, `true` when the language has no break points without a pack
+  and gets them from this one, which before the index is first fetched is known only for German, Italian, Polish and
+  Portuguese; a language the fetched index has no dictionary for is left out). `missing` holds at most 16 languages,
+  in the order of the type, except that other Portuguese (`pt`, `pt-US`) comes after Portuguese of Brazil or of a
+  region that writes as Portugal does (`pt-PT`, `pt-AO`), which takes its place when the list is full.
+  `refresh: true` fetches the index again.
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
