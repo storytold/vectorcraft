@@ -20,9 +20,12 @@
 	(for up, down arrow)	(для стрелок вверх и вниз)
 	1 copy	1 копия
 	1 item played	Воспроизведён 1 элемент
-	3D assets are written in the 3D Format set in the Asset Export panel.	3D-ресурсы записываются в формате, заданном в поле «3D-формат» панели «Экспорт ресурсов».
+	3D Materials and Reflections	3D-материалы и отражения
+	3D Models for Other Apps	3D-модели для других приложений
+	3D assets are written in the 3D Format set in the Asset Export panel.	3D-ресурсы записываются в формате, заданном в поле «3D Формат» панели «Экспорт ресурсов».
 	3D assets keep their own names and go into the export folder itself.	3D-ресурсы сохраняют свои имена и помещаются прямо в папку экспорта.
 @msg	3D effects are not allowed in returned effects	3D-эффекты не разрешены в возвращаемых эффектах
+	A Language pack matches this type better: {language}.	Для этого текста лучше подходит языковой пакет: {language}.
 	A Repeater needs at least one source.	Повтору нужен хотя бы один источник.
 	A character that several fonts have comes from the first one. Drag a font to move it.	Символ, который есть в нескольких шрифтах, берётся из первого. Перетащите шрифт, чтобы переместить его.
 	A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.	Щелчок внутри замкнутой фигуры без заливки выделяет её, если там больше ничего нет, кроме случая, когда включено «Выделение объектов только по контуру» или используется режим контуров; если выключено, щелчок, не попавший ни по чему другому, начинает рамку выделения.
@@ -33,12 +36,16 @@
 @msg	A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.	Контурный градиент нарисован с пониженным разрешением, и его тонкие части могут отсутствовать.
 	A data set needs a name	Набору данных нужно имя
 @msg	A dimension's arrowhead is a built-in stroke arrowhead	Наконечник размерной линии является встроенной стрелкой обводки
+	A document that opens without some of its fonts uses the matching ones in the Fonts folder next to it while it is open; nothing is copied or installed.	Если документу не хватает некоторых шрифтов, то, пока он открыт, используются подходящие шрифты из папки Fonts рядом с ним; ничего не копируется и не устанавливается.
 	A factor (2x), a width (512w), a height (512h) or a resolution (300ppi)	Коэффициент (2x), ширина (512w), высота (512h) или разрешение (300ppi)
+	A font file must be between 1 byte and 64 MiB.	Размер файла шрифта должен быть от 1 байта до 64 МиБ.
+	A font holds up to 10,920 pairs. Pairs left out: {count}.	Шрифт вмещает до 10 920 пар. Пропущено пар: {count}.
 	A font is still being installed or removed.	Шрифт ещё устанавливается или удаляется.
 	A gradient stop or point must be selected	Нужно выделить точку перехода или точку градиента
 @msg	A later effect reshapes the 3D object's paths; showing the shaded faces instead	Более поздний эффект изменяет форму контуров 3D-объекта; вместо этого показаны затенённые грани
 	A linked color swatch can only be applied in its own document.	Связанный цветовой образец можно применить только в его собственном документе.
 	A linked color swatch changed. Reopen this dialog to continue.	Связанный цветовой образец изменился. Откройте это окно заново, чтобы продолжить.
+	A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.	Новый повтор получает параметры повтора, который вы создали, изменили или освободили последним. Если выключено, он начинает с параметров по умолчанию.
 	A new size applies to every open document and to new ones.	Новый размер применяется ко всем открытым и новым документам.
 	A placed file has not been read in full, so its inks may be missing.	Помещённый файл прочитан не полностью, поэтому его краски могут отсутствовать.
 @msg	A preset with this name already exists.	Набор с таким именем уже существует.
@@ -47,12 +54,18 @@
 	A set of the document has this name until you click OK. Give the new set another name.	Набор документа носит это имя, пока вы не нажмёте OK. Дайте новому набору другое имя.
 @msg	A tag is added to a page item's tags, not to the document's	Тег добавляется в теги элемента страницы, а не документа
 	A tilde marks an estimated color bearing.	Тильда отмечает расчётный полуапрош цветного глифа.
+	A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.	Группа инструментов, оторванная от панели инструментов, открывается в виде строки инструментов; если выключено, в виде столбца. Уже оторванные группы сохраняют свой вид.
+	AI Agents	ИИ-агенты
 	AI Integrations	Интеграции с ИИ
+	AVIF and JPEG XL Images	Изображения AVIF и JPEG XL
 	Above	Сверху
 	Absolute Spacing	Абсолютный интервал
 	Acceleration:	Ускорение:
+	Accent Glow	Свечение акцента
+	Accent Tint	Оттенок акцента
 	Action	Действие
 	Action Studio	Студия действий
+	Action Studio is still playing recorded operations	«Студия действий» ещё воспроизводит записанные операции
 	Action Studio records your actions. You can play, group, save and assign key to them.\nPress Record icon to start recording your actions.	«Студия действий» записывает ваши действия. Их можно воспроизводить, группировать, сохранять и назначать им клавиши.\nНажмите значок записи, чтобы начать записывать действия.
 	Activate Parallel Offset Tool	Включить инструмент «Параллельное смещение»
 	Activate the target document before opening this dialog.	Сделайте целевой документ активным, прежде чем открывать это окно.
@@ -68,6 +81,7 @@
 	Add Condition	Добавить условие
 	Add Font	Добавить шрифт
 	Add Font Files…	Добавить файлы шрифтов…
+	Add Fonts…	Добавить шрифты…
 	Add Inscribed Circle	Добавить вписанную окружность
 	Add Menu Item	Добавить пункт меню
 	Add Registration Marks	Добавить метки совмещения
@@ -79,6 +93,7 @@
 	Add This Color to Swatches	Добавить этот цвет в образцы
 	Add To My Library	Добавить в мою библиотеку
 	Add Tool	Добавить инструмент
+	Add Tool… Menu in Submenus	Меню «Добавить инструмент…» с подменю
 	Add a font that can be read.	Добавьте шрифт, который можно прочитать.
 	Add a gradient	Добавьте градиент
 	Add a headline	Добавьте заголовок
@@ -104,11 +119,13 @@
 	Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.	Добавляет четыре кнопки выравнивания, которые сдвигают объекты к внешней стороне выделения, ключевого объекта или монтажной области так, чтобы их края соприкасались.
 	Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.	Добавляет на панель «Выравнивание» две кнопки, которые сдвигают объекты до соприкосновения их контуров, и значение «Распределить интервалы».
 	Add…	Добавить…
+	Adjustments	Коррекция
 	Adjustment…	Коррекция…
 	Advance	Ширина знака
 	Advanced Find & Replace Art	Расширенный поиск и замена объектов
 	After Latin Text	После латинского текста
 	After any click on a row of the Layers panel, the arrow keys nudge the selected art. Off, they do so after a click that selects art, and after other clicks they move the highlight through the rows. After a click that selects art, a click on the selection square or target circle of a row with no art to select leaves the arrow keys as they are.	После любого щелчка по строке панели «Слои» клавиши со стрелками сдвигают выделенные объекты. Если параметр выключен, они делают это после щелчка, выделяющего объекты, а после других щелчков перемещают подсветку по строкам. После щелчка, выделяющего объекты, щелчок по квадрату выделения или целевому кружку строки, в которой нечего выделять, не меняет действие клавиш со стрелками.
+	Agents Can Use All Your Files	Агентам доступны все ваши файлы
 	Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.	Агенты не могут изменять настройки агентов: их задаёт пользователь в разделе «Настройки › Интеграции с ИИ».
 	Align Text to Bottom	Выровнять текст по нижнему краю
 	Align Text to Top	Выровнять текст по верхнему краю
@@ -117,8 +134,12 @@
 	Align dashes	Выровнять штрихи
 	Align to Corners and Ends:	Выровнять по углам и концам:
 	Align to Path:	Выровнять по контуру:
+	Alignment	Выравнивание
 	Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.	Кнопки и сочетания клавиш выравнивания оставляют самую длинную строку точечного текста на месте; если выключено, строки смещаются относительно точки, в которой был создан текст.
+	All Assets	Все ресурсы
 	All Sources	Все источники
+	All glyph artboards	Все монтажные области глифов
+	Allow	Разрешить
 	Allow Agent Control	Разрешить управление агентам
 	Allow Agent Control is off in the preferences file, so there is no setup command to copy.	Параметр «Разрешить управление агентам» отключён в файле настроек, поэтому команды настройки для копирования нет.
 	Allow Snapping	Разрешить привязку
@@ -126,7 +147,9 @@
 	Also save to User Library	Также сохранить в пользовательскую библиотеку
 	Alt Key Selects the Menu Bar	Клавиша Alt выделяет строку меню
 	Alt pressed alone gives the menu bar the keyboard, and Alt with a letter opens a menu; off, F10 and clicks still do, and Alt shortcuts still run.	Нажатие одной клавиши Alt передаёт клавиатуру строке меню, а Alt с буквой открывает меню; если выключено, F10 и щелчки по-прежнему работают, и сочетания с Alt тоже выполняются.
+	Alt-Drag Keeps the Copy When Alt Is Released First	Сохранять копию при перетаскивании с Alt, если Alt отпущен первым
 	Alternate glyph name	Имя альтернативного глифа
+	Alternate glyphs	Альтернативные глифы
 	Alternates (A=BC)	Альтернативы (A=BC)
 	Alternates for Selection	Альтернативы для выделенного
 	Always Add Alt Attribute	Всегда добавлять атрибут alt
@@ -136,6 +159,9 @@
 	AmbientCG Materials	Материалы AmbientCG
 	AmbientCG results	Результаты AmbientCG
 	Amplitude:	Амплитуда:
+	An agent can then open, change and replace any file that you can.	После этого агент сможет открывать, изменять и заменять любые файлы, доступные вам.
+	An agent folder can't be opened, so there is no setup command to copy.	Не удаётся открыть папку агента, поэтому нет команды настройки, которую можно скопировать.
+	An agent has used this Preferences window. Close it and open it again to turn this setting on.	Агент уже использовал это окно «Настройки». Закройте его и откройте снова, чтобы включить этот параметр.
 	An artboard selected when the dialog opened was removed.	Монтажная область, выбранная при открытии диалогового окна, удалена.
 @msg	An earlier session of VectorCraft recorded an internal error in its crash log. Help › Copy Troubleshooting Info copies it for a bug report	В прошлом сеансе VectorCraft записал внутреннюю ошибку в журнал сбоев. Команда «Справка» › «Копировать сведения для устранения неполадок» копирует её для отчёта об ошибке
 	An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path.	Эллипс, нарисованный с числом опорных точек, отличным от 4, остаётся динамической фигурой, и его по-прежнему можно превратить в сектор виджетами или углами. Если выключено, он рисуется как обычный контур.
@@ -152,12 +178,16 @@
 	Angle Ticks for Type on a Path	Угловые деления для текста по контуру
 	Angled Guide	Наклонная направляющая
 	Annotate Radius	Подписывать радиус
+	Another drawing or app may have installed this font. To replace it with this drawing, click Update first.	Возможно, этот шрифт установил другой рисунок или другое приложение. Чтобы заменить его этим рисунком, сначала нажмите «Обновить».
 	Another edit was canceled. The stop is selected again.	Другое изменение отменено. Точка перехода снова выделена.
 	Another font download is still running	Ещё выполняется другая загрузка шрифтов
 @msg	Another font download is still running	Ещё выполняется другая загрузка шрифтов
 	Answer the open question first.	Сначала ответьте на открытый вопрос.
 	Anti-Aliased Artwork	Сглаживание графики
+	Anti-aliasing	Сглаживание
+	Any	Любой
 	Any Color	Любой цвет
+	Application	Приложение
 	Application Bar	Панель приложения
 	Application Frame	Рамка приложения
 @msg	Application.printerList is not available here	Application.printerList здесь недоступен
@@ -167,6 +197,7 @@
 	Apply Geometry Preset	Применить набор геометрии
 	Apply Geometry Style	Применить стиль геометрии
 	Apply Last Filter	Применить последний фильтр
+	Apply PDF Text Preference to AI Files	Применять настройку текста PDF к файлам AI
 	Apply a saved preset first	Сначала примените сохранённый набор
 	Apply color	Примените цвет
 	Apply kerning to groups	Применить кернинг к группам
@@ -174,21 +205,29 @@
 	Apply {filter}	Применить {filter}
 	Apply {font}	Применить {font}
 	Approximate bounds.	Приблизительные границы.
+	Area text options	Параметры текста в области
 	Arms:	Ветви:
 @msg	ArrayBuffer must be called with new	ArrayBuffer нужно вызывать с new
 @msg	ArrayBuffer.prototype.{name} was called on a value that is not an ArrayBuffer	ArrayBuffer.prototype.{name} вызван для значения, не являющегося ArrayBuffer
+	Arrow Keys Move Selected Handles	Клавиши со стрелками перемещают выделенные маркеры
+	Arrow Keys Nudge Artwork After a Click in the Layers Panel	Клавиши со стрелками сдвигают графику после щелчка на панели «Слои»
 	Arrow Marks	Метки-стрелки
 	Arrow Scale	Масштаб стрелок
 	Arrow Step	Шаг стрелок
 	Arrow Style	Стиль стрелок
 	Arrow keys	Клавиши со стрелками
 	Arrowhead	Наконечник стрелки
+	Arrowhead shapes	Формы стрелок
+	Arrowhead subpaths	Вложенные контуры стрелок
+	Arrowhead tip alignment	Выравнивание кончика стрелки
 	Art box	Поле графики
 	Art marks	Метки рисунка
 	Artboard Guides with Command + Ruler Drag	Направляющие монтажной области: Command + перетаскивание от линейки
 	Artboard Guides with Ctrl + Ruler Drag	Направляющие монтажной области: Ctrl + перетаскивание от линейки
 	Artboard Layout	Расположение монтажных областей
 	Artboard Options can only change the document where it was opened.	«Параметры монтажной области» могут изменять только тот документ, в котором это окно было открыто.
+	Artboards Panel	Панель «Монтажные области»
+	Artboards Panel Click Selects the Artboard Tool	Щелчок на панели «Монтажные области» выбирает инструмент «Монтажная область»
 	Artboards:	Монтажные области:
 	Artwork Libraries	Библиотеки иллюстраций
 	Asset exports would write the same file: {path}. Rename an asset or use subfolders.	Разные ресурсы экспортировались бы в один файл: {path}. Переименуйте ресурс или используйте подпапки.
@@ -199,11 +238,16 @@
 	Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.	При назначении подогнанные ширины проверяются с сохранёнными полем и базовой линией. Нажмите «Сохранить настройки», чтобы проверить с показанными значениями.
 	At a Variation of 0, the value does not change.	При вариации 0 значение не меняется.
 	At least {sent} of {total} bytes had gone out before the send failed; the cutter may still cut what it received.	До сбоя отправки было передано не менее {sent} из {total} байт; плоттер всё равно может вырезать полученное.
+	Attached marks	Прикреплённые диакритические знаки
 	Attributes:	Атрибуты:
+	Auto Add/Delete	Автодобавление и удаление
+	Auto Space and Kern	Автоподбор интервалов и кернинга
 	Auto Unroll:	Авторазмотка:
 @msg	AutoCADColors.TrueColors needs AutoCADRelease18 or a later version	для AutoCADColors.TrueColors нужна AutoCADRelease18 или новее
 @msg	AutoCADExportFileFormat.DWG needs AutoCADRelease15 or a later version	для AutoCADExportFileFormat.DWG нужна AutoCADRelease15 или новее
 	Automatic Render Threads	Автоматические потоки рендеринга
+	Autosave	Автосохранение
+	Available	Доступные
 	Backdrop Content	Содержимое фона
 	Base Color	Базовый цвет
 	Base X:	База X:
@@ -211,22 +255,27 @@
 	Base anchors (A=top:300:700)	Базовые якоря (A=top:300:700)
 	Baseline from top (1,000 units)	Базовая линия от верха (1000 единиц)
 	Baseline shift	Смещение базовой линии
+	Before	Перед
 	Before Global Edit starts, with the Selection tool active and one object selected, the other objects Start Global Edit would take are outlined, except while a drag edits the document; off, they are outlined only while Global Edit is on.	Перед началом глобального редактирования, когда активен инструмент «Выделение» и выделен один объект, остальные объекты, которые захватило бы «Начать глобальное редактирование», обводятся рамкой, кроме времени, пока перетаскивание изменяет документ; если выключено, они обводятся только при включённом глобальном редактировании.
 	Before Latin Text	Перед латинским текстом
 	Below	Снизу
 	Bend Across:	Изгиб вбок:
 	Bend Down:	Изгиб вниз:
+	Bend Segments Most Near the Pointer	Сильнее изгибать сегменты возле указателя
 	Bending:	Изгиб:
 	Beside the Page	Рядом со страницей
 	Best of VectorCraft	Лучшее из VectorCraft
+	Bhojpuri	Бходжпури
 	Binary DXF	Двоичный DXF
 	Binary glTF	Двоичный glTF
 	Black Angle	Угол чёрного
 	Blade Depth:	Глубина ножа:
 	Blade Offset (mm):	Смещение ножа (мм):
 	Blade Offset:	Смещение ножа:
+	Blend Mode	Режим наложения
 @msg	Blend Options is no longer open	диалоговое окно «Параметры перехода» уже закрыто
 	Blend Stroke Edges	Переход по краям обводки
+	Blend modes	Режимы наложения
 	Bottom Center	По центру снизу
 	Bottom Left Corner	Левый нижний угол
 	Bottom Left X:	Нижний левый X:
@@ -235,6 +284,8 @@
 	Bottom Right Corner	Правый нижний угол
 	Bottom Right X:	Нижний правый X:
 	Bottom Right Y:	Нижний правый Y:
+	Bottom left	Снизу слева
+	Bottom right	Снизу справа
 	Boundary	Граница
 	Bounding box	Ограничивающая рамка
 	Bounds measurement reached its work limit. The displayed bounds are approximate.	Измерение границ достигло предела вычислений. Показанные границы приблизительны.
@@ -261,7 +312,10 @@
 	By Stacking Order	По порядку наложения
 	CMYK Values	Значения CMYK
 	CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.	Процентные поля CMYK и оттенков серого показывают и принимают целые числа, а цвет, который ползунки CMYK на панели «Цвет» переводят в CMYK (например, выбранный в спектре или заданный шестнадцатеричным значением), хранит целые проценты. Если выключено, они показывают до двух знаков после запятой.
+	CMYK colors	Цвета CMYK
+	CPU cores	ядра процессора
 	CSS code	Код CSS
+	CSV spacing proof	Проба интервалов CSV
 	Can be downloaded from {source} (license {license}, {size})	Можно скачать с {source} (лицензия {license}, {size})
 	Can be downloaded from {source}, a source you added (license {license}, {size})	Можно скачать из источника {source}, добавленного вами (лицензия {license}, {size})
 	Cancel Concept to Vector	Отменить «Концепт в вектор»
@@ -281,6 +335,8 @@
 @msg	Cannot add an object to a Live Paint group	Нельзя добавить объект в группу быстрой заливки
 @msg	Cannot set {what}: new art's pattern `{pattern}` is not in this document	Не удалось задать {what}: узора новых объектов `{pattern}` нет в этом документе
 	Canvas:	Холст:
+	Cap height	Высота прописных
+	Capitals	Прописные и капитель
 	Caps	Окончания
 	Cell Value	Значение ячейки
 	Center Text Vertically	Центрировать текст по вертикали
@@ -303,9 +359,17 @@
 	Character Spacing	Межсимвольный интервал
 	Character for custom metrics	Символ для своих метрик
 	Character for vertical metrics	Символ для вертикальных метрик
+	Character rotation	Поворот символов
+	Character scaling	Масштабирование символов
 	Character set	Набор символов
 	Character set coverage	Покрытие набора символов
 	Character set name	Имя набора символов
+	Character set removed.	Набор символов удалён.
+	Character set replaced.	Набор символов заменён.
+	Character set saved.	Набор символов сохранён.
+	Character stroke styles	Стили обводки символов
+	Character styles	Стили символов
+	Characters	Символы
 	Characters After Break:	Символов после разрыва:
 	Characters Before Break:	Символов до разрыва:
 	Characters added: {count}	Добавлено символов: {count}
@@ -331,8 +395,10 @@
 	Choose Size, Rotation or Stacking Order.	Выберите «Размер», «Поворот» или «Порядок наложения».
 	Choose Symbol	Выбрать символ
 	Choose Type › Create Outlines to turn its letters into paths.	Выберите «Текст › Создать контуры», чтобы превратить буквы в контуры.
+	Choose a TTF, OTF, TTC, or OTC font file.	Выберите файл шрифта TTF, OTF, TTC или OTC.
 @msg	Choose a Unicode file name.	Выберите имя файла в Unicode.
 	Choose a folder in the desktop app.	Выберите папку в настольном приложении.
+	Choose a font file of at most 32 MiB.	Выберите файл шрифта не больше 32 MiB.
 	Choose a layer	Выберите слой
 @msg	Choose a printer before applying driver options.	Выберите принтер, прежде чем применять параметры драйвера.
 	Choose a printer to see its own options, such as the paper tray and the media type.	Выберите принтер, чтобы увидеть его собственные параметры, например лоток и тип носителя.
@@ -370,7 +436,8 @@
 	Class name	Имя класса
 	Class side	Сторона класса
 	Classic Mac OS (CR)	Классическая Mac OS (CR)
-	Clear Action Studio List	Очистить список «Студии действий»
+	Cleaner Image Trace	Более чистая трассировка изображения
+	Clear Action Studio List	Очистить список на панели «Студия действий»
 	Clear Find Color	Очистить цвет поиска
 	Clear Highlight	Убрать подсветку
 	Clear Material	Очистить материал
@@ -390,6 +457,7 @@
 	Click the Stroke box under the tools, then click another swatch to color the outline.	Щёлкните по полю «Обводка» под инструментами, затем по другому образцу, чтобы окрасить контур.
 	Click the double arrow beside the boxes to swap the fill and the stroke.	Щёлкните по двойной стрелке рядом с полями, чтобы поменять местами заливку и обводку.
 	Click the first point again to close the shape, or press Enter to leave it open.	Щёлкните по первой точке ещё раз, чтобы замкнуть фигуру, или нажмите Enter, чтобы оставить её открытой.
+	Click to Select	Выделение щелчком
 	Click to choose a swatch	Щёлкните, чтобы выбрать образец
 	Click to place corner points, or drag to pull out a curve.	Щёлкайте, чтобы ставить угловые точки, или перетаскивайте, чтобы вытянуть кривую.
 	Click to place points: the path bends smoothly through each one.	Щёлкайте, чтобы ставить точки: контур плавно проходит через каждую.
@@ -397,6 +465,8 @@
 	Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.	Щелчок по строке незаблокированной монтажной области на панели «Монтажные области» выбирает также инструмент «Монтажная область»; если параметр выключен, щелчок только делает область активной.
 	Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.	Щелчок инструментом «Кисть» без перетаскивания ставит точку текущей обводкой, если не применена именованная кисть. Если выключено, щелчок ничего не рисует.
 	Clipped Content	Обрезать содержимое
+	Clipping by overlap	Обрезка по перекрытию
+	Clipping masks	Маски обрезки
 @msg	Close Create Font Sheet before deleting its opening artboard.	Закройте «Создать лист шрифтов», прежде чем удалять его начальную монтажную область.
 	Close paths when ends are within	Замыкать контуры, если концы ближе
 	Closed Document	Закрытый документ
@@ -409,6 +479,7 @@
 	Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed.	При закрытии окна «Вырезать» запрошена остановка отправки, когда было подтверждено {sent} из {total} байт.
 	Closing the connection…	Закрытие соединения…
 	Cmd/Ctrl-Click to Select Objects Behind	Cmd/Ctrl-щелчок выделяет объекты позади
+	Cmd/Ctrl-Drag Scales Both Handles in Proportion	Перетаскивание с Cmd/Ctrl масштабирует оба маркера пропорционально
 	Code	Код
 	Coincidence	Совпадение
 	Collections	Коллекции
@@ -417,6 +488,7 @@
 	Color Picker...	Палитра цветов...
 @msg	Color Settings changed while the profile question was open. Choose again.	Настройки цвета изменились, пока был открыт вопрос о профиле. Выберите снова.
 	Color Tools	Инструменты цвета
+	Color changed to {color}	Цвет изменён на {color}
 	Color conversion	Преобразование цветов
 	Color display	Отображение цвета
 	Color layers (A=B#FF0000+C#0066FF)	Цветные слои (A=B#FF0000+C#0066FF)
@@ -426,11 +498,14 @@
 	Color point	Цветовая точка
 	Color point removed	Цветовая точка удалена
 	Color point {number} added	Цветовая точка {number} добавлена
+	Color profiles	Цветовые профили
+	Color spaces	Цветовые пространства
 	Color swatch	Цветовой образец
 	Color theme is incomplete because checking the clipping paths takes too much work	Цветовая тема неполная: проверка обтравочных контуров требует слишком большого объёма вычислений
 	Color vision preview	Имитация цветового зрения
 	Colorizer	Окрашивание
 	Colorizer:	Окрашивание:
+	Colors Close at Hand	Цвета под рукой
 	Column (Top to Bottom)	Столбец (сверху вниз)
 	Column Type	Тип столбца
 	Combine shapes into one	Объедините фигуры в одну
@@ -439,7 +514,11 @@
 	Command type no longer paused: {command}	Тип команды больше не приостановлен: {command}
 	Command type paused: {command}	Тип команды приостановлен: {command}
 	Command-Click to Select Objects Behind	Command + щелчок выделяет объекты позади
+	Command-Drag Scales Both Handles in Proportion	Перетаскивание с Command пропорционально меняет оба маркера
+	Comments	Комментарии
+	Compact Tabs	Компактные вкладки
 	Compact Tools	Компактные инструменты
+	Compare	Сравнить
 	Compare Fonts	Сравнение шрифтов
 	Compare Fonts canceled	Сравнение шрифтов отменено
 	Compare Fonts ended because Presentation Mode started	Сравнение шрифтов завершено: начался режим презентации
@@ -448,14 +527,18 @@
 	Compare Fonts ended: its text, a font or its document changed	Сравнение шрифтов завершено: изменились его текст, шрифт или документ
 	Compare Fonts is unavailable in Presentation Mode	Сравнение шрифтов недоступно в режиме презентации
 	Compare Fonts shows your text in two to six fonts on the canvas. The Retype panel looks for the font in a picture, and lists similar fonts to download.	«Сравнение шрифтов» показывает ваш текст на холсте двумя-шестью шрифтами. Панель «Перенабор» ищет шрифт с картинки и предлагает похожие шрифты для загрузки.
+	Compare Fonts shows your text in two to six fonts on the canvas. The Retype panel looks for the font in a picture.	«Сравнение шрифтов» показывает ваш текст на холсте в нескольких шрифтах: от двух до шести. Панель «Перенабор» ищет шрифт по картинке.
 	Compare Fonts works on the document it was opened on	Сравнение шрифтов работает только с тем документом, в котором оно открыто
 	Compare Fonts. Setting the text in the selected fonts.	Сравнение шрифтов. Текст набирается выбранными шрифтами.
 	Compare Fonts…	Сравнение шрифтов…
 	Compare masters	Сравнить мастера
 	Compare with	Сравнить с
 	Comparing the loaded fonts…	Сравнение загруженных шрифтов…
+	Compatibility	Совместимость
 	Complexity	Сложность
+	Component sources	Источники компонентов
 	Components (Á=A+´@300:720)	Компоненты (Á=A+´@300:720)
+	Composed glyphs	Составные глифы
 	Composed glyphs use the first component's advance and metrics.	Составные глифы используют ширину и метрики первого компонента.
 	Composite Font	Составной шрифт
 	Composite Fonts can only change the document where it was opened.	«Составные шрифты» могут изменять только тот документ, в котором это окно было открыто.
@@ -468,6 +551,7 @@
 	Concept to Vector…	Концепт в вектор…
 	Condition	Условие
 	Condition identifier	Идентификатор условия
+	Conic gradients	Конические градиенты
 	Connect an AI App	Подключение приложения ИИ
 	Connect tangents	Соединить касательные
 	Connect to AmbientCG	Подключиться к AmbientCG
@@ -483,11 +567,14 @@
 	Context Widget	Контекстный виджет
 	Contextual alternates (ABA=C)	Контекстные альтернативы (ABA=C)
 	Contour Gradient	Контурный градиент
+	Contour gradients	Контурные градиенты
+	Contour start	Начало контура
 	Contrast:	Контраст:
 	Control Port	Порт управления
 	Convert Units	Преобразовать единицы
 	Convert the saved character sequence to artboard names	Преобразовать сохранённую последовательность символов в имена монтажных областей
 	Convert the saved character sequence to artboard names first.	Сначала преобразуйте сохранённую последовательность символов в имена монтажных областей.
+	Convert to Artboards Offset	Отступ при преобразовании в монтажные области
 	Convert to Artboards Offset:	Отступ при преобразовании в монтажные области:
 	Convert to CMY	Преобразовать в CMY
 	Convert to Symbol Set	Преобразовать в набор символов
@@ -497,6 +584,7 @@
 @msg	Copied the color as {text}	Цвет скопирован как {text}
 @msg	Copied the value	Значение скопировано
 	Copied {code}	Скопировано: {code}
+	Copies	Копии
 	Copies per Row:	Копий в ряду:
 	Copy Background Image When Saving	Копировать фоновое изображение при сохранении
 	Copy Color As	Копировать цвет как
@@ -514,9 +602,12 @@
 	Copy colors from other art	Скопируйте цвета с других объектов
 	Corner Join:	Соединение углов:
 	Corner Marks	Угловые метки
+	Corner Widget	Угловой виджет
 	Corner highlight	Подсветка угла
 	Corner options	Параметры углов
+	Correct the Unicode variation sequence mappings.	Исправьте сопоставления вариационных последовательностей Unicode.
 	Correct the kerning rules before editing individual pairs.	Исправьте правила кернинга, прежде чем изменять отдельные пары.
+	Correct the weight master rules to compare master contours.	Исправьте правила мастеров насыщенности, чтобы сравнить контуры мастеров.
 @msg	Could not check for recovered documents. Check the Data Recovery folder in Preferences.	Не удалось проверить наличие восстановленных документов. Проверьте папку «Восстановление данных» в настройках.
 	Could not verify linked artwork. Try Print again.	Не удалось проверить связанную графику. Попробуйте напечатать ещё раз.
 	Couldn't copy to the system clipboard: {error}	Не удалось скопировать в системный буфер обмена: {error}
@@ -546,23 +637,33 @@
 	Create Screen Print Marks	Создать метки для трафаретной печати
 	Create Screen Print Marks…	Создать метки для трафаретной печати…
 	Create an editable opacity gradient over the bitmap	Создать редактируемый градиент непрозрачности поверх растрового изображения
+	Create from All Selected	Создать из всех выделенных
+	Create in First Selected	Создать в первом выделенном
+	Create in Largest Object	Создать в самом большом объекте
 	Create this color group in the document that opened the dialog.	Создайте эту цветовую группу в документе, в котором было открыто диалоговое окно.
 	Crop Box	Рамка обрезки
 @msg	Cross-document placement is not available	Размещение между документами недоступно
 	Ctrl Locks the Rotation Line to an Axis	Ctrl закрепляет линию поворота по оси
 	Ctrl-Click to Select Objects Behind	Ctrl + щелчок выделяет объекты позади
+	Ctrl-Drag Scales Both Handles in Proportion	Перетаскивание с Ctrl пропорционально меняет оба маркера
+	Cubic endpoint	Конечная точка кубической кривой
 	Currency Tokens	Игровые жетоны
-@msg	Current Color needs a solid color in the active proxy	Для «Текущего цвета» нужен сплошной цвет в активном индикаторе
+	Current	Текущий
+@msg	Current Color needs a solid color in the active proxy	«Текущий цвет»: нужен сплошной цвет в активном индикаторе
 	Current Fill	Текущая заливка
 	Curvature Circle	Окружность кривизны
+	Curvature Comb	Гребень кривизны
 	Curvature Tool: Rubber Band	Инструмент «Кривизна»: «резиновая полоса»
 	Curve Normal Divisions	Деления нормалей кривой
 	Custom color	Пользовательский цвет
 	Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins.	Свои метрики глифа отменяют подгонку полей. Сбросьте метрики глифа, чтобы использовать подогнанные поля.
+	Custom metrics	Свои метрики
 	Custom size and units	Пользовательский размер и единицы
+cutting	Cut	Резка
 	Cut Contours	Контуры реза
 	Cut Layer	Слой реза
 	Cut Stroke Swatch	Образец обводки реза
+	Cut Width Profiles with Scissors (Shift+Alt)	Разрезать профили ширины инструментом «Ножницы» (Shift+Alt)
 	Cut a piece out of a parametric shape. Set Slice Start and Slice End in the panel, or drag the handles of the Parametric Shape tool. Reverse Slice keeps the other part.	Вырежьте часть параметрической фигуры. Задайте «Начало дольки» и «Конец дольки» на панели или перетащите маркеры инструмента «Параметрическая фигура». «Обратить дольку» оставляет другую часть.
 	Cut is not open	Окно резки не открыто
 @msg	Cut is not open	Окно резки не открыто
@@ -573,7 +674,7 @@
 	Cutter for This Machine	Плоттер для этой модели
 	Cutter:	Плоттер:
 	Cutting	Резка
-	Cut…	Вырезать…
+	Cut…	Резка…
 	Cyan Angle	Угол голубого
 	Cycle Sources	Источники по кругу
 	DWG Options	Параметры DWG
@@ -585,8 +686,10 @@
 	Dash 3:	Штрих 3:
 	Dash 4:	Штрих 4:
 	Dash 5:	Штрих 5:
+	Dash corner alignment	Выравнивание штрихов по углам
 	Dash offset	Смещение штриха
 	Dashed line	Штриховая линия
+	Dashed strokes	Штриховые обводки
 	Data Format:	Формат данных:
 file-filter	Data sources	Источники данных
 @msg	DataView must be called with new	DataView нужно вызывать с new
@@ -610,13 +713,18 @@ file-filter	Data sources	Источники данных
 	Delete the selected graphic from the document. Remove Graphic only takes it off an object.	Удалить выбранную графику из документа. «Удалить графику» только снимает её с объекта.
 	Density:	Плотность:
 	Deselect any selected blends before applying the options for new blends.	Снимите выделение с выделенных переходов, прежде чем применять параметры для новых переходов.
+	Designer	Дизайнер
+	Designer website	Сайт дизайнера
 	Designs	Дизайны
+	Destination	Назначение
 	Destination Folder	Папка назначения
 @msg	Dialog unavailable	Диалог недоступен
 	Dialogs	Диалоговые окна
 	Dialogue UI	Интерфейс диалогов
+	Diamond gradients	Ромбовидные градиенты
 	Digits:	Цифры:
 	Dim All Art	Приглушить всю графику
+	Dim Others in Isolation Mode	Приглушение остальных объектов в режиме изоляции
 	Dim others	Приглушить остальные
 	Dimension Type	Тип размера
 	DirectX Normal	Нормали DirectX
@@ -629,6 +737,7 @@ file-filter	Data sources	Источники данных
 	Distance from the media's top edge.	Расстояние от верхнего края материала.
 	Distance increment when pressing Up/Down arrows	Приращение расстояния при нажатии стрелок вверх и вниз
 	Distorted	С искажением
+	Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.	Затем «С искажением» применяет к копиям как к группе все видимые геометрические эффекты границы, назначенные на уровне объекта.
 	Dither Amount:	Степень дизеринга:
 	Do you want to reset profiles?	Сбросить профили?
 	Document Bar	Панель документа
@@ -636,6 +745,7 @@ file-filter	Data sources	Источники данных
 	Document Setup can only change the document where it was opened.	«Параметры документа» могут изменять только тот документ, в котором это окно было открыто.
 	Document Tabs	Вкладки документов
 	Document colors	Цвета документа
+	Document fonts	Шрифты документа
 @msg	DocumentPreset.{key} must be {kind}	DocumentPreset.{key} должен быть {kind}
 @msg	DocumentPreset.{k} is not available yet	DocumentPreset.{k} пока недоступно
 @msg	DocumentPreviewMode.PixelPreview is not available yet	DocumentPreviewMode.PixelPreview пока недоступно
@@ -643,6 +753,7 @@ file-filter	Data sources	Источники данных
 	Documents (VectorCraft, PDF, .ai, EPS): on, one locked object updated when the file changes; off, an editable copy of the art.	Документы (VectorCraft, PDF, .ai, EPS): если включено, один заблокированный объект, обновляемый при изменении файла; если выключено, редактируемая копия графики.
 	Don't Fill Open Paths	Не заливать незамкнутые контуры
 	Done Editing Artwork	Закончить правку рисунка
+	Dotted	Точечный
 	Double-Click Adds Anchor Points	Двойной щелчок добавляет опорные точки
 	Double-Click to Isolate	Изоляция двойным щелчком
 	Double-click the tool	Двойной щелчок по инструменту
@@ -657,20 +768,26 @@ file-filter	Data sources	Источники данных
 	Downloading is off. Install or Refresh List turns it on, for every Craft app.	Скачивание отключено. Кнопка «Установить» или «Обновить список» включает его для всех приложений Craft.
 	Downloading…	Скачивание…
 	Downsampling	Понижение разрешения
+	Drag Art Between Windows	Перетаскивание графики между окнами
 	Drag across the object to set the gradient's direction and length.	Проведите по объекту, чтобы задать направление и длину градиента.
 	Drag on the artboard to draw a rectangle.	Проведите по монтажной области, чтобы нарисовать прямоугольник.
 	Drag outside a corner	Перетаскивание за углом
+	Drag the Swatch Strip narrow to keep your swatches in one column. Libraries keep color themes for any document.	Сузьте панель «Полоса образцов», чтобы образцы расположились в один столбец. Библиотеки хранят цветовые темы для любого документа.
 	Drag to draw a freehand line.	Перетаскивайте, чтобы нарисовать линию от руки.
+	Drag to the right to select only the objects fully inside the box, or to the left to select every object it touches.	Перетащите вправо, чтобы выделить только объекты целиком внутри рамки, или влево, чтобы выделить все объекты, которых она касается.
 	Draw a curved path with the [Pen tool].	Нарисуйте изогнутый контур инструментом [«Перо»].
 	Draw a rectangle for the text to fill with the [Rectangle tool].	Нарисуйте прямоугольник для текста инструментом [«Прямоугольник»].
-	Draw a slice as an open path, without the straight edges to the center	Рисовать сектор незамкнутым контуром, без прямых сторон к центру
+	Draw a slice as an open path, without the straight edges to the center	Рисовать дольку незамкнутым контуром, без прямых сторон к центру
 	Draw and build	Рисуйте и создавайте
 	Draw and color a shape	Нарисуйте и раскрасьте фигуру
+	Draw as far out as you like. In New Document, set Canvas to Infinite under Advanced Options.	Рисуйте так далеко, как хотите. В окне «Новый документ» в разделе «Дополнительные параметры» задайте для параметра «Холст» значение «Бесконечный».
 	Draw glyphs for other point sizes. The font gets an optical size axis from the smallest to the largest size.	Нарисуйте глифы для других кеглей. Шрифт получит ось оптического размера от наименьшего до наибольшего кегля.
 	Draw one glyph with closed paths on each artboard.	Нарисуйте на каждой монтажной области по одному глифу замкнутыми контурами.
 	Draw one letter on each artboard. Name the artboards A, B, C and so on, and they appear here.	Нарисуйте по одной букве на каждой монтажной области. Назовите области A, B, C и так далее, и буквы появятся здесь.
+	Draw origin	Начало отрисовки
 	Draw paths with the Pen	Рисуйте контуры пером
 	Draw smooth curves	Рисуйте плавные кривые
+	Draw the Reflect Axis with One Drag	Проводить ось отражения одним перетаскиванием
 @msg	Draw the glyph before setting vertical metrics.	Нарисуйте глиф, прежде чем задавать вертикальные метрики.
 	Draw your first letter	Нарисуйте первую букву
 	Drawing	Рисование
@@ -690,10 +807,12 @@ file-filter	Data sources	Источники данных
 @msg	Duplicating a path inside a compound path is not available yet	Дублирование контура внутри составного контура пока недоступно
 @msg	EPS Options is no longer open	диалоговое окно «Параметры EPS» уже закрыто
 	Each Design Represents	Каждый дизайн представляет
-	Each export may take up to {minutes} minutes and do up to {times} times the work other exports may. With Background Export on (on the desktop) you can cancel it while it exports, otherwise the window waits until it finishes.	Каждый экспорт может занимать до {minutes} мин и выполнять до {times} раз больше работы, чем другие виды экспорта. Если включён «Фоновый экспорт» (в настольной версии), экспорт можно отменить во время выполнения, иначе окно ждёт его окончания.
+	Each export may take up to {minutes} minutes and do up to {times} times the work other exports may. With Background Export on (on the desktop) you can cancel it while it exports, otherwise the window waits until it finishes.	Каждый экспорт может занимать до {minutes} мин и выполнять до {times} раз больше работы, чем другие виды экспорта. Если включён фоновый экспорт (в настольной версии), экспорт можно отменить во время выполнения, иначе окно ждёт его окончания.
 	Each file has the size of the artboard the art is on, with the art in its place.	Каждый файл имеет размер монтажной области, на которой находится рисунок, и рисунок остаётся на своём месте.
 	Ease Arc Ends Toward the Chord	Плавно подводить концы дуги к хорде
+	East Asian typography	Восточноазиатская типографика
 	Edge Length:	Длина ребра:
+	Edges	Края
 	Edit Artwork	Редактировать рисунок
 	Edit Bookmark…	Изменить закладку…
 	Edit Effect…	Редактировать эффект…
@@ -708,6 +827,7 @@ file-filter	Data sources	Источники данных
 	Edit master	Изменить мастер
 	Edit selected paths	Редактировать выбранные контуры
 	Edit selected paths within	Редактировать выбранные контуры в пределах
+	Edit › Edit Colors › Recolor Artwork	Редактирование › Редактировать цвета › Перекрасить рисунок
 	Editable EPS	Редактируемый EPS
 	Editable EPS requires the whole document with one artboard	Для редактируемого EPS нужен весь документ с одной монтажной областью
 	Effect Settings…	Настройки эффекта…
@@ -717,10 +837,13 @@ file-filter	Data sources	Источники данных
 	Elliptical	Эллиптическая
 	Embed Color Profile	Внедрить цветовой профиль
 	Emission	Излучение
+	Empty outlines	Пустые контуры
 	Enable In-Menu Font Previews	Включить образцы шрифтов в меню
 	Enable Rubber Band For	Включить «резиновую полосу» для
 	End	Конец
 	Engine line after the script's code or #include lines, or in an included file	Строка engine после кода скрипта или строк #include либо во включаемом файле
+	English: Canadian	Английский: Канада
+	Enter Isolation Mode Isolates the Active Layer When Nothing Is Selected	«Войти в режим изоляции» изолирует активный слой, когда ничего не выделено
 	Enter Isolation Mode with nothing selected isolates the active layer, when the document has more than one layer and no isolation mode is active. When off, it asks for a selection instead.	Если ничего не выделено, «Войти в режим изоляции» изолирует активный слой, когда в документе больше одного слоя и режим изоляции не включён. Если параметр выключен, команда просит что-нибудь выделить.
 	Enter a minimum, a desired and a maximum space and a priority, or use the preset's spacing.	Введите минимальный, желаемый и максимальный интервалы и приоритет или используйте интервалы встроенного набора.
 	Enter a name	Введите имя
@@ -741,25 +864,30 @@ file-filter	Data sources	Источники данных
 	Error Log:	Журнал ошибок:
 	Escape Deselects	Esc снимает выделение
 	Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it.	Escape без клавиш-модификаторов снимает всё выделение, если эту клавишу не использует инструмент, перетаскивание, режим, повёрнутый вид или полноэкранный режим.
+	Estonian	Эстонский
 	Euclidean	Евклидова
 	Evenly Along the Path	Равномерно вдоль контура
 	Events	События
 	Every Other Column	Каждый второй столбец
 	Every Other Row	Каждая вторая строка
 	Every Style	Все начертания
+	Everyday	На каждый день
 	Exceptions	Исключения
-	Exit Retype Scan Mode	Выйти из режима сканирования «Перенабора»
+	Exit Retype Scan Mode	Выйти из режима сканирования перенабора
 	Expand Strokes	Разобрать обводки
+	Expand as Wireframes Traces Strokes as Single Lines	«Разобрать в каркасы» трассирует обводки как одиночные линии
 	Expand as Wireframes gives a stroked shape turned by Rotate as its own path, and one with Extrude & Bevel or Inflate as the solid inside its path. When off, and where that solid can't stand for the path (as with an open one), it gives both sides of the stroke. Revolve is the same either way.	«Разобрать в каркасы» превращает фигуру с обводкой, повёрнутую командой «Повернуть», в её собственный контур, а фигуру с выдавливанием и фаской или надуванием в тело внутри её контура. Если параметр выключен или такое тело не может заменить контур (например, незамкнутый), получаются обе стороны обводки. На «Вращение» параметр не влияет.
 	Expert Forms	Экспертные формы
 	Export 3D Object puts the 3D objects you select in the Asset Export panel, which writes glTF, USDZ, USDA and OBJ files. A file has the parts of your materials that its format supports.	Команда «Экспортировать 3D-объект» добавляет выделенные 3D-объекты на панель «Экспорт ресурсов», которая записывает файлы glTF, USDZ, USDA и OBJ. В файл попадают те свойства материалов, которые поддерживает его формат.
 	Export Asset…	Экспортировать ресурс…
 	Export Cut File	Экспортировать файл резки
+	Export Every Object at Once	Экспорт всех объектов сразу
 	Export Feature File…	Экспорт файла функций…
 	Export Material	Экспорт материала
 	Export Print and Cut PDFs	Экспорт PDF для печати и резки
 	Export Print and Cut PDFs…	Экспорт PDF для печати и резки…
 	Export Selection as Multiple Assets…	Экспортировать выделение как несколько ресурсов…
+	Export Selection: One Asset Per Object	Экспортировать выделение: отдельный ресурс для каждого объекта
 	Export Workspace…	Экспортировать рабочую среду…
 	Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.	В окне «Экспортировать для экранов» дополнительно появляются набор экспорта с кнопками сохранения и удаления, «Папки» вместо «Создать вложенные папки», вставка подстановок для имён файлов, начальный номер, пример имени файла и список наборов для строк форматов; если выключено, видны только стандартные элементы управления.
 	Export for Screens: Show Extended Options	Экспортировать для экранов: показать расширенные параметры
@@ -777,6 +905,7 @@ file-filter	Data sources	Источники данных
 	Extent H:	Размер В:
 	Extent W:	Размер Ш:
 	External References	Внешние ссылки
+	Extra Large	Очень большой
 	Eyedropper Options…	Параметры пипетки…
 	Eyedropper: click the art to sample the fill's color	Пипетка: щёлкните рисунок, чтобы взять цвет заливки
 	Eyedropper: click the art to sample the point's colour	Пипетка: щёлкните по графике, чтобы взять цвет точки
@@ -785,13 +914,17 @@ file-filter	Data sources	Источники данных
 	Family	Семейство
 	Family and characters	Семейство и символы
 	Family style	Начертание семейства
+	Features	Функции
 	Fidelity	Точность
 	File Explorer	Проводник
 	File Explorer and file dialogs show VectorCraft files and templates with the icon of the app that opens them, so they don't look like exported images; off, they show a picture of the artwork.	Проводник и окна выбора файлов показывают файлы и шаблоны VectorCraft со значком приложения, которое их открывает, чтобы они не выглядели как экспортированные изображения; если параметр выключен, показывается миниатюра рисунка.
 	File Info can only change the document it was opened for.	«Сведения о файле» могут изменять только тот документ, для которого они были открыты.
 	File Name and Date	Имя файла и дата
 @msg	File exceeds scoped read limit	Файл превышает разрешённый предел чтения
+	File or Device	Файл или устройство
 	File or Device:	Файл или устройство:
+	File › Cut	Файл › Резка
+	File › Export Selection as Multiple Assets makes an asset of each object you select, ready to export in one go.	Команда «Файл › Экспортировать выделение как несколько ресурсов» создаёт ресурс из каждого выделенного объекта, и все они сразу готовы к экспорту.
 	File › Reopen Closed Document › Last Closed brings back a document with its undo steps and unsaved changes. Bookmark a state in the History panel to go back to it later.	«Файл» › «Открыть закрытый документ» › «Последний закрытый» возвращает документ с историей действий и несохранёнными изменениями. Поставьте закладку на состоянии в панели «История», чтобы вернуться к нему позже.
 @msg	File.length: the length must be a finite number, 0 or more	File.length: длина должна быть конечным числом, не меньше 0
 @msg	File: the host gave no path	File: хост не передал путь
@@ -801,20 +934,23 @@ file-filter	Data sources	Источники данных
 	Fill and stroke	Заливка и обводка
 	Fill new brush strokes	Заливать новые мазки кисти
 	Fill or Stroke	Заливка или обводка
+	Fill rules	Правила заливки
 	Fill the Artboard	Заполнить монтажную область
 	Fill to Stroke as Rings	Кольца от заливки к обводке
 	Fill: click to edit the gradient, Shift-click for the color mixer	Заливка: щёлкните, чтобы изменить градиент, Shift+щелчок открывает смеситель цветов
 	Filled	Заполненный
 	Filter glyph artboards	Фильтр монтажных областей глифов
 	Find & Replace Art	Найти и заменить графику
+	Find Any Setting	Найдите любую настройку
 	Find a glyph by character or code point	Найти глиф по символу или кодовой позиции
 	Find characters	Поиск символов
 	Find match highlight	Подсветка найденного
+	Find the Right Font	Подберите нужный шрифт
 	Find whole words only	Искать только слова целиком
 @msg	Finding matching fonts	Поиск подходящих шрифтов
-	Finding printers. PDF File and Done are available.	Поиск принтеров. Доступны «PDF-файл» и «Готово».
+	Finding printers. PDF File and Done are available.	Поиск принтеров. Доступны «Файл PDF» и «Готово».
 	Findings	Замечания
-	Finish the active edit before applying Bullets and Numbering.	Завершите текущее изменение, прежде чем применять «Маркеры и нумерацию».
+	Finish the active edit before applying Bullets and Numbering.	Завершите текущее изменение, прежде чем применять команду «Маркеры и нумерация».
 	Finish the active edit before applying Recolor Artwork.	Завершите текущее изменение, прежде чем применять «Перекрасить рисунок».
 @msg	Finish the active edit before applying Recolor Artwork.	Завершите текущее изменение, прежде чем применять «Перекрасить рисунок».
 	Finish the active edit before applying Split Into Grid.	Завершите текущее изменение, прежде чем применять «Разделить на сетку».
@@ -828,7 +964,10 @@ file-filter	Data sources	Источники данных
 	Finish the current edit before drawing the flare	Завершите текущее изменение, прежде чем рисовать блик
 @msg	Finish the current tool edit before working with the font.	Завершите текущее изменение инструментом, прежде чем работать со шрифтом.
 	Finish typing the text before you compare fonts	Закончите ввод текста, прежде чем сравнивать шрифты
+	First baseline	Первая базовая линия
+	First character	Первый символ
 	First class	Первый класс
+	First cubic control	Первая контрольная точка кубической кривой
 	Fit Text to Path	Разместить текст по контуру
 	Fit margins to visible outlines	Подгонять поля по видимым контурам
 	Fit the glyph artboards	Подогнать под монтажные области глифов
@@ -865,7 +1004,7 @@ file-filter	Data sources	Источники данных
 file-filter	Font Collection	Коллекция шрифтов
 	Font Library	Библиотека шрифтов
 	Font Names Containing:	Названия шрифтов содержат:
-	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	Кегль и смещение базовой линии в элементах управления «Символ» используют эту единицу, когда рабочая среда следует настройкам. Числа без единиц считаются заданными в отображаемой единице, если только для пик не включено «Числа без единиц считать пунктами».
+	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	Кегль и смещение базовой линии в элементах управления «Символ» используют эту единицу, когда рабочая среда следует настройкам. Числа без единиц считаются заданными в отображаемой единице, если только для пик не включено «Числа без единиц — это пункты».
 	Font Sources	Источники шрифтов
 	Font Sources…	Источники шрифтов…
 	Font Style	Начертание
@@ -879,25 +1018,35 @@ file-filter	Font Collection	Коллекция шрифтов
 file-filter	Font files	Файлы шрифтов
 	Font files kept in this browser: {count}	Файлов шрифтов в этом браузере: {count}
 	Font files you add are kept in this browser and are not sent anywhere.	Добавленные вами файлы шрифтов хранятся в этом браузере и никуда не отправляются.
+	Font height reference	Опорная высота шрифта
 	Font information updated.	Информация о шрифте обновлена.
 	Font metadata	Метаданные шрифта
 	Font metrics	Метрики шрифта
 	Font of {glyph}	Шрифт для {glyph}
 	Font preview	Просмотр шрифта
 	Font settings	Настройки шрифта
+	Font size	Размер шрифта
 	Font {n}	Шрифт {n}
 	Font {n} Style	Начертание шрифта {n}
 	Fonts can't be downloaded here: there is no font store folder for this user	Здесь нельзя загружать шрифты: у этого пользователя нет папки для хранения шрифтов
 @msg	Fonts can't be downloaded here: there is no font store folder for this user	Здесь нельзя загружать шрифты: у этого пользователя нет папки для хранения шрифтов
+	Fonts not kept for the next visit: {count}. {name}: {e}	Не сохранено шрифтов до следующего посещения: {count}. {name}: {e}
+	Fonts removed from this browser.	Шрифты удалены из этого браузера.
 	For Fractions	Для дробной части
 	Force (g):	Усилие (г):
 	Force Snap to Grid	Принудительная привязка к сетке
 	Force:	Усилие:
 	Format Color	Формат цвета
 	Fractions (1/2=½)	Дроби (1/2=½)
+	Free Fonts in the App	Бесплатные шрифты в приложении
+	FreeHand Files	Файлы FreeHand
+	Freeform gradients	Произвольные градиенты
+	French: Canadian	Французский: Канада
 	Frequency:	Частота:
 	From Center	Из центра
+	Full	Полная
 	Full Stop	Точка
+	Full name	Полное имя
 	Function Key	Функциональная клавиша
 	Gap 1:	Зазор 1:
 	Gap 2:	Зазор 2:
@@ -907,6 +1056,8 @@ file-filter	Font files	Файлы шрифтов
 	Gap Length	Длина зазора
 	Gap Options can only be applied in the document this dialog was opened for.	«Параметры зазоров» можно применить только в документе, для которого открыто это окно.
 	Gap Preview Color	Цвет просмотра зазоров
+	Gap before	Зазор перед глифом
+	Generate	Сгенерировать
 	Generate Art	Сгенерировать рисунок
 	Generate Concept to Vector Styles	Сгенерировать стили «Концепт в вектор»
 @msg	Generate the spacing proof before saving it.	Создайте пробу интервалов, прежде чем сохранять её.
@@ -916,13 +1067,16 @@ file-filter	Font files	Файлы шрифтов
 	Geometry Preset	Набор геометрии
 	Geometry Style	Стиль геометрии
 	Geometry:	Геометрия:
+	Get Your Work Back	Верните свою работу
 	Getting the list of languages…	Получение списка языков…
+	Give a document a window of its own with Window › Arrange › Float in Window, and drag art from one window to another.	Откройте для документа отдельное окно командой «Окно › Монтаж › Плавать в окне» и перетаскивайте графику из одного окна в другое.
 	Global Rulers	Глобальные линейки
 	Glowing Edges…	Светящиеся края…
 	Glowing Edges	Светящиеся края
 	Edge Width	Ширина края
 	Edge Brightness	Яркость края
 	Glyph	Глиф
+	Glyph ID	ID глифа
 	Glyph Scaling	Масштабирование глифов
 	Glyph artboards	Монтажные области глифов
 	Glyph artboards renamed	Монтажные области глифов переименованы
@@ -933,13 +1087,20 @@ file-filter	Font files	Файлы шрифтов
 	Glyphs with outline issues	Глифы с проблемами контуров
 	Glyphs without a character	Глифы без символа
 	Go to glyph artboard	Перейти к монтажной области глифа
+	Gradient Annotator	Аннотатор градиента
 	Gradient Fill	Градиентная заливка
 	Gradient Mask	Градиентная маска
 	Gradient added to the Swatches	Градиент добавлен в образцы
+	Gradient interpolation	Интерполяция градиента
+	Gradient midpoints	Средние точки градиентов
 	Gradient preview	Просмотр градиента
+	Gradient shapes	Формы градиентов
+	Gradient spread	Разворот градиента
 	Gradient stop	Точка перехода градиента
+	Gradients from Your Swatches	Градиенты из ваших образцов
+	Gradients on strokes	Градиенты на обводках
 	Graph Data belongs to the document that opened this sheet.	«Данные диаграммы» относятся к документу, в котором открыта эта таблица.
-@msg	Graphic Style Options needs one selected style	«Параметрам графического стиля» нужен один выделенный стиль
+@msg	Graphic Style Options needs one selected style	Для окна «Параметры графического стиля» нужен один выделенный стиль
 	Graphic Styles Override Character Color	Графические стили заменяют цвет символов
 	Graphic handles	Маркеры графики
 	Grid Color	Цвет сетки
@@ -963,16 +1124,25 @@ file-filter	Font files	Файлы шрифтов
 	Hammersley	Хаммерсли
 	Handle Style	Стиль маркеров
 	Harmony wheel	Круг гармонии
+	Has no effect while Allow Snapping is off.	Не действует, пока «Разрешить привязку» выключено.
+	Has no effect while Constrain Angle is not 0.	Не действует, пока значение «Ограничить угол» не равно 0.
+	Has no effect while Pixel Preview is off.	Не действует, пока «Просмотр пикселей» выключен.
+	Has no effect while Smart Guides is off.	Не действует, пока «Умные направляющие» выключены.
+	Has no effect while Snap to Grid is off.	Не действует, пока «Привязать к сетке» выключено.
 	Hazard Signs	Знаки опасности
 	Head	Наконечник
+	Hebrew	Иврит
 	Height Strength	Интенсивность высоты
 	Help Bar hidden. You can show it again from the Window menu.	Панель подсказок скрыта. Её можно снова показать из меню «Окно».
+	Hex	Шестнадцатеричный код
 	Hex Color	Шестнадцатеричный код цвета
 	Hex Grid:	Гексагональная сетка:
 	Hex color	Шестнадцатеричный код цвета
 	Hex with Alpha	Шестнадцатеричный код с альфа-каналом
+	Hidden Characters	Скрытые символы
 	Hidden Layers	Скрытые слои
 	Hidden characters	Скрытые символы
+	Hide Anchor Points with the Selection and Shape Tools	Скрывать опорные точки при работе инструментами выделения и фигур
 	Hide Contour Gradient Type	Скрыть тип контурного градиента
 	Hide Corner Widget for Angles Greater Than	Скрывать виджет углов при углах больше
 	Hide Curvature Comb	Скрыть гребень кривизны
@@ -984,15 +1154,19 @@ file-filter	Font files	Файлы шрифтов
 	Hide Help Bar	Скрыть панель подсказок
 	Hide Indic Options	Скрыть параметры индийских языков
 	Hide Missing Links	Скрыть отсутствующие связи
+	Hide Object Centers	Скрыть центры объектов
 	Hide Outside Edge Align Buttons	Скрыть кнопки выравнивания по внешнему краю
 	Hide Plate	Скрыть пластину
 	Hide Push Together Buttons	Скрыть кнопки «Сдвинуть вплотную»
+	Hide Snap Options in the Properties Panel	Скрывать «Параметры привязки» на панели «Свойства»
+	Hide Snapping Controls in the Status Bar	Скрывать элементы привязки в строке состояния
 	Hide Status Bar	Скрыть строку состояния
 	Hide Stroke	Скрыть обводку
 	Hide thumbnails	Скрыть миниатюры
 	High Quality	Высокое качество
 	High uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls. System uses High while the system's own settings ask for more contrast.	«Высокая» повышает контраст текста интерфейса, индикаторов фокуса клавиатуры и контуров выбранных элементов управления. «Система» использует высокую контрастность, когда её требуют настройки самой системы.
 	Highlight Anchors on Mouse Over	Подсвечивать опорные точки при наведении
+	Highlight Nearest Scissors Cut Point	Подсвечивать ближайшую точку разреза для инструмента «Ножницы»
 	Highlight Similar Objects	Подсвечивать похожие объекты
 @msg	Highlight cleared.	Подсветка снята.
 	Highlights and Labels	Подсветка и метки
@@ -1009,26 +1183,38 @@ file-filter	Font files	Файлы шрифтов
 	Horizontal Gap	Горизонтальный зазор
 	Horizontal Offset	Смещение по горизонтали
 	Horizontal Push Together	Сдвинуть вплотную по горизонтали
+	Horizontal scale	Масштаб по горизонтали
 	How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.	Насколько команда «Преобразовать в монтажные области» отодвигает каждый край новой монтажной области наружу от границ объекта; отрицательное значение сдвигает края внутрь.
 	How many minutes pass between automatic saves while Save Changes to File Automatically is on.	Сколько минут проходит между автоматическими сохранениями, когда включено автоматическое сохранение изменений в файл.
 	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	Сколько рабочих потоков рисуют графику; при включённом параметре «Автоматические потоки рендеринга» берётся значение VECTORCRAFT_RENDER_THREADS, если оно задано, иначе по одному на каждый поток процессора, доступный VectorCraft, но не более 64 (ни одного, если доступен только один), а при 0 ни одного. Веб-версия всегда обходится без них.
 	Hue Jitter	Разброс тона
 	Hundreds of icons are redrawn, and the tools have new cursors. Many more menu commands show an icon on your own toolbars. Tool Icon Size makes the tools larger.	Перерисованы сотни значков, у инструментов новые курсоры. Гораздо больше команд меню показывают значок на ваших панелях инструментов. Параметр «Размер значков инструментов» увеличивает инструменты.
+	Hungarian	Венгерский
 	Hybrid	Гибридный
 file-filter	ICC Profiles	Профили ICC
+	Icelandic	Исландский
 	Ideograph	Иероглиф
 	Ignore Fill Areas	Игнорировать области заливки
 	Image File Names:	Имена файлов изображений:
 	Image Resolution	Разрешение изображений
+	Image clipping	Обрезка изображений
+	Image color masks	Цветовые маски изображений
+	Image colorization	Тонирование изображений
+	Image distortion	Искажение изображений
 	Image files	Файлы изображений
+	Image formats	Форматы изображений
+	Image pixels	Пиксели изображений
 	Image resolution is below the minimum	Разрешение изображения ниже минимального
 	Images Folder:	Папка изображений:
 	Impact Bursts	Вспышки удара
+	Import	Импортировать
 	Import Feature File…	Импорт файла функций…
 	Import Fonts	Импорт шрифтов
+	Import Fonts…	Импорт шрифтов…
 	Import Material	Импорт материала
 	Import PDF Text As	Импортировать текст PDF как
 	Import Workspace…	Импортировать рабочую среду…
+	Import at most 64 fonts at once.	Импортируйте не более 64 шрифтов за раз.
 	Import from	Импорт из
 @msg	Imported workspace {name}	Импортирована рабочая среда {name}
 	In isolation mode, points and moved art snap only to art inside the isolated group; ruler guides and the grid still snap.	В режиме изоляции точки и перемещаемые объекты привязываются только к объектам внутри изолированной группы; привязка к направляющим линеек и сетке сохраняется.
@@ -1051,9 +1237,11 @@ file-filter	ICC Profiles	Профили ICC
 	Indent right margin	Отступ справа
 	Indent:	Отступ:
 	Infinite	Бесконечный
+	Infinite Canvas	Бесконечный холст
 	Ink Coverage	Покрытие краской
 	Ink:	Краска:
 	Inline Styles	Встроенные стили
+	Inline artwork	Графика внутри текста
 	Inner Radius	Внутренний радиус
 	Inner Turns:	Внутренние витки:
 	Insert Concept to Vector Styles	Вставить стили «Концепт в вектор»
@@ -1065,6 +1253,7 @@ file-filter	ICC Profiles	Профили ICC
 	Install Plug-in from Archive	Установить модуль из архива
 	Install the font for this app and the other apps that share its fonts.	Установить шрифт для этого приложения и других приложений, использующих общие с ним шрифты.
 	Installed, up to date	Установлен, актуален
+	Installing {font}…	Установка {font}…
 	Installing… {percent}%	Установка… {percent}%
 	Instance name	Имя начертания
 	Instance size (pt)	Кегль начертания (pt)
@@ -1078,21 +1267,28 @@ file-filter	ICC Profiles	Профили ICC
 	Invalid gradient draft	Недопустимый черновик градиента
 	Invalid output path.	Недопустимый путь вывода.
 @msg	InvalidPerspectiveGridType has no presets	у InvalidPerspectiveGridType нет наборов
+	Invert Colors Under Selected Text	Инвертировать цвета под выделенным текстом
 	Invert While Held	Инвертировать при удержании
 	Inward	Внутрь
+	Isolated blending	Изолированное наложение
 	Isolation mode	Режим изоляции
 	Isolation path	Путь изоляции
 	Issues	Проблемы
 	It has no fonts	В ней нет шрифтов
 	Italic angle in degrees	Угол курсива в градусах
 	Items that open a dialog, and File and Help menu items, are not listed.	Пункты, открывающие диалоговое окно, и пункты меню «Файл» и «Справка» в списке не показаны.
+	JPEG XL Images	Изображения JPEG XL
+	JSON configuration copied.	Конфигурация JSON скопирована.
 	Japanese Text	Японский текст
-@msg	JavaScript Files has no field `{field}`	В «Файлах JavaScript» нет поля `{field}`
+@msg	JavaScript Files has no field `{field}`	«Файлы JavaScript»: нет поля `{field}`
 	Job name	Имя задания
 	Join to Open Path Ends	Присоединять к концам открытых контуров
 	Justify Text Vertically	Выключка текста по вертикали
+	Kashmiri: Arabic	Кашмири: арабское письмо
+	Kashmiri: Devanagari	Кашмири: деванагари
 	Katakana	Катакана
 	Keep Bounding Box Square to the Page	Держать ограничительную рамку параллельно странице
+	Keep Dimension Tool Options with Each Document	Хранить параметры инструмента «Размер» отдельно в каждом документе
 	Keep Ellipses with Other Anchor Counts Live	Динамические эллипсы с другим числом точек
 	Keep Ends of Selected Segments	Сохранять концы выделенных сегментов
 	Keep Handle Angles When Reshaping Segments	Сохранять углы маркеров при изменении формы сегментов
@@ -1100,15 +1296,20 @@ file-filter	ICC Profiles	Профили ICC
 	Keep Stroke	Сохранить обводку
 	Keep installed font up to date	Обновлять установленный шрифт
 	Keep pairs set by hand	Сохранить пары, заданные вручную
+	Keep the buttons for what you have selected in a panel of their own.	Держите кнопки для выделенных объектов на отдельной панели.
 	Keep this font	Оставить этот шрифт
+	Kept fonts not loaded: {count}. {name}: {e}	Не загружено сохранённых шрифтов: {count}. {name}: {e}
 	Kerning (AV -60, To -30)	Кернинг (AV -60, To -30)
 	Kerning adjustment in font units	Поправка кернинга в единицах шрифта
 	Kerning classes	Классы кернинга
 	Kerning pair	Кернинговая пара
+	Kerning pairs: {count}.	Кернинговых пар: {count}.
 	Key Color	Ключевой цвет
 	Key Object	Ключевой объект
 @msg	Keyboard Shortcuts closed before the set was read	окно «Сочетания клавиш» закрылось раньше, чем набор был прочитан
 @msg	Keyboard Shortcuts is open: change the shortcuts there	окно «Сочетания клавиш» открыто: измените сочетания там
+	Knockout groups	Группы с вырезанием
+	Lab colors	Цвета Lab
 	Label Each Font	Подписывать каждый шрифт
 	Label:	Подпись:
 	Language Packs	Языковые пакеты
@@ -1118,19 +1319,23 @@ file-filter	ICC Profiles	Профили ICC
 	Language packs can't be installed in the browser yet: only English is spell-checked here.	Языковые пакеты пока нельзя установить в браузере: здесь проверяется орфография только английского.
 	Language tag (for example fr-FR)	Тег языка (например, fr-FR)
 	Language unavailable	Язык недоступен
+	Lao	Лаосский
 	Large PSD, EPS and CDR files need less memory to open, because the app reads them from disk in parts. When the progress window shows, Continue in Background lets you keep working.	Для открытия больших файлов PSD, EPS и CDR нужно меньше памяти, так как приложение читает их с диска по частям. Когда появится окно хода выполнения, нажмите «Продолжить в фоне», чтобы работать дальше.
 	Last Closed	Последний закрытый
 	Last Document State	Последнее состояние документа
 	Last Filter…	Последний фильтр…
 	Latin Digit	Латинская цифра
 	Latin Letter	Латинская буква
+	Latvian	Латышский
 	Lay your artwork on a mug, a shirt or a poster in a photo. Drag the corners to fit the surface, and bend it in the Mockup panel. You can still edit the artwork.	Наложите рисунок на кружку, футболку или плакат на фотографии. Перетащите углы, чтобы подогнать его к поверхности, и изогните его на панели «Мокап». Рисунок остаётся редактируемым.
 	Layer Comp	Композиция слоёв
 	Layer Options can only change the document it was opened for.	«Параметры слоя» могут изменять только тот документ, для которого они были открыты.
+	Layer moved to position	Слой перемещён на позицию
 	Layer:	Слой:
 	Layers for	Слои для
+	Layout	Размещение
 	Leading Zeros	Ведущие нули
-	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	Интерлиньяж в элементах управления «Символ» показывается в этой единице. Числа без единиц считаются заданными в ней, если только для пик не включено «Числа без единиц считать пунктами».
+	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	Интерлиньяж в элементах управления «Символ» показывается в этой единице. Числа без единиц считаются заданными в ней, если только для пик не включено «Числа без единиц — это пункты».
 	Leave As Set	Оставить как задано
 	Left Center	По центру слева
 	Left bearing	Левый полуапрош
@@ -1139,10 +1344,15 @@ file-filter	ICC Profiles	Профили ICC
 	Legacy Vector Clipboard (No Transparency)	Устаревший векторный буфер обмена (без прозрачности)
 	Lens	Линза
 	Let AI agents use this window	Разрешить ИИ-агентам использовать это окно
+	Let Agents Use Files Outside Their Folders	Разрешить агентам использовать файлы вне их папок
+	Let agents use files outside their folders	Разрешить агентам использовать файлы вне их папок
+	Let agents use files outside their folders?	Разрешить агентам использовать файлы вне их папок?
 	Letter Spacing	Межбуквенный интервал
+	Letter {letter}	Буква {letter}
+	Letter {letter}, not drawn	Буква {letter}, не нарисована
 	Letters	Буквы
 	Letters A, B and C	Буквы A, B и C
-	Level Guides	Направляющие уровня
+	Level Guides	Направляющие выравнивания
 	Level Guides While Rotating	Направляющие выравнивания при повороте
 	Level Guides While Rotating, a part of View › Smart Guides, shows when an edge is level or upright. Art you drag snaps to where it touches a curve, or two at once. Points also snap to the middle of a segment.	«Направляющие выравнивания при повороте» в меню «Просмотр» › «Умные направляющие» показывают, когда край горизонтален или вертикален. Перетаскиваемый объект привязывается к месту касания кривой или сразу двух. Точки привязываются и к середине сегмента.
 file-filter	Libraries	Библиотеки
@@ -1160,6 +1370,7 @@ file-filter	Libraries	Библиотеки
 	Line Start	Начало строки
 	Line Type	Тип линии
 	Line Weight	Толщина линии
+	Line endpoint	Конечная точка отрезка
 	Line gap	Межстрочный зазор
 	Line height in font units	Высота строки в единицах шрифта
 	Linked artwork changed. Review the updated preview before printing.	Связанная графика изменилась. Проверьте обновлённый просмотр перед печатью.
@@ -1168,17 +1379,25 @@ file-filter	Libraries	Библиотеки
 	Linked files	Связанные файлы
 	Linked glyph metrics	Связанные метрики глифов
 @msg	Linked image is missing	Связанное изображение отсутствует
+	Linked images	Связанные изображения
 	Linked values update when you set a link or select Update linked metrics.	Связанные значения обновляются, когда вы задаёте связь или выбираете «Обновить связанные метрики».
 	List Quick Actions	Перечислить быстрые действия
 	List Script File Permissions	Список разрешений файлов для сценариев
 	List Script Palettes	Список палитр сценариев
+	Lists	Списки
+	Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick. The choice ends when you select something else, pick the General unit, change the General unit, or turn this off. The document's units do not change.	Показывает список единиц в контекстном меню полей W и H вместо команд редактирования текста. Оба поля отображаются в выбранной единице. Выбор действует, пока вы не выделите другой объект, не выберете или не измените общую единицу или не выключите этот параметр. Единицы документа не меняются.
+	Lithuanian	Литовский
 	Live Corners	Динамические углы
 	Live Corners not picked	Невыбранные виджеты углов
+	Live Paint Gaps	Зазоры быстрой заливки
 @msg	Live Paint art can't be restacked here: use the Layers panel	объекты быстрой заливки нельзя переупорядочить здесь: используйте панель «Слои»
 @msg	Live Paint: the paths have too many segments or pieces to show every gap	Быстрая заливка: в контурах слишком много сегментов или частей, чтобы показать все зазоры
 @msg	Live Paint: {e} to paint	Быстрая заливка: {e} для заливки
+	Live objects	Динамические объекты
+	Livelier Brushes	Более живые кисти
 	Load CAD Drawing into Clipboard	Загрузить чертёж CAD в буфер обмена
 	Load Color Table	Загрузить таблицу цветов
+	Load Fonts From the Document's Fonts Folder	Загружать шрифты из папки Fonts рядом с документом
 	Load Proof Setup…	Загрузить настройки цветопробы…
 	Load a texture image before applying the effect.	Загрузите изображение текстуры, прежде чем применять эффект.
 	Loading color profiles requires a desktop file picker.	Для загрузки цветовых профилей нужно окно выбора файлов настольной версии.
@@ -1193,6 +1412,7 @@ file-filter	Libraries	Библиотеки
 	Locked groups stay grouped	Заблокированные группы не разгруппировываются
 	Locked items stay in the list	Заблокированные элементы остаются в списке
 	Log Errors to File	Записывать ошибки в файл
+	Look Inside ZIP Archives	Искать внутри архивов ZIP
 	Looking for similar fonts to download…	Поиск похожих шрифтов для скачивания…
 	Loot Chests	Сундуки с добычей
 	Low Quality	Низкое качество
@@ -1200,6 +1420,7 @@ file-filter	Libraries	Библиотеки
 	Machine:	Модель:
 	Magenta Angle	Угол пурпурного
 	Maintain aspect ratio	Сохранять пропорции
+	Maithili	Майтхили
 	Make Gradient	Создать градиент
 	Make Mockup	Создать мокап
 	Make Numbers Sequence	Создать числовую последовательность
@@ -1213,6 +1434,8 @@ file-filter	Libraries	Библиотеки
 	Make…	Создать…
 	Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.	При создании любого повтора, кроме типа «Повтор», через «Объект» › «Повторить» для него открываются «Параметры повтора». «Отмена» в этом окне отменяет и создание, пока оно остаётся последним изменением. Если параметр выключен, повтор создаётся с параметрами по умолчанию.
 	Making the Concept to Vector styles	Создание стилей «Концепт в вектор»
+	Manufacturer	Производитель
+	Manufacturer website	Сайт производителя
 @msg	Map Art maps symbols onto Extrude & Bevel (Classic) and Revolve (Classic)	Наложение графики наносит символы на «Выдавливание и фаска (классическое)» и «Вращение (классическое)»
 	Map Art surface	Поверхность наложения графики
 	Map each source and replacement to an artboard. Separate rules with commas.	Сопоставьте каждый исходный и заменяющий глиф монтажной области. Разделяйте правила запятыми.
@@ -1224,7 +1447,9 @@ file-filter	Libraries	Библиотеки
 	Mark Size Reference	Отметить как эталон размера
 	Mark anchors (choose top or bottom)	Якоря знаков (выберите top или bottom)
 	Marked Missing Links	Отмеченные отсутствующие связи
+	Marks the nearest point that a click could cut, even while the pointer is not on it.	Отмечает ближайшую точку, которую можно разрезать щелчком, даже если указатель находится не на ней.
 	Marquee picked	Выбрано рамкой
+	Master	Мастер
 	Master Compatibility	Совместимость мастеров
 	Master outline comparison	Сравнение контуров мастеров
 	Master rules at this weight and size (A=B)	Правила мастера для этой насыщенности и кегля (A=B)
@@ -1256,6 +1481,7 @@ file-filter	Libraries	Библиотеки
 	Max:	Макс.:
 	Maximum Bridge Spacing	Макс. расстояние между перемычками
 	Maximum Scale	Максимальный масштаб
+	Maximum Scale:	Максимальный масштаб:
 	Maximum Smoothing	Максимальное сглаживание
 	Maximum Tile Size:	Макс. размер плитки:
 	Measure Gaps Between	Измерять зазоры между
@@ -1271,21 +1497,33 @@ file-filter	Libraries	Библиотеки
 	Menu Items	Пункты меню
 	Menu toggles such as Show Rulers keep a fixed label and show a checkmark when enabled.	Переключатели меню, например «Показать линейки», сохраняют постоянное название, а когда включены, отмечаются галочкой.
 	Menus	Меню
+	Merged cells	Объединённые ячейки
 	Merging	Слияние
+	Metadata	Метаданные
 	Metallic	Металличность
 	Middle Dot	Средняя точка
 	Middle Eastern & South Asian Balanced Composer	Сбалансированный компоновщик (Ближний Восток и Южная Азия)
+	Middle Eastern typography	Ближневосточная типографика
 	Midpoints:	Средние точки:
 	Min:	Мин.:
 	Minimum Dot	Минимальная точка
 	Minimum PPI:	Минимум PPI:
 	Minimum Scale	Минимальный масштаб
+	Minimum Scale:	Минимальный масштаб:
 	Minimum Separation	Минимальное расстояние
 	Minimum Separation:	Мин. расстояние:
 	Minimum Smoothing	Минимальное сглаживание
 	Minimum Tile Size:	Мин. размер плитки:
 	Mirror Horizontally	Отразить по горизонтали
 	Mirror Vertically	Отразить по вертикали
+	Mirror every other grid column left to right	Отразить каждый второй столбец сетки слева направо
+	Mirror every other grid column left to right, tilted with the grid	Отразить каждый второй столбец сетки слева направо, с наклоном вместе с сеткой
+	Mirror every other grid column top to bottom	Отразить каждый второй столбец сетки сверху вниз
+	Mirror every other grid column top to bottom, tilted with the grid	Отразить каждый второй столбец сетки сверху вниз, с наклоном вместе с сеткой
+	Mirror every other grid row left to right	Отразить каждую вторую строку сетки слева направо
+	Mirror every other grid row left to right, tilted with the grid	Отразить каждую вторую строку сетки слева направо, с наклоном вместе с сеткой
+	Mirror every other grid row top to bottom	Отразить каждую вторую строку сетки сверху вниз
+	Mirror every other grid row top to bottom, tilted with the grid	Отразить каждую вторую строку сетки сверху вниз, с наклоном вместе с сеткой
 	Mirror…	Зеркало…
 @msg	Missing feature file settings.	Отсутствуют параметры файла функций.
 @msg	Missing feature file text.	Отсутствует текст файла функций.
@@ -1326,6 +1564,8 @@ file-filter	Libraries	Библиотеки
 	Move {glyph} layer {number} down	Опустить слой {number} глифа {glyph}
 	Move {glyph} layer {number} up	Поднять слой {number} глифа {glyph}
 	Moves selected artwork or anchors to the next gridline with a plain arrow key when Snap to Grid is on. Pixel-aligned artwork passes a gridline too near for it to reach.	При включённой привязке к сетке клавиша со стрелкой без модификаторов сдвигает выделенные объекты или опорные точки к следующей линии сетки. Объекты, выровненные по пикселям, пропускают линию сетки, если она слишком близко.
+	Multiple fills	Несколько заливок
+	Multiple strokes	Несколько обводок
 	Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph.	Назовите альтернативную монтажную область glyph:A.alt. Для исходного глифа оставьте целевое имя пустым.
 	Name the artboards A, B or U+0043, or enter the characters in order.	Назовите монтажные области A, B или U+0043 либо введите символы по порядку.
 	Name the fonts to download	Укажите шрифты для загрузки
@@ -1338,8 +1578,12 @@ file-filter	Libraries	Библиотеки
 	Names no file	Файл не указан
 	Needs attention	Требует внимания
 	Nest Repeat	Вложить повтор
+	Network	Сеть
 	New Color	Новый цвет
+	New Document	Новый документ
 	New Document lists a Clipboard preset the size of the art you copied, opens on it, and marks the presets smaller than that art.	В окне «Новый документ» появляется набор «Буфер обмена» размером со скопированный рисунок; окно открывается на нём и помечает наборы, которые меньше этого рисунка.
+	New Effects	Новые эффекты
+	New Icons and Cursors	Новые значки и курсоры
 	New Material	Новый материал
 	New Type Options	Параметры нового текста
 @msg	New type starts in {_1} {_2}	Новый текст будет набираться шрифтом {_1} {_2}
@@ -1375,6 +1619,7 @@ file-filter	Libraries	Библиотеки
 	No gradient to save	Нет градиента для сохранения
 	No library is open	Нет открытой библиотеки
 	No longer aligned to the grid	Выравнивание по сетке прекращено
+	No matching commands	Нет подходящих команд
 	No matching font	Нет подходящего шрифта
 @msg	No matching fonts were found next to the document	Рядом с документом не найдено подходящих шрифтов
 	No matching glyph artboards.	Нет подходящих монтажных областей глифов.
@@ -1386,6 +1631,7 @@ file-filter	Libraries	Библиотеки
 	No outline issues found.	Проблем с контурами не найдено.
 	No plug-in failed to load	Нет модулей, которые не удалось загрузить
 	No points available.	Нет доступных точек.
+	No recorded operations	Нет записанных операций
 	No selected paths	Нет выделенных контуров
 	No similar fonts to download were found	Похожие шрифты для скачивания не найдены
 @msg	No tool is named "{name}"	Нет инструмента с именем «{name}»
@@ -1398,6 +1644,7 @@ file-filter	Libraries	Библиотеки
 @msg	No word with a border is there: drag a marquee around it	Здесь нет слова в рамке: обведите его рамкой выделения
 	Nodes and Segment Centers	Узлы и центры сегментов
 	None of its fonts are installed	Ни один из её шрифтов не установлен
+	Norwegian: Nynorsk	Норвежский: нюнорск
 	Not available to download	Недоступно для скачивания
 	Not checked	Не проверено
 	Not found: {path}	Не найдено: {path}
@@ -1411,18 +1658,28 @@ file-filter	Libraries	Библиотеки
 	Number to Last Text	Нумеровать до последнего текста
 	Numbers in Text	Числа в тексте
 @msg	OK was not filed	ОК не был передан
+	OTC collection	Коллекция OTC
+	OTF font	Шрифт OTF
+	Object Centers	Центры объектов
 	Object Identification	Определение объектов
 	Object Tools	Инструменты объектов
 	Object Type:	Тип объекта:
 	Object highlight	Подсветка объекта
 	Object type	Тип объекта
 	Object {n}: {name}	Объект {n}: {name}
+	Object › Duplicate Linked turns art into a symbol and adds a second copy, so that one edit changes both.	Команда «Объект › Дублировать со связью» превращает рисунок в символ и добавляет вторую копию, чтобы одна правка меняла обе.
+	Object › Live Paint	Объект › Быстрая заливка
+	Object › Path › Simplify	Объект › Контур › Упростить
+	Object › Path › Smooth	Объект › Контур › Сгладить
+	Object › Plug-ins	Объект › Модули
 	Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.	«Объект» › «Повторить» › «Освободить» выделяет только фигуры повтора, а его границу оставляет невыделенной. Если параметр выключен, выделяется и граница или группа, содержащая фигуры и границу.
 @msg	Object.preventExtensions: the proxy did not stop being extensible	Object.preventExtensions: прокси не перестал быть расширяемым
 @msg	Object.setPrototypeOf could not set the prototype	Object.setPrototypeOf не смог задать прототип
 @msg	Object.setPrototypeOf was given undefined or null	Object.setPrototypeOf получил undefined или null
 @msg	Object.setPrototypeOf's prototype must be an object or null	прототип для Object.setPrototypeOf должен быть объектом или null
 	Objects and Transform	Объекты и трансформация
+	Objects of an unknown kind	Объекты неизвестного типа
+	Offer a Clipboard Preset Sized to Copied Art	Предлагать набор «Буфер обмена» по размеру скопированной графики
 	Offers a gradient type that follows the outline of the painted shape.	Добавляет тип градиента, повторяющий контур закрашенной фигуры.
 	Offline Image Trace styles, made on this computer	Автономные стили трассировки изображения, созданные на этом компьютере
 	Offline styles do not use prompts	Автономные стили не используют запросы
@@ -1431,6 +1688,7 @@ file-filter	Libraries	Библиотеки
 	Offset Objects…	Сместить объекты…
 	Offset Spiral	Смещённая спираль
 	On Panels and in Dialogs	На панелях и в диалоговых окнах
+	On a selected path, a click on a segment adds an anchor point, and a click on an anchor point deletes it.	На выделенном контуре щелчок по сегменту добавляет опорную точку, а щелчок по опорной точке удаляет её.
 	On the desktop, Copy and Cut also give other apps a PDF of the art.	В настольной версии «Копировать» и «Вырезать» также передают другим приложениям PDF с графикой.
 	On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.	На компьютере команда «Установить модуль…» предлагает также файлы .zip и устанавливает из них модуль .wasm или .vcplugin; если модулей несколько, она спрашивает, какой нужен. Модуль всё равно запрашивает разрешение, как и модуль из отдельного файла.
 	On the desktop, every few minutes saves the document in front to its own .vectorcraft file when it has unsaved changes; documents never saved, in another format, converted from an older version (marked [Converted]) or recovered still need File › Save. A document whose changed-on-disk question was canceled waits until its file changes again.	В настольной версии каждые несколько минут сохраняет активный документ в его собственный файл .vectorcraft, если есть несохранённые изменения; документы, которые ни разу не сохранялись, в другом формате, преобразованные из старой версии (с пометкой [Converted]) или восстановленные по-прежнему требуют «Файл › Сохранить». Документ, для которого был отменён вопрос об изменении на диске, ждёт, пока его файл не изменится снова.
@@ -1453,14 +1711,23 @@ file-filter	Libraries	Библиотеки
 @msg	Only you can turn on font downloads: click the button yourself. Agents can download fonts once they are on.	Включить загрузку шрифтов можете только вы: нажмите кнопку сами. После этого агенты смогут загружать шрифты.
 	Only {%n} Placeholder	Только подстановка {%n}
 	Opacity mask thumbnails	Миниатюры непрозрачной маски
+	Opacity masks	Непрозрачные маски
+	Open 3D and Materials	Открыть «3D и материалы»
 	Open AI File — {file}	Открытие файла AI: {file}
-	Open Action Studio	Открыть «Студию действий»
+	Open AVIF and JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency.	Открывайте изображения AVIF и JPEG XL или помещайте их в документ. Экспорт в JPEG XL выполняется без потерь и сохраняет прозрачность.
+	Open Action Studio	Открыть панель «Студия действий»
+	Open Bigger Files	Открытие более крупных файлов
 	Open Drawing…	Открыть рисунок…
 	Open Export As from the drawing you want to export	Откройте «Экспортировать как» из рисунка, который хотите экспортировать
+	Open Export for Screens	Открыть «Экспортировать для экранов»
 	Open File	Открыть файл
+	Open JPEG XL pictures, or place them in a document. JPEG XL export is lossless and keeps transparency.	Открывайте изображения JPEG XL или помещайте их в документ. Экспорт в JPEG XL выполняется без потерь и сохраняет прозрачность.
 	Open Paths: {count}	Незамкнутые контуры: {count}
-	Open Slice	Незамкнутый сектор
+	Open Repeat Options After Making a Repeat	Открывать «Параметры повтора» после создания повтора
+	Open Repeater	Открыть «Повтор»
+	Open Slice	Незамкнутая долька
 	Open Swatch Color Groups as Folders	Открывать цветовые группы образцов как папки
+	Open Swatches	Открыть «Образцы»
 	Open a Copy	Открыть копию
 @msg	Open a document before drawing a graph	Откройте документ, прежде чем рисовать диаграмму
 	Open a document before drawing a shape	Откройте документ, прежде чем рисовать фигуру
@@ -1473,7 +1740,7 @@ file-filter	Libraries	Библиотеки
 	Open a document to edit its SVG source.	Откройте документ, чтобы редактировать его исходный код SVG.
 	Open a document to offset paths.	Откройте документ, чтобы смещать контуры.
 	Open a document to search and replace art attributes.	Откройте документ, чтобы искать и заменять атрибуты графики.
-	Open a document to see its Action Studio list.	Откройте документ, чтобы увидеть его список в «Студии действий».
+	Open a document to see its Action Studio list.	Откройте документ, чтобы увидеть список на панели «Студия действий».
 	Open a document to see its properties.	Откройте документ, чтобы увидеть его свойства.
 	Open a document to see its quick actions.	Откройте документ, чтобы увидеть его быстрые действия.
 	Open a document to see the length of its paths.	Откройте документ, чтобы увидеть длину его контуров.
@@ -1481,6 +1748,7 @@ file-filter	Libraries	Библиотеки
 	Open a drawing before importing a material.	Откройте рисунок перед импортом материала.
 	Open a drawing to convert its images	Откройте рисунок, чтобы преобразовать его изображения
 	Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.	Открытые дуги с наклоном от 0 до 100 или от 0 до −100 выходят из своих концов отчасти вдоль линии между ними, поэтому поворачивают там менее резко и на толстой обводке крючок заметен меньше. Если выключено, каждый конец выходит вдоль своей базовой оси.
+	Open drawings from FreeHand 8 to 11 with their layers, paths and type to edit.	Открывайте рисунки FreeHand версий с 8 по 11: их слои, контуры и текст можно редактировать.
 	Open from	Открыть из
 	Open password	Пароль для открытия
 	Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.	Открывает палитру цвета заливки и обводки у контекстной панели задач. Если параметр выключен, индикаторы цвета открывают панель «Образцы» на её обычном месте.
@@ -1495,6 +1763,9 @@ file-filter	Libraries	Библиотеки
 	Opening “{name}” left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Export to another folder to keep it.	При открытии «{name}» пропущено то, что VectorCraft пока не умеет читать ({what}), поэтому при замене эти данные будут потеряны навсегда. Чтобы сохранить их, экспортируйте в другую папку.
 	Opening “{name}” left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it.	При открытии «{name}» пропущено то, что VectorCraft пока не умеет читать ({what}), поэтому при замене эти данные будут потеряны навсегда. Чтобы сохранить их, сохраните под другим именем.
 	Optical size	Оптический размер
+	Option-Drag Keeps the Copy When Option Is Released First	Сохранять копию при перетаскивании с Option, если Option отпущен первым
+	Origin	Начало
+	Original advance	Исходная ширина знака
 	Original colors	Исходные цвета
 	Original glyph	Исходный глиф
 	Other Angle Tick Step…	Другой шаг угловых делений…
@@ -1504,6 +1775,7 @@ file-filter	Libraries	Библиотеки
 	Other row height	Высота остальных строк
 	Out	Выход
 	Outgoing handle	Исходящий маркер
+	Outline audit findings	Замечания проверки контуров
 	Outline issues	Проблемы контуров
 	Outline unavailable	Контур недоступен
 	Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports, Print as Bitmap, and the art (not images or art printed as pixels) of CMYK documents that a Windows printer driver prints in sRGB without a printer profile; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.	«Выводить все чёрные как составной чёрный» передаёт чистый чёрный CMYK как чёрный RGB в растровых экспортах RGB и в градациях серого, при печати как растрового изображения и в рисунке (кроме изображений и объектов, печатаемых пикселями) документов CMYK, которые драйвер принтера Windows печатает в sRGB без профиля принтера; на векторный экспорт, CMYK JPEG, TIFF и PSD и другую печать параметр не влияет.
@@ -1519,10 +1791,12 @@ file-filter	Libraries	Библиотеки
 @msg	PDF open options require a PDF file	Параметры открытия PDF применимы только к файлу PDF
 	PDF presets	наборы PDF
 @msg	PDF presets	наборы PDF
+	PDF specimen	Образец шрифта PDF
 	PDF-compatible (version 14)	Совместимый с PDF (версия 14)
 	PDF-compatible (version 15)	Совместимый с PDF (версия 15)
 	PDF-compatible (version 16)	Совместимый с PDF (версия 16)
 @msg	PICT pictures are at most 32,767 points on a side	изображения PICT не больше 32 767 пунктов по стороне
+	PNG proof	Проба PNG
 	PPD files are unavailable here. Saved paper settings are used instead.	Файлы PPD здесь недоступны. Вместо них используются сохранённые параметры бумаги.
 	Package can only save and collect the document where it was opened.	«Упаковать» может сохранить и собрать только тот документ, в котором это окно было открыто.
 	Packs come from a test list: {source}	Пакеты берутся из тестового списка: {source}
@@ -1530,13 +1804,23 @@ file-filter	Libraries	Библиотеки
 	Page preview	Просмотр страницы
 	Page {n} of {total}	Страница {n} из {total}
 	Paint Stops At	Заливка останавливается на
+	Paint blend modes	Режимы наложения краски
+	Paint of an unknown kind	Краска неизвестного типа
+	Paint on clipping paths	Краска на контурах обрезки
+	Paint on groups, images, or text	Краска на группах, изображениях или тексте
+	Paint on text paths	Краска на текстовых контурах
+	Paint order	Порядок отрисовки
 	Paintbrush Click Draws a Dot	Щелчок кистью ставит точку
+	Pairs set by hand: {count}.	Пар, заданных вручную: {count}.
 	Pairs that you added or changed stay, and pairs that you deleted do not come back.	Пары, которые вы добавили или изменили, остаются, а удалённые вами не возвращаются.
 	Palette	Палитра
 	Pan Without Clicking While Holding Space	Панорамировать без щелчка при удержании пробела
+	Panel Dividers	Разделители панелей
 	Panel:	Панель:
 	Panels and Tools	Панели и инструменты
 	Paper settings updated from the printer's Setup.	Параметры бумаги обновлены из настроек принтера.
+	Paragraph spacing	Интервалы между абзацами
+	Paragraph styles	Стили абзацев
 	Parallel Offset	Параллельное смещение
 	Parallel Offset Tool	Инструмент «Параллельное смещение»
 	Partially selected.	Выделено частично.
@@ -1544,6 +1828,7 @@ file-filter	Libraries	Библиотеки
 	Passed	Пройдено
 	Passes:	Проходы:
 	Paste Geometry	Вставить геометрию
+	Pasted as a picture: the copied vector art couldn't be read	Вставлено как изображение: не удалось прочитать скопированную векторную графику
 @msg	Pasting when the dialog closes or the drag ends	Вставка произойдёт, когда закроется окно или закончится перетаскивание
 @msg	Pasting when the dialog closes or the drag ends…	Вставка произойдёт, когда закроется окно или закончится перетаскивание…
 	Path Area	Площадь контура
@@ -1559,15 +1844,17 @@ file-filter	Libraries	Библиотеки
 	Pen Options: Auto Add/Delete	Параметры пера: автодобавление и удаление
 	Pen Options: Rubber Band	Параметры пера: «резиновая полоса»
 	Pen color	Цвет пера
+	Percent	Проценты
 	Permissions password	Пароль разрешений
 	Perspective Grid Options…	Параметры сетки перспективы…
 	Perspective Plane Options can only change the document where it was opened.	«Параметры плоскости перспективы» могут изменять только тот документ, в котором они были открыты.
 	Perspective grid hidden.	Сетка перспективы скрыта.
 file-filter	Perspective grid presets	Наборы сетки перспективы
+	Perspective projection	Перспективная проекция
 	Pick Color From	Источник цвета
 	Pick Find Color	Выбрать цвет поиска
 	Pick Replace Color	Выбрать цвет замены
-	Pick Word in Retype Scan	Выбрать слово при сканировании «Перенабора»
+	Pick Word in Retype Scan	Выбрать слово при сканировании перенабора
 	Pick a font and a size in the Character panel.	Выберите шрифт и кегль на панели «Символ».
 	Pick a menu item	Выберите пункт меню
 	Pick an alignment point.	Выберите точку выравнивания.
@@ -1577,10 +1864,12 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Pie Start Angle	Начальный угол сектора
 	Pivot	Точка опоры
 	Pixel grid	Пиксельная сетка
+	Pixelated image rendering	Пикселизированное отображение изображений
 	Place By:	Размещать по:
 	Place Copy	Поместить копию
 	Place Inline	Поместить в текст
 	Place Linked	Поместить со связью
+	Place Object in Same Document	Поместить объект в тот же документ
 	Place Swatch Art	Поместить рисунок образца
 	Place Without Styles	Поместить без стилей
 	Place:	Расположение:
@@ -1602,6 +1891,7 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Point at a path	Наведение на контур
 	Points and moved art snap only to art whose bounds touch the active artboard, and to no other artboard; ruler guides and the grid still snap.	Точки и перемещаемые объекты привязываются только к объектам, границы которых касаются активной монтажной области, и не привязываются к другим монтажным областям; привязка к направляющим линеек и сетке сохраняется.
 	Polygonal Spiral	Многоугольная спираль
+	Portuguese: Brazilian	Португальский: Бразилия
 	Position Slices:	Размещать фрагменты:
 	PostScript File	Файл PostScript
 	PostScript Printer Descriptions	Описания принтеров PostScript
@@ -1609,12 +1899,15 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach.	Отдаёт приоритет ближайшим целям привязки к точке и умных направляющих. Сетка используется, когда рядом нет ни одной цели.
 	Preferences File	Файл настроек
 @msg	Preferences is closed	Окно «Настройки» закрыто
+	Prefix	Префикс
 	Preflight Options	Параметры предпечатной проверки
 	Preflight could not complete	Не удалось завершить предпечатную проверку
 	Preflight results updated.	Результаты предпечатной проверки обновлены.
 	Preflight updates when the edit finishes.	Предпечатная проверка обновится после завершения изменения.
+	Preset	Набор
 	Preset for Other Pairs	Встроенный набор для остальных пар
 	Press Preview to read the letters.	Нажмите «Просмотр», чтобы прочитать буквы.
+	Press Record, and what you do becomes a list of steps. Play them again, group them, or save them as an action.	Нажмите «Записать», и всё, что вы делаете, превратится в список шагов. Их можно воспроизвести снова, сгруппировать или сохранить как действие.
 	Press an arrow key to pick another word area.	Нажмите клавишу со стрелкой, чтобы выбрать другую область слова.
 	Press in the document with the Eyedropper, and let go outside the window to pick a color on the screen. The Swatch Strip can be one column wide, and libraries keep color themes.	Нажмите в документе инструментом «Пипетка» и отпустите кнопку за пределами окна, чтобы взять цвет с экрана. «Полоса образцов» может быть шириной в один столбец, а в библиотеках хранятся цветовые темы.
 	Preview Warichu Settings as Values Change	Просматривать настройки варичу при изменении значений
@@ -1629,6 +1922,7 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Preview vertical lines	Просмотр вертикальных строк
 	Preview weight	Насыщенность для просмотра
 	Preview width (%)	Ширина для просмотра (%)
+	Previews the curve to the pointer before you place the next point.	Показывает кривую до указателя, прежде чем вы поставите следующую точку.
 	Previews the next segment from the last anchor to the pointer before you click. The Quick Pen and Smart Pen tools use this setting too.	Показывает следующий сегмент от последней опорной точки до указателя ещё до щелчка. Этот параметр используют также инструменты «Быстрое перо» и «Умное перо».
 	Previous point	Предыдущая точка
 	Print Settings	Параметры печати
@@ -1655,6 +1949,7 @@ file-filter	Perspective grid presets	Наборы сетки перспекти�
 	Prioritize Snap Targets Over Grid	Отдавать целям привязки приоритет перед сеткой
 	Priority	Приоритет
 	Production Preflight	Предпечатная проверка
+	Profile	Профиль
 	Profile inclusion	Включение профилей
 	Program	Программа
 @msg	Promise must be called with new	Promise нужно вызывать с new
@@ -1666,8 +1961,12 @@ file-filter	Proof setups	Наборы настроек цветопробы
 @msg	Proxy must be called with new	Proxy нужно вызывать с new
 	Push Together moves objects, not artboards	«Сдвинуть вплотную» перемещает объекты, а не монтажные области
 @msg	Push Together moves objects, not artboards	«Сдвинуть вплотную» перемещает объекты, а не монтажные области
+	Quadratic control	Контрольная точка квадратичной кривой
+	Quadratic endpoint	Конечная точка квадратичной кривой
 	Quest Marks	Метки заданий
+	Quick Actions Panel	Панель быстрых действий
 	Quit Without Waiting	Выйти, не дожидаясь
+	Radial gradients	Радиальные градиенты
 	Radial…	Радиальный…
 	Radius (0 = Auto):	Радиус (0 = авто):
 	Random Seed:	Начальное число:
@@ -1676,6 +1975,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Randomize Fill Colors	Случайные цвета заливки
 	Randomize Fill Colors…	Случайные цвета заливки…
 	Randomize Sources	Перемешать источники
+	Range	Диапазон
 	Raster Settings	Настройки растра
 	Raster Settings…	Настройки растра…
 	Read Panel Settings	Прочитать настройки панели
@@ -1703,7 +2003,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Recovery Folder	Папка восстановления
 	Recursion Tiles	Рекурсивные плитки
 	Reduction	Редукция
-	Reference Point:	Опорная точка:
+	Reference Point:	Точка отсчёта:
 	Reference point	Точка отсчёта
 @msg	Reflect.apply: the target is not a function	Reflect.apply: цель не является функцией
 @msg	Reflect.construct: newTarget is not a constructor	Reflect.construct: newTarget не является конструктором
@@ -1752,11 +2052,13 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Remove {count} Assets	Удалить ресурсы ({count})
 	Remove {name}	Удалить {name}
 	Removed SVG event {event}	Удалено событие SVG {event}
+	Removing fonts from this browser…	Удаление шрифтов из этого браузера…
+	Removing {font}…	Удаление {font}…
 	Rename Button	Переименовать кнопку
 	Rename Button…	Переименовать кнопку…
 	Rename Profile	Переименовать профиль
-	Render Threads	Потоки визуализации
-	Rendered	Визуализировано
+	Render Threads	Потоки рендеринга
+	Rendered	Рендеринг
 	Reopen Apply SVG Filter after reverting the drawing	Откройте «Применить фильтр SVG» заново после возврата рисунка к сохранённой версии
 	Reopen Closed Document	Открыть закрытый документ
 	Reopen Closed Document 1	Открыть закрытый документ 1
@@ -1783,6 +2085,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Repeat art in a grid, hexagons, rings, a spiral or at random, and keep changing it. Object › Repeat › Convert to Symbol Set turns the copies into symbols that you can move, scale and tint with the symbolism tools.	Повторяйте рисунок сеткой, шестиугольниками, кольцами, спиралью или случайно и продолжайте менять его. «Объект» › «Повторить» › «Преобразовать в набор символов» превращает копии в символы, которые можно перемещать, масштабировать и окрашивать инструментами символов.
 	Repeater	Повтор
 	Repeater Adjustment	Коррекция повтора
+	Repeater Create Mode	Режим создания повтора
 	Repeater Style	Стиль повтора
 	Repeater Tool	Инструмент «Повтор»
 	Replace Artwork	Заменить рисунок
@@ -1801,6 +2104,8 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Reset metrics	Сбросить метрики
 	Reset vertical metrics	Сбросить вертикальные метрики
 	Resize Changes Copy Count	Изменение размера меняет число копий
+	Resize Repeater Grids by Changing the Copy Count	Менять число копий при изменении размера сетки повтора
+	Resizing a Repeater that has a template always stretches its copies.	При изменении размера повтора с шаблоном его копии всегда растягиваются.
 	Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies.	При изменении размера этого повтора его копии сохраняют размер, а помещается их больше или меньше. «Фиксированное число плиток» подгоняет интервалы под новую границу. Если параметр выключен, копии растягиваются.
 	Resolution (ppi):	Разрешение (ppi):
 	Resolution inside resource art or placed documents is not checked.	Разрешение внутри графики ресурсов и помещённых документов не проверяется.
@@ -1840,14 +2145,14 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Return to the original drawing to replace its punctuation	Вернитесь к исходному рисунку, чтобы заменить знаки препинания в нём
 	Return to the original drawing to save its library	Вернитесь к исходному рисунку, чтобы сохранить его библиотеку
 @msg	Return to the original drawing to save the PDF or its summary	Вернитесь к исходному рисунку, чтобы сохранить PDF или его сводку
-	Retype Scan Mode	Режим сканирования «Перенабора»
-	Retype Script	Письменность «Перенабора»
+	Retype Scan Mode	Режим сканирования перенабора
+	Retype Script	Письменность перенабора
 @msg	Retype failed: internal error: its thread stopped (please report this bug)	Сбой перенабора: внутренняя ошибка: его поток остановился (сообщите, пожалуйста, об этой ошибке)
 @msg	Retype finished, but the document or its selection changed meanwhile: run it again	Перенабор завершён, но за это время документ или выделение в нём изменились: запустите его снова
 @msg	Retype is not in scan mode: run Find Matching Fonts first	«Перенабор» не в режиме сканирования: сначала выполните «Найти подходящие шрифты»
 @msg	Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split	Перенабор достиг предела обработки: некоторые фигуры или части изображений могли остаться без изменений, а некоторые строки могли быть разделены
-	Retype scan mode	Режим сканирования «Перенабора»
-	Retype scan mode ended	Режим сканирования «Перенабора» завершён
+	Retype scan mode	Режим сканирования перенабора
+	Retype scan mode ended	Режим сканирования перенабора завершён
 	Retype to Editable Text	Перенабрать в редактируемый текст
 	Reverse Slice	Обратить дольку
 	Reversed	В обратном порядке
@@ -1857,14 +2162,19 @@ file-filter	Proof setups	Наборы настроек цветопробы
 @msg	Revolve on a group renders opaque members in Normal blending only; showing the shaded faces instead	Вращение группы визуализирует непрозрачные элементы только в режиме наложения «Обычный»; вместо этого показаны затенённые грани
 @msg	Revolve requires a group holding a shape with a fill or stroke	Для вращения нужна группа, содержащая фигуру с заливкой или обводкой
 	Right Center	По центру справа
+	Right bearing	Правый полуапрош
 	Right characters	Правые символы
+	Right-Click W or H to Choose a Unit	Выбирать единицу щелчком правой кнопкой мыши по W или H
+	Right-to-left type	Текст справа налево
 	Ring Shift:	Сдвиг колец:
 	Ring Spacing:	Интервал между кольцами:
 	Rings (0 = Auto):	Кольца (0 = авто):
+	Romanian	Румынский
 	Rotate & Scale	Поворот и масштаб
 	Rotate 180°	Повернуть на 180°
 	Rotate by Path	Поворачивать по контуру
 	Rotate by Tone	Поворачивать по тону
+	Rotate by Tone then turns each copy by an angle set by the darkness of the backdrop under it.	Затем «Поворачивать по тону» поворачивает каждую копию на угол, который зависит от темноты фона под ней.
 	Rotation by Tone	Поворот по тону
 	Rotation relative to	Поворот относительно
 	Roughness	Шероховатость
@@ -1873,6 +2183,9 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Rounding	Скругление
 	Route	Маршрут
 	Row (Left to Right)	Строка (слева направо)
+	Row height rules	Правила высоты строк
+	Rubber Band	Резиновая полоса
+	Ruby annotations	Аннотации руби
 	Ruby is not drawn on type on a path.	Руби не отображается в тексте по контуру.
 	Ruby readings omitted to keep text layout bounded	Чтения руби пропущены, чтобы ограничить объём вёрстки текста
 	Ruler guides	Направляющие линеек
@@ -1881,9 +2194,11 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Run the setup command in a terminal to add VectorCraft to Claude Code. For an AI app that lists its MCP servers in a JSON file, copy the JSON configuration into that file.	Выполните команду настройки в терминале, чтобы добавить VectorCraft в Claude Code. Для приложения ИИ, которое перечисляет свои серверы MCP в файле JSON, скопируйте конфигурацию JSON в этот файл.
 	Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.	Выполняет сценарии из папки Startup Scripts при запуске VectorCraft и перед каждым сценарием из меню «Файл › Сценарии»; в безопасном режиме не действует.
 	SVG Source	Исходный код SVG
+	SVG font	Шрифт SVG
 	Sample Colors	Брать цвета
 	Sample Key Color from Brush Preview	Взять ключевой цвет из просмотра кисти
 	Sample Text:	Образец текста:
+	Sample text	Образец текста
 	Saturation Jitter	Разброс насыщенности
 	Save Changes to File Automatically	Автоматически сохранять изменения в файл
 	Save Color Group to Swatches	Сохранить цветовую группу в образцы
@@ -1917,6 +2232,7 @@ file-filter	Proof setups	Наборы настроек цветопробы
 	Scale (%):	Масштаб (%):
 	Scale Max:	Макс. масштаб:
 	Scale Min:	Мин. масштаб:
+	Scale Strokes in Symbol Instances	Масштабировать обводки в экземплярах символов
 	Scale by Percentage…	Масштабировать в процентах…
 	Scale mode	Режим масштабирования
 	Scale: Maximum	Масштаб: максимум
@@ -1935,15 +2251,19 @@ file-filter	Proof setups	Наборы настроек цветопробы
 @msg	Script folder is a file	Вместо папки сценариев находится файл
 	Script:	Письменность:
 file-filter	Scripts	Сценарии
-	Scroll	Прокрутить
+	Scroll	Прокрутка
 	Scroll Sideways with Command + Wheel	Прокрутка вбок: Command + колесо
 	Scroll Sideways with Ctrl + Wheel	Прокрутка вбок: Ctrl + колесо
 	Search Commands	Поиск команд
+	Search Commands Also Finds Settings Inside Panels and Dialogs	«Поиск команд» находит также настройки на панелях и в диалоговых окнах
+	Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it, or turns a Preferences check box on or off.	«Поиск команд» показывает также параметры панелей, диалоговых окон и страниц настроек; при выборе такого параметра открывается окно, где он находится, или включается и выключается флажок в настройках.
 	Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.	«Поиск команд» показывает также параметры панелей, диалоговых окон и страниц настроек; при выборе параметра открывается окно, в котором он находится.
 	Search and download CC0 materials from ambientCG. Your search terms and network requests go to this external service.	Ищите и скачивайте материалы CC0 с ambientCG. Ваши поисковые запросы и сетевые обращения передаются этой внешней службе.
 	Search materials	Поиск материалов
 	Search to find available material texture sets.	Выполните поиск, чтобы найти доступные наборы текстур материалов.
+	Second character	Второй символ
 	Second class	Второй класс
+	Second cubic control	Вторая контрольная точка кубической кривой
 	Second engine line	Вторая строка engine
 	Second reading: page {n} of {total}	Второе чтение: страница {n} из {total}
 	Seed	Начальное число
@@ -1955,6 +2275,7 @@ file-filter	Scripts	Сценарии
 	Select Blends and Envelopes by Artwork	Выделять переходы и конверты по рисунку
 	Select Inside Unfilled Shapes	Выделять внутри фигур без заливки
 	Select Newly Drawn Objects	Выделять только что нарисованные объекты
+	Select Only the Shapes When Releasing a Repeater	При освобождении повтора выделять только фигуры
 	Select Paths Edited with Width Tool	Выделять контуры, изменённые инструментом «Ширина»
 	Select a Repeater.	Выделите повтор.
 	Select a custom character set to remove.	Выберите свой набор символов для удаления.
@@ -1990,6 +2311,7 @@ file-filter	Scripts	Сценарии
 	Select the original image to create the mosaic.	Выделите исходное изображение, чтобы создать мозаику.
 	Select the shapes to repeat and a path for them to fill.	Выделите фигуры, которые нужно повторить, и контур, который они должны заполнить.
 	Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill.	Выделите фигуры для повтора и контур, текстовый объект или изображение, которые они должны заполнить, затем нажмите «Создать». Или выделите фигуры, выберите инструмент «Повтор» и щёлкните то, что нужно заполнить.
+	Select two or more color swatches, or a group of them, and choose Make Gradient in the menu of the Swatches panel.	Выделите два или более цветовых образца или их группу и выберите «Создать градиент» в меню панели «Образцы».
 	Select two or more entries to group	Выделите две или более записей для группировки
 	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	Выделять то, что создают инструменты рисования и текста: фигуры, дуги, спирали, блики, штрихи инструментов «Карандаш», «Кисть» и «Кисть-клякса», линии умного соединителя, контуры инструментов «Перо» и «Кривизна» после их завершения и текст после окончания ввода, в том числе созданное из диалогового окна размеров. Отключите, чтобы сохранялось прежнее выделение.
 	Selected 256 glyphs, the most for one import.	Выбрано 256 глифов: это максимум для одного импорта.
@@ -1997,6 +2319,7 @@ file-filter	Scripts	Сценарии
 	Selected Text	Выделенный текст
 	Selected artboards: {artboards}. Characters entered: {characters}.	Выделенные монтажные области: {artboards}. Введено символов: {characters}.
 	Selected items	Выбранные элементы
+	Selection Box	Рамка выделения
 	Selection Box: Drag Direction	Рамка выделения: направление перетаскивания
 	Selection Box: Fully Enclosed	Рамка выделения: полностью внутри
 	Selection Box: Touching	Рамка выделения: пересекаемые
@@ -2016,11 +2339,13 @@ file-filter	Scripts	Сценарии
 	Sent {bytes} bytes.	Отправлено байт: {bytes}.
 	Separate sizes with commas	Разделяйте размеры запятыми
 	Separate the words with commas.	Разделяйте слова запятыми.
+	Serial Port	Последовательный порт
 	Serial Port:	Последовательный порт:
 	Set Fixed Count to 0 to use this option.	Чтобы использовать этот параметр, задайте для фиксированного количества 0.
 	Set Fixed Segments to 0 to use this option.	Чтобы использовать этот параметр, задайте для фиксированных сегментов 0.
 	Set Fixed Stripes to 0 to use this option.	Чтобы использовать этот параметр, задайте для фиксированных полос 0.
 	Set Geometry to Random, Dispersed, Halton, Hammersley or Scattered to use this option.	Чтобы использовать этот параметр, выберите геометрию «Случайно», «Рассредоточение», «Холтон», «Хаммерсли» или «Разброс».
+	Set Library Thumbnail Size	Задать размер миниатюр библиотеки
 	Set Mode to Distance to use this option.	Чтобы использовать этот параметр, выберите режим «Расстояние».
 	Set New Art Appearance	Задать оформление новых объектов
 	Set Opacity to {percent}%	Задать непрозрачность {percent}%
@@ -2028,6 +2353,7 @@ file-filter	Scripts	Сценарии
 	Set Scaling to Backdrop Content to use this option.	Чтобы использовать этот параметр, выберите для масштабирования «Содержимое фона».
 	Set Selection to Random Sources to use this button.	Чтобы использовать эту кнопку, выберите в поле «Выделение» вариант «Случайные источники».
 	Set Shape to Ellipse or Rectangle to use this option.	Чтобы использовать этот параметр, выберите форму «Эллипс» или «Прямоугольник».
+	Set Shape to Line, Ellipse or Rectangle to use this option.	Чтобы использовать этот параметр, выберите форму «Линия», «Эллипс» или «Прямоугольник».
 	Set Side Shape to Curved to use this option.	Чтобы использовать этот параметр, выберите в поле «Форма сторон» вариант «Кривой».
 	Set Workspace Units	Задать единицы рабочей среды
 	Set all combinations	Задать все сочетания
@@ -2045,8 +2371,13 @@ file-filter	Scripts	Сценарии
 	Sets how new Repeaters start. Select a Repeater to change it for that one.	Задаёт начальные параметры новых повторов. Чтобы изменить конкретный повтор, выделите его.
 	Setting the text in font {n} of {total}…	Набор текста шрифтом {n} из {total}…
 	Setup Command	Команда настройки
+	Setup command copied.	Команда настройки скопирована.
 	Shaft	Древко
+	Shape Widgets	Виджеты фигур
 	Shape widgets	Виджеты фигур
+	Shaped	Итоговая
+	Shaped advance	Итоговая ширина знака
+	Shapes That Fit Together	Фигуры, которые стыкуются
 	Shapes past the similar font search limits were not compared.	Фигуры сверх пределов поиска похожих шрифтов не сравнивались.
 	Shared Points Tool	Инструмент «Общие точки»
 	Sharp Corners	Острые углы
@@ -2061,12 +2392,16 @@ file-filter	Shortcut sets	Наборы сочетаний клавиш
 file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Show Affected Artwork	Показать затронутую графику
 	Show All Panels in One List	Показать все панели одним списком
+	Show App Icon Instead of Artwork in File Explorer	Показывать в Проводнике значок приложения вместо графики
 	Show Artboard Shadows	Показывать тени монтажных областей
 	Show Black	Показывать чёрный
 	Show Bookmarks Only	Показывать только закладки
 	Show CMYK and Gray Percents as Whole Numbers	Показывать проценты CMYK и серого целыми числами
+	Show Clipped Art in Isolation Mode	Показывать обрезанную графику в режиме изоляции
 	Show Contour Gradient Type	Показывать тип контурного градиента
+	Show Cross Guide While Rotating View	Показывать крестообразную направляющую при повороте вида
 	Show Curvature Comb	Показывать гребень кривизны
+	Show Curve Normals	Показывать нормали кривой
 	Show Cyan	Показывать голубой
 	Show Effect	Показать эффект
 	Show Favorites	Показать избранное
@@ -2077,22 +2412,28 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Show Magenta	Показывать пурпурный
 	Show Message	Показать сообщение
 	Show Missing Links	Показать отсутствующие связи
+	Show Nearest Cut Point	Показывать ближайшую точку разреза
+	Show Object Centers	Показать центры объектов
 	Show Only This Plate	Показать только эту пластину
 	Show Outside Edge Align Buttons	Показать кнопки выравнивания по внешнему краю
 	Show Pixel Grid Above 600% Zoom	Показывать пиксельную сетку при масштабе выше 600%
 	Show Plate	Показать пластину
 	Show Push Together Buttons	Показать кнопки «Сдвинуть вплотную»
+	Show Raster Options in Export As	Показывать параметры растра в окне «Экспортировать как»
 	Show Render Times in the Status Bar	Показывать время рендеринга в строке состояния
 	Show Samples on White	Показывать образцы на белом
+	Show Selection Count in Control Bar	Показывать число выделенных объектов на панели Control
 	Show Single Plates in Black	Показывать отдельные пластины чёрным
 	Show Stroke	Показать обводку
+	Show Transparency Grid by Default	Показывать сетку прозрачности по умолчанию
 	Show Yellow	Показывать жёлтый
 	Show a Center Handle on Radial Repeats	Показывать центральный маркер у радиальных повторов
+	Show a Start Arrow with the Width Tool	Показывать стрелку начала при работе инструментом «Ширина»
 	Show a panel of its own in Window › Plug-ins	Показывать собственную панель в меню «Окно» › «Модули»
 	Show all options	Показать все параметры
 	Show fewer options	Показать меньше параметров
 	Show grouped panels, bars, and library menus directly in the Window menu, including Fonts and Retype from Type.	Показывает сгруппированные панели и меню библиотек прямо в меню «Окно», включая «Шрифты» и «Перенабор» из группы «Текст».
-	Show in the Control Bar	Показать на панели управления
+	Show in the Control Bar	Показать на панели Control
 	Show the Home Screen When No Documents Are Open	Показывать начальный экран, когда нет открытых документов
 	Show the transparency grid in documents without their own View menu setting.	Показывает сетку прозрачности в документах, для которых она не задана в меню «Просмотр».
 	Show {glyph}	Показать {glyph}
@@ -2120,14 +2461,20 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Slant axis	Ось наклона
 	Slice End	Конец дольки
 	Slice Line Color	Цвет линий фрагментов
+	Slice Shapes	Вырезание долек из фигур
 	Slice Start	Начало дольки
+	Slovak	Словацкий
+	Slovenian	Словенский
 	Small caps (a=ᴀ)	Капитель (a=ᴀ)
 	Small caps, fractions and contextual alternates	Капитель, дроби и контекстные альтернативы
+	Smaller Steps for X, Y, W and H in Large Units	Меньший шаг для X, Y, W и H в крупных единицах
 	Smaller than the art on the clipboard ({size})	Меньше рисунка в буфере обмена ({size})
 	Smart Connector	Умный соединитель
 	Smart Connector Tool	Инструмент «Умный соединитель»
 	Smart Guide Color	Цвет умных направляющих
 	Smart Guides Preferences…	Настройки умных направляющих…
+	Smarter Guides	Более умные направляющие
+	Smooth gradient midpoints	Плавные средние точки градиентов
 	Smoothing:	Сглаживание:
 	Smoothness	Сглаживание
 	Radial Blur…	Радиальное размытие…
@@ -2157,9 +2504,11 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Snapping Preset	Набор привязки
 	Snapping Scope	Область привязки
 	Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.	Не всю затронутую графику удалось выделить. Разблокируйте её или её монтажную область либо выйдите из режима изоляции и повторите попытку.
+	Some checks of the font settings did not finish.	Некоторые проверки параметров шрифта не завершились.
 	Some files have already been exported. Cancel skips only the remaining files.	Некоторые файлы уже экспортированы. Отмена пропустит только оставшиеся.
 	Some files have already been saved. Cancel skips only the remaining files.	Некоторые файлы уже сохранены. Отмена пропустит только оставшиеся.
 	Some font previews could not be drawn	Не удалось отрисовать некоторые образцы шрифтов
+	Some linked files have not been compared with the document yet.	Некоторые связанные файлы ещё не сравнивались с документом.
 	Source Folder	Исходная папка
 	Source character	Исходный символ
 	Source metric	Исходная метрика
@@ -2181,6 +2530,7 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Split Into Grid can only change the document where it was opened.	«Разделить на сетку» может изменять только тот документ, в котором это окно было открыто.
 	Split into Surfaces	Разделить на поверхности
 	Spot Ink Names	Названия плашечных красок
+	Spot colors	Плашечные цвета
 @msg	SpotColor.spot must be a Spot	SpotColor.spot должен быть объектом Spot
 @msg	SpotColor.spot must be a Spot; a color read from a global process swatch cannot be assigned yet	SpotColor.spot должен быть объектом Spot; цвет, прочитанный из глобального составного образца, пока нельзя назначить
 	Spread	Разброс
@@ -2201,8 +2551,11 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Standard Balanced Composer	Стандартный сбалансированный компоновщик
 	Star Properties:	Свойства звезды:
 	Start	Начало
+	Start Action Studio Recording Automatically	Автоматически начинать запись на панели «Студия действий»
 	Start Arrow	Стрелка начала
-	Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused.	Автоматически начинает запись в «Студии действий» при запуске VectorCraft; если параметр выключен, запись при запуске приостановлена.
+	Start New Repeaters From the Last Settings	Создавать новые повторы с последними настройками
+	Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused.	Автоматически начинает запись на панели «Студия действий» при запуске VectorCraft; если параметр выключен, запись при запуске приостановлена.
+	Status Bar	Строка состояния
 	Status Bar hidden. You can show it again from the Window menu.	Строка состояния скрыта. Её можно снова показать из меню «Окно».
 	Status Pips	Точки состояния
 	Step Type Spacing Down	Изменить интервал текста на шаг вниз
@@ -2224,12 +2577,17 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Stroke Cap	Окончание обводки
 	Stroke Join	Соединение обводки
 	Stroke Type	Тип обводки
+	Stroke alignment	Выравнивание обводки
+	Stroke caps	Окончания обводки
+	Stroke joins	Соединения обводки
 	Stroke: click to edit the gradient, Shift-click for the color mixer	Обводка: щёлкните, чтобы изменить градиент, Shift+щелчок открывает смеситель цветов
+	Stroked type	Текст с обводкой
 	Strokes use one or more of these brushes. Expand those strokes or take the brushes off them, and delete the brushes?	В обводках используется одна или несколько из этих кистей. Разобрать эти обводки или снять с них кисти и удалить кисти?
 	Studio	Студия
 	Studio Contrast	Студия, контраст
 	Studio Soft	Студия, мягкий свет
 	Style name	Название начертания
+	Styles	Стили
 	Stylistic set	Стилистический набор
 	Subscript Position:	Положение подстрочных:
 	Subscript Size:	Размер подстрочных:
@@ -2239,6 +2597,7 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Sunflower	Подсолнух
 	Superscript Position:	Положение надстрочных:
 	Superscript Size:	Размер надстрочных:
+	Superscript and subscript	Верхние и нижние индексы
 	Swap Find and Replace Colors	Поменять местами цвета поиска и замены
 	Swatch Strip	Полоса образцов
 	Swatch:	Образец:
@@ -2252,7 +2611,13 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Switch to object controls to change this panel's size	Переключитесь на элементы управления объектом, чтобы изменить размер этой панели
 @msg	Symbol.keyFor was given a value that is not a Symbol	Symbol.keyFor получил значение, не являющееся Symbol
 @msg	Symbol.prototype.{name} was called on a value that is not a Symbol	Symbol.prototype.{name} вызван для значения, не являющегося Symbol
+	TTC collection	Коллекция TTC
+	TTF font	Шрифт TTF
 	TTF, OTF, WOFF, WOFF2, TTC and OTC fonts, and UFO font sources. You can also drop them on this window.	Шрифты TTF, OTF, WOFF, WOFF2, TTC и OTC и исходники шрифтов UFO. Их также можно перетащить в это окно.
+	Tab leaders	Заполнители табуляции
+	Tab stops	Табуляции
+	Tables	Таблицы
+	Tables in text	Таблицы в тексте
 	Tags	Теги
 	Tags:	Теги:
 	Tail	Хвостик
@@ -2273,14 +2638,24 @@ file-filter	Shortcut sheet	Таблица сочетаний клавиш
 	Target metric	Целевая метрика
 	Target {row}	Выбрать целью: {row}
 	Targets:	Мишени:
+	Task Bar Fill and Stroke Popovers	Всплывающие окна заливки и обводки у контекстной панели задач
 	Tate-chu-yoko Settings can only change the document where it was opened.	«Параметры Tate-chu-yoko» могут изменять только тот документ, в котором это окно было открыто.
 file-filter	Text	Текст
 	Text Color	Цвет текста
 	Text File	Текстовый файл
 	Text Highlights	Выделение в тексте
+	Text Threads	Связи текста
+	Text alignment	Выравнивание текста
+	Text columns	Столбцы текста
+	Text direction	Направление текста
 	Text files	Текстовые файлы
+	Text frames of an unknown kind	Текстовые фреймы неизвестного типа
+	Text insets	Внутренние отступы текста
+	Text layout options	Параметры вёрстки текста
+	Text on a path options	Параметры текста по контуру
 	Text past the frame will be left out	Текст за пределами рамки будет опущен
 	Text selected with a Type tool shows with the colors under it inverted and a line around it, instead of a blue tint. Windows that cannot invert colors, such as those drawn with OpenGL, keep the tint, and so do selections with too many parts to invert in one frame.	Текст, выделенный инструментом «Текст», показывается с инвертированными цветами под ним и линией вокруг вместо синего тона. Окна, которые не могут инвертировать цвета, например отрисованные через OpenGL, сохраняют синий тон; то же относится к выделениям, в которых слишком много частей для инвертирования за один кадр.
+	Text wrap	Обтекание текстом
 	Texture File	Файл текстуры
 	Texture Folder…	Папка текстур…
 	Texture Maps	Карты текстур
@@ -2290,24 +2665,34 @@ file-filter	Text	Текст
 	The 3D effect changed while the Color Picker was open. Open it again to continue.	Эффект 3D изменился, пока палитра цветов была открыта. Откройте её снова, чтобы продолжить.
 @msg	The 3D render is too large; showing the shaded faces instead	3D-визуализация слишком велика; вместо неё показаны затенённые грани
 @msg	The 3D render shows solid colors only; showing the shaded faces instead	3D-визуализация показывает только сплошные цвета; вместо неё показаны затенённые грани
-	The Action Studio entry is no longer available	Запись в «Студии действий» больше недоступна
+	The Action Studio entry is no longer available	Запись на панели «Студия действий» больше недоступна
 	The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.	В меню «Добавить инструмент…» созданной вами панели инструментов инструменты собраны в подменю рядом с добавлением команд и пунктов меню; если параметр выключен, инструменты перечислены прямо в меню.
+	The Align panel hides the Push Together buttons.	На панели «Выравнивание» скрыты кнопки «Сдвинуть вплотную».
+	The Align panel hides the outside edge buttons.	На панели «Выравнивание» скрыты кнопки выравнивания по внешнему краю.
+	The Align panel shows the Push Together buttons.	На панели «Выравнивание» показаны кнопки «Сдвинуть вплотную».
+	The Align panel shows the outside edge buttons.	На панели «Выравнивание» показаны кнопки выравнивания по внешнему краю.
 	The Artboard and Real World scale fields are hidden.	Поля масштаба монтажной области и реального мира скрыты.
 	The Artboard and Real World scale fields are shown.	Поля масштаба монтажной области и реального мира показаны.
+	The East Asian type options are hidden.	Параметры восточноазиатских языков скрыты.
+	The East Asian type options are shown.	Параметры восточноазиатских языков показаны.
 	The Effect Gallery is closed	Галерея эффектов закрыта
+	The Indic type options are hidden.	Параметры индийских языков скрыты.
+	The Indic type options are shown.	Параметры индийских языков показаны.
 	The PPD's imageable area sets the unprintable edges. The margin applies to a PPD page size without an imageable area.	Область печати из PPD задаёт непечатаемые поля. Заданное здесь поле применяется к формату страницы PPD, у которого нет области печати.
 	The PPD's printer reads PostScript Level 2.	Принтер из PPD читает PostScript Level 2.
 	The Print Tiling tool placed the pages (uncheck to place them with the placement again)	Страницы размещены инструментом «Разбиение для печати» (снимите флажок, чтобы снова размещать их по настройке размещения)
 	The Properties panel leaves out the Snap Options section it shows with nothing selected; the View menu and the shortcuts still change snapping.	Убирает с панели «Свойства» раздел «Параметры привязки», который показан, когда ничего не выделено; привязку по-прежнему можно менять в меню «Просмотр» и клавишами.
 	The Recolor Artwork rows changed while the Color Picker was open	Строки окна «Перекрасить рисунок» изменились, пока палитра цветов была открыта
-	The SVG Source draft was left out of the save. Open SVG Source to see the issue.	Черновик «Исходного кода SVG» не вошёл в сохранение. Откройте «Исходный код SVG», чтобы увидеть проблему.
+	The SVG Source draft was left out of the save. Open SVG Source to see the issue.	Черновик с панели «Исходный код SVG» не вошёл в сохранение. Откройте «Исходный код SVG», чтобы увидеть проблему.
 @msg	The SVG file is larger than 16 MB	Файл SVG больше 16 МБ
 	The Shared Points tool moves a corner or an edge in every shape that shares it. Turn on Push Together to get buttons in the Align panel that slide objects until they touch.	Инструмент «Общие точки» перемещает угол или край сразу во всех фигурах, у которых он общий. Включите «Сдвинуть вплотную», и на панели «Выровнять» появятся кнопки, сдвигающие объекты до соприкосновения.
 	The Split Into Grid dialog is closed.	Диалоговое окно «Разделить на сетку» закрыто.
 @msg	The Startup Scripts folder cannot be read	Не удаётся прочитать папку Startup Scripts
 @msg	The Startup Scripts folder was not read in full	Папка Startup Scripts прочитана не полностью
 	The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.	Панель «Образцы» показывает каждую цветовую группу как папку: щёлкните папку или нажмите на ней Enter, чтобы увидеть её образцы, и «Назад», чтобы вернуться. Если параметр выключен, образцы всех цветовых групп показаны в списке сразу.
-	The Touch workspace has a Document Bar with larger artboard and zoom buttons. To show it in any workspace, choose Document Bar in the Window menu.	В рабочей среде «Сенсорная» есть панель документа с увеличенными кнопками монтажных областей и масштаба. Чтобы показать её в любой рабочей среде, выберите «Панель документа» в меню «Окно».
+	The Touch workspace has a Document Bar with larger artboard and zoom buttons. To show it in any workspace, choose Document Bar in the Window menu.	В рабочей среде «Touch» есть панель документа с увеличенными кнопками монтажных областей и масштаба. Чтобы показать её в любой рабочей среде, выберите «Панель документа» в меню «Окно».
+	The Type row of the Gradient panel shows the contour gradient type only for art that has a contour gradient.	Строка «Тип» на панели «Градиент» показывает тип контурного градиента только для объектов с контурным градиентом.
+	The Type row of the Gradient panel shows the contour gradient type.	Строка «Тип» на панели «Градиент» показывает тип контурного градиента.
 @msg	The action library changed. Reopen Options to edit it.	Библиотека действий изменилась. Откройте «Параметры» заново, чтобы изменить её.
 	The active document changed while the Color Picker was open	Активный документ изменился, пока палитра цветов была открыта
 @msg	The active document changed while the Color Picker was open	Активный документ изменился, пока палитра цветов была открыта
@@ -2325,11 +2710,20 @@ file-filter	Text	Текст
 	The artboard width is the default advance.	Ширина монтажной области задаёт ширину знака по умолчанию.
 	The artboards being renamed could not be found.	Переименовываемые монтажные области не найдены.
 	The bounding box and its handles stay square to the page after you rotate an object, and the Shear tool acts along the page. Turn this off to see the rotated boxes again.	Ограничивающая рамка и её маркеры остаются ровными относительно страницы после поворота объекта, а инструмент «Наклон» действует вдоль страницы. Выключите параметр, чтобы снова видеть повёрнутые рамки.
+	The box selects every object it touches.	Рамка выделяет все объекты, которых касается.
+	The box selects only the objects that are fully inside it.	Рамка выделяет только объекты, целиком находящиеся внутри неё.
 	The button applies your changes here and closes Preferences.	Кнопка применяет ваши изменения и закрывает настройки.
 @msg	The canvas couldn't draw the document in this view	Не удалось отрисовать документ в этом виде на холсте
+	The catalog's added font face limit has been reached.	Достигнут предел количества начертаний, добавленных в каталог.
+	The characters do not match the artboards.	Символы не соответствуют монтажным областям.
 @msg	The clipboard holds no text to paste	В буфере обмена нет текста для вставки
 @msg	The color field takes a solid color swatch	Для поля цвета подходит только образец сплошного цвета
 	The color settings changed. Reopen this dialog to continue.	Настройки цвета изменились. Откройте это диалоговое окно заново, чтобы продолжить.
+	The control is Create Mode in the Repeater panel menu.	Это параметр «Режим создания» в меню панели «Повтор».
+	The control is More Options in Export for Screens, which needs an open document.	Это «Дополнительные параметры» в окне «Экспортировать для экранов», для которого нужен открытый документ.
+	The control is Open Swatch Color Groups as Folders in the Swatches panel menu.	Это параметр «Открывать цветовые группы образцов как папки» в меню панели «Образцы».
+	The control is Resize Changes Copy Count in the Repeater panel.	Это параметр «Изменение размера меняет число копий» на панели «Повтор».
+	The control is Trace Strokes as Single Lines, beside Expand as Wireframes in the 3D and Materials panel.	Это параметр «Трассировать обводки как одиночные линии» рядом с «Разобрать в каркасы» на панели «3D и материалы».
 	The cutter may have received part of the job before the send failed and may still cut what it received.	До сбоя отправки плоттер мог получить часть задания и всё равно может вырезать полученное.
 	The cutter may still cut what it received.	Плоттер всё равно может вырезать то, что получил.
 	The desired space must be between the minimum and the maximum.	Желаемый интервал должен быть между минимальным и максимальным.
@@ -2340,7 +2734,7 @@ file-filter	Text	Текст
 	The document closes once its file is written.	Документ закроется, когда его файл будет записан.
 	The document has no artboards	В документе нет монтажных областей
 	The document has the most Mojikumi sets it can have.	В документе уже максимальное число наборов Mojikumi.
-	The document is still open because its SVG Source draft is unsaved. Open SVG Source to review the draft.	Документ всё ещё открыт, потому что черновик «Исходного кода SVG» не сохранён. Откройте «Исходный код SVG», чтобы проверить черновик.
+	The document is still open because its SVG Source draft is unsaved. Open SVG Source to review the draft.	Документ всё ещё открыт, потому что черновик на панели «Исходный код SVG» не сохранён. Откройте «Исходный код SVG», чтобы проверить черновик.
 @msg	The document was reverted before its save started, so the save was canceled	Документ был возвращён к сохранённой версии до начала сохранения, поэтому сохранение отменено
 	The document was reverted. Reopen Width Point Edit.	Документ возвращён к сохранённой версии. Откройте «Редактирование точки ширины» заново.
 	The document was reverted. Reopen the dialog to edit saved names.	Документ возвращён к сохранённой версии. Откройте диалоговое окно заново, чтобы изменить сохранённые имена.
@@ -2353,10 +2747,12 @@ file-filter	Text	Текст
 	The drawing changed while downloading the material. Please add it again to the current drawing.	Пока скачивался материал, рисунок изменился. Добавьте материал в текущий рисунок ещё раз.
 	The drawing dragged from changed through Undo or Redo.	Рисунок, из которого перетаскивали, изменился из-за отмены или повтора действия.
 	The drawing dragged from was reverted.	Рисунок, из которого выполнялось перетаскивание, возвращён к сохранённой версии.
+	The drawing or the font changed before the kerning was ready. Choose Auto Space and Kern again.	Рисунок или шрифт изменились до того, как кернинг был готов. Выберите «Автоподбор интервалов и кернинга» ещё раз.
 	The drawing was closed while its export options were open	Рисунок был закрыт, пока были открыты его параметры экспорта
 	The drawing was reverted while its export options were open	Рисунок был возвращён к сохранённой версии, пока были открыты его параметры экспорта
 	The drawing was reverted while its file dialog was open	Рисунок был возвращён к сохранённой версии, пока было открыто его окно выбора файла
 @msg	The drawings changed. Export the family collection again.	Рисунки изменились. Экспортируйте коллекцию семейства ещё раз.
+	The dropped files could not be read. Add them with Import Fonts.	Не удалось прочитать перетащенные файлы. Добавьте их через «Импорт шрифтов».
 	The editable layers look different from the PDF artwork. Choose which version to open.	Редактируемые слои выглядят не так, как графика PDF. Выберите, какую версию открыть.
 	The editor added kerning pairs.	Редактор добавил кернинговые пары.
 	The editor found no new kerning pairs.	Редактор не нашёл новых кернинговых пар.
@@ -2367,6 +2763,7 @@ file-filter	Text	Текст
 @msg	The export returned no file contents	Экспорт не вернул содержимого файла
 @msg	The file chooser can only save “{_1}”: confirm “{name}” to save it	Окно выбора файла может сохранить только «{_1}»: подтвердите имя «{name}», чтобы сохранить файл
 @msg	The file chooser can only save “{name}”: choose a folder for all the files of this export	Окно выбора файла может сохранить только «{name}»: выберите папку для всех файлов этого экспорта
+	The file contains no new readable font faces.	В файле нет новых читаемых начертаний шрифта.
 @msg	The file is not an image	Файл не является изображением
 	The file of “{name}” has changed on disk.	Файл «{name}» изменился на диске.
 @msg	The file was written but is not a step of the action: an action does not keep PDF passwords	Файл записан, но не стал шагом действия: действие не хранит пароли PDF
@@ -2376,12 +2773,22 @@ file-filter	Text	Текст
 	The first transparency grid color. Set both colors the same for a solid background.	Первый цвет сетки прозрачности. Задайте одинаковые цвета, чтобы получить сплошной фон.
 	The folder's path is not Unicode text: choose another folder	Путь к папке не является текстом Unicode: выберите другую папку
 @msg	The folder's path is not Unicode text: choose another folder	Путь к папке не является текстом Unicode: выберите другую папку
+	The font already has the maximum number of mapped glyphs.	В шрифте уже максимальное число сопоставленных глифов.
+	The font collection has no face with supported outlines.	В коллекции шрифтов нет начертания с поддерживаемыми контурами.
+	The font could not be installed or removed.	Не удалось установить или удалить шрифт.
+	The font could not be kerned.	Не удалось выполнить кернинг шрифта.
+	The font could not be read.	Не удалось прочитать шрифт.
+	The font has no glyph with an outline.	В шрифте нет ни одного глифа с контуром.
 	The font list changed. Check where the font comes from now, then download it again	Список шрифтов изменился. Проверьте, откуда теперь берётся шрифт, и загрузите его ещё раз
 @msg	The font list changed. Check where the font comes from now, then download it again	Список шрифтов изменился. Проверьте, откуда теперь берётся шрифт, и загрузите его ещё раз
+	The font preview could not be drawn.	Не удалось отрисовать просмотр шрифта.
 @msg	The font project closed.	Проект шрифта закрыт.
+	The font store is outside the automation roots, so an agent can't change the fonts in it.	Хранилище шрифтов находится вне корней автоматизации, поэтому агент не может изменять шрифты в нём.
 @msg	The font was installed.	Шрифт установлен.
 	The font's name or style changed, so it was not removed.	Название или начертание шрифта изменилось, поэтому он не был удалён.
 @msg	The fonts are available now, so nothing was downloaded	Шрифты теперь доступны, поэтому ничего не загружено
+	The fonts are larger than 256 MiB together. Remove one and add this one again.	Общий размер шрифтов превышает 256 MiB. Удалите один и добавьте этот снова.
+	The fonts were not removed from this browser: {e}	Шрифты не удалены из этого браузера: {e}
 	The gradient changed while the Color Picker was open. Reopen this dialog to continue.	Градиент изменился, пока палитра цветов была открыта. Откройте это диалоговое окно заново, чтобы продолжить.
 	The gradient stop popover target has changed	Целевая точка всплывающего окна перехода градиента изменилась
 @msg	The image is the source art of a tracing	Изображение является исходным рисунком трассировки
@@ -2390,6 +2797,7 @@ file-filter	Text	Текст
 @msg	The installed font was updated.	Установленный шрифт обновлён.
 	The last launch of VectorCraft stopped while these plug-ins were loading. Any one of them, or none, may be what stopped it.	При прошлом запуске VectorCraft прервался во время загрузки этих модулей. Причиной остановки мог быть любой из них или ни один.
 	The layer holds a clipping mask.	Слой содержит маску обрезки.
+	The letters could not be read.	Не удалось прочитать буквы.
 @msg	The library already has these colors as `{_1}`	В библиотеке уже есть эти цвета под именем `{_1}`
 	The library was renamed or deleted. Pick another library or reopen this dialog.	Библиотека переименована или удалена. Выберите другую библиотеку или откройте это окно заново.
 	The lights changed while the Color Picker was open. Open it again to continue.	Источники света изменились, пока палитра цветов была открыта. Откройте её снова, чтобы продолжить.
@@ -2435,9 +2843,10 @@ file-filter	Text	Текст
 @msg	The selected characters moved to another frame when the type was laid out again. Select them again.	Выделенные символы переместились в другой фрейм при новой вёрстке текста. Выделите их ещё раз.
 	The selected repeats changed. Reopen this dialog to continue.	Выделенные повторы изменились. Откройте это окно заново, чтобы продолжить.
 	The selected text changed. Restore the selection to continue.	Выделенный текст изменился. Восстановите выделение, чтобы продолжить.
-	The selection changed. Run Export Selection again.	Выделение изменилось. Запустите «Экспортировать выделенное» ещё раз.
+	The selection changed. Run Export Selection again.	Выделение изменилось. Запустите «Экспортировать выделение» ещё раз.
 	The selection has no key object.	В выделении нет ключевого объекта.
 	The selection reached a search limit, so some shapes or fonts were not compared.	Выделение достигло предела поиска, поэтому некоторые фигуры или шрифты не сравнивались.
+	The session font byte limit has been reached.	Достигнут предел общего объёма шрифтов, загруженных за сеанс.
 	The set spaces these pairs.	Интервалы этих пар заданы в самом наборе.
 	The setting's place in the cutter's panel list, from 0.	Место параметра в списке панели плоттера, начиная с 0.
 	The setup command needs a path that can't be written as text, so there is no command to copy.	Для команды настройки нужен путь, который нельзя записать текстом, поэтому копировать нечего.
@@ -2445,7 +2854,7 @@ file-filter	Text	Текст
 	The shape click position is missing	Отсутствует точка, в которой щёлкнули, чтобы нарисовать фигуру
 	The size of each transparency grid square on screen.	Размер квадрата сетки прозрачности на экране.
 	The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.	Размер кнопок инструментов и их значков на панели «Инструменты», в её раскрывающихся группах и на созданных вами панелях. Остальная часть окна не меняется; «Масштаб интерфейса» меняет всё.
-	The size, angle and roundness of the Blob Brush can change at random or with your pen. Calligraphic, Art and Pattern brush strokes follow the Width tool.	Размер, угол и округлость «Кисти-кляксы» могут меняться случайно или от нажима пера. Мазки каллиграфической, художественной и узорной кистей учитывают изменения инструментом «Ширина».
+	The size, angle and roundness of the Blob Brush can change at random or with your pen. Calligraphic, Art and Pattern brush strokes follow the Width tool.	Размер, угол и округлость кисти «Кисть-клякса» могут меняться случайно или от нажима пера. Мазки каллиграфической, художественной и узорной кистей учитывают изменения инструментом «Ширина».
 	The slant axis requires upright base outlines.	Для оси наклона нужны прямые базовые контуры.
 	The slice selection changed while the dialog was open.	Выделение фрагментов изменилось, пока диалоговое окно было открыто.
 @msg	The source art must be in this document	Исходный рисунок должен находиться в этом документе
@@ -2474,7 +2883,7 @@ file-filter	Text	Текст
 	There is no current fill.	Текущая заливка не задана.
 @msg	There is no default printer: set PrintOptions.printerName	Нет принтера по умолчанию: задайте PrintOptions.printerName
 	There is no window to show New Document in.	Нет окна, в котором можно показать «Новый документ».
-	There is no window to show Proof Setup in.	Нет окна, в котором можно показать «Настройку цветопробы».
+	There is no window to show Proof Setup in.	Нет окна, в котором можно показать «Настройка цветопробы».
 	There is no window to show the dialog in	Нет окна, в котором можно показать диалоговое окно
 @msg	There is no window to show the dialog in.	Нет окна, в котором можно показать диалоговое окно.
 @msg	There isn't enough memory for the inks of a CMYK image, so it isn't shown.	Недостаточно памяти для красок изображения CMYK, поэтому оно не показано.
@@ -2495,12 +2904,16 @@ file-filter	Text	Текст
 	This frame shows no text in this font	В этой рамке не виден текст этим шрифтом
 	This graph design belongs to the document that opened the dialog.	Этот дизайн диаграммы относится к документу, в котором было открыто диалоговое окно.
 	This graphic style belongs to the document that opened the dialog.	Этот графический стиль относится к документу, в котором было открыто диалоговое окно.
+	This is on for agents that are set up without folders. An agent whose setup names folders can only use files in them.	Включено для агентов, настроенных без указания папок. Агент, в настройке которого указаны папки, может использовать файлы только в них.
+	This is the first layer for	Это первый слой для символа
+	This is the last layer for	Это последний слой для символа
 	This light can't take a color.	Этому источнику света нельзя задать цвет.
 @msg	This name can't be used.	Это имя использовать нельзя.
 	This part of the window has stopped	Эта часть окна перестала работать
 	This printer lists no options of its own here. Printer options are read from the printer's driver on macOS and Linux.	У этого принтера здесь нет собственных параметров. Параметры принтера читаются из его драйвера в macOS и Linux.
 	This source is already the first one.	Этот источник уже первый.
 	This source is already the last one.	Этот источник уже последний.
+	This switch is in the Control bar while the Width tool is active.	Этот переключатель находится на панели Control, пока активен инструмент «Ширина».
 	This switch is in the Control bar while the Width tool is active. Before you go there, choose Apply to keep the changes in this window or Cancel to discard them.	Этот переключатель находится на панели Control, пока активен инструмент «Ширина». Прежде чем перейти туда, нажмите «Применить», чтобы сохранить изменения в этом окне, или «Отмена», чтобы отказаться от них.
 	This switch is in the Control bar while the Width tool is active. The bar shows it with a document in view, outside Presentation Mode.	Этот переключатель находится на панели Control, пока активен инструмент «Ширина». Панель показывает его при открытом документе вне режима презентации.
 	This symbol belongs to the document that opened the dialog.	Этот символ относится к документу, в котором было открыто диалоговое окно.
@@ -2512,16 +2925,19 @@ file-filter	Text	Текст
 @msg	This workspace is too large to export	Эта рабочая среда слишком велика для экспорта
 	This workspace name is not available	Это имя рабочей среды недоступно
 @msg	This workspace name is not available	Это имя рабочей среды недоступно
+	Threaded type	Связанный текст
 	Tick	Засечка
 	Tick Width or Height.	Отметьте «Ширина» или «Высота».
 	Tick a target or a line of text.	Отметьте мишень или строку текста.
 	Tick at least one kind of container.	Отметьте хотя бы один вид контейнеров.
-	Tile Horizontally	Мозаика по горизонтали
-	Tile Vertically	Мозаика по вертикали
+	Tile Horizontally	Повтор по горизонтали
+	Tile Vertically	Повтор по вертикали
 	Tiles	Фрагменты
 	Tints of a Swatch	Оттенки образца
-	Tip	Совет
+	Tip	Кончик
 	Title Bar	Строка заголовка
+	Title Bar (System)	Строка заголовка (системная)
+	Title Bar (VectorCraft)	Строка заголовка (VectorCraft)
 	To Inside	Внутрь
 	To Outside	Наружу
 	To get the setup command, let AI agents use VectorCraft in the ArtCraft Launcher's settings.	Чтобы получить команду настройки, разрешите ИИ-агентам использовать VectorCraft в настройках ArtCraft Launcher.
@@ -2535,6 +2951,7 @@ file-filter	Text	Текст
 	Too many file bytes are waiting for import options. Finish an import and open the file again.	Слишком много данных файлов ожидает параметров импорта. Завершите один из импортов и откройте файл снова.
 	Too small	Слишком мало
 	Tool Condition:	Состояние инструмента:
+	Tool Icon Size	Размер значков инструментов
 	Tool Icons	Значки инструментов
 	Tool Settings…	Настройки инструмента…
 	Toolbar: Add Command	Панель инструментов: добавить команду
@@ -2551,9 +2968,13 @@ file-filter	Text	Текст
 	Top Right X:	Верхний правый X:
 	Top Right Y:	Верхний правый Y:
 	Top bearing	Верхний полуапрош
+	Top left	Сверху слева
+	Top right	Сверху справа
 	Top, Bottom and Sides	Сверху, снизу и по бокам
 	Top-Left Corner	Левый верхний угол
+	Torn-Off Tool Groups in a Row	Отделённые группы инструментов в один ряд
 	Total Width	Общая ширина
+	Touch Controls	Сенсорное управление
 	Trace Strokes as Single Lines	Трассировать обводки как одиночные линии
 	Tracing Settings	Настройки трассировки
 	Tracing images and comparing fonts…	Трассировка изображений и сравнение шрифтов…
@@ -2573,8 +2994,11 @@ file-filter	Text	Текст
 @msg	TracingOptions.{name} has no value for the Split view	у TracingOptions.{name} нет значения для вида с разделением
 @msg	TracingOptions.{name} is out of range: {range}	TracingOptions.{name} вне диапазона: {range}
 @msg	TracingOptions.{name} must be a {kind} value	TracingOptions.{name} должен быть значением {kind}
+	Trademark	Товарный знак
 	Traditional Forms	Традиционные формы
 	Trailing Zeros	Конечные нули
+	Transform Again Follows Undo History	«Трансформировать снова» учитывает историю отмен
+	Transform Each with Key Object	«Трансформировать каждый» с ключевым объектом
 	Transform Mode	Режим трансформирования
 	Transparency Amount	Величина прозрачности
 	Transparency Dither	Дизеринг прозрачности
@@ -2587,15 +3011,19 @@ file-filter	Text	Текст
 	Trim Marks	Метки подрезки
 @msg	Trim View hides the guides and the grid; turn it off first	«Просмотр с подрезкой» скрывает направляющие и сетку; сначала выключите его
 	Trim mark weight	Толщина меток подрезки
+	Try These First	Сначала попробуйте это
 	Turn Off	Выключить
 	Turn Off Data Recovery for Complex Documents	Отключать восстановление данных для сложных документов
 	Turn On	Включить
 	Turn On Font and Language Pack Downloads	Включить скачивание шрифтов и языковых пакетов
+	Turn Your Drawings into a Font	Превратите свои рисунки в шрифт
 	Turn each selected object or group into a character. You can also drag art from the canvas onto this window.	Превратить каждый выделенный объект или группу в символ. Рисунок можно также перетащить с холста в это окно.
 	Turn filled shapes into strokes along their middle. Select them and choose Object › Plug-ins › Path Precision Tools › Centerline. Variable Width keeps the thick and thin parts of strokes with open ends.	Превращайте фигуры с заливкой в обводки по их середине. Выделите их и выберите «Объект» › «Модули» › «Инструменты точной правки контуров» › «Осевая линия». «Переменная ширина» сохраняет толстые и тонкие части обводок с открытыми концами.
+	Turn it on, and Help › Search Commands also finds settings inside panels, dialogs and Preferences.	Включите этот параметр, и «Справка › Поиск команд» будет находить также настройки на панелях, в диалоговых окнах и в окне «Настройки».
 	Turn on Move Artwork with Artboard or Scale Artwork with Artboard to use this option.	Чтобы использовать этот параметр, включите «Перемещать иллюстрацию вместе с монтажной областью» или «Масштабировать иллюстрацию вместе с монтажной областью».
 	Turn on Rotate by Tone to use this option.	Чтобы использовать этот параметр, включите «Поворачивать по тону».
 	Turn on Save Changes to File Automatically, and the app saves the .vectorcraft document in front every few minutes. Save a new document yourself the first time, in the .vectorcraft format.	Включите «Автоматически сохранять изменения в файл», и приложение будет сохранять активный документ .vectorcraft каждые несколько минут. Новый документ в первый раз сохраните сами в формате .vectorcraft.
+	Turn on Variable Width in the Image Trace panel to keep the widths of lines you trace as strokes.	Включите «Переменная ширина» на панели «Трассировка изображения», чтобы сохранить толщину линий, трассируемых как обводки.
 	Turn this off to suspend Smart Guides and every snapping mode without changing which ones are on.	Выключите параметр, чтобы приостановить умные направляющие и все режимы привязки, не меняя набор включённых.
 	Turn type into shapes	Превратите текст в фигуры
 	Twirl Rate	Скорость закручивания
@@ -2607,8 +3035,10 @@ file-filter	Text	Текст
 @msg	Type a resolution from 1 to 2400 ppi	Введите разрешение от 1 до 2400 ppi
 	Type a sample text.	Введите образец текста.
 	Type along a path	Текст вдоль контура
+	Type and Color	Текст и цвет
 	Type characters, the start of a code such as U+00E, or a glyph name.	Введите символы, начало кода, например U+00E, или имя глифа.
 	Type is written as glyph outlines, which need no fonts.	Текст записывается контурами глифов, которым не нужны шрифты.
+	Type on a path	Текст по контуру
 	Type one character for each object, in the order shown. A group is one character.	Введите по одному символу для каждого объекта в показанном порядке. Группа считается одним символом.
 	Type or paste your text: it wraps inside the shape.	Введите или вставьте текст: он переносится внутри фигуры.
 	Type side	Сторона текста
@@ -2622,7 +3052,11 @@ file-filter	Text	Текст
 @msg	TypedArray.{name} constructor returned a typed array that is too short	конструктор TypedArray.{name} вернул слишком короткий типизированный массив
 @msg	TypedArray.{name} must be called on a typed array constructor	TypedArray.{name} нужно вызывать для конструктора типизированного массива
 	UFO Folder…	Папка UFO…
+	UFOZ font source	Исходный файл шрифта UFOZ
 	UI Badges	Значки интерфейса
+	USB (unavailable)	USB (недоступно)
+	Ukrainian	Украинский
+	Underline and strikethrough	Подчёркивание и зачёркивание
 	Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.	Отмена и повтор возвращают и ту трансформацию, которую повторяет команда «Трансформировать снова», так что она повторяет последнюю в текущем состоянии истории. Если параметр выключен, повторяется последняя выполненная трансформация.
 	Ungroup Keeps Clipping Masks	Разгруппировка сохраняет маски обрезки
 	Ungroup Selected	Разгруппировать выбранное
@@ -2658,15 +3092,18 @@ file-filter	Text	Текст
 @msg	Unsupported VectorCraft workspace file version	Неподдерживаемая версия файла рабочей среды VectorCraft
 	Unsupported characters	Неподдерживаемые символы
 	Up or Down	Стрелка вверх или вниз
+	Update	Обновить
 	Update check is not supported in the web browser.	Проверка обновлений в веб-браузере не поддерживается.
 	Update class	Обновить класс
 	Update linked metrics	Обновить связанные метрики
 	Update the installed font after each edit while Create Font is open.	Обновлять установленный шрифт после каждой правки, пока открыто «Создать шрифт».
 	Updating the centerline preview…	Обновление просмотра осевой линии…
+	Updating {font}…	Обновление {font}…
 	Uppercase	Прописные
 	Use @anchor to align a mark to the first component's matching base anchor.	Используйте @anchor, чтобы выровнять диакритический знак по соответствующему базовому якорю первого компонента.
 	Use Artboard Size	Использовать размер монтажной области
 	Use Artwork Color	Использовать цвет графики
+	Use Checkmarks for Menu Toggles	Использовать галочки для переключателей в меню
 	Use Fonts Embedded in Imported PDFs	Использовать шрифты, внедрённые в импортированные PDF
 	Use Import PDF Text As when importing the PDF pages of an AI file. Restored editing artwork keeps its editable type.	Применяет «Импортировать текст PDF как» при импорте страниц PDF из файла AI. В восстановленном редактируемом рисунке текст остаётся редактируемым.
 	Use Last Corner Radius	Последний радиус угла
@@ -2687,20 +3124,25 @@ file-filter	Text	Текст
 	Uses 96 SVG pixels per inch. Pixel-sized and unitless artwork opens at 75% of its legacy size when neither root dimension is physical.	Использует 96 пикселей SVG на дюйм. Графика с размерами в пикселях или без единиц открывается в масштабе 75% от прежнего размера, если ни один из размеров корневого элемента не задан в физических единицах.
 	Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font.	Использует встроенные в PDF глифы для импортированного текста, когда его шрифт отсутствует; если выключено, применяется запасной шрифт.
 	Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute.	Использует замкнутые фигуры и контуры глифов, чтобы находить визуальные центры для выравнивания и распределения.
+	Value	Значение
 	Values	Значения
 	Variable Width	Переменная ширина
 	Variable Width Profile: {profile}	Профиль переменной ширины: {profile}
+	Variable font axes	Оси вариативного шрифта
 	Variation base character (U+0041)	Базовый символ вариации (U+0041)
 	Variation selector (U+FE00)	Селектор варианта (U+FE00)
 	Variations	Вариации
 	Variations:	Вариации:
+	Vector Bevel	Векторная фаска
 	Vector Bevel gives shapes and type a carved edge that you can still change. Six Artistic effects, such as Neon Glow and Plastic Wrap, now follow the tones and edges of your art.	«Векторная фаска» придаёт фигурам и тексту резной край, который можно менять и дальше. Шесть художественных эффектов, например «Неоновое свечение» и «Целлофановая упаковка», теперь следуют тонам и краям рисунка.
+	Vector Bevel…	Векторная фаска…
 	Vector Quality:	Качество векторов:
 	VectorCraft Nightly's updates come from ArtCraft Launcher.	Обновления VectorCraft Nightly приходят из ArtCraft Launcher.
 	VectorCraft Workspace	Рабочая среда VectorCraft
 	VectorCraft shortcut set	Набор сочетаний клавиш VectorCraft
 	VectorCraft stores this choice. Windows Copy and Cut offer simple paths independently of it.	VectorCraft хранит этот выбор. Копирование и вырезание в Windows предлагают простые контуры независимо от него.
 	Vehicle Icons	Значки транспорта
+	Version (for example 1.025)	Версия (например, 1.025)
 	Vertical Align Outside Bottom	Выровнять снаружи снизу по вертикали
 	Vertical Align Outside Top	Выровнять снаружи сверху по вертикали
 	Vertical Diacritic Position	Положение диакритических знаков по вертикали
@@ -2711,26 +3153,40 @@ file-filter	Text	Текст
 	Vertical Shear	Наклон по вертикали
 	Vertical Text Alignment	Вертикальное выравнивание текста
 	Vertical advance	Вертикальный шаг
+	Vertical alignment	Вертикальное выравнивание
 	Vertical forms (A=B)	Вертикальные формы (A=B)
 	Vertical line gap	Межстрочный зазор по вертикали
 	Vertical origin	Вертикальное начало координат
 	Vertical scale	Масштаб по вертикали
 	Vertical space advance	Вертикальный шаг пробела
+	Vertical text	Вертикальный текст
 	Vertical writing	Вертикальное письмо
 	View Document As:	Показывать документ как:
+	View › Perspective Grid	Просмотр › Сетка перспективы
+	View › Perspective Grid › One Point Perspective	Просмотр › Сетка перспективы › Одноточечная перспектива
+	View › Perspective Grid › Three Point Perspective	Просмотр › Сетка перспективы › Трёхточечная перспектива
+	View › Perspective Grid › Two Point Perspective	Просмотр › Сетка перспективы › Двухточечная перспектива
 	Visual Bounds	Видимые границы
+	WOFF font	Шрифт WOFF
+	WOFF2 font	Шрифт WOFF2
 	Wait for the canceled cutter operation to finish.	Дождитесь завершения отменённой операции плоттера.
 	Wait for the cutter panel request to finish before exporting a cut file.	Дождитесь завершения запроса к панели плоттера, прежде чем экспортировать файл резки.
+	Wait for the fonts of the selected glyphs to finish reading.	Дождитесь окончания чтения шрифтов выбранных глифов.
 	Waiting for the cutter to be ready…	Ожидание готовности плоттера…
 	Waiting for the cutter to find the registration marks…	Ожидание, пока плоттер найдёт метки совмещения…
 	Warehouse	Склад
 	Warichu Settings can only change the document where it was opened.	«Параметры Warichu» могут изменять только тот документ, в котором это окно было открыто.
 	Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.	Окно «Параметры Warichu» открывается с включённым просмотром, поэтому текст показывает каждое изменение по мере внесения. При закрытии окна состояние флажка просмотра сохраняется в этой настройке.
+	Warn When Type Runs Over an Artboard's Edge	Предупреждать, когда текст выходит за край монтажной области
 	Warning! This is an experimental tool. Save all your files before using it!	Внимание! Это экспериментальный инструмент. Сохраните все файлы перед его использованием!
 	Waves	Волны
 	Web Snap	Привязка к web
 	Web and Scripting	Веб и сценарии
+	Web font package	Пакет веб-шрифта
 @msg	WebP colour profile: {e}	цветовой профиль WebP: {e}
+	Weight master families	Семейства мастеров насыщенности
+	Weight master families with findings	Семейства мастеров насыщенности с замечаниями
+	Weight master families without findings	Семейства мастеров насыщенности без замечаний
 	Weight masters (A=B)	Мастера насыщенности (A=B)
 	Western (ISO 8859-1)	Западная (ISO 8859-1)
 	What draws the window's title bar from the next start: System uses the desktop's, VectorCraft uses its own on every desktop, and Automatic uses its own only where the desktop draws none.	Чем рисуется строка заголовка окна со следующего запуска: «Система» берёт строку рабочего стола, «VectorCraft» всегда использует собственную, а «Автоматически» использует собственную только там, где рабочий стол её не рисует.
@@ -2743,7 +3199,10 @@ file-filter	Text	Текст
 	When you drag a curved segment, the handle nearer the pointer moves more, so the curve bends mostly where you grab it. Off, both handles move alike. Keep Handle Angles When Reshaping Segments and Shift-drag override this.	При перетаскивании изогнутого сегмента ближний к указателю маркер сдвигается сильнее, поэтому кривая изгибается в основном там, где вы её взяли. Если параметр выключен, оба маркера сдвигаются одинаково. «Сохранять углы маркеров при изменении формы сегментов» и перетаскивание с Shift имеют приоритет.
 	When {app} is closed	Когда {app} закрыт
 	Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.	Там, где обводка шире, чем позволяет крутизна кривой, внутренняя сторона обводки останавливается в центре кривизны: на холсте, в команде «Обвести обводку» и при экспорте в PDF, EPS и SVG.
+	Where two flips mirror the same copy, two mirrors the same way cancel, and a mirror each way turns it halfway around.	Там, где на одну копию действуют два отражения, отражения в одну сторону гасят друг друга, а отражения в разные стороны поворачивают её на пол-оборота.
 	Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.	Направление размещения интерфейса: «Язык» следует языку интерфейса, справа налево для арабского, иврита и персидского; «Слева направо» и «Справа налево» сохраняют одно направление для всех языков.
+	While Held	При удержании
+	While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp.	Пока включены «Разрешить ИИ-агентам использовать это окно» и «Разрешить управление агентам», приложения ИИ на этом компьютере могут использовать это окно через vectorcraft-cli mcp.
 	While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft.	Пока включены «Разрешить ИИ-агентам использовать это окно» и «Разрешить управление агентам», приложения ИИ на этом компьютере могут использовать это окно через vectorcraft-cli mcp. Агенты открывают и сохраняют файлы только в своих папках, по умолчанию это Documents/ArtCraft/Agents/VectorCraft.
 	While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.	Пока вы перетаскиваете скобку текста по окружности или эллипсу, вокруг показываются деления через каждые 5 градусов, и скобка привязывается к ближайшему из них.
 	While you drag with the Rotate View tool, shows a red cross guide centered on the canvas.	При перетаскивании инструментом «Поворот вида» показывает красную крестообразную направляющую в центре холста.
@@ -2810,7 +3269,9 @@ file-filter	Text	Текст
 	< 1 sec	< 1 с
 	<Opacity Mask>	<Непрозрачная маска>
 	Width Points/Profile	Точки ширины/профиль
+	Width and Height in {unit}	Ширина и высота, единицы: {unit}
 	Width axis	Ось ширины
+	Width profiles	Профили ширины
 	Width: Maximum	Ширина: максимум
 	Width: Mode	Ширина: режим
 @msg	Window: a palette needs a named engine, which keeps its controls and handlers after the script ends; put a #targetengine line with a name other than main at the top of the script	Window: палитре нужен именованный движок, который сохраняет её элементы управления и обработчики после завершения сценария; добавьте в начало сценария строку #targetengine с именем, отличным от main
@@ -2818,6 +3279,7 @@ file-filter	Text	Текст
 	With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.	Если включены умные направляющие и «Привязать к касательной», перетаскиваемый объект останавливается там, где его контур касается соседнего контура или сразу двух, если раньше не выровняются его границы.
 	With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.	Если включены умные направляющие, объект, который перетаскивают за внутреннюю часть, привязывается ближайшей опорной точкой или краем также к опорным точкам и контурам других объектов, если раньше не выровняются его границы.
 	With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown.	Если включены умные направляющие, выполняет привязку к краям и центрам фрагментов, нарисованных инструментом «Фрагмент», пока фрагменты показаны.
+	With no Repeater selected, it sets how new Repeaters start. With one selected, it changes that Repeater only.	Если повтор не выделен, задаёт начальное значение для новых повторов. Если повтор выделен, меняет только его.
 	With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.	Инструментом «Прямое выделение» при перетаскивании маркера направления с Cmd/Ctrl оба маркера опорной точки удлиняются или укорачиваются на одинаковый процент, сохраняя направления. Если параметр выключен, противоположный маркер зеркально повторяет перетаскиваемый с той же длиной.
 	With the Reflect tool, a drag draws the mirror line from the point where you press to the pointer, and an outline shows where moved art was. Hold Alt/Option as you release to keep the original and add a copy. When off, a drag turns the mirror line about the reference point.	Инструментом «Отражение» перетаскивание проводит линию отражения от точки нажатия к указателю, а контур показывает, где находились перемещённые объекты. Удерживайте Alt/Option при отпускании, чтобы сохранить оригинал и добавить копию. Если параметр выключен, перетаскивание поворачивает линию отражения вокруг точки отсчёта.
 	With the Scissors tool, the nearest point a click could cut is highlighted while you hover, even while the pointer is not on that point.	При наведении инструмента «Ножницы» подсвечивается ближайшая точка, в которой щелчок может разрезать контур, даже если указатель не находится на ней.
@@ -2841,11 +3303,15 @@ file-filter	Text	Текст
 	Wrote the panel settings to the cutter.	Настройки панели записаны в плоттер.
 	Wrote {bytes} bytes to {file}.	Записано байт: {bytes}, файл {file}.
 	X (mm):	X (мм):
+	X position	Положение по X
 	X {x}, Y {y}, width {width}, height {height}.	X {x}, Y {y}, ширина {width}, высота {height}.
+	X, Y, W and H step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters with the arrow keys, the wheel or a drag on the label. When off, they step by 1, as in the other units. The position of ruler guides and the lengths in Artboard Options step as if this were always on.	Значения X, Y, W и H в дюймах, сантиметрах, футах, футах и дюймах, ярдах и метрах меняются с шагом 0.1 клавишами со стрелками, колесом или перетаскиванием по подписи. Если выключено, шаг равен 1, как в остальных единицах. Положение направляющих линеек и длины в параметрах монтажной области меняются так, как если бы этот параметр всегда был включён.
+	X-height	Высота строчных
 	XMP metadata templates	Шаблоны метаданных XMP
 	Y (mm):	Y (мм):
 	Y places the cut down from the media's top edge. CAMM-GL III writes Y up from the cut's bottom edge, so Y does not move the cut in the file: the cut starts at the origin set on the machine.	Y отсчитывает положение реза вниз от верхнего края материала. CAMM-GL III записывает Y вверх от нижнего края реза, поэтому Y не сдвигает рез в файле: рез начинается в начале координат, заданном на устройстве.
 	Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.	Y отсчитывает положение реза вниз от верхнего края материала. HP-GL записывает Y вверх от нижнего края материала, если задана длина материала, а иначе от нижнего края реза, поэтому без длины материала Y не сдвигает рез в файле.
+	Y position	Положение по Y
 	Yellow Angle	Угол жёлтого
 	Zero Margins on Body Tag	Нулевые поля в теге body
 	Zeros	Нули
@@ -3276,6 +3742,7 @@ file-filter	Text	Текст
 @msg	an object cannot go into itself	объект нельзя поместить внутрь самого себя
 @msg	an object lies past what the cross-reference table holds	объект лежит дальше, чем вмещает таблица перекрёстных ссылок
 @msg	anchor is required	требуется anchor
+	and {n} more	и ещё {n}
 @plural	and {n} more|and {n} more	и ещё {n}|и ещё {n}|и ещё {n}
 @msg	app.preferences holds at most {MAX_KEYS} keys	app.preferences хранит не более {MAX_KEYS} ключей
 @msg	app.preferences holds at most {MAX_TOTAL_BYTES} bytes	app.preferences хранит не более {MAX_TOTAL_BYTES} байт
@@ -3349,6 +3816,8 @@ file-filter	Text	Текст
 @msg	concat exceeds the maximum safe length	concat превышает максимальную безопасную длину
 @msg	contents must be a string	contents должен быть строкой
 @msg	contents must be a string or a number	contents должен быть строкой или числом
+	copies	шт.
+	copy	копия
 @msg	couldn't start the download: {e}	не удалось начать загрузку: {e}
 @msg	cropTo is not a crop box	cropTo не является рамкой обрезки
 @msg	dash needs a length that is not 0	для dash нужна длина, не равная 0
@@ -3458,6 +3927,7 @@ file-filter	Text	Текст
 @msg	imageCapture cannot write to a path that is not valid UTF-8: {path}	imageCapture не может записать по пути, который не является допустимой строкой UTF-8: {path}
 @msg	imageCapture needs a File	для imageCapture нужен объект File
 @msg	imageCapture writes a PNG file: give it a name that ends with .png	imageCapture записывает файл PNG: задайте имя, оканчивающееся на .png
+	in	дюйм.
 @msg	index must be a whole number	index должен быть целым числом
 @msg	inseparable: at most {KINSOKU_CATEGORY_MAX} characters in all	inseparable: всего не более {KINSOKU_CATEGORY_MAX} символов
 @msg	insert needs an index	для insert нужен index
@@ -3650,6 +4120,7 @@ font-technology	Variable	Вариативные
 @msg	leading must be from 0.1 to 5000 points	leading должен быть от 0.1 до 5000 пунктов
 @msg	length must be a whole number from 0 to {left}	length должна быть целым числом от 0 до {left}
 @msg	linkPages takes true, false or null	linkPages принимает true, false или null
+	lock	блокировка
 @msg	manifest is {size} bytes (limit {MAX_MANIFEST_BYTES})	манифест занимает {size} байт (предел {MAX_MANIFEST_BYTES})
 @msg	matrix must be a Matrix with a finite {k}	matrix должна быть объектом Matrix с конечным {k}
 @msg	minPpi must be from 1 to 9600	minPpi должно быть от 1 до 9600
@@ -3663,7 +4134,7 @@ font-technology	Variable	Вариативные
 @msg	missing `provider` (see conceptVector.providers)	отсутствует `provider` (см. conceptVector.providers)
 @msg	missing `saved`: true or false	отсутствует `saved`: true или false
 @msg	missing handles	отсутствуют handles
-@msg	missing name (the style `from` replaces)	отсутствует name (стиль, который заменяет `from`)
+@msg	missing name (the style `from` replaces)	отсутствует name (стиль, который будет заменён стилем `from`)
 @msg	missing value	отсутствует значение
 @msg	module file limit ({MAX_FILES}) reached	достигнуто ограничение на число файлов модулей ({MAX_FILES})
 @msg	module file not found: {specifier}	файл модуля не найден: {specifier}
@@ -3734,6 +4205,7 @@ font-technology	Variable	Вариативные
 @msg	no window to show the {kind} dialog	нет окна, в котором можно показать диалоговое окно {kind}
 @msg	no workspace `{key}`	нет рабочей среды `{key}`
 @msg	no writer configured	модуль записи не настроен
+	none	нет
 @msg	none of the fonts could be loaded	не удалось загрузить ни один из шрифтов
 @msg	not a VectorCraft proof setup file	это не файл настроек цветопробы VectorCraft
 @msg	not a color table: an .act file is 768 or 772 bytes long and uses 1 to 256 colors	это не таблица цветов: файл .act занимает 768 или 772 байта и содержит от 1 до 256 цветов
@@ -3821,6 +4293,7 @@ font-technology	Variable	Вариативные
 @msg	select one image or an unexpanded Image Trace object	выделите одно изображение или неразобранный объект трассировки изображения
 @msg	select two or more circles to bridge: {why}	выделите две или более окружности, чтобы соединить их мостом: {why}
 @msg	selectTool needs a tool name, as a string	для selectTool нужно имя инструмента в виде строки
+	selected	выделено
 @msg	selected must be a PathPointSelection value	selected должен быть значением PathPointSelection
 @msg	selected objects must be in a layer or group without live structural roles	выделенные объекты должны находиться в слое или группе без динамических структурных ролей
 @msg	selection: give an item of this list, its index or null	selection: укажите элемент этого списка, его индекс или null
@@ -3875,10 +4348,10 @@ font-technology	Variable	Вариативные
 @msg	the Find text is empty	текст для поиска пуст
 @msg	the Flare Tool Options dialog is gone	диалоговое окно «Параметры инструмента „Блик“» больше не существует
 @msg	the Flatten Transparency dialog is closed	диалоговое окно «Объединить прозрачности» закрыто
-@msg	the Indexed Color dialog is gone	диалоговое окно «Индексированные цвета» больше не существует
+@msg	the Indexed Color dialog is gone	диалоговое окно «Преобразовать в индексированные цвета» больше не существует
 @msg	the New Document profile {profile} could not be read: {reason}	не удалось прочитать профиль «Новый документ» {profile}: {reason}
 @msg	the PICT file is damaged	файл PICT повреждён
-@msg	the Placement Options target is missing	отсутствует цель «Параметров размещения»
+@msg	the Placement Options target is missing	отсутствует цель окна «Параметры размещения»
 @msg	the Promise executor is not a function	исполнитель Promise не является функцией
 @msg	the Recolor with Preset target is missing	отсутствует цель перекрашивания по набору
 @msg	the SVG Filter dialog is gone	диалоговое окно «Фильтр SVG» больше не существует
@@ -4293,7 +4766,7 @@ font-technology	Variable	Вариативные
 @msg	viewed must be true or false	viewed должен быть true или false
 	web package	веб-пакет
 @msg	width and height must be positive	width и height должны быть положительными
-@msg	with New Art Has Basic Appearance off, new art takes the selected object's appearance: deselect it or turn the option on	при выключенном параметре «Новые объекты с базовым оформлением» новые объекты получают оформление выделенного: снимите выделение или включите параметр
+@msg	with New Art Has Basic Appearance off, new art takes the selected object's appearance: deselect it or turn the option on	при выключенном параметре «Новый рисунок имеет основное оформление» новые объекты получают оформление выделенного: снимите выделение или включите параметр
 @msg	x and y must both be numbers from -1000000 to 1000000	x и y должны быть числами от -1000000 до 1000000
 @msg	x, y, width and height must be finite	x, y, width и height должны быть конечными числами
 @msg	zOrder needs a ZOrderMethod value	для zOrder нужно значение ZOrderMethod
@@ -4322,6 +4795,7 @@ font-technology	Variable	Вариативные
 	{count} more	ещё {count}
 @msg	{count} presets are more than one file holds ({TRACE_PRESET_MAX_COUNT}): export fewer with `names`	наборов ({count}) больше, чем вмещает один файл ({TRACE_PRESET_MAX_COUNT}): экспортируйте меньше с помощью `names`
 	{drawn} of {total} letters drawn	Нарисовано букв: {drawn} из {total}
+	{export} export failed: {error}	Сбой экспорта ({export}): {error}
 @msg	{e}.{m} is not available yet	{e}.{m} пока недоступно
 @msg	{e}; its editing data couldn't be read either ({why})	{e}; данные редактирования тоже не удалось прочитать ({why})
 @msg	{field} takes text	{field} принимает текст
@@ -4467,6 +4941,9 @@ font-technology	Variable	Вариативные
 	{language} spelling and hyphenation need a Language pack.	Для орфографии и переносов нужен языковой пакет: {language}.
 	{language} spelling needs a Language pack.	Для проверки орфографии ({language}) нужен языковой пакет.
 @msg	{len} bytes is over the {MAX_CATALOG_BYTES}-byte limit	{len} байт превышает ограничение в {MAX_CATALOG_BYTES} байт
+	{letter} and 1 more letter are not drawn yet	Буква {letter} и ещё 1 буква пока не нарисованы
+	{letter} and {count} more letters are not drawn yet	Буква {letter} и другие буквы ({count}) пока не нарисованы
+	{letter} is not drawn yet	Буква {letter} ещё не нарисована
 	{mapped} of {total} mapped, {missing} missing	Сопоставлено {mapped} из {total}, отсутствует: {missing}
 @msg	{message} (no window to ask in)	{message} (нет окна, чтобы спросить)
 @msg	{method} needs a File	для {method} нужен объект File
@@ -5088,6 +5565,7 @@ page-box	Trim	Обрезной формат
 	One File of the Selection	Один файл из выделения
 	Start at:	Начать с:
 	{name} (Face {number})	{name} (начертание {number})
+	{name} (Plug-in)	{name} (модуль)
 	{name} (custom)	{name} (свой)
 @msg	{name} Iterator.prototype.next was called on a value that is not a {name} Iterator	{name} Iterator.prototype.next вызван для значения, не являющегося {name} Iterator
 @msg	{name} already has that name	{name} уже имеет это имя
@@ -5157,6 +5635,7 @@ page-box	Trim	Обрезной формат
 	{setting} is on	{setting}: включено
 	{setting} is on while the key is held	{setting}: включено, пока удерживается клавиша
 	{setting} is set to {value}	{setting}: задано значение {value}
+	{setting}, in {window}	{setting} («{window}»)
 @msg	{source} is not a gradient	{source} не является градиентом
 @plural	{step} {n} Object|{step} {n} Objects	{step}: {n} объект|{step}: {n} объекта|{step}: {n} объектов
 	{tool} Group	Группа: {tool}
@@ -7562,7 +8041,7 @@ digits	Malayalam	Малаялам
 	Shows the bounding box while you move the selection or draw a shape.	Показывает ограничивающую рамку, пока вы перемещаете выделение или рисуете фигуру.
 	Create Trim Marks draws Japanese-style marks instead of Roman ones.	«Создать метки подрезки» рисует метки в японском стиле вместо западных.
 	New art takes only the fill and stroke of the selection; off, it takes the selected object's whole appearance.	Новые объекты получают только заливку и обводку выделения; если выключено, они получают всё оформление выделенного объекта.
-	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	Изменение ширины или высоты на панели «Трансформировать», панели «Свойства» или панели управления пропорционально меняет другой размер.
+	Changing the width or height in the Transform panel, the Properties panel or the Control bar changes the other in proportion.	Изменение ширины или высоты на панели «Трансформировать», панели «Свойства» или панели Control пропорционально меняет другой размер.
 	A live rectangle's properties show one Corner Radius field for all four corners; off, each corner has its own field.	Свойства динамического прямоугольника показывают одно поле «Радиус угла» для всех четырёх углов; если выключено, у каждого угла своё поле.
 	What edits in the Transform panel transform: the object, its pattern tiles or both; Default follows Transform Pattern Tiles.	Что трансформируют изменения на панели «Трансформировать»: объект, плитки его узора или и то и другое; «По умолчанию» следует «Трансформировать плитки узора».
 	With one symbol instance selected, the Transform panel uses the symbol's registration point as its reference point.	Когда выделен один экземпляр символа, панель «Трансформировать» использует точку регистрации символа как опорную точку.
@@ -7722,6 +8201,7 @@ digits	Malayalam	Малаялам
 	Revert to the saved version of “{name}”?	Вернуться к сохранённой версии «{name}»?
 	Replace “{name}”, the file this document was opened from?	Заменить «{name}» — файл, из которого открыт этот документ?
 	Opening it left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it.	При открытии было пропущено то, что VectorCraft пока не умеет читать ({what}), поэтому замена файла потеряет это навсегда. Чтобы сохранить это, сохраните документ под другим именем.
+	“Let agents use files outside their folders” is on: an agent can open, change and replace any file that you can. Click to open Preferences › AI Integrations.	Включён параметр «Разрешить агентам использовать файлы вне их папок»: агент может открывать, изменять и заменять любые файлы, доступные вам. Нажмите, чтобы открыть «Настройки › Интеграции с ИИ».
 	“{name}” already exists. Replace it?	«{name}» уже существует. Заменить?
 	The name in the save panel was “{typed}”; VectorCraft added the file type's extension. Replacing the file overwrites its contents.	Имя в окне сохранения было «{typed}», а VectorCraft добавил расширение типа файла. Замена файла перезапишет его содержимое.
 	Revolve…	Вращение…
@@ -9076,14 +9556,14 @@ axis	Both	Оба
 	Dock to Right	Прикрепить справа
 	Dock Toolbar	Прикрепить панель инструментов
 	Float Toolbar	Сделать панель инструментов плавающей
-	Control Bar Options	Параметры панели управления
+	Control Bar Options	Параметры панели Control
 	Tool Options	Параметры инструмента
 	Object Options	Параметры объекта
 	Image Options	Параметры изображения
 	Vertical Alignment	Вертикальное выравнивание
 	Align and Distribute	Выровнять и распределить
 	Document Options	Параметры документа
-	Dock Control Bar	Прикрепить панель управления
+	Dock Control Bar	Прикрепить панель Control
 	Drag to float the toolbar	Перетащите, чтобы сделать панель инструментов плавающей
 	Drag to the window's left or right edge to dock	Перетащите к левому или правому краю окна для прикрепления
 	Float Tool Group	Сделать группу инструментов плавающей
