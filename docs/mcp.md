@@ -5467,7 +5467,8 @@ word but `clockwise` and `counterclockwise`, the default, is refused for every e
 is refused for it before its first step runs, also when the word is in a step of an `action.batch` inside it.
 `effect.setParams` with `puckerBloatAmount: "half"` halves the `amount` in `params` for each Pucker & Bloat it changes;
 the amounts of other effects stay. Actions recorded when an anchor moved half the amount play with it. Any word but
-`half` and `full`, the default, is refused in the same way.
+`half` and `full`, the default, is refused in the same way. A step that applies a Pucker & Bloat takes only `full`
+beside its amount.
 `effect.apply` and `effect.setParams` accept `onArt: true` on a whole path or compound path (`item: null`) that is not a
 guide or clipping path. A new effect there has `onArt: true` unless `params` gives `onArt: false`. On a fill or stroke, on
 other objects and in an effect saved without the option, it is off. When `params` leave `onArt` out, `effect.apply` takes
@@ -11996,8 +11997,9 @@ already walks Image Trace. Short agent entry points:
   `scribbleAngle: null` loads and saves as null and plays counterclockwise, so taking the null out of a file turns the
   angle the other way. A step that applies a Pucker & Bloat holds its `amount` doubled in the file, because earlier
   versions move an anchor half as far, and loading halves it: a step recorded with `amount` 40 is saved with 80. An
-  `amount` past 100 either way is saved as it is, with `puckerBloatAmount: "full"` beside the step's `params`. With any other word there the amount is
-  loaded as it is, and the step is refused when it plays. An
+  `amount` past 100 either way is saved as it is, with `puckerBloatAmount: "full"` beside the step's `params`. Loading
+  treats `"half"` like an omitted word, halving the amount, and treats `null` like `"full"`. With any other word, the
+  amount is loaded as it is and the step is refused when it plays. An
   `effect.setParams` step with an `amount` and no `puckerBloatAmount` loads with `puckerBloatAmount: "half"`, and saving
   it omits the word again and keeps the number unchanged. Other `effect.setParams` steps with an `amount` are saved with
   `puckerBloatAmount: "full"`. An explicit `puckerBloatAmount: null` in one loads and saves as null and plays as `full`.

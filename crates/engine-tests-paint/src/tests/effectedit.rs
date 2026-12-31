@@ -353,14 +353,17 @@ fn a_batch_checks_the_pucker_and_bloat_word_before_saving() {
         assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
         assert!(!path.exists(), "saved: {saved}");
     }
-    // A saved step that applies the effect takes its amount as it is, so only `full` may be beside it.
+    // An apply takes its amount as given, so only `full` may be beside it.
     for (command, name) in [("effect.apply", "effect"), ("appearance.addEffect", "id")] {
         for word in ["most", "half"] {
             let apply = json!({name: "distort.puckerBloat", "params": {"amount": 45}, "puckerBloatAmount": word});
             let batch = json!({"commands": [batch["commands"][0], {"command": command, "params": apply}]});
-            let err = s.replay("command.batch", &batch).unwrap_err().to_string();
-            assert!(err.contains("`puckerBloatAmount` must be full"), "{command}, {word}: {err}");
-            assert!(!path.exists(), "{command}, {word}");
+            for saved in [false, true] {
+                let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+                let err = ran.unwrap_err().to_string();
+                assert!(err.contains(command) && err.contains("`puckerBloatAmount` must be full"), "{word}, saved: {saved}: {err}");
+                assert!(!path.exists(), "{command}, {word}, saved: {saved}");
+            }
         }
     }
     let shadow = json!({"effect": "stylize.dropShadow", "ids": [id.0], "item": null, "puckerBloatAmount": "most"});

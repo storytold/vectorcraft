@@ -206,6 +206,8 @@ pub(crate) fn convert_read_list(list: &mut ActionList) {
 #[cfg(test)]
 mod tests {
     use craft::automation::actions::Action;
+    use vectorcraft_doc::NodeId;
+    use vectorcraft_engine::Session;
 
     use super::super::{files, model};
     use super::*;
@@ -354,6 +356,29 @@ mod tests {
         assert_eq!((&again["version"], &again["actions"][0]["steps"]), (&json!(1), &steps));
     }
 
+    /// Played, an apply and an edit from before give the effect half their amounts.
+    #[test]
+    fn an_action_set_from_before_replays_with_halved_amounts() {
+        let steps = json!([
+            {"command": "effect.apply", "params": {"effect": PUCKER_BLOAT, "params": {"amount": 80}}},
+            {"command": "effect.setParams", "params": {"index": 0, "params": {"amount": 100}}},
+        ]);
+        let file = json!({"format": "vcactions", "version": 1, "name": "Old", "actions": [{"name": "Hatch", "steps": steps}]});
+        let actions = read(&file.to_string());
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let square = session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let id = NodeId(square["id"].as_u64().unwrap());
+
+        let steps = &actions[0].steps;
+        assert_eq!(steps.len(), 2);
+        for (step, amount) in steps.iter().zip([40.0, 50.0]) {
+            session.replay(&step.command, &step.params).unwrap();
+            let effect = &session.doc().unwrap().doc.node(id).unwrap().appearance.effects[0];
+            assert_eq!(effect.params["amount"].as_f64(), Some(amount), "{}", step.command);
+        }
+    }
+
     /// The file holds a new Pucker & Bloat's amount doubled, for the versions that move an anchor half
     /// of it. They can't move one by an amount past 100%, so a file with one, also in a batch, is
     /// version 15 and holds it as it is. Every step reads back as it was and adds what
@@ -386,8 +411,7 @@ mod tests {
     }
 
     /// Earlier versions ignore the word beside an edit's angle or amount, so a file with an edit
-    /// recorded here is one they refuse, also in a batch. One from before keeps its version, and so does
-    /// an edit of another value.
+    /// recorded here needs version 15 even in a batch preview or an excluded step.
     #[test]
     fn an_edit_that_counts_as_it_does_now_needs_version_15() {
         let now = [json!({"params": {"angle": 45}}), json!({"params": {"amount": 40}}), json!({"params": {"amount": 40}, "puckerBloatAmount": null})];
@@ -396,12 +420,22 @@ mod tests {
             json!({"params": {"amount": 40}, "puckerBloatAmount": "half"}),
             json!({"params": {"spacing": 3}}),
         ];
-        for (edits, version) in [(now, 15), (before, 1)] {
+        for (edits, version) in [(now, 15_u32), (before, 1)] {
             for params in edits {
-                let batch = json!({"commands": [{"command": "effect.setParams", "params": params}]});
-                for step in [("effect.setParams", params.clone()), ("command.batch", batch)] {
-                    let file: Value = serde_json::from_str(&files::write_set("New", &[action(std::slice::from_ref(&step))])).unwrap();
-                    assert_eq!(file["version"], json!(version), "{params} in {}", step.0);
+                let step = json!({"command": "effect.setParams", "params": params});
+                let batch = json!({"commands": [step]});
+                let preview = json!({"discard": true, "commands": [{"command": "select.all"}], "preview": step});
+                let plain = action(&[("effect.setParams", params.clone())]);
+                let mut excluded = plain.clone();
+                excluded.disabled.insert(0);
+                for (case, action, expected) in [
+                    ("plain", plain, version),
+                    ("batch", action(&[("command.batch", batch)]), version),
+                    ("preview", action(&[("command.batch", preview)]), version),
+                    ("excluded", excluded, version.max(2)),
+                ] {
+                    let file: Value = serde_json::from_str(&files::write_set("New", &[action])).unwrap();
+                    assert_eq!(file["version"], json!(expected), "{params} in {case}");
                 }
             }
         }

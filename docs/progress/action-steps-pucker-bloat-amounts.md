@@ -7,7 +7,7 @@ Actions with a Pucker & Bloat step move the anchors as far as they did in the ve
 
 Tests
 
-- `crates/ui-egui/src/panels/actions/effect_values.rs`: `an_action_set_from_before_moves_the_anchors_as_far`, `a_saved_action_set_reads_back_with_its_amounts`, `an_edit_that_counts_as_it_does_now_needs_version_15`, `the_word_beside_an_applied_amount_says_how_it_is_read`, `preferences_keep_the_amounts_and_read_those_from_before`
+- `crates/ui-egui/src/panels/actions/effect_values.rs`: `an_action_set_from_before_moves_the_anchors_as_far`, `an_action_set_from_before_replays_with_halved_amounts`, `a_saved_action_set_reads_back_with_its_amounts`, `an_edit_that_counts_as_it_does_now_needs_version_15`, `the_word_beside_an_applied_amount_says_how_it_is_read`, `preferences_keep_the_amounts_and_read_those_from_before`
 - `crates/engine-tests-paint/src/cmd/effectcmd/tests.rs`: `an_amount_given_as_half_is_halved_for_a_pucker_and_bloat_only`
 - `crates/engine-tests-paint/src/tests/effectedit.rs`: `a_batch_checks_the_pucker_and_bloat_word_before_saving`
 - `crates/engine-tests-files/src/tests/nativefile.rs`: `saved_effect_values_of_each_document_version_keep_their_outlines`, for the values in documents

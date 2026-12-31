@@ -1253,9 +1253,7 @@ fn check_effect_value_words(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a word other than `full` beside the amount of a saved step that applies a Pucker & Bloat.
-/// Reading an action set halves an amount from before and takes its word away, so the command takes
-/// every amount as it is.
+/// Allows only `full` beside an applied Pucker & Bloat amount. Missing and null words use `full`.
 fn check_applied_amount_word(id: &str, params: &Value) -> Result<()> {
     let word = params.get("puckerBloatAmount").filter(|word| !word.is_null() && *word != "full");
     if word.is_some() && super::effectcmd::requested_effect(params) == Some(vectorcraft_doc::pucker_bloat::PUCKER_BLOAT) {
@@ -1303,6 +1301,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
             check_effect_params(id, effect, given)?;
         }
+        check_applied_amount_word(id, params)?;
     } else if id == "effect.setParams" {
         check_effect_value_words(id, params)?;
     }
