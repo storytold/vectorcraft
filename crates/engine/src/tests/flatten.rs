@@ -189,6 +189,31 @@ fn move_to_layer_above(s: &mut Session, ids: &[u64]) -> NodeId {
     id
 }
 
+/// On a knockout page, the art of a top layer at 0% opacity removes the art below it. A flattening for a
+/// file without transparency draws that hole as the canvas does.
+#[test]
+fn a_clear_layer_on_a_knockout_page_removes_the_art_below_it() {
+    let _settings = settings_lock();
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0000ff");
+    let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
+    let layer = move_to_layer_above(&mut s, &[red]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(layer).unwrap().opacity = 0.0;
+    doc.page_knockout = true;
+    let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+    let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+    let flat = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for (what, shown) in [("canvas", picture(&s)), ("file", flat)] {
+        for (x, y, want) in [(80.5, 80.5, [255u8; 3]), (20.5, 20.5, [0, 0, 255])] {
+            let color = pixel(&shown, Point::new(x, y));
+            for (got, want) in color.into_iter().zip(want) {
+                assert!(got.abs_diff(want) <= 2, "{what}, at {x}, {y}: {color:?}");
+            }
+        }
+    }
+}
+
 /// A flattened document shows a layer at the top of the document with the layer's own opacity, blend
 /// mode, opacity mask, isolated blending, knockout group, effects, fill and clipping mask, over the
 /// art of the layer below.
@@ -277,19 +302,17 @@ fn assert_shown_as(s: &Session, flat: &vectorcraft_doc::Document, points: &[(f64
     }
 }
 
-/// In a flattened document, Knockout Group of a top layer acts on a stroke of the layer itself that is
-/// see-through and paints two objects, or that uses Multiply, and Isolate Blending acts on a Multiply
-/// stroke of a group in the layer. A fill or stroke of a layer that paints several objects is one
-/// element of the knockout group with an object opacity, which the shape it knocks out ignores. One
-/// that paints a single object keeps its own opacity in that shape, so it looks the same without the
-/// setting.
+/// In a flattened document, Knockout Group of a top layer acts on a stroke of the layer itself that uses
+/// Multiply, and Isolate Blending acts on a Multiply stroke of a group in the layer. A see-through stroke
+/// of a layer that paints two objects keeps its own opacity in the shape it knocks out, as over one
+/// object, so it looks the same with Knockout Group as without it.
 #[test]
 fn a_flattened_document_applies_the_settings_of_a_layer_to_strokes_of_layers_and_groups() {
     use vectorcraft_color::BlendMode;
     use vectorcraft_doc::{Appearance, Knockout};
     let _settings = settings_lock();
-    // A point where the setting changes what shows: the stroke over the red, and the stroke beside it.
-    for (kind, changed_at) in [("knockout", (65.0, 100.0)), ("blending knockout", (65.0, 100.0)), ("isolate", (55.0, 100.0))] {
+    // A point where the setting can change what shows: the stroke over the red, and the stroke beside it.
+    for (kind, shown_at) in [("knockout", (65.0, 100.0)), ("blending knockout", (65.0, 100.0)), ("isolate", (55.0, 100.0))] {
         let mut s = session();
         rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
         let mut art = vec![rect(&mut s, 60.0, 60.0, 80.0, 80.0, "#ff0000")];
@@ -314,11 +337,13 @@ fn a_flattened_document_applies_the_settings_of_a_layer_to_strokes_of_layers_and
         } else {
             above.appearance = look.into();
         }
-        let at = Point::new(changed_at.0, changed_at.1);
+        let at = Point::new(shown_at.0, shown_at.1);
         let without = pixel(&picture(&s), at);
         let above = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(layer).unwrap();
         (above.knockout, above.isolate) = if kind == "isolate" { (Knockout::Neutral, true) } else { (Knockout::On, false) };
-        assert_ne!(pixel(&picture(&s), at), without, "{kind}: the setting changes the art");
+        let with = pixel(&picture(&s), at);
+        let same = with.into_iter().zip(without).all(|(a, b)| a.abs_diff(b) <= 3);
+        assert_eq!(same, kind == "knockout", "{kind}: {without:?} without the setting, {with:?} with it");
         let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap();
         let flat = flat.unwrap_or_else(|| panic!("{kind}: the layer is flattened"));
         assert!(!flat.layers.iter().any(|l| l.shows_transparency()), "{kind}: no transparency is left");

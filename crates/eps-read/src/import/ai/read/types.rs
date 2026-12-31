@@ -62,6 +62,55 @@ impl NodeRoom {
     }
 }
 
+/// How many times the parts that objects may hold are read, for the styles that their objects don't take.
+pub(super) const STYLE_READS: usize = 16;
+
+/// The room for the parts ([`crate::import::ai::style::ArtStyle::parts`]) of the graphic styles that the
+/// objects of an import take: each object holds its own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StyleRoom {
+    /// The most parts the objects hold.
+    most: usize,
+    held: usize,
+    /// The parts of the styles read for an object, whether it took them or not.
+    read: usize,
+}
+
+impl StyleRoom {
+    /// The room for `most` parts.
+    pub(super) fn of(most: usize) -> Self {
+        Self { most, held: 0, read: 0 }
+    }
+
+    /// Counts the reading of a style of `parts` for one more object. Without room for the object to hold
+    /// them, or for reading them, it isn't counted and returns false.
+    pub(super) fn read(&mut self, parts: usize) -> bool {
+        let read = self.read.saturating_add(parts);
+        let fits = self.held.saturating_add(parts) <= self.most && read <= self.most.saturating_mul(STYLE_READS);
+        if fits {
+            self.read = read;
+        }
+        fits
+    }
+
+    /// Counts what the reader of a definition, lent this room, read since: `after` is what it has left. What
+    /// its objects hold counts once the definition is kept.
+    pub(super) fn take_reads(&mut self, after: Self) {
+        self.read = after.read;
+    }
+
+    /// An object took the style of `parts` that was read for it.
+    pub(super) fn hold(&mut self, parts: usize) {
+        self.held = self.held.saturating_add(parts);
+    }
+
+    /// The parts that the objects hold.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.held
+    }
+}
+
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
 /// by the type, members and anchors in it, and in other blends by the members and anchors laid out past
@@ -972,6 +1021,8 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data includes the file's bytes, also when they are too many for `document`.
+    pub(super) included: bool,
     /// The data names the file for its page to include (`%%IncludeFile:`).
     pub(super) named: bool,
     /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
@@ -980,8 +1031,8 @@ pub(super) struct Place {
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
     pub(super) hidden: bool,
-    /// What it holds can't be read: operands of another shape, a second `` ` ``, or a document
-    /// included in it that doesn't end.
+    /// What it holds can't be read: operands of another shape, a second `` ` ``, a second nonempty
+    /// included document body, or an included document that doesn't end.
     pub(super) broken: bool,
 }
 
@@ -1040,14 +1091,14 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
-/// An included EPS whose linked preview becomes a placed document after variable binding.
+/// An included EPS whose linked preview becomes a placed document once it is settled where placed files go.
 #[derive(Debug)]
 pub struct PlacedEps {
     /// The linked image.
     pub id: NodeId,
-    /// The document that replaces the image unless an image variable binds it.
+    /// The document that replaces the image.
     pub placed: vectorcraft_doc::PlacedDocument,
-    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
 
@@ -1061,6 +1112,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 /// What the open result says of placed files: they show the preview the file keeps of them.
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
+
+/// What the open result says of placed files whose bytes the data includes and that come in as linked
+/// previews or placeholders without them. The note stays when the linked files are found.
+pub const PLACED_COPIES_LEFT_OUT: &str = "copies of placed files saved in the file are left out: only links to those files are kept";
 
 /// What the open result says of placed files the file's page has the pixels of: they show those.
 pub const LINKED_PAGE_PICTURES: &str =
@@ -1142,6 +1197,16 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 /// the effects that aren't read, or without the style where more of it isn't.
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
+/// The note when an object has no [`StyleRoom`] for its style. It keeps its drawn look if it has one.
+/// Otherwise it keeps what it was written with and takes the style's transparency where the style applies.
+pub(crate) const STYLES_PAST_LIMIT: &str =
+    "objects whose graphic styles have more fills, strokes and effects together than VectorCraft reads came in without their live appearance";
+
+/// The note for definitions of symbols, patterns and brush art left out because the file has more of them
+/// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects
+/// ([`NodeRoom`]) than are read.
+pub(crate) const DEFINITIONS_LEFT_OUT: &str = "symbols, patterns and brush art past VectorCraft's limits were left out";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

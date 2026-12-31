@@ -37,7 +37,7 @@ fn uses_clear_members(n: &Node, keeps_wraps: bool) -> bool {
 /// With `keeps_wraps`, objects with text wrap options stay in it, and so does all in them.
 pub(super) fn drawn_root(d: &Document, id: NodeId, keeps_wraps: bool) -> Option<Node> {
     let root = d.node(id)?;
-    let mut knockout = d.page_knockout;
+    let mut knockout = d.in_knockout_page(id);
     for n in d.ancestry(id).into_iter().flatten().filter_map(|a| d.node(a)) {
         if draws_nothing(n, knockout) {
             return Some(Node::group(id, vec![]));
@@ -57,7 +57,8 @@ pub(super) fn drawn_root(d: &Document, id: NodeId, keeps_wraps: bool) -> Option<
 /// on it. Layers at the top of the document that are hidden, templates or at 0% opacity stay as they are.
 pub fn without_clear_art(d: &Document) -> Cow<'_, Document> {
     let draws = |l: &Node| l.visible && !l.is_template() && l.opacity > 0.0;
-    let drawn = |l: &Arc<Node>| if draws(l) { without_clear_members(l, d.page_knockout, false) } else { None };
+    let knocks = d.layers_in_knockout_page();
+    let drawn = |l: &Arc<Node>| if draws(l) { without_clear_members(l, knocks(l.id), false) } else { None };
     let layers: Vec<Option<Node>> = d.layers.iter().map(drawn).collect();
     let definitions = DrawnDefinitions::of(d);
     if layers.iter().all(Option::is_none) && definitions.is_empty() {
@@ -171,8 +172,9 @@ impl<'a> SymbolShapes<'a> {
             unused: HashSet::new(),
             pending: vec![],
         };
+        let knocks = d.layers_in_knockout_page();
         for layer in &d.layers {
-            shapes.visit(layer, d.page_knockout, false);
+            shapes.visit(layer, knocks(layer.id), false);
         }
         for tile in d.patterns.iter().flat_map(|p| &p.art) {
             shapes.visit(tile, false, false);
@@ -222,6 +224,10 @@ impl<'a> SymbolShapes<'a> {
     fn visit_shown(&mut self, n: &Node, in_knockout: bool, used: bool) {
         if let Some(mask) = &n.extras().mask {
             self.visit(&mask.art, false, true);
+        }
+        // A Repeat measures the instances in this object by the art of their symbols.
+        if let Some(laid_out) = &n.extras().laid_out_as {
+            self.visit(laid_out, false, true);
         }
         self.visit_effect_symbols(n);
         self.queue_brushes(n);
@@ -418,6 +424,24 @@ mod tests {
             *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(plain), Arc::new(holder)];
             let drawn = without_clear_art(&d);
             assert_eq!(drawn.symbols[0].art.children().map(Vec::len), Some(left), "{case}, {symbol}");
+        }
+    }
+
+    /// A Repeat lays out its copies by the art of the symbols whose instances print replaced in its source, so
+    /// that art stays whole, also when no instance of the symbol is left in the document.
+    #[test]
+    fn a_symbol_keeps_the_clear_art_that_a_repeat_measures_in_place_of_its_source() {
+        for (symbol, kept, left) in [("Pair", true, 2), ("Outer", true, 2), ("Pair", false, 1)] {
+            let mut d = with_symbols();
+            let mut drawn = Arc::unwrap_or_clone(square(&mut d, 0.0, 1.0));
+            if kept {
+                drawn.extras_mut().laid_out_as = Some(Arc::new(instance(&mut d, symbol)));
+            }
+            let repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(drawn)], 5.0, 5.0);
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(repeat));
+            let output = without_clear_art(&d);
+            assert_eq!(output.symbols[0].art.children().map(Vec::len), Some(left), "{symbol}, kept: {kept}");
         }
     }
 

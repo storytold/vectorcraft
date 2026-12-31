@@ -2,6 +2,7 @@
 //! art retained underneath. Recipes select topology regions; source edits re-evaluate them in
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param,
     recorded_switch_or, switch_or,
@@ -69,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove from Shaper Group",
             [],
             None,
-            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id}",
+            "{source: id, group?: id (default: the Shaper Group that holds `source`)} take one original shape out of its Shaper Group: it becomes a path just above the group, keeps its look, takes the text wrap options of the group when it has some and is selected, and Construction mode ends; the group's result is computed again from the shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also releases the clipping mask. In Construction mode, a Selection-tool move that ends with an original shape wholly outside the bounds the group's original shapes had does the same in the move's undo step (object.transform's `releaseOutside`) → {id, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             release_source
         ),
@@ -421,7 +422,14 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     out
 }
 
-fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap, undrawn: &[Undrawn]) -> Result<Vec<Arc<Node>>> {
+/// The faces and strokes of a Shaper Group, each with an id from `fresh`.
+fn generated(
+    fresh: &mut dyn FnMut() -> NodeId,
+    src: &[Arc<Node>],
+    spec: &ShaperSpec,
+    map: &BuilderMap,
+    undrawn: &[Undrawn],
+) -> Result<Vec<Arc<Node>>> {
     if spec.faces.len() + spec.edges.len() > MAX_EDITS {
         return Err(bad("shaper.scribble", "too many Shaper edits"));
     }
@@ -446,7 +454,7 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         let Some(source) = edit.and_then(|e| e.paint_source).or_else(|| fill_source(src, region)).and_then(|i| src.get(i)) else { continue };
         let path = po::unite_all(&indices.iter().filter_map(|i| map.regions.get(*i).map(|r| (&r.0.path, FillRule::NonZero))).collect::<Vec<_>>());
         let style = edit.and_then(|e| e.paint.clone()).unwrap_or_else(|| (*source.appearance).clone());
-        let mut n = Node::path(d.alloc_id(), path, fill_style(style));
+        let mut n = Node::path(fresh(), path, fill_style(style));
         n.opacity = source.opacity;
         n.blend = source.blend;
         n.name = Some(format!("{FILL_PREFIX}{i}"));
@@ -474,7 +482,7 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         if style.stroke_paint().is_none() {
             continue;
         }
-        let mut n = Node::path(d.alloc_id(), piece.path.clone(), stroke_style(style));
+        let mut n = Node::path(fresh(), piece.path.clone(), stroke_style(style));
         n.opacity = source.opacity;
         n.blend = source.blend;
         n.name = Some(format!("{STROKE_PREFIX}{i}"));
@@ -482,6 +490,40 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
     }
     out.extend(join_strokes(strokes));
     Ok(out)
+}
+
+/// The children of the Shaper Group `group` with the faces and strokes `made` in place of its own. One with the
+/// name of an earlier one keeps that one's id.
+fn with_generated(group: &Node, made: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let mut children = group.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
+    let old_ids: BTreeMap<&str, NodeId> =
+        group.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
+    for mut n in made {
+        if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
+            Arc::make_mut(&mut n).id = *id;
+        }
+        children.push(n);
+    }
+    children
+}
+
+/// Makes the result of `group`, a Shaper Group in stored art, again when its originals changed since `before`,
+/// with ids from `fresh` for faces and strokes that it did not have. It keeps the result it has when its
+/// originals no longer make one.
+pub(super) fn follow_originals(before: &Node, group: &mut Node, fresh: &mut dyn FnMut() -> NodeId) {
+    if source_group(group).is_none() {
+        return;
+    }
+    let src = sources(group);
+    if sources(before) == src {
+        return;
+    }
+    let spec = group.extras().shaper.as_deref().cloned().unwrap_or_default();
+    let Ok(made) = map_of(&src).and_then(|(map, undrawn)| generated(fresh, &src, &spec, &map, &undrawn)) else { return };
+    let children = with_generated(group, made);
+    if let Some(own) = group.children_mut() {
+        *own = children;
+    }
 }
 
 fn changed_shaper_groups(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
@@ -602,15 +644,8 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
                 }
             }
         }
-        let mut children = current.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
-        let old_ids: BTreeMap<&str, NodeId> =
-            current.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
-        for mut n in generated(d, &src, &spec, &map, &undrawn)? {
-            if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
-                Arc::make_mut(&mut n).id = *id;
-            }
-            children.push(n);
-        }
+        let made = generated(&mut || d.alloc_id(), &src, &spec, &map, &undrawn)?;
+        let children = with_generated(&current, made);
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = Some(Box::new(spec));
         if let Some(ch) = n.children_mut() {
@@ -637,11 +672,21 @@ fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
 }
 
-/// Fails when one of `rows` is a Shaper Group's sources group, the row that holds its original shapes: without it
+/// Whether `id` is a Shaper Group's sources group, the row that holds its original shapes.
+pub(super) fn is_source_group(doc: &Document, id: NodeId) -> bool {
+    doc.parent_of(id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == id)
+}
+
+/// The lowest index that art can take in `parent`: above the sources group of a Shaper Group, which is found
+/// by its place at the bottom ([`source_group`]).
+pub(super) fn lowest_index(doc: &Document, parent: Option<NodeId>) -> usize {
+    usize::from(parent.and_then(|p| doc.node(p)).and_then(source_group).is_some())
+}
+
+/// Fails when one of `rows` is a Shaper Group's sources group ([`is_source_group`]): without it
 /// the group has nothing to draw and is removed ([`refresh`]), and the shapes moved out are transparent.
 pub(super) fn keep_source_groups(doc: &Document, rows: &[NodeId]) -> Result<()> {
-    let holds_originals = |id: &NodeId| doc.parent_of(*id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == *id);
-    if rows.iter().any(holds_originals) {
+    if rows.iter().any(|id| is_source_group(doc, *id)) {
         return Err(EngineError::Other("a Shaper Group's sources group stays in the group: move the shapes in it instead".into()));
     }
     Ok(())
@@ -855,7 +900,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         source.name = Some(SOURCES.into());
         source.opacity = 0.0;
         let mut children = vec![Arc::new(source)];
-        children.extend(generated(d, &src, &spec, &map, &undrawn)?);
+        children.extend(generated(&mut || d.alloc_id(), &src, &spec, &map, &undrawn)?);
         let id = d.alloc_id();
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
@@ -1065,6 +1110,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.expand")?;
+    // test-lint: allow kept-box the box of a Shaper Group does not hold the original shapes, which are removed
     s.edit_keeping_template_sources("Expand Shaper Group", &[id], |d, sel| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = None;
@@ -1090,8 +1136,8 @@ fn holder(d: &Document, source: NodeId) -> Option<NodeId> {
 
 /// Take each of `shapes` (group, original shape) out of its Shaper Group and put it just above that
 /// group; the shapes taken out are selected, alone when `only`, else along with what was
-/// selected. A shape has the text wrap options of its group when the group has some
-/// ([`Node::text_wrap_to_give`]). [`refresh`] then computes each group's result again, or removes a
+/// selected. A shape has the text wrap options of its group when the group has some for it
+/// ([`Node::text_wrap_to_give`], [`Node::gives_text_wrap_to`]). [`refresh`] then computes each group's result again, or removes a
 /// group that holds no shape any more. Construction mode ends when one of those groups was in it.
 fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<()> {
     let sources: Vec<NodeId> = {
@@ -1104,14 +1150,16 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let mut order = shapes.to_vec();
         order.sort_by_key(|(_, source)| std::cmp::Reverse(d.position(*source).map_or(0, |p| p.1)));
         let taken: Vec<NodeId> = order.iter().map(|(_, source)| *source).collect();
+        let before = d.clone();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
-                let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
+                let takes = |g: &&Node| d.node(source).is_some_and(|n| g.gives_text_wrap_to(n));
+                let wrap = d.node(group).filter(takes).and_then(|g| g.text_wrap_to_give(d.node(source)));
                 let node = Node::with_text_wrap(&d.remove(source)?, wrap);
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
             }
-            Ok(())
+            super::intertwine::fit_freed_wraps(&before, d, taken.iter().copied())
         })?;
         if only {
             sel.set(shapes.iter().map(|(_, source)| *source));
@@ -1140,8 +1188,10 @@ fn release_source(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(id_param(p, "group").ok_or_else(|| bad(C, "group must be the id of a Shaper Group"))?),
     };
     let group = group.filter(|g| held == Some(*g)).ok_or_else(|| bad(C, "the shape is not an editable original shape of that Shaper Group"))?;
-    take_out(s, &[(group, source)], true)?;
-    Ok(json!({"id": source.0}))
+    let ((), wrap_dropped) = with_dropped(|| take_out(s, &[(group, source)], true))?;
+    let mut reply = json!({"id": source.0});
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// What `object.transform`'s `releaseOutside` checks once the move is made: each of `ids` that is
@@ -1168,8 +1218,8 @@ pub(crate) fn wholly_outside(b: Rect, bounds: Rect) -> bool {
 pub(crate) enum Released {
     /// No shape lies outside.
     None,
-    /// The shapes outside were taken out of their groups.
-    Taken,
+    /// The shapes outside were taken out of their groups. `wrap_dropped`: objects lost text wrap options.
+    Taken { wrap_dropped: bool },
     /// The shapes outside stayed in their groups, for this reason.
     Refused(EngineError),
 }
@@ -1191,14 +1241,15 @@ pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)])
     }
     // Shapes the group can't be computed from without the ones taken out keep it as it is, and so
     // does a group that is the last source of a Template Repeater: the edit is rolled back, and the
-    // move stays a plain move.
-    if let Err(e) = take_out(s, &outside, false) {
-        return Ok(Released::Refused(e));
-    }
+    // move stays a plain move, with no text wrap options lost.
+    let wrap_dropped = match with_dropped(|| take_out(s, &outside, false)) {
+        Ok(((), dropped)) => dropped,
+        Err(e) => return Ok(Released::Refused(e)),
+    };
     if let Some(it) = &mut s.doc_mut()?.interaction {
         it.label = "Remove from Shaper Group".into();
     }
-    Ok(Released::Taken)
+    Ok(Released::Taken { wrap_dropped })
 }
 
 #[cfg(test)]

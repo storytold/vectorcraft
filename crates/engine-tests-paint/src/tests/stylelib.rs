@@ -111,6 +111,93 @@ fn paper_cutout_style_applies_to_an_object_and_undoes_together() {
     assert_eq!(doc(&s).node(id).unwrap().appearance, before);
 }
 
+/// The inside of a square, a circle and a star with each filter style is near the style's fill, or drawn in
+/// black strokes on white, and shows the filter's texture.
+#[test]
+fn painted_and_textured_styles_keep_their_colors_on_any_shape() {
+    use std::collections::BTreeMap;
+
+    // The columns and rows inside each shape, clear of its outline.
+    let insides = [(30..70, 30..70), (130..170, 30..70), (240..260, 43..63)];
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let mut seen = 0;
+    for library in ["painted-sketched", "textures"] {
+        for g in &cmd::stylelib::library(&session(), library).unwrap().1.styles {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 300, "height": 100}));
+            for (shape, place) in [
+                ("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})),
+                ("shape.ellipse", json!({"x": 110, "y": 10, "width": 80, "height": 80})),
+                ("shape.star", json!({"cx": 250, "cy": 53, "radius1": 43, "radius2": 20, "points": 5})),
+            ] {
+                run(&mut s, shape, place);
+                run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": g.name, "apply": true}));
+            }
+            let drawn = vectorcraft_render::Renderer::new().render(doc(&s), 300, 100, craft_geom::Affine::IDENTITY, &opts);
+            for (columns, rows) in insides.clone() {
+                let mut counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+                for (x, y) in rows.flat_map(|y| columns.clone().map(move |x| (x, y))) {
+                    let [r, g, b, _] = drawn.pixel(x, y);
+                    *counts.entry([r, g, b]).or_default() += 1;
+                }
+                let all: usize = counts.values().sum();
+                let mean = [0, 1, 2].map(|c| counts.iter().map(|(v, n)| f64::from(v[c]) * *n as f64).sum::<f64>() / all as f64);
+                match g.name.as_str() {
+                    // Black strokes on white.
+                    "Charcoal Shade" | "Fine Pen" => assert!((30.0..180.0).contains(&mean[0]), "{}: {mean:?}", g.name),
+                    // Panes of a gradient between black borders.
+                    "Leaded Glass" => assert!(mean[0] > 90.0 && mean[0] > 2.0 * mean[2], "{}: {mean:?}", g.name),
+                    _ => {
+                        let Paint::Solid { color, .. } = g.appearance.fill_paint() else { panic!("{}: a solid fill", g.name) };
+                        let far = color.to_rgba8(1.0).into_iter().zip(mean).map(|(fill, v)| (f64::from(fill) - v).abs()).fold(0.0, f64::max);
+                        assert!(far < 40.0, "{}: {mean:?} is {far} from the fill", g.name);
+                    }
+                }
+                // Ink Contour draws along the outline only.
+                assert!(counts.len() > 1 || g.name == "Ink Contour", "{} is one flat color", g.name);
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 3 * 15);
+}
+
+/// The weave of Pastel Heather is as light in each quarter of a shape as in the others.
+#[test]
+fn pastel_heather_weaves_evenly_across_any_shape() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 300, "height": 100}));
+    for (shape, place) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})),
+        ("shape.ellipse", json!({"x": 110, "y": 10, "width": 80, "height": 80})),
+        ("shape.star", json!({"cx": 250, "cy": 53, "radius1": 43, "radius2": 20, "points": 5})),
+    ] {
+        run(&mut s, shape, place);
+        run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Pastel Heather", "apply": true}));
+    }
+    let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
+    let drawn = vectorcraft_render::Renderer::new().render(doc(&s), 300, 100, craft_geom::Affine::IDENTITY, &opts);
+    for (shape, left, middle) in [("square", 0, 50), ("circle", 100, 50), ("star", 200, 53)] {
+        // The sum of each channel and the number of the pixels that the shape covers, by quarter.
+        let mut quarters = [([0.0; 3], 0.0); 4];
+        for (x, y) in (0..100).flat_map(|y| (left..left + 100).map(move |x| (x, y))) {
+            let [color @ .., alpha] = drawn.pixel(x, y);
+            if alpha == 255 {
+                let (sum, count) = &mut quarters[usize::from(x >= left + 50) + 2 * usize::from(y >= middle)];
+                sum.iter_mut().zip(color).for_each(|(sum, v)| *sum += f64::from(v));
+                *count += 1.0;
+            }
+        }
+        let fewest = quarters.iter().fold(f64::MAX, |fewest, (_, count)| fewest.min(*count));
+        assert!(fewest > 400.0, "{shape}: {quarters:?}");
+        let means = quarters.map(|(sum, count)| sum.map(|v| v / count));
+        for c in 0..3 {
+            let (least, most) = means.iter().fold((f64::MAX, f64::MIN), |(least, most), mean| (least.min(mean[c]), most.max(mean[c])));
+            assert!(most - least < 4.0, "{shape}, channel {c}: {means:?}");
+        }
+    }
+}
+
 #[test]
 fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let mut s = session();
@@ -125,10 +212,10 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let want = [
         ("Washed Blue", "#8ab9c9", "artistic.sponge"),
         ("Bristle Ochre", "#c4975a", "artistic.paintDaubs"),
-        ("Pastel Heather", "#a78ca5", "artistic.roughPastels"),
-        ("Charcoal Shade", "#666666", "sketch.charcoal"),
+        ("Pastel Heather", "#a78ca5", "texture.texturizer"),
+        ("Charcoal Shade", "#666666", "sketch.graphicPen"),
         ("Ink Contour", "#d9e2df", "brushStrokes.inkOutlines"),
-        ("Wet Ink", "#637b85", "brushStrokes.sumiE"),
+        ("Wet Ink", "#3a4b54", "artistic.smudgeStick"),
         ("Fine Pen", "#8f8b80", "sketch.graphicPen"),
     ];
     assert_eq!(listed, want.iter().map(|&(n, f, e)| (n, f, vec![e])).collect::<Vec<_>>());
@@ -147,7 +234,7 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     }
     let strokes: Vec<(&str, f64)> =
         lib.styles.iter().filter(|g| g.appearance.stroke_paint() != Paint::None).map(|g| (g.name.as_str(), g.appearance.stroke_width())).collect();
-    assert_eq!(strokes, [("Charcoal Shade", 6.0), ("Ink Contour", 2.0), ("Wet Ink", 8.0)]);
+    assert_eq!(strokes, [("Ink Contour", 2.0)]);
 
     // Each one adds and applies to a rectangle in one undo step.
     let mut ids = vec![];
@@ -499,7 +586,7 @@ fn stops(p: &Paint) -> Vec<GradientStop> {
 
 /// A gradient between two spot inks in a style's own fill, or in the art of the brush it strokes with, keeps the colors
 /// of the inks printed over each other, without the links, in a library file and in a library loaded from the document.
-/// The document finds its own brush in the library again.
+/// The document finds its own fill and its own brush in the library again.
 #[test]
 fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
     use vectorcraft_color::cms;
@@ -539,10 +626,89 @@ fn a_style_library_fill_and_brush_keep_the_overlap_of_two_spot_inks() {
             let brush = lib.brushes.iter().find(|b| b["name"] == "Slab").unwrap_or_else(|| panic!("{mode}, {name}: the brush"));
             let brush = vectorcraft_brush::Brush::from_json(brush.clone()).unwrap();
             assert_eq!(stops(&brush.art()[0].appearance.fill_paint()), expected, "{mode}, {name}: the brush");
-            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
-            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{mode}, {name}");
+            let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Filled", "Inked"]}));
+            assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled", "Inked"])), "{mode}, {name}");
         }
     }
+}
+
+/// A style whose fill or stroke is linked to a swatch is not added again from a library saved from the document or
+/// loaded from it, and keeps its links. After the swatch changes color, the style in the library is another one.
+#[test]
+fn a_style_linked_to_swatches_is_reused_with_its_links() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#cc3300", "global": true}));
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let tint = doc(&s).tint_paint("Ink One", 0.5).unwrap();
+    let ink = doc(&s).tint_paint("Ink One", 1.0).unwrap();
+    s.edit("Ink", |d, _| {
+        let look = &mut d.node_mut(id).unwrap().appearance;
+        look.set_fill(tint.clone());
+        look.set_stroke(ink.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Inked", "id": id.0}));
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Inked"], "name": "Kit"}))["data"].clone();
+    let document = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let before = doc(&s).clone();
+    let steps = undo_len(&s);
+    let sources = [json!({"data": file, "name": "Kit.vcstyles"}), json!({"dataBase64": document, "name": "Inks.vectorcraft"})];
+    let libraries = sources.map(|source| run(&mut s, "graphicStyle.loadLibrary", source)["library"].clone());
+    for library in &libraries {
+        let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Inked"}));
+        assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Inked"])), "{library}");
+        assert_eq!(*doc(&s), before, "{library}: the document's own style is used");
+        assert_eq!(undo_len(&s), steps, "{library}");
+    }
+    let style = doc(&s).graphic_style("Inked").unwrap();
+    assert_eq!((style.appearance.fill_paint(), style.appearance.stroke_paint()), (tint, ink));
+
+    run(&mut s, "swatch.edit", json!({"name": "Ink One", "color": "#0033cc"}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": libraries[0], "name": "Inked"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Inked 2"]), &json!([])));
+}
+
+/// In a CMYK document with a profile of its own, a style's gradient between two spot inks is saved in the inks of that
+/// profile, also while a document without one is in front. The document finds the style again.
+#[test]
+fn a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile() {
+    use vectorcraft_color::cms;
+    // The commands make each document's profiles active in the whole process.
+    if !crate::tests::in_own_process("tests::stylelib::a_saved_style_mixes_two_spot_inks_with_the_documents_own_cmyk_profile") {
+        return;
+    }
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    run(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    let paint = two_ink_gradient(&mut s);
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    s.edit("Gradient", |d, _| {
+        d.node_mut(id).unwrap().appearance.set_fill(paint.clone());
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.new", json!({"name": "Filled", "id": id.0}));
+    let mixed = |s: &Session, colors| {
+        let mut shown = cms::with_active(colors, || vectorcraft_doc::inks::shown_paint(doc(s), &paint).into_owned());
+        vectorcraft_doc::style_libs::unlink_paint(&mut shown);
+        stops(&shown)
+    };
+    let expected = mixed(&s, cmd::colormgmt::doc_cms(doc(&s)));
+    assert_ne!(expected, mixed(&s, cms::working()), "the profiles mix the inks differently");
+
+    // Another session brings a document without profiles to the front.
+    let mut other = Session::new();
+    let mut working_in_front = || run(&mut other, "file.new", json!({"width": 100, "height": 100}));
+    working_in_front();
+    let file = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Filled"], "name": "Kit"}))["data"].clone();
+    working_in_front();
+    let library = run(&mut s, "graphicStyle.loadLibrary", json!({"data": file, "name": "Kit.vcstyles"}))["library"].clone();
+    let (_, lib) = cmd::stylelib::library(&s, library.as_str().unwrap()).unwrap();
+    assert_eq!(stops(&lib.style("Filled").unwrap().appearance.fill_paint()), expected);
+    working_in_front();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Filled"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Filled"])));
 }
 
 /// A pattern tile with a gradient between two spot inks keeps, in a library loaded from its document, the colors of the
@@ -631,6 +797,15 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     let d = doc(&s);
     assert_eq!(d.graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots 2"));
     assert_eq!(d.patterns.len(), 2);
+    // A Pucker & Bloat amount past 100% makes a file that earlier apps draw differently.
+    for (amount, warned) in [(100, false), (150, true)] {
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.puckerBloat", "params": {"amount": amount}}));
+        run(&mut s, "graphicStyle.new", json!({"name": "Puckered"}));
+        let r = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Puckered"]}));
+        assert_eq!(r["warnings"].is_array(), warned, "{amount}%: {r}");
+    }
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"names": ["Nope"]})).is_err());
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"user": true})).is_err(), "no user folder in a headless session");
 }

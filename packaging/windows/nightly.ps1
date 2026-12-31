@@ -14,6 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-stage.ps1')
+. (Join-Path $PSScriptRoot 'font-licenses.ps1')
 
 function Get-NightlyArchiveSpec([string] $Version, [string] $Arch) {
   if ($Arch -ne 'x64') { throw 'nightly-v1 supports only Windows x86_64' }
@@ -63,11 +64,12 @@ function Copy-NightlyNotices([string] $RepositoryRoot, [string] $FontRepository,
   if ($FontRepository) {
     $fonts = Join-Path $FontRepository 'fonts'
     if (-not (Test-Path -LiteralPath $fonts -PathType Container)) { throw 'CRAFT_FONTS_DIR has no fonts directory for the bundled notices' }
-    foreach ($family in Get-ChildItem -LiteralPath $fonts -Directory) {
-      $license = Join-Path $family.FullName 'OFL.txt'
-      if (Test-Path -LiteralPath $license) { Copy-Item -LiteralPath $license -Destination (Join-Path $Destination "OFL-$($family.Name).txt") }
-    }
+    Copy-CraftFontLicenses $fonts $Destination
   }
+  # The archive is flat, and the launcher installs it only with the notice names it knows.
+  Add-NoticeLicenses $RepositoryRoot (Join-Path $Destination 'NOTICE')
+  # craft-fonts can have a family of the same name.
+  Copy-BundledFontLicenses $RepositoryRoot (Join-Path $Destination 'OFL-bundled-')
 }
 
 if ($FunctionsOnly) { return }
@@ -111,10 +113,12 @@ $Exe = Join-Path $TargetDir "$Target\nightly\vectorcraft.exe"
 $pe = [System.IO.File]::ReadAllBytes($Exe)
 if ($pe.Length -lt 64) { throw 'truncated nightly PE executable' }
 $offset = [BitConverter]::ToInt32($pe, 0x3C)
-if ($offset -lt 0 -or $offset -gt $pe.Length - 0x5E) { throw 'invalid nightly PE header offset' }
+if ($offset -lt 0 -or $offset -gt $pe.Length - 0x68) { throw 'invalid nightly PE header offset' }
 if ([BitConverter]::ToUInt16($pe, $offset + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($pe, $offset + 0x5C) -ne 2) {
   throw 'nightly executable must be x86_64 Windows GUI'
 }
+# apps/vectorcraft/windows_stack.rs sets it.
+if ([BitConverter]::ToUInt64($pe, $offset + 0x60) -ne 8MB) { throw 'nightly executable must reserve 8 MiB of stack' }
 $VersionInfo = (Get-Item -LiteralPath $Exe).VersionInfo
 $ProductName = $VersionInfo.ProductName
 if ($VersionInfo.ProductVersion -cne $Version) { throw 'nightly PE ProductVersion differs from the feed identity' }

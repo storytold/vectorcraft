@@ -31,6 +31,7 @@ mod kerning_before;
 mod ligature_carets;
 mod mac_fonts;
 mod packed;
+mod path_effects;
 mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
@@ -52,6 +53,13 @@ mod vertical;
 mod vietnamese;
 mod warichu;
 mod whole_widths;
+
+/// The folder of the bundled font files. Cargo and nextest name the folder of the crate when they start a test.
+/// The one that `env!` compiled in does not exist where a test archive of another machine runs.
+pub(crate) fn font_dir() -> std::path::PathBuf {
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    std::path::Path::new(&krate).join("../../assets/fonts")
+}
 
 /// The bundled fonts only: what these tests measure doesn't change with the fonts installed.
 fn db() -> &'static FontDb {

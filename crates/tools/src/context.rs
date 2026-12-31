@@ -367,11 +367,21 @@ pub struct ToolContext<'a> {
     /// The selected freeform gradient point (`paint.freeform.selectPoint`), marked on the
     /// freeform annotator.
     pub freeform_point: Option<usize>,
+    /// `freeform_point` was added to several gradients at once, where its index can differ: a point command without
+    /// `index` edits it in each of them.
+    pub freeform_point_added: bool,
+    /// The preview on show removed the selected freeform point, and no command has set the selection since: the next
+    /// preview selects that point again.
+    pub freeform_point_removed: bool,
     /// Eyedropper Options' raster sample size: the pixels square averaged when the Eyedropper
     /// samples an image (1, 3 or 5).
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// The Control bar's Transform Each switch: with a key object set, a drag of the Selection
+    /// tool's bounding box or with a transform tool measures by the key object and transforms each
+    /// selected object about its own center.
+    pub transform_key_object_each: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
     /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
@@ -542,6 +552,10 @@ pub struct ToolContext<'a> {
     /// bounding box, the Rotate tool, Free Transform) shows angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction.
+    pub rotation_ctrl_axis_lock: bool,
     /// Smart Guides → Angle Tick Step: the degrees from one tick of [`Self::rotation_angle_ticks`] to
     /// the next, in [`crate::rotation_step::RANGE`].
     pub rotation_tick_step: f64,
@@ -584,9 +598,6 @@ pub struct ToolContext<'a> {
     pub plane_widget: Option<distort::perspective::widget::WidgetCorner>,
     /// What Automatic Plane Positioning takes a point from (Perspective Grid Options).
     pub plane_targets: distort::perspective::widget::PlaneTargets,
-    /// General › Use Precise Cursors, or Caps Lock while it is on: the drawing tools' pointers are
-    /// crosshairs ([`crate::Cursor::precise`]), and the Blob Brush and the Eraser show no tip outline.
-    pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
     pub global_edit: &'a [(NodeId, craft_geom::Affine)],

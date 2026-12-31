@@ -14,8 +14,8 @@ use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::open_fills::{fills_nothing, fills_only_closed};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, StrokeLayer,
-    SymbolBoxes, TextObject, TextRun,
+    Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, PlacedDocument, SliceKind, SliceOptions, SliceSource,
+    StrokeLayer, SymbolBoxes, TextObject, TextRun,
 };
 
 use super::jpeg::{self, ColorModel};
@@ -479,7 +479,11 @@ pub(crate) fn export_within(
         let mut base = doc.clone();
         base.layers.clear();
         let ro = RenderOptions { background: None, ..ro };
-        let boxes = doc.symbol_boxes().with_brush_check(vectorcraft_brush::is_brush).with_drawn_tiles(vectorcraft_brush::drawn_tile);
+        let boxes = doc
+            .symbol_boxes()
+            .with_brush_check(vectorcraft_brush::is_brush)
+            .with_drawn_tiles(vectorcraft_brush::drawn_tile)
+            .with_drawn_files(draws_file);
         let brushes = BrushBlends::default();
         let symbols = blending_symbols(doc, &boxes, &brushes);
         let mut parts = Parts {
@@ -653,7 +657,7 @@ fn html_text(n: &Node) -> String {
     let NodeKind::Text(t) = &n.kind else { return String::new() };
     t.plain_text()
         .replace("\r\n", "\n")
-        .split(['\n', '\r', '\u{2029}'])
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .map(|l| l.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))
         .collect::<Vec<_>>()
         .join("<br>")
@@ -819,9 +823,10 @@ impl Parts<'_> {
             return Ok(());
         }
         let (below, lost) = (self.below.len(), self.lost.len());
+        let _kept = (!n.visible).then(vectorcraft_doc::placed_document::KeptReads::begin);
         if !n.visible {
             // The merged image doesn't draw it, so the files placed in it are read here, before what
-            // blends in it is measured ([`Self::over`]).
+            // blends in it is measured ([`Self::over`]), and stay read for that.
             self.base.layers = vec![Arc::new(Node { visible: true, ..n.clone() })];
             crate::placed_document::read_drawn_files(&super::template_sublayers_drawn(&self.base));
         }
@@ -979,6 +984,7 @@ impl Parts<'_> {
 
     /// `n` drawn alone, visible, at full opacity in normal blending (its record carries those).
     fn draw(&mut self, n: &Node) -> Record {
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         let name = n.display_name();
         let mut part = n.clone();
         self.art.push(Arc::new(Node { visible: true, opacity: 1.0, ..n.clone() }));
@@ -1156,6 +1162,13 @@ impl BrushBlends {
     }
 }
 
+/// Whether the layers show placed document `p` of `doc`, which is placed in `depth` files, with the art
+/// of its file. A file that cannot be read is drawn as its saved preview, a picture, or not at all.
+fn draws_file(doc: &Document, p: &PlacedDocument, depth: usize) -> bool {
+    let art = doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, depth));
+    matches!(art, Some(ExactPlacedArt::Document { saved_preview: false, .. }))
+}
+
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
 /// already written.
 fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
@@ -1278,14 +1291,7 @@ fn blends_through(n: &Node, by: Blending) -> bool {
                 || n.type_path_shape().is_some_and(type_path)
                 || inline_blends(t, by)
         }
-        NodeKind::PlacedDocument(p) => {
-            // A file that is not read is drawn as its saved preview, a picture, or not at all.
-            let read = || match by.doc.images.get(&p.key).and_then(|blob| exact_placed_art(p, blob, 0)) {
-                Some(ExactPlacedArt::Document { saved_preview, .. }) => !saved_preview,
-                _ => false,
-            };
-            (by.boxes.document().mounted_placement(p).is_some() || read()) && by.boxes.shown_art_blends(n)
-        }
+        NodeKind::PlacedDocument(_) => by.boxes.shown_art_blends(n),
         NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
         NodeKind::SymbolInstance { symbol, .. } => by.symbols.contains(symbol) || by.boxes.overrides_blend(n, symbol),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {

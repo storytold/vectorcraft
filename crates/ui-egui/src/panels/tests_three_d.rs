@@ -1106,6 +1106,21 @@ fn a_graphics_handle_drags_it_over_its_face_in_one_undo_step() {
     assert_eq!(undo_len(&app.borrow()), history + 1);
     let g = graphics(&app.borrow())[0].clone();
     assert!((g["x"].as_f64().unwrap() - 20.0).abs() < 0.11 && (g["y"].as_f64().unwrap() + 10.0).abs() < 0.11, "{g}");
+    // Held past the longest click, the handle follows a movement smaller than the click's slop before the release.
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let near = target + egui::vec2(2.0, 0.0);
+    fixture.advance(1.0).idle(1);
+    fixture.frame(vec![egui::Event::PointerMoved(target)]);
+    fixture.frame(vec![button(target, true)]);
+    fixture.advance(2.0).idle(1);
+    let before = graphics(&app.borrow());
+    fixture.frame(vec![egui::Event::PointerMoved(near)]);
+    fixture.idle(1);
+    assert_ne!(graphics(&app.borrow()), before, "a slow small drag previews the move");
+    fixture.release_at(near);
+    assert_eq!(undo_len(&app.borrow()), history + 2);
+    app.borrow_mut().run("edit.undo", json!({})).unwrap();
+    fixture.idle(1);
     // With another selected object whose graphics differ, the artboard shows no handles.
     let square = app.borrow().session.active().unwrap().selection.objects[0].0;
     let other = {
@@ -1401,6 +1416,25 @@ fn expand_as_wireframes_tracks_effect_visibility_and_supports_classic() {
     assert!(!group.children().unwrap().is_empty());
     assert_eq!(st.selection.objects, [id]);
     assert_eq!(undo_len(&app), history + 1);
+}
+
+#[test]
+fn expand_as_wireframes_names_its_shortcut_above_the_help() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    set_type(&mut app, "plane").unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.app().run("shortcuts.set", json!({"id": "effect.expandAsWireframes", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let button = "Expand as Wireframes";
+    panel.hover(button);
+    panel.advance(2.0);
+    panel.frame();
+    panel.frame();
+    let named = crate::keymap::with_keys(button, &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    let tip = format!("{named}\n{}", super::EXPAND_WIREFRAMES_HELP);
+    assert_eq!(panel.painted(&tip).len(), 1, "{:?}", panel.texts());
 }
 
 /// With Trace Strokes as Single Lines on, the panel's button gives a stroked plane as one path.
@@ -1801,6 +1835,12 @@ fn the_lighting_widget_drags_a_light_in_one_undo_step() {
     fixture.click(&at);
     assert_eq!(merged_light(&app.borrow()), start);
     assert_eq!(undo_len(&app.borrow()), history, "the undone step stays undone");
+    // A press held past the longest click follows a movement smaller than the click's slop. It is not the second press
+    // of a double click.
+    fixture.advance(1.0).idle(1);
+    let (_, at) = light(&fixture, 1);
+    fixture.drag_slowly_at(at.center(), egui::vec2(2.0, 0.0));
+    assert_ne!(merged_light(&app.borrow()), start);
 }
 
 /// A press on a light selects it in the list without an undo step, and the button beside Add Light and Delete Light

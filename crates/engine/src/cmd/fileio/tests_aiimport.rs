@@ -998,6 +998,115 @@ fn an_installed_thread_font_keeps_a_subset_with_the_composed_letter_as_a_fallbac
     assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws the type");
 }
 
+/// An edit that moves type of an installed font between frames keeps the copy the file carries with
+/// each of them. A frame with typed text that the copy lacks does not name it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_edited_thread_in_an_installed_font_keeps_the_copy_the_file_carries() {
+    use vectorcraft_text::{FontDb, test_fonts::limited_font};
+
+    // The font it adds stays installed for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_edited_thread_in_an_installed_font_keeps_the_copy_the_file_carries") {
+        return;
+    }
+    let family = "Thread Edited Fallback Fixture";
+    let story = "wide letters fill the frame ".repeat(12);
+    let (mut doc, a, b) = thread_with_named_carried_font(&story, family);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let db = FontDb::global();
+    assert_eq!(db.add_font(limited_font(family, "ThreadEditedFallbackFixture-Installed", " adefhilmnrstwz").unwrap()), 1);
+    assert!(db.overrides_file_font(family, "Regular"));
+    load::initialize_file_threads(&mut doc, false, true);
+    for id in [a, b] {
+        assert_eq!(imported_frame(&doc, id).file_fonts_in_use(), std::slice::from_ref(&font));
+    }
+
+    let before = doc.clone();
+    halve_frame(&mut doc, a);
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), story);
+    for id in [a, b] {
+        let frame = imported_frame(&doc, id);
+        assert_ne!(frame.plain_text(), imported_frame(&before, id).plain_text(), "the text of {id:?} changes");
+        assert!(!frame.plain_text().is_empty(), "{id:?} holds text");
+        assert_eq!(frame.file_fonts_in_use(), std::slice::from_ref(&font), "{id:?}");
+        assert_eq!(db.file_faces(frame).len(), 0, "the installed font draws {id:?}");
+    }
+
+    // The copy has no z. The last frame takes it, and the first one is as it was.
+    let before = doc.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push('z');
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!(imported_frame(&doc, b).plain_text(), format!("{}z", imported_frame(&before, b).plain_text()));
+    assert_eq!(imported_frame(&doc, b).file_fonts_in_use().len(), 0, "the copy has no z");
+    assert_eq!(imported_frame(&doc, a), imported_frame(&before, a));
+}
+
+/// A thread in an installed font and in a missing one whose copy lacks a character: each frame that an
+/// edit changes keeps both references as saved, for the text they were made for.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_edited_thread_keeps_its_saved_references_beside_a_copy_that_cannot_measure() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, TextRun};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font, test_fonts::limited_font};
+
+    // The font it adds stays installed for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_edited_thread_keeps_its_saved_references_beside_a_copy_that_cannot_measure") {
+        return;
+    }
+    let (family, missing) = ("Thread Saved Fallback Fixture", "Thread Saved Missing Fixture");
+    let story = "wide letters fill the frame ".repeat(12);
+    let (mut doc, a, b) = thread_with_named_carried_font(&story, family);
+    let installed = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let info = FileFontInfo {
+        family: missing.into(),
+        style: "Regular".into(),
+        postscript: "ThreadSavedMissingFixture-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let copy = build_file_font(&info, &[FileGlyph { ch: 'm', outline, advance: 500.0 }]).unwrap();
+    doc.images.insert("partial".into(), ImageBlob::new(FILE_FONT_MIME, copy));
+    let partial = FileFont { family: missing.into(), style: "Regular".into(), key: "partial".into() };
+    let saved = vec![installed, partial];
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        if id == b {
+            let style = vectorcraft_doc::CharStyle { font_family: missing.into(), ..t.runs[0].style.clone() };
+            t.runs.push(TextRun::new("mn", style));
+        }
+        t.file_fonts = Some(Box::new(FileFonts::new(saved.clone(), &t.plain_text())));
+    }
+    let db = FontDb::global();
+    assert_eq!(db.add_font(limited_font(family, "ThreadSavedFallbackFixture-Installed", " adefhilmnrstwz").unwrap()), 1);
+    assert_eq!([family, missing].map(|name| db.overrides_file_font(name, "Regular")), [true, false]);
+
+    let before = doc.clone();
+    halve_frame(&mut doc, a);
+    crate::cmd::fileio::reflow_edited_threads(&before, &mut doc);
+    assert_eq!([a, b].map(|id| imported_frame(&doc, id).plain_text()).concat(), format!("{story}mn"));
+    for id in [a, b] {
+        let (frame, was) = (imported_frame(&doc, id), imported_frame(&before, id));
+        assert_ne!(frame.plain_text(), was.plain_text(), "the text of {id:?} changes");
+        assert_eq!(frame.file_fonts_in_use().len(), 0, "{id:?} has other text than the references were made for");
+        let [now, then] = [frame, was].map(|t| t.file_fonts.as_deref().map(|f| (&f.fonts, f.text)).unwrap());
+        assert_eq!(now, then, "{id:?}");
+        assert_eq!(now.0, &saved, "{id:?}");
+    }
+
+    // So does a frame that takes the text of the others in its thread.
+    let parts = [a, b].map(|id| imported_frame(&before, id));
+    let mut whole = parts[0].clone();
+    whole.runs.extend(parts[1].runs.iter().cloned());
+    let taken = load::in_story_fonts(&before, &parts, parts[0], whole);
+    assert_eq!(taken.plain_text(), format!("{story}mn"));
+    assert_eq!(taken.file_fonts_in_use().len(), 0, "the frame has other text than the references were made for");
+    assert_eq!(taken.file_fonts, parts[0].file_fonts);
+}
+
 /// A subset that has é only as a part of its éf ligature does not take a story with é alone from the
 /// subset that draws it.
 #[test]
@@ -1119,7 +1228,7 @@ fn placed_threads_in_a_carried_font_become_separate_frames() {
 
     assert!(imported_frame(&doc, b).first_para_continues, "the second frame starts inside the paragraph");
 
-    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &doc, &nodes, &doc.text_threads);
     assert!(threads.is_empty(), "{threads:?}");
     let continues = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.first_para_continues);
     assert!(!copies.iter().any(|copy| continues(copy)), "each separate frame starts a paragraph");
@@ -1129,7 +1238,7 @@ fn placed_threads_in_a_carried_font_become_separate_frames() {
         let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
         t.file_fonts = None;
     }
-    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &installed, &[vec![a, b]]);
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &doc, &installed, &[vec![a, b]]);
     assert_eq!(threads, [copies.iter().map(|n| n.id).collect::<Vec<_>>()]);
 }
 
@@ -1412,6 +1521,80 @@ fn deleting_a_frame_flows_its_text_through_the_others_in_the_carried_font() {
         assert_frame_in_carried_font(imported_frame(doc, id));
     }
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), imported_frame(doc, b)).overflow);
+}
+
+/// Releasing a frame leaves the story in the font the file carries, in the frames that stay threaded
+/// and in a frame left alone. So does breaking the thread.
+#[test]
+fn releasing_a_frame_or_breaking_a_thread_keeps_the_story_in_the_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    run_on(&mut s, &[b], "text.thread.releaseSelection", &json!({}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.text_threads.is_empty(), "one frame is left");
+    assert_eq!(imported_frame(doc, a).plain_text(), parts.concat());
+    assert_frame_in_carried_font(imported_frame(doc, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    run_on(&mut s, &[b], "text.thread.releaseSelection", &json!({}));
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.text_threads, [vec![a, c]]);
+    assert_eq!([a, c].map(|id| imported_frame(doc, id).plain_text()).concat(), parts.concat());
+    for id in [a, c] {
+        assert_frame_in_carried_font(imported_frame(doc, id));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("text.thread.break", &json!({"id": c.0, "port": "in"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.text_threads, [vec![a, b]]);
+    assert_in_carried_font(&s, [a, b], &parts);
+}
+
+/// The text that an outlined last frame has no room for goes to the frame before it in the font the
+/// file carries.
+#[test]
+fn the_overflow_of_an_outlined_frame_stays_in_the_carried_font() {
+    let (mut s, [a, b], parts) = session_with_carried_thread();
+    s.edit("Smaller", |d, _| {
+        for _ in 0..3 {
+            halve_frame(d, b);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_in_carried_font(&s, [a, b], &parts);
+    run_on(&mut s, &[b], "type.createOutlines", &json!({}));
+    let first = imported_frame(&s.doc().unwrap().doc, a);
+    let text = first.plain_text();
+    let Some(rest) = text.strip_prefix(&parts[0]) else { panic!("the frame keeps its text: {text:?}") };
+    assert!(!rest.is_empty() && rest.len() < parts[1].len() && parts[1].ends_with(rest), "the frame takes the overflow: {rest:?}");
+    assert_frame_in_carried_font(first);
+}
+
+/// When two frames stay threaded after the last one is outlined, both keep the font the file carries
+/// with the text that the outlined frame had no room for.
+#[test]
+fn frames_that_stay_threaded_take_overflow_in_the_carried_font() {
+    let (mut s, [a, b], _) = session_with_carried_thread();
+    s.edit("Smaller", |d, _| {
+        for _ in 0..3 {
+            halve_frame(d, b);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let c = NodeId(s.execute("text.thread.add", &json!({"from": b.0, "at": [400, 10]})).unwrap()["id"].as_u64().unwrap());
+    let texts = [a, b, c].map(|id| imported_frame(&s.doc().unwrap().doc, id).plain_text());
+    run_on(&mut s, &[c], "type.createOutlines", &json!({}));
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    assert_eq!(imported_frame(doc, a).plain_text(), texts[0]);
+    let text = imported_frame(doc, b).plain_text();
+    let Some(rest) = text.strip_prefix(&texts[1]) else { panic!("the frame keeps its text: {text:?}") };
+    assert!(!rest.is_empty() && rest.len() < texts[2].len() && texts[2].ends_with(rest), "the frame takes the overflow: {rest:?}");
+    for id in [a, b] {
+        assert_frame_in_carried_font(imported_frame(doc, id));
+    }
 }
 
 /// Clearing a frame edits the story: the text that fills the frame is set in the font it names, or

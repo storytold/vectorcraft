@@ -147,6 +147,8 @@ pub const MAX_STORED_GRANTS: usize = 4096;
 const MAX_STORE_BYTES: usize = 4 << 20;
 /// The name of the grants file, beside the folder of the scripts' data folders.
 pub const GRANTS_FILE: &str = "Script Grants.json";
+/// The version of the grants file that is written, and the only one that is read.
+pub const GRANTS_VERSION: u64 = 1;
 /// The most distinct sources a run evaluates whose SHA-256 is kept; past them no kept grant is in
 /// force for the rest of the run, and the run's grants keep the sources counted before.
 pub const MAX_RUN_CODE: usize = 256;
@@ -1125,7 +1127,7 @@ fn load_store(store: &Path, strict: bool) -> std::io::Result<Vec<serde_json::Val
         return Err(std::io::Error::other("the grants file is too large"));
     }
     let v = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)?;
-    if v["version"] != 1 {
+    if v["version"] != GRANTS_VERSION {
         return Err(std::io::Error::other("the grants file has another version"));
     }
     let valid = |g: &serde_json::Value| {
@@ -1154,7 +1156,7 @@ pub static NEXT_PART: AtomicU32 = AtomicU32::new(0);
 /// and this write, which then takes its place. `Err`, with the file left as it was, when the grants
 /// take more than [`MAX_STORE_BYTES`] or the new file cannot be written or take its place.
 fn write_store(store: &Path, grants: Vec<serde_json::Value>) -> std::io::Result<()> {
-    let text = serde_json::to_vec_pretty(&serde_json::json!({"version": 1, "grants": grants})).map_err(std::io::Error::other)?;
+    let text = serde_json::to_vec_pretty(&serde_json::json!({"version": GRANTS_VERSION, "grants": grants})).map_err(std::io::Error::other)?;
     if text.len() > MAX_STORE_BYTES {
         return Err(std::io::Error::other("the grants file would be too large"));
     }

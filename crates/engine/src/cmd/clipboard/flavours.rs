@@ -440,9 +440,10 @@ fn png_scale(b: Rect) -> Option<f64> {
 /// pixels per point.
 fn png_of(doc: &Document, base: links::LinkBase<'_>, b: Rect, scale: f64) -> Result<Png> {
     const C: &str = "clipboard.exportPng";
-    let (w, h) = vectorcraft_render::raster_size(b, scale).map_err(|e| bad(C, e))?;
+    vectorcraft_render::raster_size(b, scale.max(MIN_COPY_PNG_SCALE)).map_err(|e| bad(C, e))?;
     let options = json!({ "scale": scale, "background": "transparent" });
     let (png, warnings) = fileio::encode_with_warnings_and_base(doc, "png", &options, base)?;
+    let (w, h) = fileio::png_dimensions(&png);
     Ok((png, w, h, warnings))
 }
 
@@ -462,6 +463,12 @@ impl Clipboard {
             });
         }
         Some(lines.join("\n"))
+    }
+
+    /// [`Self::text`] as plain text goes to other apps: a forced line break (U+2028), which many of
+    /// them don't show as one, is a line feed.
+    pub fn plain_text(&self) -> Option<String> {
+        self.text().map(|text| text.replace('\u{2028}', "\n"))
     }
 
     /// The bytes of [`Self::text`], counted without making the text.
@@ -586,8 +593,10 @@ impl Clipboard {
         b.y1 = b.y1.max(b.y0 + 1.0);
         // Use the exact swatches checked above. A new document's default swatch
         // with the same name must not hide a copied spot ink.
-        let doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
-        vectorcraft_eps::export_legacy_ai(&doc, &Default::default()).inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
+        let mut doc = fileio::with_single_artboard(self.own_document(), b, "Clipboard");
+        doc.spot_use_lab = self.source_settings.spot_use_lab;
+        let made = self.as_copied(|| vectorcraft_eps::export_legacy_ai(&doc, &Default::default()));
+        made.inspect_err(|e| log::warn!("clipboard paths: {e}")).ok()?.into_clipboard_paths()
     }
 
     /// Bytes of the encoded images the objects show (what their SVG embeds as base64).
@@ -681,7 +690,7 @@ impl Clipboard {
         };
         let text = |made: Option<Svg>| split(made.map(|(text, notes)| (text.into_bytes(), notes)));
         match mime {
-            TEXT => text(self.text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
+            TEXT => text(self.plain_text().map(|text| (text, vec![])).or_else(|| svg().filter(|(svg, _)| goes_as_text(svg)))),
             SVG => text(svg()),
             AICB => MadeFlavour { data: self.legacy_paths(), ..MadeFlavour::default() },
             PDF => split(self.pdf().inspect_err(|e| log::warn!("clipboard PDF: {e}")).ok().flatten()),
@@ -775,8 +784,9 @@ impl Session {
         };
         if let Some(b) = clip.bounds() {
             let xf = Affine::translate(center - b.center());
+            let mut masks = vectorcraft_doc::TransformedMasks::default();
             for n in &mut clip.nodes {
-                vectorcraft_doc::pattern::place_art(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+                vectorcraft_doc::pattern::place_art_with(n, xf, vectorcraft_doc::Scaling { patterns: true, ..Default::default() }, &mut masks);
             }
         }
         let count = clip.nodes.len();

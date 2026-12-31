@@ -472,8 +472,9 @@ solids are ([Groups](#groups)), turned about one shared axis.
   The group that Expand or Release puts the 3D effect on has Knockout Group off, so Expand does not change the
   drawing. Without a visible 3D effect the steps of a blend knock each other out as the setting says, and the art of an
   envelope or a repeat never does. The steps of a blend whose 3D effect builds nothing, for example because a key holds
-  an image, knock each other out as the setting says too, and Expand and Release keep the setting. This is VectorCraft's
-  own rule.
+  an image, knock each other out as the setting says too, and Expand and Release keep the setting. When a visible
+  geometry effect such as Transform also reshapes such a blend, its steps don't knock each other out, and Expand and
+  Release turn Knockout Group off. A setting of Off stays Off. This is VectorCraft's own rule.
 - A symbol instance builds from its symbol's art where the instance places it. Redefining the symbol reshapes the
   solid. An instance of a symbol that is not in the document, a symbol that holds an instance of itself, or art
   nested more than 64 levels deep is refused.
@@ -486,8 +487,8 @@ solids are ([Groups](#groups)), turned about one shared axis.
   refused by name: relink or update it in the Links panel. So is one nested in more files than drawing reads: place
   fewer files inside one another. So is a group or an envelope that holds one, also where a clipping path hides it,
   unless it is hidden itself or is the clipping path. Without a solid it draws as it does with no 3D effect. So does a linked file that the canvas has not
-  read yet, as after opening a document that stores only its preview: the solid shows once the file is read, which an
-  export does. In Outline mode it shows its crossed box.
+  read yet, as after opening a document that stores only its preview: the canvas has the file read in the background,
+  and the solid shows once it is read. In Outline mode it shows its crossed box.
 - Art whose symbol instances, live objects and clipping groups take more than 262,144 objects to go through (counting
   hidden objects, and a symbol's art once for each instance that shows it) is refused. The art of a placed document
   counts before it is copied.

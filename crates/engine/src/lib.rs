@@ -50,7 +50,6 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
 use vectorcraft_tools::{PaintDefaults, Tool};
 
-pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
 pub use cmd::create::{DRAW_INSIDE_NEEDS_TARGET, constrain_click, draw_inside_target, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
@@ -68,10 +67,11 @@ pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
 pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
+pub use cmd::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES, NOT_WRAPPED_AGAIN};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use interaction::{ARTBOARD_OFF_DRAWING_AREA_ERR, OFF_DRAWING_AREA_ERR};
 pub use journal::Journal;
-pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, ShownDocument, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo, smart_guides_active};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;
@@ -152,6 +152,8 @@ pub struct Session {
     /// EMF of the copied objects and, for simple paths, the Windows legacy vector format.
     /// Off by default.
     pub clipboard_metafile: bool,
+    /// The paper a first print starts on when none was kept ([`Session::use_print_region`]); not saved.
+    pub(crate) region_paper: vectorcraft_pdf::Media,
     /// Executed commands (for actions and debugging), the most recent ones kept ([`Journal`]).
     pub journal: Journal,
     /// About the most memory the undo steps of all the open documents may keep together
@@ -182,6 +184,8 @@ pub struct Session {
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
+    /// Where the pointer went with the button up after the held input, whose replay moves the hover.
+    held_hover: Option<tooling::HeldHover>,
     /// The number the next pointer or key event handed to the session gets.
     input_count: u64,
     /// The number of the event whose handling started the edit the tool is computing.
@@ -246,6 +250,13 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
+    /// The steps of the batch that the open interaction previews that give an SVG filter's origin: their index,
+    /// their params, and those with the origin relative to the object they ran on
+    /// ([`cmd::actionstudio::relative_effect_params`]). Dropped with that preview, and once its commit is recorded.
+    preview_effect_origins: Vec<(usize, Value, Value)>,
+    /// Set while the `links.update` runs that a requested look at the linked files ends with
+    /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
+    updating_changed_links: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,
@@ -296,7 +307,7 @@ pub struct Session {
     pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
-    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    pub(crate) eyedropper_sample: Option<cmd::appearance::Sample>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
@@ -729,6 +740,10 @@ pub struct Session {
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
     /// Open documents whose Type selection ended during font reflow before a caller could report it.
     font_reflow_selection_lost: std::collections::HashSet<u64>,
+    /// Open documents whose area type kept the wrap shapes it had when their type was measured, each
+    /// with its warning ([`Session::take_type_wrap_warning`]). A Revert that replaces the document leaves
+    /// its warning behind.
+    type_wrap_warnings: std::collections::HashMap<action_art::DocumentKey, &'static str>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,
@@ -753,13 +768,17 @@ pub struct Session {
     pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The contents of linked files being compared with their links on a look's worker thread.
+    pub(crate) link_comparison: Option<link_watch::LinkComparison>,
     /// The documents whose changed linked files the next look reads again whatever Update Links says
     /// ([`Session::ask_link_update`]).
     pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
-    /// The Links panel asks for plate content checks while it is being shown.
-    pub(crate) plate_scan_requested: bool,
+    /// Whether a desktop view of the links was shown since the last look, so that the next look compares
+    /// the contents of linked files and plate files with their links. It stays set until a look starts a
+    /// comparison, which none does while an earlier comparison runs.
+    pub(crate) link_checks_requested: bool,
     /// Recovered print artwork retained between desktop Preflight panel refreshes.
     pub(crate) preflight_print_art: cmd::print::PreviewArtCache,
     /// The Global Edit Options Start Global Edit matches with (`select.globalEditOptions`); not
@@ -842,6 +861,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, shell};
 #[cfg(test)]
 mod tests;

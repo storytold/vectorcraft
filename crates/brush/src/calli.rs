@@ -225,12 +225,16 @@ fn randomized(c: &Calligraphic, rng: &mut Rng) -> [f64; 3] {
 }
 
 /// The farthest the nib can paint past the path with any random values: half its largest size, as
-/// it can be turned any way. `None` when no value is random.
-pub(crate) fn random_reach(c: &Calligraphic, weight: f64) -> Option<f64> {
+/// it can be turned any way, on the side that the width profile the nib takes its size from widens most.
+/// `None` when no value is random.
+pub(crate) fn random_reach(c: &Calligraphic, weight: f64, stroke: &StrokeLayer) -> Option<f64> {
     let modes = c.modes();
     let ([.., varied], [.., mode]) = (c.variation, modes);
     let size = if mode == Variation::Fixed { c.size } else { c.size + varied.abs() };
-    modes.contains(&Variation::Random).then_some(size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0)
+    // The profile makes the nib as large as the mean of its sides and moves it by half their difference.
+    let side = active_profile(stroke).filter(|p| !p.points.is_empty());
+    let side = side.map_or(1.0, |p| p.points.iter().map(|(_, left, right)| left.max(*right)).fold(0.0, f64::max));
+    modes.contains(&Variation::Random).then_some(size.max(Calligraphic::MIN_NIB_SIZE) * weight / 2.0 * side)
 }
 
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
@@ -442,6 +446,11 @@ pub(crate) fn bristle_reach(b: &Bristle, weight: f64, stroke: &StrokeLayer) -> f
     size * (0.5 + wobble * 0.08) * spread + thick * 1.2 / 2.0 * wide
 }
 
+/// How many strands [`bristle`] draws along each part of the path.
+pub(crate) fn strands(b: &Bristle) -> usize {
+    (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize
+}
+
 pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, scale: f64) -> Vec<Node> {
     let stored = tolerance(b.size.max(0.1) * weight);
     if scale > 1.0 {
@@ -465,7 +474,7 @@ fn bristle_outline(
     (sampling, mut anchors): (Sampling, usize),
 ) -> Option<Vec<Node>> {
     let size = b.size.max(0.1) * weight;
-    let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
+    let strands = strands(b);
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
     let flat = matches!(
         b.shape,

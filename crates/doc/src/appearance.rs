@@ -471,6 +471,11 @@ impl Appearance {
     pub fn outset(&self) -> f64 {
         self.painted_strokes().map(StrokeLayer::reach).fold(self.fill_outset(), f64::max)
     }
+    /// [`Self::outset`], without the miter spikes of the brushed strokes, for a measure to which their
+    /// brush art is added ([`crate::SymbolBoxes::beside_brush_art`]).
+    pub(crate) fn outset_beside_brush_art(&self) -> f64 {
+        self.painted_strokes().map(StrokeLayer::reach_beside_brush_art).fold(self.fill_outset(), f64::max)
+    }
     /// How far a visible contour fill grows past the path's own bounds.
     pub(crate) fn fill_outset(&self) -> f64 {
         self.contour_fills().map(ContourGradient::outset).fold(0.0, f64::max)
@@ -573,7 +578,7 @@ impl Appearance {
         })
     }
     /// Gradient paints of the fills and strokes, with those kept for a print plate.
-    pub(crate) fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
+    pub fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
         self.items
             .iter()
             .flat_map(|item| {

@@ -52,7 +52,7 @@ mod prefs;
 mod tests;
 pub(crate) mod view;
 
-pub(crate) use control::{DialogWork, TypedText};
+pub(crate) use control::{DialogWork, OutsideFolders, TypedText};
 pub use fonts::MAX_RECENT_FONTS;
 
 /// VectorCraft as the framework's services know it: the settings id, the name and the version.
@@ -84,7 +84,6 @@ impl VectorcraftApp {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::dialogs::install_catalogs();
         super::icons::register();
-        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -176,6 +175,7 @@ impl VectorcraftApp {
                 rotate_view_tool: None,
                 rotate_view_ran: false,
                 selection_box: None,
+                key_object_box: None,
                 selection_angle: None,
                 selection_page_bounds: None,
                 selection_bounds: None,
@@ -183,6 +183,7 @@ impl VectorcraftApp {
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
+                object_centers: None,
                 pane_memos: Default::default(),
                 window_memos: Default::default(),
                 content_bounds: Vec::new(),
@@ -254,6 +255,7 @@ impl VectorcraftApp {
                 attributes_info: None,
                 repeater_info: None,
                 repeater_make: None,
+                repeater_sources: Default::default(),
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -272,6 +274,7 @@ impl VectorcraftApp {
                 map_surfaces: None,
                 palette: None,
                 palette_options: None,
+                palette_prefs: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -307,7 +310,7 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
-            titlebar_from_env: false,
+            titlebar_from_env: None,
             desktop_keeps_frame: false,
             frame: Default::default(),
             graphics_adapter: None,
@@ -400,6 +403,7 @@ impl VectorcraftApp {
             prefs_changed: false,
             touch_screen: false,
             automation_roots: None,
+            outside: Default::default(),
             confined_drop: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
@@ -424,10 +428,22 @@ impl VectorcraftApp {
         }
     }
 
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
+    /// own stack frame. Constructing the app still uses about 100 KB of stack.
+    #[inline(never)]
+    pub fn boxed(session: Session, services: Services) -> Box<Self> {
+        Box::new(Self::new(session, services))
+    }
+
     /// Answers the control channel whose requests arrive on `rx`.
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
-        self.channel = Some(ControlChannel::new(rx));
+        self.set_control(rx);
         self
+    }
+
+    /// [`Self::with_control`] for an app that stays where it is: the app is too large to pass by value on a small stack.
+    pub fn set_control(&mut self, rx: Receiver<ControlRequest>) {
+        self.channel = Some(ControlChannel::new(rx));
     }
 
     /// Confine what the control channel does to `roots` (#832): its requests, the input it
@@ -436,10 +452,16 @@ impl VectorcraftApp {
     /// against the roots in force, and so does the engine; outside those scopes the person at the
     /// keyboard works as usual.
     pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
-        let Some(roots) = roots else { return self };
+        self.set_automation_roots(roots);
+        self
+    }
+
+    /// [`Self::with_automation_roots`] for an app that stays where it is.
+    /// `None` leaves the roots that are in force.
+    pub fn set_automation_roots(&mut self, roots: Option<Arc<AutomationRoots>>) {
+        let Some(roots) = roots else { return };
         self.automation_roots = Some(roots);
         self.check_file_services();
-        self
     }
 
     /// Lets agents into this window while the person lets them use it (“Let AI agents use this
@@ -447,9 +469,15 @@ impl VectorcraftApp {
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.set_agents(agents);
+        self
+    }
+
+    /// [`Self::with_agents`] for an app that stays where it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_agents(&mut self, agents: crate::agents::Agents) {
         self.agents = Some(Box::new(agents));
         self.check_file_services();
-        self
     }
 
     /// Has the host's file services check every path against the roots in force ([`file_access`]), and
@@ -499,7 +527,7 @@ impl VectorcraftApp {
     /// input the control channel injected, or while the drag session still holds files the OS
     /// dropped in such a pass; anywhere otherwise.
     pub(crate) fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
-        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.automation_roots.clone()).flatten()
+        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.dialog_roots()).flatten()
     }
 
     /// Keeps the files the OS dropped in a pass that carries injected input until the drag session
@@ -929,8 +957,10 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
-            self.status(warning);
+        let (_, selection) = self.session.poll_fonts_with_warning();
+        let warnings: Vec<&str> = selection.into_iter().chain(self.session.take_type_wrap_warning()).collect();
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings);
         }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.
@@ -969,6 +999,7 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
+        panels::transform::sync_size_units(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);
     }
@@ -1147,7 +1178,8 @@ impl VectorcraftApp {
         panels::plugin_panel::tidy(self);
         chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
-        let mut control_bar_place = chrome::control_bar_place(&self.ui);
+        let control_bar_drawn = chrome::control_bar_place(&self.ui);
+        let mut control_bar_place = control_bar_drawn;
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
@@ -1161,10 +1193,14 @@ impl VectorcraftApp {
             )
             .options_place(Bind::bound(&mut control_bar_place))
             .status(
-                self.ui.status_bar,
+                self.ui.status_bar || self.files_outside_folders(),
                 |app| chrome::status_version(app, &ctx),
                 |ui, _cx, app: &mut VectorcraftApp| {
-                    chrome::status_bar(app, ui);
+                    if app.ui.status_bar {
+                        chrome::status_bar(app, ui);
+                    } else {
+                        chrome::agent_files_bar(app, ui);
+                    }
                 },
             )
             .bottom(
@@ -1200,7 +1236,7 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, control_bar_drawn, control_bar_place);
         chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);

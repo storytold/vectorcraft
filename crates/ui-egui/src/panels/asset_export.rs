@@ -555,7 +555,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         Stack::new().fill_width().pad(Pad::Control).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
                             Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
                                 .title(tl!("No assets"))
-                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("dc-asset-export-panel"))))
                                 .layout(NoticeLayout::Centred)
                                 .show(ui);
                         });

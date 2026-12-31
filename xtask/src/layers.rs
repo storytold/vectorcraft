@@ -124,6 +124,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     // Outline Object on an image's fill or stroke follows the outline Image Trace makes of its
     // opaque area.
     &["trace", "effects"],
+    // Preview bounds hold the brush art in a Rasterize image.
+    &["brush", "effects"],
     // Remove Background and color masks read an image's pixels, Random Fill finds the series of a graph, and
     // Trim at Crossings plans its cut with the tool's geometry.
     &["import", "addons"],

@@ -13,7 +13,7 @@ use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::gradient::GradientPaint;
 use vectorcraft_doc::depth::MAX_DEPTH;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind, StrokeGradientMode};
 use vectorcraft_effects::{is_geometry, is_raster, transform_from_result};
 
 /// The most fills and strokes of a style whose gradients are looked for in a drawn look
@@ -176,7 +176,8 @@ pub fn type_gradient_places(look: GradientLook, effects: &[Effect], rows: &[Grad
 
 /// Add the places where `n`, an object of `look`, and the objects in it have the gradient to `places`,
 /// in the order they draw. `next` counts the fills and strokes that paint with it. A compound path
-/// draws with its own paint. Returns `false` past `most` places or when objects nest too deeply.
+/// draws with its own paint, and a gradient along or across a stroke has no place on the page. Returns
+/// `false` past `most` places or when objects nest too deeply.
 fn collect<'n>(n: &'n Node, look: GradientLook, most: usize, places: &mut Vec<Place<'n>>, next: &mut usize, depth: usize) -> bool {
     if !(look.drawn)(n) {
         return true;
@@ -186,7 +187,8 @@ fn collect<'n>(n: &'n Node, look: GradientLook, most: usize, places: &mut Vec<Pl
     }
     for item in n.appearance.items.iter().filter(|i| GradientRow::of(i).shown) {
         let Paint::Gradient(g) = item.paint() else { continue };
-        if !(look.is)(g) {
+        let within = !matches!(item, AppearanceItem::Stroke(s) if s.gradient_mode != StrokeGradientMode::Within);
+        if !within || !(look.is)(g) {
             continue;
         }
         let at = places.iter().position(|p| look.same(p.paint, g)).unwrap_or(places.len());

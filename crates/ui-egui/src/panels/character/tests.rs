@@ -1482,6 +1482,37 @@ fn a_size_scrub_leaves_another_preview_open() {
     }
 }
 
+/// The system clipboard gets a forced line break (U+2028) as a line feed, and pasting our own copy back
+/// keeps it a forced line break.
+#[test]
+fn a_copied_forced_line_break_pastes_back_as_one() {
+    let mut app = VectorcraftApp::new(Session::new(), crate::tests_sysclip::fake_clipboard_services());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\u{2028}cd"})).unwrap()["id"].as_u64().unwrap();
+    let all = "ab\u{2028}cd".len();
+    edit_range(&mut app, a, 0, all);
+    app.run("edit.copy", json!({})).unwrap();
+    assert_eq!(app.written_clipboard_text().as_deref(), Some("ab\ncd"));
+    edit_range(&mut app, a, all, all);
+    app.run("edit.paste", json!({})).unwrap();
+    assert_eq!(story_frame(&app, a).plain_text(), "ab\u{2028}cdab\u{2028}cd");
+}
+
+/// A host that reads its clipboard only inside a paste event can't tell another app's copy from ours, so a line feed
+/// pasted there stays one, also when our last copy has a forced line break in its place.
+#[test]
+fn a_line_feed_from_another_app_stays_one_where_the_copy_cannot_be_told_apart() {
+    let mut app = crate::tests_sysclip::web_app();
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\u{2028}cd"})).unwrap()["id"].as_u64().unwrap();
+    let all = "ab\u{2028}cd".len();
+    edit_range(&mut app, a, 0, all);
+    assert!(text_copy(&mut app, false));
+    edit_range(&mut app, a, all, all);
+    text_paste(&mut app, Some("ab\ncd".into()), false).unwrap();
+    assert_eq!(story_frame(&app, a).plain_text(), "ab\u{2028}cdab\ncd");
+}
+
 /// Copy leaves the size preview open and the scrub can still cancel it.
 #[test]
 fn copy_leaves_a_size_scrub_open() {
@@ -3002,6 +3033,54 @@ fn the_checked_style_previews_only_the_change_its_picker_can_commit() {
         panel.click_role(&styles[0], Role::LIST_BOX_OPTION);
         let after = (checked.0, before.1 + usize::from(commits_checked_style));
         assert_eq!(style_chooser_state(&panel, id), after, "{name}: picking the checked style agrees with its preview");
+    }
+}
+
+/// What the panels and menus do to the text the Type tool has selected, or to selected type, is recorded in an action
+/// without that text, and in the journal with it.
+#[test]
+fn recorded_text_steps_leave_out_the_selected_text() {
+    type Edit = fn(&mut VectorcraftApp);
+    const EDITS: &[(&str, Edit)] = &[
+        ("range", |app| range_style(app, json!({"tracking": 40}))),
+        ("format", |app| format(app, json!({"allCaps": true}))),
+        ("kerning", |app| set_kerning(app, json!(30))),
+        ("underline", |app| drop(toggle_underline(app).unwrap())),
+        ("anti-aliasing", |app| set_anti_alias(app, TypeAntiAlias::Crisp)),
+        ("alignment", |app| drop(crate::panels::paragraph::align(app, "center").unwrap())),
+        ("hyphenation", |app| drop(crate::panels::paragraph::toggle_hyphenate(app).unwrap())),
+        ("tabs", |app| drop(crate::panels::paragraph::run_on_paragraphs(app, "text.tabs.set", json!({"stops": [{"position": 50}]})).unwrap())),
+        ("case", |app| crate::menus::invoke(app, "type.changeCase", json!({"case": "upper"}))),
+    ];
+    for whole in [false, true] {
+        // `range_style` styles only the text that the Type tool edits.
+        for (name, edit) in EDITS.iter().filter(|(name, _)| !(whole && *name == "range")) {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Two words", "size": 12})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            if !whole {
+                app.session.select_tool("type", Default::default()).unwrap();
+                app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+                assert_eq!(text_editing(&app).map(|(_, a, b)| (a, b)), Some((0, 3)));
+            }
+            let start = app.session.journal.len();
+            edit(&mut app);
+            let journal = app.session.journal.since(start);
+            assert_eq!(journal.len(), 1, "{name}: {journal:?}");
+            let steps = app.session.journal_for_action(start);
+            assert_eq!(steps.len(), 1, "{name}");
+            let step = &steps[0].1;
+            for key in ["id", "ids", "start", "end", "story"] {
+                assert_eq!(step.get(key), None, "{name}: {step}");
+            }
+            // Change Case on whole type names nothing, so it needs no mark.
+            if !(whole && *name == "case") {
+                assert_eq!(step["typeSelection"], true, "{name}: {step}");
+                let kept = &journal[0].1;
+                assert!(kept.get("id") == Some(&id) || kept["ids"] == json!([id]), "{name}: {kept}");
+            }
+        }
     }
 }
 

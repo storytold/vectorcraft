@@ -3,6 +3,7 @@
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::Session;
@@ -208,10 +209,22 @@ fn a_distorted_repeater_keeps_its_distortion() {
 /// symbol, otherwise as the sampled color.
 #[test]
 fn sampled_colors_carry_over() {
-    for gradient in [false, true] {
+    for art in ["solid", "mesh", "gradient"] {
+        let gradient = art == "gradient";
         let mut s = session();
         let (id, boundary, shape) = repeater(&mut s, &json!({"clipped": false}));
         s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ff0000"})).unwrap();
+        if art == "mesh" {
+            s.edit("Mesh", |d, _| {
+                let outline = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 8.0));
+                let mesh = GradientMesh::for_path(&outline, 1, 1, vectorcraft_color::Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+                let shape = d.node_mut(shape).unwrap();
+                shape.kind = NodeKind::Mesh(mesh);
+                shape.appearance = Default::default();
+                Ok(())
+            })
+            .unwrap();
+        }
         if gradient {
             s.edit("Gradient", |d, _| {
                 let paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
@@ -224,10 +237,10 @@ fn sampled_colors_carry_over() {
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         let drawn = pixels(&s);
         let set = convert(&mut s);
-        assert!(draw_alike(&pixels(&s), &drawn), "gradient {gradient}: the copies keep the sampled color");
+        assert!(draw_alike(&pixels(&s), &drawn), "{art}: the copies keep the sampled color");
         let copy = node(&s, set).children().unwrap()[0].clone();
-        assert_eq!(copy.extras().repeater_color.is_some(), gradient, "gradient {gradient}");
-        assert_eq!(copy.appearance.fill().is_some(), !gradient, "gradient {gradient}");
+        assert_eq!(copy.extras().repeater_color.is_some(), gradient, "{art}");
+        assert_eq!(copy.appearance.fill().is_some(), !gradient, "{art}");
         if !gradient {
             let stain = json!({"tool": "stain", "shift": true, "color": "#0000ff", "points": [[50, 50]], "radius": 100, "intensity": 10});
             assert!(s.execute("symbol.adjust", &stain).unwrap()["count"].as_u64().unwrap() > 0);

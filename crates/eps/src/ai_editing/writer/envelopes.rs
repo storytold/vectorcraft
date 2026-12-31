@@ -14,25 +14,28 @@
 //! across from it split into more. An envelope the reader would open in another shape is written as
 //! its distorted art.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData};
-use kurbo::{CubicBez, ParamCurve, Point, Vec2};
+use kurbo::{CubicBez, ParamCurve, Point, Rect, Vec2};
 use vectorcraft_doc::live::{
     Coons, CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET,
-    envelope_content_boxes, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
+    envelope_content_boxes, envelope_content_boxes_with, envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath,
+    warp_grid,
 };
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::styles::{StyledMap, styled_contents};
+use super::texts::own_contents_strokes;
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{
     DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, KEEP_STROKE_WEIGHT_KEY, envelope_outline, envelope_upright, holds_type, warp_number,
 };
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, envelopes past the 2,048 comparisons with artboards they share, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -51,6 +54,8 @@ pub(super) struct Record {
     keys: String,
     style: u8,
     grid: Option<(usize, usize, Vec<GridPoint>)>,
+    /// How many pages the reader compares the envelope with ([`Writer::page_comparisons_of`]).
+    pages: usize,
 }
 
 /// The `XP` that ends an envelope, after its distorted art.
@@ -87,9 +92,9 @@ fn record(
     frame: Affine,
 ) -> Option<Record> {
     // The reader reads Fidelity as a whole number from 0 to 100, and bounds margins only with
-    // Distort Appearance on.
+    // Distort Appearance on. It has no place for a box that is moved against the contents.
     let whole = (0.0..=100.0).contains(&fidelity) && fidelity.fract() == 0.0;
-    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4];
+    let margin_kept = !options.distort_appearance && options.bounds_margin != [0.0; 4] || options.bounds_shift != [0.0; 4];
     if content.is_empty() || frame != Affine::IDENTITY || !whole || margin_kept {
         return None;
     }
@@ -154,7 +159,55 @@ fn record(
         real(&mut keys, size.height(), "AIDeformArtHeightKey");
         real(&mut keys, size.width(), "AIDeformArtWidthKey");
     }
-    Some(Record { keys, style, grid })
+    Some(Record { keys, style, grid, pages: 0 })
+}
+
+/// Does an envelope with `options` map from its contents' bounds with their strokes, whose size it saves
+/// ([`record`])?
+fn maps_from_strokes(options: &EnvelopeOptions) -> bool {
+    options.distort_appearance && options.bounds_margin != [0.0; 4]
+}
+
+/// Are the two stroked boxes the same within rounding tolerance?
+fn same_stroked_box(a: Rect, b: Rect) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    near(a.x0, b.x0) && near(a.y0, b.y0) && near(a.x1, b.x1) && near(a.y1, b.y1)
+}
+
+/// Keep each member's moved strokes if the contents still map from the same box.
+fn keep_box(content: &[Arc<Node>], made: &mut [Arc<Node>], ids: &mut HashSet<NodeId>) {
+    let blank = envelope_content_boxes_with(content, Affine::IDENTITY, false).is_none();
+    let bounds = |n: &Arc<Node>| envelope_content_boxes_with(std::slice::from_ref(n), Affine::IDENTITY, blank).map(|(stroked, _)| stroked);
+    let union = craft_geom::union_opt;
+    // Each trial uses the accepted prefix and the untouched suffix.
+    let mut suffix = Vec::with_capacity(content.len() + 1);
+    suffix.push(None);
+    for n in content.iter().rev() {
+        suffix.push(union(suffix.last().copied().flatten(), bounds(n)));
+    }
+    let original = suffix.pop().flatten();
+    let mut prefix = None;
+    for (before, after) in content.iter().zip(made.iter_mut()) {
+        let rest = union(prefix, suffix.pop().flatten());
+        let changed = !Arc::ptr_eq(before, after);
+        let after_box = bounds(after);
+        let same = union(rest, after_box).zip(original).is_some_and(|(a, b)| same_stroked_box(a, b));
+        if changed && !same {
+            before.walk(&mut |n| {
+                ids.remove(&n.id);
+            });
+            *after = before.clone();
+            prefix = union(prefix, bounds(before));
+        } else {
+            prefix = union(prefix, after_box);
+        }
+    }
+    // A member with only one box can still contribute to the whole stroked box.
+    let stroked = |nodes: &[Arc<Node>]| envelope_content_boxes(nodes, Affine::IDENTITY).map(|(stroked, _)| stroked);
+    if !stroked(content).zip(stroked(made)).is_some_and(|(a, b)| same_stroked_box(a, b)) {
+        made.clone_from_slice(content);
+        ids.clear();
+    }
 }
 
 /// `rows` and `cols` as sizes, when the reader reads a grid of them.
@@ -365,6 +418,16 @@ fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>, corner_frame: Opt
     same.then_some((rows, cols, pts))
 }
 
+/// What one attempt to write an envelope live came to ([`Writer::try_envelope`]).
+enum EnvelopeWrite {
+    /// The envelope is written.
+    Live,
+    /// Nothing is written. With its strokes left on the characters, the envelope may have room.
+    Retry,
+    /// Nothing is written, and the envelope is written as its distorted art.
+    Flatten,
+}
+
 impl Writer<'_> {
     /// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents
     /// of: none of it is a frame of threaded type or has text wrap options.
@@ -403,7 +466,8 @@ impl Writer<'_> {
     /// What envelope `n` is written live with, or `None` where it is written as its art: in opacity
     /// masks' art, pattern tiles and art cut to a clipping object (not on the `%_` lines of a group
     /// with an art style, [`Writer::at_group`]), and where the reader would open it
-    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options).
+    /// in another shape, or with its type as drawn art (threaded type, type with text wrap options), or
+    /// makes too few more comparisons with pages for it ([`Writer::page_comparisons`]).
     pub(super) fn envelope_record(&mut self, n: &Node) -> Option<Record> {
         let NodeKind::Envelope { content, kind, fidelity, editing, options, frame } = &n.kind else { return None };
         if (self.hidden > 0 && !self.at_group()) || self.clip.is_some() || self.nest >= MAX_NEST || self.checks_left == 0 {
@@ -412,23 +476,41 @@ impl Writer<'_> {
         if !self.contents_read_back(content) {
             return None;
         }
-        record(n, content, kind, *fidelity, *editing, options, **frame)
+        let record = record(n, content, kind, *fidelity, *editing, options, **frame)?;
+        let pages = self.page_comparisons_of(n);
+        self.pages_left(pages).then_some(Record { pages, ..record })
     }
 
     /// Envelope `n` as `record` holds it ([`Self::envelope`]). False, writing nothing, where the art
-    /// written since the record was made took the last of the reader's checks, type in it is written
+    /// written since the record was made took the last of the reader's checks or left it too few
+    /// comparisons with pages ([`Writer::page_comparisons`]), type in it is written
     /// as its outlines, its contents hold a live instance of a symbol painted with gradients it draws
     /// as their average color, or some of it is left out for the object limit
-    /// ([`Self::take_objects`]).
+    /// ([`Self::take_objects`]). If moved strokes make it run out of room, retry with them on the characters.
     pub(super) fn write_envelope(&mut self, record: &Record, n: &Node, xy: Xy) -> bool {
-        let NodeKind::Envelope { content, editing, .. } = &n.kind else { return false };
         // Its check is taken before the definitions its contents need, whose art may take checks too.
-        let Some(checks) = self.checks_left.checked_sub(1) else { return false };
+        let Some(checks) = self.checks_left.checked_sub(1).filter(|_| self.pages_left(record.pages)) else { return false };
         self.checks_left = checks;
-        // These definitions, those that the envelope's own mask asks for included, outlive a failed
-        // envelope write. Write them before taking the marks for the envelope's temporary art so each
-        // rollback can restore its own text and warnings.
+        self.page_comparisons += record.pages;
+        // Definitions outlive a failed envelope write. Both attempts share the envelope's check.
         self.define_asked_symbols(n);
+        for move_strokes in [true, false] {
+            match self.try_envelope(record, n, xy, move_strokes) {
+                EnvelopeWrite::Live => return true,
+                EnvelopeWrite::Retry => {}
+                EnvelopeWrite::Flatten => break,
+            }
+        }
+        self.checks_left += 1;
+        self.page_comparisons -= record.pages;
+        false
+    }
+
+    /// One attempt of [`Self::write_envelope`], with the strokes beside its characters written as the type
+    /// objects' own when `move_strokes` is set ([`Self::contents`]).
+    fn try_envelope(&mut self, record: &Record, n: &Node, xy: Xy, move_strokes: bool) -> EnvelopeWrite {
+        let NodeKind::Envelope { content, editing, options, .. } = &n.kind else { return EnvelopeWrite::Flatten };
+        let stroked = maps_from_strokes(options);
         let start = self.body.len();
         let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
@@ -439,10 +521,11 @@ impl Writer<'_> {
         let art_before = std::mem::take(&mut self.wrote_gradient_art);
         // The group before the dictionary: the grid, or the contents while they are edited.
         let outer = std::mem::take(&mut self.body);
+        let mut moved = false;
         let opened = self.open_group("u");
         if opened {
             if *editing {
-                self.contents(content, false);
+                moved = self.contents(content, false, stroked, move_strokes);
             } else {
                 self.grid(record.grid.as_ref());
             }
@@ -465,7 +548,7 @@ impl Writer<'_> {
             if self.in_symbol {
                 self.to_art = Affine::translate(self.canvas_origin) * to_art;
             }
-            self.contents(content, true);
+            moved = self.contents(content, true, stroked, move_strokes);
             self.to_art = to_art;
             self.end_group("U", Xy::PLAIN);
         }
@@ -491,30 +574,53 @@ impl Writer<'_> {
         self.envelope_look = was;
         self.flat_gradients = flat;
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
+            let retry = moved && self.left_out_since(charges);
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
-            self.checks_left += 1;
             self.bound.truncate(bound);
             self.assets_back(assets);
-            self.replaced_since(charges);
+            if retry {
+                self.forget_left_out(charges);
+                self.outlined = outlined;
+            } else {
+                self.replaced_since(charges);
+            }
             self.texts_back(texts, typed);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
                 self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
-            return false;
+            return if retry { EnvelopeWrite::Retry } else { EnvelopeWrite::Flatten };
         }
         self.deform = true;
-        true
+        EnvelopeWrite::Live
     }
 
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
     /// they are in its dictionary, where the reader reads a copy of each text object. Outside symbols'
     /// art and large canvases, type with solid fills and strokes of its own is written with its art
-    /// style ([`styled_contents`]).
-    fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
-        let lent = if self.in_symbol || !self.symbols_live { StyledMap::new() } else { styled_contents(content) };
+    /// style ([`styled_contents`]), and so is type whose characters have a stroke beside their outlines
+    /// ([`own_contents_strokes`]), unless the envelope maps from a box (`stroked`:
+    /// [`maps_from_strokes`]) that the moved stroke would change. Returns whether any stroke moved.
+    fn contents(&mut self, content: &[Arc<Node>], copied: bool, stroked: bool, move_strokes: bool) -> bool {
+        let plain = self.in_symbol || !self.symbols_live;
+        let own = if plain || !move_strokes { None } else { own_contents_strokes(content) };
+        let own = own.and_then(|(mut made, mut ids)| {
+            if stroked {
+                keep_box(content, &mut made, &mut ids);
+            }
+            (!ids.is_empty()).then_some((made, ids))
+        });
+        let moved_strokes = own.is_some();
+        let (made, ids) = own.unzip();
+        // The type is bound to the variables of the object that it is written in place of.
+        let moved: Vec<_> =
+            made.iter().flatten().zip(content).filter(|(a, b)| !Arc::ptr_eq(a, b)).map(|(a, b)| (Arc::as_ptr(a), Arc::as_ptr(b))).collect();
+        self.widened.extend(moved.iter().copied());
+        let content = made.as_deref().unwrap_or(content);
+        let own_strokes = std::mem::replace(&mut self.own_strokes, ids.unwrap_or_default());
+        let lent = if plain { StyledMap::new() } else { styled_contents(content) };
         let lent = self.lend_styles(lent);
         let previous = self.contents_level;
         let level = (self.hidden, self.nest);
@@ -524,6 +630,11 @@ impl Writer<'_> {
         }
         self.contents_level = previous;
         self.styles_back(lent);
+        self.own_strokes = own_strokes;
+        for (made, _) in moved {
+            self.widened.remove(&made);
+        }
+        moved_strokes
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its

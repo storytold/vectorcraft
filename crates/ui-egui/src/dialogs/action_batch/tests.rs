@@ -255,6 +255,8 @@ fn place_in_same_document_puts_the_files_in_the_open_document() {
 fn the_warnings_of_a_failed_file_are_listed_once() {
     let row = json!({"path": "a.dxf", "error": "`a.dxf` has no art to place: no reference", "warnings": ["no reference", "no font"]});
     assert_eq!(warning_lines(&json!({"processed": [row]})), ["a.dxf: no font"]);
+    let row = json!({"dataset": "Alpha", "warnings": ["no font"]});
+    assert_eq!(warning_lines(&json!({"processed": [row]})), ["Alpha: no font"]);
 }
 
 /// A warning is left out for the error that gives it only when the message lists that error.

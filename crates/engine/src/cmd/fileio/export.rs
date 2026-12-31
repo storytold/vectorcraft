@@ -17,7 +17,7 @@ use crate::DocState;
 use super::super::clipboard::resources::{ArtUsers, cut_to_layers, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
-use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
+use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
 use super::encode::{encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
@@ -103,6 +103,22 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
         out["linked"] = linked.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
     }
     Ok(out)
+}
+
+/// The id of the format that export command `cmd`, which writes only `default` and the formats
+/// `others`, writes for the `format` in `p` (an id or extension, as [`super::format`] reads it):
+/// `default` when it is left out. A format the command does not write is an error, except in a
+/// saved step, which writes `default` as it did when it was recorded, or DWG when `others` has it
+/// and `format` is `dws`, which is read as `dwg`.
+pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[&'static str]) -> Result<&'static str> {
+    let ids = || std::iter::once(default).chain(others.iter().copied());
+    let own = |f: &Format| ids().find(|id| *id == f.id);
+    if is_reading_saved_step() {
+        return Ok(str_param(p, "format").and_then(super::format).and_then(own).unwrap_or(default));
+    }
+    let Some(asked) = text_param(p, "format", cmd)? else { return Ok(default) };
+    let f = writable(cmd, Some(asked), None)?;
+    own(f).ok_or_else(|| bad(cmd, format!("`format` must be {} here, not `{asked}`", ids().collect::<Vec<_>>().join(" or "))))
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -340,8 +356,12 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
 pub(crate) enum HiddenArtwork {
     /// Hidden objects are left out.
     Omitted,
-    /// PDF writes hidden layers and leaves out other hidden objects.
+    /// PDF writes the hidden layers of the document and leaves out other hidden objects, among them the
+    /// hidden layers in symbols, patterns and placed files.
     PdfLayers,
+    /// DXF and DWG write the hidden layers of the document and those in symbols, and leave out other
+    /// hidden objects.
+    Layers,
     /// Every hidden object is written.
     Included,
 }
@@ -350,7 +370,7 @@ pub(crate) enum HiddenArtwork {
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
-    if !node.visible && hidden != HiddenArtwork::Included && !(layer && hidden == HiddenArtwork::PdfLayers) {
+    if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
     }
     if hidden == HiddenArtwork::Included || !(layer || matches!(node.kind, NodeKind::Group { .. })) {
@@ -620,8 +640,9 @@ impl OverriddenArt {
 /// ([`vectorcraft_render::effects::drawn_definitions`]): also through one another, in the art of the
 /// files placed there and of the brushes that strokes there draw with, and on the surfaces that 3D
 /// effects map symbols onto. A symbol instance with appearance changes of its own draws the changed
-/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]).
-pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
+/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]). With
+/// them, the keys of the placed files that all of this art shows.
+pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, HashSet<String>) {
     /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
     /// root of a symbol. The first of a name is the one drawn.
     fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
@@ -694,14 +715,14 @@ pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
         look.extend(art_added(&drawn, &found, &used));
         used = found;
     }
-    overridden.names(used)
+    (overridden.names(used), files)
 }
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
 /// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
 /// appears as a whole string value in the document's saved form, so instances, inline graphics, symbol
 /// overrides, graphic styles and brushes all keep what they name. The name of a field, such as the
-/// document's `title`, does not count. Pattern swatches are library
+/// document's `title`, does not count, and neither does one in a disabled opacity mask. Pattern swatches are library
 /// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
 pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
@@ -714,12 +735,15 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
         text.match_indices(&quoted).any(|(at, found)| text.get(at + found.len()..).is_none_or(|rest| !rest.starts_with(':')))
     };
     let mut rest = doc.clone();
-    let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
-    let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
-    let mut references = rest.clone();
+    rest.symbols = vec![];
+    rest.patterns = vec![];
+    // The references are looked for without the disabled masks, which draw nothing.
+    let mut references = without_disabled_masks(doc).unwrap_or_else(|| doc.clone());
+    let mut symbols: Vec<_> = std::mem::take(&mut references.symbols);
+    let mut patterns: Vec<_> = std::mem::take(&mut references.patterns);
     // Pixels name no symbol or pattern.
     references.images.clear();
-    references.layers = rest.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
+    references.layers = references.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
     let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
     references.swatches.retain(is_not_pattern);
     for group in references.swatch_groups.iter_mut() {
@@ -816,7 +840,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     ) -> bool {
         let written = match hidden {
             HiddenArtwork::Omitted => false,
-            HiddenArtwork::PdfLayers => matches!(n.kind, NodeKind::Layer { .. }),
+            HiddenArtwork::PdfLayers | HiddenArtwork::Layers => matches!(n.kind, NodeKind::Layer { .. }),
             HiddenArtwork::Included => true,
         };
         if !(n.visible || shown || written) {
@@ -970,6 +994,149 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         || artwork.patterns.iter().flat_map(|p| &p.art).any(|n| holds_one(n))
 }
 
+/// The art of a document that an exported file can hold besides its shown objects.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldArt {
+    /// The hidden objects.
+    pub(crate) hidden: HiddenArtwork,
+    /// The art of opacity masks.
+    pub(crate) masks: bool,
+    /// The art of pattern tiles.
+    pub(crate) tiles: bool,
+    /// Layers that do not print.
+    pub(crate) non_printing: bool,
+}
+
+impl Default for HeldArt {
+    fn default() -> Self {
+        Self::with_hidden(HiddenArtwork::Omitted)
+    }
+}
+
+impl HeldArt {
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
+    pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
+        Self { hidden, masks: true, tiles: true, non_printing: true }
+    }
+
+    /// The art to bake for a file that holds this.
+    fn written_layers(self) -> vectorcraft_render::effects::WrittenLayers {
+        vectorcraft_render::effects::WrittenLayers {
+            hidden: self.hidden != HiddenArtwork::Omitted,
+            non_printing: self.non_printing,
+            hidden_objects: self.hidden == HiddenArtwork::Included,
+            masks: self.masks,
+            tiles: self.tiles,
+        }
+    }
+}
+
+/// The objects of `nodes` whose ids are not in `ids`, in their plain groups and layers. A group or layer
+/// with an appearance of its own, or another object, that is in `ids` is left out whole.
+fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let besides = |n: &Arc<Node>| {
+        if !ids.contains(&n.id) {
+            return Some(n.clone());
+        }
+        if !is_plain_container(n) {
+            return None;
+        }
+        let mut rest = Node::clone(n);
+        rest.extras_mut().mask = None;
+        let children = rest.children_mut()?;
+        *children = objects_besides(children, ids);
+        Some(Arc::new(rest))
+    };
+    nodes.iter().filter_map(besides).collect()
+}
+
+/// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them, without what
+/// follows it in the plain groups and layers that hold it.
+fn through_last(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let Some(last) = nodes.iter().rposition(|n| ids.contains(&n.id)) else { return vec![] };
+    let mut kept: Vec<_> = nodes.iter().take(last + 1).cloned().collect();
+    if let Some(n) = kept.last_mut().filter(|n| is_plain_container(n))
+        && let Some(children) = n.children()
+    {
+        let children = through_last(children, ids);
+        if let Some(all) = Arc::make_mut(n).children_mut() {
+            *all = children;
+        }
+    }
+    kept
+}
+
+/// Whether adding the shown art leaves a layer effect incomplete after earlier art shares the limits.
+fn loses_effect_after_other_art(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::effects::layers_left_incomplete;
+
+    let written = held.written_layers();
+    let incomplete_in = |layers| vectorcraft_render::without_rasterize_band_fallbacks(|| layers_left_incomplete(doc, layers, written));
+    let ids = ids_with_masks(shown);
+    let baked = through_last(&doc.layers, &ids);
+    let besides = objects_besides(&baked, &ids);
+    incomplete_in(baked) && !incomplete_in(besides)
+}
+
+/// Whether `n` is a group or layer without an appearance of its own.
+fn is_plain_container(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && n.appearance.items.is_empty() && n.appearance.effects.is_empty()
+}
+
+/// Whether an effect that baking all of `doc` left incomplete
+/// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
+/// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
+/// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
+/// none, because the two share a limit. Pattern tiles share limits with all layers. Placed files are
+/// baked before the layers, and clipping copies are checked across the whole document.
+/// Template layers are excluded. An empty region list checks the whole document.
+pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let over = raster_art_over_any(&scoped, regions);
+    let mut shown = shown_art(&over, &[], held.hidden);
+    if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
+        shown.layers = layers;
+    }
+    loses_effect_in(&scoped, &shown, held)
+}
+
+/// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.
+pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
+
+    let count = uncut_strokes();
+    let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
+    // `shown` has only the art to check, so all of it is baked, but for the layers that do not print in the
+    // symbols of a file that leaves them out. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
+    restore_uncut_strokes(count);
+    shows
+}
+
+/// Checks whether the export shows incomplete placed files or pattern tiles, or loses clipping copies
+/// when the full document exceeds a clipping limit.
+fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, all: vectorcraft_render::effects::WrittenLayers) -> bool {
+    use vectorcraft_render::effects::{drawn_files, drawn_patterns, resources_left_incomplete};
+
+    let painted = if held.tiles { drawn_patterns(shown, held.masks) } else { HashSet::new() };
+    let placed = drawn_files(shown, all);
+    if painted.is_empty() && placed.is_empty() && !doc.any_node(|n| n.clips() || matches!(n.kind, NodeKind::PlacedDocument(_))) {
+        return false;
+    }
+    let probe = |d, written| vectorcraft_render::without_rasterize_band_fallbacks(|| resources_left_incomplete(d, written));
+    let left = probe(doc, held.written_layers());
+    if !painted.is_disjoint(&left.patterns) || !placed.is_disjoint(&left.files) {
+        return true;
+    }
+    if left.clip_repeats.passed || left.file_clips.passed {
+        let visible = probe(shown, all);
+        return left.clip_repeats.passed && visible.clip_repeats.made || left.file_clips.passed && visible.file_clips.made;
+    }
+    false
+}
+
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only
 /// the symbols and patterns that artwork uses, makes an image over `regions` that holds a
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
@@ -1030,13 +1197,22 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 }
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
-/// area. `expand` places live copies before filtering them. Leading construction inputs stay,
-/// and enabled opacity mask art keeps its own coordinate space. Disabled masks are dropped.
-fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Arc<Node>> {
+/// area. `expand` places live copies and the art of symbol instances before filtering them, given how
+/// deep in the art they are. Leading construction inputs stay, and enabled opacity mask art keeps its
+/// own coordinate space. Disabled masks are dropped.
+fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
+    blend_reference_art_at(node, 0, reaches, expand)
+}
+
+/// What [`blend_reference_art`] shows in place of an object at a depth in the art.
+type ExpandAt<'a> = &'a mut dyn FnMut(&Node, usize) -> Option<Node>;
+
+/// [`blend_reference_art`] for `node`, which is `depth` levels deep in the art.
+fn blend_reference_art_at(node: &Arc<Node>, depth: usize, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
     if node.opacity <= 0.0 {
         return None;
     }
-    let mut kept = expand(node).map_or_else(|| node.clone(), Arc::new);
+    let mut kept = expand(node, depth).map_or_else(|| node.clone(), Arc::new);
     if matches!(kept.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && kept.appearance.items.is_empty()
         && !kept.appearance.effects.iter().any(|effect| effect.visible)
@@ -1050,7 +1226,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
                 if leading && i == 0 {
                     Some(child.clone())
                 } else if reaches(child) {
-                    blend_reference_art(child, reaches, expand)
+                    blend_reference_art_at(child, depth + 1, reaches, expand)
                 } else {
                     None
                 }
@@ -1061,7 +1237,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
         }
     }
     if let Some(mask) = &kept.extras().mask {
-        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_| None) };
+        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_, _| None) };
         if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
             let mask = art.map(|art| {
                 let mut mask = mask.clone();
@@ -1074,9 +1250,74 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
     Some(kept)
 }
 
+/// Places the art of symbol instances, so that the objects in it are found where they lie.
+struct PlacedInstances<'a> {
+    doc: &'a Document,
+    /// Quick boxes of `doc`, which find a symbol and measure it for its 9-slice guides once.
+    symbols: SymbolBoxes<'a>,
+    /// Whether the art of a symbol is worth placing.
+    wanted: &'a dyn Fn(&Node) -> bool,
+    /// The number of objects in the art of each symbol looked at, `None` for art not worth placing.
+    known: HashMap<String, Option<u64>>,
+    /// How many more objects can be placed, of [`PlacedInstances::MOST`].
+    left: u64,
+}
+
+impl<'a> PlacedInstances<'a> {
+    fn new(doc: &'a Document, wanted: &'a dyn Fn(&Node) -> bool) -> Self {
+        Self { doc, symbols: doc.symbol_boxes().quick(), wanted, known: HashMap::new(), left: Self::MOST }
+    }
+
+    /// The most objects placed in one search.
+    const MOST: u64 = 200_000;
+
+    /// The group of art that `n`, an instance of `symbol` placed by `xf`, draws, with the opacity mask of
+    /// `n`. `None` leaves `n` as it is: when the art is not wanted, when `n` has visible effects, and when
+    /// the art is too deep (`depth` counts the levels around `n`) or has too many objects.
+    fn place(&mut self, n: &Node, symbol: &str, xf: craft_geom::Affine, depth: usize) -> Option<Node> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || n.appearance.effects.iter().any(|effect| effect.visible) {
+            return None;
+        }
+        let art = &self.symbols.symbol(symbol)?.art;
+        let count = match self.known.get(symbol) {
+            Some(count) => *count,
+            None => {
+                // The predicate also follows each use of shared opacity mask art.
+                let count = placement_count(art, Self::MOST).filter(|_| (self.wanted)(art));
+                self.known.insert(symbol.to_owned(), count);
+                count
+            }
+        };
+        self.left = self.left.checked_sub(count?)?;
+        let art = vectorcraft_doc::symbol_overrides::instance_art(art, n);
+        let left = &mut self.left;
+        let reserve = |pieces: u64| {
+            let fits = pieces <= *left;
+            *left -= if fits { pieces } else { 0 };
+            fits
+        };
+        let placed = self.doc.place_symbol_art_with(&self.symbols, symbol, &art, xf, reserve)?;
+        Some(Node::group(n.id, vec![Arc::new(placed)]).with_mask(n.extras().mask.clone()))
+    }
+}
+
+/// Counts each visit to an object, including ruler guides and each use of shared opacity mask art.
+/// Returns `None` as soon as another visit exceeds `limit`.
+fn placement_count(art: &Node, limit: u64) -> Option<u64> {
+    let mut left = limit.checked_sub(1)?;
+    if let Some(mask) = &art.extras().mask {
+        left -= placement_count(&mask.art, left)?;
+    }
+    for child in art.children().into_iter().flatten() {
+        left -= placement_count(child, left)?;
+    }
+    Some(limit - left)
+}
+
 /// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
 /// the file hold, or a symbol or pattern that art uses, holds one of the images `lost`, which lose a
-/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]).
+/// blend mode ([`crate::cmd::rasterfx::BLENDS_LOST`]). The art of a symbol instance counts where the
+/// instance places it.
 pub(crate) fn writes_blend_loss(
     prepared: &Document,
     regions: &[craft_geom::Rect],
@@ -1101,7 +1342,12 @@ pub(crate) fn writes_blend_loss(
     let users = OnceCell::new();
     let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
-    let mut expand = |node: &Node| {
+    let shows_lost = |art: &Node| holds_lost(art) || may_use_lost(art);
+    let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, &shows_lost));
+    let mut expand = |node: &Node, depth: usize| {
+        if let NodeKind::SymbolInstance { symbol, xf } = &node.kind {
+            return instances.as_mut()?.place(node, symbol, *xf, depth);
+        }
         if !regions.is_empty()
             && left > 0
             && matches!(node.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. })
@@ -1114,13 +1360,14 @@ pub(crate) fn writes_blend_loss(
         }
     };
     let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
+    over.keep_inline_sizes_of(prepared);
     let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
     over.layers = over.layers.iter().filter_map(layer_art).collect();
     for symbol in &mut over.symbols {
-        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_, _| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
     }
     for pattern in &mut over.patterns {
-        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_| None)).collect();
+        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_, _| None)).collect();
     }
     retain_art_symbols_and_patterns(&mut over);
     let filter: Option<&dyn Fn(&Node) -> bool> = if regions.is_empty() { None } else { Some(&reaches) };
@@ -1285,8 +1532,9 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
     let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
-        let knockout = !omits_clear && doc.page_knockout;
-        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !vectorcraft_flatten::draws_nothing(l, knockout)).map(AsRef::as_ref).collect();
+        let knocks = doc.layers_in_knockout_page();
+        let draws = |l: &&Arc<Node>| !vectorcraft_flatten::draws_nothing(l, !omits_clear && knocks(l.id));
+        let mut objects: Vec<_> = doc.layers.iter().filter(draws).map(AsRef::as_ref).collect();
         let mut boxes = vec![];
         while let Some(node) = objects.pop() {
             if !node.visible {
@@ -2150,6 +2398,7 @@ impl OutputCrops {
     /// ([`vectorcraft_render::placed_document::read_drawn_files`]).
     fn measure_reading<T>(&self, part: Document, measure: impl FnOnce(&Document) -> T) -> T {
         let _reads = self.full.use_prepared_placed_reads();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         vectorcraft_render::placed_document::read_drawn_files(&part);
         drop(part);
         measure(&self.full)
@@ -2438,9 +2687,40 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
-    // The pixel size, from the PNG header.
+    let (width, height) = png_dimensions(&bytes);
+    write_or_return(path, &bytes, json!({ "width": width, "height": height, "warnings": warnings }))
+}
+
+/// The pixel dimensions from the header of an encoded PNG.
+pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
-    write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+    (side(16), side(20))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{PlacedInstances, placement_count};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeId, OpacityMask};
+
+    #[test]
+    fn placement_count_stops_at_the_limit_for_nested_shared_masks() {
+        let with_shared_mask = |art| {
+            let mask = OpacityMask { art, ..OpacityMask::new(Node::group(NodeId(0), vec![]), true) };
+            let first = Node::group(NodeId(1), vec![]).with_mask(Some(Box::new(mask.clone())));
+            let second = Node::group(NodeId(2), vec![]).with_mask(Some(Box::new(mask)));
+            Arc::new(Node::group(NodeId(3), vec![Arc::new(first), Arc::new(second)]))
+        };
+        let mut art = with_shared_mask(Arc::new(Node::group(NodeId(0), vec![])));
+        let count = art.count_with_masks() as u64;
+        assert_eq!(placement_count(&art, count), Some(count));
+        assert_eq!(placement_count(&art, count - 1), None);
+
+        for _ in 1..30 {
+            art = with_shared_mask(art);
+        }
+        assert_eq!(placement_count(&art, PlacedInstances::MOST), None);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2460,6 +2740,45 @@ mod tests {
         assert!(writer.is_none());
         assert_eq!(reply["format"], "svg");
         assert!(reply["dataBase64"].as_str().is_some_and(|data| !data.is_empty()));
+    }
+
+    /// A symbol that only a disabled opacity mask places is not used, in the artwork or in the art of another symbol. With the
+    /// mask turned on it is.
+    #[test]
+    fn a_symbol_only_in_a_disabled_mask_is_unused() {
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let place = |name: &str| NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() };
+        let square = || NodeKind::Path {
+            path: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            rule: Default::default(),
+            live: None,
+            clipping: false,
+            guide: false,
+        };
+        for (disabled, expected) in [(true, vec!["Shown"]), (false, vec!["Shown", "Masked", "Inner"])] {
+            let mut doc = Document::new(100.0, 100.0);
+            let masked = |d: &mut Document, name: &str| {
+                let mut n = Node::new(d.alloc_id(), square());
+                let mut mask = OpacityMask::new(Node::new(d.alloc_id(), place(name)), true);
+                mask.disabled = disabled;
+                n.extras_mut().mask = Some(Box::new(mask));
+                n
+            };
+            for (name, inner) in [("Shown", Some("Inner")), ("Masked", None), ("Inner", None), ("Unplaced", None)] {
+                let art = inner.map_or_else(|| Node::new(NodeId(900), square()), |inner| masked(&mut doc, inner));
+                doc.symbols.push(Symbol { name: name.into(), art: art.into(), dynamic: false });
+            }
+            let layer = doc.layers[0].id;
+            let shown = Node::new(doc.alloc_id(), place("Shown"));
+            doc.insert(Some(layer), 0, shown).unwrap();
+            let n = masked(&mut doc, "Masked");
+            doc.insert(Some(layer), 1, n).unwrap();
+
+            let used = without_unused_resources(&doc, HiddenArtwork::Omitted).unwrap();
+            assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
+            assert_eq!(used.layers, doc.layers, "the artwork stays");
+        }
     }
 
     /// A prepared selection may not be written after all, so preparing it lets no earlier journal

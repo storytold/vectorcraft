@@ -16,7 +16,7 @@ use vectorcraft_doc::{
 use crate::warp::TRACK_TOL;
 use crate::{
     ArtBrush, ArtScale, Bristle, Brush, BrushKind, BrushLookup, Calligraphic, CornerSource, Direction, PatternBrush, PatternFit, Scatter, Variation,
-    node_bezpath, stored_brush, stroke_weight, track, with_stroke_settings,
+    file_stroke, node_bezpath, stored_brush, stroke_weight, track, with_stroke_settings,
 };
 
 /// The farthest brush art is taken to reach, whatever its definition says: the extent of a
@@ -328,13 +328,30 @@ fn measured(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> Option<Rc<Option<Mea
     })
 }
 
+/// Does `stroke` draw with a brush in place of its line? One without a brush, or whose brush the library
+/// lacks, draws its line. The brush is looked up once for `symbols` and the boxes made from them.
+pub fn draws_with_brush(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> bool {
+    measured(symbols, stroke).is_some_and(|found| found.is_some())
+}
+
 /// The room the brush of `stroke` takes along `path`, the path its art is made along. It holds every
 /// variation the brush can draw, also where the path is too short for the art of a scatter brush.
 pub fn room_along(symbols: &SymbolBoxes, path: &BezPath, stroke: &StrokeLayer) -> Room {
     stroke_room(symbols, Along::Path(path), stroke)
 }
 
+/// The room the brush of `stroke` takes. The art of a placed file is made in the file's coordinates
+/// and then transformed ([`file_stroke`]). `along` is measured where the file is placed, where a path
+/// is at least as long as in the file times the least stretch of the transform.
 fn stroke_room(symbols: &SymbolBoxes, along: Along, stroke: &StrokeLayer) -> Room {
+    let Some((own, placed)) = file_stroke(stroke) else { return own_room(symbols, along, stroke) };
+    let (most, area) = (max_stretch(placed), placed.determinant().abs());
+    let even = (most * most - area).abs() <= 1e-6 * most * most;
+    own_room(symbols, along, &own).scaled(most, most / area, even)
+}
+
+/// [`stroke_room`] of a stroke whose art is made in the coordinates of its path.
+fn own_room(symbols: &SymbolBoxes, along: Along, stroke: &StrokeLayer) -> Room {
     let Some(found) = measured(symbols, stroke) else { return Room::default() };
     let Some(m) = found.as_ref() else { return Room::default() };
     let brush = with_stroke_settings(&m.brush, stroke);

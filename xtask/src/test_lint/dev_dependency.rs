@@ -51,7 +51,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let mut sources = read_all(root, &own)?;
     sources.retain(|(path, src)| has_a_name(&names, path, src) || is_named_root(&names, path));
     let paths: Vec<String> = sources.iter().map(|(path, _)| path.clone()).collect();
-    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
     Ok(hits(&sources, &names, &cfgs, &read))
 }
 
@@ -520,6 +520,11 @@ mod tests {
         assert_eq!(only(MANIFEST), ["vectorcraft_color"]);
         assert_eq!(only("[dev-dependencies.a-b]\nversion = \"1\"\nfeatures = [\n  \"c\",\n]\n"), ["a_b"]);
         assert_eq!(only("[target.'cfg(unix)'.dev-dependencies]\na.workspace = true\nb = \"1\" # b\n"), ["a", "b"]);
+        assert_eq!(
+            only("[dev-dependencies . a-b]\nversion = \"1\"\n[ target . 'cfg(all(unix, test))' . dev-dependencies ]\nc . workspace = true\n"),
+            ["a_b", "c"]
+        );
+        assert_eq!(only("[dependencies . a]\nversion = \"1\"\n[dev-dependencies]\na . workspace = true\n"), [""; 0]);
         // A build script has crates of its own.
         assert_eq!(only("[build-dependencies]\na = \"1\"\n[dev-dependencies]\na = \"1\"\n"), ["a"]);
         for also in ["[dependencies]\na = \"1\"\n", "[dependencies.a]\noptional = true\n", "[target.'cfg(windows)'.dependencies]\na = \"1\"\n"] {

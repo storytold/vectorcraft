@@ -141,6 +141,12 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
 }
 
+/// Whether the start `head` of the file `name` shows a format ([`detect`]) that this build reads itself.
+/// A DWG drawing in a build without its decoder is left to an importer plug-in.
+pub fn detects_readable(name: &str, head: &[u8]) -> bool {
+    detect(name, head).is_some_and(super::formats::reads)
+}
+
 /// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
 /// whose dictionary or record list is still arriving.
 pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
@@ -575,9 +581,7 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
         return (doc, warnings);
     }
     if !doc.text_threads.is_empty() {
-        let moved = crate::cmd::threads::frames_in_other_spaces(&doc);
         crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
-        crate::cmd::threads::keep_paint_places(&mut doc, &moved);
     }
     type_outlined(doc, warnings)
 }
@@ -636,10 +640,8 @@ pub(super) fn initialize_file_threads(doc: &mut Document, restored: bool, import
         // A continued paragraph starts without the first-line indent or list marker.
         crate::cmd::threads::mark_continued(doc);
     } else {
-        let (source, moved) =
-            if imported { (ThreadSource::Import, crate::cmd::threads::frames_in_other_spaces(doc)) } else { (ThreadSource::Native, vec![]) };
+        let source = if imported { ThreadSource::Import } else { ThreadSource::Native };
         reflow_in_file_fonts(&Document::new(1.0, 1.0), doc, source, |_, _, _| true);
-        crate::cmd::threads::keep_paint_places(doc, &moved);
     }
 }
 
@@ -671,6 +673,8 @@ pub(crate) fn reflow_threads_keeping_file_fonts(before: &Document, doc: &mut Doc
 /// substitutes, and each frame whose text changes draws it in those; a frame that comes out with the
 /// text it had keeps its fonts, and so does type in the other fonts the file carries. A story
 /// restyled in characters its fonts lack flows in the substitute too ([`settle_measuring_fonts`]).
+/// A story in an installed font flows in that font, and a frame whose text changes keeps a copy of the
+/// font that the file carries for the thread when the copy draws all of the frame's type in it.
 /// Each frame whose text object is unchanged by reflow keeps its shared node. A document whose
 /// changed threads hold no such fonts takes [`crate::cmd::threads::reflow`] alone.
 pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
@@ -947,23 +951,54 @@ fn choose_thread_measuring_fonts(texts: &[&TextObject], edited: &[&TextObject], 
     }
 }
 
-/// The frames of `thread` whose text an edit changed or cleared, as `before` has them. None when the
-/// story reads as it did: a command that puts the text a story has back pours it through the frames
-/// from the first one.
+/// Leave in `fonts` what a native thread's frames are bound to: the subsets chosen to measure it and,
+/// after an edit, those of installed faces, which stay with the text as its fallbacks. A frame has one
+/// hash for all its references, so beside a missing font that measures nothing the saved references
+/// stay for the text they were made for.
+fn retain_bound_fonts(fonts: &mut Vec<ThreadFont>, source: ThreadSource) {
+    let fallbacks = source == ThreadSource::Edit && fonts.iter().all(|f| f.available || f.measure.is_some());
+    fonts.retain(|f| f.measure.is_some() || (fallbacks && f.available));
+}
+
+/// The frames of `thread` whose text an edit changed or cleared, as `before` has them. A frame that
+/// the edit bound to fonts for its new text ([`in_story_fonts`]) is left out. None when the story reads
+/// as it did, also in fewer frames than its thread had: a command that puts the text a story has back
+/// pours it through the frames from the first one.
 fn edited_frames<'a>(before: &'a Document, doc: &Document, thread: &[NodeId]) -> Vec<&'a TextObject> {
     let mut edited = vec![];
     for id in thread {
         let (Some(old), Some(new)) = (crate::cmd::threads::text_of(before, *id), crate::cmd::threads::text_of(doc, *id)) else { continue };
-        if !std::ptr::eq(old, new) && old.plain_text() != new.plain_text() {
+        if std::ptr::eq(old, new) || old.plain_text() == new.plain_text() {
+            continue;
+        }
+        let bound_again = !old.file_fonts_in_use().is_empty() && !new.file_fonts_in_use().is_empty();
+        if !bound_again {
             edited.push(old);
         }
     }
     if edited.is_empty() {
         return edited;
     }
-    let was: String = thread.iter().filter_map(|id| crate::cmd::threads::text_of(before, *id)).map(TextObject::plain_text).collect();
+    let was = |frames: &[NodeId]| -> String {
+        frames.iter().filter_map(|id| crate::cmd::threads::text_of(before, *id)).map(TextObject::plain_text).collect()
+    };
     let is: String = thread.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id)).map(TextObject::plain_text).collect();
-    if was == is { vec![] } else { edited }
+    // Released frames, and those after a break, are no longer in the thread that holds their story.
+    let whole = || before.text_threads.iter().find(|t| t.iter().any(|id| thread.contains(id)));
+    if was(thread) == is || whole().is_some_and(|t| was(t) == is) { vec![] } else { edited }
+}
+
+/// `next`, what the frame `was` of `doc` becomes when it takes the text of `texts`, frames of its
+/// thread. Bound to the fonts `doc` carries that draw that text, chosen as in
+/// [`reflow_edited_threads`].
+pub(crate) fn in_story_fonts(doc: &Document, texts: &[&TextObject], was: &TextObject, next: TextObject) -> TextObject {
+    let mut fonts = thread_file_fonts(doc, texts);
+    choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, MAX_FILE_FONTS);
+    retain_bound_fonts(&mut fonts, ThreadSource::Edit);
+    if fonts.is_empty() {
+        return next;
+    }
+    fitted_in_story_fonts(doc, was, next, &fonts).unwrap_or_else(|| was.clone())
 }
 
 /// While the story flows, name each chosen subset on the runs it measures. Clear all frame
@@ -1001,7 +1036,7 @@ fn carry_file_fonts_through_threads(
         let edited = if source == ThreadSource::Edit { edited_frames(before, doc, &thread) } else { vec![] };
         choose_thread_measuring_fonts(&texts, &edited, &mut fonts, source, most);
         if !imported {
-            fonts.retain(|f| f.measure.is_some());
+            retain_bound_fonts(&mut fonts, source);
             if fonts.is_empty() {
                 continue;
             }
@@ -1042,12 +1077,12 @@ fn name_deleted_frames(before: &Document, doc: &Document, thread: &[NodeId], fon
 }
 
 /// After flow, clear the runs' temporary face IDs and bind the chosen subsets for the text each
-/// frame now holds. Imports also bind fallbacks for installed faces. A native frame whose text is
-/// unchanged keeps its other active references, also those to fonts it sets no type in; the fonts of
-/// its runs come first within [`MAX_FILE_FONTS`]. Without a chosen subset, the remaining saved
-/// bindings of a frame whose text changes keep their old hash. A frame that neither the edit nor the
-/// flow changed ([`same_flowed_frame`]) is put back whole when a subset it is bound to was given up,
-/// and after an edit also when its measuring faces are still bound.
+/// frame now holds. Imports and edits also bind fallbacks for installed faces. A native frame whose
+/// text is unchanged keeps its other active references, also those to fonts it sets no type in and
+/// its own fallbacks; the fonts of its runs come first within [`MAX_FILE_FONTS`]. Without a chosen
+/// subset, the remaining saved bindings of a frame whose text changes keep their old hash. A frame
+/// that neither the edit nor the flow changed ([`same_flowed_frame`]) is put back whole when a subset
+/// it is bound to was given up, and after an edit also when its measuring faces are still bound.
 fn rebind_threaded_file_fonts(doc: &mut Document, carried: Vec<ThreadFonts>, source: ThreadSource) {
     if carried.is_empty() {
         return;
@@ -1114,10 +1149,12 @@ fn rebind_frame(
         let text = t.plain_text();
         let unchanged = original_text == Some(text.as_str());
         if unchanged {
+            let same_name = |a: &FileFont, b: &FileFont| a.family == b.family && a.style == b.style;
+            let measured = |font: &FileFont| fonts.iter().any(|f| !f.available && same_name(&f.reference, font));
+            // Its own fallback for an installed face is still in its bindings.
+            kept.retain(|font| measured(font) || !active.iter().any(|own| same_name(own, font)));
             // Put back the unused references that [`drop_bindings_named_as`] removed.
-            let unused = active
-                .iter()
-                .filter(|font| !uses_face(t, font) && fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+            let unused = active.iter().filter(|font| !uses_face(t, font) && measured(font));
             kept.extend(unused.cloned());
         }
         if !kept.is_empty() {
@@ -1127,10 +1164,11 @@ fn rebind_frame(
             }
             if unchanged {
                 kept.sort_by_key(|font| !uses_face(t, font));
-                kept.truncate(MAX_FILE_FONTS);
-                if kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
-                    kept.sort_by_key(|font| active.iter().position(|f| f == font));
-                }
+            }
+            // The chosen subsets come before the fallbacks.
+            kept.truncate(MAX_FILE_FONTS);
+            if unchanged && kept.len() == active.len() && kept.iter().all(|font| active.contains(font)) {
+                kept.sort_by_key(|font| active.iter().position(|f| f == font));
             }
             let mut file_fonts = FileFonts::new(kept, &text);
             if source == ThreadSource::Edit {
@@ -1171,10 +1209,11 @@ fn faces_in_use(t: &TextObject, kept: &[FileFont], fonts: &[ThreadFont], saved: 
 }
 
 /// The frames that `fit` makes of a story whose frames hold `texts` after an edit, and the fonts `doc`
-/// carries that measure it, as in [`reflow_edited_threads`]: none when the story is set in the fonts
-/// it names or substitutes. `fit` names the fonts it gets on the story's runs ([`name_story_fonts`])
-/// and lists the frames that change. When one needs more than [`MAX_FILE_FONTS`], it fits the story
-/// again in at most that many.
+/// carries that measure it, as in [`reflow_edited_threads`], or that stand behind its installed fonts:
+/// none when the story is set in the fonts it names or substitutes and the file carries no copy of
+/// them. `fit` names the fonts it gets on the story's runs ([`name_story_fonts`]) and lists the frames
+/// that change. When one needs more than [`MAX_FILE_FONTS`], it fits the story again in at most that
+/// many.
 pub(crate) fn fit_in_edited_fonts(
     doc: &Document,
     texts: &[&TextObject],
@@ -1184,7 +1223,7 @@ pub(crate) fn fit_in_edited_fonts(
         let mut fonts = thread_file_fonts(doc, texts);
         if !fonts.is_empty() {
             choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, most);
-            fonts.retain(|f| f.measure.is_some());
+            retain_bound_fonts(&mut fonts, ThreadSource::Edit);
         }
         fonts
     };
@@ -1213,10 +1252,11 @@ pub(crate) fn fitted_in_story_fonts(doc: &Document, frame: &TextObject, mut next
     (next != *frame).then_some(next)
 }
 
-/// Take the references to the families and styles of `fonts` out of the fonts `t` is bound to.
+/// Take the references to the families and styles that `fonts` measures out of the fonts `t` is bound
+/// to. Those to installed ones stay.
 fn drop_bindings_named_as(t: &mut TextObject, fonts: &[ThreadFont]) {
     let Some(saved) = &mut t.file_fonts else { return };
-    saved.fonts.retain(|font| !fonts.iter().any(|f| f.reference.family == font.family && f.reference.style == font.style));
+    saved.fonts.retain(|font| !fonts.iter().any(|f| !f.available && f.reference.family == font.family && f.reference.style == font.style));
     if saved.fonts.is_empty() {
         t.file_fonts = None;
     }
@@ -2275,6 +2315,7 @@ fn loaded(
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
+                                            .with_art_pages(r.art_pages)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
@@ -2333,7 +2374,7 @@ fn loaded(
                     }
                 }
                 let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
-                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
@@ -2628,7 +2669,8 @@ impl BeforePolicies {
     /// `doc`, the document read again with its linked files (`links`), shows those that are gone, or can't
     /// be read, as they were read before, and the modified ones it doesn't update. A substitute for a
     /// missing file is reported as missing before it can be installed. One that was missing
-    /// before stays missing. Adds the color settings of what it shows so to `inks` → the notes to give:
+    /// before stays missing. The files left unread that a placed document kept so links to are named again.
+    /// Adds the color settings of what it shows so to `inks` → the notes to give:
     /// [`KEPT_LINKS`] when files are gone, and [`OLD_INK_COLORS`] when the inks of an image would become
     /// other colors now.
     fn keep_links(&self, doc: &mut Document, links: &mut Resolved, inks: &mut Option<InkSource>) -> Vec<&'static str> {
@@ -2644,6 +2686,10 @@ impl BeforePolicies {
         let through = crate::cmd::links::own_colors(doc);
         let mut old_inks = false;
         for path in given {
+            // The files it links to that were left unread then still are.
+            if let Some(left) = self.links.nested_left.get(&path) {
+                links.warn_of_file(&path, left.clone());
+            }
             let Some(source) = self.links.inks.get(&path).cloned() else { continue };
             if source.changed(&through) {
                 old_inks = true;
@@ -4184,11 +4230,10 @@ fn finish_type(
 /// Put the shapes in the lines of text of `doc`, a FreeHand drawing just read, back on the baseline
 /// after its fonts were loaded.
 fn seat_shapes(doc: &mut Document) {
-    for tree in crate::session::text_trees_mut(doc) {
-        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
-            text.runs.iter_mut().for_each(super::seat_shape);
-        });
-    }
+    let trees = crate::session::text_trees_mut(doc);
+    crate::session::each_text_in_trees(trees, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
+        text.runs.iter_mut().for_each(super::seat_shape);
+    });
 }
 
 /// The family and style name of a font.
@@ -4232,16 +4277,15 @@ fn fit_leading(doc: &mut Document, before: HashMap<FontName, f64>) {
         return;
     }
     let ratio_of = |run: &TextRun| ratios.get(&font_with_leading(run)?).copied();
-    for tree in crate::session::text_trees_mut(doc) {
-        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
-            for run in &mut text.runs {
-                if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
-                    *leading *= ratio;
-                }
+    let trees = crate::session::text_trees_mut(doc);
+    crate::session::each_text_in_trees(trees, &mut |text| text.runs.iter().any(|run| ratio_of(run).is_some()), &mut |text| {
+        for run in &mut text.runs {
+            if let (Some(ratio), Some(leading)) = (ratio_of(run), &mut run.style.leading) {
+                *leading *= ratio;
             }
-            text.keep_type_values_in_range();
-        });
-    }
+        }
+        text.keep_type_values_in_range();
+    });
 }
 
 /// Add new notes from measuring type.
@@ -4744,8 +4788,9 @@ fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(at).ok()
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-pub(crate) fn same_file(a: &str, b: &str) -> bool {
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)? When one
+/// of them does not lead to a file that is there, they do only if their text is the same.
+pub fn same_file(a: &str, b: &str) -> bool {
     ResolvedFile::new(a).is(b)
 }
 

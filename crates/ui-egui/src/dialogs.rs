@@ -376,14 +376,7 @@ pub mod rename_artboards {
     #[cfg(test)]
     mod tests;
 }
-pub mod repeater_style {
-    #[cfg(test)]
-    pub(crate) use vectorcraft_ui_dialogs::repeater_style::testing::*;
-    pub use vectorcraft_ui_dialogs::repeater_style::*;
-
-    #[cfg(test)]
-    mod tests;
-}
+pub use vectorcraft_ui_dialogs::repeater_options;
 pub(crate) mod revolve {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::revolve::testing::*;
@@ -600,6 +593,8 @@ mod tests_plugin_import;
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
+#[cfg(test)]
+mod tests_tool_reset;
 
 #[cfg(test)]
 mod tests_custom_rows;

@@ -17,9 +17,9 @@ use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::placed_document::BrushOwners;
+use vectorcraft_doc::placed_document::{BrushOwners, KnownFiles};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, BlendSpacing, Document, FillLayer, Node, NodeKind, PlacedDocument, RepeatKind, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, PlacedDocument, SymbolBoxes, fewest_solid_members};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
 
 use super::{Adrift, MAX_MEMBERS, Room, Scope, bent_type, carried, is_container, members_apart, mesh_paint, profile, region, solid_paints};
@@ -139,22 +139,35 @@ pub fn any_placed_document(symbols: &SymbolBoxes, n: &Node, test: &mut dyn FnMut
     false
 }
 
-/// `doc` as commands give it to the 3D effects of `nodes`: with the files of its placed documents
-/// read and their resources added ([`Document::with_placed_art`]) when one of `nodes` shows a
-/// placed document, so that the solids build from its art and their faces find its patterns. The
+/// `doc` as commands give it to the 3D effects of `nodes`: with the files of the placed documents that
+/// `nodes` show read and their resources added ([`Document::with_placed_art_of`]) when there are any, so
+/// that the solids build from their art and their faces find its patterns. The
 /// colors of that art link to the swatches of its file
 /// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names, and
-/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]).
+/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]). A linked file that
+/// was replaced by another one is not read again until it changes ([`KnownFiles`]).
 /// Drawing uses the files read already ([`Document::with_read_resources`]) and does not call this.
 pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item = &'n Node>) -> Cow<'d, Document> {
+    // No placed document of a document without images has a file.
+    if doc.images.is_empty() {
+        return Cow::Borrowed(doc);
+    }
     let symbols = doc.symbol_boxes();
-    if !nodes.into_iter().any(|n| shows_placed_document(&symbols, n)) {
+    let mut keys = HashSet::new();
+    for n in nodes {
+        any_placed_document(&symbols, n, &mut |p| {
+            keys.insert(p.key.clone());
+            false
+        });
+    }
+    if keys.is_empty() {
         return Cow::Borrowed(doc);
     }
     let mut own = doc.clone();
     own.separate_placed_swatches();
     let _brushes = BrushOwners::name();
-    Cow::Owned(own.with_placed_art().into_owned())
+    let _known = KnownFiles::skip();
+    Cow::Owned(own.with_placed_art_of(&keys).into_owned())
 }
 
 /// Is `n` a symbol instance, a live object [`resolves_live`] takes, a clipping group or layer or a
@@ -183,62 +196,6 @@ pub(super) fn needs(n: &Node) -> bool {
     false
 }
 
-/// The fewest objects that [`Resolver::list`] counts of `members`, `depth` levels into the contents
-/// of an envelope, once the envelope is evaluated, and whether each member leaves at least one.
-/// Counting stops past [`MAX_MEMBERS`]. Members that may leave none are not counted: hidden ones,
-/// guides, those with effects of their own or that paint nothing, type, symbol instances, clipping
-/// paths and compound shapes with paint of their own, and those deeper than [`MAX_DEPTH`]. The limit
-/// on the work bounds what these make ([`MAX_WORK`]). `placed` is whether `members` are the source of a repeat or the keys of a
-/// blend, whose copies can be turned or scaled: only Specified Steps blends keep their steps then,
-/// and a Repeater, laid out again, isn't counted.
-pub(super) fn fewest_objects(doc: Option<&Document>, members: &[Arc<Node>], depth: usize, placed: bool) -> (usize, bool) {
-    let (mut fewest, mut every) = (0usize, true);
-    for n in members {
-        let here = if !n.visible || n.is_guide() || has_effects(n) || depth > MAX_DEPTH { 0 } else { fewest_of(doc, n, depth, placed) };
-        fewest = fewest.saturating_add(here);
-        every &= here > 0;
-        if fewest > MAX_MEMBERS {
-            break;
-        }
-    }
-    (fewest, every)
-}
-
-/// [`fewest_objects`] for the visible object `n` without effects.
-fn fewest_of(doc: Option<&Document>, n: &Node, depth: usize, placed: bool) -> usize {
-    let inside = |members: &[Arc<Node>], placed| fewest_objects(doc, members, depth + 1, placed);
-    match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => usize::from(n.appearance.items.iter().any(crate::paints)),
-        NodeKind::Repeat(r) => match (&r.kind, inside(r.repeated(), true)) {
-            // A Repeater may place one source at a time.
-            (RepeatKind::Repeater(_), (_, true)) if !placed => r.instances(doc),
-            (RepeatKind::Repeater(_), _) | (_, (0, _)) => 0,
-            (_, (each, _)) => r.instances(doc).saturating_mul(each),
-        },
-        NodeKind::Blend { children, spec } => {
-            let (keys, every) = inside(children, true);
-            let keeps_steps = !placed || matches!(spec.spacing, BlendSpacing::Steps(_));
-            if !every || !keeps_steps || keys > MAX_MEMBERS {
-                return keys;
-            }
-            vectorcraft_doc::blend::blend_steps(children, spec).into_iter().fold(keys, usize::saturating_add)
-        }
-        // Each patch gives at least one piece.
-        NodeKind::Mesh(m) if m.is_valid() => (m.rows as usize).saturating_mul(m.cols as usize),
-        NodeKind::Envelope { content: members, .. } | NodeKind::Intertwine { children: members } => inside(members, placed).0,
-        // The clipping path is no object of its own.
-        _ if n.clips() => {
-            let (below, above) = kids(n).split_at(n.clipping_path_index().unwrap_or_default());
-            inside(below, placed).0.saturating_add(inside(above.get(1..).unwrap_or_default(), placed).0)
-        }
-        // Its members can leave no area.
-        _ if builds_area(n) => 0,
-        // A Shaper group's original shapes are not drawn.
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => inside(n.editing_children(), placed).0,
-        _ => 0,
-    }
-}
-
 /// `n` as a 3D effect builds from it: unchanged when neither it nor a visible member of its groups
 /// is one [`resolves`] takes, otherwise a group with `n`'s id, appearance and transparency holding
 /// that art (a symbol instance's symbol art from `doc`). A Shaper group becomes a plain group
@@ -262,8 +219,8 @@ fn carried_solid(n: &Node) -> Option<Fx<'_>> {
 /// [`resolve`] for the 3D effect `fx` that builds from `n`, `None` for the Revolve it carries.
 /// Rotate turns every fill, so each fill a clipping path cuts keeps its own place among the strokes. The other
 /// effects build from the top fill, and the fills cut go together in the top fill's place. The
-/// Pathfinder effects of a symbol instance do nothing on it, so the group holds them hidden: they
-/// keep their places in the list, by which callers name the 3D effect.
+/// Pathfinder effects of an object that they do nothing on ([`ignores_pathfinder`]) are hidden in the
+/// group: they keep their places in the list, by which callers name the 3D effect.
 pub(crate) fn resolve_for<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Option<Fx<'_>>) -> Result<Cow<'a, Node>, String> {
     resolve_with(doc, n, label, fx, false, false)
 }
@@ -357,7 +314,7 @@ fn resolve_plain<'a>(doc: Option<&Document>, n: &'a Node, label: &str, fx: Optio
     out.extras_mut().shaper = None;
     out.extras_mut().compound_shape = false;
     out.kind = NodeKind::Group { children: children?, clip: false };
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    if ignores_pathfinder(n) {
         for e in out.appearance.effects.iter_mut().filter(|e| is_pathfinder(&e.id)) {
             e.visible = false;
         }
@@ -378,10 +335,17 @@ fn without_originals(n: &Node) -> Cow<'_, Node> {
     Cow::Owned(out)
 }
 
+/// Do the Pathfinder effects of `n`, an object that a group stands for here, do nothing, on its 3D art
+/// either? Those of a clip group and a symbol instance do. Those of a clipping layer run on the layer, and
+/// those of a live object combine the faces of its 3D art ([`Node::has_faces`]).
+fn ignores_pathfinder(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::SymbolInstance { .. })
+}
+
 /// `art`, the art a 3D effect of `n` built from [`resolve_for`]'s group, without the Pathfinder
-/// effects of a symbol instance, which that group holds hidden.
-pub(crate) fn without_instance_pathfinder(n: &Node, mut art: Node) -> Node {
-    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+/// effects of an object that they do nothing on ([`ignores_pathfinder`]), which that group holds hidden.
+pub(crate) fn without_idle_pathfinder(n: &Node, mut art: Node) -> Node {
+    if ignores_pathfinder(n) {
         art.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     }
     art
@@ -553,7 +517,7 @@ impl Resolver<'_> {
         let doc = self.doc();
         // Its geometry effects may leave fewer objects, so only without them do these count.
         if !has_effects(member) {
-            let fewest = fewest_objects(doc, kids(member), 0, false).0;
+            let fewest = fewest_solid_members(doc, kids(member), 0, false).0;
             if self.leaves.saturating_add(fewest) > MAX_MEMBERS {
                 return Err(self.too_many());
             }
@@ -647,7 +611,7 @@ impl Resolver<'_> {
                 // of the repeats and blends in it as it bends them.
                 let made = match &n.kind {
                     NodeKind::Repeat(r) => r.instances(self.doc()),
-                    NodeKind::Envelope { content, .. } => fewest_objects(self.doc(), content, 0, false).0,
+                    NodeKind::Envelope { content, .. } => fewest_solid_members(self.doc(), content, 0, false).0,
                     _ => 0,
                 };
                 if self.leaves.saturating_add(made) > MAX_MEMBERS {

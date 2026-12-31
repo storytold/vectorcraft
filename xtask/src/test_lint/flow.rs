@@ -106,6 +106,21 @@ pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
+/// The expression without the `&` in front of it and the parentheses around it.
+pub(super) fn bare(m: &[u8], span: Span) -> Span {
+    let (mut from, mut to) = unborrowed(m, span);
+    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
+        (from, to) = unborrowed(m, (from + 1, to - 1));
+    }
+    (from, to)
+}
+
+/// Whether the name at `at` is the one that a `fn` declares, which [`calls_at`] also gives.
+pub(super) fn is_declared(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    head.len() < at && head.strip_suffix(b"fn").is_some_and(|before| !before.last().copied().is_some_and(is_ident))
+}
+
 /// The index in `all` of the function or named closure that has `at` in its body. A closure that
 /// no `let` binds belongs to the one around it.
 pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
@@ -219,6 +234,16 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
     if found.len() == 1 { found } else { vec![] }
 }
 
+/// The `for` between the trait and the type in the head of an `impl`. The `for<'a>` of a bound or of a function
+/// type is not one.
+pub(super) fn trait_end(m: &[u8], (from, open): Span) -> Option<usize> {
+    let names_lifetimes = |at: usize| {
+        let list = skip_ws(m, at + "for".len());
+        m.get(list) == Some(&b'<') && m.get(skip_ws(m, list + 1)) == Some(&b'\'')
+    };
+    words(m, b"for", from, open).into_iter().rfind(|&at| !names_lifetimes(at))
+}
+
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
 pub(super) fn type_name(m: &[u8], head: Span) -> String {
     type_path(m, head).rsplit(':').next().unwrap_or_default().to_owned()
@@ -227,7 +252,8 @@ pub(super) fn type_name(m: &[u8], head: Span) -> String {
 /// The type of [`type_name`] with the modules that the head gives it: `a::Kit`.
 pub(super) fn type_path(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
-    let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
+    let of_trait = trait_end(m, (from, open)).map(|at| at + "for".len());
+    let after = of_trait.or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
     let mut path = String::new();
     let mut at = start.min(open);
@@ -1068,6 +1094,10 @@ mod tests {
             ("impl Case for ::a::Kit ", "::a::Kit", "Kit"),
             ("impl Kit::<T> ", "Kit", "Kit"),
             ("trait Kit: Case ", "Kit", "Kit"),
+            ("impl<F> Case for a::Kit<F> where F: for<'a> Fn(&'a ()) ", "a::Kit", "Kit"),
+            ("impl<F: for<'a> Fn(&'a ())> Kit<F> ", "Kit", "Kit"),
+            ("impl Case for Kit<for < 'a> fn(&'a ())> ", "Kit", "Kit"),
+            ("trait Kit: for<'a> Case<'a> ", "Kit", "Kit"),
         ] {
             let m = format!("{head}{{}}").into_bytes();
             let span = (0, head.len());

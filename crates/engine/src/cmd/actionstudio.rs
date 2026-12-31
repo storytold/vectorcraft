@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveEntry, Lock, NodeId, OrientedBox, SavedSelection, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
+use crate::action_art::StudioOrigins;
 
 /// Register the Action Studio commands.
 pub fn specs() -> Vec<CommandSpec> {
@@ -36,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} or {items: [entry or group id…] (at least one), lock} set the lock of the item or of all the listed items at once: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing, manual deletion, moves, grouping and parameter edits. A group's lock goes to all its entries; one of them unlocked on its own can be changed and deleted while the group stays locked. Unlocking applies the history limit, which can remove the item. An unknown id or lock is an error and changes nothing, and so is `id` together with `items` → {id, lock} or {items, lock}",
             has_doc,
             set_lock
         ),
@@ -63,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
+            "{id: an entry's or a group's id} delete the item from the Action Studio list. A locked item stays, and so does a group holding a locked entry; a group left with fewer than two entries is disbanded, unless it is locked. An unknown id is an error → {deleted: whether the item went}",
             has_doc,
             delete
         ),
@@ -81,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Action Studio Entry",
             [],
             None,
-            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Action Studio list. Locked items do not move, and nothing moves into a locked group from outside; a group left with fewer than two entries is disbanded, unless it is locked; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
             has_doc,
             move_item
         ),
@@ -153,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Entry Params",
             [],
             None,
-            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry (or one in a locked group) is an error → {id}",
+            "{id: an entry's id, params: an object of params} replace what playing the entry replays with `params`. A group id, an unknown id, missing or non-object params, or a locked entry is an error → {id}",
             has_doc,
             set_params
         ),
@@ -625,17 +626,20 @@ fn replaces_selection(command: &str, params: &Value) -> bool {
 /// outer `false` confines every step), save-path requirements OR. The artboard is the
 /// outermost batch's: an inner batch never ran, its steps ran under the outer one.
 #[derive(Clone, Copy)]
-struct Carry {
+struct Carry<'a> {
+    /// The entry the steps come from.
+    entry: &'a LiveEntry,
     file_access: bool,
     require_save_path: bool,
     artboard: Option<u64>,
 }
 
 /// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
-/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
-/// `anchors: true` unchanged.
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids`,
+/// `anchors: true` or `keyObjectEach: true` unchanged: `object.rotate` turns the selection as one.
 pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f64; 2]>) -> Option<Value> {
-    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+    let on = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    if params.get("ids").is_some_and(|v| !v.is_null()) || on("anchors") || on(crate::cmd::object::KEY_OBJECT_EACH) {
         return None;
     }
     let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
@@ -668,7 +672,8 @@ pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
 const EFFECT_ORIGIN_COMMANDS: [&str; 3] = ["effect.apply", "appearance.addEffect", "effect.setParams"];
 
 /// The params of `command` with each SVG filter origin relative to the object the filter is on
-/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a batch are
+/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a previewed batch take
+/// what they were converted to as they ran ([`Session::preview_effect_origins`]). Those of another batch are
 /// converted when all of them edit effects: another step can move the objects or select others.
 pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value) -> Option<Value> {
     if EFFECT_ORIGIN_COMMANDS.contains(&command) {
@@ -678,12 +683,21 @@ pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value)
         return None;
     }
     let edits_effects = |step: &Value| step["command"].as_str().is_some_and(|id| EFFECT_TARGET_COMMANDS.contains(&id));
-    let steps = params["commands"].as_array().filter(|steps| steps.iter().all(edits_effects))?;
+    let steps = params["commands"].as_array()?;
+    let only_effects = steps.iter().all(edits_effects);
+    let previewed = |i: usize, given: &Value| {
+        let mut ran = s.preview_effect_origins.iter();
+        ran.find(|(at, params, _)| *at == i && params == given).map(|(.., relative)| relative.clone())
+    };
     let relative: Vec<_> = steps
         .iter()
         .enumerate()
         .filter(|(_, step)| step["command"].as_str().is_some_and(|id| EFFECT_ORIGIN_COMMANDS.contains(&id)))
-        .filter_map(|(i, step)| Some((i, relativize_effect_origin(s, &step["params"])?)))
+        .filter_map(|(i, step)| {
+            let given = &step["params"];
+            let relative = previewed(i, given).or_else(|| only_effects.then(|| relativize_effect_origin(s, given)).flatten())?;
+            Some((i, relative))
+        })
         .collect();
     if relative.is_empty() {
         return None;
@@ -764,8 +778,14 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
 
 /// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
 /// or `object.transform` step against the current selection's oriented bounding box. Always drops
-/// any stale absolute `origin` / `originRel`.
+/// any stale absolute `origin` / `originRel`. A `keyObjectEach` step uses the key object's box when
+/// eligible and measures the box in canvas coordinates when `drawn` is true.
 pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let selected = s.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
+    let key = (command == "object.transform").then(|| crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten()).flatten();
+    let drawn = command == "object.transform"
+        && params.get(crate::cmd::object::KEY_OBJECT_EACH).and_then(Value::as_bool) == Some(true)
+        && super::oncanvas::is_drawn(params);
     let Some(obj) = params.as_object_mut() else { return };
     obj.remove("origin");
     let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
@@ -774,8 +794,11 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
     }) else {
         return;
     };
-    let Some(ids) = s.active().map(|st| st.selection.objects.clone()).filter(|ids| !ids.is_empty()) else { return };
-    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    if selected.is_empty() {
+        return;
+    }
+    let Some(b) = crate::cmd::object::transform_pivot_box(s, &selected, key, drawn) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(b, craft_geom::Point::new(rx, ry)) else { return };
     if command == "object.transform" {
         let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
         if coeffs.len() != 6 {
@@ -798,16 +821,21 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
 /// inside the playback batch, so its own steps take its place. The recorded params are
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
 /// resolves the recorded batch's artboard into each step's own parameter, as the batch
-/// runner would resolve its outer artboard at playback. Each step carries whether it lost
-/// explicit object IDs and now acts on the selection.
+/// runner would resolve its outer artboard at playback. A step on the Type tool's selection in
+/// type that an earlier entry of `steps`, or an earlier step of its own entry, made names the type
+/// this playback makes ([`StudioOrigins`]).
+/// Each step carries whether it lost explicit object IDs and now acts on the selection.
 fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
-    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<(Value, bool)>) {
+    fn expand<'a>(s: &Session, step: Value, carry: &Carry<'a>, origins: &mut StudioOrigins<'a>, out: &mut Vec<(Value, bool)>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
             let mut command = command;
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             let had_object_ids = command.starts_with("object.") && params.get("ids").is_some_and(|v| !v.is_null());
             crate::command_sets::strip_replay_only(&command, &mut params);
+            // Before the target goes: type that an earlier step made stays named.
+            origins.refer(carry.entry.id, &command, &mut params);
+            super::type_selection::leave_out_target(&mut params);
             // Played rotations, scales, reflections and shears act about the target's own pivot
             // rather than the recorded artboard-space origin or baked matrix translation.
             if matches!(command.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
@@ -866,13 +894,16 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
         }
         let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
         let next = Carry {
+            entry: carry.entry,
             file_access: carry.file_access && batch_bool(&params, "fileAccess", true),
             require_save_path: carry.require_save_path || batch_bool(&params, "requireSavePath", false),
             artboard: carry.artboard.or_else(|| params.get("artboard").and_then(Value::as_u64)),
         };
         if let Some(inner) = params.get("commands").and_then(Value::as_array) {
-            for step in inner {
-                expand(s, step.clone(), &next, out);
+            for (at, step) in inner.iter().enumerate() {
+                let from = out.len();
+                expand(s, step.clone(), &next, origins, out);
+                origins.add(carry.entry, Some(at), out, from);
             }
         }
     }
@@ -887,7 +918,7 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
         })
         .collect();
     let mut out = Vec::new();
-    let carry = Carry { file_access: true, require_save_path: false, artboard: None };
+    let mut origins = StudioOrigins::default();
     for (entry, selects) in steps.iter().zip(selecting.into_iter().rev()) {
         let mut params = entry.params.clone();
         if selects && let Some(fields) = params.as_object_mut() {
@@ -896,8 +927,12 @@ fn flattened_steps(s: &Session, steps: &[LiveEntry]) -> Vec<(Value, bool)> {
                 fields.remove("select");
             }
         }
-        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut out);
+        let from = out.len();
+        let carry = Carry { entry, file_access: true, require_save_path: false, artboard: None };
+        expand(s, json!({ "command": entry.command, "params": params }), &carry, &mut origins, &mut out);
+        origins.add(entry, None, &out, from);
     }
+    origins.mark(&mut out);
     out
 }
 
@@ -999,6 +1034,9 @@ pub fn play_off_reason(s: &Session, id: u64) -> Option<String> {
     let has_ids = ["ids", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
     if has_ids || s.names_its_target(command, params, false) {
         return None;
+    }
+    if super::type_selection::takes_selection(params) {
+        return super::type_selection::off_reason(s, command, params);
     }
     if stripped_ids || ON_THE_SELECTION.contains(&command) {
         let selection = match command {

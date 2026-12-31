@@ -946,7 +946,12 @@ fn symbol_art_past_the_object_limit_in_a_pattern_counts_only_where_the_pattern_s
         sc.symbol_nodes_left = 3;
         assert_eq!(layers_show_transparency(&mut sc, &d.layers), counts, "{what}");
         assert_eq!(sc.symbols_refused, counts, "{what}");
-        assert_eq!(sc.symbol_nodes_left, 0, "the tile's art is past the limit");
+        if counts {
+            assert_eq!(sc.symbol_nodes_left, 0, "the art of {what} is past the limit");
+        }
+        if what == "a solid fill" {
+            assert_eq!(sc.symbol_nodes_left, 3, "patterns that the file does not paint with take nothing from the limit");
+        }
 
         let mut sc = Scratch::new(d.clone(), Default::default());
         sc.symbol_nodes_left = 3;
@@ -954,6 +959,50 @@ fn symbol_art_past_the_object_limit_in_a_pattern_counts_only_where_the_pattern_s
         assert_eq!(sc.live_refused, counts, "{what}");
         let error = sc.outline_error.take().map(|e| e.to_string());
         assert_eq!(error.as_deref(), counts.then_some(TOO_MANY_SYMBOL_OBJECTS), "{what}");
+    }
+}
+
+/// The pattern tiles of a placed file off the page take nothing from the object limit of the art that
+/// shows. When they do not fit in the limit for art off the page, a placement of the file on the page
+/// prepares them.
+#[test]
+fn a_placed_file_off_the_page_leaves_its_patterns_to_one_that_shows() {
+    use crate::tests_links::{Folder, place, session, write};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef, Symbol};
+
+    let mut source = Document::new(100.0, 100.0);
+    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let squares = (0..10).map(|_| Arc::new(black_square(&mut source, rect))).collect();
+    let many = Node::group(source.alloc_id(), squares);
+    source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+    let tile = instance(&mut source, "Many");
+    source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let patterned = Node { appearance: look.into(), ..black_square(&mut source, rect) };
+    source.insert(Some(source.layers[0].id), 0, patterned).unwrap();
+    let dir = Folder::new("flatten-placed-pattern-off-page");
+    let path = dir.file("source.vectorcraft");
+    write(&path, &vectorcraft_format::save_file(&source));
+    let mut s = session();
+    let id = place(&mut s, &path);
+    let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+    let n = d.node(id).unwrap();
+    // The placed page is centered on (200, 150).
+    let (off, on) = (Rect::new(1000.0, 0.0, 1100.0, 100.0), Rect::new(0.0, 0.0, 400.0, 400.0));
+
+    for (unshown, prepared) in [(3, false), (50, true)] {
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        (sc.symbol_nodes_left, sc.unshown_nodes_left) = (50, unshown);
+        let holds_symbol = |sc: &Scratch| sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap().art.iter().any(|a| holds_instance(a));
+
+        sc.plain_root(n, &d, id, Some(OutlineOutput::new(std::slice::from_ref(&off), &d, id)));
+        assert_eq!((sc.symbol_nodes_left, holds_symbol(&sc)), (50, !prepared), "off the page, {unshown} objects left");
+        assert_eq!(std::mem::take(&mut sc.symbols_refused), !prepared, "the file has a tile that does not fit, {unshown} objects left");
+
+        sc.plain_root(n, &d, id, Some(OutlineOutput::new(std::slice::from_ref(&on), &d, id)));
+        assert_eq!((sc.symbol_nodes_left < 50, holds_symbol(&sc)), (!prepared, false), "on the page, {unshown} objects left before");
+        assert_eq!((sc.live_refused, sc.outline_error.is_some()), (false, false), "{unshown} objects left before");
     }
 }
 

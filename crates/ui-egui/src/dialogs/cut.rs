@@ -247,7 +247,10 @@ impl Catalog {
                 .collect(),
             tools: rows("tools").iter().map(|t| (text(t, "id"), text(t, "name"))).collect(),
             depths: rows("tools").iter().filter_map(|t| Some((text(t, "id"), range(&t["depth"])?))).collect(),
-            ..Self::default()
+            #[cfg(not(target_arch = "wasm32"))]
+            usb: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            serial: None,
         }
     }
 
@@ -500,8 +503,9 @@ fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
     let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("Cutter for This Machine").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
-    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
-    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
+    // `choice_param` translates these.
+    let usb = if vectorcraft_cut::device::USB { tl_later!("USB") } else { tl_later!("USB (unavailable)") };
+    let kinds = [("usb", usb), ("serial", tl_later!("Serial Port")), ("network", tl_later!("Network")), ("file", tl_later!("File or Device"))];
     vec![
         Param::section(tl!("Connection")),
         choice_param(
@@ -989,6 +993,12 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
+/// The web build reaches no cutter, so Send starts nothing.
+#[cfg(target_arch = "wasm32")]
+fn start_send(_: &mut VectorcraftApp) -> Result<(), String> {
+    Ok(())
+}
+
 /// Send or Cancel Send: cancels the running send, or starts one and shows why it could not start.
 /// Only the person at the keyboard starts a send: a press that automation sent (a control or MCP
 /// request, or injected input) is refused and starts nothing.
@@ -1004,7 +1014,6 @@ fn send_pressed(app: &mut VectorcraftApp) {
         set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": SEND_BY_PERSON}))));
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Err(message) = start_send(app) {
         set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": message}))));
     }
@@ -1177,6 +1186,12 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     Ok(())
 }
 
+/// The web build reaches no cutter, so the panel buttons start nothing.
+#[cfg(target_arch = "wasm32")]
+fn start_panel(_: &mut VectorcraftApp, _: &'static str) -> Result<(), String> {
+    Ok(())
+}
+
 /// Read Panel Settings or Write Panel Settings pressed: starts the request and shows why it could
 /// not start. Only the person at the keyboard reads or writes a cutter's panel: a press that
 /// automation sent starts nothing.
@@ -1186,7 +1201,6 @@ fn panel_pressed(app: &mut VectorcraftApp, action: &'static str) {
         set_field(app, PANEL, Some(FieldValue::Json(json!({"ok": false, "action": action, "message": PANEL_BY_PERSON}))));
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Err(message) = start_panel(app, action) {
         set_field(app, PANEL, Some(FieldValue::Json(json!({"ok": false, "action": action, "message": message}))));
     }

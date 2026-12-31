@@ -342,8 +342,9 @@ impl Interp {
                 self.enter_function(Entry { callee, code, env, this: Value::Object(obj), args, new_target: Some(nt) }, Some(obj), boundary)
             }
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
-                // `Proxy` does not read `new.target` (section 26.2.1.1).
-                let subclass = nt != callee && name != "Proxy";
+                // `Proxy` does not read `new.target` (section 26.2.1.1). `Symbol` and `%TypedArray%`
+                // throw before they would read its `prototype` (sections 19.4.1.1 and 22.2.1.1).
+                let subclass = nt != callee && !matches!(name, "Proxy" | "Symbol" | "TypedArray");
                 if !boundary && subclass && !forwarding && !self.subclassable(callee)? && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }

@@ -10,8 +10,9 @@ use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeId, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED,
-    SYMBOL_REGISTRATION, SYMBOL_SIZES, SYMBOL_VARIANTS, VariantBases, name_template_sources, name_template_sources_in,
+    ChangedMasks, DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeId, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, SYMBOL_VARIANTS, VariantBases, name_template_sources_in_with,
+    name_template_sources_with,
 };
 use vectorcraft_tools::distort::perspective;
 
@@ -34,7 +35,7 @@ pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> D
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
 fn with_used_resources(mut d: Document) -> Document {
-    let held = drop_other_records(&mut d);
+    let mut held = drop_other_records(&mut d);
     let library = OnceCell::new();
     // An open path in brush art can use a fill that is hidden now.
     let stored = |d: &Document| {
@@ -51,6 +52,9 @@ fn with_used_resources(mut d: Document) -> Document {
     let plates_unknown = d.images.iter().any(|(key, blob)| blob.is_proxy() && used.has(Res::Image, key));
     let keeps = |w: &Swatch| used.keeps(w) || plates_unknown && w.spot;
     let swatches: HashSet<String> = d.swatches_iter().filter(|w| keeps(w)).map(|w| w.name.clone()).collect();
+    if d.unknown.contains_key(Document::SYMBOL_SET_DENSITY_KEY) {
+        hold_stored(&d, &used, &brushes, &mut held);
+    }
     d.unknown = used_records(&d.unknown, &used, &brushes, &swatches, &held).into();
     d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
     d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
@@ -142,6 +146,22 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
     held
 }
 
+/// Adds to `held` the ids of the objects in the opacity masks on the layers of `d`, and in the art of the
+/// symbols, patterns and graph designs `used`, of `brushes`, the brushes used, and of the tile that pattern
+/// editing's Cancel puts back.
+fn hold_stored(d: &Document, used: &Used, brushes: &[Brush], held: &mut HashSet<NodeId>) {
+    let symbols = d.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| &s.art);
+    let designs = d.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
+    let original = d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref());
+    let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).chain(original).flat_map(|p| &p.art);
+    let art = d.layers.iter().chain(symbols).chain(designs).chain(patterns).map(|art| &**art);
+    for art in art.chain(brushes.iter().flat_map(Brush::art)) {
+        walk_with_masks(art, &mut |n| {
+            held.insert(n.id);
+        });
+    }
+}
+
 /// The entries of `records` ([`Document::unknown`]) for the resources `used`, the perspective grid,
 /// and the Symbol Set Densities for the objects in `held`. A symbol variant keeps its link when
 /// its base symbol is used too. `brushes` are the brushes used, and `swatches` names the swatches kept.
@@ -190,20 +210,23 @@ fn used_records(
 }
 
 /// Names the sources of Template Repeaters that draw the variants in `bases` after their base symbols
-/// ([`name_template_sources`]), in the art of `d` and of `brushes`: `d` doesn't hold those symbols.
+/// ([`name_template_sources_with`]), in the art of `d` and of `brushes`: `d` doesn't hold those symbols.
 fn name_after_bases(d: &mut Document, brushes: &mut [Brush], bases: &VariantBases) {
     if bases.is_empty() {
         return;
     }
     let base = |name: &str| bases.get(name).map(String::as_str);
-    d.art_roots_mut().for_each(|art| name_template_sources_in(art, &base));
+    let mut masks = ChangedMasks::default();
+    for art in d.art_roots_mut() {
+        name_template_sources_in_with(art, &base, &mut masks);
+    }
     // The raw entries and the brushes used are in the same library order.
     let mut entries = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut).into_iter().flatten();
     for brush in brushes {
         let mut entry = entries.next().and_then(Value::as_object_mut);
         let mut name_art = |field: &str, art: &mut Node| {
             let before = art.clone();
-            name_template_sources(art, &base);
+            name_template_sources_with(art, &base, &mut masks);
             if *art != before
                 && let Some(raw) = entry.as_deref_mut()
             {
@@ -473,6 +496,42 @@ mod tests {
         assert_eq!(d.unknown[key], json!({"2": 2.0}));
     }
 
+    /// The density of a set in the art of a symbol stays with the symbol, and one in an opacity mask with
+    /// the masked object.
+    #[test]
+    fn symbol_set_densities_stay_for_the_stored_art_that_stays() {
+        let mask = vectorcraft_doc::OpacityMask::new(filled(3, Paint::None), true);
+        let mut d = doc_of(vec![instance(2, "Card").with_mask(Some(Box::new(mask)))]);
+        d.symbols = vec![symbol("Card", filled(4, Paint::None)), symbol("Unused", filled(5, Paint::None))];
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"3": 3.0, "4": 4.0, "5": 5.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"3": 3.0, "4": 4.0}));
+    }
+
+    /// The density of a set in the art of a brush stays while an object uses the brush.
+    #[test]
+    fn symbol_set_densities_stay_for_the_art_of_the_brushes_used() {
+        let mut brushed = filled(2, Paint::None);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Leaves".into());
+        brushed.appearance = look.into();
+        let mut d = doc_of(vec![brushed]);
+        let brush = |name: &str, id: u64| {
+            let mut b = vectorcraft_brush::defaults().iter().find(|b| !b.art().is_empty()).unwrap().clone();
+            b.name = name.into();
+            b.art_mut().into_iter().for_each(|art| *art = filled(id, Paint::None));
+            b
+        };
+        vectorcraft_brush::store(&mut d, &[brush("Leaves", 20), brush("Unused", 30)]);
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"20": 2.0, "30": 3.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"20": 2.0}));
+    }
+
     /// The document's redefined Normal styles decide how type without other styles looks.
     #[test]
     fn styles_stay_when_used_and_the_normal_styles_always() {
@@ -592,7 +651,8 @@ mod tests {
         }
     }
 
-    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it.
+    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it, and so do
+    /// the Symbol Set Densities of the tile that Cancel puts back.
     #[test]
     fn the_pattern_being_edited_stays_with_its_layer() {
         for (layer, kept) in [(NodeId(1), vec!["Tile"]), (NodeId(50), vec![])] {
@@ -601,8 +661,11 @@ mod tests {
             d.swatches.push(ink("Red"));
             let original = Some(PatternDef::new("Tile", vec![Arc::new(filled(17, linked("Red")))]));
             d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original });
+            let key = Document::SYMBOL_SET_DENSITY_KEY;
+            d.unknown.insert(key.into(), json!({"17": 2.0}));
             let d = with_used_resources(d);
             assert_eq!(names(&d.patterns, |p| &p.name), kept);
+            assert_eq!(d.unknown.get(key).is_some(), !kept.is_empty(), "the density of a set in that tile");
             // Cancel puts the tile from before the edit back, with its swatch.
             assert_eq!(names(&d.swatches, |w| &w.name).contains(&"Red"), !kept.is_empty());
             assert_eq!(d.pattern_edit.and_then(|edit| edit.original).is_some(), !kept.is_empty());
@@ -796,5 +859,25 @@ mod tests {
         assert_eq!(corner[1].appearance.fill_paint(), fill);
         assert!(pattern.inner_corner.is_none());
         assert_eq!(stored[2]["note"], "Corner");
+    }
+
+    /// Naming a template source in an opacity mask that objects of a layer and of a pattern share leaves
+    /// them one mask.
+    #[test]
+    fn naming_a_template_source_keeps_opacity_masks_shared() {
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(6, "Changed"))], Arc::new(filled(7, Paint::None)));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(NodeId(8), NodeKind::Repeat(repeat)), true);
+        let masked = |id| filled(id, Paint::None).with_mask(Some(Box::new(mask.clone())));
+        let mut d = doc_of(vec![masked(2), masked(3)]);
+        d.patterns = vec![PatternDef::new("Marks", vec![Arc::new(masked(4))])];
+
+        name_after_bases(&mut d, &mut [], &VariantBases::from([("Changed".to_string(), "Card".to_string())]));
+        let objects = d.layers[0].children().unwrap().iter().chain(&d.patterns[0].art);
+        let arts: Vec<&Arc<Node>> = objects.map(|n| &n.extras().mask.as_ref().unwrap().art).collect();
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 3);
+        let NodeKind::Repeat(named) = &arts[0].kind else { panic!("expected a Repeater") };
+        assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 }

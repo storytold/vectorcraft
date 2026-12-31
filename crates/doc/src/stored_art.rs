@@ -3,13 +3,14 @@
 //! layer tree only; the lookups here find the others by their ids too, which
 //! [`Document::fix_next_id`] keeps unique across all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::art_trees::replace_mask_art;
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
-use super::random_transform::{is_random_here, settle_own};
-use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup};
+use super::random_transform::{settle_own, takes_own_shares};
+use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup, is_symbol_set};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,40 @@ fn find(n: &Node, id: NodeId, steps: &mut Vec<Step>, mask_of: &mut Option<NodeId
         steps.pop();
     }
     false
+}
+
+/// Add the envelopes around the nodes `ids` in `n` to `out` with their depths, each once. `around` has the
+/// envelopes around `n` that `out` lacks. The art of an opacity mask adds nothing to the box of an envelope
+/// around the object it masks, so only the envelopes in that art count for the nodes in it. A node that is
+/// found leaves `ids`, and the envelopes in it are not looked at, but for those in its own mask.
+fn add_envelopes_around<'a>(
+    n: &'a Arc<Node>,
+    depth: usize,
+    ids: &mut HashSet<NodeId>,
+    around: &mut Vec<(usize, &'a Arc<Node>)>,
+    out: &mut Vec<(usize, &'a Arc<Node>)>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let found = ids.remove(&n.id);
+    if found {
+        out.append(around);
+    }
+    if let Some(m) = &n.extras().mask {
+        add_envelopes_around(&m.art, depth + 1, ids, &mut vec![], out);
+    }
+    if found {
+        return;
+    }
+    let outer = around.len();
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        around.push((depth, n));
+    }
+    for c in n.children().into_iter().flatten() {
+        add_envelopes_around(c, depth + 1, ids, around, out);
+    }
+    around.truncate(outer);
 }
 
 /// The node `steps` below `n`.
@@ -291,14 +326,31 @@ fn holds_placed_link(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| holds_placed_link(&m.art)) || n.children().into_iter().flatten().any(|c| holds(c))
 }
 
-/// [`unlink_placed_art`] for the art of each placed document in `n`.
-fn unlink_placed_below(n: &mut Node) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        unlink_placed_below(Arc::make_mut(&mut m.art));
+/// The mask art that [`unlink_placed_below`] changed, by its address: as it was, which keeps the address
+/// taken, and as it is now.
+type UnlinkedMasks = HashMap<*const Node, (Arc<Node>, Arc<Node>)>;
+
+/// [`unlink_placed_art`] for the art of each placed document in `n`. Objects that share the art of an
+/// opacity mask still share it afterward.
+fn unlink_placed_below(n: &mut Node, masks: &mut UnlinkedMasks) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && holds_placed_link(&m.art)
+    {
+        let was = m.art.clone();
+        if let Some((_, now)) = masks.get(&Arc::as_ptr(&was)) {
+            m.art = now.clone();
+        } else {
+            unlink_placed_below(Arc::make_mut(&mut m.art), masks);
+            masks.insert(Arc::as_ptr(&was), (was, m.art.clone()));
+        }
     }
-    let unlink = if shows_placed_art(n) { unlink_placed_art } else { unlink_placed_below };
+    let placed = shows_placed_art(n);
     for c in n.children_mut().into_iter().flatten() {
-        unlink(Arc::make_mut(c));
+        if placed {
+            unlink_placed_art(Arc::make_mut(c));
+        } else {
+            unlink_placed_below(Arc::make_mut(c), masks);
+        }
     }
 }
 
@@ -356,11 +408,42 @@ fn unlink_outside(n: &mut Node, ids: &HashSet<NodeId>, art_root: bool) {
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
-    let mut root = Arc::new(art);
+    Arc::unwrap_or_clone(numbered_by_place(Arc::new(art)))
+}
+
+/// `art` with its objects, those of opacity-mask art included, numbered by their place, and with what names
+/// them by id following ([`renumber`]).
+pub fn numbered_by_place(mut art: Arc<Node>) -> Arc<Node> {
     // Above every id a document gives out, so that a link out of `art` never reads as one into it.
     let mut next = MAX_NEXT_ID;
-    renumber(&mut root, &|_| true, &mut || take_id(&mut next));
-    Arc::unwrap_or_clone(root)
+    renumber(&mut art, &|_| true, &mut || take_id(&mut next));
+    art
+}
+
+/// Ids for copies that stand beside the art they are copied from in art to compare. They are above those of any
+/// document and of [`numbered_by_place`].
+pub(crate) struct ComparedCopyIds(u64);
+
+impl Default for ComparedCopyIds {
+    fn default() -> Self {
+        Self(2 * MAX_NEXT_ID)
+    }
+}
+
+impl ComparedCopyIds {
+    /// Gives the objects of `copy` ids of their own, and what names them by id in `copy` follows ([`renumber`]).
+    /// Opacity masks stay as they are and shared.
+    pub(crate) fn number(&mut self, copy: &mut Arc<Node>) {
+        let mut masks = vec![];
+        let empty = Arc::new(Node::group(NodeId(0), vec![]));
+        replace_mask_art(copy, &mut |art| {
+            masks.push(art);
+            Arc::clone(&empty)
+        });
+        renumber(copy, &|_| true, &mut || take_id(&mut self.0));
+        let mut masks = masks.into_iter();
+        replace_mask_art(copy, &mut |empty| masks.next().unwrap_or(empty));
+    }
 }
 
 /// Gives the blends of `n` and everything below it the matches they draw with, and drops what
@@ -600,7 +683,20 @@ struct Ranked {
     root: usize,
     at: usize,
     id: NodeId,
+    /// Whether it is a symbol set of the document's own, whose density the document records by id.
+    own_set: bool,
+    /// Where the object is in memory: objects that share the art of an opacity mask have one in it at one place.
+    node: *const Node,
 }
+
+/// Whether `n`, an object under `root`, is a symbol set of the document's own and not of a placed document
+/// (`placed`, or mounted art).
+fn is_own_set(n: &Node, root: StoredRoot, placed: bool) -> bool {
+    !placed && !matches!(root, StoredRoot::Mounted(_)) && is_symbol_set(n)
+}
+
+/// Symbol Set Densities by the root of the set and its place there in [`visit`] order.
+type PlacedDensities = HashMap<(usize, usize), serde_json::Value>;
 
 /// The objects of a tree that [`Document::renumber_borrowed`] gives new ids.
 #[derive(Default)]
@@ -609,7 +705,7 @@ struct Picked {
     places: HashSet<usize>,
     /// Their ids, in that order.
     ids: Vec<NodeId>,
-    /// The places of those that take random shares by their ids ([`is_random_here`]).
+    /// The places of those that take random shares by their ids ([`takes_own_shares`]).
     random: HashSet<usize>,
     /// How many objects were looked at.
     seen: usize,
@@ -633,7 +729,7 @@ impl Picked {
         if seed != Seed::Both && borrowed(n.id) {
             self.places.insert(self.seen);
             self.ids.push(n.id);
-            if seed == Seed::Own && is_random_here(n) {
+            if seed == Seed::Own && takes_own_shares(n) {
                 self.random.insert(self.seen);
             }
         }
@@ -653,9 +749,9 @@ impl Picked {
 }
 
 /// Whether `n`, an object in it or one in their opacity masks takes random shares by its own id
-/// ([`is_random_here`]). What a repeat copies takes them by the id 0.
+/// ([`takes_own_shares`]). What a repeat copies takes them by the id 0.
 fn holds_random(n: &Node) -> bool {
-    is_random_here(n)
+    takes_own_shares(n)
         || n.extras().mask.as_ref().is_some_and(|m| holds_random(&m.art))
         || !matches!(n.kind, NodeKind::Repeat(_)) && n.children().into_iter().flatten().any(|c| holds_random(c))
 }
@@ -862,6 +958,22 @@ impl Document {
         self.stored_path(id).map(|(_, steps)| steps.len() + 1)
     }
 
+    /// The envelopes around the stored objects `ids` that are not in the layer tree, in the mask or definition
+    /// art that holds each object, with their depths there. Those in the objects `ids` are left out.
+    pub(crate) fn stored_envelopes_around(&self, mut ids: HashSet<NodeId>) -> Vec<(usize, &Arc<Node>)> {
+        let mut out = vec![];
+        let variants = VariantLookup::default();
+        for (root, r) in self.stored_roots() {
+            if ids.is_empty() {
+                break;
+            }
+            if !variants.is_variant_art(self, r) {
+                add_envelopes_around(root, 0, &mut ids, &mut vec![], &mut out);
+            }
+        }
+        out
+    }
+
     /// Stored object `id` (see [`Self::visit_stored`]) with its place: one in the layer tree as
     /// [`Self::node`] finds it, else the first in visiting order. The objects of a symbol variant's art
     /// are not found ([`Self::is_variant_art`]).
@@ -900,12 +1012,14 @@ impl Document {
     /// Instances of one symbol can be inside and outside such a group, so a symbol's art may be, and
     /// so may a graph design's and mounted art. A pattern's tile is a picture of its own.
     pub(crate) fn roots_in_knockout_groups(&self) -> Vec<bool> {
-        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root)).collect()
+        let on_page = self.layers_in_knockout_page();
+        self.stored_roots().map(|(_, root)| self.root_in_knockout_group(root, &on_page)).collect()
     }
 
-    fn root_in_knockout_group(&self, root: StoredRoot) -> bool {
+    /// `on_page` tells whether a layer is in a knockout page ([`Self::layers_in_knockout_page`]).
+    fn root_in_knockout_group(&self, root: StoredRoot, on_page: &impl Fn(NodeId) -> bool) -> bool {
         match root {
-            StoredRoot::Layer(_) => self.page_knockout,
+            StoredRoot::Layer(i) => self.layers.get(i).is_some_and(|l| on_page(l.id)),
             StoredRoot::Symbol(_) | StoredRoot::GraphDesign(_) | StoredRoot::Mounted(_) => true,
             StoredRoot::Pattern { .. } => false,
         }
@@ -918,7 +1032,7 @@ impl Document {
     pub fn stored_in_knockout_group(&self, id: NodeId) -> bool {
         let Some((place, steps)) = self.stored_path(id) else { return false };
         let Some((mut n, root)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return false };
-        let mut enclosing = self.root_in_knockout_group(root);
+        let mut enclosing = self.root_in_knockout_group(root, &self.layers_in_knockout_page());
         for step in &steps {
             enclosing = match step {
                 Step::Mask => false,
@@ -928,6 +1042,23 @@ impl Document {
             n = next;
         }
         enclosing
+    }
+
+    /// The objects around stored object `id` ([`Self::stored_node`]) in its art, outermost first. For one
+    /// in opacity-mask art, those in the mask art alone.
+    pub fn stored_ancestors(&self, id: NodeId) -> Vec<&Node> {
+        let mut around: Vec<&Node> = vec![];
+        let Some((place, steps)) = self.stored_path(id) else { return around };
+        let Some((mut n, _)) = self.stored_roots().find(|(_, r)| *r == place.root) else { return around };
+        for step in &steps {
+            match step {
+                Step::Mask => around.clear(),
+                Step::Child(_) => around.push(n),
+            }
+            let Some(next) = at(n, std::slice::from_ref(step)) else { break };
+            n = next;
+        }
+        around
     }
 
     /// Gives the stored objects whose id is 0 or already taken by an object before them a new id, so
@@ -940,9 +1071,10 @@ impl Document {
     /// objects got a new id; the id counter then stands above them.
     pub(crate) fn renumber_stored_duplicates(&mut self) -> usize {
         let linked: Vec<StoredRoot> = self.stored_roots().filter(|(n, _)| holds_placed_link(n)).map(|(_, r)| r).collect();
+        let mut masks = UnlinkedMasks::new();
         for r in linked {
             if let Some(root) = self.stored_root_mut(r) {
-                unlink_placed_below(Arc::make_mut(root));
+                unlink_placed_below(Arc::make_mut(root), &mut masks);
             }
         }
         let placed = |d: &Self, root| match root {
@@ -1051,7 +1183,7 @@ impl Document {
                     (true, true, true) => Rank::PlacedInLayers,
                     (true, true, false) => Rank::PlacedOutsideLayers,
                 };
-                stored.push(Ranked { rank, root: index, at, id: n.id });
+                stored.push(Ranked { rank, root: index, at, id: n.id, own_set: is_own_set(n, r, placed), node: n });
                 at += 1;
             });
         }
@@ -1081,6 +1213,7 @@ impl Document {
         if self.peek_next_id().saturating_add(total as u64) > MAX_NEXT_ID {
             return 0;
         }
+        let densities = self.densities_to_move(&stored, &fresh);
         let mut next = self.peek_next_id();
         let mut new_id = || take_id(&mut next);
         let layers = self.layers.clone();
@@ -1094,7 +1227,43 @@ impl Document {
         self.follow_layer_links(&layers);
         self.drop_lookup_cache();
         self.raise_next_id(next);
+        self.record_moved_densities(&densities);
         total
+    }
+
+    /// The Symbol Set Densities of the document's own symbol sets that take new ids: those at the places `fresh`
+    /// has for each root. A density stays with the id when a symbol set keeps that id. A set that takes a new id
+    /// because another object shares the mask art it is in is that same set, and has the density too.
+    fn densities_to_move(&self, stored: &[Ranked], fresh: &[HashSet<usize>]) -> PlacedDensities {
+        let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return HashMap::new() };
+        let moves = |s: &Ranked| fresh.get(s.root).is_some_and(|places| places.contains(&s.at));
+        let mut kept: HashMap<NodeId, HashSet<*const Node>> = HashMap::new();
+        for s in stored.iter().filter(|s| s.own_set && !moves(s)) {
+            kept.entry(s.id).or_default().insert(s.node);
+        }
+        stored
+            .iter()
+            .filter(|s| s.own_set && moves(s) && kept.get(&s.id).is_none_or(|nodes| nodes.contains(&s.node)))
+            .filter_map(|s| Some(((s.root, s.at), record.get(&s.id.0.to_string())?.clone())))
+            .collect()
+    }
+
+    /// Records each of `densities` under the id that the set at its place has now.
+    fn record_moved_densities(&mut self, densities: &PlacedDensities) {
+        if densities.is_empty() {
+            return;
+        }
+        let mut moved = BTreeMap::new();
+        for (index, (root, r)) in self.stored_roots().enumerate() {
+            let mut at = 0;
+            visit(root, StoredPlace { root: r, mask_of: None }, &mut |n, _| {
+                if let Some(density) = densities.get(&(index, at)) {
+                    moved.insert(n.id, density.clone());
+                }
+                at += 1;
+            });
+        }
+        self.add_set_densities(moved);
     }
 
     /// [`follow_links`] for the layers, which were `old` before their nodes took new ids. They are
@@ -1225,6 +1394,29 @@ mod tests {
         assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "the layer, two symbols, the design and two patterns");
         d.page_knockout = true;
         assert_eq!(may_be(&d), [true, false, true, true, false, true, false, false, true, false], "Page Knockout Group");
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(10), layer: d.layers[0].id });
+        assert_eq!(may_be(&d), [false, false, true, true, false, true, false, false, true, false], "the layer is opacity-mask art that is edited");
+        assert_eq!(d.roots_in_knockout_groups(), [false, true, true, true, false, false], "an edited layer");
+    }
+
+    /// The layers of a knockout page are elements of its group, but not the layer of an opacity mask or of
+    /// a pattern that is being edited. The layer of a pattern that the document no longer has is one again.
+    #[test]
+    fn the_layers_of_a_knockout_page_leave_out_the_edited_ones() {
+        let mut d = Document::new(100.0, 100.0);
+        let art = d.layers[0].id;
+        let [mask, tile] = ["Mask", "Tile"].map(|name| d.add_layer(Some(name)));
+        d.mask_edit = Some(crate::MaskEdit { object: NodeId(99), layer: mask });
+        d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer: tile, original: None });
+        d.patterns.push(PatternDef::new("Dots", vec![]));
+        let on_page = |d: &Document| [art, mask, tile].map(d.layers_in_knockout_page());
+        assert_eq!(on_page(&d), [false; 3], "a page that is no knockout group");
+        d.page_knockout = true;
+        assert_eq!(on_page(&d), [true, false, false]);
+        d.patterns.clear();
+        assert_eq!(on_page(&d), [true, false, true], "a pattern without its definition");
+        d.mask_edit = None;
+        assert_eq!(on_page(&d), [true; 3], "no mask is edited");
     }
 
     /// The objects of a symbol variant's art are visited, but not found by their ids, which name
@@ -1370,6 +1562,77 @@ mod tests {
         let again = d.clone();
         d.fix_next_id();
         assert_eq!(d, again, "a second pass changes nothing");
+    }
+
+    /// A symbol set that takes a new id because another object has its id takes its density along. One whose id
+    /// a symbol set keeps gets none.
+    #[test]
+    fn fix_next_id_moves_the_density_of_a_set_to_its_new_id() {
+        let set = |id: u64| {
+            let mut set = Node::group(NodeId(id), vec![]);
+            set.name = Some(crate::SYMBOL_SET.into());
+            set
+        };
+        let mut d = doc([12, 13, 14]);
+        d.graph_designs[0].art = Arc::new(set(13));
+        d.patterns[0].art = vec![Arc::new(set(12)), Arc::new(set(13))];
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"12": 2.0, "13": 5.0}));
+        d.fix_next_id();
+        assert_eq!((d.symbols[0].art.id, d.graph_designs[0].art.id), (NodeId(12), NodeId(13)));
+        let density = |n: &Node| d.set_densities_in([n]).get(&n.id).and_then(serde_json::Value::as_f64);
+        assert_eq!([&d.graph_designs[0].art, &d.patterns[0].art[0], &d.patterns[0].art[1]].map(|n| density(n)), [Some(5.0), Some(2.0), None]);
+    }
+
+    /// Two objects that share the art of an opacity mask get a symbol set each in it, both with its density.
+    #[test]
+    fn fix_next_id_keeps_the_density_of_a_set_in_a_mask_that_objects_share() {
+        let mut set = Node::group(NodeId(20), vec![]);
+        set.name = Some(crate::SYMBOL_SET.into());
+        let art = Arc::new(set);
+        let masked = |id: u64| {
+            let mut n = rect(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true }));
+            Arc::new(n)
+        };
+        let mut d = doc([12, 13, 14]);
+        d.patterns[0].art = vec![masked(30), masked(31)];
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"20": 2.0}));
+        d.fix_next_id();
+        let sets: Vec<&Node> = d.patterns[0].art.iter().map(|n| &*n.extras().mask.as_ref().unwrap().art).collect();
+        assert_ne!(sets[0].id, sets[1].id);
+        for set in sets {
+            assert_eq!(d.set_densities_in([set]).get(&set.id), Some(&serde_json::json!(2.0)), "{:?}", set.id);
+        }
+    }
+
+    /// So do two objects beside a placed document whose dimension lets go of an object outside it, also when
+    /// the mask art they share holds such a placed document itself.
+    #[test]
+    fn a_set_in_a_shared_mask_keeps_its_density_beside_a_placed_document_with_a_link() {
+        for placed_in_mask in [false, true] {
+            let mut set = Node::group(NodeId(20), vec![]);
+            set.name = Some(crate::SYMBOL_SET.into());
+            let mut art = vec![Arc::new(set)];
+            if placed_in_mask {
+                art.push(placed_group(40, vec![measure(41, 13)]));
+            }
+            let art = Arc::new(Node::group(NodeId(19), art));
+            let masked = |id: u64| {
+                let mut n = rect(id);
+                n.extras_mut().mask = Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true }));
+                Arc::new(n)
+            };
+            let mut d = doc([12, 13, 14]);
+            d.patterns[0].art = vec![masked(30), masked(31), placed_group(50, vec![measure(51, 13)])];
+            d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"20": 2.0}));
+            assert!(holds_placed_link(&d.patterns[0].art[2]));
+            d.fix_next_id();
+            let sets = [0, 1].map(|i| d.patterns[0].art[i].extras().mask.as_ref().unwrap().art.children().unwrap()[0].clone());
+            assert_ne!(sets[0].id, sets[1].id);
+            for set in &sets {
+                assert_eq!(d.set_densities_in([&**set]).get(&set.id), Some(&serde_json::json!(2.0)), "{placed_in_mask} {:?}", set.id);
+            }
+        }
     }
 
     /// The art of a placed document as a save for an older version holds it: a group in a group that

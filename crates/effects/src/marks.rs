@@ -46,10 +46,16 @@ pub(crate) fn has_carried_crop_marks(n: &Node) -> bool {
 
 /// `n` without the Crop Marks effects whose marks go around its whole art
 /// ([`has_outer_crop_marks`]). Those that its copies carry stay among its effects, as they count
-/// against the limits on copied art ([`without_carried_marks`] takes them out of the art).
+/// against the limits on copied art ([`without_carried_marks`] takes them out of the art). With
+/// a painted fill or stroke that has geometry effects of its own, the copies of an object other than a
+/// group or layer carry no raster effects, as with the marks
+/// ([`vectorcraft_doc::NodeExtras::copies_together`]).
 pub fn without_outer_crop_marks(n: &Node) -> Node {
     let from = outer_marks(n).map_or(usize::MAX, |(_, from)| from);
     let mut object = n.clone();
+    if crate::reshape::rows_hold_copies(n) {
+        object.extras_mut().copies_together = true;
+    }
     let mut listed = 0..;
     object.appearance.effects.retain(|e| listed.next().is_some_and(|i| i < from) || e.id != CROP_MARKS);
     object
@@ -148,9 +154,9 @@ pub(crate) fn has_marked_bounds(doc: &Document, n: &Node) -> bool {
 /// own box, such as its area frame, as they do when it has no copies, and where only Transform
 /// effects change them, around that box as they place it ([`type_box_bounds`]). A painted type path whose own
 /// effects change its shape is in `piece` as they draw it ([`draw_type_paths`]), and the marks leave out the
-/// characters without paint beside it. The marks have the id of `source`, and `piece` is left without
-/// Crop Marks effects. They go around `measured` in place of `piece` when it is given ([`measured_art`]).
-/// `None` when there are no such marks or nothing to go around.
+/// characters without paint beside it. The marks have the id of `source`, and `piece` is left without Crop
+/// Marks effects. They go around `measured` in place of `piece` when it is given ([`measured_art`]). `None`
+/// when there are no such marks or nothing to go around.
 pub(crate) fn carried_marks(doc: Option<&Document>, source: &Node, piece: &mut Node, measured: Option<&Node>) -> Option<Node> {
     let (at, _) = outer_marks(source)?;
     piece.appearance.effects.retain(|e| e.id != CROP_MARKS);
@@ -357,21 +363,44 @@ pub(crate) fn carrying(piece: Node, mut boxes: Vec<Arc<Node>>) -> Node {
 }
 
 /// The copy and its marks when `n` is a group that [`with_marks`] made. The three and the lines of the
-/// marks share an id, which objects of a document never do. The two copies of a path that an effect
+/// marks share an id, which objects of a document never do, or did before print gave them ids of their own
+/// ([`vectorcraft_doc::NodeExtras::told_pieces`]). The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
-/// and are told apart only where the group is marked ([`vectorcraft_doc::NodeExtras::carries_marks`]).
-/// An object and its 3D art in a group that the art measures
-/// ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
+/// and are told apart only where the group is marked ([`vectorcraft_doc::NodeExtras::carries_marks`]),
+/// also once print gives them ids ([`copy_in_marks`]). An object and its 3D art in a group that the
+/// art measures ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     if n.extras().measured_by_last {
         return None;
     }
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     let [piece, marks] = children.as_slice() else { return None };
-    let shared = (n.id != NodeId(0) || n.extras().carries_marks) && piece.id == n.id && marks.id == n.id;
     let NodeKind::Group { children: lines, clip: false } = &marks.kind else { return None };
     let named = marks.name.as_deref() == Some(TrimMarks::GROUP_NAME);
-    (shared && named && lines.iter().all(|l| l.id == n.id)).then_some((piece, marks))
+    let shared = || piece.id == n.id && marks.id == n.id && lines.iter().all(|l| l.id == n.id);
+    // A group around a clip group and the stroke of its clipping type is marked too, and so is that clip group.
+    let told = n.extras().told_pieces && !(piece.clips() && piece.extras().told_pieces);
+    let ids_tell = n.id != NodeId(0) || n.extras().carries_marks;
+    (ids_tell && named && (told || shared())).then_some((piece, marks))
+}
+
+/// The copy and its marks when `n` is a group that [`with_marks`] made, also under the id 0 in a group that
+/// is not marked as carrying them, where [`flagged_marks`] tell them.
+pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    let flagged = || {
+        let [piece, marks] = n.children()?.as_slice() else { return None };
+        (marks.extras().clip_apart && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
+    };
+    if n.id == NodeId(0) && !n.extras().carries_marks { flagged() } else { marked_copy(n) }
+}
+
+/// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
+/// the id 0, for [`copy_in_marks`] to find them.
+pub(crate) fn flagged_marks(mut marks: Node) -> Node {
+    if marks.id == NodeId(0) {
+        marks.extras_mut().clip_apart = true;
+    }
+    marks
 }
 
 /// Is `n`, in evaluated art, a copy with the crop marks it carries: a group of the copy, and of its
@@ -529,11 +558,12 @@ pub(crate) fn outside_copy_room<T>(measure: impl FnOnce() -> T) -> T {
 
 /// Run `measure`, which makes art only to place marks or copies and which is made again where it is
 /// drawn: the symbol art, images and Repeaters in it do not count toward the limits on them, nor its
-/// objects toward a placement limit on those of the result ([`PlacementCharges`]).
+/// objects toward a placement limit on those of the result ([`PlacementCharges`]) or its members toward those
+/// of the drawing around it ([`crate::group::counting_own_members`]).
 fn uncounted<T>(measure: impl FnOnce() -> T) -> T {
     let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let charges = PlacementCharges::now();
-    let out = measure();
+    let out = crate::group::counting_own_members(measure);
     // A limit that refused some of the art keeps its refusal: the marks would miss that art.
     if reserve_placement_work(|| 0) {
         charges.take_back();
@@ -771,6 +801,10 @@ fn drawn_bounds(d: &Document, n: &Node, (at, from): (usize, usize)) -> Option<Op
     let symbols = d.symbol_boxes();
     let mut source = n.clone();
     source.visible = true;
+    if crate::reshape::rows_hold_copies(n) {
+        // The object is drawn inside the marks with its raster effects around all the copies.
+        source.extras_mut().copies_together = true;
+    }
     let effects = &n.appearance.effects;
     // The effects before `end` place the object. Without Transform Objects, an effect moves none.
     let moves = |e: &Effect| places(e) && !crate::reshape::makes_copies(e) && crate::distort::TransformOptions::of(&e.params).objects;
@@ -1321,6 +1355,51 @@ mod tests {
         assert_eq!([art.locked, object.locked, marks.locked], [true, false, false]);
     }
 
+    /// The copies of an object that a live object made without an id carry marks that are told apart, as
+    /// under the id that print gives the object.
+    #[test]
+    fn copies_of_an_object_without_an_id_are_marked_copies() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for id in [7, 0] {
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
+            n.appearance.effects = vec![effect(CROP_MARKS, json!({})), effect("distort.transform", json!({"moveH": 200, "copies": 1}))];
+            let art = crate::evaluate_container(None, &n).unwrap();
+            let (mut marks, mut copies) = (0, 0);
+            art.walk(&mut |c| {
+                marks += usize::from(c.name.as_deref() == Some(TrimMarks::GROUP_NAME));
+                copies += usize::from(is_marked_copy(c));
+            });
+            assert_eq!((marks, copies), (2, 2), "id {id}");
+        }
+    }
+
+    /// The shadows in the copies that a first Transform effect makes turn with the copy that a second one
+    /// makes of them, also in a group without an id.
+    #[test]
+    fn shadows_in_copies_with_marks_turn_with_a_second_transform() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let square = Node::path(NodeId(8), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for id in [7, 0] {
+            let mut n = Node::group(NodeId(id), vec![Arc::new(square.clone())]);
+            n.appearance.effects = vec![
+                effect("stylize.dropShadow", json!({"x": 7, "y": 3})),
+                effect(CROP_MARKS, json!({})),
+                effect("distort.transform", json!({"moveH": 200, "copies": 1})),
+                effect("distort.transform", json!({"rotate": 90, "copies": 1})),
+            ];
+            let art = crate::evaluate_container(None, &n).unwrap();
+            let mut offsets = vec![];
+            art.walk(&mut |c| {
+                for e in c.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow") {
+                    offsets.push(["x", "y"].map(|key| e.params[key].as_f64().unwrap().round() as i64));
+                }
+            });
+            offsets.sort_unstable();
+            assert_eq!(offsets, [[3, -7], [3, -7], [7, 3], [7, 3]], "id {id}");
+        }
+    }
+
     #[test]
     fn crop_marks_group_carries_attributes_and_the_object_keeps_its_slice() {
         let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default_art());
@@ -1384,6 +1463,49 @@ mod tests {
             }
             assert_eq!(keeps_shape(&group), clipping, "{case} of a clipping path");
         }
+    }
+
+    /// Give `n` and the objects in it ids from `next` on.
+    fn renumber(n: &mut Node, next: &mut u64) {
+        n.id = NodeId(*next);
+        *next += 1;
+        for c in n.children_mut().into_iter().flatten() {
+            renumber(Arc::make_mut(c), next);
+        }
+    }
+
+    /// The marks of a copy stay told apart from its shapes when the pieces get ids of their own, but for a
+    /// copy with the id 0 that is not marked as carrying them, whose marks were not told apart before.
+    #[test]
+    fn marks_stay_told_apart_under_ids_of_their_own() {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for (id, carries, told) in [(7, true, true), (7, false, true), (0, true, true), (0, false, false)] {
+            let mut copy = with_frame_marks(square(id), Arc::new(square(id)));
+            copy.extras_mut().carries_marks = carries;
+            let what = format!("id {id}, marked as carrying them: {carries}");
+            assert_eq!(is_marked_copy(&copy), told, "{what}, the ids that the pieces share");
+            assert_eq!(copy_in_marks(&copy).is_some(), told, "{what}, the copy in its marks");
+            crate::keep_pieces_told(&mut copy);
+            renumber(&mut copy, &mut 20);
+            assert_eq!(is_marked_copy(&copy), told, "{what}, ids of their own");
+        }
+    }
+
+    /// A clip group stays told apart from the stroke that its clipping type paints beside it when the pieces
+    /// get ids of their own. That stroke is no crop marks, whatever the name of the type.
+    #[test]
+    fn a_clip_group_stays_told_apart_from_the_stroke_of_its_clipping_type() {
+        let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut inner = Node::group(NodeId(2), vec![square(3), square(4)]);
+        inner.set_clips(true);
+        let mut stroke = Node::group(NodeId(3), vec![square(3)]);
+        stroke.name = Some(TrimMarks::GROUP_NAME.into());
+        let mut art = Node::group(NodeId(2), vec![Arc::new(inner), Arc::new(stroke)]);
+        crate::keep_pieces_told(&mut art);
+        renumber(&mut art, &mut 20);
+        let clip = crate::reshape::painted_clip_inner(&art).map(|inner| inner.id);
+        assert_eq!(clip, Some(art.children().unwrap()[0].id), "the clip group is found");
+        assert!(!is_marked_copy(&art), "the stroke is no crop marks");
     }
 
     /// The unlinked mask of a graph's copy of a design moves with the graph when the copy has become

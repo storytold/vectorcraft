@@ -5,7 +5,7 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
@@ -128,6 +128,38 @@ impl Document {
         self.views = kept;
     }
 
+    /// The layers of the opacity mask and the pattern that are being edited, which are drawn apart from the
+    /// page. Such a layer can be missing from the document.
+    pub(crate) fn layers_edited_apart(&self) -> [Option<NodeId>; 2] {
+        // Without its definition, a pattern is not drawn: its layer is one of the page then.
+        let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
+        [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)]
+    }
+
+    /// Is object `id` art of an opacity mask or a pattern that is being edited, which is drawn apart from
+    /// the page?
+    pub fn is_edited_apart(&self, id: NodeId) -> bool {
+        let edited = self.layers_edited_apart();
+        if edited == [None, None] {
+            return false;
+        }
+        let apart = |layer: NodeId| edited.contains(&Some(layer));
+        // The object is looked up only when such a layer is there.
+        self.layers.iter().any(|l| apart(l.id)) && self.layer_of(id).is_some_and(apart)
+    }
+
+    /// Is the layer that holds object `id` in a page that is a knockout group ([`Self::is_edited_apart`])?
+    pub fn in_knockout_page(&self, id: NodeId) -> bool {
+        self.page_knockout && !self.is_edited_apart(id)
+    }
+
+    /// [`Self::in_knockout_page`] for the top-level layers of this document. It finds the edited layers
+    /// once, for a caller that asks about each layer.
+    pub fn layers_in_knockout_page(&self) -> impl Fn(NodeId) -> bool + use<> {
+        let (knockout, edited) = (self.page_knockout, self.layers_edited_apart());
+        move |layer| knockout && !edited.contains(&Some(layer))
+    }
+
     /// Leave opacity-mask editing and symbol editing: drop the temporary editing layer, a working
     /// copy of art the mask or the symbol already holds (the engine syncs it after every edit). The
     /// layer is removed wherever it is, also as a sublayer of another layer; an id that names
@@ -164,7 +196,7 @@ impl Document {
     /// all of it, they are hidden only if they were before, and hold a guide path round the art they
     /// held, which counts as all of that art where the guides' box is measured
     /// ([`crate::NodeExtras::slicing_box`]) and where a repeat lays out its copies
-    /// ([`crate::NodeExtras::layout_box`]). A symbol without guides keeps its template layers for the
+    /// ([`crate::NodeExtras::laid_out_as`]). A symbol without guides keeps its template layers for the
     /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
     /// are none. Other template layers keep their art, and one with an appearance of its own has the
@@ -377,12 +409,14 @@ impl Document {
     /// measured by what they paint there. An instance whose own paint draws along a clipping path in an
     /// object that is hidden for the others shows a copy of the symbol that keeps the object
     /// ([`ArtlessObjects::show_copies_with_hidden_objects`]). An instance in a blend, envelope or
-    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]).
+    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]), and the inline graphics in
+    /// type keep the sizes that lay out the type ([`Self::keep_inline_sizes_of`]).
     pub fn measuring_without_template_layers(&self) -> Document {
         // Emptied further, so that both have the same symbols.
         let drawn = self.without_template_sublayers();
         let bare = drawn.without_template_layers();
         let mut d = Document::clone(&drawn);
+        d.keep_inline_sizes_of(&drawn);
         d.layers.clone_from(&bare.layers);
         bare.empty_artless_objects(&mut d.layers);
         let (symbols, mut known) = (bare.symbol_boxes(), HashMap::new());
@@ -1031,9 +1065,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
                 if let Some(cut) = boxes.slicing_box(n).filter(|cut| *cut != b) {
                     outline.extras_mut().slicing_box = Some(cut);
                 }
-                // A repeat lays out its copies by the squares that stand for symbol instances.
-                if let Some(square) = n.geometric_bounds().filter(|square| *square != b) {
-                    outline.extras_mut().layout_box = Some(square);
+                // A repeat lays out its copies by the squares that stand for symbol instances, or by the
+                // art of the symbols. It measures the layer itself for both.
+                if n.geometric_bounds().is_some_and(|squares| squares != b) {
+                    outline.extras_mut().laid_out_as = Some(n.clone());
                 }
                 Arc::new(outline)
             });

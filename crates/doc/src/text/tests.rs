@@ -437,6 +437,23 @@ fn insert_aki_is_saved_only_when_set() {
     assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
 }
 
+/// Characters from a file without paint opacities, as earlier versions saved them, are opaque. An opacity is
+/// saved only below 100%, and one out of range is brought into it.
+#[test]
+fn paint_opacity_is_saved_only_when_set() {
+    let old = serde_json::to_value(CharStyle::default()).unwrap();
+    assert!(old.get("fill_opacity").is_none() && old.get("stroke_opacity").is_none(), "{old}");
+    let read = serde_json::from_value::<CharStyle>(old).unwrap();
+    assert_eq!((read.fill_opacity, read.stroke_opacity), (1.0, 1.0));
+    let set = CharStyle { fill_opacity: 0.25, stroke_opacity: 0.0, ..CharStyle::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!((saved["fill_opacity"].as_f64(), saved["stroke_opacity"].as_f64()), (Some(0.25), Some(0.0)));
+    assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    let mut damaged = CharStyle { fill_opacity: 7.0, stroke_opacity: f32::NAN, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.fill_opacity, damaged.stroke_opacity), (1.0, 1.0));
+}
+
 /// Adjust Horizontal and Vertical Diacritic Position are 0 by default and saved only when not 0,
 /// each on its own; styles written before them read as 0, and a value out of range from a file is
 /// kept within one em either way.
@@ -889,6 +906,20 @@ fn a_frame_saves_its_polytonic_ends_only_when_set() {
     }
 }
 
+/// A frame saves that its first paragraph goes on from another frame, and the character before it that a
+/// repeat mark can stand for, only when they are set.
+#[test]
+fn a_frame_saves_its_continued_paragraph_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "\u{3005}", CharStyle::default());
+    let plain = serde_json::to_value(&t).unwrap();
+    assert_eq!([plain.get("firstParaContinues"), plain.get("firstParaLead")], [None, None]);
+    (t.first_para_continues, t.first_para_lead) = (true, Some('\u{6642}'));
+    let saved = serde_json::to_value(&t).unwrap();
+    assert_eq!((&saved["firstParaContinues"], &saved["firstParaLead"]), (&serde_json::json!(true), &serde_json::json!("\u{6642}")));
+    let opened = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert_eq!((opened.first_para_continues, opened.first_para_lead), (true, Some('\u{6642}')));
+}
+
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
 /// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
 /// not use the number, and a paragraph in no list still starts the count again. The file saves the
@@ -1125,6 +1156,41 @@ fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
     }
 }
 
+/// A guide with text wrap options keeps no text away, and one in a group with options adds nothing to the
+/// group's outline, also when that group is the clipping path of a clip group.
+#[test]
+fn a_guide_keeps_no_text_away() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let mut guide = clip_member(102, Rect::new(100.0, 40.0, 120.0, 60.0));
+    assert_eq!((wrap_outline(&guide).subpaths.len(), crate::text::wrap_outline_units(&guide)), (1, 5), "before it is a guide");
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    assert!(wrap_outline(&guide).is_empty());
+    assert_eq!(crate::text::wrap_outline_units(&guide), 0);
+
+    // A live object wraps by its bounds, but not when it holds only guides.
+    let art = Arc::new(clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)));
+    let guide_and = |other: Option<Arc<Node>>| {
+        let children = std::iter::once(Arc::new(guide.clone())).chain(other).collect();
+        Node::new(NodeId(111), NodeKind::Intertwine { children })
+    };
+    for (live, units) in [(guide_and(None), 0), (guide_and(Some(art)), 5)] {
+        assert_eq!((wrap_outline(&live).is_empty(), crate::text::wrap_outline_units(&live)), (units == 0, units));
+    }
+
+    let shape = Rect::new(60.0, 40.0, 80.0, 60.0);
+    let group = Node::group(NodeId(110), vec![Arc::new(clip_member(101, shape)), Arc::new(guide)]);
+    assert_eq!(wrap_outline(&group).bounds(), Some(shape));
+    assert_eq!(wrap_members(&group).len(), 1);
+
+    let (mut d, frame, _) = mask_with_options(group, false, 0);
+    assert_eq!(resolve_wrap(None, &mut d), [frame]);
+    assert_eq!(wrap_shapes(&d, frame).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>(), [1]);
+}
+
 /// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,
 /// so where two overlap no hole is left for text. The clip group can be nested in a group or be the
 /// clipping path of another clip group.
@@ -1288,6 +1354,39 @@ fn a_clipping_path_with_its_own_options_wraps_by_the_overlap() {
     }
 }
 
+/// A clipping path that clips to where its members overlap is one for as long as its group clips, on its
+/// own and as part of its clip group.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_while_its_group_clips() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let mask = overlapping_mask(members);
+    let id = mask.id;
+    let (mut d, _, holder) = mask_with_options(mask, false, 0);
+    let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+    assert_eq!(counted(&d), [1, 1, 0]);
+    d.node_mut(holder).unwrap().set_clips(false);
+    assert_eq!(counted(&d), [0; 3]);
+}
+
+/// A clipping path with a group in it that clips to where its members overlap counts as one too, and only
+/// while it clips. A clip group in it that has such a clipping path counts by itself, before and after.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_for_a_group_in_it() {
+    use std::sync::Arc;
+
+    let members = || vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let cases = [("group", overlapping_mask(members()), [1, 1, 0], [0; 3]), ("clip group", clipped_by_overlap(110, members()), [1, 2, 0], [1, 1, 0])];
+    for (case, inner, clipping, released) in cases {
+        let mask = crate::Node::group(crate::NodeId(120), vec![Arc::new(inner)]);
+        let id = mask.id;
+        let (mut d, _, holder) = mask_with_options(mask, false, 0);
+        let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+        assert_eq!(counted(&d), clipping, "{case}");
+        d.node_mut(holder).unwrap().set_clips(false);
+        assert_eq!(counted(&d), released, "{case}: released");
+    }
+}
+
 /// A clipping path whose members share no area hides the art of its clip group, and its own Text
 /// Wrap options keep no text away.
 #[test]
@@ -1397,6 +1496,29 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
     assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
     assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
+}
+
+/// A member that holds an overlap beside another shape counts by that overlap and the shape, not by all
+/// of the shapes. An overlap in it whose members lie apart adds nothing, and without another shape text
+/// wraps around nothing.
+#[test]
+fn an_overlap_beside_a_shape_in_a_member_counts_by_itself() {
+    use crate::{Node, NodeId};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| clip_member(id, Rect::new(x, 0.0, x + 20.0, 20.0));
+    let wide = || clip_member(120, Rect::new(0.0, 0.0, 200.0, 10.0));
+    let holder = |members: Vec<Node>| Node::group(NodeId(100), members.into_iter().map(Arc::new).collect());
+    let (over, apart) = (|| vec![square(101, 0.0), square(102, 10.0)], || vec![square(101, 0.0), square(102, 30.0)]);
+    for clip_group in [false, true] {
+        let inner = |members: Vec<Node>| if clip_group { clipped_by_overlap(140, members) } else { overlapping_mask(members) };
+        let clip = |members: Vec<Node>| clipped_by_overlap(130, vec![holder(members), wide()]);
+        let case = |what: &str| format!("{what}, in a clip group: {clip_group}");
+        let beside = clip(vec![inner(over()), square(103, 50.0)]);
+        assert_wraps_by_part(&beside, Rect::new(10.0, 0.0, 70.0, 10.0), 300.0, &case("beside a square"));
+        assert_wraps_by(&clip(vec![inner(apart()), square(103, 50.0)]), Rect::new(50.0, 0.0, 70.0, 10.0), &case("apart beside a square"));
+        assert_eq!(wrap_outline(&clip(vec![inner(apart())])).subpaths.len(), 0, "{}", case("apart"));
+    }
 }
 
 /// `count` rectangles as one path: `r` and copies of it, each two units further along `axis`.

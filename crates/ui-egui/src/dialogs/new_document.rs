@@ -864,7 +864,7 @@ pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
 /// Open New Document with the next untitled name and the initial settings from [`offered`].
 pub fn open(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else {
-        app.status(tl!("There is no window to show New Document in."));
+        app.status("There is no window to show New Document in.");
         return;
     };
     let setup = Setup::of(app);

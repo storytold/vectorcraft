@@ -271,34 +271,42 @@ pub(crate) fn end(app: &mut VectorcraftApp) -> bool {
 pub(crate) fn cancel(app: &mut VectorcraftApp) -> bool {
     let ended = end(app);
     if ended {
-        tell(app, tl!("Compare Fonts canceled").to_owned());
+        tell(app, "Compare Fonts canceled");
     }
     ended
 }
 
-/// Shows `message` in the status bar and announces it.
-fn tell(app: &mut VectorcraftApp, message: String) {
+/// Shows `message`, an English text, in the status bar and announces its translation.
+fn tell(app: &mut VectorcraftApp, message: &str) {
     if let Some(ctx) = &app.ui_ctx {
-        announce(ctx, message.clone(), Politeness::Polite);
+        announce(ctx, crate::i18n::msg(message), Politeness::Polite);
     }
     app.status(message);
+}
+
+/// Shows `warnings` in the status bar and announces them, each translated by itself.
+fn tell_warnings(app: &mut VectorcraftApp, warnings: &[String]) {
+    if let Some(ctx) = &app.ui_ctx {
+        announce(ctx, crate::i18n::msg_list(warnings), Politeness::Polite);
+    }
+    app.show_warnings(warnings);
 }
 
 /// Ends a comparison when its canvas is covered or its inputs change.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(comparison) = &app.canvas.font_comparison else { return };
     let message = if app.ui.presenting() {
-        tl!("Compare Fonts ended because Presentation Mode started")
+        "Compare Fonts ended because Presentation Mode started"
     } else if crate::menus::home_covers_document(app) {
-        tl!("Compare Fonts ended because the Home screen opened")
+        "Compare Fonts ended because the Home screen opened"
     } else if !comparison.holds(app) {
-        tl!("Compare Fonts ended: its text, a font or its document changed")
+        "Compare Fonts ended: its text, a font or its document changed"
     } else {
         return;
     };
     end(app);
     app.status(message);
-    announce(ctx, message, Politeness::Polite);
+    announce(ctx, crate::i18n::msg(message), Politeness::Polite);
 }
 
 /// The picture of one copy: its comparison's serial and its place in it.
@@ -685,7 +693,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     }
     if !set {
         end(app);
-        tell(app, tl!("Compare Fonts ended because the text could not be set").to_owned());
+        tell(app, "Compare Fonts ended because the text could not be set");
         return;
     }
     let Some(font) = font else {
@@ -695,11 +703,12 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
     end(app);
     match app.run("text.keepFont", font.keep_params(id)) {
         Ok(kept) => {
-            if let Some(warning) = kept["warning"].as_str() {
-                tell(app, warning.to_owned());
+            let warnings: Vec<String> = crate::panels::primary_warnings(&kept).into_iter().map(str::to_owned).collect();
+            if !warnings.is_empty() {
+                tell_warnings(app, &warnings);
             }
         }
-        Err(e) => tell(app, e),
+        Err(e) => tell(app, &e),
     }
 }
 

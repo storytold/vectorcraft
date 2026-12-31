@@ -539,7 +539,7 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
         image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         vectorcraft_doc::ImageBlob::new("image/png", out)
     };
-    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image", "unread JPEG"];
+    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "zero-width type stroke", "opaque image", "unread JPEG"];
     let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image", "unread image"];
     for (case, nests) in opaque.map(|c| (c, false)).into_iter().chain(partly.map(|c| (c, true))) {
         let mut d = Document::new(60.0, 60.0);
@@ -577,8 +577,14 @@ fn only_partly_transparent_shapes_nest_knockout_masks() {
                     let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
                     element = Node::new(d.alloc_id(), kind);
                 }
-                "type" => {
-                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", CharStyle::default());
+                "type" | "zero-width type stroke" => {
+                    let mut st = CharStyle::default();
+                    if case == "zero-width type stroke" {
+                        st.stroke = Paint::solid(Color::BLACK);
+                        st.stroke_opacity = 0.5;
+                        st.stroke_width = 0.0;
+                    }
+                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", st);
                     element = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
                 }
                 "opaque image" | "clear image" | "unread image" | "unread JPEG" => {
@@ -1159,6 +1165,32 @@ fn a_blend_mode_that_stays_in_an_object_that_svg_isolates_is_reported() {
     }
 }
 
+/// A half-opaque path whose fill has Multiply and is fully transparent loses nothing under its stroke. The
+/// stroke's own blend mode, the only one that shows, goes on the path, and the file draws as the canvas does.
+#[test]
+fn a_blend_mode_on_fully_transparent_paint_is_not_reported() {
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for (stroke_blend, want) in [(BlendMode::Normal, [128, 255, 128]), (BlendMode::Multiply, [128, 255, 0])] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]));
+        multiply_fills(&mut top);
+        top.appearance.fill_mut().unwrap().opacity = 0.0;
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 255, 255)), 40.0);
+        stroke.blend = stroke_blend;
+        top.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        top.opacity = 0.5;
+        add(&mut d, yellow);
+        add(&mut d, top);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "stroke {stroke_blend:?}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, want, 3), "stroke {stroke_blend:?}, {what}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
 /// `n` with Multiply and `effects` on its lowest fill or stroke.
 fn multiply_with_effects(mut n: Node, effects: &[vectorcraft_doc::Effect]) -> Node {
     let item = &mut n.appearance.items[0];
@@ -1270,6 +1302,13 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
             let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
             t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
         }
+        "empty type" | "empty type in a painted frame" => {
+            let mut t = type_painted_as(d, r, &yellow, case != "empty type");
+            t.appearance = object.appearance.clone();
+            object = t;
+            let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
+            t.runs.iter_mut().for_each(|run| run.text.clear());
+        }
         "only member of an isolated group" => object = Node::group(d.alloc_id(), vec![object.into()]),
         "member of an isolated knockout group" => {
             object = Node::group(d.alloc_id(), vec![yellow.into(), object.into()]);
@@ -1304,6 +1343,8 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
         ("isolated instance of a type frame", drop_shadow(), false),
         ("member of an isolated knockout group", drop_shadow(), false),
         ("path without points", drop_shadow(), false),
+        ("empty type", drop_shadow(), false),
+        ("empty type in a painted frame", drop_shadow(), true),
         ("fill", drop_shadow(), true),
         ("fill", effect("stylize.outerGlow"), true),
         ("fill", effect("stylize.innerGlow"), true),
@@ -2058,6 +2099,109 @@ fn blend_modes_that_a_stroke_leaves_out_of_its_brush_tile_are_not_reported() {
         let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
         let want: &[&str] = if lost { &[warning] } else { &[] };
         assert_eq!(warnings, want, "a brush in the symbol: {nested_brush}, the tile at {opacity}: {svg}");
+    }
+}
+
+/// The canvas draws Multiply brush art straight onto the yellow below when shadows and glows are the
+/// stroke's only effects. SVG isolates the art with the shadow or glow, so the export warns and marks the
+/// filter's group. A blur makes a picture of the brush art, which blends with nothing below it on the canvas
+/// either.
+#[test]
+fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let effect = |id: &str| Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+    let blur = Effect { params: serde_json::json!({"radius": 1}), ..effect("blur.gaussian") };
+    let hidden = Effect { visible: false, ..drop_shadow() };
+    // A blur or Feather of radius 0 changes nothing on the canvas.
+    let clear = |id: &str| Effect { params: serde_json::json!({"radius": 0}), ..effect(id) };
+    // The effects of the stroke, whether its path isolates, whether the canvas blends the brush art with the
+    // yellow, and whether the file loses that. In an isolated path, it loses the blend with the shadow.
+    for (effects, isolated, blends, lost) in [
+        (vec![drop_shadow()], false, true, true),
+        (vec![effect("stylize.outerGlow")], false, true, true),
+        (vec![effect("stylize.innerGlow")], false, true, true),
+        (vec![drop_shadow()], true, false, true),
+        (vec![effect("stylize.innerGlow")], true, false, false),
+        (vec![hidden], false, true, false),
+        (vec![blur.clone()], false, false, false),
+        (vec![drop_shadow(), blur], false, false, false),
+        (vec![drop_shadow(), clear("blur.gaussian")], false, true, true),
+        (vec![clear("blur.gaussian"), drop_shadow()], false, true, true),
+        (vec![drop_shadow(), clear("stylize.feather")], false, true, true),
+        (vec![clear("stylize.feather")], false, true, true),
+    ] {
+        let case = format!("{:?}, isolated: {isolated}", effects.iter().map(|e| (&e.id, &e.params, e.visible)).collect::<Vec<_>>());
+        let drawn = |blend: BlendMode| {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, mut art) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
+            art.blend = blend;
+            store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            stroke.brush = Some("Brush".into());
+            stroke.effects.clone_from(&effects);
+            let mut line = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0)), look);
+            line.isolate = isolated;
+            add(&mut d, yellow);
+            add(&mut d, line);
+            (lost_blends(&d), render_artboard(&d))
+        };
+        let ((plain, svg), without) = drawn(BlendMode::Normal);
+        assert_eq!((plain, svg.contains("data-vc-blend-through")), (vec![], false), "{case}, art without a blend mode: {svg}");
+        let ((warnings, svg), with) = drawn(BlendMode::Multiply);
+        let want: &[&str] = if lost { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{case}: {svg}");
+        let differs = (0..20).any(|x| !within(with.over_white(x, 10), without.over_white(x, 10), 8));
+        assert_eq!(differs, blends, "{case}: the canvas");
+        if lost {
+            assert!(svg.contains("data-vc-blend-through"), "{case}: {svg}");
+        }
+    }
+}
+
+/// Multiply brush art with nothing below its stroke blends with the stroke's own shadow or outer glow on the
+/// canvas. SVG draws the art over them in Normal mode, so the export warns. Nothing is lost beside a clear
+/// shadow, or an inner glow, which is above the art: the file draws as the canvas does.
+#[test]
+fn brush_art_that_blends_with_the_shadow_of_its_stroke_alone_is_reported() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+
+    let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let shadow = |opacity: i32| effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": opacity}));
+    for (stroke_effect, lost) in [
+        (shadow(100), true),
+        (effect("stylize.outerGlow", serde_json::json!({})), true),
+        (shadow(0), false),
+        (effect("stylize.innerGlow", serde_json::json!({})), false),
+    ] {
+        for in_knockout_group in [false, true] {
+            let case = format!("{} {}, in a knockout group: {in_knockout_group}", stroke_effect.id, stroke_effect.params);
+            let mut d = Document::new(20.0, 20.0);
+            let mut art = rect(&mut d, r, [0, 255, 255]);
+            art.blend = BlendMode::Multiply;
+            store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            stroke.brush = Some("Brush".into());
+            stroke.effects = vec![stroke_effect.clone()];
+            let mut object = Node::path(d.alloc_id(), shapes::line(Point::new(0.0, 10.0), Point::new(20.0, 10.0)), look);
+            if in_knockout_group {
+                object = Node::group(d.alloc_id(), vec![object.into()]);
+                object.knockout = vectorcraft_doc::Knockout::On;
+            }
+            object.isolate = true;
+            add(&mut d, object);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{case}: {svg}");
+            let (canvas, file) = (render_artboard(&d).over_white(10, 10), resvg_render(&svg, 20, 20).over_white(10, 10));
+            assert_eq!(!within(canvas, file, 8), lost, "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
+        }
     }
 }
 

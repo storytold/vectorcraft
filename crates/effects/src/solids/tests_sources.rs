@@ -274,6 +274,34 @@ fn a_clipped_gradient_that_follows_an_outline_moves_with_the_whole_art() {
     assert!(bounds.is_some_and(|b| close(b, Rect::new(75.0, 75.0, 175.0, 175.0), 1e-6)), "{bounds:?}");
 }
 
+/// A color adjustment recolors the gradient that follows the whole art of a cut piece with the piece, on the
+/// clipping group and on the art in it, so that the mesh keeps its gradient.
+#[test]
+fn a_color_adjustment_recolors_the_whole_art_of_a_cut_piece() {
+    let cut = |art: Node| clip_group(10, Rect::new(100.0, 100.0, 150.0, 200.0), art);
+    let art = filled_square(contour(20.0));
+    let mut row = art.clone();
+    row.appearance.fill_mut().unwrap().effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let inverted = |n: Node| with(n, crate::addons::color::INVERT, json!({}));
+    let seen = |n: Node| {
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        let stops = |paint: &Paint| match paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color.to_hex()).collect(),
+            _ => vec![],
+        };
+        let whole = mesh_outline(&made[0]).map(|art| stops(&art.appearance.fill_paint())).unwrap_or_default();
+        (made[0].averaged, made[0].paint.as_ref().map(|p| stops(&p.paint)).unwrap_or_default(), whole)
+    };
+    let turned = |colors: [Color; 2]| colors.map(|c| c.to_hex()).to_vec();
+    let (plain, inverse) =
+        (turned([Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]), turned([Color::rgb(0.0, 1.0, 1.0), Color::rgb(1.0, 1.0, 0.0)]));
+    assert_eq!(seen(cut(art.clone())), (false, plain.clone(), plain));
+    let want = (false, inverse.clone(), inverse);
+    for (what, n) in [("on the group", inverted(cut(art.clone()))), ("on the art", cut(inverted(art))), ("on the fill", cut(row))] {
+        assert_eq!(seen(n), want, "{what}");
+    }
+}
+
 /// Each copy a Transform effect makes of art with a contour gradient, or with one along its stroke,
 /// has a gradient that follows the copy.
 #[test]
@@ -1204,6 +1232,38 @@ fn a_flat_gradient_beside_a_solid_of_type_lies_as_on_flat_type() {
     }
 }
 
+/// The outline that the 3D effects build the solid of area type from has its painted frame after the
+/// frame's own Offset Path or Transform, and the frame's gradient fits the box of that. The effect does
+/// not reshape the letters, and a hidden one reshapes nothing.
+#[test]
+fn the_solid_of_type_takes_its_frame_after_the_frames_own_effects() {
+    let type_with = |effect: Option<(&str, Value)>, visible: bool| {
+        let mut paint = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+        paint.effects.extend(effect.map(|(id, p)| vectorcraft_doc::Effect { visible, ..crate::new_effect(id, &p).unwrap() }));
+        let mut text = area_type();
+        text.type_path_paint = Some(Box::new(paint));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(text)))
+    };
+    let plain = profile(&type_with(None, true)).unwrap().0;
+    // The type of `area_type` is placed at (20, 60).
+    let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
+    let cases = [
+        ("path.offsetPath", json!({"offset": 10.0, "joins": "miter"}), frame.inflate(10.0, 10.0)),
+        ("distort.transform", json!({"moveH": 200.0}), frame + Vec2::new(200.0, 0.0)),
+    ];
+    for (id, params, want) in cases {
+        let n = type_with(Some((id, params.clone())), true);
+        let shape = profile(&n).unwrap().0;
+        assert_eq!(shape.subpaths.len(), plain.subpaths.len(), "{id}");
+        let frames = shape.subpaths.iter().filter(|s| PathData::new(vec![(*s).clone()]).bounds().is_some_and(|b| close(b, want, 0.01))).count();
+        assert_eq!(frames, 1, "{id}: the frame after its effect");
+        let kept = plain.subpaths.iter().filter(|s| shape.subpaths.contains(s)).count();
+        assert_eq!(kept, plain.subpaths.len() - 1, "{id}: the letter as it is");
+        assert!(super::mesh_paint::type_frame(&n).and_then(|p| p.bounds()).is_some_and(|b| close(b, want, 0.01)), "{id}: the box of the gradient");
+        assert_eq!(profile(&type_with(Some((id, params)), false)).unwrap().0, plain, "{id}, hidden");
+    }
+}
+
 /// The group Warp reshapes the fitted frame left by the type's Offset Path.
 #[test]
 fn a_group_warp_refits_the_gradient_of_an_offset_type_frame() {
@@ -1404,7 +1464,7 @@ fn warp_gradients_follow_group_bounds_until_all_painted_outlines_are_marked() {
             .collect();
         let mut art = Node::group(NodeId(39), children);
         art.extras_mut().type_outlines = true;
-        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), None);
+        crate::reshape::reshape_leaves(&mut art, &[&warp], std::slice::from_ref(&warp), crate::reshape::ArtOf::Object, None);
 
         let children = art.children().unwrap();
         assert_eq!(children.len(), boxes.len());
@@ -1447,7 +1507,7 @@ fn transform_copies_preserve_converted_type_on_marked_outlines() {
             extras.type_outlines = true;
             extras.converted_type = true;
         }
-        crate::reshape::reshape_leaves(&mut art, &[&transform], std::slice::from_ref(&transform), None);
+        crate::reshape::reshape_leaves(&mut art, &[&transform], std::slice::from_ref(&transform), crate::reshape::ArtOf::Object, None);
 
         let mut marked = 0;
         for child in art.children().unwrap() {
@@ -1780,6 +1840,30 @@ fn a_warp_measures_the_strokes_that_transforms_before_it_scaled() {
     }
 }
 
+/// A Warp with `strokeBounds` after a 3D effect measures the seam strokes of the faces of an object or
+/// group with the id 0 as those of the same one with an id, also in copies that carry a shadow.
+#[test]
+fn a_warp_measures_the_seams_of_a_solid_with_the_id_0() {
+    let copies = [("stylize.dropShadow", json!({})), ("distort.transform", json!({"moveV": 300, "copies": 1}))];
+    for id in [EXTRUDE, crate::REVOLVE] {
+        for (what, grouped, copied) in [("a path", false, false), ("a group", true, false), ("copies", false, true), ("group copies", true, true)] {
+            let warped = |own: u64, member: u64, measured: bool| {
+                let shape = rect(if grouped { member } else { own }, 0.0, 0.0, 100.0, 60.0, 0.0);
+                let mut n = with(if grouped { plain_group(own, vec![shape]) } else { shape }, id, json!({}));
+                for (effect, params) in copies.iter().filter(|_| copied) {
+                    n = with(n, effect, params.clone());
+                }
+                let n = with(n, "warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+                let solids = art(&document(), &n, id).unwrap();
+                crate::evaluate_container(None, &solids).unwrap().geometric_bounds().unwrap()
+            };
+            let with_seams = warped(7, 8, true);
+            assert_eq!(warped(0, 0, true), with_seams, "{id}: {what}");
+            assert_ne!(warped(7, 8, false), with_seams, "{id}: {what}, without the seams");
+        }
+    }
+}
+
 /// The type path that a gradient fits counts its anchors when an effect reshapes it, those read and those
 /// made, and once for the shape itself and each copy that a Transform effect makes of it.
 #[test]
@@ -2080,6 +2164,54 @@ fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art(
         let rendered = || (id, json!({"render": {"mode": "rendered", "quality": "low"}}));
         let warning = |n: &Node| rendered::rendered_warning(&d, n);
         assert_eq!(warning(&of(&[rendered(), add()])), warning(&of(&[rendered()])), "{id}");
+    }
+}
+
+/// A visible Pathfinder effect on an envelope, a repeat, a gradient mesh, an Intertwine or a placed
+/// document, before or after its 3D effect, stays on its 3D art, whose faces it combines.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_live_object() {
+    let mut d = document();
+    let sources = live_sources(&mut d, "solid-idle-pathfinder");
+    assert_eq!(sources.len(), 10);
+    for (what, live) in sources {
+        for id in TYPES {
+            let before = with(with(live.clone(), "pathfinder.add", json!({})), id, json!({}));
+            let after = with(with(live.clone(), id, json!({})), "pathfinder.add", json!({}));
+            for (order, n) in [("before", before), ("after", after)] {
+                assert!(crate::has_pathfinder(&art(&d, &n, id).unwrap()), "{what}, {order} {id}");
+            }
+        }
+    }
+}
+
+/// A visible Pathfinder effect on a clip group, before or after its 3D effect, leaves the faces of its
+/// 3D art apart: the art is the one without that effect. On a clipping layer the effect stays on the
+/// art, whose faces it combines.
+#[test]
+fn a_clip_groups_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art() {
+    let d = document();
+    let clip = || clip_group(10, Rect::new(0.0, 0.0, 80.0, 80.0), rect(12, 20.0, 20.0, 120.0, 120.0, 0.0));
+    let mut layer = Node::layer(NodeId(10), "Clip", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = clip().children().unwrap().clone();
+    layer.set_clips(true);
+    for (what, source, combines) in [("clip group", clip(), false), ("clipping layer", layer, true)] {
+        for id in TYPES {
+            let plain = art(&d, &with(source.clone(), id, json!({})), id).unwrap();
+            let before = with(with(source.clone(), "pathfinder.add", json!({})), id, json!({}));
+            let after = with(with(source.clone(), id, json!({})), "pathfinder.add", json!({}));
+            for (order, n) in [("before", before), ("after", after)] {
+                let made = art(&d, &n, id).unwrap();
+                assert_eq!(crate::has_pathfinder(&made), combines, "{what}, {order} {id}");
+                assert!(combines || made == plain, "{what}, {order} {id}: the art without the Pathfinder effect");
+            }
+        }
+    }
+    // The effect does not keep a rendered image from being made.
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = with(clip(), id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&with(rendered.clone(), "pathfinder.add", json!({}))), warning(&rendered), "{id}");
     }
 }
 
@@ -2455,7 +2587,8 @@ fn transform_copies_in_perspective_are_made_up_to_the_work_limit() {
         let (out, _) = resolved_on_planes(&d, "Copied", 1);
         (COPIES_MADE.get(), out)
     };
-    let (copies, _) = made(256);
+    let (copies, out) = made(256);
+    assert_eq!(out, Ok(()), "within the limit nothing is refused");
     assert!(copies > 0, "within the limit the copies are made");
     let (copies, out) = made(260);
     assert!(out.is_err_and(|e| e.contains("hold too many objects")));
@@ -2899,6 +3032,34 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
     assert!(!drawn(&both, false, 3099).0, "the type in both masks counts");
 }
 
+/// A tight plane budget refuses copies that run now and leaves a 3D group's copies for later.
+#[test]
+fn flat_art_on_a_plane_leaves_the_copies_of_a_solid_for_later() {
+    let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let draw = |member: Node, mut left| {
+        let mut flat = with(Node::group(NodeId(50), vec![Arc::new(member)]), "path.offsetPath", json!({"offset": 1}));
+        let nodes = crate::reshape::SymbolNodes::default();
+        let result = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            (crate::reshape::draw_instance_on_plane(None, &mut flat, plane, &nodes, false), 0)
+        });
+        (result.is_some_and(|(done, _)| done), left, flat)
+    };
+    let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+    let params = json!({"moveH": 1, "copies": 20});
+    let group = with(Node::group(NodeId(51), squares.clone().map(Arc::new).into()), "distort.transform", params.clone());
+    let (done, left, _) = draw(group.clone(), 8);
+    assert!(!done && left == 8, "the group is refused before making copies");
+
+    let (done, _, flat) = draw(with(group, EXTRUDE, json!({})), 8);
+    assert!(done, "the 3D group's copies can run later");
+    let solid = &flat.children().unwrap()[0];
+    assert!(solid.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform"));
+
+    let member = with(squares[0].clone(), "distort.transform", json!({"moveH": 1, "copies": 20, "strokes": true}));
+    let (done, left, _) = draw(member, 8);
+    assert!(!done && left == 8, "the path is refused before making its own copies");
+}
+
 /// Art on a plane that is left out for its number of copies is told to the evaluation around it.
 #[test]
 fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
@@ -3061,6 +3222,25 @@ fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
     assert_eq!(named.iter().map(String::as_str).collect::<Vec<_>>(), ["placed:solid-same-names/Tile"]);
     assert_eq!(within.pattern("placed:solid-same-names/Tile").map(|p| p.tile.width()), Some(5.0), "the pattern of the file");
     assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
+}
+
+/// The document that commands build the solids of an object in holds the file that the object shows, in a
+/// group too, and those placed in the symbols. A file that only another object places is left out.
+#[test]
+fn only_the_files_that_the_objects_show_are_mounted_for_their_solids() {
+    let mut d = document();
+    let [shown, other, held] =
+        [("mounted-shown", 20), ("mounted-other", 21), ("mounted-symbol", 22)].map(|(key, id)| placed_document(&mut d, id, key));
+    d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(held) });
+    let shown = with(Node::group(NodeId(23), vec![Arc::new(shown)]), EXTRUDE, json!({}));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, shown.clone()).unwrap();
+    d.insert(Some(layer), 1, other).unwrap();
+    let mounted =
+        |within: &Document| ["mounted-shown", "mounted-other", "mounted-symbol"].map(|key| within.mounted_placement(&placement(key)).is_some());
+    assert_eq!(mounted(&three_d_document(&d, [&shown])), [true, false, true]);
+    assert_eq!(mounted(&d.with_placed_art()), [true; 3], "output mounts all of them");
+    assert_eq!(mounted(&three_d_document(&d, [&rect(24, 0.0, 0.0, 10.0, 10.0, 0.0)])), [false; 3], "nothing for an object without a file");
 }
 
 /// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
@@ -3291,7 +3471,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
 #[test]
 fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
     let d = document();
-    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let counted = |n: Node| vectorcraft_doc::fewest_solid_members(Some(&d), &[Arc::new(n)], 0, false).0;
     let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
     let smooth = || {
         let mut n = blend(30, 3);
@@ -4044,6 +4224,38 @@ fn the_art_a_three_d_effect_takes_is_the_art_it_draws() {
         n.appearance.items.push(AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) }));
         assert!(!takes_three_d_art(Some(&d), &n));
         assert!(TYPES.iter().all(|id| art(&d, &n, id).is_none()));
+    }
+}
+
+/// An envelope with Distort Appearance makes art of a group with paint or effects before it bends that.
+/// The instance of a missing symbol stays in that art, which the 3D effects refuse, unless a Pathfinder
+/// effect of the group replaces its members.
+#[test]
+fn a_missing_symbol_in_a_group_that_an_envelope_bends_refuses_a_three_d_effect() {
+    let d = document();
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let group = |symbol: &str| plain_group(2, vec![square(3), instance(4, symbol, Affine::IDENTITY)]);
+    let stroked = |symbol: &str| {
+        let mut n = group(symbol);
+        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+        n
+    };
+    let cases = [
+        ("a group", group("Gone"), false),
+        ("a group with a stroke", stroked("Gone"), false),
+        ("a group with a raster effect", with(group("Gone"), "stylize.dropShadow", json!({})), false),
+        ("a group with a 3D effect", with(group("Gone"), EXTRUDE, json!({})), false),
+        ("a group with a Pathfinder effect", with(group("Gone"), "pathfinder.add", json!({})), true),
+        ("a group with a stroke and a symbol that is there", stroked("Box"), true),
+    ];
+    for (what, member, takes) in cases {
+        for id in TYPES {
+            let mut n = with(arc(40, vec![square(1), member.clone()]), id, json!({}));
+            if let NodeKind::Envelope { options, .. } = &mut n.kind {
+                options.distort_appearance = true;
+            }
+            assert_eq!(takes_three_d_art(Some(&d), &n), takes, "{id}: {what}");
+        }
     }
 }
 

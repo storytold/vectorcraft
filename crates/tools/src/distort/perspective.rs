@@ -21,7 +21,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeBoxes, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
 
 use crate::bbox::{Handle as BoxHandle, scale_for_drag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -100,8 +100,7 @@ pub use craft_geom::Homography;
 
 mod tools;
 
-#[cfg(test)]
-use tools::resize_cursor;
+pub(crate) use tools::resize_cursor;
 pub use tools::{PerspectiveGridTool, PerspectiveSelectionTool};
 
 fn two() -> u8 {
@@ -522,14 +521,14 @@ impl PerspectiveGrid {
     /// Type is measured by its own box on the plane, symbol instances by the box of their symbols' art
     /// there, and images and placed documents by their frame. Leave out objects past the horizon.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
-        let symbols = doc.symbol_boxes();
+        let boxes = doc.node_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
         for id in ids {
             let Some((pl, depth)) = self.attachment_of(doc, *id) else { continue };
             if out.is_some_and(|o| o.0 != pl) {
                 continue;
             }
-            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &symbols) else { continue };
+            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &boxes) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
@@ -539,9 +538,9 @@ impl PerspectiveGrid {
     }
 
     /// The bounds of object `id` on the plane and at the depth `at`; `None` when it has no geometry.
-    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), boxes: &NodeBoxes) -> Result<Option<Rect>, PastHorizon> {
         let hi = self.homography_at(at.0, at.1).and_then(|h| h.inverse()).ok_or(PastHorizon)?;
-        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, symbols))
+        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, boxes.of(n)))
     }
 
     /// The objects among the `targets` of a selection ([`Self::selection_targets`]) that an edit of the
@@ -553,10 +552,10 @@ impl PerspectiveGrid {
         if targets.len() < 2 {
             return vec![];
         }
-        let symbols = doc.symbol_boxes();
+        let boxes = doc.node_boxes();
         let (mut past, mut others) = (vec![], false);
         for id in targets {
-            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &symbols)) {
+            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &boxes)) {
                 Some(Err(PastHorizon)) => past.push(*id),
                 Some(Ok(None)) => {}
                 Some(Ok(Some(_))) | None => others = true,
@@ -1105,7 +1104,8 @@ impl MappedBounds<'_, '_> {
     /// The region clipping path `clip` clips to. A group that clips by its members' overlap adds the
     /// box that the mapped boxes of the shapes of all of them ([`Self::add_clip_shapes`]) and of
     /// [`Node::clip_box`] share. A member that reaches beyond the horizon does not count where the box
-    /// of the overlap lies in front of it.
+    /// of the overlap lies in front of it. A group or layer that holds such a group adds the region of
+    /// each of its members.
     fn add_clip(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { clip: true, .. } = &clip.kind {
             return clip.clipping_path().map_or(Some(()), |c| self.add_clip(c));
@@ -1116,7 +1116,7 @@ impl MappedBounds<'_, '_> {
             let mut shared = overlap;
             for c in clip.children().into_iter().flatten().filter(|c| c.visible) {
                 let mut member = MappedBounds { bounds: None, ..*self };
-                if member.add_clip_shapes(c).is_none() {
+                if member.add_clip(c).is_none() {
                     overlap?;
                     continue;
                 }
@@ -1127,6 +1127,9 @@ impl MappedBounds<'_, '_> {
             }
             self.bounds = craft_geom::union_opt(self.bounds, shared);
             return Some(());
+        }
+        if clip.holds_clip_overlap() {
+            return clip.clip_members().try_for_each(|c| self.add_clip(c));
         }
         self.add_clip_shapes(clip)
     }
@@ -1979,6 +1982,40 @@ mod tests {
         }
     }
 
+    /// The perspective box and the check for objects past the horizon measure a symbol's art once, until
+    /// the art changes.
+    #[test]
+    fn the_perspective_box_keeps_the_measurements_of_symbol_art() {
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+        let (mut d, path) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let square = |side: f64| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            std::sync::Arc::new(Node::path(NodeId(900), shape, vectorcraft_doc::Appearance::default_art()))
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: square(50.0) });
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 100.0)) })).unwrap();
+        grid(2).store(&mut d);
+        for id in [path, id] {
+            set_attachment(d.node_mut(id).unwrap(), Plane::Left, 0.0);
+        }
+        let g = PerspectiveGrid::current(&d);
+        let measured = |d: &Document| {
+            let before = vectorcraft_doc::art_boxes_measured();
+            let (_, _, b) = g.plane_bounds(d, &[id]).unwrap();
+            assert!(g.left_out(d, &[path, id]).is_empty(), "both are before the horizon");
+            (b, vectorcraft_doc::art_boxes_measured() - before)
+        };
+        let (small, first) = measured(&d);
+        assert_eq!(first, 1, "the first box measures the art, and the check after it does not");
+        assert_eq!(measured(&d), (small, 0));
+        d.symbols[0].art = square(80.0);
+        let (large, changed) = measured(&d);
+        assert_eq!(changed, 1, "changed art is measured again");
+        assert!(large.width() > small.width() && large.height() > small.height(), "{large:?} holds the larger art, unlike {small:?}");
+    }
+
     /// The perspective box of an envelope is that of its surface, whatever size its content has, and a
     /// clip group's is that of its clipping path. Both are the box of a path that lies where they draw.
     #[test]
@@ -2009,16 +2046,24 @@ mod tests {
         let mut wide = Node::group(d.alloc_id(), wide);
         wide.extras_mut().clip_intersect = true;
         let clip_by_overlap = NodeKind::Group { children: vec![Arc::new(wide), boxed(&mut d, large)], clip: true };
-        // The second member is a clip group. It counts by the union of its two clipping paths, which only
-        // share a side.
-        let sides = vec![boxed(&mut d, Rect::new(100.0, 90.0, 150.0, 200.0)), boxed(&mut d, Rect::new(150.0, 90.0, 230.0, 200.0))];
+        // The second member is a clip group, which clips to where its two clipping paths overlap.
+        // What the two cover together reaches past the place inside the first member too.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 200.0)), boxed(&mut d, Rect::new(60.0, 90.0, 200.0, 230.0))];
         let mut sides = Node::group(d.alloc_id(), sides);
         sides.extras_mut().clip_intersect = true;
-        let nested = NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true };
-        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 200.0, 220.0)), Arc::new(Node::new(d.alloc_id(), nested))];
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let members = vec![boxed(&mut d, Rect::new(80.0, 100.0, 230.0, 220.0)), nested];
         let mut members = Node::group(d.alloc_id(), members);
         members.extras_mut().clip_intersect = true;
         let clip_by_nested = NodeKind::Group { children: vec![Arc::new(members), boxed(&mut d, large)], clip: true };
+        // A plain group adds the overlap of a clip group in it to the rest of the place.
+        let sides = vec![boxed(&mut d, Rect::new(100.0, 80.0, 230.0, 150.0)), boxed(&mut d, Rect::new(60.0, 100.0, 200.0, 230.0))];
+        let mut sides = Node::group(d.alloc_id(), sides);
+        sides.extras_mut().clip_intersect = true;
+        let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(sides), boxed(&mut d, large)], clip: true }));
+        let beside = vec![nested, boxed(&mut d, Rect::new(100.0, 150.0, 200.0, 200.0))];
+        let beside = Arc::new(Node::group(d.alloc_id(), beside));
+        let clip_by_group_of_nested = NodeKind::Group { children: vec![beside, boxed(&mut d, large)], clip: true };
         grid(2).store(&mut d);
         set_attachment(d.node_mut(path).unwrap(), Plane::Left, 0.0);
         let g = PerspectiveGrid::current(&d);
@@ -2029,6 +2074,7 @@ mod tests {
             ("clip group with a group of paths", clip_by_group),
             ("clip group with overlapping paths", clip_by_overlap),
             ("clip group with a nested clip group", clip_by_nested),
+            ("clip group with a group that holds a nested clip group", clip_by_group_of_nested),
         ];
         for (what, kind) in objects {
             let id = d.alloc_id();

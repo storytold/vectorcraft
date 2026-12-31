@@ -9,7 +9,7 @@ use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{AreaFit, CharStyle, Dash, RubySpan, TabAlign, TabStop, TextKind, TextObject, TextWrap, WrapShape};
 
 use crate::kept::test_shelf::{FRAMES, PER_HASH, TestShelf, bytes_of, stamp};
-use crate::{FontDb, ListMarker, TextLayout, layout};
+use crate::{FontDb, ListMarker, RubyReading, TextLayout, layout};
 
 const BUDGET: usize = 1 << 30;
 
@@ -278,6 +278,8 @@ fn the_budget_counts_frames_paths_and_markers() {
     let with_frames = bytes_of(&t, &l);
     l.markers = vec![ListMarker { glyphs: 0..0, tab: 0, text: "x".repeat(1000) }];
     let with_markers = bytes_of(&t, &l);
+    let mut read = l.clone();
+    read.ruby_readings = vec![RubyReading { base: 0..1, run: 0, byte: 0, text: "x".repeat(1000) }];
     let mut area = t.clone();
     let wide = kurbo::BezPath::from_vec(
         std::iter::once(kurbo::PathEl::MoveTo(kurbo::Point::ZERO))
@@ -319,6 +321,7 @@ fn the_budget_counts_frames_paths_and_markers() {
         ("a stroke's dashes", bytes_of(&dashed, &l) >= with_markers + 1000 * size_of::<f64>()),
         ("a tab's leader", bytes_of(&tabbed, &l) >= with_markers + 1000),
         ("ruby text", bytes_of(&with_ruby, &l) >= with_markers + 1000),
+        ("a layout's readings", bytes_of(&t, &read) >= with_markers + 1000),
         ("a file's lines", bytes_of(&from_a_file, &l) >= bytes_of(&area, &l) + 1500 * size_of::<usize>()),
         ("carets", bytes_of(&t, &with_carets) >= no_carets + 1000 * size_of::<(usize, f64)>()),
     ];

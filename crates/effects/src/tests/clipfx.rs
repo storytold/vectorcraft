@@ -1507,6 +1507,95 @@ fn an_export_draws_a_clipping_paths_plug_in_paints_as_the_canvas_does() {
     vectorcraft_plugins::registry::remove(id);
 }
 
+/// A live-effect plug-in that takes its shape from a stroke or a fill of the clipping path gives its fill
+/// and its stroke the shape of the region: each part holds the row the plug-in reads.
+#[test]
+fn a_plug_in_on_a_clipping_path_shapes_its_parts_as_its_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    // The width of the stroke, and the red component of the fill.
+    for (id, row, needle) in [("test.effects.clip.width", "the stroke", "7.25"), ("test.effects.clip.color", "the fill", "0.375")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::BLACK), 7.25).items;
+        let region = bounds(&clip);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        let paint = clip.clip_paint();
+        for (what, part) in [("fill", paint.fill), ("stroke", paint.stroke)] {
+            let part = part.unwrap();
+            let (path, _) = crate::bake::apply(&part.appearance.effects, part.path_data().unwrap(), &crate::GeomContext::of(&part));
+            let shape = path.bounds().unwrap();
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+        registry::remove(id);
+    }
+}
+
+/// A live-effect plug-in that takes its shape from the color of the characters' fill or stroke gives the
+/// fill and the stroke of clipping type the shape of the region, and the outlines that print clips by
+/// hold both paints for it, hidden.
+#[test]
+fn a_plug_in_on_clipping_type_is_given_the_paints_of_the_characters_in_each_part() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let object = |b: Rect| json!({"objects": [{"path": shapes::rectangle(b)}]}).to_string();
+    let (reads, misses) = (Rect::new(60.0, 60.0, 180.0, 140.0), Rect::new(10.0, 10.0, 20.0, 20.0));
+    let (filled, stroked) = (Paint::solid(Color::rgb(0.375, 0.0, 0.0)), Paint::solid(Color::rgb(0.625, 0.0, 0.0)));
+    for (id, row, needle) in [("test.effects.type.fill", "the fill", "0.375"), ("test.effects.type.stroke", "the stroke", "0.625")] {
+        let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, needle, &object(reads), &object(misses));
+        registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+        let mut clip = text(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+        let NodeKind::Text(t) = &mut clip.kind else { panic!("not type") };
+        for run in &mut t.runs {
+            (run.style.fill, run.style.stroke, run.style.stroke_width) = (filled.clone(), stroked.clone(), 2.0);
+        }
+        let region = bounds(&clip);
+        let paint = clip.clip_paint();
+        let parts = [("fill", paint.fill), ("stroke", paint.stroke)].map(|(what, part)| {
+            let art = crate::reshape::as_art(None, &part.unwrap(), None).unwrap();
+            (what, art.geometric_bounds().unwrap())
+        });
+        // The type as an envelope takes it, with its fill and stroke beside it.
+        let separated = crate::reshape::separate_clipping_text_paint(&clip_group(2, clip.clone()), true).unwrap();
+        let beside: Vec<Rect> = clips_in([&separated]).iter().map(|clip| bounds(clip)).collect();
+        registry::remove(id);
+        assert!(same_box(region, reads), "given {row}: the region {region:?}");
+        assert!(matches!(beside[..], [b] if same_box(b, reads)), "given {row}: the region beside its paint {beside:?}");
+        for (what, shape) in parts {
+            assert!(same_box(region, shape), "given {row}: the {what} {shape:?}, the region {region:?}");
+        }
+
+        let doc = Document::new(400.0, 400.0);
+        let print = crate::clipping_type_art(&clip, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        let outlined = crate::reshape::unpainted_clipping_text_runs(&clip, false).unwrap();
+        let live = crate::reshape::clipping_glyph_region(&clip).unwrap();
+        for (what, art) in [("print", print), ("Create Outlines", outlined), ("live art", live)] {
+            let rows: Vec<_> = art.children().unwrap()[0].appearance.items.iter().map(|i| (i.visible(), i.paint().clone())).collect();
+            assert_eq!(rows, [(false, filled.clone()), (false, stroked.clone())], "{what}");
+        }
+    }
+}
+
+/// The fill that a plug-in on a clipping path is given with the stroke adds no outline to the region
+/// where Transform effects on the fill and on the stroke move both.
+#[test]
+fn the_hidden_fill_beside_a_moved_stroke_is_no_part_of_the_region() {
+    use vectorcraft_plugins::{registry, wat as tpl};
+    let id = "test.effects.clip.moved";
+    let piece = shapes::rectangle(Rect::new(60.0, 60.0, 140.0, 140.0));
+    let object = json!({"objects": [{"path": piece}]}).to_string();
+    let module = tpl::when_given_else(&tpl::manifest(id, "effect", "{}"), tpl::Given::Input, "objects", &object, &object);
+    registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
+    let mut clip = clipping_path(3, vec![fx(&format!("plugin.{id}"), json!({}))]);
+    clip.appearance.items = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 2.0).items;
+    clip.appearance.items[0].effects_mut().push(fx("distort.transform", json!({"moveH": 100, "patterns": true})));
+    clip.appearance.items[1].effects_mut().push(fx("distort.transform", json!({"moveH": 100})));
+    let region = bounds(&clip);
+    registry::remove(id);
+    assert!(same_box(region, Rect::new(160.0, 60.0, 240.0, 140.0)), "{region:?}");
+}
+
 /// A thousand overlapping copies, which are too many to unite, still clip by where they lie.
 #[test]
 fn a_clipping_paths_copies_past_the_limit_still_clip() {
@@ -1659,6 +1748,16 @@ fn blue() -> Paint {
 
 fn green() -> Paint {
     Paint::solid(Color::rgb(0.0, 1.0, 0.0))
+}
+
+/// A contour gradient that reaches `distance` past its object.
+fn contour_fill(distance: f64) -> Paint {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+    }))
 }
 
 /// "IIII" at 40 pt from (5, 60) in a test font built from the bundled Source Sans 3
@@ -1909,6 +2008,40 @@ fn a_clip_groups_own_fill_goes_through_the_effects_of_the_group_when_its_clippin
     let (wrapper, inner) = stroke_wrapper(&shape).unwrap_or_else(|| panic!("no stroke beside the clip: {shape:?}"));
     assert_eq!(wrapper.appearance.items, offset().appearance.items);
     assert!(inner.appearance.items.is_empty(), "{:?}", inner.appearance.items);
+}
+
+/// The shadow of a clip group's own fill, which paints inside the clip beside the strokes of its clipping type,
+/// is scaled with each copy of the group. The shadow of such a clip group in a group, around copies of its own,
+/// stays as it is in the copies of the group. Both are so with the id 0 on every object too.
+#[test]
+fn the_shadow_of_a_clip_groups_own_fill_follows_the_copies_with_the_id_zero() {
+    fn as_step(mut n: Node) -> Node {
+        n.id = NodeId(0);
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(as_step(Node::clone(c)));
+        }
+        n
+    }
+    let shadow = || fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}));
+    let feather = || fx("stylize.feather", json!({"radius": 5}));
+    let clipped = || clip_group(2, painted_type(3, false, true));
+    let mut copied = clipped();
+    copied.appearance.effects = vec![feather(), fx("distort.transform", json!({"moveH": 300, "copies": 1})), shadow()];
+    for (what, mut group) in [("the clip group", clipped()), ("a group around it", Node::group(NodeId(1), vec![Arc::new(copied)]))] {
+        group.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
+        group.appearance.items[0].effects_mut().push(shadow());
+        group.appearance.effects = vec![feather(), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "copies": 1}))];
+        let [named, step] = [group.clone(), as_step(group)].map(|group| {
+            let mut shadows = vec![];
+            crate::evaluate_container(None, &group).unwrap().walk(&mut |n| {
+                let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+                shadows.extend(effects.filter(|e| e.id == "stylize.dropShadow").map(|e| e.params.clone()));
+            });
+            shadows
+        });
+        assert!(named.iter().any(|s| *s != named[0]), "{what}: the shadow of the fill is larger in the copy: {named:?}");
+        assert_eq!(step, named, "{what}");
+    }
 }
 
 #[test]
@@ -2217,13 +2350,28 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
     assert_eq!(region.winding((98.0, 65.0).into()), 0, "the crossbar's end inside the stem");
 }
 
-/// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
-/// the overlap of its members, also around the path's fill, which an effect of its own makes larger.
-/// The members overlap only once the effect has outlined the line, which encloses nothing.
+/// The type in an overlap group takes the outside of its letters for an Outline Stroke effect on the
+/// clip group around it, also where that clip group is a clipping path itself.
 #[test]
-fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
-    // The overlap is then measured by its region, as in the app, and not by the boxes of the members.
-    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+fn clipping_type_in_a_clip_group_that_clips_gives_an_outline_stroke_the_outside_of_its_letters() {
+    let clip = crossed_clip(vec![]);
+    let mut overlap = Node::group(NodeId(11), vec![Arc::new(clip.clone())]);
+    overlap.extras_mut().clip_intersect = true;
+    let mut inner = clip_group(10, overlap);
+    inner.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, clip_group(14, inner)).unwrap();
+    let runs = crate::outlining_clip_in(&d, d.parent_of(clip.id), || crate::clipping_text_outline(&clip)).expect("the type has outlines");
+    let mut contours = vec![];
+    runs.walk(&mut |n| contours.extend(n.path_data().map(|p| p.subpaths.len())));
+    assert_eq!(contours, [2]);
+}
+
+/// A group that clips by the overlap of a square with a 6 pt stroke, whose fill an effect of its own
+/// makes larger, and a line. The members overlap only once an Outline Stroke effect has outlined the
+/// line, which encloses nothing.
+fn stroked_overlap() -> Node {
     let mut square = clipping_path(3, vec![]);
     square.set_clipping_path(false);
     square.appearance = Appearance::basic(blue(), green(), 6.0).into();
@@ -2235,14 +2383,106 @@ fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group()
     let wide = Node::path(NodeId(4), PathData::from_bezpath(&line), Appearance::basic(Paint::None, green(), 200.0));
     let mut overlap = Node::group(NodeId(2), vec![Arc::new(square), Arc::new(wide)]);
     overlap.extras_mut().clip_intersect = true;
-    let mut group = clip_group(1, overlap);
-    group.appearance.effects = vec![fx("path.outlineStroke", json!({}))];
-    let art = crate::evaluate_container(None, &group).expect("the effect reshapes the clip group");
-    let (region, _) = clip_outline(&art.children().unwrap()[0]).expect("a region");
-    // The larger fill's left edge is at 40, so a stroke 6 pt wide covers 37 to 43.
-    for (x, inside) in [(36.0, false), (38.0, true), (42.0, true), (44.0, false)] {
-        assert_eq!(region.winding((x, 100.0).into()) != 0, inside, "at {x}");
+    overlap
+}
+
+/// The region that clip group `n` shows its art in once its own effects ran, as the canvas draws it.
+fn drawn_region(n: &Node) -> Option<(craft_geom::BezPath, craft_geom::FillRule)> {
+    let art = crate::evaluate_container(None, n).expect("the effects reshape the clip group");
+    clip_outline(art.clipping_path().expect("a clipping path"))
+}
+
+/// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
+/// the overlap of its members, also around the path's fill, which an effect of its own makes larger,
+/// where the clip group is drawn and where it is the clipping path of another one, on the canvas, in
+/// an export and expanded. So it does after a Transform effect that copies the members.
+#[test]
+fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
+    // The overlap is then measured by its region, as in the app, and not by the boxes of the members.
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let outline = || fx("path.outlineStroke", json!({}));
+    let copied = vec![fx("distort.transform", json!({"moveH": 200, "copies": 1})), outline()];
+    for (what, effects, dx) in [("Outline Stroke", vec![outline()], 0.0), ("Outline Stroke of a copy", copied, 200.0)] {
+        let mut group = clip_group(10, stroked_overlap());
+        group.appearance.effects = effects;
+        let regions = [
+            ("drawn", drawn_region(&group)),
+            ("as a clipping path", clip_outline(&group)),
+            ("as an exported clipping path", clip_outline(&exported_clip(&group).1)),
+            ("as an expanded clipping path", clip_outline(&expanded_clip(&group).expect("it has an effect"))),
+        ];
+        for (place, region) in regions {
+            let (region, _) = region.expect("a region");
+            // The larger fill's left edge is at 40, so a stroke 6 pt wide covers 37 to 43.
+            let inside = [36.0, 38.0, 42.0, 44.0].map(|x| region.winding((x + dx, 100.0).into()) != 0);
+            assert_eq!(inside, [false, true, true, false], "{what}, {place}");
+        }
     }
+}
+
+/// A clip group that clips by the overlap of its members adds that overlap, not each of them, to the
+/// region of a group or layer it is a member of, and to the overlap of a group that clips by one.
+#[test]
+fn a_member_that_clips_by_an_overlap_adds_its_overlap() {
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let mut overlap = overlapping_squares();
+    overlap.extras_mut().clip_intersect = true;
+    let member = Arc::new(clip_group(10, overlap));
+    // The squares overlap from 100 to 150, and this square lies right of both.
+    let part = |x: f64| Arc::new(Node::path(NodeId(21), shapes::rectangle(Rect::new(x, 50.0, x + 100.0, 150.0)), Appearance::default()));
+    let union = Node::group(NodeId(20), vec![member.clone(), part(250.0)]);
+    let want = Rect::new(100.0, 50.0, 350.0, 150.0);
+    assert_extent(extent(&union), (want, 15_000.0), "with a square beside it");
+    assert_eq!(union.clip_box(None).map(|b| b.round()), Some(want), "its box");
+    // Its plain shapes, which Outline mode clicks by, and what text wraps around.
+    let area = union.clip_area(None);
+    let shown = |x: f64| area.holds(&|shapes| shapes.iter().any(|(shape, _)| shape.contains((x, 100.0).into())));
+    assert_eq!([75.0, 125.0, 175.0, 300.0].map(shown), [false, true, false, true], "the plain shapes");
+    let wrapping = Node::new(NodeId(30), NodeKind::Group { children: vec![Arc::new(union.clone()), part(0.0)], clip: true });
+    let boxes = |members: Vec<PathData>| members.iter().filter_map(|m| m.bounds()).map(|b| b.round()).collect::<Vec<_>>();
+    let around = [Rect::new(100.0, 50.0, 150.0, 150.0), Rect::new(250.0, 50.0, 350.0, 150.0)];
+    assert_eq!(boxes(vectorcraft_doc::text::wrap_members(&wrapping)), around, "text around the clip group");
+    assert_eq!(boxes(vectorcraft_doc::text::clipping_wrap_members(&Arc::new(union.clone()))), around, "text around the clipping path");
+    let mut both = Node::group(NodeId(20), vec![member, part(120.0)]);
+    both.extras_mut().clip_intersect = true;
+    assert_extent(extent(&both), (Rect::new(120.0, 50.0, 150.0, 150.0), 3_000.0), "in the overlap with a square");
+    let members = vectorcraft_doc::text::clipping_wrap_members(&Arc::new(both));
+    assert_eq!(members.len(), 1, "one text wrap member for the overlap");
+    assert_eq!(boxes(members), [Rect::new(120.0, 50.0, 150.0, 150.0)], "text around the overlap");
+}
+
+/// The copies that a Transform effect makes of a clip group show where the members of its clipping
+/// path overlapped, and a copy of one member does not clip the other member: where the clip group is
+/// drawn, where it or a group around it is a clipping path, and where each copy carries a feather.
+#[test]
+fn copies_of_a_clip_group_that_clips_by_an_overlap_do_not_clip_each_other() {
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let copies = |by: f64| fx("distort.transform", json!({"moveH": by, "copies": 1}));
+    let mut overlap = overlapping_squares();
+    overlap.extras_mut().clip_intersect = true;
+    let mut group = clip_group(10, overlap);
+    let mut around = Node::group(NodeId(20), vec![Arc::new(group.clone())]);
+    around.appearance.effects = vec![copies(80.0)];
+    let mut feathered = group.clone();
+    feathered.appearance.effects = vec![fx("stylize.feather", json!({"radius": 5})), copies(80.0)];
+    group.appearance.effects = vec![copies(80.0)];
+    // The squares overlap from 100 to 150, and the copy of the overlap runs from 180 to 230.
+    let want = (Rect::new(100.0, 50.0, 230.0, 150.0), 10_000.0);
+    let (drawn, _) = drawn_region(&group).expect("a region");
+    assert_extent((drawn.bounding_box(), drawn.area().abs()), want, "drawn");
+    for (what, clip) in [("the clip group", &group), ("a group around it", &around), ("with a feather", &feathered)] {
+        assert_extent(extent(clip), want, &format!("{what} as a clipping path"));
+    }
+    assert_extent(extent(&exported_clip(&group).1), want, "as an exported clipping path");
+
+    // Squares that lie apart show nothing, although the copy of the first one lands on the second.
+    let part = |id, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 50.0, x + 20.0, 70.0)), Appearance::default()));
+    let mut apart = Node::group(NodeId(2), vec![part(3, 50.0), part(4, 100.0)]);
+    apart.extras_mut().clip_intersect = true;
+    let mut group = clip_group(10, apart);
+    group.appearance.effects = vec![copies(50.0)];
+    assert!(drawn_region(&group).is_none(), "drawn");
+    assert!(clip_outline(&group).is_none(), "as a clipping path");
 }
 
 /// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.
@@ -2370,6 +2610,29 @@ fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
         let want = (around, 47600.0 - glyph_area);
         assert_extent(extent(&clip), want, "on the canvas");
         assert_extent(extent(&exported_clip(&clip).1), want, "exported");
+    }
+}
+
+/// The painted frame of hidden clipping type becomes hidden art when the clipping path expands, whether
+/// its characters paint or not.
+#[test]
+fn expanding_a_clip_group_keeps_the_frame_of_hidden_type_hidden() {
+    let red = Paint::solid(Color::rgb8(210, 30, 40));
+    for characters in [false, true] {
+        let mut area = painted_type(4, characters, false);
+        if let NodeKind::Text(t) = &mut area.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(red.clone(), Paint::None, 0.0)));
+        }
+        area.visible = false;
+        let expanded = crate::expand_clipping(&clip_group(1, area)).expect("the clipping path expands");
+        let mut frames = vec![];
+        expanded.walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.items.iter().any(|i| i.paint() == &red) {
+                frames.push(n.visible);
+            }
+        });
+        assert_eq!(frames, [false], "characters that paint: {characters}");
     }
 }
 
@@ -3356,6 +3619,19 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
             cases.push((format!("a stroke of a group of {what}, turned: {}", before.is_some()), marked(group, before)));
         }
     }
+    // A contour fill reaches past its object without an effect.
+    let contour = |stroke: Paint| Appearance::basic(contour_fill(20.0), stroke, 4.0);
+    for (what, stroke) in [("beside a stroke", green()), ("alone", Paint::None)] {
+        for before in [None, Some(turned(0))] {
+            let piece = square(4, 0.0, contour(stroke.clone()));
+            let group = Node::group(NodeId(3), vec![Arc::new(piece.clone())]);
+            let mut own = Node::group(NodeId(3), vec![Arc::new(square(5, 0.0, Appearance::basic(Paint::None, stroke.clone(), 4.0)))]);
+            own.appearance = contour(Paint::None).into();
+            for (kind, n) in [("a piece", piece), ("a piece of a group", group), ("a group", own)] {
+                cases.push((format!("a contour fill of {kind} {what}, turned: {}", before.is_some()), marked(n, before.clone())));
+            }
+        }
+    }
     for (what, plain) in cases {
         let mut clip = plain.clone();
         let mut less = plain.clone();
@@ -3372,6 +3648,36 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
         assert!(near_rect(alone, want), "{what}, alone: {alone:?}, not {want:?}");
         assert_eq!(items, 0, "{what}: the marks alone have no paint beside them");
     }
+}
+
+/// Type with stroked characters keeps a fill that an effect of its own moves past them for the Crop Marks of
+/// the group it is in, as it does for its own.
+#[test]
+fn crop_marks_around_stroked_type_measure_its_moved_fill() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let style = CharStyle { fill: Paint::None, stroke: green(), stroke_width: 2.0, size: 60.0, ..CharStyle::default() };
+    let mut text = Node::new(NodeId(4), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(100.0, 200.0), "Ab", style))));
+    text.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    let moved = fx("distort.transform", json!({"moveH": 150}));
+    text.appearance.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| i.effects_mut().push(moved.clone()));
+    let marks = fx(crate::CROP_MARKS, json!({}));
+    let measured = |piece: Node, on_group: bool| {
+        let mut group = Node::group(NodeId(3), vec![Arc::new(piece)]);
+        group.extras_mut().clip_pieces = true;
+        group.appearance.effects.extend(on_group.then(|| marks.clone()));
+        let mut fills = vec![];
+        group.clip_paint().stroke.expect("the characters have strokes").walk(&mut |n| {
+            let items = n.appearance.items.iter().filter(|i| i.is_fill() && i.measure_for_marks());
+            fills.extend(items.map(|i| (n.id, i.effects().to_vec())));
+        });
+        fills
+    };
+    let mut marked = text.clone();
+    marked.appearance.effects.push(marks.clone());
+    let kept = vec![(NodeId(4), vec![moved])];
+    assert_eq!(measured(marked, false), kept, "its own marks");
+    assert_eq!(measured(text.clone(), true), kept, "the marks of the group");
+    assert_eq!(measured(text, false), [], "no marks");
 }
 
 /// The effects of a group of clipping pieces have one reference box, the bounds of all the pieces, for
@@ -3460,7 +3766,8 @@ fn effects_after_limited_copies_of_clipping_pieces_use_what_is_drawn() {
     // squares are half as wide about the center of 0..820, 0..220 and 120..520.
     for (room, expected) in [(1000, vec![265.0, 415.0, 565.0]), (0, vec![115.0]), (4, vec![220.0, 370.0])] {
         let mut art = strokes.clone();
-        vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, None));
+        let of = crate::reshape::ArtOf::MEMBERS;
+        vectorcraft_doc::live::with_copy_room(room, || crate::reshape::reshape_leaves(&mut art, &listed, &effects, of, None));
         // The copies of a painted path are the members of a compound path.
         let mut found: Vec<Rect> = vec![];
         art.walk(&mut |c| {
@@ -3513,6 +3820,91 @@ fn effects_on_overlapping_clipping_pieces_place_the_region_and_fill_alike() {
         assert!(near_rect(region, expected), "region {region:?}, expected {expected:?}");
         let reshaped = crate::clip::with_clip_effects_applied(&clip).expect("the overlap has geometry effects");
         reshaped.walk(&mut |piece| assert!(piece.appearance.items.is_empty(), "the region has no paint"));
+    }
+}
+
+/// Checks the bounds of the region and of the painted fill of `effected`, a group of clipping pieces with
+/// effects, for the group alone, in another group and in a group with an Add effect.
+fn check_region_and_fill(effected: &Node, name: &str, region: Rect, fill: Rect) {
+    let nested = |effects: Vec<Effect>| {
+        let mut n = Node::group(NodeId(2), vec![Arc::new(effected.clone())]);
+        n.appearance.effects = effects;
+        n
+    };
+    for (what, mut clip) in
+        [("alone", effected.clone()), ("nested", nested(vec![])), ("in an operation", nested(vec![fx("pathfinder.add", json!({}))]))]
+    {
+        clip.extras_mut().clip_pieces = true;
+        let painted = clip.clip_paint().fill.expect("the pieces paint a fill");
+        // An effect that moves nothing draws the members of its group.
+        let mut still = Node::group(NodeId(1), vec![Arc::new(painted)]);
+        still.appearance.effects = vec![fx("distort.transform", json!({}))];
+        let art = crate::evaluate_container(None, &still).expect("the Transform draws the fill");
+        let drawn = art.geometric_bounds().expect("the fill has bounds");
+        assert!(near_rect(bounds(&clip), region), "{name}, {what}: region {:?}, expected {region:?}", bounds(&clip));
+        assert!(near_rect(drawn, fill), "{name}, {what}: fill {drawn:?}, expected {fill:?}");
+    }
+}
+
+/// The own fill of a group of clipping pieces adds nothing to the region, but the Transform effects around
+/// it are placed about what it paints, for the region as for the fills, also where an operation gives the
+/// region its shapes.
+#[test]
+fn effects_around_an_own_fill_of_clipping_pieces_place_the_region_and_fills_alike() {
+    let add = || fx("pathfinder.add", json!({}));
+    let halved = || fx("distort.transform", json!({"scaleH": 50, "reference": 0}));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let piece = Node::path(NodeId(5), square, Appearance::basic(blue(), Paint::None, 0.0));
+    // The fill of this group reaches 10 pt past its piece.
+    let mut filled = Node::group(NodeId(4), vec![Arc::new(piece)]);
+    filled.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    filled.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+
+    let mut after = Node::group(NodeId(3), vec![Arc::new(filled.clone())]);
+    after.appearance.effects = vec![add(), halved()];
+    let mut added = Node::group(NodeId(6), vec![Arc::new(filled)]);
+    added.appearance.effects = vec![add()];
+    let mut around = Node::group(NodeId(3), vec![Arc::new(added)]);
+    around.appearance.effects = vec![halved()];
+    // The Transform is about the left edge of the fill, at -10.
+    for (name, effected) in [("after the operation", after), ("around the group of the operation", around)] {
+        check_region_and_fill(&effected, name, Rect::new(-5.0, 0.0, 45.0, 100.0), Rect::new(-10.0, -10.0, 50.0, 110.0));
+    }
+}
+
+/// A Transform after a Pathfinder effect places the region and the painted fills of a group of clipping
+/// pieces about what the operation makes of all the pieces, also in a nested group and in the operation of
+/// the group around it.
+#[test]
+fn effects_after_an_operation_on_clipping_pieces_place_the_region_and_fills_alike() {
+    // Each piece has one row, so the fills hold the blue pieces alone.
+    let piece = |id: u64, x0: f64, x1: f64, fill: bool| {
+        let mut look = Appearance::basic(blue(), green(), 4.0);
+        look.items.retain(|i| i.is_fill() == fill);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0)), look))
+    };
+    let across = |x0: f64, x1: f64| Rect::new(x0, 0.0, x1, 100.0);
+    let halved = || fx("distort.transform", json!({"scaleH": 50, "reference": 0}));
+    let copied = || fx("distort.transform", json!({"scaleH": 50, "reference": 0, "moveH": 100, "copies": 1}));
+    let moved = || fx("distort.transform", json!({"reference": 0, "moveH": 100, "copies": 1}));
+    let shadow = || fx("stylize.dropShadow", json!({}));
+    // All the pieces unite to 0..100 across and share 40..60, so the effects are about 0 and about 40. An
+    // operation runs first wherever it is listed, also after a Transform whose copies carry a shadow.
+    for (operation, before, after, region, fill) in [
+        ("pathfinder.add", vec![], halved(), across(0.0, 50.0), across(10.0, 40.0)),
+        ("pathfinder.intersect", vec![], halved(), across(40.0, 50.0), across(30.0, 50.0)),
+        ("pathfinder.intersect", vec![], copied(), across(40.0, 150.0), across(20.0, 150.0)),
+        ("pathfinder.intersect", vec![shadow(), moved()], halved(), across(40.0, 100.0), across(30.0, 100.0)),
+    ] {
+        let pieces = if operation == "pathfinder.add" {
+            vec![piece(4, 20.0, 60.0, true), piece(5, 40.0, 80.0, true), piece(6, 0.0, 100.0, false)]
+        } else {
+            vec![piece(4, 0.0, 60.0, true), piece(5, 20.0, 80.0, true), piece(6, 40.0, 100.0, false)]
+        };
+        let mut combined = Node::group(NodeId(3), pieces);
+        combined.appearance.effects = before;
+        combined.appearance.effects.extend([fx(operation, json!({})), after]);
+        check_region_and_fill(&combined, operation, region, fill);
     }
 }
 
@@ -3777,6 +4169,233 @@ fn reshaped_and_mask_art_keeps_the_crop_marks_of_an_unpainted_type_frame() {
     for (what, marked, plain, frames) in cases {
         assert_eq!((marked_frames(&marked), marked_frames(&plain)), (frames, 0), "{what}");
         assert!(!unmarked_paths(&marked).is_empty(), "{what}: the letters are drawn");
+    }
+}
+
+/// Reshaped live objects draw Crop Marks on unpainted type frames on the canvas and in print.
+/// A repeat makes copies of the type without IDs. In a filled group those copies carry their marks too,
+/// and the group leaves their frames unpainted.
+#[test]
+fn print_draws_the_crop_marks_of_unpainted_type_frames_in_reshaped_live_objects() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+
+    fn check_case(what: &str, inside: Option<&Appearance>, around: Option<&Appearance>, frames: usize, make_kind: impl Fn(Node) -> NodeKind) {
+        let group = |id: u64, look: &Appearance, member: Node| {
+            let mut group = Node::group(NodeId(id), vec![Arc::new(member)]);
+            group.appearance = look.clone().into();
+            group
+        };
+        let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+        let mut letters = vec![];
+        for marked in [true, false] {
+            let what = format!("{what}, marked: {marked}");
+            let mut member = area_type(marked);
+            if let Some(look) = inside {
+                member = group(9, look, member);
+            }
+            let mut live = Node::new(NodeId(8), make_kind(member));
+            live.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+            let source = around.map_or(live.clone(), |look| group(11, look, live));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+
+            let mut canvas = source.clone();
+            crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+            let symbols = doc.symbol_boxes().quick();
+            let transfer = crate::InstanceEffectTransfer::new(&symbols);
+            // Return the print art and the number of objects it uses.
+            let print = |allowed: usize, drawn: bool| {
+                let left = std::cell::Cell::new(allowed);
+                let reserve = |nodes: usize| {
+                    let rest = left.get().checked_sub(nodes);
+                    left.set(rest.unwrap_or(left.get()));
+                    rest.is_some()
+                };
+                let outline = |n: &Node, _: usize, _: usize, _: bool| if drawn { crate::outline_text(n) } else { None };
+                let mut art = source.clone();
+                let kept = transfer.transfer_instance(&instance, &mut art, &reserve, &outline, &std::collections::HashSet::new());
+                (kept.map(|_| art), allowed - left.get())
+            };
+            let (printed, charged) = print(10_000, true);
+            let printed = printed.unwrap_or_else(|| panic!("{what}: print takes the art"));
+            let want = if marked { frames } else { 0 };
+            assert_eq!((marked_frames(&canvas), marked_frames(&printed)), (want, want), "{what}");
+            // Evaluate any enclosing group before comparing paths.
+            let paths = |art: &Node| unmarked_paths(crate::evaluate_container(Some(&doc), art).as_ref().unwrap_or(art));
+            let (drawn, on_canvas) = (paths(&printed), paths(&canvas));
+            assert!(!drawn.is_empty(), "{what}: the letters are drawn");
+            assert_eq!(drawn.len(), on_canvas.len(), "{what}: {drawn:?}, want {on_canvas:?}");
+            for (path, want) in drawn.iter().zip(&on_canvas) {
+                assert!(near_rect(*path, *want), "{what}: {path:?}, want {want:?}");
+            }
+            letters.push(drawn);
+            assert!(print(charged, true).0.is_some(), "{what}: the art fits what it is charged");
+            assert!(print(charged - 1, true).0.is_none(), "{what}: one object too few refuses the art");
+            let deep = print(10_000, false).0.unwrap_or_else(|| panic!("{what}: print takes the art without the type"));
+            assert_eq!(marked_frames(&deep), 0, "{what}: type past the drawing depth has no marks");
+        }
+        assert_eq!(letters[0].len(), letters[1].len(), "{what}: the marks add no shape");
+        for (with, without) in letters[0].iter().zip(&letters[1]) {
+            assert!(near_rect(*with, *without), "{what}: {with:?}, want {without:?}");
+        }
+    }
+
+    let repeat = |member: Node| {
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(member)], 0.0, 0.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a Repeat grid") };
+        (*rows, *cols) = (1, 1);
+        NodeKind::Repeat(repeat)
+    };
+    let blend = |member: Node| NodeKind::Blend { children: vec![Arc::new(member)], spec: Default::default() };
+    let filled = || Appearance::basic(blue(), Paint::None, 0.0);
+    let pathfinder = || Appearance { effects: vec![fx("pathfinder.add", json!({}))], ..Default::default() };
+    let cases = [
+        ("the type", None, None, (1, 1)),
+        ("a filled group", Some(filled()), None, (1, 1)),
+        ("a Pathfinder group", Some(pathfinder()), None, (0, 0)),
+        ("in a filled group", None, Some(filled()), (1, 1)),
+        ("in a Pathfinder group", None, Some(pathfinder()), (0, 0)),
+    ];
+    for (what, inside, around, (repeat_frames, blend_frames)) in cases {
+        check_case(&format!("Repeat, {what}"), inside.as_ref(), around.as_ref(), repeat_frames, repeat);
+        check_case(&format!("Blend, {what}"), inside.as_ref(), around.as_ref(), blend_frames, blend);
+    }
+    // The steps have no ids, and keep the marks of the type that they draw.
+    let steps = |member: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        NodeKind::Blend { children: vec![Arc::new(member.clone()), Arc::new(member)], spec: Box::new(spec) }
+    };
+    for (what, around) in [("the type", None), ("in a filled group", Some(filled()))] {
+        check_case(&format!("Blend with steps, {what}"), None, around.as_ref(), 5, steps);
+    }
+}
+
+/// Extrusion leaves out the marked type frame before the inner blend scales the letters.
+#[test]
+fn an_extruded_blend_leaves_crop_marks_out_of_its_scaled_members() {
+    use vectorcraft_doc::Symbol;
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    let blend = |id, member, effect| {
+        let mut node = Node::new(NodeId(id), NodeKind::Blend { children: vec![Arc::new(member)], spec: Default::default() });
+        node.appearance.effects.push(effect);
+        node
+    };
+    let [with_marks, without_marks] = [true, false].map(|marked| {
+        let inner = blend(8, area_type(marked), fx("distort.transform", json!({"scaleH": 200})));
+        let source = blend(9, inner, fx("threeD.extrude", json!({"depth": 60, "position": "isometricTop"})));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(source.clone()), dynamic: false });
+
+        let mut canvas = source.clone();
+        crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+
+        let mut printed = source;
+        let symbols = doc.symbol_boxes().quick();
+        let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+        crate::InstanceEffectTransfer::new(&symbols)
+            .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+            .expect("print takes the art");
+
+        [("canvas", canvas), ("print", printed)].map(|(what, art)| {
+            assert_eq!(marked_frames(&art), 0, "{what}, marked: {marked}");
+            let paths = unmarked_paths(&art);
+            assert!(!paths.is_empty(), "{what}, marked: {marked}: the letters have outlines");
+            paths
+        })
+    });
+    for ((what, with), without) in ["canvas", "print"].into_iter().zip(with_marks).zip(without_marks) {
+        assert_eq!(with.len(), without.len(), "{what}: the marks add no shape");
+        for (with, without) in with.into_iter().zip(without) {
+            assert!(near_rect(with, without), "{what}: {with:?}, want {without:?}");
+        }
+    }
+}
+
+/// Clipping type in a transformed Blend draws the Crop Marks of its frame on the canvas and in print, and
+/// no fill paints the frame, whether the clip group or the group around it has the fill. Type without
+/// characters has no marks in a filled group, and its clip group's own fill paints nothing.
+#[test]
+fn a_blend_does_not_fill_the_crop_mark_frame_of_clipping_type() {
+    use vectorcraft_doc::Symbol;
+
+    /// `n` with the fills of the groups in it as art.
+    fn painted(doc: &Document, n: &Node) -> Node {
+        let mut art = crate::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
+        for c in art.children_mut().into_iter().flatten() {
+            *c = Arc::new(painted(doc, c));
+        }
+        art
+    }
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    // Has the group around the clip group a fill, has the clip group one, has the type no characters,
+    // and how many marked frames are drawn.
+    let cases = [
+        (false, false, false, 1),
+        (false, true, false, 1),
+        (true, false, false, 1),
+        (true, true, false, 1),
+        (false, true, true, 1),
+        (true, false, true, 0),
+        (true, true, true, 0),
+    ];
+    for (around, own, empty, frames) in cases {
+        let what = format!("filled group: {around}, filled clip group: {own}, no characters: {empty}");
+        let [with_marks, without_marks] = [true, false].map(|marked| {
+            let mut text = area_type(marked);
+            if empty {
+                let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+                t.runs.clear();
+            }
+            let mut clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+            assert_eq!(crate::clip::clip_paints(clip.clipping_path().unwrap()), !empty || marked);
+            if own {
+                clip.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+            }
+            let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(160.0, 60.0, 180.0, 80.0)), Appearance::basic(green(), Paint::None, 0.0));
+            let mut group = Node::group(NodeId(5), vec![Arc::new(clip), Arc::new(square)]);
+            if around {
+                group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+            }
+            let mut printed = Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(group)], spec: Default::default() });
+            printed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(printed.clone()), dynamic: false });
+
+            let mut canvas = printed.clone();
+            crate::add_instance_row_effects(Some(&doc), &instance, &mut canvas);
+
+            let symbols = doc.symbol_boxes().quick();
+            let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+            crate::InstanceEffectTransfer::new(&symbols)
+                .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+                .expect("print takes the art");
+            let want = if marked { frames } else { 0 };
+            [("canvas", canvas), ("print", printed)].map(|(place, art)| {
+                let art = painted(&doc, &art);
+                assert_eq!(marked_frames(&art), want, "{what}, {place}, marked: {marked}");
+                let mut paths = unmarked_paths(&art);
+                // The fill of a clip group can come before or after the path that clips.
+                paths.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+                paths
+            })
+        });
+        for ((place, with), without) in ["canvas", "print"].into_iter().zip(with_marks).zip(without_marks) {
+            assert!(!without.is_empty(), "{what}, {place}: the group draws paths");
+            assert_eq!(with.len(), without.len(), "{what}, {place}: {with:?}, want {without:?}");
+            for (with, without) in with.into_iter().zip(without) {
+                assert!(near_rect(with, without), "{what}, {place}: {with:?}, want {without:?}");
+            }
+        }
     }
 }
 

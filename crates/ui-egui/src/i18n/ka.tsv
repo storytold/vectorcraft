@@ -312,6 +312,7 @@ preflight-output	Screen	ეკრანი
 	Share	გაზიარება
 	Icon	ხატულა
 	no window	ფანჯარა არ არის
+@msg	no window	ფანჯარა არ არის
 	Recover	აღდგენა
 	Comment	კომენტარი
 	Later	მოგვიანებით
@@ -555,7 +556,7 @@ preflight-output	Screen	ეკრანი
 	Cancel Font Search	შრიფტის ძიების გაუქმება
 	Cancel Place	განთავსების გაუქმება
 	Compact Tools	კომპაქტური ხელსაწყოები
-	Cut…	ამოჭრა…
+	Cut…	ჭრა…
 	Decrease Arc Size	რკალის ზომის შემცირება
 	Edit Generated Art…	გენერირებული ნახატის რედაქტირება…
 	Full Screen	მთელ ეკრანზე
@@ -581,6 +582,7 @@ preflight-output	Screen	ეკრანი
 	Deleted	წაშლილი
 	W: {:.1}%\nH: {:.1}%	სიგ.: {:.1}%\nსიმ.: {:.1}%
 	The document was reverted. Reopen this dialog to continue.	დოკუმენტი წინა ვერსიაზე დაბრუნდა. გასაგრძელებლად ხელახლა გახსენით ეს დიალოგი.
+@msg	The document was reverted. Reopen this dialog to continue.	დოკუმენტი წინა ვერსიაზე დაბრუნდა. გასაგრძელებლად ხელახლა გახსენით ეს დიალოგი.
 	No window to show the dialog in.	დიალოგის საჩვენებლად ფანჯარა არ არის.
 	Reopen the color adjustment after reverting the drawing	ნახაზი წინა ვერსიაზე დაბრუნდა: ფერის კორექცია ხელახლა გახსენით
 	This adjustment can only apply to the document where it was opened.	ეს კორექცია მხოლოდ იმ დოკუმენტზე გამოიყენება, რომელშიც გაიხსნა.
@@ -660,7 +662,7 @@ preflight-output	Screen	ეკრანი
 	Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.	კლავიშზე მოკლედ დაჭერა მის ჩვეულებრივ მალსახმობს ასრულებს. დაყოვნებაზე დიდხანს დაჭერა ერთხელ ასრულებს მოქმედებას, რომელიც მინიჭებულია აქ: „რედაქტირება › კლავიატურის მალსახმობები“. ხანგრძლივი დაჭერის მინიჭებას უპირატესობა აქვს ხელსაწყოების დროებით გადართვასთან შედარებით.
 	Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.	ხელსაწყოს ასარჩევად მის მალსახმობს მოკლედ დააჭირეთ. თუ დაჭერილს დატოვებთ, ხელსაწყოს აშვებამდე გამოიყენებთ და შემდეგ წინა ხელსაწყოს დაუბრუნდებით. „რედაქტირება › კლავიატურის მალსახმობებში“ მინიჭებულ ხანგრძლივ დაჭერას უპირატესობა აქვს.
 	The first transparency grid color. Set both colors the same for a solid background.	გამჭვირვალობის ბადის პირველი ფერი. ერთფეროვანი ფონისთვის ორივე ფერი ერთნაირი დააყენეთ.
-	The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current.	გამოსახულებები, რომლებითაც ხელსაწყოებია ნაჩვენები: „კლასიკური“ — 0.24 ვერსიის ხელსაწყოების ხატულები, ან „მიმდინარე“.
+	The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current.	გამოსახულებები, რომლებითაც ხელსაწყოებია ნაჩვენები: „კლასიკური“ — 0.24 ვერსიის ხელსაწყოების ხატულებზე დაფუძნებული, ან „მიმდინარე“.
 	The second transparency grid color. Set both colors the same for a solid background.	გამჭვირვალობის ბადის მეორე ფერი. ერთფეროვანი ფონისთვის ორივე ფერი ერთნაირი დააყენეთ.
 	The size of each transparency grid square on screen.	გამჭვირვალობის ბადის თითოეული კვადრატის ზომა ეკრანზე.
 	Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask.	დაჯგუფების მოხსნა მომჭრელ ნიღბებს ხელუხლებლად ტოვებს. „ობიექტი › მომჭრელი ნიღაბი › მოხსნა“ ნიღაბს კვლავ ხსნის.
@@ -805,6 +807,7 @@ preflight-output	Screen	ეკრანი
 	Rename Button	ღილაკის სახელის შეცვლა
 	Start	დასაწყისი
 	The active document changed while the Color Picker was open	აქტიური დოკუმენტი შეიცვალა, სანამ ფერის ამრჩევი ღია იყო
+@msg	The active document changed while the Color Picker was open	აქტიური დოკუმენტი შეიცვალა, სანამ ფერის ამრჩევი ღია იყო
 	This artboard was removed.	ეს სამუშაო დაფა წაშლილია.
 	Artboard Options can only change the document where it was opened.	„სამუშაო დაფის პარამეტრები“ მხოლოდ იმ დოკუმენტს ცვლის, რომელშიც გაიხსნა.
 	Reference Point:	საბაზისო წერტილი:
@@ -856,7 +859,7 @@ preflight-output	Screen	ეკრანი
 	Return to the original drawing to apply the envelope	გარსის გამოსაყენებლად დაუბრუნდით საწყის ნახაზს
 	Type is written as glyph outlines, which need no fonts.	ტექსტი გლიფების კონტურებად იწერება, რომლებსაც შრიფტი არ სჭირდება.
 	Return to the original drawing to expand the artwork	ნახატის გასაშლელად დაუბრუნდით საწყის ნახაზს
-	Open Export As from the drawing you want to export	„ექსპორტირება როგორც“ იმ ნახაზიდან გახსენით, რომლის ექსპორტირებაც გსურთ
+	Open Export As from the drawing you want to export	„ექსპორტირება ფორმატში“ იმ ნახაზიდან გახსენით, რომლის ექსპორტირებაც გსურთ
 	Return to the original drawing to export it	ექსპორტირებისთვის დაუბრუნდით საწყის ნახაზს
 	Return to the original drawing to continue	გასაგრძელებლად დაუბრუნდით საწყის ნახაზს
 	No plug-in failed to load	ჩაუტვირთავი პლაგინი არ არის
@@ -1642,7 +1645,7 @@ preflight-output	Screen	ეკრანი
 @msg	`{n}` can't be moved	`{n}`: გადატანა შეუძლებელია
 @msg	`{n}` is not a colour swatch	`{n}` ფერის ნიმუში არ არის
 @msg	`{n}` isn't a solid colour	`{n}` ერთგვაროვანი ფერი არ არის
-@msg	`{n}`: colour groups hold solid colours only	`{n}`: ფერთა ჯგუფები მხოლოდ მყარ ფერებს შეიცავს
+@msg	`{n}`: colour groups hold solid colours only	`{n}`: ფერთა ჯგუფები მხოლოდ ერთგვაროვან ფერებს შეიცავს
 @msg	`{other}` doesn't trace an image	`{other}` გამოსახულების ვექტორიზაციას არ ახდენს
 @msg	`{s}`: the step's references copy in more than {_1} MB of values	`{s}`: ნაბიჯის მიმართვებს {_1} MB-ზე მეტი მნიშვნელობა შემოაქვს
 @msg	`{tag}` is not an axis tag: a tag is four characters, such as "wght"	`{tag}` ღერძის ტეგი არ არის: ტეგი ოთხი სიმბოლოსგან შედგება, მაგალითად "wght"
@@ -2646,7 +2649,7 @@ preflight-output	Screen	ეკრანი
 @msg	sort `{x}`: name, kind or status	sort `{x}`: name, kind ან status
 @msg	source paths are too large for Shaper	საწყისი ტრაექტორიები ფორმირებისთვის ზედმეტად დიდია
 @msg	source text transform is collapsed or unrepresentable	საწყისი ტექსტის გარდაქმნა გადაგვარებულია ან ვერ გამოისახება
-@msg	spot, mode and group apply to solid colours only	spot, mode და group ეხება მხოლოდ მყარ ფერებს
+@msg	spot, mode and group apply to solid colours only	spot, mode და group ეხება მხოლოდ ერთგვაროვან ფერებს
 @msg	status `{s}`: linked, embedded, missing or modified	status `{s}`: linked, embedded, missing ან modified
 @msg	steps must be 1..1000	steps უნდა იყოს 1..1000
 @msg	steps must be 1..{MAX_STEPS}	steps უნდა იყოს 1..{MAX_STEPS}
@@ -5323,7 +5326,7 @@ digits	Malayalam	მალაიალამური
 	No matches.	დამთხვევა არ არის.
 	Other Libraries	სხვა ბიბლიოთეკები
 	Previous Library	წინა ბიბლიოთეკა
-	Swatch exchange files keep solid colors only.	ფერის ნიმუშების გაცვლის ფაილები მხოლოდ მყარ ფერებს ინახავს.
+	Swatch exchange files keep solid colors only.	ფერის ნიმუშების გაცვლის ფაილები მხოლოდ ერთგვაროვან ფერებს ინახავს.
 	This library is empty.	ეს ბიბლიოთეკა ცარიელია.
 	Color Space	ფერთა სივრცე
 	Created	შექმნილია
@@ -5870,7 +5873,7 @@ digits	Malayalam	მალაიალამური
 	Expand Gradient To	გრადიენტის გაშლა:
 	Gradient Mesh	გრადიენტული ბადე
 	Specify:	მითითება:
-	Export As	ექსპორტირება როგორც
+	Export As	ექსპორტირება ფორმატში
 	One file per artboard: <name>-<artboard>.{ext}	ერთი ფაილი თითო სამუშაო დაფაზე: <name>-<artboard>.{ext}
 	One page per artboard.	ერთი გვერდი თითო სამუშაო დაფაზე.
 	The bounds of the visible art.	ხილული ნახატის საზღვრები.
@@ -6450,7 +6453,7 @@ antiAlias	Sharp	მკვეთრი
 	Save Graphic Style Library	გრაფიკული სტილების ბიბლიოთეკის შენახვა
 	Selected Styles Only	მხოლოდ მონიშნული სტილები
 	A File…	ფაილი…
-	GPL palettes keep solid colours only, as RGB.	GPL პალიტრები მხოლოდ მყარ ფერებს ინახავს, RGB-ად.
+	GPL palettes keep solid colours only, as RGB.	GPL პალიტრები მხოლოდ ერთგვაროვან ფერებს ინახავს, RGB-ად.
 	Save Swatch Library	ფერის ნიმუშების ბიბლიოთეკის შენახვა
 	Save To:	შენახვა:
 	Saved to User Defined: {}	შენახულია მომხმარებლის ბიბლიოთეკებში: {}

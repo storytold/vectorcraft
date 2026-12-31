@@ -549,7 +549,7 @@ impl<'a> Recolor<'a> {
             d.images.entry(k).or_insert(b);
         }
         for mut def in self.new_patterns {
-            def.art = d.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
+            def.art = d.reid_stored_parts(&def.art).into_iter().map(Arc::new).collect();
             super::patterncmds::add_pattern(d, def);
         }
         Ok(self.changed)
@@ -1464,8 +1464,8 @@ pub struct Backdrop {
     written: [u8; 3],
     /// The paper under sampled art; a given background instead uses each cell’s background.
     paper: Option<Planes>,
-    /// The color and amount a fill stains the picked object of a dynamic symbol instance with.
-    stain: Option<(Color, f32)>,
+    /// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with.
+    stain: Option<(Paint, f32)>,
     /// The live color adjustments the measured color is drawn through, one per level, innermost
     /// first.
     adjust: Vec<effects::ColorMap>,
@@ -1637,12 +1637,13 @@ impl Backdrop {
     /// [`Backdrop::drawn_color`] for `c` linked to swatch `link` at a tint, as the paint holds it:
     /// each level's adjustments recolor it with its link ([`effects::ColorMap::apply_link`]).
     fn drawn_linked(&self, c: &Color, link: Option<&(String, f32)>) -> Color {
-        let mut c = match self.stain {
-            Some((stain, amount)) => c.lerp(&stain, amount),
-            None => *c,
-        };
-        let link = link.filter(|_| self.stain.is_none());
-        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t));
+        let (mut c, (mut name, mut tint)) = (*c, link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t)));
+        if let Some((stain, amount)) = &self.stain {
+            let paint = Paint::Solid { color: c, swatch: name.clone(), tint };
+            if let Paint::Solid { color, swatch, tint: shown } = vectorcraft_doc::symbol_overrides::stained_paint(&paint, stain, *amount) {
+                (c, name, tint) = (color, swatch, shown);
+            }
+        }
         for map in &self.adjust {
             map.apply_link(&mut c, &mut name, &mut tint, &|n| self.spots.get(n).copied());
         }
@@ -2261,7 +2262,10 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         // objects and those inside hidden groups draw nothing. The first shown object gives the
         // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
+        // How each source draws its color, with the opacity of its stop or point, and the first of them without it: the
+        // answer applies the opacity of the color it measures.
         let mut drawn = vec![];
+        let mut first = None;
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
@@ -2292,6 +2296,11 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                 if measured.is_none() {
                     measured = colors.iter().flatten().next().cloned();
                 }
+                let picked = picked_opacities(n, &points);
+                if first.is_none() {
+                    first = Some(picked.first().map_or_else(|| d.clone(), |o| at(&d, *o)));
+                }
+                let opacities: Vec<f32> = if picked.is_empty() { colors.iter().flatten().map(|(_, opacity)| *opacity).collect() } else { picked };
                 adjusted.extend(colors.into_iter().map(|source| {
                     source.map(|((mut c, link), _)| {
                         let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
@@ -2301,16 +2310,15 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                         c
                     })
                 }));
-                let picked = picked_opacities(n, &points);
-                if picked.is_empty() {
+                if opacities.is_empty() {
                     drawn.push(d);
                 } else {
-                    drawn.extend(picked.into_iter().map(|o| at(&d, o)));
+                    drawn.extend(opacities.into_iter().map(|o| at(&d, o)));
                 }
             }
         }
-        drawing = match drawn.first() {
-            Some(first) => first.clone(),
+        drawing = match first {
+            Some(first) => first,
             // With nothing selected the proxy shows the paint of new art, which draws it.
             None if st.selection.objects.is_empty() => new_art_drawn(s, stroke)?,
             None => source()?.unwrap_or_default(),
@@ -2318,10 +2326,11 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         if adjusted.windows(2).any(|pair| pair[0] != pair[1]) {
             return Err("the selected objects' colors differ: give `color`".into());
         }
-        if !drawn.iter().all(|d| draws_alike(d, &drawing, given_opacity, below)) {
+        let alike = |given_opacity| drawn.first().is_none_or(|first| drawn.iter().all(|d| draws_alike(d, first, given_opacity, below)));
+        if !alike(given_opacity) {
             // With `opacity` given, the opacities are not compared and the background stands for the
             // art below.
-            if !given_opacity && drawn.iter().all(|d| draws_alike(d, &drawing, true, below)) {
+            if !given_opacity && alike(true) {
                 return Err("the selected objects' colors differ: give `opacity` or `color`".into());
             }
             return Err("the selected objects' colors differ: give `color`".into());
@@ -2537,11 +2546,11 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     Ok((sum / (px.len() as f64 * 255.0)) as f32)
 }
 
-/// The color and amount a fill stains the picked object of a dynamic symbol instance with
-/// (`symbol_overrides::instance_art` mixes the art's solid paints towards the instance's fill), when
+/// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with
+/// (`symbol_overrides::stained_paint` mixes the art's solid paints towards the instance's fill), when
 /// such an object is picked and its proxy shows a solid color. For a pick (`pick`), a proxy of None
 /// or a pattern counts too, as the pick puts a solid color in its place.
-fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
+fn stain_of(s: &Session, pick: bool) -> Option<(Paint, f32)> {
     let (fill, stroke) = s.proxy_paints();
     match if s.fill_active { fill } else { stroke } {
         Paint::Solid { .. } => {}
@@ -2551,7 +2560,9 @@ fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
     let st = s.active()?;
     let sp = st.selection.symbol_part.as_ref()?;
     st.selected_symbol_part()?;
-    vectorcraft_doc::symbol_overrides::stain(st.doc.node(sp.instance)?).map(|(c, amount)| (c, amount.clamp(0.0, 1.0)))
+    let instance = st.doc.node(sp.instance)?;
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(instance)?;
+    Some((instance.appearance.fill_paint(), amount.clamp(0.0, 1.0)))
 }
 
 /// The objects that draw the proxy's object `id` ([`Level`]), outermost first: its groups and
@@ -3237,6 +3248,7 @@ fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document
             doc.layers[i] = n;
         }
         for (i, n) in symbols {
+            // test-lint: allow lost-symbol-size an object that is excluded or at 0% opacity keeps its box
             doc.symbols[i].art = n;
         }
     }

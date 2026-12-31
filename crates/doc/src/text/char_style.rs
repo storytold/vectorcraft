@@ -79,6 +79,10 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// Character fill opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub fill_opacity: f32,
     /// The original character fill paint for a blend key on a separation plate.
     #[serde(skip)]
     pub fill_plate_source: Option<Box<Paint>>,
@@ -93,6 +97,10 @@ pub struct CharStyle {
     pub stroke_source_inks: crate::PaintSources,
     #[serde(default)]
     pub stroke: Paint,
+    /// Character stroke opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub stroke_opacity: f32,
     #[serde(default)]
     pub stroke_width: f64,
     #[serde(default)]
@@ -741,6 +749,10 @@ pub(super) fn yes() -> bool {
     true
 }
 
+fn opaque() -> f32 {
+    1.0
+}
+
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
@@ -768,7 +780,9 @@ impl Default for CharStyle {
             v_scale: 100.0,
             rotation: 0.0,
             fill: Paint::solid(Color::BLACK),
+            fill_opacity: 1.0,
             stroke: Paint::None,
+            stroke_opacity: 1.0,
             stroke_width: 0.0,
             underline: false,
             strikethrough: false,
@@ -816,6 +830,15 @@ impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
     }
+    /// Whether the fill or the stroke is a pattern or a placed gradient, which
+    /// [`Self::transform_placed_paints`] maps.
+    pub fn has_placed_paints(&self) -> bool {
+        [&self.fill, &self.stroke].into_iter().any(|paint| match paint {
+            Paint::Gradient(g) => g.geom.is_some() || g.freeform.is_some(),
+            Paint::Pattern { .. } => true,
+            Paint::None | Paint::Solid { .. } => false,
+        })
+    }
     /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
     /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
     /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
@@ -858,7 +881,8 @@ impl CharStyle {
     /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
-    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. A contour
+    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. The fill and
+    /// stroke opacity are kept from 0 to 1, and one that is not a number becomes 1. A contour
     /// gradient's distance past [`ContourGradient::MAX_DISTANCE`] becomes that distance.
     pub fn keep_dimensions_in_range(&mut self) {
         let default = Self::default();
@@ -884,6 +908,9 @@ impl CharStyle {
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
+        let opacity = |v: f32| if v.is_nan() { 1.0 } else { v.clamp(0.0, 1.0) };
+        self.fill_opacity = opacity(self.fill_opacity);
+        self.stroke_opacity = opacity(self.stroke_opacity);
         for paint in [&mut self.fill, &mut self.stroke] {
             if let Paint::Gradient(g) = paint
                 && let Some(contour) = &mut g.contour
@@ -911,6 +938,7 @@ impl CharStyle {
     /// and export.
     pub fn stroke_layer(&self) -> StrokeLayer {
         StrokeLayer {
+            opacity: self.stroke_opacity,
             source_inks: self.stroke_source_inks.clone(),
             overprint: self.overprint_stroke,
             cap: self.stroke_cap,
@@ -926,6 +954,7 @@ impl CharStyle {
     /// profiles, are dropped).
     pub fn set_stroke_layer(&mut self, st: &StrokeLayer) {
         self.stroke = st.paint.clone();
+        self.stroke_opacity = st.opacity;
         self.stroke_source_inks = st.source_inks.clone();
         self.stroke_width = st.width;
         self.stroke_cap = st.cap;
@@ -957,8 +986,13 @@ impl CharStyle {
         }
     }
     /// The character fill as a fill layer, overprinting as the characters do.
-    fn fill_layer(&self) -> FillLayer {
-        FillLayer { source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+    pub fn fill_layer(&self) -> FillLayer {
+        FillLayer {
+            opacity: self.fill_opacity,
+            source_inks: self.fill_source_inks.clone(),
+            overprint: self.overprint_fill,
+            ..FillLayer::new(self.fill.clone())
+        }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.
@@ -972,7 +1006,9 @@ impl CharStyle {
     /// The characters' paint as the basic fill and stroke rows (the stroke row even when it has
     /// no paint): the appearance the Eyedropper and graphic styles take from type.
     pub fn basic_appearance(&self) -> Appearance {
-        Appearance { items: vec![AppearanceItem::Fill(self.fill_layer()), AppearanceItem::Stroke(self.stroke_layer())], ..Default::default() }
+        let fill = FillLayer { plate_source: self.fill_plate_source.clone(), ..self.fill_layer() };
+        let stroke = StrokeLayer { plate_source: self.stroke_plate_source.clone(), ..self.stroke_layer() };
+        Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() }
     }
     /// Keeps the superscript or subscript proportions in range with [`CharPosition::in_range`] and
     /// keeps the small caps size to 1 to 200%, the range `document.setup` takes for `smallCapsSize`.

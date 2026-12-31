@@ -24,7 +24,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SymbolBoxes,
 };
 
-use super::{item_effects, makes_copies};
+use super::{ClipLimit, item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
 
 thread_local! {
@@ -152,14 +152,30 @@ pub fn clip_copies(clip: &Node) -> usize {
 }
 
 /// Clipping path `clip` as it draws when its holder is open ([`open_copied_clips`]): with its copies, and as
-/// the path of its region ([`clip_region`]) when it clips by overlap or is hidden. `None` when nothing
-/// paints it: `painted` tells whether the holder, or a group or layer around it, paints its shape, and a
-/// hidden path paints nothing itself.
+/// the path of its region ([`clip_region`]) when it clips by overlap or is hidden. A group in it that clips
+/// by overlap becomes such a path too. `None` when nothing paints it: `painted` tells whether the holder, or
+/// a group or layer around it, paints its shape, and a hidden path paints nothing itself.
 pub fn drawn_clip(painted: bool, clip: &Node) -> Option<Node> {
     if !painted && !(clip.visible && crate::clip_paints(clip)) {
         return None;
     }
-    Some(if clip.clips_by_overlap() || !clip.visible { clip_region(clip) } else { clip.clone() })
+    Some(if clip.visible { with_overlap_regions(clip) } else { clip_region(clip) })
+}
+
+/// Clipping path `clip` with each group that clips by overlap, `clip` itself or one in its groups, as the path
+/// of its region ([`clip_region`]). The members beside such a group stay as they are.
+fn with_overlap_regions(clip: &Node) -> Node {
+    if !clip.holds_clip_overlap() {
+        return clip.clone();
+    }
+    if clip.clips() || crate::reshape::is_overlap_group(clip) {
+        return clip_region(clip);
+    }
+    let mut open = clip.clone();
+    for member in open.children_mut().into_iter().flatten().filter(|c| c.visible && c.holds_clip_overlap()) {
+        *member = Arc::new(with_overlap_regions(member));
+    }
+    open
 }
 
 /// The region that clipping path `clip` clips to, as a path without paint that has the id of `clip`. It is
@@ -481,31 +497,32 @@ fn with_clips_dropped(d: &Document, layers: &[Arc<Node>], dropped: Dropped) -> D
     out
 }
 
-/// The resources that placed files use if their clipping paths exceed the copy limit.
+/// Counts copies in placed files' clipping paths and returns their resources if they exceed the limit.
 /// `masks`: whether an export that places no symbols writes opacity masks.
 /// `enter_layer` is called for each top-level layer before it is looked into.
-pub(super) fn file_clips_over_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> Option<FileClipResources> {
+pub(super) fn file_clip_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> (ClipLimit, Option<FileClipResources>) {
     let mut tiles = FileTiles::default();
     let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
     copies.counted = Counted::Files;
-    (copies.written(enter_layer) > super::made::limit()).then(|| FileClipResources {
+    let limit = ClipLimit::from_count(copies.written(enter_layer));
+    let resources = limit.passed.then(|| FileClipResources {
         symbols: copies.file_symbols.into_iter().map(str::to_owned).collect(),
         patterns: copies.patterns.into_iter().filter(|(_, own, _)| *own).map(|(name, ..)| name.to_owned()).collect(),
-    })
+    });
+    (limit, resources)
 }
 
-/// Whether the Repeats in the clipping paths of document `d`, without those in its placed files, make more
-/// instances than the limit on generated objects, those of a symbol counted wherever the export draws it. A
-/// writer makes them again for each clip group. `masks` and `enter_layer` are as in [`file_clips_over_limit`].
-pub(super) fn repeats_pass_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> bool {
+/// Counts Repeat instances in local clipping paths each time the export draws them.
+/// `masks` and `enter_layer` are as in [`file_clip_limit`].
+pub(super) fn repeat_clip_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> ClipLimit {
     // Counting lays out the Repeats around the clip groups, which most documents can do without.
     if !d.any_node(|n| n.clipping_path().is_some_and(|clip| holds(clip, &repeats))) {
-        return false;
+        return ClipLimit::default();
     }
     let mut tiles = FileTiles::default();
     let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
     copies.counted = Counted::Repeats;
-    copies.written(enter_layer) > super::made::limit()
+    ClipLimit::from_count(copies.written(enter_layer))
 }
 
 /// The names of the symbols and patterns that the art of placed files draws. The document can have others.

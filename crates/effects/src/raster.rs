@@ -8,6 +8,7 @@ use vectorcraft_doc::appearance::{MAX_RASTERIZE, effects_paint_without_input};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
@@ -276,6 +277,15 @@ impl Rasterize {
     /// document's raster effects resolution) when it takes the document's.
     pub fn cell(&self, line: f64) -> f64 {
         self.ppi.map_or(line, |ppi| 72.0 / ppi)
+    }
+
+    /// Whether [`Self::apply`] gives the raster pixels along the image's edges the share of them that it
+    /// covers when the art was drawn with hard edges. In a turned view, and where the image's pixels are
+    /// left as drawn, such a pixel is painted in full or not at all.
+    pub fn softens_edges(&self, space: &PixelSpace) -> bool {
+        let straight = matches!(space.to_doc.as_coeffs(), [_, b, c, _, _, _] if b == 0.0 && c == 0.0);
+        let wide = self.cell(space.line) / space.px;
+        straight && (self.white || wide > 1.0 || (wide == 1.0 && self.color_model == RasterColorModel::Bitmap))
     }
 
     /// These options at `ppi` when they take the document's resolution.
@@ -1268,9 +1278,8 @@ impl ImageRoom {
     /// The room for a list of effects that no other image is around.
     const WHOLE: Self = Self { draws: MAX_IMAGE_DRAWS, each: 1, images: 0 };
 
-    /// The room for the images that the own effects of `n` place, next to those around the symbol
-    /// instances and inline graphics whose art `n` is in ([`ImageMarks::symbol_images`]). All of it when
-    /// no such image is around `n`: the list `n` had before its images were placed was counted as a whole.
+    /// Room for `n`'s own images, including placements around the art that contains it.
+    /// Placements from `n`'s own list already count together.
     fn in_symbols(n: &Node) -> Self {
         match n.extras().image_marks.as_deref().filter(|marks| marks.symbol_images > 0) {
             Some(marks) => Self { draws: MAX_IMAGE_DRAWS, each: marks.draws.max(1), images: marks.symbol_images },
@@ -1432,11 +1441,24 @@ pub fn white_image_outline(effects: &[Effect], bounds: Option<Rect>, ppi: f64, s
 /// `outline`. Places that overlap cover, under the nonzero rule, all that any of them covers: each
 /// is the area of `outline` with its contours one way round ([`one_way_outline`]), so that they do
 /// not cancel out. The path holds the places that [`outline_in_places`] does.
-pub fn placed_outline((outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
-    let held = held_places(outline, maps);
-    match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
-        Some(area) => (in_places(&area, &held), FillRule::NonZero),
-        None => (in_places(outline, &held), *rule),
+pub fn placed_outline(outline: &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+    OutlinePlacements::default().place(outline, maps)
+}
+
+/// The placement budget shared by the parts of one outline.
+#[derive(Default)]
+pub struct OutlinePlacements {
+    spent: Option<Budget>,
+}
+
+impl OutlinePlacements {
+    /// Places this part's outlines within the remaining budget.
+    pub fn place(&mut self, (outline, rule): &(BezPath, FillRule), maps: &[Affine]) -> (BezPath, FillRule) {
+        let held = held_places(outline, maps, &mut self.spent);
+        match boxes_overlap(outline.bounding_box(), &held).then(|| one_way_outline(outline, *rule, held.len())).flatten() {
+            Some(area) => (in_places(&area, &held), FillRule::NonZero),
+            None => (in_places(outline, &held), *rule),
+        }
     }
 }
 
@@ -1459,21 +1481,20 @@ pub fn members_outline(group: &Node, outline: &dyn Fn(&Node) -> Option<(BezPath,
 /// that do not flatten it, until `outline` in all of them would pass the anchors or the lines that
 /// geometry effects may make of a path ([`Budget::EFFECTS`]). A place left out fails an evaluation
 /// that requires whole effects ([`crate::try_whole_effects`]).
-fn held_places(outline: &BezPath, maps: &[Affine]) -> Vec<Affine> {
+fn held_places(outline: &BezPath, maps: &[Affine], spent: &mut Option<Budget>) -> Vec<Affine> {
     let mut held = vec![];
-    let mut spent: Option<Budget> = None;
     for map in maps.iter().rev() {
         let det = map.determinant();
         if !det.is_finite() || det.abs() <= 1e-12 {
             continue;
         }
         let cost = Budget::of(&PathData::from_bezpath(&(*map * outline.clone())));
-        let total = spent.map_or(cost, |s| s.plus(cost));
+        let total = spent.map_or(cost, |used| used.plus(cost));
         if spent.is_some() && !Budget::EFFECTS.fits(total) {
             crate::note_incomplete_effect();
             break;
         }
-        spent = Some(total);
+        *spent = Some(total);
         held.push(*map);
     }
     held
@@ -1506,7 +1527,19 @@ pub fn nested_places(maps: &[Affine], inner: &[Affine]) -> Vec<Affine> {
 /// The contours of `outline` itself in the places that [`placed_outline`] holds, as one path: what a
 /// highlight draws and what bounds are measured on. Places that overlap can cancel out in it.
 pub fn outline_in_places(outline: &BezPath, maps: &[Affine]) -> BezPath {
-    in_places(outline, &held_places(outline, maps))
+    in_places(outline, &held_places(outline, maps, &mut None))
+}
+
+/// Placement parts spend from the same remaining budget.
+#[cfg(test)]
+#[test]
+fn placement_parts_share_the_outline_budget() {
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0));
+    let outline = (square.to_bezpath(), FillRule::NonZero);
+    let mut placements = OutlinePlacements { spent: Some(Budget::EFFECTS.minus(Budget::of(&square))) };
+    let maps = [Affine::IDENTITY];
+    assert_eq!(placements.place(&outline, &maps), outline);
+    assert!(placements.place(&outline, &maps).0.elements().is_empty());
 }
 
 /// The precision of the area [`one_way_outline`] resolves, in points: contours thinner than it are
@@ -1582,6 +1615,17 @@ pub fn staged(n: &Node, at: &[usize]) -> Node {
     marks.images = marks.images.saturating_add(usize::from(!at.is_empty()));
     let mut stage = n.clone();
     hide(&mut stage.appearance.effects, at);
+    if !at.is_empty()
+        && crate::reshape::images_as_whole(n)
+        && let Some(children) = n.children()
+    {
+        // Members already count any enclosing placements. Add this one.
+        stage.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: places, images: 1, ..Default::default() }));
+        let children = children.iter().map(|c| shared_art_in_images(c, &stage).map_or_else(|| Arc::clone(c), Arc::new)).collect();
+        if let Some(slot) = stage.children_mut() {
+            *slot = children;
+        }
+    }
     stage.extras_mut().image_marks = Some(Box::new(marks));
     stage
 }

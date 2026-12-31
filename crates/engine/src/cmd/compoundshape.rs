@@ -13,7 +13,9 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_in_paint_order, selected_roots};
-use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
+use super::intertwine::fit_freed_wraps;
+use super::pathops::{INCOMPLETE_EFFECT_WARNING, Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
+use super::textwrap_results::{append_warning, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -56,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a geometry effect could not be applied in full, a stroke outline was too complex to trim, or an area lost text wrap options because wrapping text around it would take too much work, warningDetails?: with an incomplete effect or lost options, the same warnings as separate strings}",
             has_compound_shape,
             expand
         ),
@@ -344,15 +346,23 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.expand", "select a compound shape"));
     }
-    let ids = s.edit(LABEL, |d, sel| {
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, bool)> {
+        let before = d.clone();
         let (mut items, mut made) = (vec![], vec![]);
+        let mut incomplete = false;
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             // In a clipping path, placed documents take part as their frames, by which it clips.
             let framed = if d.stored_in_clipping_path(*id) { shape.with_placed_frames(Some(&effects::clipping_text_outline)) } else { None };
-            let area = effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook))
-                .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+            // The area as the canvas shows it, also when an effect of a member is left incomplete.
+            let (area, partial) =
+                effects::noting_incomplete_effects_as_drawn(|| effects::compound_shape_area(Some(d), framed.as_ref().unwrap_or(&shape), Some(&hook)));
+            if partial {
+                effects::note_incomplete_effect();
+                incomplete = true;
+            }
+            let area = area.ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
             if area.is_empty() {
                 return Err(EngineError::Other(format!("{LABEL} produced an empty result")));
             }
@@ -361,13 +371,21 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
-            n.take_shared_text_wrap(&[&shape]);
+            note_dropped(n.take_shared_text_wrap(&[&shape]));
             made.push(n.id);
             items.push((*id, vec![n]));
         }
-        d.insert_beside(items, true)?;
+        // The box of a compound shape holds all its members, also what they cut away.
+        d.keep_envelope_sources(&shapes, |d| d.insert_beside(items, true))?;
+        fit_freed_wraps(&before, d, made.iter().copied())?;
         sel.set(made.iter().copied());
-        Ok(made)
-    })?;
-    Ok(ids_json(&ids))
+        Ok((made, incomplete))
+    };
+    let ((ids, incomplete), wrap_dropped) = with_dropped(|| s.edit(LABEL, expand))?;
+    let mut reply = ids_json(&ids);
+    if incomplete {
+        append_warning(&mut reply, INCOMPLETE_EFFECT_WARNING);
+    }
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }

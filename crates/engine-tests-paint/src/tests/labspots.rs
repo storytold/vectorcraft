@@ -141,6 +141,11 @@ fn swatches_added_from_a_library_show_a_lab_spot_as_the_document_does() {
             mix.name = "Ink Mix".into();
             let Paint::Gradient(g) = &mut mix.paint else { panic!("a gradient swatch") };
             (g.gradient.stops[0].color, g.gradient.stops[0].plates) = (mixed, Some([0.0, 0.0, 0.0, 0.5]));
+            let weave = d.patterns.iter_mut().find(|p| p.name == "Ink Weave").unwrap();
+            let mut art = vectorcraft_doc::Node::clone(&weave.art[0]);
+            art.id = vectorcraft_doc::NodeId(9_000);
+            art.appearance.set_fill(mix.paint.clone());
+            weave.art.push(std::sync::Arc::new(art));
             d.swatches.push(mix);
             Ok(())
         })
@@ -163,6 +168,8 @@ fn swatches_added_from_a_library_show_a_lab_spot_as_the_document_does() {
         assert_eq!(mix.gradient.stops[0].color, mixed, "Lab values {use_lab}: the ink with black keeps its color");
         let weave = d.pattern("Ink Weave").unwrap().art[0].appearance.fill_paint();
         assert_eq!(weave, linked(shown.tinted(0.4), 0.4), "Lab values {use_lab}: the pattern's art");
+        let Paint::Gradient(mix) = d.pattern("Ink Weave").unwrap().art[1].appearance.fill_paint() else { panic!("a gradient fill") };
+        assert_eq!(mix.gradient.stops[0].color, mixed, "Lab values {use_lab}: the ink with black in the pattern's art");
 
         let before = d.clone();
         let r = run(&mut s, "swatch.library.add", json!({"library": library, "names": NAMES}));

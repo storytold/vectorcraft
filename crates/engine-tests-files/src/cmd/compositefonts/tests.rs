@@ -323,6 +323,59 @@ fn font_inventory_checks_the_part_of_each_character() {
     assert_eq!(row["missingGlyphs"], 1, "{row}");
 }
 
+/// Type drawn partly in a missing font and partly in a font without the style named gets two warnings.
+/// Each command that sets such a font lists them one by one in `warningDetails` and joins them in
+/// `warning`. Print and exports that check fonts list them one by one in `warnings`.
+#[test]
+fn a_missing_font_and_a_missing_style_are_two_warnings() {
+    const FONT: &str = "CF Two Warnings";
+    let mut s = session();
+    let parts = json!({
+        "kanji": {"font": "Source Sans 3"},
+        "roman": {"font": "No Such Part Font"},
+        "numerals": {"font": "Source Sans 3", "style": "Black Wide"},
+    });
+    s.execute("type.compositeFonts.set", &json!({"fonts": [{"name": FONT, "parts": parts}]})).unwrap();
+    let is_pair = |list: &[&str]| matches!(list, [family, style] if family.contains("No Such Part Font") && style.contains("Black Wide"));
+    let listed = |reply: &Value, field: &str| -> Vec<String> {
+        reply[field].as_array().unwrap_or_else(|| panic!("{field}: {reply}")).iter().map(|w| w.as_str().unwrap().to_string()).collect()
+    };
+
+    let plain = |s: &mut Session| s.execute("text.create", &json!({"x": 10, "y": 50, "text": "A1", "size": 20})).unwrap()["id"].clone();
+    let ids = [plain(&mut s), plain(&mut s), plain(&mut s), plain(&mut s)];
+    let frame = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap()["id"].clone();
+    let attrs_frame = s.execute("shape.rectangle", &json!({"x": 100, "y": 220, "width": 200, "height": 100})).unwrap()["id"].clone();
+    for (command, params) in [
+        ("text.createInPath", json!({"path": frame, "text": "A1", "size": 20, "font": FONT})),
+        ("text.createInPath", json!({"path": attrs_frame, "text": "A1", "size": 20, "attrs": {"font_family": FONT}})),
+        ("text.create", json!({"x": 10, "y": 90, "text": "A1", "size": 20, "font": FONT})),
+        ("text.setStyle", json!({"ids": [ids[0]], "font": FONT})),
+        ("text.setRangeStyle", json!({"id": ids[1], "font": FONT})),
+        ("text.keepFont", json!({"id": ids[2], "font": FONT})),
+        ("type.insert", json!({"ids": [ids[3]], "text": "B2", "font": FONT})),
+    ] {
+        let reply = s.execute(command, &params).unwrap();
+        let details = listed(&reply, "warningDetails");
+        assert!(is_pair(&details.iter().map(String::as_str).collect::<Vec<_>>()), "{command}: {reply}");
+        assert_eq!(reply["warning"], details.join("; "), "{command}");
+    }
+    // The settings for new type are checked without characters, so one part's font counts.
+    let reply = s.execute("text.newTypeStyle", &json!({"font": "Source Sans 3", "style": "Black Wide"})).unwrap();
+    assert_eq!(listed(&reply, "warningDetails"), [reply["warning"].as_str().unwrap()], "{reply}");
+
+    let mut exports: Vec<(&str, Value)> =
+        ["pdf", "png", "psd", "eps"].into_iter().map(|format| ("document.export", json!({ "format": format }))).collect();
+    exports.push(("document.export", json!({"format": "svg", "outlineText": true})));
+    exports.push(("document.export", json!({"format": "svg", "outlineText": false, "embedFonts": true})));
+    exports.push(("file.print", json!({})));
+    for (command, params) in exports {
+        let reply = s.execute(command, &params).unwrap();
+        let warnings = listed(&reply, "warnings");
+        let fonts: Vec<_> = warnings.iter().map(String::as_str).filter(|w| w.contains("that aren't available")).collect();
+        assert!(is_pair(&fonts), "{command} {params}: {warnings:?}");
+    }
+}
+
 /// The Glyphs panel's alternates of a character in a composite font come from the font of the
 /// part its grapheme cluster falls in.
 #[test]

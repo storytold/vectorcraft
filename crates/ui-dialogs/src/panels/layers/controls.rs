@@ -86,6 +86,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         _ => false,
     };
     let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
+    let build_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_build_layers(doc, *id));
     let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
@@ -158,7 +159,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
             ],
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
-        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
+        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), build_ok),
         command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),
@@ -560,7 +561,8 @@ pub fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value)>) {
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
         FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
         FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
-        FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()).enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
+        FooterAction::new(icon("dc-clipping-mask"), tl!("Make/Release Clipping Mask").to_string())
+            .enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
     ];

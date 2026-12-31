@@ -6,22 +6,23 @@
 //! without copies, and the anchors it then holds are its own art, which has no limit. An object whose
 //! copies don't fit keeps that form.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{PathData, Rect};
 use vectorcraft_doc::color::{GradientKind, Paint};
 use vectorcraft_doc::live::{
     gradient_lines, is_drawn_live, own_anchors, paint_lines, path_gradient_boxes, replaces_instance, unpainted_lines, with_copy_room_of,
     without_copies,
 };
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind};
 
 use super::{
-    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE, NESTED_DROPPED, NESTED_NODES,
-    PLACED_NODES, REPEATER_LEFT, STEPS_BAKED, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
+    ART_LOST, BLEND_STEPS_LOST, DROPPED_NODES, Flag, FreshMasks, GROUP_EFFECTS_KEPT, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, KEYS_ALONE,
+    NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, STEPS_BAKED, blend_steps_left_out, item_effects, needs_bake, needs_own_bake,
 };
 use crate::adjust::{adjust_noting_images, forget_shared_copies};
 use crate::group::{draws, has_plain_group_paint, member_shapes};
@@ -77,11 +78,68 @@ struct Counting {
     left_out: bool,
     /// How many objects of each id were counted since the document was last baked again.
     seen: HashMap<NodeId, usize>,
+    /// The changes to `held` and `seen` in order, for [`Mark::put_back`].
+    changes: Vec<Change>,
+}
+
+/// What a change to the maps of a [`Counting`] replaced.
+enum Change {
+    /// An object of this id was counted.
+    Seen(NodeId),
+    /// The copies of this object held this before.
+    Held(Baked, Option<Held>),
+    /// [`Counting::seen`] was this before the document was baked again.
+    Again(HashMap<NodeId, usize>),
+}
+
+/// What the copies in [`with_copied_anchor_limit`] held at a moment, for a bake that runs a second time.
+pub(crate) struct Mark {
+    anchors: usize,
+    in_instances: usize,
+    refused: usize,
+    steps_refused: usize,
+    left_out: bool,
+    changes: usize,
+}
+
+impl Mark {
+    /// `None` outside [`with_copied_anchor_limit`].
+    pub(crate) fn now() -> Option<Self> {
+        counting(|c| Self {
+            anchors: c.anchors,
+            in_instances: c.in_instances,
+            refused: c.refused,
+            steps_refused: c.steps_refused,
+            left_out: c.left_out,
+            changes: c.changes.len(),
+        })
+    }
+
+    /// Take back what the copies baked since then hold, as if they were not baked.
+    pub(crate) fn put_back(&self) {
+        counting(|c| {
+            for change in c.changes.split_off(self.changes.min(c.changes.len())).into_iter().rev() {
+                match change {
+                    Change::Seen(id) => {
+                        if let Some(seen) = c.seen.get_mut(&id) {
+                            *seen = seen.saturating_sub(1);
+                        }
+                    }
+                    Change::Held(baked, Some(before)) => drop(c.held.insert(baked, before)),
+                    Change::Held(baked, None) => drop(c.held.remove(&baked)),
+                    Change::Again(before) => c.seen = before,
+                }
+            }
+            (c.anchors, c.in_instances) = (self.anchors, self.in_instances);
+            (c.refused, c.steps_refused, c.left_out) = (self.refused, self.steps_refused, self.left_out);
+        });
+    }
 }
 
 impl Counting {
     /// The next object of id `id`. An object without an id is another one each time.
     fn next(&mut self, id: NodeId) -> Baked {
+        self.changes.push(Change::Seen(id));
         let seen = self.seen.entry(id).or_default();
         *seen += 1;
         (id, *seen)
@@ -107,7 +165,9 @@ impl Counting {
             self.left_out = true;
             return;
         };
-        let before = self.held.get(&baked).copied().unwrap_or_default();
+        let held = self.held.get(&baked).copied();
+        self.changes.push(Change::Held(baked, held));
+        let before = held.unwrap_or_default();
         let most = if now.anchors > before.anchors { now } else { before };
         self.held.insert(baked, most);
         self.anchors = (self.anchors - before.anchors).saturating_add(most.anchors);
@@ -146,8 +206,17 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
             COUNTING.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    let counting =
-        Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, steps_refused: 0, left_out: false, seen: HashMap::new() };
+    let counting = Counting {
+        limit,
+        held: HashMap::new(),
+        anchors: 0,
+        in_instances: 0,
+        refused: 0,
+        steps_refused: 0,
+        left_out: false,
+        seen: HashMap::new(),
+        changes: vec![],
+    };
     let _outer = Outer(COUNTING.with(|c| c.borrow_mut().replace(counting)));
     let out = bake();
     let copies = COUNTING.with(|c| {
@@ -170,6 +239,7 @@ fn counting<T>(f: impl FnOnce(&mut Counting) -> T) -> Option<T> {
 /// in one bake, and those left out before are tried again.
 pub fn bake_copies_again() {
     counting(|c| {
+        c.changes.push(Change::Again(c.seen.clone()));
         c.seen.retain(|id, _| *id == NodeId(0));
         (c.refused, c.steps_refused) = (0, 0);
     });
@@ -208,6 +278,8 @@ pub(crate) struct Spent {
     repeaters: Option<usize>,
     hidden_repeaters: usize,
     effects_lost: u64,
+    /// [`super::group_effects_kept`].
+    effects_kept: u64,
     art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
@@ -225,6 +297,7 @@ impl Spent {
             repeaters: REPEATER_LEFT.get(),
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
+            effects_kept: GROUP_EFFECTS_KEPT.get(),
             art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
@@ -248,6 +321,7 @@ impl Spent {
         REPEATER_LEFT.set(self.repeaters);
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
+        GROUP_EFFECTS_KEPT.set(self.effects_kept);
         ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);
@@ -280,6 +354,21 @@ fn without_replaced(n: &Node, instances: &HashSet<NodeId>) -> Option<Node> {
         }
     }
     out
+}
+
+/// The lines of the gradient of `row`, a fill or stroke of a group whose bounds `bounds` gives, on each
+/// shape it paints. A gradient without a place of its own that has no length across those bounds, such as
+/// a horizontal one over a vertical line, is written as a color and has none.
+fn shape_lines(row: &AppearanceItem, bounds: impl FnOnce() -> Option<Rect>) -> usize {
+    let lines = gradient_lines(row.paint(), None);
+    if lines == 0 || !matches!(row.paint(), Paint::Gradient(g) if g.geom.is_none()) {
+        return lines;
+    }
+    let fit = bounds().map(|bounds| match row {
+        AppearanceItem::Fill(_) => bounds,
+        AppearanceItem::Stroke(s) => s.paint_bounds(bounds),
+    });
+    if fit.is_some_and(|fit| gradient_lines(row.paint(), Some((fit, fit))) == 0) { 0 } else { lines }
 }
 
 /// The anchors that `n`, art of `doc`, holds after a writer evaluates the live objects left in it,
@@ -347,19 +436,20 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
         if *total <= most && group_paint {
             // Each shape is painted by a path with a gradient of its own, one that repeats with the runs
             // that cross the shape.
+            let bounds = LazyCell::new(|| without_copies(|| clip_bounds(Some(doc), art)));
             let mut geometry = None;
             for row in art.appearance.items.iter().filter(|i| draws(i)) {
                 let lines = if matches!(row.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Linear && g.gradient.is_spread()) {
-                    let (bounds, members) = geometry.get_or_insert_with(|| {
+                    let members = geometry.get_or_insert_with(|| {
                         let counted = without_replaced(art, instances);
-                        without_copies(|| (clip_bounds(Some(doc), art), member_shapes(Some(doc), counted.as_ref().unwrap_or(art))))
+                        without_copies(|| member_shapes(Some(doc), counted.as_ref().unwrap_or(art)))
                     });
                     members.iter().filter(|(path, _)| path.anchor_count() > 0).fold(0usize, |sum, (path, _)| {
                         let place = path_gradient_boxes(row, &path.to_bezpath(), *bounds);
                         sum.saturating_add(gradient_lines(row.paint(), Some(place)))
                     })
                 } else {
-                    gradient_lines(row.paint(), None).saturating_mul(shapes)
+                    shape_lines(row, || *bounds).saturating_mul(shapes)
                 };
                 *total = total.saturating_add(shape).saturating_add(lines);
                 if *total > most {
@@ -395,13 +485,13 @@ thread_local! {
 
 /// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
 /// images are then noted for the bake of that document around it.
-pub(super) struct ImageAdditions;
+pub(super) struct ImageAdditions(usize);
 
 impl ImageAdditions {
     pub(super) fn start(d: &Document) -> Self {
         let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
-        Self
+        Self(d.symbols.len())
     }
 
     /// The keys of the images noted so far, which the bake around does not get.
@@ -409,8 +499,9 @@ impl ImageAdditions {
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
     }
 
-    /// Takes the images noted so far out of `d`.
+    /// Removes the images and inline symbols the bake adds to `d`.
     pub(super) fn discard(self, d: &mut Document) {
+        super::graphics::discard_since(d, self.0);
         for key in self.take() {
             if let Some(blob) = d.images.remove(&key) {
                 forget_shared_copies(&blob.bytes);
@@ -451,10 +542,21 @@ pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> 
     })
 }
 
+/// Report an effect left incomplete in the art that is kept, when it is `incomplete`.
+fn note_incomplete(incomplete: bool) {
+    if incomplete {
+        crate::note_incomplete_effect();
+    }
+}
+
 /// What one bake of an object made, out of the document it was baked in.
 struct Form {
     baked: Option<Node>,
+    /// Did an effect stay incomplete in it?
+    incomplete: bool,
     images: BTreeMap<String, ImageBlob>,
+    /// The places of the inline symbols that it added, which stay in the document until it is dropped.
+    symbols: Range<usize>,
     next_id: u64,
     spent: Spent,
 }
@@ -462,17 +564,23 @@ struct Form {
 impl Form {
     /// Takes `baked` and the `images` that its bake added out of `d`, which then has the next id and
     /// what was spent from before that bake. A bake only takes ids of the document and adds recolored
-    /// images to it.
-    fn take_out(d: &mut Document, (baked, images): (Option<Node>, HashSet<String>), (first_id, spent): (u64, &Spent)) -> Self {
+    /// images and inline symbols to it, those symbols from place `first_symbol` on. `incomplete`: an effect
+    /// stayed incomplete in it ([`crate::trial_effects`]).
+    fn take_out(
+        d: &mut Document,
+        ((baked, images), incomplete): ((Option<Node>, HashSet<String>), bool),
+        (first_id, first_symbol, spent): (u64, usize, &Spent),
+    ) -> Self {
         let (next_id, after) = (d.peek_next_id(), Spent::since(spent));
         let images = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
         d.take_back_ids(first_id);
         spent.put_back();
-        Self { baked, images, next_id, spent: after }
+        Self { baked, incomplete, images, symbols: first_symbol..d.symbols.len(), next_id, spent: after }
     }
 
     /// Puts it back into `d`, as if no other form had been baked there.
     fn put_back(self, d: &mut Document) -> Option<Node> {
+        note_incomplete(self.incomplete);
         d.images.extend(self.images);
         d.raise_next_id(self.next_id);
         self.spent.put_back();
@@ -510,7 +618,8 @@ impl Form {
 
 /// `n` baked by `bake` in `d`, with its copies counted. When they don't fit with the baked steps of its
 /// blends, those blends keep their baked keys instead ([`KEYS_ALONE`]), so that the copies in the keys can
-/// fit. When they don't fit then either, it is baked without copies ([`with_copied_anchor_limit`]).
+/// fit. When they don't fit then either, it is baked without copies ([`with_copied_anchor_limit`]). An
+/// effect left incomplete in a form that is dropped is not reported ([`crate::try_whole_effects`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     if INSIDE.get() || COUNTING.with(|c| c.borrow().is_none()) || holds_members(n) {
         return bake(d);
@@ -519,6 +628,13 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     if !needs_bake(n) || !copies_art(n) {
         return bake(d);
     }
+    counted_apart(d, n, &bake)
+}
+
+/// [`counted`] for the outermost object whose copies count. Apart from it, as each level of a deep document
+/// keeps the frame of [`counted`], and at most one object around another keeps this one.
+#[inline(never)]
+fn counted_apart(d: &mut Document, n: &Node, bake: &dyn Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     let _inside = Inside::enter();
     let _masks = FreshMasks::enter();
     let Some((object, room, limit, keys_alone)) = counting(|c| {
@@ -528,21 +644,25 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
+    let first_symbol = d.symbols.len();
     let flags = (Flag::set(&STEPS_BAKED, false), Flag::set(&KEYS_ALONE, keys_alone));
-    let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
+    let (((baked, made), images), incomplete) = crate::trial_effects(|| noting_images(d, |d| with_copy_room_of(room, limit, || bake(d))));
     let steps_baked = STEPS_BAKED.get();
     drop(flags);
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
+        note_incomplete(incomplete);
         return baked;
     }
-    // Each form is baked in the document as it was.
-    let whole = Form::take_out(d, (baked, images), (first_id, &spent));
+    // Each form is baked in the document as it was, but for the inline symbols of the forms before it: they
+    // stay available while the art of the forms is counted. FreshMasks gives each form its own cache.
+    let whole = Form::take_out(d, ((baked, images), incomplete), (first_id, first_symbol, &spent));
+    let whole_symbols = whole.symbols.clone();
     let plain = {
         let _keys = Flag::set(&KEYS_ALONE, keys_alone);
         let _masks = FreshMasks::enter();
-        let baked = noting_images(d, |d| without_copies(|| bake(d)));
-        Form::take_out(d, baked, (first_id, &spent))
+        let baked = crate::trial_effects(|| noting_images(d, |d| without_copies(|| bake(d))));
+        Form::take_out(d, baked, (first_id, whole_symbols.end, &spent))
     };
     let mut copies = if made.cut { None } else { whole.copied_anchors(d, n, &plain, room) };
     let mut kept = whole;
@@ -550,8 +670,8 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     if give_way {
         let _keys = Flag::set(&KEYS_ALONE, true);
         let _masks = FreshMasks::enter();
-        let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
-        kept = Form::take_out(d, (baked, images), (first_id, &spent));
+        let (((baked, made), images), incomplete) = crate::trial_effects(|| noting_images(d, |d| with_copy_room_of(room, limit, || bake(d))));
+        kept = Form::take_out(d, ((baked, images), incomplete), (first_id, plain.symbols.end, &spent));
         copies = if made.cut { None } else { kept.copied_anchors(d, n, &plain, room) };
     }
     counting(|c| {
@@ -563,5 +683,16 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         }
         c.keep(object, copies);
     });
-    if copies.is_some() { kept.put_back(d) } else { plain.put_back(d) }
+    let (form, other) = if copies.is_some() { (kept, plain) } else { (plain, kept) };
+    // The inline symbols of the forms that are dropped go with them, the last ones first, so that the
+    // places of the others stay as they are.
+    let mut dropped = vec![other.symbols];
+    if give_way {
+        dropped.push(whole_symbols);
+    }
+    dropped.sort_by_key(|symbols| std::cmp::Reverse(symbols.start));
+    for symbols in dropped {
+        super::graphics::discard(d, symbols);
+    }
+    form.put_back(d)
 }

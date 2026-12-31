@@ -9,10 +9,10 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_three_d::{spend_boolean_work, spend_geometry_work};
 
 use super::{
-    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, fills_open_subpaths, geometry, has_no_points, reshapes,
-    shape_node, shaped_leaf, shows_shape, top_painting_fill,
+    ON_SHAPES_ONLY, OwnPaint, PATHFINDER_EFFECT_PRECISION, PATHFINDER_MAX_SEGMENTS, close_for_divide, discard_closed_fills, fills_open_subpaths,
+    geometry, has_no_points, reshapes, shape_node, shaped_leaf, shows_shape, top_painting_fill,
 };
-use crate::open_operands::{close_filled, close_outline, subpath_without_area};
+use crate::open_operands::{close_outline, subpath_without_area};
 use crate::reshape::SymbolNodes;
 
 /// How closely the paths that [`cut_to_clip`] gives follow the ones it cuts, in points: the finest
@@ -198,7 +198,7 @@ impl ClipRegion {
 /// Cut leaf `l` to what `region` shows of it, or leave it without points when that is nothing. The
 /// effects that its fills and strokes share reshape it first ([`shaped_leaf`]), and a gradient fitted to
 /// `l` stays where it is. A contour is cut as a line when it encloses no area, as a straight line does,
-/// or when it is open, [`OwnPaint::lines`] is set and no fill of `l` gives it an area ([`close_filled`]),
+/// or when it is open, [`OwnPaint::lines`] is set and no fill of `l` gives it an area ([`close_for_divide`]),
 /// and as the area it fills otherwise. When the
 /// region's outline can cross `l`, the segments of `l` and those of the outline within its bounds count
 /// in `nodes`, and for an area so do all the segments of the outline it is cut with
@@ -235,6 +235,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         return;
     }
     let mut shown = vec![];
+    let mut closed_by_operation = false;
     if near > 0 {
         let segments = segments_of(&path);
         if !nodes.charge_count((segments + near) as u64) {
@@ -242,7 +243,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
         }
         let filled = fills_open_subpaths(l);
         if paint.lines && filled {
-            close_filled(&mut path, rule);
+            closed_by_operation = close_for_divide(&mut path, rule);
             // The edges that close it count too.
             if !nodes.charge_count(segments_of(&path).saturating_sub(segments) as u64) {
                 return;
@@ -294,6 +295,7 @@ fn cut_to_clip(doc: Option<&Document>, l: &mut Node, region: &ClipRegion, nodes:
     if !shown.bounds().is_some_and(kept) {
         l.pin_gradients();
     }
+    discard_closed_fills(l, closed_by_operation);
     // Under another rule, a contour that goes over itself could fill an area. The areas do not overlap.
     l.kind = NodeKind::Path { path: shown, rule, live: None, clipping: false, guide: false };
 }

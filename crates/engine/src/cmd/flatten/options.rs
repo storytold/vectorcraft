@@ -3,13 +3,14 @@ use std::collections::HashSet;
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_flatten::{
     Applied, Plan, Targets, apply, apply_with_repeat_placement, can_hold_group_effects, flattened_clip_layers, group_clip_layers,
-    group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
+    group_flattened_layers, needs_selected_repeat_placement, open_knockout_groups, place_selected_repeat_sources, plan, plan_placed_sources,
+    remove_emptied_groups, see_through_clip_layers,
 };
 use vectorcraft_render::effects::stroke::trims_inner_lobes;
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
-use super::super::textwrap_results::{WRAPS_DROPPED, drop_costly_wraps, with_dropped};
+use super::super::textwrap_results::{WRAPS_DROPPED, fit_flattened_wraps, with_dropped};
 use super::super::variablecmds::settle_typing;
 use super::report::target_roots;
 use super::{Document, EngineError, FlattenOptions, Node, NodeKind, Result, Session, Value, bad, json, switch_or};
@@ -78,6 +79,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     let contours = rasterfx::contour_counts();
     let left_out = rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
+    let (roots, mut opened) = open_knockout_groups(&src, roots, &o)?;
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = |d: &Document, planned: &Plan| {
@@ -120,7 +122,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-            let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
+            let roots = place_selected_repeat_sources(d, roots, &mut opened, &o, &mut expansion)?;
             let mut planned = plan_placed_sources(d, &roots, &o, true)?.with_art_of_kept_layers(d, &o);
             warnings = planning_warnings(d, &planned);
             group_flattened_layers(d, &mut planned, &o)?;
@@ -139,11 +141,12 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
             }
             (ids, vector, rasterized, linked)
         };
+        remove_emptied_groups(d, &opened)?;
         rasterfx::refuse_without_inks(failed)?;
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
-        applied.wrap_dropped |= drop_costly_wraps(&before, d, &out.0, &applied.covered);
+        applied.wrap_dropped |= fit_flattened_wraps(&before, d, &out.0, &applied.covered)?;
         // Type that can't become outlines stays as it is.
         let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);
         Ok((out, changed))

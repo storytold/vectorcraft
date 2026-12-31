@@ -681,7 +681,7 @@ pub const MAX_TABS: usize = 1024;
 pub const MAX_TAB_POSITION: f64 = 100_000.0;
 /// Most tab stops a story's paragraphs take in all: a paragraph style's stops are copied into
 /// every paragraph that has them. The paragraphs past it take the default stops, with a warning.
-const MAX_STORY_TABS: usize = 1 << 20;
+pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out, or [`held_leader`] the
 /// end of a leader. The text matches the warning in `ai/legacy_text.rs`.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
@@ -744,6 +744,8 @@ struct Style {
     style_name: Option<String>,
     /// The font its record names, as the fonts the app has set it ([`DocFont::font`]).
     font: Option<Font>,
+    /// The record's name is longer than is read ([`DocFont::cut`]).
+    font_name_cut: bool,
     size: f64,
     /// `None`: auto.
     leading: Option<f64>,
@@ -918,14 +920,16 @@ type Font = (String, String, Option<String>, Option<String>);
 /// A font of a text document's font list, as its record (a `CoolTypeFont`) names it.
 #[derive(Debug, Default)]
 struct DocFont {
-    /// Key 0: the PostScript name.
+    /// Key 0: the full PostScript name for font and page-width lookups.
     name: String,
+    /// The record's name exceeds the limit for names copied into styles ([`super::ai::font_name`]).
+    cut: bool,
     /// Key 5, when the record keeps it: the font's version string (name ID 5), which tells installed
     /// copies of one font apart.
     version: Option<String>,
     /// The widths the file's page gives the font's characters, when it has them
-    /// ([`Texts::with_page_widths`]): without a version, they tell the copies apart. Every record
-    /// of the font shares them.
+    /// ([`Texts::with_page_widths`]). They tell copies apart and can pick the only matching face
+    /// of a given version when the search is complete. Every record of the font shares them.
     widths: Option<Arc<vectorcraft_pdf::FontWidths>>,
     /// [`Self::font`]'s answer, found once for every run that names the record, and shared by the
     /// records of the same name and version, which give the same answer.
@@ -933,10 +937,11 @@ struct DocFont {
 }
 
 impl DocFont {
-    /// The font type set in this record's font takes: the installed copy it names
-    /// ([`super::text::document_font_kept`]).
+    /// Resolves the installed font by its full name and limits the fallback name that styles copy.
     fn font(&self) -> &Font {
-        self.font.get_or_init(|| super::text::document_font_kept(&self.name, self.version.as_deref(), self.widths.as_deref()))
+        self.font.get_or_init(|| {
+            super::text::document_font_with_fallback(&self.name, self.version.as_deref(), self.widths.as_deref(), super::ai::font_name(&self.name))
+        })
     }
 }
 
@@ -1100,9 +1105,9 @@ impl Texts {
     }
 
     /// The text document with the widths `page` (the file's page, [`vectorcraft_pdf::PageWidths`])
-    /// gives the characters of its fonts, by each record's PostScript name: a record that keeps no
-    /// version is set in the installed copy of its font that sets them at those widths
-    /// ([`super::text::postscript_face`]).
+    /// gives the characters of its fonts, by each record's PostScript name. When a record gives a
+    /// version, the widths can select the only matching face of that version in a complete search.
+    /// Without a version, the first face matching the widths can be used ([`super::text::postscript_face`]).
     pub(super) fn with_page_widths(mut self, page: &vectorcraft_pdf::PageWidths) -> Texts {
         for f in &mut self.fonts {
             f.widths = page.widths(super::text::bare_name(&f.name)).cloned();
@@ -1113,7 +1118,14 @@ impl Texts {
     /// The named character sheets with the attributes ([`CHAR_STYLE_ATTRS`]) that each and the
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
-    pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+    pub(super) fn character_style_defs(
+        &self,
+        scale: f64,
+        own_scales: &HashMap<String, f64>,
+        unlinked: f64,
+        own_data: bool,
+        notes: &mut Vec<String>,
+    ) -> Vec<TextStyleDef> {
         let weights: Vec<_> = self.para_sheets.iter().map(|sheet| ParaWeight::of(&self.para_characters(Some(sheet)))).collect();
         let [turned_off, given] = [ParaWeight::TurnedOff, ParaWeight::Given].map(|weight| weights.contains(&Some(weight)));
         // Any paragraph style can be under a character style. Where some give a weight, a style that sets one itself
@@ -1131,7 +1143,7 @@ impl Texts {
                 let style = self.character_style(Some(sheet), MAX_SHEETS_BASED_ON, &[]);
                 let own_scale = scale * style_scale(name, NORMAL_CHAR_STYLE, own_scales, unlinked);
                 let normal = name == NORMAL_CHAR_STYLE;
-                let attrs = set_char_attrs(style, &set, own_scale, scale, normal, inherits_weight && !normal)?;
+                let attrs = set_char_attrs(style, &set, own_scale, scale, normal, inherits_weight && !normal, notes)?;
                 (!attrs.is_empty() || !normal).then(|| TextStyleDef::new(name, attrs))
             })
             .collect()
@@ -1192,7 +1204,14 @@ impl Texts {
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
-    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
+    pub(super) fn paragraph_style_defs(
+        &self,
+        scale: f64,
+        own_scales: &HashMap<String, f64>,
+        unlinked: f64,
+        own_data: bool,
+        notes: &mut Vec<String>,
+    ) -> Vec<TextStyleDef> {
         let normal = self.para(None);
         // A paragraph style is over the Normal one alone.
         let turned_off = ParaWeight::of(&self.para_characters(None)) == Some(ParaWeight::TurnedOff);
@@ -1224,7 +1243,7 @@ impl Texts {
                 if !characters.is_empty() {
                     let given = self.para_characters(Some(sheet));
                     let style = self.character_style(None, 0, &given);
-                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false, inherits_weight).unwrap_or_default();
+                    def.char_attrs = set_char_attrs(style, &characters, own_scale, scale, false, inherits_weight, notes).unwrap_or_default();
                 }
                 Some(def)
             })
@@ -1364,7 +1383,7 @@ impl Texts {
         }
         let doc = names::numbered(read(&bytes)?);
         // Records of one name and version share their answer.
-        let mut answers: HashMap<(String, Option<String>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
+        let mut answers: HashMap<(&str, Option<&str>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
         let fonts = doc
             .get("0")?
             .get("1")?
@@ -1374,12 +1393,14 @@ impl Texts {
             .map(|f| {
                 let record = f.get("0").and_then(|f| f.get("0"));
                 let text = |k: &str| record.and_then(|r| r.get(k)).and_then(Val::str);
-                let name = text("0").unwrap_or_default().to_string();
-                let version = text("5").and_then(record_version).map(str::to_string);
-                let font = answers.entry((name.clone(), version.clone())).or_default().clone();
-                DocFont { name, version, widths: None, font }
+                let name = text("0").unwrap_or_default();
+                let cut = super::ai::font_name(name).len() < name.len();
+                let version = text("5").and_then(record_version);
+                let font = answers.entry((name, version)).or_default().clone();
+                DocFont { name: name.to_string(), cut, version: version.map(str::to_string), widths: None, font }
             })
             .collect();
+        drop(answers);
         let main = doc.get("1")?;
         main.get("1")?;
         main.get("2")?;
@@ -1800,6 +1821,7 @@ impl Texts {
         Style {
             style_name,
             font: font.map(|f| f.font().clone()),
+            font_name_cut: font.is_some_and(|f| f.cut),
             size,
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
@@ -3371,6 +3393,11 @@ impl Story {
         self.tabs_left_out.get()
     }
 
+    /// Is a run set in a font whose name is cut short ([`DocFont::cut`])?
+    pub(super) fn font_names_cut(&self) -> bool {
+        self.runs.iter().any(|(_, s)| s.font_name_cut)
+    }
+
     /// Does a paragraph have a Kinsoku set VectorCraft doesn't have ([`Para::kinsoku_custom`])?
     pub(super) fn kinsoku_sets_left_out(&self) -> bool {
         self.paras.iter().any(|(_, p)| p.kinsoku_custom)
@@ -3810,6 +3837,7 @@ fn set_char_attrs(
     page: f64,
     normal: bool,
     inherits_weight: bool,
+    notes: &mut Vec<String>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     // The definition holds what the style and the ones it is based on set. A paint that only
     // the defaults give isn't in it, so it takes none of the file's room for paints.
@@ -3867,6 +3895,10 @@ fn set_char_attrs(
         && let Some(width) = values.get("stroke_width")
     {
         attrs.insert("stroke_width".into(), width.clone());
+    }
+    let note = super::ai::FONT_NAMES_CUT;
+    if style.font_name_cut && attrs.contains_key("font_family") && !notes.iter().any(|n| n == note) {
+        notes.push(note.into());
     }
     Some(attrs)
 }
@@ -4134,7 +4166,7 @@ mod tests {
             let runs = texts.stories[0].get("0").and_then(|s| s.get("5")).and_then(|p| p.get("0")).unwrap().list();
             let read: Vec<_> = runs.iter().map(|run| para_style(&texts.para(run.get("0").and_then(|r| r.get("0"))), 1.0).justify).collect();
             assert_eq!(read, paras, "{creator} {mark}");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own, &mut vec![]);
             let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
             assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
         }
@@ -4148,7 +4180,7 @@ mod tests {
         let options = |normal: &str, own: &str, own_data| {
             let sheets = [("Normal", format!("/5 << {normal} >>")), ("Body", format!("/5 << {own} >> /6 0"))];
             let texts = with_para_sheets("", &sheets.each_ref().map(|(name, rest)| (*name, rest.as_str())), "");
-            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data);
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, own_data, &mut vec![]);
             let body = defs.iter().find(|def| def.name == "Body").unwrap();
             body.attrs.get("justification").map(|j| serde_json::from_value::<JustificationOptions>(j.clone()).unwrap().single_word)
         };
@@ -4446,7 +4478,7 @@ mod tests {
         }
         let bare = with_para_sheets("", &[("Normal", "/5 << >>")], "/0 0");
         assert_eq!(settings(&bare, "/5 << >> /6 0"), (false, false, Composer::EveryLine));
-        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let styles = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let quote = styles.iter().find(|s| s.name == "Quote").unwrap();
         assert_eq!((&quote.attrs["roman_hanging"], &quote.attrs["composer"]), (&json!(true), &json!("everyLine")));
         assert!(!quote.attrs.contains_key("kurikaeshi_moji_shori"));
@@ -4556,7 +4588,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -4567,7 +4599,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -4615,7 +4647,7 @@ mod tests {
             ("Empty", "/5 << /2 3 /32 << >> >> /6 0"),
         ];
         let texts = with_para_sheets("/1 14 /38 4 /61 1", &sheets, "/32 << /38 0 >>");
-        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
         let red = json!(Paint::solid(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
         let given: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
         assert_eq!(
@@ -4636,17 +4668,17 @@ mod tests {
             assert_eq!(json!(def.attrs), json!({"left_indent": 6.0}), "{}", def.name);
         }
         // In VectorCraft's own data the weight is that of the styles under it.
-        let own_defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, true);
+        let own_defs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, true, &mut vec![]);
         assert_eq!((own_defs[3].name.as_str(), json!(own_defs[3].char_attrs)), ("Outlined", json!({"stroke": red})));
 
         let sheets = [("Normal", "/5 << /32 << /4 false /5 20 /38 0 >> >>")];
         let texts = with_para_sheets("/1 14 /4 true", &sheets, "/32 << /4 false /5 12 /38 0 >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(json!(defs[0].char_attrs), json!({"leading": 20.0}));
 
         let sheets = [("Normal", "/5 << /32 << /19 false /23 true >> >>")];
         let texts = with_para_sheets("/19 true", &sheets, "/32 << /19 false >>");
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(json!(defs[0].char_attrs), json!({"features": ["frac"]}));
         let normal = Val::Num(0.0);
         let runs = texts.char_runs(&[(4, None)], &[(4, Some(&normal))], 4);
@@ -4759,7 +4791,7 @@ mod tests {
                 mojikumi_sets: vec![],
                 scripts: Scripts::default(),
             };
-            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data)
+            texts.character_style_defs(2.0, &HashMap::new(), 1.0, own_data, &mut vec![])
         };
         let defs = |normal: &str, sheets: &[(&str, String)]| defs_in(false, normal, sheets);
         let d = DocSetup::default();
@@ -4874,7 +4906,7 @@ mod tests {
             let mut texts = with_para_sheets(weighed, &[("Normal", ""), ("Plain", plain.as_str())], "/32 << /38 0 >>");
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
         }
         // So does a paragraph style over a Normal paragraph style that does that. Both set the weight where only the
@@ -4894,8 +4926,8 @@ mod tests {
             texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
-            let paragraphs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let paragraphs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
             let what = format!("{defaults}, {normal}, {normal_paragraph}");
             assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{what}");
             assert_eq!(paragraphs.last().map(|def| json!(def.char_attrs)).as_ref(), Some(attrs), "{what}");
@@ -4914,7 +4946,7 @@ mod tests {
             texts.stories = vec![read(format!("/0 << /0 ({text}) /5 << /0 [ {paras} ] >> /6 << /0 [ {runs} ] >> >>").as_bytes()).unwrap()];
             texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
             texts.char_style_names.push(Some("Own".to_string()));
-            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{text}, {runs}");
         }
 
@@ -5463,7 +5495,7 @@ mod tests {
             ..patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), type_paint(tiny))]))
         };
         for (scale, has_fill) in [(1.0, true), (10.0, false)] {
-            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false);
+            let defs = texts.character_style_defs(scale, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1, "{scale}");
             assert_eq!(defs[0].attrs.get("size").and_then(serde_json::Value::as_f64), Some(8.0 * scale), "{scale}");
             assert_eq!(defs[0].attrs.contains_key("fill"), has_fill, "{scale}: {:?}", defs[0].attrs);
@@ -5607,6 +5639,7 @@ mod tests {
                 &HashMap::new(),
                 1.0,
                 false,
+                &mut vec![],
             );
             assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Title"]);
             (defs[0].attrs.get("fill").cloned(), defs[0].attrs.get("stroke").cloned())
@@ -5623,7 +5656,8 @@ mod tests {
         let title = format!("/0 (Title) /6 << /53 {} >>", black("Dots"));
         let char_sheets = vec![read(b"/0 (Normal)").unwrap(), read(title.as_bytes()).unwrap()];
         let char_style_names = style_names(&char_sheets, NORMAL_CHAR_STYLE);
-        let defs = Texts { char_sheets, char_style_names, paints, ..patterned_texts() }.character_style_defs(1.0, &HashMap::new(), 1.0, false);
+        let texts = Texts { char_sheets, char_style_names, paints, ..patterned_texts() };
+        let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
         assert_eq!(defs.len(), 1);
         assert!(!dots.left_out(), "nor of a pattern");
     }
@@ -5647,7 +5681,7 @@ mod tests {
             // Only the style asked about has a name, so only it is defined.
             let char_style_names = (0..sheets.len()).map(|i| (i == style).then(|| "Style".to_string())).collect();
             let texts = Texts { char_sheets, char_style_names, ..patterned_texts() }.with_paints(HashMap::from([("Ink".to_string(), paint)]));
-            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false);
+            let defs = texts.character_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
             assert_eq!(defs.len(), 1);
             let mut notes = vec![];
             texts.note_paints_left_out(&mut notes);
@@ -6811,6 +6845,7 @@ mod tests {
                 Style {
                     style_name: None,
                     font: None,
+                    font_name_cut: false,
                     size,
                     leading: None,
                     tracking: 0.0,
@@ -7558,6 +7593,34 @@ mod tests {
             assert_eq!(read_run("「かな」\r", key), read, "{key:?}");
         }
         assert_eq!(read_run("Kana\r", Some(1.0)), (false, None, false));
+    }
+
+    /// Font records resolve by their full names, while runs keep the fallback from the first 256 bytes.
+    #[test]
+    fn a_long_font_name_is_cut_short_in_the_runs_it_sets() {
+        use crate::import::tests_native::{native_with_text, text_document};
+        for (length, kept) in [(256, 256), (257, 256), (100_000, 256)] {
+            let name = "x".repeat(length);
+            let other = format!("{}-Bold", &name[..kept]);
+            let records = format!("<< /0 << /0 << /0 ({name}) >> >> >> << /0 << /0 << /0 ({other}) >> >> >>");
+            let mut document =
+                text_document(&[("Harbor\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("<< /0 << /0 << /0 (Helvetica) >> >> >>", &records, 1);
+            while native_with_text("", &document).contains("\n%>\n") {
+                document.push('\n');
+            }
+            let texts = Texts::read(native_with_text("", &document).as_bytes()).unwrap();
+            let [first, second] = texts.fonts.as_slice() else { panic!("expected two font records") };
+            assert_eq!(first.name, name);
+            assert_eq!(second.name, other);
+            assert!(!Arc::ptr_eq(&first.font, &second.font), "distinct names resolve separately");
+            assert_eq!(first.font(), second.font(), "both fallbacks use the same capped name");
+            let story = texts.story(0).unwrap();
+            assert_eq!(story.font_names_cut(), length > kept, "{length} bytes");
+            let node = story.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = &node.kind else { panic!("not text") };
+            let families: Vec<usize> = t.runs.iter().map(|r| r.style.font_family.len()).collect();
+            assert_eq!(families, [kept], "{length} bytes");
+        }
     }
 
     /// A document written by name (version 11) keeps its lines' ends and spaces as one written by

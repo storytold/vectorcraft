@@ -22,9 +22,10 @@
 use super::flow::{Span, binding, callables, receiver};
 use super::loops::shipped;
 use super::name_scopes::{Closure, binders};
+use super::os_paths::is_group;
 use super::{
-    File, Hit, Rule, annotation_start, block_close, block_like_close, contains, enclosing_open, is_assignment, is_ident, norm, skip_ws, split_args,
-    statement_end, statement_start, words,
+    File, Hit, Rule, annotation_start, block_close, block_like_close, contains, enclosing_open, is_assignment, is_ident, matching, norm, skip_ws,
+    split_args, statement_end, statement_start, unparenthesized, words,
 };
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -94,12 +95,15 @@ fn decides(m: &[u8], at: usize, walk: &Walk) -> bool {
         return false;
     }
     // In `masked || whole.extras().mask.is_some()` it tells with the other mask whether there is one.
-    if m[after..].starts_with(b"||") || m[..at].trim_ascii_end().ends_with(b"||") {
+    if asks_for_any_mask(m, at) {
         return false;
     }
     // In `(masked, mask)`, `log(masked)` or `Look { masked, mask }` the local is only a value.
-    let is_value = m[..at].trim_ascii_end().last().is_some_and(|c| b"([{,:".contains(c));
-    if is_value && m.get(after).is_some_and(|c| b")]},".contains(c)) {
+    let head = m[..at].trim_ascii_end();
+    let is_value = head.last().is_some_and(|c| b"([{,:".contains(c));
+    // `(masked)` is the condition itself.
+    let grouped = m.get(after) == Some(&b')') && head.ends_with(b"(") && is_group(m, head.len() - 1);
+    if is_value && !grouped && m.get(after).is_some_and(|c| b")]},".contains(c)) {
         return false;
     }
     let (from, to) = statement(m, at);
@@ -113,6 +117,58 @@ fn decides(m: &[u8], at: usize, walk: &Walk) -> bool {
             _ => false,
         }
     })
+}
+
+/// Whether the `||` around the local at `at` has another operand that tells whether an object has a mask, and does
+/// nothing else: `whole.extras().mask.is_some()`, but not `force`.
+fn asks_for_any_mask(m: &[u8], at: usize) -> bool {
+    let mut inside = at;
+    loop {
+        let open = enclosing_open(m, inside);
+        let span = match open {
+            Some(open) if m[open] != b'{' => (open + 1, matching(m, open).unwrap_or(m.len())),
+            _ => statement(m, inside),
+        };
+        // The condition of an `if` ends where its block opens.
+        let heads = ["if", "while"].iter().flat_map(|word| words(m, word.as_bytes(), span.0, inside).into_iter().map(|at| at + word.len()));
+        let from = heads.max().unwrap_or(span.0);
+        let to = (inside..span.1).find(|&end| m[end] == b'{' && enclosing_open(m, end) == open).unwrap_or(span.1);
+        let operands = operands_of_or(m, (from, to));
+        if operands.len() > 1 {
+            let other = |&(from, to): &Span| !(from..to).contains(&at) && is_mask_test(&norm(&m[from..to]));
+            return operands.iter().any(other);
+        }
+        // `(masked) || whole.extras().mask.is_some()`
+        match open.filter(|&open| is_group(m, open)) {
+            Some(open) => inside = open,
+            None => return false,
+        }
+    }
+}
+
+/// Whether the condition tells that an object has a mask. A `let any =` or a `|_|` can be in front of it.
+fn is_mask_test(text: &str) -> bool {
+    let object = unparenthesized(text.rsplit(['=', '|']).next().unwrap_or(text)).strip_suffix(".extras().mask.is_some()");
+    object.is_some_and(|object| object.bytes().all(|c| is_ident(c) || b".()[]".contains(&c)))
+}
+
+/// The operands of the `||` outside brackets in the code, or all of the code when it has none.
+fn operands_of_or(m: &[u8], (from, to): Span) -> Vec<Span> {
+    let mut found = vec![];
+    let (mut start, mut at) = (from, from);
+    while at < to {
+        if let Some(close) = matching(m, at) {
+            at = close + 1;
+        } else if m[at..to].starts_with(b"||") {
+            found.push((start, at));
+            at += 2;
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    found.push((start, to));
+    found
 }
 
 /// The statement around `at`: up to its `;`, the end of an `if` with its `else`, or the end of the block.
@@ -152,10 +208,14 @@ mod tests {
     fn a_mask_that_a_nested_one_replaces_is_reported() {
         for rest in [
             "whole.extras().mask.clone().filter(|_| !masked)",
+            "whole.extras().mask.clone().filter(|_| !masked || force)",
+            "whole.extras().mask.clone().filter(|_| force || !(masked))",
+            "if masked || force { None } else { whole.extras().mask.clone() }",
             "let mask = whole.extras().mask.clone().filter(|_| !masked);\n    mask",
             "(!masked).then(|| whole.extras().mask.clone()).flatten()",
             "if masked { None } else { whole.extras().mask.clone() }",
             "if !masked {\n        look.extras_mut().mask = Some(mask);\n    }\n    None",
+            "whole.extras().mask.clone().filter(|_| !masked || !whole.extras().mask.is_some())",
             "log(masked);\n    if !masked && let Some(mask) = &whole.extras().mask {\n        put(look, mask);\n    }\n    None",
         ] {
             assert_eq!(lines_with(rest), [3], "{rest}");
@@ -173,6 +233,10 @@ mod tests {
             "whole.extras().mask.clone()",
             "(masked, whole.extras().mask.clone())",
             "if masked || whole.extras().mask.is_some() {\n        return None;\n    }\n    None",
+            "if masked || (whole).extras().mask.is_some() {\n        return None;\n    }\n    None",
+            "if n.locked || whole.extras().mask.is_some() || masked {\n        return None;\n    }\n    None",
+            "if (masked || whole.extras().mask.is_some()) && ready {\n        return None;\n    }\n    None",
+            "let any = (whole.extras().mask.is_some()) || (masked);\n    any.then(OpacityMask::new)",
             "Look { masked, mask: whole.extras().mask.clone() }",
             "masked = off;\n    whole.extras().mask.clone().filter(|_| !masked)",
             "let masked = off;\n    whole.extras().mask.clone().filter(|_| !masked)",

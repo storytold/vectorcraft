@@ -150,7 +150,7 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
 # FreeHand data built in code, for the clipboard tests.
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
+vectorcraft-doc = { workspace = true, features = ["swatch-scans", "symbol-read-count", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
@@ -176,6 +176,7 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 # The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
+    "apps",
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
     "crates/ui-dialogs/src",

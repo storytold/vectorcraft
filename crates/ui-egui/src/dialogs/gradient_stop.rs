@@ -580,7 +580,7 @@ fn show_view(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelStat
         Row::new().show(ui, |ui, _| {
             let tabs = [
                 Entry::new(Tab::Color, tl!("Color").to_owned()).icon(IconId::new("palette")),
-                Entry::new(Tab::Swatches, tl!("Swatches").to_owned()).icon(IconId::new("swatch-book")),
+                Entry::new(Tab::Swatches, tl!("Swatches").to_owned()).icon(IconId::new("dc-swatches-panel")),
             ];
             Segmented::new("View", Bind::bound(&mut *tab), &tabs).show(ui);
             let tip = if feed.point {

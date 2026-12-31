@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use craft::i18n::{CatalogSource, Han, I18n, fmt_plain};
 use vectorcraft_engine::cmd::library::TEXT_ITEM_LOSSES;
+use vectorcraft_eps::{UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS};
 
 pub use craft::i18n::Lang;
 
@@ -70,16 +71,73 @@ fn unpack(packed: &[u8], len: usize) -> Result<String, String> {
 /// The embedded catalogs as `I18n::from_sources` takes them: (code, the language's name in itself,
 /// a source that unpacks the catalog). Each catalog is unpacked when its language is first looked
 /// up in, so an interface shown in English unpacks none. A catalog that can't be unpacked leaves its
-/// language in English, and `I18n::check_all` reports it.
+/// language in English, and `I18n::check_all` reports it. The text has the message rows of
+/// [`STATUS_ROWS`] ([`with_status_rows`]).
 /// `unpack` is [`unpack`] outside tests.
 fn sources(
     list: &'static [CatalogEntry],
     unpack: fn(&[u8], usize) -> Result<String, String>,
 ) -> impl Iterator<Item = (String, Option<String>, CatalogSource)> {
     list.iter().map(move |&(code, packed, len, name)| {
-        let source: CatalogSource = Box::new(move || unpack(packed, len));
+        let source: CatalogSource = Box::new(move || unpack(packed, len).map(with_status_rows));
         (code.to_string(), Some(name.to_string()), source)
     })
+}
+
+/// Status messages that catalogs have as a plain row. The status bar looks for a `@msg` row, so
+/// [`with_status_rows`] adds one with the plain row's translation. A text can leave this list when
+/// each catalog with its plain row also has its `@msg` row.
+const STATUS_ROWS: &[&str] = &[
+    "A linked color swatch can only be applied in its own document.",
+    "Copied finding",
+    "Finish the active edit first.",
+    "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
+    "Invalid panel layout; restored the default dock",
+    "Material added to the drawing and User Library.",
+    "Material added to the drawing. Use Add to Library to keep it for other drawings.",
+    "No unused symbols",
+    "No window to show the dialog in.",
+    "Open a document before drawing a shape",
+    "Open a drawing to convert its images",
+    "Plug-ins loaded on retry: {loaded} of {count}",
+    "Return to the original drawing to edit its brush",
+    "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
+    "The active document changed while the screen color sampler was open",
+    "The drawing changed while downloading the material. Please add it again to the current drawing.",
+    "The swatch could not be kept because another swatch has its name and color.",
+    "There is no window to show New Document in.",
+    "There is no window to show Proof Setup in.",
+    "There is no window to show the dialog in",
+    "This artboard was removed.",
+    "This dialog was opened in a different document.",
+    "no data set to edit",
+    "no data set to rename",
+    "no variable to rename",
+    "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).",
+];
+
+/// `text`, a catalog, with a `@msg` row for each text of [`STATUS_ROWS`] that has only a plain row.
+fn with_status_rows(mut text: String) -> String {
+    let (mut plain, mut own) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let mut columns = line.split('\t');
+        let (Some(context @ ("" | "@msg")), Some(source)) = (columns.next(), columns.next()) else { continue };
+        if !STATUS_ROWS.contains(&source) {
+            continue;
+        }
+        if context.is_empty() {
+            plain.push((source, line));
+        } else {
+            own.push(source);
+        }
+    }
+    let mut added = String::new();
+    for (_, line) in plain.into_iter().filter(|(source, _)| !own.contains(source)) {
+        added.push_str("\n@msg");
+        added.push_str(line);
+    }
+    text.push_str(&added);
+    text
 }
 
 /// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
@@ -655,6 +713,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
+        key if key != "n" && lists_unread_kinds(m.english) => unread_kinds(catalog, lang, value, m.captures.iter().any(|(name, _)| *name == "n")),
         "kinds" => left_out_kinds(lang, s, m.captures),
         "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
@@ -686,7 +745,8 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
         "e" | "error" | "why" => script_file_message(lang, value),
-        "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "file" | "folder" | "font" | "fonts" | "glyph" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "text_font" | "title"
+        | "workspace" => Some(value.to_string()),
         "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
@@ -866,6 +926,76 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
     let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
     localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// The catalog context of [`UNREAD_KINDS`], [`UNKNOWN_OPERATORS`] and [`UNKNOWN_PART`].
+const UNREAD_KIND_CONTEXT: &str = "unread-kind";
+
+/// Whether the message template `english` lists kinds of art that the reader of `.ai` and EPS files leaves out or stops
+/// at: its error (`unread_error` in `crates/eps-read/src/import/ai.rs`), or a note on left-out art
+/// (`crates/eps-read/src/import/native/slots.rs`).
+fn lists_unread_kinds(english: &str) -> bool {
+    (english.starts_with("it has {") && english.ends_with("}, which VectorCraft doesn't read from it yet"))
+        || english.starts_with("hidden layers have art this can't read ({")
+        || english.starts_with("art VectorCraft can't read from the file yet is left out ({")
+}
+
+/// Translates a list of [`UNREAD_KINDS`] and operators in backticks, whose entries are separated by `, ` and, before the
+/// last one, ` and `. A kind is shown by its `unread-kind` row, operators and the names of unknown parts stay as written; the entries are joined with
+/// the `variable-list-*` rows. `shortened` says that a count of further kinds follows the list, so all its entries join as
+/// those in the middle of a list do. `None` for a list with any other entry.
+fn unread_kinds(catalog: &I18n, lang: Lang, list: &str, shortened: bool) -> Option<String> {
+    let mut entries = Vec::new();
+    let mut end = "{0}, {1}";
+    let mut rest = list;
+    loop {
+        let (entry, after) = unread_kind(catalog, lang, rest)?;
+        entries.push(entry);
+        rest = if after.is_empty() {
+            break;
+        } else if let Some(last) = after.strip_prefix(" and ") {
+            end = "{0} and {1}";
+            last
+        } else {
+            after.strip_prefix(", ")?
+        };
+    }
+    if shortened {
+        let row = catalog.get(lang, "variable-list-middle", "{0}, {1}").unwrap_or("{0}, {1}");
+        return entries.into_iter().reduce(|list, entry| fmt_plain(row, &[("0", &list), ("1", &entry)]));
+    }
+    localized_list(catalog, lang, &entries, end)
+}
+
+/// The entry at the start of `list` in `lang`, and the text after it ([`unread_kinds`]).
+fn unread_kind<'a>(catalog: &I18n, lang: Lang, list: &'a str) -> Option<(String, &'a str)> {
+    let row = |name: &'static str| catalog.get(lang, UNREAD_KIND_CONTEXT, name).unwrap_or(name);
+    if let Some(operator) = list.strip_prefix('`') {
+        let (entry, after) = list.split_at(unread_kind_end(operator, "`")? + 1);
+        return Some((entry.to_string(), after));
+    }
+    for (entry, name) in [(UNKNOWN_OPERATORS, "ops"), (UNKNOWN_PART, "type")] {
+        let (before, close) = entry.split_once(&format!("{{{name}}}"))?;
+        if let Some(value) = list.strip_prefix(before) {
+            let end = unread_kind_end(value, "`)")?;
+            return Some((fmt_plain(row(entry), &[(name, &value[..end - close.len()])]), &value[end..]));
+        }
+    }
+    UNREAD_KINDS.iter().find_map(|kind| {
+        let after = list.strip_prefix(kind)?;
+        unread_kind_boundary(after).then(|| (row(kind).to_string(), after))
+    })
+}
+
+/// Where the entry that `value` starts with ends: after the first `close` at an [`unread_kind_boundary`]. The name of an
+/// operator can hold a backtick.
+fn unread_kind_end(value: &str, close: &str) -> Option<usize> {
+    value.match_indices(close).map(|(start, mark)| start + mark.len()).find(|&end| unread_kind_boundary(&value[end..]))
+}
+
+/// Whether an entry of [`unread_kinds`]'s list can end before `after`.
+fn unread_kind_boundary(after: &str) -> bool {
+    after.is_empty() || after.starts_with(", ") || after.starts_with(" and ")
 }
 
 /// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and

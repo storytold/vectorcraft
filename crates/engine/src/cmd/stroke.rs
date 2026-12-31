@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The stroke attributes object and character strokes share, parsed from `stroke.set` params
 /// (also the `strokeOptions` of `text.setRangeStyle`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct StrokeChange {
     pub(crate) weight: Option<f64>,
     cap: Option<LineCap>,
@@ -459,6 +459,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
     // given to it, also when it already showed it.
     let writes = super::graph::RowWrites { weight: change.weight.is_some(), ..super::graph::RowWrites::NONE };
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     let ids = super::appearance::edit_items_writing(s, &ids, item, of, C, "Stroke", false, writes, |n, index| {
         if index.is_none()
             && let NodeKind::Text(t) = &mut n.kind
@@ -478,7 +479,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(st) = n.appearance.stroke_at_mut(index) {
             set(st);
         }
-        super::object::snap_if_aligned(n);
+        super::object::snap_if_aligned_with(n, &mut masks);
         Ok(())
     })?;
     // Commit the new-art template only after the complete request is validated
@@ -615,6 +616,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, c)?;
     let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
     let mut stepped = SteppedWeight::default();
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     edit_items(s, &ids, item, None, c, label, false, |n, index| {
         if index.is_none()
             && let NodeKind::Text(t) = &mut n.kind
@@ -636,7 +638,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         if let Some(st) = n.appearance.stroke_at_mut(index) {
             st.width = step_weight(st.width, unit, up);
         }
-        super::object::snap_if_aligned(n);
+        super::object::snap_if_aligned_with(n, &mut masks);
         // Read after the snap, which rounds the weight of an object aligned to the pixel grid.
         if let Some(st) = n.appearance.stroke_at_mut(index) {
             stepped.add(&st.paint, st.width);

@@ -7062,6 +7062,23 @@ fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
     }
 }
 
+/// A tile with Size Tile to Art on that has another rectangle than its graph, as one from a file can, keeps it once the
+/// columns take the proportions of a design whose type is measured in other fonts.
+#[test]
+fn a_tile_that_does_not_fit_its_graph_stays_when_a_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+    put_graph_in(&mut s, id, "pattern");
+    s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
+    let pattern = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).pattern_mut("Chart").unwrap();
+    pattern.tile = pattern.tile.inflate(5.0, 5.0);
+    let was = pattern.clone();
+    measure_in_fonts_now(&mut s);
+    let now = s.doc().unwrap().doc.pattern("Chart").unwrap();
+    assert_ne!(now.art, was.art, "CONTROL: the graph is drawn again");
+    assert_eq!(now.tile, was.tile);
+}
+
 /// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
 /// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
 /// tile that canceling pattern editing brings back.
@@ -9525,6 +9542,247 @@ fn paint_on_a_labels_highlighted_text_is_kept_for_its_kind() {
     assert!(looks.iter().any(|(t, _, fill)| t == "0" && fill == "#ff8800"), "{looks:?}");
 }
 
+/// The Eyedropper's fill opacity on a label is kept for its kind when the graph draws its labels again.
+#[test]
+fn a_character_fill_opacity_pick_is_kept_for_a_labels_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let src = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.setItem", &json!({"ids": [src.0], "index": top_row(&s, src, true), "opacity": 30})).unwrap();
+    let v = text_id(&s, id, "Axes", "4");
+    let opacity_only = json!({
+        "character": false, "paragraph": false,
+        "appearance": {"transparency": false, "fill": {"color": false, "transparency": true, "overprint": false}, "stroke": false}
+    });
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [v.0], "apply": opacity_only})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4").fill_opacity, 0.3);
+    label_looks(&mut s, id);
+    let st = label_run_style(&s, id, "Axes", "0");
+    assert_eq!((st.fill_opacity, st.fill.color().map(|c| c.to_hex()).as_deref()), (0.3, Some("#000000")));
+}
+
+/// Regenerated labels use the repaired dimensions and opacities of the saved template.
+#[test]
+fn graph_labels_regenerate_with_clamped_template_opacities() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let st = CharStyle { size: -2.0, fill_opacity: -0.2, stroke_opacity: 1.2, ..Default::default() };
+    d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(st.clone());
+    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false));
+    s.execute("document.open", &json!({"name": "Graph.vectorcraft", "dataBase64": data})).unwrap();
+
+    let mut expected = st;
+    expected.keep_dimensions_in_range();
+    let kept = spec(&s, id).label_styles.values.unwrap();
+    let values = |st: &CharStyle| (st.size, st.fill_opacity, st.stroke_opacity);
+    assert_eq!(values(&kept), values(&expected));
+    label_looks(&mut s, id);
+    assert_eq!(values(&label_run_style(&s, id, "Axes", "0")), values(&expected));
+}
+
+/// Default Fill and Stroke clears character opacity on the label and in its kept style, and Undo restores both.
+#[test]
+fn default_paint_resets_character_opacity_and_undo_restores_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let v = text_id(&s, id, "Axes", "4");
+    let mut translucent = label_run_style(&s, id, "Axes", "4");
+    translucent.fill = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    translucent.fill_opacity = 0.3;
+    translucent.stroke = Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    translucent.stroke_width = 2.0;
+    translucent.stroke_opacity = 0.4;
+    s.edit("translucent character paints", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(v).unwrap().kind else { panic!("not type") };
+        t.runs[0].style = translucent.clone();
+        d.node_mut(id).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.values = Some(translucent.clone());
+        Ok(())
+    })
+    .unwrap();
+    let opacity = |st: &CharStyle| (st.fill_opacity, st.stroke_opacity);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("paint.default", &json!({"ids": [v.0]})).unwrap();
+    let st = label_run_style(&s, id, "Axes", "4");
+    assert_eq!(opacity(&st), (1.0, 1.0));
+    assert_eq!(st.fill.color().map(|c| c.to_hex()).as_deref(), Some("#000000"));
+    assert!(st.stroke.is_none());
+    assert_eq!(opacity(&spec(&s, id).label_styles.values.unwrap()), (1.0, 1.0));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "4"), translucent);
+    assert_eq!(spec(&s, id).label_styles.values, Some(translucent));
+    s.execute("edit.redo", &json!({})).unwrap();
+    label_looks(&mut s, id);
+    assert_eq!(opacity(&label_run_style(&s, id, "Axes", "0")), (1.0, 1.0));
+}
+
+/// Character attributes that a range command gives to all of a label's text are kept for its kind, and those given to
+/// a part of it are not.
+#[test]
+fn a_range_style_over_a_whole_label_is_kept_for_its_kind() {
+    for command in ["text.setRangeStyle", "text.setStyle"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+        s.execute(command, &json!({"start": 0, "end": 1, "size": 17})).unwrap();
+        assert_eq!(spec(&s, id).label_styles.categories, None, "{command}: a part is not kept");
+        s.execute(command, &json!({"start": 0, "end": 2, "size": 17, "tracking": 30, "fill": "#ff8800"})).unwrap();
+        let looks = label_looks(&mut s, id);
+        assert!(looks.iter().any(|(t, size, fill)| t == "Q1" && *size == 17.0 && fill == "#ff8800"), "{command}: {looks:?}");
+        assert!(looks.iter().any(|(t, size, fill)| t == "2024" && *size != 17.0 && fill == "#000000"), "{command}: {looks:?}");
+        assert_eq!(label_run_style(&s, id, "Axes", "Q1").tracking, 30.0, "{command}");
+    }
+}
+
+/// `text.setRangeStyle` without a range on a label keeps its size and stroke weight as the label shows them on a scaled
+/// graph, and a gradient without its place.
+#[test]
+fn a_range_style_on_a_label_is_kept_without_the_labels_scale() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "size": 24, "stroke": stroke})).unwrap();
+    let NodeKind::Text(t) = label_node(&s, id, "Axes", "Q2").kind else { panic!("Q2 is not type") };
+    assert!(matches!(&t.runs[0].style.stroke, Paint::Gradient(g) if g.geom.is_some()), "{:?}", t.runs[0].style.stroke);
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
+    assert!((kept.stroke_width - 2.0).abs() < 1e-6, "the label shows a stroke of 2 pt: {}", kept.stroke_width);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    for label in ["Q1", "Q2"] {
+        let [size, _] = shown_type(&s, id, label);
+        assert!((size - 24.0).abs() < 1e-6, "{label} shows {size} pt");
+    }
+}
+
+/// A stroke that `text.setStyle` gives the labels of two graphs at once is kept in each with the weight its labels show.
+#[test]
+fn a_new_stroke_on_labels_is_kept_with_the_weight_each_graph_shows() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let graphs = [graph(&mut s, "column"), graph(&mut s, "column")];
+    s.execute("select.set", &json!({"ids": [graphs[1].0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let labels = graphs.map(|id| text_id(&s, id, "Axes", "Q2").0);
+    s.execute("text.setStyle", &json!({"ids": labels, "stroke": "#ff0000"})).unwrap();
+    let kept = graphs.map(|id| spec(&s, id).label_styles.categories.unwrap().stroke_width);
+    assert!((kept[0] - 1.0).abs() < 1e-6 && (kept[1] - 2.0).abs() < 1e-6, "{kept:?}");
+}
+
+/// A graph keeps the least leading a label can have, and a stroke weight of 0 given with a stroke. A leading past the
+/// limits of the label is refused and leaves the graph as it is.
+#[test]
+fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    let before = s.doc().unwrap().doc.clone();
+    let mut style = json!({"id": q2.0, "leading": -1, "stroke": stroke, "strokeWidth": 0});
+    s.execute("text.setRangeStyle", &style).unwrap_err();
+    assert_eq!(s.doc().unwrap().doc, before);
+    style["leading"] = json!(0.1);
+    s.execute("text.setRangeStyle", &style).unwrap();
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert_eq!((kept.leading, kept.stroke_width), (Some(0.1), 0.0));
+}
+
+/// A gradient that a label has from edits of parts of its text, which a graph does not keep, is not kept either when
+/// `keepSame` leaves it on the whole label. Without `keepSame` it is.
+#[test]
+fn a_paint_that_keep_same_leaves_on_a_label_is_not_kept_for_its_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    for start in [0, 1] {
+        s.execute("text.setRangeStyle", &json!({"id": q2.0, "start": start, "end": start + 1, "stroke": stroke})).unwrap();
+    }
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke, "keepSame": true})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke})).unwrap();
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
+}
+
+/// Add a font `family` that has the letter Q alone.
+fn add_font_with_q(family: &str) {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = [vectorcraft_text::FileGlyph { ch: 'Q', outline, advance: 500.0 }];
+    let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+}
+
+/// Where one of the labels in a change keeps its font for a character that the new font lacks, the font of their kind
+/// stays, also when another label takes the new font whole. The graph is then drawn again without it.
+#[test]
+fn a_label_that_keeps_its_font_in_part_keeps_the_font_of_its_kind() {
+    const FONT: &str = "Mixed Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ,3,2\nQ2,5,4";
+    let created = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap();
+    let id = NodeId(created["id"].as_u64().unwrap());
+    let before = label_run_style(&s, id, "Axes", "Q2").font_family;
+    let labels = ["Q", "Q2"].map(|text| text_id(&s, id, "Axes", text).0);
+    s.execute("select.set", &json!({"ids": labels})).unwrap();
+    s.execute("text.setStyle", &json!({"start": 0, "end": 2, "font": FONT, "size": 17})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q").font_family, FONT);
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert_eq!((kept.font_family, kept.size), (before, 17.0));
+}
+
+/// Keeping a font from Compare Fonts for a label that the font does not cover leaves the font of its kind alone too.
+#[test]
+fn a_font_kept_for_a_label_in_part_is_not_kept_for_its_kind() {
+    const FONT: &str = "Kept Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.keepFont", &json!({"id": q2.0, "font": FONT})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q2").font_family, FONT, "the first letter takes it");
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+}
+
+/// A label with characters that keep their font, because the new one lacks them, leaves the font of its kind alone. The
+/// other attributes of the change are kept.
+#[test]
+fn a_font_a_label_takes_in_part_is_not_kept_for_its_kind() {
+    const FONT: &str = "Label Protection Test";
+    add_font_with_q(FONT);
+    for command in ["text.setRangeStyle", "text.setStyle"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+        s.execute(command, &json!({"start": 0, "end": 2, "font": FONT, "size": 17})).unwrap();
+        let NodeKind::Text(t) = label_node(&s, id, "Axes", "Q2").kind else { panic!("Q2 is not type") };
+        assert_eq!(
+            t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family == FONT)).collect::<Vec<_>>(),
+            [("Q", true), ("2", false)],
+            "{command}"
+        );
+        let kept = spec(&s, id).label_styles.categories.unwrap();
+        assert_ne!(kept.font_family, FONT, "{command}");
+        assert_eq!(kept.size, 17.0, "{command}");
+    }
+}
+
 /// Paint given to the whole graph without a row is kept for the characters of every kind of label.
 #[test]
 fn paint_on_the_whole_graph_is_kept_for_every_kind_of_label() {
@@ -11509,6 +11767,48 @@ fn a_radial_gradient_of_a_style_on_labels_keeps_its_aspect_ratio_and_focal_point
         oval(&label_run_style(&s, id, "Axes", "0").fill, "drawn again");
         s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
         assert_eq!(label_run_style(&s, id, "Axes", "0").fill, before, "{kind}: the label follows the style");
+    }
+}
+
+/// `paint.setGradientGeom` places the gradient that a style gives graph labels. In the style's own aspect ratio and focal
+/// point, the labels still follow the style. A round gradient is the labels' own and stays when the style changes.
+#[test]
+fn a_placed_gradient_on_labels_is_their_own_only_in_another_shape() {
+    for (kind, key) in [("charStyle", "attrs"), ("paraStyle", "charAttrs")] {
+        for round in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let id = graph(&mut s, "column");
+            let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+            let gradient = json!({"kind": "radial", "aspect": 25, "focalOffset": [0.4, 0]});
+            s.execute("paint.setFill", &json!({"ids": [source], "gradient": gradient})).unwrap();
+            let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(source)).unwrap().kind else { panic!("not text") };
+            let mut style = json!({"name": "Oval", "attrs": {}});
+            style[key] = json!({"fill": t.runs[0].style.fill});
+            s.execute(&format!("{kind}.new"), &style).unwrap();
+            let before = label_run_style(&s, id, "Axes", "4").fill;
+            let label = text_id(&s, id, "Axes", "4");
+            s.execute(&format!("{kind}.apply"), &json!({"name": "Oval", "ids": [label.0]})).unwrap();
+
+            let (aspect, focal) = if round { (100, json!(null)) } else { (25, json!([140, 100])) };
+            let place = json!({"ids": [label.0], "start": [100, 100], "end": [200, 100], "aspect": aspect, "focal": focal});
+            s.execute("paint.setGradientGeom", &place).unwrap();
+            // Every label of the kind takes what the graph keeps.
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
+
+            let what = format!("{kind}, round: {round}");
+            for text in ["4", "0"] {
+                let fill = label_run_style(&s, id, "Axes", text).fill;
+                if round {
+                    let Paint::Gradient(g) = &fill else { panic!("{what}, {text}: {fill:?}") };
+                    let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+                    assert_eq!((on.aspect, on.focal), (1.0, None), "{what}, {text}: the labels' own gradient");
+                } else {
+                    assert_eq!(fill, before, "{what}, {text}: the labels follow the style");
+                }
+            }
+        }
     }
 }
 

@@ -152,15 +152,46 @@ fn raster_exports_use_document_resolution_unless_overridden() {
     }
 }
 
+/// A scale, a resolution or a size that is not a finite number above 0 is refused by `convert` and
+/// `run` with the flag and the value, for a format that leaves the flag out too.
 #[test]
-fn raster_export_rejects_invalid_ppi() {
-    for ppi in ["0", "-150", "NaN", "inf", "high"] {
-        for args in [vec!["run", "--export", "unused.png", "--ppi", ppi], vec!["convert", "unused.svg", "unused.png", "--ppi", ppi]] {
-            let out = Command::new(crate::bin()).args(&args).output().unwrap();
-            assert!(!out.status.success(), "{args:?}");
-            assert!(String::from_utf8_lossy(&out.stderr).contains("positive finite number"), "{args:?}: {out:?}");
-        }
+fn raster_sizes_refuse_what_is_no_positive_finite_number() {
+    let cases = [
+        ("--scale", "nan"),
+        ("--scale", "inf"),
+        ("--scale", "-inf"),
+        ("--scale", "1e999"),
+        ("--scale", "0"),
+        ("--scale", "-1"),
+        ("--scale", "2x"),
+        ("--ppi", "0"),
+        ("--ppi", "-150"),
+        ("--ppi", "NaN"),
+        ("--ppi", "inf"),
+        ("--ppi", "high"),
+        ("--width", "nan"),
+        ("--height", "1e999"),
+    ];
+    let refused = |args: &[&str], wanted: &str| {
+        let out = Command::new(crate::bin()).args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(wanted), "{args:?}: {out:?}");
+    };
+    let (source, png, dxf) = (tmp("no-size.vectorcraft"), tmp("no-size.png"), tmp("no-size.dxf"));
+    ok(&["run", "--export", &source]);
+    for (flag, value) in cases {
+        let wanted = format!("{flag} needs a positive finite number, not {value}");
+        refused(&["run", "--export", &png, flag, value], &wanted);
+        refused(&["convert", &source, &png, flag, value], &wanted);
     }
+    refused(&["run", "--export", &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    refused(&["convert", &source, &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    for flag in ["--scale", "--ppi", "--width", "--height"] {
+        let wanted = format!("{flag} needs a positive finite number");
+        refused(&["run", "--export", &png, flag], &wanted);
+        refused(&["convert", &source, &png, flag], &wanted);
+    }
+    assert!(!std::path::Path::new(&png).exists() && !std::path::Path::new(&dxf).exists(), "nothing is written");
 }
 
 /// The pixel size in a PNG's IHDR.
@@ -405,6 +436,59 @@ fn convert_and_run_write_ait_templates() {
     let one = Command::new(crate::bin()).args(["convert", &pdf, &tmp("one.ait"), "--artboard", "0"]).output().unwrap();
     assert!(!one.status.success());
     assert!(String::from_utf8_lossy(&one.stderr).contains("every artboard"), "{}", String::from_utf8_lossy(&one.stderr));
+}
+
+/// `convert` and `run --export` don't write another format over the drawing they read when OUT is a
+/// link to it. Written in its own format, the drawing is saved in place.
+#[test]
+fn convert_and_run_never_write_another_format_over_the_drawing_they_read() {
+    let drawing = tmp("linked-drawing.vectorcraft");
+    make(&drawing, 120, 80);
+    let saved = std::fs::read(&drawing).unwrap();
+    let hard = tmp("linked-drawing-hard.png");
+    std::fs::hard_link(&drawing, &hard).unwrap();
+    let links = [hard];
+    #[cfg(unix)]
+    let links = {
+        let [hard] = links;
+        let link = tmp("linked-drawing.png");
+        std::os::unix::fs::symlink(&drawing, &link).unwrap();
+        [hard, link]
+    };
+    // An export before the refused one, which is refused before any step runs.
+    let earlier = tmp("linked-drawing-earlier.svg");
+    for link in &links {
+        for args in [["convert", &drawing, link].as_slice(), &["run", "--in", &drawing, "--export", &earlier, "--export", link]] {
+            let run = Command::new(crate::bin()).args(args).output().unwrap();
+            assert_eq!(std::fs::read(&drawing).unwrap(), saved, "{args:?} changed the drawing");
+            let err = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "{args:?}");
+            assert!(err.contains(link.as_str()) && err.contains("same file"), "{args:?}: {err}");
+            if args[0] == "run" {
+                assert!(err.contains("step 1"), "{args:?}: {err}");
+            }
+            assert!(!std::path::Path::new(&earlier).exists(), "{args:?} ran a step");
+        }
+    }
+    // Without an extension, the export would be a PNG.
+    let plain = tmp("linked-drawing-without-extension");
+    std::fs::write(&plain, &saved).unwrap();
+    let run = Command::new(crate::bin()).args(["convert", &plain, &plain]).output().unwrap();
+    assert_eq!(std::fs::read(&plain).unwrap(), saved, "convert changed the drawing");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && err.contains("same file"), "{err}");
+
+    // A PNG written to a link of its own without an extension stays a PNG.
+    let png = tmp("linked-picture.png");
+    ok(&["convert", &drawing, &png]);
+    let link = tmp("linked-picture");
+    std::fs::hard_link(&png, &link).unwrap();
+    ok(&["convert", &png, &link]);
+    assert!(std::fs::read(&link).unwrap().starts_with(b"\x89PNG"), "written as PNG");
+
+    ok(&["convert", &drawing, &drawing, "--compress"]);
+    assert!(std::fs::read(&drawing).unwrap().starts_with(&[0x1f, 0x8b]), "saved in place as gzip");
+    assert_eq!(info(&drawing)["artboards"].as_array().unwrap().len(), 2);
 }
 
 /// A DWG drawing opens through a worker copy of the program, so a damaged one ends in an error from

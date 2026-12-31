@@ -280,6 +280,7 @@ fn layout_bytes(l: &TextLayout) -> usize {
         + size_of_val(l.frames.as_slice())
         + size_of_val(l.inlines.as_slice())
         + l.markers.iter().map(|m| size_of_val(m) + m.text.len()).sum::<usize>()
+        + l.ruby_readings.iter().map(|r| size_of_val(r) + r.text.len()).sum::<usize>()
 }
 
 fn shelf() -> MutexGuard<'static, Shelf> {

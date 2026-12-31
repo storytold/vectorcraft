@@ -302,7 +302,7 @@ impl Writer<'_> {
     /// without the style ([`Writer::member_lost`]): written once, it takes fewer objects, which may
     /// leave room for the gradient's art.
     fn flat_at_limit(&mut self) {
-        self.warn(super::OBJECT_LIMIT);
+        self.warn_of_limit();
         self.gradients_flat += 1;
         self.gradients_limited += 1;
         self.member_lost |= self.in_look && self.group_level.is_some();

@@ -13,7 +13,7 @@ use craft::behavior::geometry::BoxState;
 use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
-use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
+use craft::draw::ui::transform::{TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
@@ -25,7 +25,7 @@ use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
+use craft::ui::pickers::{Anchor9, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::runtime::env::{Env, with_env, with_values};
@@ -236,13 +236,10 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
     ("Color", &[&["gradient", "mesh"], &["eyedropper", "measure"]]),
 ];
 
-/// A tool's name with the key that picks it in the window of `ctx`, as its button's tip shows it.
+/// A tool's name with every key that picks it in the window of `ctx`, as its button's tip shows it.
 pub(crate) fn tip(ctx: &egui::Context, t: &ToolInfo) -> String {
     let name = crate::i18n::tool_name(crate::i18n::current(), t);
-    match commands::chord(ctx, &CommandRef::new(format!("tool:{}", t.id))) {
-        Some(chord) => format!("{name} ({})", chord.display(crate::keymap::platform())),
-        None => name.into_owned(),
-    }
+    crate::keymap::with_keys(&name, &commands::chords(ctx, &CommandRef::new(format!("tool:{}", t.id))))
 }
 
 /// Slots of the current layout, as Edit Toolbar left it: (category label for the first slot of a
@@ -1286,7 +1283,8 @@ fn rotate_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let on = option.is_on(&app.session.prefs);
         let tip = option.tip(app.ui.view.smart_guides);
         let button = ToggleButton::new(label, Bind::given(on)).variant(Variant::GHOST).icon(icon);
-        let button = button.tooltip(format!("{}\n{tip}", tl!(option.label))).description(tip);
+        let name = crate::menus::name_with_keys(app, tl!(option.label), option.id);
+        let button = button.tooltip(format!("{name}\n{tip}")).description(tip);
         if button.show(ui).events.committed().is_some() {
             crate::menus::invoke(app, option.id, json!({}));
         }
@@ -1339,7 +1337,8 @@ fn new_type_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The active tool's options menu in the Control bar: a small button named `name` with the tool's icon, and the menu
 /// `rows` draws, which returns the command of the row that ran. A narrow bar leaves the menu out after Snapping, and
-/// before the controls of the selection.
+/// before the controls of the selection other than the X/Y/W/H fields that show beside the type groups
+/// ([`crate::chrome::rank::TOOL_MENU`]).
 fn options_menu(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str, mut rows: impl FnMut(&mut Ui) -> Option<&'static str>) {
     let icons = crate::icons::ToolIcons::of(&app.session.prefs);
     let icon = tool_info(app.session.tool_id()).map_or("square-dashed", |tool| icons.tool_icon(tool.icon));
@@ -1381,16 +1380,19 @@ pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Width tool's Control bar: Start Arrow, the `widthToolStartArrow` preference. The switch has no other place, so
 /// its row has no rank: it stays when the bar is narrow, and the ranked groups leave.
 fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "widthToolStartArrow";
     let on = app.session.prefs.width_tool_start_arrow;
+    let help = tl!(
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
+    );
+    let tip = crate::menus::help_with_keys(app, tl!("Start Arrow"), help, &crate::shortcuts::switches::toggle_command(KEY));
     Row::new().show(ui, |ui, _| {
         Divider::vertical().show(ui);
         let switch = ToggleButton::new(tl!("Start Arrow"), Bind::given(on))
             .icon(IconId::new("dc-width-start-arrow"))
             .variant(Variant::GHOST)
-            .tooltip(tl!(
-                "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
-            ));
-        crate::chrome::preference_switch(app, ui, "widthToolStartArrow", on, switch);
+            .tooltip(tip.clone());
+        crate::chrome::preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -1404,7 +1406,8 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             for switch in crate::menus::tool_switches::of_tool("pen") {
-                if MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip)).show(ui).ran {
+                let item = MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip));
+                if crate::chrome::with_shortcut(item, switch.id, &json!({}), ui).show(ui).ran {
                     ran = Some(switch.id);
                 }
             }
@@ -1420,10 +1423,11 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn tool_switch(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, icon: &'static str) {
     let Some(switch) = crate::menus::tool_switches::switch(id) else { return };
     let on = switch.is_on(&app.session.prefs);
+    let tip = crate::menus::help_with_keys(app, tl!(switch.label), tl!(switch.tip), &crate::keymap::command_of(id));
     let mut picked = None;
     Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
-        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tl!(switch.tip));
+        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tip.clone());
         picked = button.show(ui).events.committed().copied();
     });
     if picked.is_some_and(|value| value != on) {
@@ -1541,10 +1545,11 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
 }
 
 /// Crop Image's cropping options: the cropped image's resolution ([`crop_resolution`]), the reference point, the
-/// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
+/// box's X and Y (that point) and size (W, H) with the link that keeps their
 /// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape). The
 /// fields drop an unfinished value when another image is selected.
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::panels::transform;
     use vectorcraft_tools::cropimage as crop;
     let opts = app.session.tool_options();
     let set = opts["rect"].as_array().and_then(|v| match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
@@ -1559,26 +1564,18 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }) else {
         return;
     };
-    let target = crate::panels::transform::selection_target(app);
+    let target = transform::selection_target(app);
     let reference = opts["reference"].as_u64().filter(|v| *v <= 8).map_or(crop::CENTER, |v| v as usize);
     let linked = opts["linked"].as_bool().unwrap_or(false);
     let mut edits = Vec::new();
     crop_resolution(app, ui, opts["ppi"].as_f64(), own, max, target);
     Divider::vertical().show(ui);
-    let rulers = crate::canvas::rulers::general_rulers(app);
     let pivot = craft_geom::reference_point(r, reference);
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
-        .rulers(rulers)
-        .size_unit(SizeUnit::length(rulers.x, rulers.y))
-        .length_decimals(crate::canvas::rulers::length_decimals)
-        .reference_look(ReferencePointLook::Squares)
-        .groups(groups)
-        .edit_target(target)
-        .bar();
-    let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked)).groups(groups).bar();
+    let out = transform::show_fields(app, ui, fields, target, transform::SizeScope::Selection);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }
@@ -1680,6 +1677,8 @@ struct ColorChips<'a> {
     color: u64,
     /// Whether each chip's command ([`CHIP_COMMANDS`]) can run: with no document open, the chips are dimmed.
     enabled: [bool; 3],
+    /// Each chip's hover text: its name with every key of its command.
+    tips: [String; 3],
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// The command of the chip clicked in the pass, and whether Cmd/Ctrl was held.
@@ -1692,6 +1691,8 @@ impl<'a> ColorChips<'a> {
         let cmyk = crate::panels::color::cmyk_document(app);
         let last_solid = app.session.last_solid;
         let last_gradient = crate::panels::color::indicator_gradient(app, &app.session.last_gradient);
+        let [color, gradient, none] = CHIP_COMMANDS;
+        let chords = crate::menus::command_chords(app);
         ColorChips {
             paints: format!("{cmyk}\n{last_solid:?}\n{last_gradient:?}"),
             // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
@@ -1700,6 +1701,8 @@ impl<'a> ColorChips<'a> {
             last_gradient,
             color: crate::panels::color_key(),
             enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
+            tips: [(tl!("Color"), color), (tl!("Gradient"), gradient), (tl!("None"), none)]
+                .map(|(name, cmd)| crate::keymap::with_keys(name, &chords(&crate::keymap::command_of(cmd)))),
             lang: crate::i18n::current(),
             picked: Outbox::new(clicked),
         }
@@ -1711,20 +1714,21 @@ fn show_color_chips(p: &mut ColorChips<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::CHIP_RUNS.with(|n| n.set(n.get() + 1));
     let [color, gradient, none] = CHIP_COMMANDS;
+    let [color_tip, gradient_tip, none_tip] = &p.tips;
     let chips = [
-        (tl!("Color (, or Shift+,)"), color, Paint::solid(p.last_solid)),
-        (tl!("Gradient (. or Shift+.)"), gradient, Paint::Gradient(Box::new(p.last_gradient.clone()))),
-        (tl!("None (/)"), none, Paint::None),
+        (tl!("Color"), color_tip, color, Paint::solid(p.last_solid)),
+        (tl!("Gradient"), gradient_tip, gradient, Paint::Gradient(Box::new(p.last_gradient.clone()))),
+        (tl!("None"), none_tip, none, Paint::None),
     ];
     let fallback = crate::panels::srgba(&p.last_solid);
     // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
     Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
-        for ((label, cmd, paint), enabled) in chips.iter().zip(p.enabled) {
+        for ((label, tip, cmd, paint), enabled) in chips.iter().zip(p.enabled) {
             let shown = Mixed::Same(well_paint(paint, &|_| None));
             let out = PaintChip::new(*label, Bind::given(shown), fallback)
                 .popover(false)
                 .chip_size(PaintChipSize::Swatch)
-                .tooltip(*label)
+                .tooltip((*tip).clone())
                 .enabled(enabled)
                 .show(ui);
             if let Some(mods) = out.clicked {
@@ -1757,6 +1761,10 @@ struct DrawModes<'a> {
     inside_target: bool,
     /// The All Tools drawer shows Change Screen Mode.
     screen_mode: bool,
+    /// The hover text of each of [`DRAW_MODES`], its name with every key that cycles them.
+    draw_tips: [String; 3],
+    /// The screen mode button's hover text, with every key that changes the screen mode.
+    screen_tip: String,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// The command and params of the button clicked in the pass.
@@ -1767,6 +1775,8 @@ impl<'a> DrawModes<'a> {
     /// The buttons as `app` has them in a rail of two columns (`two`) or one, reporting into `run`.
     fn of(app: &VectorcraftApp, two: bool, run: &'a mut Vec<(&'static str, Value)>) -> DrawModes<'a> {
         let show = app.ui.toolbar_show;
+        let chords = crate::menus::command_chords(app);
+        let [draw_keys, screen_keys] = ["view.drawMode", "view.screenMode"].map(|key| chords(&crate::keymap::command_of(key)));
         DrawModes {
             two,
             current: DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode),
@@ -1774,6 +1784,8 @@ impl<'a> DrawModes<'a> {
             draw_mode_enabled: crate::menus::enabled(app, "view.drawMode"),
             inside_target: app.session.active().and_then(vectorcraft_engine::draw_inside_target).is_some(),
             screen_mode: show.screen_mode,
+            draw_tips: DRAW_MODES.map(|(_, _, name, _)| crate::keymap::with_keys(tl!(name), &draw_keys)),
+            screen_tip: crate::keymap::with_keys(tl!("Screen Mode"), &screen_keys),
             lang: crate::i18n::current(),
             picked: Outbox::new(run),
         }
@@ -1787,9 +1799,11 @@ fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
     // `on` is the pressed state of one of the three two-column buttons; the single one-column button has none. `reason`
     // dims the button and shows in its tip.
     let enabled = p.draw_mode_enabled;
-    let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>, reason: Option<String>| {
-        let tip = format!("{} (Shift+D)", tl!(name));
-        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).enabled(enabled && reason.is_none());
+    let tips = p.draw_tips.clone();
+    let mode_button = |ui: &mut Ui, at: usize, on: Option<bool>, reason: Option<String>| {
+        let (_, icon, name, _) = DRAW_MODES[at];
+        let tip = tips[at].clone();
+        let button = IconButton::new(IconId::new(icon)).label(tl!(name)).enabled(enabled && reason.is_none());
         let button = match reason {
             Some(reason) => button.tooltip(TooltipSpec::new(tip.clone()).disabled_text(format!("{tip}\n{reason}"))),
             None => button.tooltip(tip),
@@ -1806,28 +1820,26 @@ fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
         if p.draw_mode {
             if p.two {
                 // Each mode one click away.
-                for (i, (mode, icon, name, id)) in DRAW_MODES.into_iter().enumerate() {
+                for (i, (mode, _, _, id)) in DRAW_MODES.into_iter().enumerate() {
                     let on = p.current == Some(i);
                     let can_start = mode != vectorcraft_engine::DrawMode::Inside || p.inside_target;
                     let reason = (enabled && !on && !can_start).then(|| crate::i18n::msg(vectorcraft_engine::DRAW_INSIDE_NEEDS_TARGET));
                     // A click on the pressed Draw Inside button with nothing to draw into keeps the mode.
-                    if mode_button(ui, icon, name, Some(on), reason) && can_start {
+                    if mode_button(ui, i, Some(on), reason) && can_start {
                         p.picked.send(("view.drawMode", json!({ "mode": id })));
                     }
                 }
-            } else if let Some((_, icon, name, _)) = p.current.and_then(|i| DRAW_MODES.get(i))
-                && mode_button(ui, icon, name, None, None)
+            } else if let Some(at) = p.current
+                && mode_button(ui, at, None, None)
             {
                 // One column: the current mode's button, named for it, which cycles them; it is always the
                 // current mode, so it has no pressed state.
                 p.picked.send(("view.drawMode", json!({})));
             }
         }
-        if p.screen_mode {
-            let tip = tl!("Change Screen Mode (F)");
-            if IconButton::new(IconId::new("dc-screen-mode")).label(tip).tooltip(tip).show(ui).clicked() {
-                p.picked.send(("view.screenMode", json!({})));
-            }
+        if p.screen_mode && IconButton::new(IconId::new("dc-screen-mode")).label(tl!("Screen Mode")).tooltip(p.screen_tip.clone()).show(ui).clicked()
+        {
+            p.picked.send(("view.screenMode", json!({})));
         }
     });
 }

@@ -13,8 +13,9 @@ use super::super::expand::{
     refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
-use super::super::intertwine::marks_around;
+use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps, marks_around};
 use super::super::path::SegmentBend;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, selected_of, spacing_param,
     starts_param, whole_roots_param, wrap,
@@ -22,7 +23,7 @@ use super::common::{
 use super::mesh::index_param;
 use super::{
     Affine, Anchor, Appearance, Arc, Beside, BlendDefaults, BlendOrientation, BlendSpacing, BlendSpec, Document, EngineError, Node, NodeId, NodeKind,
-    Paint, PathData, Point, Result, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
+    Paint, PathData, Point, Result, Selection, Session, Spine, Value, Vec2, bad, f64_req, json, live, number_or, ok, str_param, switch_or,
 };
 
 /// The first blend among `roots`.
@@ -33,7 +34,7 @@ fn first_blend(d: &Document, roots: &[NodeId]) -> Option<Node> {
 /// Key objects of a blend made of `nodes` (paint order), their start points and the matches of
 /// their closed contours: a blend among them gives its keys (with theirs, and the matches of its
 /// pairs of keys), the other objects are keys themselves. The keys of a blend other than `base`, the
-/// one that takes the others, take its text wrap options ([`Node::text_wrap_to_give`]).
+/// one that takes the others, take its text wrap options ([`Node::parts_with_text_wrap`]).
 fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)], base: Option<NodeId>) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
     let (mut keys, mut st, mut matches) = (vec![], vec![], vec![]);
     for n in nodes {
@@ -41,8 +42,8 @@ fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)], base: Option<Node
             NodeKind::Blend { children, spec } => {
                 st.extend((0..children.len()).map(|i| spec.starts.get(i).copied().flatten()));
                 matches.extend(vectorcraft_doc::blend::blend_matches(children, spec));
-                let wrap = if Some(n.id) == base { None } else { n.text_wrap_to_give(children.iter().map(Arc::as_ref)) };
-                keys.extend(children.iter().map(|c| Node::with_text_wrap(c, wrap)));
+                let own = children.clone();
+                keys.extend(if Some(n.id) == base { own } else { n.parts_with_text_wrap(own) });
             }
             _ => {
                 st.push(starts.iter().find(|(id, _)| *id == n.id).map(|(_, a)| *a));
@@ -168,7 +169,8 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, spines, groups) = s.edit("Release Blend", |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let (mut keys, mut spines, mut groups) = (vec![], vec![], vec![]);
         let mut released = Beside::replacing(d, &blends);
         for b in &blends {
@@ -183,8 +185,7 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
             keys.extend(children.iter().map(|c| c.id));
             // The keys take the blend's text wrap options, and the spine does not.
-            let wrap = n.text_wrap_to_give(children.iter().map(Arc::as_ref));
-            nodes.extend(children.iter().map(|c| Arc::unwrap_or_clone(Node::with_text_wrap(c, wrap))));
+            nodes.extend(n.parts_with_text_wrap(children.clone()).into_iter().map(Arc::unwrap_or_clone));
             // What the blend itself carries stays on a group around what it gave back, but for the
             // text wrap options, which the keys take unless they are too large together, and the
             // visible Pathfinder effects, which would combine the keys. These stay where a 3D effect
@@ -210,16 +211,19 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *b, nodes)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, keys.iter().copied())?;
         if groups.is_empty() {
             sel.set(spines.iter().chain(&keys).copied());
         } else {
             sel.set(groups.iter().copied());
         }
         Ok((keys, spines, groups))
-    })?;
+    };
+    let ((ids, spines, groups), wrap_dropped) = with_dropped(|| s.edit("Release Blend", release))?;
     let mut r = ids_json(&ids);
     r["spines"] = json!(spines.iter().map(|i| i.0).collect::<Vec<_>>());
     r["groups"] = json!(groups.iter().map(|i| i.0).collect::<Vec<_>>());
+    warn_dropped(&mut r, wrap_dropped);
     Ok(r)
 }
 
@@ -920,16 +924,18 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let (ids, left) = s.edit("Expand Blend", |d, sel| {
+    let expand = |d: &mut Document, sel: &mut Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+        let before = d.clone();
         let (ids, left) = before_expanding(d, &blends)?;
-        for b in &ids {
-            expand_blend(d, *b)?;
-        }
+        d.keep_envelope_sources_each(&ids, expand_blend)?;
+        fit_expanded_wraps(&before, d, &ids)?;
         sel.set(ids.iter().copied());
         Ok((ids, left))
-    })?;
+    };
+    let ((ids, left), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
     let mut reply = ids_json(&ids);
     report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+    warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
@@ -1073,22 +1079,27 @@ pub(crate) fn expand_blends(
     }
     blends.retain(|id| !kept.is_some_and(|kept| kept.contains(id)) && d.node(*id).is_some_and(&pick));
     refuse_painted(kept.is_none() && !blends.is_empty() && paints_effects_under(d, roots))?;
-    live::with_generation_budget(*left, || {
-        for &id in &blends {
-            let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
-            let _marks = marks_around(d, id);
-            let scope = PaintScope::of(d, id);
-            expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
-            if let Some(stored) = &stored {
-                settle_blend_art(&mut n, Some(stored));
+    let expand = |d: &mut Document| -> Result<()> {
+        live::with_generation_budget(*left, || {
+            for &id in &blends {
+                let (mut n, mut stored) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
+                let _marks = marks_around(d, id);
+                let scope = PaintScope::of(d, id);
+                expand_blend_tree(d, &mut n, left, (kept, stored.as_mut()), scope)?;
+                if let Some(stored) = &stored {
+                    settle_blend_art(&mut n, Some(stored));
+                }
+                fix_ids(d, &mut n);
+                settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+                d.release_moved_connector_ends(&mut n);
+                *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
             }
-            fix_ids(d, &mut n);
-            settle_object_pieces(d, &mut n, in_clipping_path(d, id));
-            d.release_moved_connector_ends(&mut n);
-            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
-        }
-        Ok(blends)
-    })
+            Ok(())
+        })
+    };
+    // The box of a blend holds its spine, which its steps need not reach.
+    d.keep_envelope_sources(&blends, expand)?;
+    Ok(blends)
 }
 
 /// `n`, an object of `d` or art of one of its symbols, with each blend that Expand Appearance bakes an
@@ -1112,7 +1123,7 @@ fn bake_blends(
     left: &HashSet<NodeId>,
     room: &mut usize,
 ) -> Option<Node> {
-    if joins_members(n) || (!around && left.contains(&n.id)) {
+    if joins_members(Some(&*d), n) || (!around && left.contains(&n.id)) {
         return None;
     }
     let baked = around || n.appearance.effects.iter().any(bakes);
@@ -1178,6 +1189,7 @@ fn expand_blend_tree(
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     let clip_at = n.clipping_path_index();
     let (clip, rest) = (scope.member(n, true), scope.member(n, false));
+    let source = live::envelope_source(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
     let mut stored = stored.and_then(Node::children_mut).filter(|s| s.len() == children.len());
     for (i, child) in children.iter_mut().enumerate() {
@@ -1186,6 +1198,7 @@ fn expand_blend_tree(
             expand_blend_tree(d, Arc::make_mut(child), left, (kept, stored), if clip_at == Some(i) { clip } else { rest })?;
         }
     }
+    live::keep_envelope_source(n, source);
     Ok(())
 }
 

@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Font Sheet",
         ["Object", "Plug-ins", "Type Tools"],
         None,
-        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), sizes?: [pt…] (1–8 distinct sizes, each 1..1296; replaces size. Each font is sampled at every size in the order given), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; the error for an unavailable family includes any font folder problems; an error with any filter, an empty one included), allStyles?: false (true: sample each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font and, when there are several sizes, its point size, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards), artboard?: n (0-based; the artboard the first page is; default: the active one), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it)} set the sample text in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, every line aligned left (right-to-left samples too), flowed down the columns of the active artboard, or artboard `artboard` (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. A font that lacks a glyph needed by the sample stays on the sheet, and its name is listed in `fallback` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], fallback: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
+        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), sizes?: [pt…] (1–8 distinct sizes, each 1..1296; replaces size. Each font is sampled at every size in the order given), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; the error for an unavailable family includes any font folder problems; an error with any filter, an empty one included), allStyles?: false (true: sample each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font and, when there are several sizes, its point size, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards), artboard?: n (0-based; the artboard the first page is; default: the active one), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it)} set the sample text in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, every line aligned left (right-to-left samples too), flowed down the columns of the active artboard, or artboard `artboard` (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. A font that lacks a glyph needed by the sample stays on the sheet, and its name is listed in `fallback` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], fallback: [family, or family and style…], artboards: [index…] (the artboards added), warning?, warningDetails?: [each warning by itself]}",
         has_doc,
         font_sheet
     )]
@@ -287,6 +287,7 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let warnings: Vec<String> = skipped_warning(&skipped).into_iter().chain(fallback_warning(&fallback)).collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }
@@ -324,7 +325,8 @@ fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextO
     if t.runs.len() == 2
         && let (Some(label), Some(sample)) = (ink[0], ink[1])
     {
-        let overlap = label.y1 - sample.y0;
+        let strokes: f64 = t.runs.iter().map(|run| run.style.stroke_outset()).sum();
+        let overlap = label.y1 - sample.y0 + strokes;
         if overlap > 0.0
             && let Some(run) = t.runs.get_mut(1)
         {
@@ -336,9 +338,10 @@ fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextO
 }
 
 /// How far the ink of laid-out type `t` reaches above and below its first baseline, underline and
-/// strikethrough bars included; none when nothing draws.
+/// strikethrough bars and the characters' strokes included; none when nothing draws.
 fn ink_extent(t: &TextObject) -> (f64, f64) {
-    t.cached_ink.and_then(|(_, ink)| ink).map_or((0.0, 0.0), |b| ((-b.y0).max(0.0), b.y1.max(0.0)))
+    let stroke = t.char_stroke_outset();
+    t.cached_ink.and_then(|(_, ink)| ink).map_or((0.0, 0.0), |b| ((stroke - b.y0).max(0.0), (b.y1 + stroke).max(0.0)))
 }
 
 /// The warning a sheet that left fonts out gives, naming the first few.

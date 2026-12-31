@@ -58,7 +58,7 @@ pub use tabs_lists::{
 };
 pub(crate) use wrap::outline_units_together;
 pub use wrap::{
-    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap,
+    MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, overlap_masks_in, resolve_symbol_wrap,
     resolve_symbol_wrap_with_context, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, symbol_wrap_sources,
     wrap_copy_units, wrap_ids_with_area_type_below, wrap_members, wrap_outline, wrap_outline_units, wrap_source_objects, wrap_sources, wrap_work,
     wrapped_area_type,
@@ -102,14 +102,15 @@ pub struct TextObject {
     /// Threaded text: the first paragraph continues from the frame before this one in its thread,
     /// so its first line here has no first-line indent and no list marker. The engine sets it for
     /// every frame of a thread when the story flows through them and when a file opens, and clears
-    /// it on a frame that leaves its thread and on a copy. Not saved.
-    #[serde(skip)]
+    /// it on a frame that leaves its thread and on a copy. A copy in the art of a symbol, a pattern or
+    /// an opacity mask keeps it, so the file saves it when it is on.
+    #[serde(default, rename = "firstParaContinues", skip_serializing_if = "crate::skip::is_default")]
     pub first_para_continues: bool,
     /// Threaded text whose first paragraph continues ([`TextObject::first_para_continues`]): the
     /// last character of that paragraph in the frames before that a repeat mark could stand for
     /// (Kurikaeshi Moji Shori), or None. The engine sets it with `first_para_continues`; layout
-    /// reads it only while `first_para_continues` is on. Not saved.
-    #[serde(skip)]
+    /// reads it only while `first_para_continues` is on. Saved like that one.
+    #[serde(default, rename = "firstParaLead", skip_serializing_if = "Option::is_none")]
     pub first_para_lead: Option<char>,
     /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
     /// counting the parts of them that other frames hold. The engine sets it for every frame of a

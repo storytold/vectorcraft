@@ -7,9 +7,8 @@ use craft::behavior::{IconId, Mixed, Proposal};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::theme::{Srgba, Variant};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Text;
-use craft::ui::layout_components::Row;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{IconSpec, MixedMark};
 use craft::ui::runtime::env::Env;
@@ -19,8 +18,9 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::NodeKind;
 
-use super::{Chip, Offer, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, icon_only};
+use super::{Chip, Offer, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, TASK_BAR_UNITE, icon_only};
 use crate::dock::inputs::generation;
+use crate::field_grid::bar_lines;
 use crate::panels::properties::{focus_off_canvas, previewing_type};
 use crate::panels::{character, color, color_key, paint_chip_for, stroke, task_bar_paint_popover_open};
 use crate::{VectorcraftApp, font_menu, free_transform};
@@ -43,6 +43,8 @@ pub(super) struct Shown {
     lock: (String, bool),
     /// Whether Connect or Join can run for the current selection.
     join: bool,
+    /// The shortcut tooltip for Unite.
+    unite_tip: Option<String>,
     /// A generation of every value the members show ([`generation`]).
     values: u64,
     /// Whether a Fill or Stroke chip opens its color palette at the chip (Task Bar Fill and Stroke Popovers).
@@ -59,14 +61,15 @@ impl Shown {
         let (fill, stroke, fill_mixed, stroke_mixed) = paints;
         let mixed = (fill_mixed, stroke_mixed);
         let palettes = app.session.prefs.task_bar_paint_popover;
-        // The Lock button is on while Object › Lock › Selection is. Its tip names the key that command has on this
-        // platform, as the menus write it.
-        let name = match crate::menus::shortcut_of(app, "object.lock") {
-            Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
-            None => tl!("Lock").to_string(),
-        };
+        // The Lock button is on while Object › Lock › Selection is. Its tip names every key that command has on
+        // this platform, as the menus write one.
+        let name = crate::keymap::with_keys(tl!("Lock"), &crate::menus::all_shortcuts_of(app, "object.lock"));
         let lock = (name, crate::menus::enabled(app, "object.lock"));
         let join = offer.actions.iter().any(|(_, _, cmd, _)| *cmd == "path.join") && crate::menus::enabled(app, "path.join");
+        let unite_tip = offer.actions.iter().find(|(_, _, cmd, _)| *cmd == TASK_BAR_UNITE).and_then(|(label, _, _, _)| {
+            let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+            crate::panels::pathfinder::shape_mode_shortcut_tip(app, "object.pathfinder.unite", label, members, ctx.input(|i| i.modifiers.alt))
+        });
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
         let tool = (offer.fidelity, offer.transform.clone(), offer.dimension.clone());
         let offered = (offer.actions.clone(), offer.chips.clone(), tool, offer.shape.is_some());
@@ -76,11 +79,11 @@ impl Shown {
             offer.chips.contains(&chip).then(|| (digest(), mixed, color_key(), app.session.fill_active, palettes))
         };
         let painted = (pictured(Chip::Fill, &fill, fill_mixed), pictured(Chip::Stroke, &stroke, stroke_mixed));
-        let values = generation(ctx, "task-bar", (offered, painted, lock.clone(), join, type_shown, crate::i18n::current()));
+        let values = generation(ctx, "task-bar", (offered, painted, lock.clone(), join, unite_tip.clone(), type_shown, crate::i18n::current()));
         let live = (offer.fonts && previewing_type(app)) || task_bar_paint_popover_open(app);
         #[cfg(test)]
         let live = live || runs::every_pass();
-        Shown { fill, stroke, mixed, lock, join, values, palettes, live }
+        Shown { fill, stroke, mixed, lock, join, unite_tip, values, palettes, live }
     }
 }
 
@@ -126,7 +129,7 @@ struct MembersProps<'a> {
     app: &'a mut VectorcraftApp,
     #[memo_props(covered_by = "values", reason = "`values` follows what the members show of the offer")]
     offer: &'a Offer,
-    #[memo_props(covered_by = "values", reason = "`values` follows the paints and the Lock and Join buttons")]
+    #[memo_props(covered_by = "values", reason = "`values` follows the paints and the Lock, Join and Unite buttons")]
     shown: &'a Shown,
     /// [`Shown::values`].
     values: u64,
@@ -213,7 +216,7 @@ fn show_members(p: &mut MembersProps<'_>, ui: &mut Ui) -> (f32, f32, bool) {
     if p.room.is_finite() {
         ui.set_max_width(p.room);
     }
-    let popover = Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| row(p, ui)).inner;
+    let popover = bar_lines(ui, |ui| row(p, ui));
     let size = ui.min_rect().size();
     (size.x, size.y, popover == Some(true))
 }
@@ -255,7 +258,13 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
             }
         } else {
             let enabled = *cmd != "path.join" || shown.join;
-            let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).enabled(enabled).show(ui);
+            let mut button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).enabled(enabled);
+            if *cmd == TASK_BAR_UNITE
+                && let Some(tip) = &shown.unite_tip
+            {
+                button = button.tooltip(tip.clone());
+            }
+            let button = button.show(ui);
             if button.clicked() {
                 p.picked.send(Picked::Run(cmd, params.clone(), button.mods.alt));
             }

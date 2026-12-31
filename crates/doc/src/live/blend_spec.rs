@@ -151,6 +151,11 @@ pub struct BlendSpec {
     /// Composite keys for measuring Smooth Color after separation changes strokes and fills.
     #[serde(skip)]
     pub plate_source_keys: Vec<Arc<Node>>,
+    /// In a copy of a blend with Align to Path whose keys are where it draws them
+    /// ([`crate::hit::placed_keys`]), the keys as the document stores them. The steps are made from those
+    /// and turned after that. Empty in any other blend.
+    #[serde(skip)]
+    pub stored_keys: Vec<Arc<Node>>,
     /// Which numbering of its points the spine has ([`Self::renumber_spine`]).
     #[serde(skip)]
     pub spine_numbering: SpineNumbering,
@@ -379,9 +384,16 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
-    /// Whether the steps turn with the spine they sit on.
+    /// Whether the steps turn with the spine they sit on, which without a stored spine is the lines
+    /// between the centers of the keys.
     pub(crate) fn turns_steps(&self) -> bool {
-        self.spine.is_some() && self.orientation == BlendOrientation::AlignToPath
+        self.orientation == BlendOrientation::AlignToPath
+    }
+
+    /// The keys of this blend as the document stores them, when `keys` are placed copies of them
+    /// ([`Self::stored_keys`]).
+    pub(crate) fn stored_keys_of(&self, keys: &[Arc<Node>]) -> Option<&[Arc<Node>]> {
+        (!keys.is_empty() && self.stored_keys.len() == keys.len()).then_some(self.stored_keys.as_slice())
     }
 
     /// The start anchor of key `i` (see [`Self::starts`]).

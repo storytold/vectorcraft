@@ -66,6 +66,7 @@ mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
     mod pastes;
+    pub(crate) use pastes::is_held;
 }
 mod file_asks;
 pub mod find_font;
@@ -309,14 +310,13 @@ pub struct VectorcraftApp {
     clipboard_publishing: sysclip::Publishing,
     /// A URL to open through egui in the next frame's tick.
     pending_url: Option<String>,
-    /// `VECTORCRAFT_TITLEBAR` chose this window's frame (Linux and the BSDs), so Preferences › User
-    /// Interface › System Title Bar and VectorCraft Title Bar on Every Desktop do not apply while
-    /// it is set. `false` unless the host sets it.
-    pub titlebar_from_env: bool,
-    /// Linux and the BSDs: `VECTORCRAFT_TITLEBAR` is unset and the desktop would draw the window's
-    /// frame on this session with Preferences › User Interface › System Title Bar on or off while
-    /// VectorCraft Title Bar on Every Desktop is off, so the dialog says so under System Title Bar.
-    /// Set by the desktop app from the frame decision when it opens the window; `false` elsewhere.
+    /// The environment variable that chose this window's frame, `VECTORCRAFT_TITLEBAR` or
+    /// `CRAFT_TITLEBAR`: Preferences › User Interface › Title Bar (System Title Bar on Windows) does
+    /// not apply while it is set. `None` unless the host sets it.
+    pub titlebar_from_env: Option<&'static str>,
+    /// Linux and the BSDs: the desktop draws the window's frame on this session with Preferences ›
+    /// User Interface › Title Bar on Automatic, and the note under that choice says so. Set by the
+    /// desktop app from the frame decision when it opens the window; `false` elsewhere.
     pub desktop_keeps_frame: bool,
     /// macOS: Window › Application Frame, as far as the host has taken the main window's frame away
     /// ([`Self::set_frame_phase`]).
@@ -461,8 +461,8 @@ pub struct VectorcraftApp {
     pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
-    /// The Print dialogs' records.
-    pub(crate) print_dialog: dialogs::print::PrintDialogs,
+    /// The Print dialogs' records. Boxed: they are large.
+    pub(crate) print_dialog: Box<dialogs::print::PrintDialogs>,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
@@ -507,6 +507,8 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// Whether [`Self::automation_roots`] grants any file now, for an agent started without folders.
+    outside: app::OutsideFolders,
     /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).

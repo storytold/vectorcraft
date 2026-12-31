@@ -118,7 +118,27 @@ pub fn painted_extent_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if !n.visible {
         shown.to_mut().visible = true;
     }
-    brush_fx::without_points(|| craft_geom::union_opt(effect_bounds(symbols, &shown), fx::brush_art_bounds(symbols, &shown)))
+    let n: &Node = &shown;
+    brush_fx::without_points(|| {
+        with_brush_art(symbols, n, || fx::made_live_brush_art(symbols, n), || fx::brush_art_bounds(symbols, n), |symbols| effect_bounds(symbols, n))
+    })
+}
+
+/// The bounds of `n` that `bounds` measures, grown to its brush art. `live` gives that art when it
+/// holds all the brush art of the live objects and symbol instances in `n`
+/// ([`fx::made_live_brush_art`]); `bounds` then measures each brushed stroke by its width
+/// ([`fx::boxes_beside_brush_art`]). Otherwise `bounds` leaves room for the brush art in them, and
+/// `brush_art` measures all of it.
+fn with_brush_art(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    live: impl FnOnce() -> Option<Option<Rect>>,
+    brush_art: impl FnOnce() -> Option<Rect>,
+    bounds: impl FnOnce(&SymbolBoxes) -> Option<Rect>,
+) -> Option<Rect> {
+    let Some(art) = fx::sharing_live_brushes(live) else { return craft_geom::union_opt(bounds(symbols), brush_art()) };
+    let own = fx::boxes_beside_brush_art(symbols, n);
+    craft_geom::union_opt(brush_fx::without_brush_art(|| bounds(&own)), art)
 }
 
 enum BrushHitBounds {
@@ -282,7 +302,9 @@ pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// measure reads and its limits, as the members of one group do.
 pub fn output_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     let _brushes = BrushOwners::name();
-    fx::brush_art_bounds_each(symbols, |brush_art| export_bounds_each(symbols, |bounds| f(&|n| craft_geom::union_opt(bounds(n), brush_art(n)))))
+    fx::brush_art_bounds_each(symbols, |brush_art| {
+        export_bounds_each(symbols, |bounds| f(&|n| fx::keeping_live_brush_art([n], || craft_geom::union_opt(bounds(n), brush_art(n)))))
+    })
 }
 
 impl crate::Renderer {
@@ -356,11 +378,7 @@ pub(crate) fn effect_bounds_with(
             // instance or placed document does not. Reuse viewport bounds only without those
             // dependencies, or for an object's own 3D art.
             (Some(r), Some(a))
-                if !brush_fx::holds_brushed(symbols, a)
-                    && ((!crate::node_checks::holds_pathfinder(n)
-                        && !crate::node_checks::holds_instance(n)
-                        && !crate::node_checks::holds_placed_document(n))
-                        || crate::node_checks::measures_three_d(n)) =>
+                if !brush_fx::holds_brushed(symbols, a) && (!crate::node_checks::holds_output_art(n) || crate::node_checks::measures_three_d(n)) =>
             {
                 r.bounds_of(symbols, a)
             }
@@ -601,8 +619,13 @@ pub fn drawn_bounds_without_guides_with(symbols: &SymbolBoxes, n: &Node) -> Opti
 
 /// The bounds of what `n`, without the view `items` in it, draws, its brush art included.
 fn bounds_without_items(symbols: &SymbolBoxes, n: &Node, items: crate::view_items::ViewItems) -> Option<Rect> {
-    let drawn = with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items));
-    craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
+    with_brush_art(
+        symbols,
+        n,
+        || fx::made_live_brush_art_without(symbols, n, items),
+        || fx::brush_art_bounds_without(symbols, n, items),
+        |symbols| with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items)),
+    )
 }
 
 /// The bounds of the brush art that `n` draws, including brush art in its members, symbol instances and
@@ -658,7 +681,26 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
 /// Measure objects as [`drawn_bounds_with_brush_art`] does, using one brush measurement pass.
 /// The objects share the brush lookups, placement allowance and cached measurements.
 pub fn drawn_bounds_with_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
-    fx::brush_art_bounds_each(symbols, |brush_art| f(&|n| craft_geom::union_opt(drawn_bounds_with(symbols, n), brush_art(n))))
+    let _brushes = BrushOwners::name();
+    fx::with_brush_art_bounds(symbols, |brush_art, _, work| {
+        let live = |n: &Node| fx::made_live_brush_art_within(symbols, n, work);
+        f(&|n| with_brush_art(symbols, n, || live(n), || brush_art(n), |symbols| drawn_bounds_with(symbols, n)))
+    })
+}
+
+/// Measure objects as [`drawn_bounds_with_brush_art`] does, each in the boxes given with it and with a
+/// placement allowance of its own: its bounds do not depend on the objects measured before it. The
+/// objects are in one document and share the brush lookups.
+pub fn drawn_bounds_with_brush_art_apart<R>(f: impl FnOnce(&dyn Fn(&SymbolBoxes, &Node) -> Option<Rect>) -> R) -> R {
+    let _brushes = BrushOwners::name();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    brush_fx::without_points(|| {
+        f(&|symbols, n| {
+            let live = || fx::made_live_brush_art_with(symbols, &brushes, n);
+            let brush_art = || fx::object_brush_bounds(symbols, &brushes, n, false);
+            with_brush_art(symbols, n, live, brush_art, |symbols| drawn_bounds_with(symbols, n))
+        })
+    })
 }
 
 /// For a path, compound path, type, image or symbol instance whose own Rasterize effect is followed by

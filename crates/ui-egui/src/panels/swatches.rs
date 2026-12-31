@@ -657,7 +657,7 @@ const POPOVER_COLUMNS: u16 = 8;
 /// width from its content (a popover); 0 where it is given its width (the panel).
 fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        super::empty_state(ui, "dc-swatches-panel", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
     }
     // A drag whose rows were all replaced or removed since it started (or that started in another
@@ -1395,7 +1395,7 @@ pub(super) fn kind_icons(paint: &Paint, global: bool, spot: bool) -> Vec<(IconSp
             };
             vec![(svg(icon), describe(paint, global, spot))]
         }
-        Paint::Pattern { .. } => vec![(svg("grid-3x3"), tl!("Pattern").to_string())],
+        Paint::Pattern { .. } => vec![(svg("dc-pattern-panel"), tl!("Pattern").to_string())],
         Paint::None => vec![],
     }
 }

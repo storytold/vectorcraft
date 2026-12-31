@@ -1,12 +1,15 @@
 //! Symbol instances replaced by their art.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::json;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::text::wrap_outline_units;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 use vectorcraft_engine_base::{EngineError, Result};
 
-use crate::wraps::note_dropped;
+use crate::expand::reads_own_paint;
+use crate::wraps::{note_dropped, pieces_join, runs_inside};
 
 /// The natural size `d` records for symbol `name` (`None` when it records none).
 pub fn stored_natural_size(d: &Document, name: &str) -> Option<(f64, f64)> {
@@ -30,13 +33,23 @@ pub fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, f64)>) 
 /// the art or on a wrapper when the art already has a mask, and so do its attributes. The art or the
 /// wrapper has the instance's mode in a compound shape ([`Node::stand_in_for`]). The wrapper carries the instance's
 /// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle, and
-/// the text wrap options that the art has in the symbol.
-pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
+/// the text wrap options that the art has in the symbol. An instance draws no fills or strokes of its own,
+/// so the wrapper gets none, unless the faces that a 3D effect builds from the instance follow them
+/// ([`reads_own_paint`], which takes `solid`).
+pub fn expanded_instance(d: &mut Document, inst: &Node, solid: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
-    let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
-    let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
-    let mut art = d.reid_with_connectors(&art);
+    let own = sym.art.clone();
+    let art = vectorcraft_doc::symbol_overrides::instance_art(&own, inst);
+    let placed = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
+    let mut art = d.reid_with_connectors(&placed);
+    if d.symbol_nine_slice(symbol).is_some() {
+        // The guides change the distances in a symbol set, so its copy takes the Symbol Set Density of the
+        // set in the symbol here. A density under the id of an object on a layer is that object's.
+        let mut densities = d.set_densities_of(std::slice::from_ref(&*own));
+        densities.retain(|id, _| d.node(*id).is_none());
+        d.carry_set_densities(&placed, &art, &densities);
+    }
     art.keep_connector_routes();
     let mask = &inst.extras().mask;
     let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
@@ -53,6 +66,11 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.extras_mut().wrap = wrap;
         group.bbox_angle = inst.bbox_angle;
         group.appearance.effects = effects;
+        // Only an effect of the instance reads its paint, so an instance that needs it always gets the wrapper.
+        if reads_own_paint(d, inst, solid) {
+            group.appearance.items = inst.appearance.items.clone();
+            group.appearance.contents_index = inst.appearance.contents_index;
+        }
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;
@@ -74,21 +92,66 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
 /// ([`Node::take_text_wrap`]). When the art is a group whose objects share text wrap options, these
 /// objects take the instance's instead, unless they are too large together
-/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options keeps those the
-/// symbol's art has, and the loss is noted ([`note_dropped`]) unless those are the same.
+/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options, or art or an object in
+/// it with too many pieces to join for them ([`pieces_join`]), keeps those it has in the symbol, and the
+/// loss is noted ([`note_dropped`]). When those are the same, art that is too large keeps them without a
+/// note, and what has too many pieces has none.
 pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
-    if art.replace_shared_text_wrap(inst) {
+    take_nested_instance_wrap(art, inst, |_| None);
+}
+
+/// [`take_instance_wrap`] for `art` with instances that the command expands too. `settled` gives a copy of
+/// `art` with those expanded, in which the objects keep their ids and the art of an instance, or each member
+/// when they share options, has the options of the instance. The limits go by that copy. Without one they go by `art`.
+pub fn take_nested_instance_wrap(art: &mut Node, inst: &Node, settled: impl FnOnce(&Node) -> Option<Node>) {
+    let Some(wrap) = inst.extras().wrap else { return };
+    let found = art.found_text_wrap();
+    let settled = settled(art);
+    let settled = settled.as_ref();
+    if art.replace_shared_text_wrap_sized(inst, |n| settled.unwrap_or(n).found_wrap_units()) {
+        if runs_inside(wrap) && pieces_join(inst) {
+            let mut unjoined = HashSet::new();
+            settled.unwrap_or(art).walk(&mut |n| {
+                if n.extras().wrap.is_some() && !pieces_join(n) {
+                    unjoined.insert(n.id);
+                }
+            });
+            restore_unjoined(art, inst, found, &unjoined);
+        }
         return;
     }
     let own = art.extras().wrap;
-    let found = art.found_text_wrap();
     // Objects that share options keep them only when they are too large for the instance's.
     let members_too_large = own.is_none() && found.is_some();
-    let dropped = art.take_text_wrap(inst) || members_too_large;
-    if own.is_some() && art.extras().wrap.is_none() {
-        art.extras_mut().wrap = own;
+    let too_large = art.take_text_wrap_sized(inst, |n| wrap_outline_units(settled.unwrap_or(n))) || members_too_large;
+    let taken = art.extras().wrap.is_some_and(runs_inside);
+    let unjoined = taken && pieces_join(inst) && !pieces_join(settled.unwrap_or(art));
+    if unjoined || (own.is_some() && art.extras().wrap.is_none()) {
+        art.extras_mut().wrap = own.filter(|_| !unjoined || own != Some(wrap));
     }
-    note_dropped(dropped && inst.extras().wrap.is_some() && found != inst.extras().wrap);
+    note_dropped(unjoined || (too_large && found != Some(wrap)));
+}
+
+/// Give the shown objects in `art` that took the options of `inst` for the ones they shared, `found`, those
+/// back when they are among `unjoined`, the objects with too many pieces to join for the new ones, or none
+/// when `found` is the same. Notes the loss ([`note_dropped`]).
+fn restore_unjoined(art: &mut Node, inst: &Node, found: Option<TextWrap>, unjoined: &HashSet<NodeId>) {
+    if art.extras().wrap.is_some() {
+        if unjoined.contains(&art.id) {
+            art.extras_mut().wrap = found.filter(|_| found != inst.extras().wrap);
+            note_dropped(true);
+        }
+        return;
+    }
+    let clip = art.clipping_path_index();
+    if !matches!(art.kind, NodeKind::Group { .. }) {
+        return;
+    }
+    for (i, c) in art.children_mut().into_iter().flatten().enumerate() {
+        if Some(i) != clip && c.visible && c.holds_text_wrap() {
+            restore_unjoined(Arc::make_mut(c), inst, found, unjoined);
+        }
+    }
 }
 
 /// The placement estimate for instance `inst` in `d`: its
@@ -128,15 +191,16 @@ pub fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
 }
 
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
-/// Repeat expansion, which must lay out their live Repeats before baking their sources.
-pub fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64, mut depth: usize) -> Result<usize> {
+/// Repeat expansion, which must lay out their live Repeats before baking their sources. `solid` is as for
+/// [`expanded_instance`].
+pub fn expand_colored_instance(d: &mut Document, art: &mut Node, solid: bool, left: &mut u64, mut depth: usize) -> Result<usize> {
     while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() && !sampled_instance_stays_linked(art) {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::art::TOO_DEEP.into()));
         }
         let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
         *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
-        let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        let mut placed = expanded_instance(d, art, solid).ok_or_else(refusal)?;
         take_instance_wrap(&mut placed, art);
         placed.visible &= art.visible;
         placed.locked |= art.locked;
@@ -151,9 +215,9 @@ pub fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64,
 /// replaced.
 pub fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
-    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
+    let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    art.id = id;
+    d.take_instance_id(&mut art, id);
     take_instance_wrap(&mut art, &inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;
@@ -220,6 +284,13 @@ pub struct InstanceClip {
 }
 
 impl InstanceClip {
+    /// Whether an envelope around the object bends the art of an instance at this place. The envelope maps
+    /// its contents from bounds that have an instance as a square of a fixed size, so the instance becomes
+    /// art together with the envelope, and stays an instance before that.
+    pub(crate) fn bends_art(self) -> bool {
+        self.in_envelope && !self.adds_nothing
+    }
+
     /// The place of object `id` of `d`.
     pub fn of(d: &Document, id: NodeId) -> Self {
         let mut clip = Self::default();
