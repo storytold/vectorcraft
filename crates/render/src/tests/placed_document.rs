@@ -2453,6 +2453,82 @@ fn on_screen_an_effect_shows_the_saved_preview_of_a_file_that_cannot_be_read() {
     assert_eq!(render(&d, true).pixel(50, 30), [255, 0, 0, 255], "and shows again");
 }
 
+/// On screen, a file that an effect or a live object shows and that can't be read is not asked for in
+/// every frame when another document has it read, and is tried again after the pause, also when that
+/// other document was drawn in between. The screen is told once the file can be shown.
+#[test]
+fn on_screen_a_file_kept_read_for_another_document_is_tried_again_only_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    for made in ["effect", "envelope"] {
+        can_read(false);
+        let key = format!("later-back-asked-{made}");
+        // The other document stores the whole file, this one only its preview.
+        let stored = remade(doc_with(&key, key.as_bytes()), |_, placed| reshaped(placed, made));
+        parse_file(&stored, &placed_node(50, &key, 40.0, 20.0, Affine::IDENTITY));
+        let d = remade(preview_only_doc(&key), |_, placed| reshaped(placed, made));
+        let frame = || {
+            let pixel = render(&d, true).pixel(50, 30);
+            settle();
+            pixel
+        };
+        assert_eq!(frame(), [255; 4], "{made}: the preview");
+        let tried = later_reads(&key).len();
+        assert_ne!(tried, 0, "{made}: a worker tried it");
+        for _ in 0..3 {
+            assert_eq!(frame(), [255; 4], "{made}: the preview");
+        }
+        assert_eq!(later_reads(&key).len(), tried, "{made}: not asked for in every frame");
+        for progressive in [true, false] {
+            let shown = render(&stored, progressive).pixel(50, 30);
+            settle();
+            assert_ne!(shown, [255; 4], "{made}: the other document shows the file");
+        }
+        can_read(true);
+        assert_eq!(frame(), [255; 4], "{made}: the preview during the pause");
+        assert_eq!(later_reads(&key).len(), tried, "{made}: not tried again during the pause");
+        placed_document::end_pauses();
+        let from = placed_document::generation();
+        frame();
+        assert_eq!(later_reads(&key).len(), tried + 1, "{made}: tried again once after the pause");
+        let told = placed_document::made_between(from, placed_document::generation()).expect("the files named since");
+        assert!(told.contains(&key), "{made}: named for redraw: {told:?}");
+        assert_ne!(frame(), [255; 4], "{made}: the file's art");
+        assert_eq!(later_reads(&key).len(), tried + 1, "{made}: no other read");
+    }
+}
+
+#[test]
+fn nested_preview_bytes_change_the_canvas_read_state_even_with_a_kept_read() {
+    use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_cached};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    let inner_key = "later-back-nested-kept";
+    let outer_key = "outer-nested-kept";
+    let d = doc_with(outer_key, format!("places {inner_key}").as_bytes());
+    let NodeKind::PlacedDocument(outer) = &d.node(NodeId(50)).unwrap().kind else { panic!("expected a placed document") };
+    let inner = placed_node(2, inner_key, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(inner) = inner.kind else { panic!("expected a placed document") };
+    let inner = inner.within(outer, None);
+    let kept = read(&inner, &Arc::new(inner_key.as_bytes().to_vec())).unwrap();
+    let preview = white_preview();
+
+    can_read(false);
+    placed_document::read_for_effect(outer, &d.images[outer_key]);
+    assert_eq!(later_reads(inner_key).len(), 1);
+    assert!(full_bytes_cached(&inner, &preview).is_none());
+    let before = placed_document::reads_state(outer);
+
+    can_read(true);
+    assert!(full_bytes(&inner, &preview).is_some());
+    assert!(Arc::ptr_eq(&read_cached(&inner).unwrap(), &kept));
+    assert_ne!(placed_document::reads_state(outer), before, "the canvas must redraw even though the read stayed the same");
+    assert_eq!(later_reads(inner_key).len(), 2, "checking the canvas state does not read files");
+}
+
 /// On screen, a file whose art can place images, shown in an image that a Transform effect places, is read
 /// again once its read is let go, since its bitmap is made without the image around it. While the read is
 /// kept, the file is drawn exactly and nothing is asked for.

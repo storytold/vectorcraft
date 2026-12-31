@@ -936,6 +936,9 @@ struct NestedRead {
     last_read: u64,
     /// When the pause ends that followed the last failed read for a bitmap ([`read_for_bitmap`]).
     bitmap_pause: u64,
+    /// When the pause ends that followed the last read for effects and live objects that failed or
+    /// reached the retry limit ([`note_pause`]).
+    reshaped_pause: u64,
     /// The files of the document drawn that show it, which draw again once it is read.
     hosts: HashSet<String>,
 }
@@ -1047,6 +1050,7 @@ pub(crate) fn end_pauses() {
     nested.files.values_mut().for_each(|file| {
         file.last_read = 0;
         file.bitmap_pause = 0;
+        file.reshaped_pause = 0;
     });
     nested.pauses.iter_mut().for_each(|end| *end = 0);
     nested.waiting.values_mut().for_each(|end| *end = 0);
@@ -1113,6 +1117,9 @@ fn read_nested(mut job: NestedJob) {
                 file.failed = !done;
                 file.reads = file.reads.saturating_add(u8::from(done));
                 file.last_read = crate::clock::now();
+                if again {
+                    file.reshaped_pause = file.last_read.saturating_add(NESTED_READS_PAUSE);
+                }
                 for host in hosts {
                     wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
                 }
@@ -1774,6 +1781,8 @@ struct FileReads {
     /// The reads of those nested files, or of the saved preview of a file that could not be read,
     /// each gone once it is let go.
     nested: Vec<Weak<ReadDocument>>,
+    /// The keys of the nested files of which only the preview is stored.
+    nested_previews: Vec<String>,
     /// The keys of those of the files that could not be read, or are past the limits on them.
     unread: Vec<String>,
     /// Whether a file could not be read, other than one past the limits.
@@ -1826,9 +1835,12 @@ fn wants_read_after_pause(p: &PlacedDocument) -> bool {
 }
 
 /// Whether the file of `p`, a placed document of `doc`, is to be read again now that the pause after
-/// its last read in the background ([`note_pause`]) is over.
+/// its last read in the background ([`note_pause`]) is over. A read made for another document that does
+/// not show in `doc` ([`kept_without_bytes`]) leaves the file to be read again too.
 fn retries_after_pause(p: &PlacedDocument, doc: &Document) -> bool {
-    !wants_read(p, true) && wants_read_after_pause(p) && doc.images.get(&p.key).is_some_and(|blob| pause_over(&nested_key(p, blob, true)))
+    !wants_read(p, true)
+        && (wants_read_after_pause(p) || kept_without_bytes(p, doc))
+        && doc.images.get(&p.key).is_some_and(|blob| pause_over(&nested_key(p, blob, true)))
 }
 
 /// Whether the last reshaped read of `p` failed or reached the retry limit.
@@ -1851,8 +1863,9 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
         nested.files.retain(|_, file| file.reading);
     }
     let now = crate::clock::now();
-    nested.files.entry(key).or_default().last_read = now;
     let end = now.saturating_add(NESTED_READS_PAUSE);
+    let file = nested.files.entry(key).or_default();
+    (file.last_read, file.reshaped_pause) = (now, end);
     nested.pauses.push_back(end);
     if waits {
         wait_for_pause(&mut nested.waiting, p.key.clone(), end);
@@ -1863,10 +1876,23 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
 
 /// Whether `doc` stores only the preview of `p`'s file and the file's bytes are not at hand for this
 /// caller, so that a read made for another document does not show here
-/// ([`PlacedDocument::art_read`]). False once a background read was tried [`MOST_READS`] times.
+/// ([`PlacedDocument::art_read`]).
+fn lacks_bytes(p: &PlacedDocument, doc: &Document) -> bool {
+    doc.images.get(&p.key).is_some_and(|blob| vectorcraft_doc::placed_document::full_bytes_cached(p, blob).is_none())
+}
+
+/// Whether `p`'s file is kept read, but for another document: `doc` can't show it ([`lacks_bytes`]).
+fn kept_without_bytes(p: &PlacedDocument, doc: &Document) -> bool {
+    lacks_bytes(p, doc) && read_of_file(p).is_some()
+}
+
+/// Whether `doc` still needs the bytes of `p`'s file ([`lacks_bytes`]). False once a background read
+/// could not read them, or was tried [`MOST_READS`] times, and in the pause after that read
+/// ([`note_pause`]), also when a document that stores the whole file has had it read since.
 fn wants_bytes(p: &PlacedDocument, doc: &Document) -> bool {
     let tried = lock(&FILE_READS).get(&unread_key(p)).is_some_and(|known| known.times >= MOST_READS);
-    !tried && doc.images.get(&p.key).is_some_and(|blob| vectorcraft_doc::placed_document::full_bytes_cached(p, blob).is_none())
+    let paused = |blob| lock(&NESTED).files.get(&nested_key(p, blob, true)).is_some_and(|file| crate::clock::now() < file.reshaped_pause);
+    !tried && lacks_bytes(p, doc) && !doc.images.get(&p.key).is_some_and(paused)
 }
 
 /// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
@@ -1880,14 +1906,20 @@ fn note_known_unread(p: &PlacedDocument) {
 }
 
 /// What effects and live objects make art of `p` from now: a number that changes once its file, or
-/// one placed in it, is read or let go of.
-fn reads_state(p: &PlacedDocument) -> u64 {
+/// one placed in it, is read or let go of, or once the bytes of such a file, needed to show it where
+/// only its preview is stored, are read again or let go of.
+pub(crate) fn reads_state(p: &PlacedDocument) -> u64 {
     let mut h = DefaultHasher::new();
     let address = |read: Arc<ReadDocument>| Arc::as_ptr(&read) as usize;
+    let bytes_of = |key: &str| vectorcraft_doc::placed_document::bytes_read_again(key).map(|bytes| Arc::as_ptr(&bytes) as usize);
     vectorcraft_doc::placed_document::read_cached(p).map(address).hash(&mut h);
+    bytes_of(&p.key).hash(&mut h);
+    let mut previews = vec![];
     if let Some(known) = lock(&FILE_READS).get(&unread_key(p)) {
         known.nested.iter().for_each(|read| read.upgrade().map(address).hash(&mut h));
+        previews.clone_from(&known.nested_previews);
     }
+    previews.iter().for_each(|key| bytes_of(key).hash(&mut h));
     h.finish()
 }
 
@@ -1896,11 +1928,14 @@ fn reads_state(p: &PlacedDocument) -> u64 {
 /// most [`MAX_PLACED_READS`] of them. A file that can't be read has its saved preview read. With
 /// `background` files are read again where only their previews are stored, as inside another placed
 /// document ([`read_placed`]), one job at a time for each file ([`read_in_turn`]), and `p`'s is not
-/// tried again when it can't be.
+/// tried again when it can't be. A file that can't be read but is kept read for another document
+/// counts as one that can't be read: the files placed in it are read, and its bytes are tried again
+/// after the pause.
 fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview};
     let given_up = background && lock(&FILE_READS).get(&unread_key(p)).is_some_and(|k| k.times >= MOST_READS);
     let (mut whole, mut nested, mut unread, mut files) = (None, vec![], vec![], 0);
+    let mut nested_previews = vec![];
     let mut seen = HashSet::from([p.key.clone()]);
     let mut left = VecDeque::from([(p.clone(), blob.clone(), depth())]);
     // Those in pattern tiles are read after all others.
@@ -1908,11 +1943,16 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     // Whether a file that is not at hand was left out, which a background read gets.
     let mut left_out = false;
     let mut failed = false;
+    // Whether `p`'s own bytes could not be read, also when its file is kept read for another document.
+    let mut outer_without_bytes = false;
     while let Some((q, blob, at)) = left.pop_front().or_else(|| tiles.pop_front()) {
         let outer = q.key == p.key;
         // Used last, it stays read when there is no room for all the files placed in it.
         let _ = read_of_file(p);
         let past_limits = !outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS);
+        if !outer && !past_limits && blob.is_proxy() {
+            nested_previews.push(q.key.clone());
+        }
         let file = if (outer && given_up) || past_limits {
             None
         } else if background {
@@ -1923,6 +1963,9 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             bytes.and_then(|bytes| read(&q, &bytes))
         };
         files += usize::from(!outer);
+        let without_bytes = file.is_none() && !past_limits && full_bytes_cached(&q, &blob).is_none();
+        failed |= without_bytes;
+        outer_without_bytes |= outer && without_bytes;
         let Some(file) = file.or_else(|| read_of_file(&q)) else {
             note_unread(&q.key, false);
             nested.extend(read_saved_preview(&q, &blob).map(|read| Arc::downgrade(&read)));
@@ -1960,12 +2003,13 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
         }
         let k = known.entry(unread_key(p)).or_default();
         k.times = match background {
-            true if whole.is_some() || given_up => k.times.saturating_add(1),
+            true if given_up || whole.is_some() && !outer_without_bytes => k.times.saturating_add(1),
             true => MOST_READS,
             false if FOR_CANVAS.get() && !failed && k.times >= MOST_READS => 0,
             false => k.times,
         };
         (k.whole, k.nested, k.unread, k.failed) = (whole.unwrap_or_default(), nested, unread, failed);
+        k.nested_previews = nested_previews;
     }
 }
 
@@ -2008,7 +2052,7 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
     for p in found {
         let Some(blob) = doc.images.get(&p.key) else { continue };
         if reads_later() {
-            if !wants_read(&p, true) && wants_bytes(&p, doc) {
+            if !wants_read(&p, true) && kept_without_bytes(&p, doc) {
                 leave_file_without_bytes(&p, blob, doc);
             } else {
                 leave_reshaped_file(&p, blob);
@@ -2061,13 +2105,13 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
 }
 
 /// Have a worker read the bytes of `p`'s file (`blob`) for a later canvas frame, when the file is kept
-/// read for another document and `doc` can't show that read ([`wants_bytes`]). This frame makes the
+/// read for another document and `doc` can't show that read ([`kept_without_bytes`]). This frame makes the
 /// art of effects and live objects of the saved preview.
 fn leave_file_without_bytes(p: &PlacedDocument, blob: &ImageBlob, doc: &Document) {
     // As a file drawn as it is: one whose bytes can't be read has failed, though it is kept read.
     let later = read_later(p, blob, false);
     // Where no worker started, the bytes were read here and are at hand now.
-    if !wants_bytes(p, doc) {
+    if !lacks_bytes(p, doc) {
         return;
     }
     note_unread(&p.key, true);
@@ -2087,7 +2131,7 @@ fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<Placed
     let doc = symbols.document();
     any_placed_document(symbols, n, &mut |p| {
         if !unread.iter().any(|u| u.key == p.key && u.link.path == p.link.path) && !doc.prepared_placement(&p.key) {
-            let shown_later = if background { wants_bytes(p, doc) || retries_after_pause(p, doc) } else { holds_unreadable(p) };
+            let shown_later = if background { kept_without_bytes(p, doc) || retries_after_pause(p, doc) } else { holds_unreadable(p) };
             if wants_read(p, background) || shown_later {
                 unread.push(p.clone());
             } else {
