@@ -523,6 +523,37 @@ fn a_tapered_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
     assert!(closed(&m));
 }
 
+/// A taper that moves an upright hole off the center farther sideways than back leans its walls
+/// past the slope of the bevel they stand in. The solid stays closed, for one band and for bands
+/// that are smoothed, and its corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_tapered_upright_hole_off_the_center_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, -50.0, -50.0, 100.0, false);
+    b.move_to((20.0, -10.0));
+    b.line_to((20.0, 10.0));
+    b.line_to((21.0, 10.0));
+    b.line_to((21.0, -10.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    // Two bands, each running farther across than the taper moves the edges of the square.
+    let bent = crate::BevelProfile::new(&[(0.0, 0.0), (0.5, 0.52), (1.0, 1.0)]).unwrap();
+    for shape in [BevelShape::Classic, BevelShape::Custom(bent)] {
+        for both_sides in [false, true] {
+            let bevel = Bevel { shape, width: 7.0, height: 1.0, inside: true, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 4.0, taper: 0.5, bevel: Some(bevel), upright_holes: 2.0, ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{shape:?} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{shape:?} {both_sides}");
+        }
+    }
+}
+
 fn round_hole(b: &mut BezPath, x: f64, y: f64, r: f64) {
     let k = 0.5523 * r;
     b.move_to((x + r, y));

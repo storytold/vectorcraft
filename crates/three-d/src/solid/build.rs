@@ -978,13 +978,14 @@ fn band_face(s0: &Step, s1: &Step) -> f64 {
 }
 
 /// The direction a band between steps `s0` and `s1` faces at edge `i` of `ring`, before rotation:
-/// out, toward the face it borders. `None` for a band that runs back on a custom bevel, toward the
-/// front or toward the edge of the cap it borders: it may face in, or away from that face, and only
-/// the way its rings are wound tells ([`turned_out`]).
-fn band_outward(ring: &[Point], i: usize, s0: &Step, s1: &Step) -> Option<V3> {
+/// out, toward the face it borders. `None` where only the way its rings are wound tells
+/// ([`turned_out`]): for a band that runs back on a custom bevel, toward the front or toward the
+/// edge of the cap it borders, which may face in, or away from that face, and for a band of an
+/// upright ring, which has no slope toward that face and which a taper may lean away from it.
+fn band_outward(ring: &Ring, i: usize, s0: &Step, s1: &Step) -> Option<V3> {
     let face = band_face(s0, s1);
     let runs_back = s1.t < s0.t - 1e-12 || (s0.inset - s1.inset) * face < -1e-12;
-    (!runs_back).then(|| outward(ring, i, face))
+    (!ring.upright && !runs_back).then(|| outward(&ring.points, i, face))
 }
 
 /// The `normal` ([`newell`]) of a quad between two rings, along the near ring and back along the
@@ -1030,19 +1031,11 @@ pub(crate) const BEVEL_CREASE: f64 = 60.0;
 /// bands of the same bevel, front or back, that turn by less than [`BEVEL_CREASE`], neither of
 /// them lying flat toward the front or back (as a cap does). Such a corner takes the mean of the
 /// two bands' unit normals at that piece; every other corner is `None` and takes its face's
-/// normal. `placed` holds the ring at each step in view space, `spans` the piece of curve each edge
-/// of the ring follows, and `places` where a point of a span's curve lies on the ring at each step:
-/// the pieces' cut corners lie where [`Builder::curved_band`] puts them ([`cut_corner`]).
-fn smoothed_rows(
-    camera: &Camera,
-    ring: &[Point],
-    steps: &[Step],
-    placed: &[Vec<V3>],
-    cuts: &[usize],
-    spans: &[Option<Span>],
-    places: &[&Place],
-) -> Vec<Vec<Vec<Option<V3>>>> {
-    let n = ring.len();
+/// normal. `placed` holds the ring at each step in view space, and `places` where a point of the
+/// curve of one of the ring's spans lies on the ring at each step: the pieces' cut corners lie
+/// where [`Builder::curved_band`] puts them ([`cut_corner`]).
+fn smoothed_rows(camera: &Camera, ring: &Ring, steps: &[Step], placed: &[Vec<V3>], cuts: &[usize], places: &[&Place]) -> Vec<Vec<Vec<Option<V3>>>> {
+    let n = ring.points.len();
     let pieces = |i: usize| cuts.get(i).copied().unwrap_or(1).max(1);
     let front = camera.rotate(V3(0.0, 0.0, 1.0));
     // Each band's unit outward normal at each piece of each edge, as [`Builder::curved_band`]
@@ -1057,7 +1050,7 @@ fn smoothed_rows(
                 .map(|i| {
                     let j = (i + 1) % n;
                     let pieces = pieces(i);
-                    let span = spans.get(i).copied().flatten();
+                    let span = ring.spans.get(i).copied().flatten();
                     (0..pieces)
                         .map(|k| {
                             let (Some(a), Some(c)) = (pair.first(), pair.get(1)) else { return V3::default() };
@@ -1254,7 +1247,7 @@ pub(crate) fn extrude_surface_faces(
         let spans = band_spans(&steps, o.depth);
         let rows = if b.keeps_mesh() || crate::material::shades(&camera.view) {
             let at: Vec<&Place> = on.iter().filter_map(|k| places.get(*k)).map(|p| p as &Place).collect();
-            smoothed_rows(&camera, ring, &steps, &placed, pieces, &traced.spans, &at)
+            smoothed_rows(&camera, traced, &steps, &placed, pieces, &at)
         } else {
             vec![]
         };
@@ -1285,7 +1278,7 @@ pub(crate) fn extrude_surface_faces(
             let normals = rows.get(k).zip(rows.get(k + 1)).map(|(na, nb)| (na.as_slice(), nb.as_slice()));
             let v = [across.get(k).copied().unwrap_or(0.5), across.get(k + 1).copied().unwrap_or(0.5)];
             let mesh = BandMesh { part: part_of(s0, s1), u: &u, v, normals };
-            b.curved_band([a, c], pieces, |i| band_outward(ring, i, s0, s1), curves, side, &mesh)?;
+            b.curved_band([a, c], pieces, |i| band_outward(traced, i, s0, s1), curves, side, &mesh)?;
         }
     }
     b.cells = None;
