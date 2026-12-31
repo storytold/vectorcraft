@@ -2956,7 +2956,7 @@ mod tests {
         assert!(validate_text_regex(r"\b", true, false).is_err());
         assert!(validate_text_regex(r"\b", true, true).is_err());
         assert!(validate_text_regex("a*", true, false).is_err());
-        assert!(validate_text_regex("cat", true, false).is_ok());
+        validate_text_regex("cat", true, false).unwrap();
     }
 
     #[test]
@@ -3662,7 +3662,7 @@ mod tests {
         assert!(check_regex_time(&left, "edit.search").is_err(), "a text without a match takes time too");
         let (regex, left) = timed(Duration::from_secs(3600));
         assert_eq!(regex.ranges("aaa"), [(0, 1), (1, 2), (2, 3)]);
-        assert!(check_regex_time(&left, "edit.search").is_ok());
+        check_regex_time(&left, "edit.search").unwrap();
     }
 
     #[test]
@@ -3680,7 +3680,7 @@ mod tests {
     #[test]
     fn a_regex_that_compiles_too_large_is_an_error() {
         assert!(validate_text_regex(r"((\w{100}){100}){100}", false, false).is_err());
-        assert!(validate_text_regex(r"\w{3,8}@\w+", false, true).is_ok());
+        validate_text_regex(r"\w{3,8}@\w+", false, true).unwrap();
         assert!(validate_text_regex("a)|(b", false, true).is_err(), "the whole word form must not balance the parentheses");
     }
 
