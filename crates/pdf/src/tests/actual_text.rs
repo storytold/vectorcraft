@@ -813,6 +813,65 @@ fn actual_text_mixed_line_still_reconstructs_ordinary_rtl() {
     assert_eq!(plain(&report), "שלוםل\u{200d}اשלום");
 }
 
+/// Spans drawn next to each other from left to right are read from right to left, among letters with
+/// mappings of their own. In each span the font's glyph `m`, which has no advance and is drawn below or above
+/// the baseline, comes before or after its letter.
+#[test]
+fn spans_of_right_to_left_letters_with_marks_make_one_line_in_reading_order() {
+    let map = stream("", to_unicode(&[("6D", "05BC"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let widths = "/FirstChar 109 /LastChar 122 /Widths [0 500 500 500 500 500 500 500 500 500 500 500 500 500]";
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {widths} /ToUnicode 6 0 R >>");
+    let span = |letter: &str, glyphs: &str| format!("/Span << /ActualText {} >> BDC {glyphs} EMC ", utf16(letter));
+    let at = |x: f64, y: f64, glyph: char| format!("1 0 0 1 {x} {y} Tm ({glyph}) Tj ");
+    // The same with every glyph a drawing of its own, where the marks and their letters have no character.
+    let drawn = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /dot 7 0 R /box 8 0 R >> \
+         /Encoding << /Type /Encoding /Differences [109 /dot /box 119 /box /box] >> {widths} /ToUnicode 9 0 R >>"
+    );
+    let unnamed = to_unicode(&[("6D", "0000"), ("6E", "0000"), ("77", "05E9"), ("78", "05DD")]);
+    let (dot, letter) = ("0 0 0 0 100 100 d1 0 0 100 100 re f", "500 0 0 0 400 600 d1 0 0 400 600 re f");
+    let glyphs = [dot, letter, &unnamed].map(|content| stream("", content.as_bytes()));
+    let objects: Vec<_> = std::iter::once(map).chain(glyphs).collect();
+    let cases = [(true, 696.0), (false, 696.0), (true, 714.0), (false, 714.0)].into_iter().flat_map(|case| [(&font, case), (&drawn, case)]);
+    for (font, (mark_first, second)) in cases {
+        let pair = |x: f64, y: f64| {
+            let (mark, letter) = (at(x + 7.0, y, 'm'), at(x, 700.0, 'n'));
+            if mark_first { mark + &letter } else { letter + &mark }
+        };
+        // From the left: final mem, vav, lamed, shin.
+        let content = at(20.0, 700.0, 'x') + &span("ו", &pair(30.0, 697.0)) + &span("ל", &pair(40.0, second)) + &at(50.0, 700.0, 'w');
+        let report = import_with_report(&custom_pdf(&content, font.as_bytes(), "", &objects), &ImportOptions::default()).unwrap();
+        let read = texts(&report);
+        assert_eq!(read.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["שלום"], "mark first: {mark_first}, at {second}, {font}");
+        assert!(read[0].runs.iter().all(|run| run.style.baseline_shift == 0.0), "the letters stay on the baseline: {:?}", read[0].runs);
+    }
+    // The same glyph as a letter of its own is on a line of its own.
+    let map = stream("", to_unicode(&[("6D", "0062"), ("6E", "0061")]).as_bytes());
+    let content = span("ab", &(at(30.0, 700.0, 'n') + &at(37.0, 716.0, 'm')));
+    let report = import_with_report(&custom_pdf(&content, font.as_bytes(), "", &[map]), &ImportOptions::default()).unwrap();
+    assert_eq!(texts(&report).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["a", "b"]);
+}
+
+/// A wrapped line of right-to-left type has its last space at the left. Its letters stay where the file draws
+/// them.
+#[test]
+fn a_space_at_the_end_of_a_right_to_left_line_moves_no_letter() {
+    let map = stream("", to_unicode(&[("20", "0020"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let widths = "/FirstChar 119 /LastChar 120 /Widths [500 500]";
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {widths} /ToUnicode 6 0 R >>");
+    let open = |content: &str| {
+        let bytes = custom_pdf(content, font.as_bytes(), "", std::slice::from_ref(&map));
+        import_with_report(&bytes, &ImportOptions::default()).unwrap()
+    };
+    let bare = open("1 0 0 1 25 700 Tm (xw) Tj");
+    let spaced = open("5 Tw 1 0 0 1 20 700 Tm ( xw) Tj");
+    assert_eq!((plain(&bare).trim_end(), plain(&spaced).trim_end()), ("שם", "שם"));
+    for letter in ['ש', 'ם'] {
+        let (bare, spaced) = (character_origin(&bare, letter), character_origin(&spaced, letter));
+        assert!((bare - spaced).hypot() < 0.01, "{letter}: {bare:?}, with a space {spaced:?}");
+    }
+}
+
 #[test]
 fn actual_text_rescues_a_glyph_without_unicode() {
     // Identity-H with no ToUnicode or embedded font: CID 65535 has no character mapping.

@@ -101,16 +101,18 @@ pub(crate) fn font_chars(data: &[u8]) -> Option<HashMap<u32, char>> {
 const KANGXI: &str = "一丨丶丿乙亅二亠人儿入八冂冖冫几凵刀力勹匕匚匸十卜卩厂厶又口囗土士夂夊夕大女子宀寸小尢尸屮山巛工己巾干幺广廴廾弋弓彐彡彳心戈戶手支攴文斗斤方无日曰月木欠止歹殳毋比毛氏气水火爪父爻爿片牙牛犬玄玉瓜瓦甘生用田疋疒癶白皮皿目矛矢石示禸禾穴立竹米糸缶网羊羽老而耒耳聿肉臣自至臼舌舛舟艮色艸虍虫血行衣襾見角言谷豆豕豸貝赤走足身車辛辰辵邑酉釆里金長門阜隶隹雨靑非面革韋韭音頁風飛食首香馬骨高髟鬥鬯鬲鬼魚鳥鹵鹿麥麻黃黍黑黹黽鼎鼓鼠鼻齊齒龍龜龠";
 
 /// How far glyph `o` (the PDF's, for `text`) is from the installed `face`'s glyph for it: the
-/// largest difference between their boxes, in thousandths of an em. `None` when they are clearly
+/// largest difference between their boxes, in thousandths of an em. A letter that joins others is
+/// compared in each of its forms, and the closest counts. `None` when they are clearly
 /// different glyphs (or the face lacks the character); `Some(0)` when there is nothing to compare
 /// (several characters, a vertical form, no ink in either).
 fn glyph_deviation(face: &vectorcraft_text::FontFace, text: &str, o: &craft::pdf::interpret::font::OutlineGlyph, vertical: bool) -> Option<f64> {
     let Some(c) = comparable(text, vertical) else { return Some(0.0) };
-    let gid = face.glyph_for(c);
-    if gid == 0 {
-        return None;
-    }
     let embedded = o.outline();
+    vectorcraft_text::letter_forms(face, c).into_iter().filter_map(|gid| form_deviation(face, gid, &embedded)).min_by(f64::total_cmp)
+}
+
+/// [`glyph_deviation`] of the outline `embedded` from glyph `gid` of `face`.
+fn form_deviation(face: &vectorcraft_text::FontFace, gid: u32, embedded: &BezPath) -> Option<f64> {
     let installed = vectorcraft_text::FontDb::global().outline(face, gid);
     match (embedded.elements().is_empty(), installed.elements().is_empty()) {
         (true, true) => Some(0.0),
@@ -150,19 +152,37 @@ fn closest_face<T>(own: Option<(f64, T)>, versions: impl Iterator<Item = (f64, T
     }
 }
 
+/// How many glyphs of a font that [tell no style](FaceMatch::Unsure) are compared before the font takes the
+/// face nearest to any of them.
+pub(super) const MAX_UNSURE_GLYPHS: usize = 8;
+
+/// What the glyphs of a font that tell no style have told so far: how many they are, and the face nearest to
+/// one of them with [how far](glyph_deviation) it is from it.
+pub(super) type Undecided = (usize, Option<(f64, Arc<vectorcraft_text::FontFace>)>);
+
+/// What a glyph tells of the face its font is ([`matching_face`]).
+pub(super) enum FaceMatch {
+    /// It is this one.
+    Face(Arc<vectorcraft_text::FontFace>),
+    /// The glyph is a form of a joining letter that no style draws just so, such as one the font has for a
+    /// pair of letters. The next glyph may tell. The nearest face, and [how far](glyph_deviation) it is.
+    Unsure(f64, Arc<vectorcraft_text::FontFace>),
+    /// No style of the family has that glyph, so the font isn't the installed one.
+    Unlike,
+}
+
 /// The face of `face`'s family that draws glyph `o` (for `text`): `face` itself (or another version
 /// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
 /// whose PostScript names don't tell its styles apart, draw a character differently in each style).
-/// `None`: no style of the family has that glyph, so the font isn't the installed one.
 pub(super) fn matching_face(
     face: &Arc<vectorcraft_text::FontFace>,
     text: &str,
     o: &craft::pdf::interpret::font::OutlineGlyph,
     vertical: bool,
-) -> Option<Arc<vectorcraft_text::FontFace>> {
+) -> FaceMatch {
     let own = glyph_deviation(face, text, o, vertical);
     if own == Some(0.0) {
-        return Some(face.clone());
+        return FaceMatch::Face(face.clone());
     }
     let db = vectorcraft_text::FontDb::global();
     // Other installed versions of its family and style (a font library keeps old ones), then the
@@ -176,7 +196,15 @@ pub(super) fn matching_face(
         }
         glyph_deviation(&f, text, o, vertical).map(|d| (d, f))
     };
-    closest_face(own.map(|d| (d, face.clone())), versions.filter_map(measured), styles.filter_map(measured))
+    let told = |(off, face)| (off, (off, face));
+    let own = own.map(|off| told((off, face.clone())));
+    match closest_face(own, versions.filter_map(measured).map(told), styles.filter_map(measured).map(told)) {
+        Some((off, face)) if off > OWN_STYLE_TOLERANCE && comparable(text, vertical).is_some_and(vectorcraft_text::joins_letters) => {
+            FaceMatch::Unsure(off, face)
+        }
+        Some((_, face)) => FaceMatch::Face(face),
+        None => FaceMatch::Unlike,
+    }
 }
 
 /// The characters a glyph no mapping names is looked for among (#811): those single-byte fonts

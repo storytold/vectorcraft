@@ -537,6 +537,53 @@ fn visual_text_comes_back_in_logical_order() {
     }
 }
 
+/// A line that starts with left-to-right text on the left and ends with right-to-left text on the right is
+/// read in the direction of most of its letters, and is drawn the same in either.
+#[test]
+fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
+    let read = |visual: &str| {
+        let chars: Vec<String> = visual.chars().map(String::from).collect();
+        let read = reading_order(&chars)?;
+        Some((read.order.iter().filter_map(|&i| chars.get(i)).map(String::as_str).collect::<String>(), read.right_to_left))
+    };
+    assert_eq!(read("PDF םלוע םולש"), Some(("שלום עולם PDF".to_string(), true)));
+    assert_eq!(read("Hello םולש"), Some(("Hello שלום".to_string(), false)));
+    assert_eq!(read("abc םולש def"), Some(("abc שלום def".to_string(), false)), "only one direction reads so");
+    assert_eq!(read("1 ID םלוע םולש"), Some(("1 ID שלום עולם".to_string(), false)), "right to left, the 1 would go after the letters");
+    assert_eq!(read("plain text"), None);
+    let drawn = |text: &str, direction| drawn_order(text, Some(direction)).iter().filter_map(|&i| text.chars().nth(i)).collect::<String>();
+    assert_eq!(drawn("שלום עולם PDF", ParaDirection::RightToLeft), "PDF םלוע םולש");
+    assert_eq!(reading_order(&["a", "(", "ב"]).map(|read| read.turned), Some(vec![false, false, true]));
+    let whole = reading_order(&["PDF", " ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(whole, Some((vec![2, 1, 0], true)), "a unit moves whole, and all its letters count");
+}
+
+#[test]
+fn the_first_strong_character_tells_how_a_unit_orders() {
+    for (text, told) in [("(ab ש)", Some('a')), ("12 ש", Some('ש')), (" 12", Some('1')), ("--", Some('-')), ("\u{2029}", Some(' ')), ("", None)] {
+        assert_eq!(direction_char(text), told, "{text:?}");
+    }
+}
+
+/// The font draws beh with a glyph for each position: isolated b, initial B, medial v and final V of Source
+/// Sans 3.
+#[test]
+fn letter_forms_are_those_of_every_position() {
+    let bytes = crate::test_fonts::joining_alternates_font().unwrap();
+    let db = FontDb::global();
+    db.add_font(bytes);
+    let face = db.face(crate::test_fonts::JOINING_ALTERNATES_FAMILY, "Regular").unwrap();
+    let latin = db.face("Source Sans 3", "Regular").unwrap();
+    let mut forms = letter_forms(&face, crate::test_fonts::JOINING_LETTERS[0]);
+    let mut expected = ['b', 'B', 'v', 'V'].map(|c| latin.glyph_for(c)).to_vec();
+    forms.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(forms, expected);
+    assert_eq!(letter_forms(&latin, 'b'), [latin.glyph_for('b')]);
+    assert!(letter_forms(&latin, '\u{0628}').is_empty(), "the font lacks it");
+    assert!(joins_letters('\u{0628}') && !joins_letters('ש') && !joins_letters('b'));
+}
+
 /// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
 /// that one draws it. Set left to right, it takes another font.
 #[test]

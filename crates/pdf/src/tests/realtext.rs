@@ -1316,18 +1316,41 @@ fn mark_text_pdf_x_variants_export() {
     }
 }
 
+/// The font draws the dots and vowel marks of a letter as glyphs of their own, off the baseline, and the
+/// export gives such a letter as an ActualText span. Every line comes back as one object that reads as it was
+/// typed, in the style it was set in, with its letters where they were.
 #[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_harakat() {
-    let Some(t) = mark_text("مُحَمَّد") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["مُحَمَّد"]);
-}
-
-#[test]
-#[ignore = "#6165: editable-text importer does not consume ActualText; run explicitly to track the exact round trip"]
-fn mark_text_reader_round_trip_dots() {
-    let Some(t) = mark_text("شنطة") else { return };
-    assert_eq!(texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text)), ["شنطة"]);
+fn arabic_lines_come_back_as_they_were_typed() {
+    use kurbo::Shape;
+    let db = FontDb::global();
+    for text in
+        ["السلام عليكم", "النص العربي يكتب من اليمين إلى اليسار", "قرأ مع 123 أرقام", "مُحَمَّد رسول", "شنطة", "بيت (جديد)", "النص العربي يكتب من PDF"]
+    {
+        let Some(mut t) = mark_text(text) else { return };
+        let width = vectorcraft_text::layout(db, &t).bounds.width();
+        assert!(width > 0.0 && width < 900.0, "{text}");
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        // Right-to-left point type goes to the left of where it is set.
+        t.xf = Affine::translate((950.0, 100.0));
+        let mut d = Document::new(1000.0, 200.0);
+        let layer = d.layers[0].id;
+        let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.insert(Some(layer), 0, node).unwrap();
+        let opened = import_as(&pdf(&d, false).bytes, TextAs::Text);
+        assert_eq!(texts(&opened), [text]);
+        let ink = |t: &TextObject| {
+            let laid = vectorcraft_text::layout(db, t);
+            laid.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| (t.xf * g.outline.clone()).bounding_box()).collect::<Vec<_>>()
+        };
+        opened.walk(|n| {
+            let NodeKind::Text(read) = &n.kind else { return };
+            assert!(read.runs.iter().all(|run| run.style.font_style == "Regular" && run.style.baseline_shift == 0.0), "{text}: {:?}", read.runs);
+            let (was, is) = (ink(&t), ink(read));
+            assert_eq!(is.len(), was.len(), "{text}");
+            let off = was.iter().zip(&is).map(|(a, b)| (a.center() - b.center()).hypot()).fold(0.0, f64::max);
+            assert!(off < 1.0, "{text}: a glyph moved by {off} pt");
+        });
+    }
 }
 
 /// Type `runs` (with no paint of their own) styled by one solid fill under a solid stroke `weight`

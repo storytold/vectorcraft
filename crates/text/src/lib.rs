@@ -1423,6 +1423,118 @@ pub fn set_right_to_left(visual: &str) -> Vec<bool> {
     bidi.reordered_levels_per_char(para, para.range.clone()).iter().map(|level| level.is_rtl()).collect()
 }
 
+/// A line stored in visual order, put in logical order ([`reading_order`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingOrder {
+    /// The order of its units: indices into those of the visual line.
+    pub order: Vec<usize>,
+    /// Its paragraph runs right to left.
+    pub right_to_left: bool,
+    /// For each unit of the visual line, whether it is set right to left.
+    pub turned: Vec<bool>,
+}
+
+/// [`logical_order`] for a whole line of `units`, from the left: characters, or texts that are in logical
+/// order already and move whole. A line that starts with left-to-right text on the left and ends with
+/// right-to-left text on the right looks the same in a paragraph of either direction: it runs right to left
+/// when it has more right-to-left letters than others and is drawn the same so. Any other line takes the
+/// direction of its first strong character. `None` when no unit is right to left.
+pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
+    use vectorcraft_doc::ParaDirection::RightToLeft;
+    // An empty unit orders like a space.
+    let chars: Vec<char> = units.iter().map(|unit| direction_char(unit.as_ref()).unwrap_or(' ')).collect();
+    let visual: String = chars.iter().collect();
+    // Next to letters, digits may go another way in a paragraph of the other direction.
+    let draws = |read: &ReadingOrder| {
+        let text: String = read.order.iter().filter_map(|&i| chars.get(i)).collect();
+        drawn_order(&text, Some(RightToLeft)).iter().map(|&i| read.order.get(i).copied()).eq((0..chars.len()).map(Some))
+    };
+    let turned = || reading_order_in(&visual, Some(RightToLeft)).filter(draws);
+    let either_way = starts_left_and_ends_right(&visual) && mostly_right_to_left(units);
+    if either_way { turned() } else { None }.or_else(|| reading_order_in(&visual, None))
+}
+
+/// Is the first strong character of `visual` left to right and its last right to left?
+fn starts_left_and_ends_right(visual: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    let mut strong = visual.chars().map(unicode_bidi::bidi_class).filter(|class| matches!(class, L | R | AL));
+    strong.next() == Some(L) && matches!(strong.next_back(), Some(R | AL))
+}
+
+/// Do `units` have more right-to-left letters than left-to-right ones?
+fn mostly_right_to_left<S: AsRef<str>>(units: &[S]) -> bool {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    let (mut left, mut right) = (0usize, 0usize);
+    for class in units.iter().flat_map(|unit| unit.as_ref().chars()).map(unicode_bidi::bidi_class) {
+        match class {
+            L => left += 1,
+            R | AL => right += 1,
+            _ => {}
+        }
+    }
+    right > left
+}
+
+/// [`reading_order`] in a paragraph of `direction` (None: from its first strong character).
+fn reading_order_in(visual: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Option<ReadingOrder> {
+    let bidi = layout::para_bidi(visual, direction)?;
+    let para = bidi.paragraphs.first()?;
+    let levels = bidi.reordered_levels_per_char(para, para.range.clone());
+    Some(ReadingOrder {
+        order: unicode_bidi::BidiInfo::reorder_visual(&levels),
+        right_to_left: para.level.is_rtl(),
+        turned: levels.iter().map(|level| level.is_rtl()).collect(),
+    })
+}
+
+/// The character that tells how `text`, set as one unit, orders with the text around it: its first
+/// strong character, else its first digit, else its first character. A line break counts as a space.
+fn direction_char(text: &str) -> Option<char> {
+    use unicode_bidi::{BidiClass, bidi_class};
+    let of = |wanted: &[BidiClass]| text.chars().find(|c| wanted.contains(&bidi_class(*c)));
+    of(&[BidiClass::L, BidiClass::R, BidiClass::AL])
+        .or_else(|| of(&[BidiClass::EN, BidiClass::AN]))
+        .or_else(|| text.chars().next())
+        .map(|c| if bidi_class(c) == BidiClass::B { ' ' } else { c })
+}
+
+/// Is `c` of a script whose letters join, so that a font has several forms of it?
+pub fn joins_letters(c: char) -> bool {
+    use unicode_script::UnicodeScript;
+    shape::joins(c.script())
+}
+
+/// The glyphs `face` draws `c` with. In a script whose letters join, these are the ones it has alone and
+/// joined to a letter before it, after it or on both sides, each part of a letter that the font draws in
+/// parts included. Empty when the face lacks the character.
+pub fn letter_forms(face: &FontFace, c: char) -> Vec<u32> {
+    let nominal = face.glyph_for(c);
+    if nominal == 0 {
+        return vec![];
+    }
+    let mut forms = vec![nominal];
+    if !joins_letters(c) {
+        return forms;
+    }
+    let style = vectorcraft_doc::CharStyle {
+        font_family: face.family.clone(),
+        font_style: face.style.clone(),
+        font_version: Some(face.version.clone()),
+        ..Default::default()
+    };
+    for (before, after) in [("", ""), ("", "\u{200D}"), ("\u{200D}", "\u{200D}"), ("\u{200D}", "")] {
+        let laid = layout(FontDb::global(), &TextObject::point(Point::ORIGIN, &format!("{before}{c}{after}"), style.clone()));
+        // A font without the joiner draws it as an empty glyph.
+        let drawn = |glyph: &PositionedGlyph| glyph.font_id == face.id() && glyph.gid != 0 && !glyph.outline.elements().is_empty();
+        for glyph in laid.glyphs.iter().filter(|glyph| drawn(glyph)) {
+            if !forms.contains(&glyph.gid) {
+                forms.push(glyph.gid);
+            }
+        }
+    }
+    forms
+}
+
 /// Line metrics of the font at `index` of `data`, at its default axis settings, in font units:
 /// (units per em, ascent, descent (negative below the baseline), line gap). egui builds its text
 /// rows from these values. `None` if the font can't be read.

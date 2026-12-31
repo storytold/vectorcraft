@@ -45,11 +45,14 @@ fn points_left(c: char, outline: &BezPath) -> Option<bool> {
 pub(crate) fn turned_brackets(text: &str) -> Vec<char> {
     let mut chars: Vec<char> = text.chars().collect();
     for (c, right_to_left) in chars.iter_mut().zip(vectorcraft_text::set_right_to_left(text)) {
-        if right_to_left && let Some(mirror) = paired(*c) {
-            *c = mirror;
-        }
+        *c = turned_bracket(*c, right_to_left);
     }
     chars
+}
+
+/// `c`, or the bracket that mirrors it when it is one that is set `right_to_left`.
+pub(crate) fn turned_bracket(c: char, right_to_left: bool) -> char {
+    if right_to_left { paired(c).unwrap_or(c) } else { c }
 }
 
 /// How the ink of an outline is spread.

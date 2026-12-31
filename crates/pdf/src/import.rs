@@ -52,7 +52,7 @@ mod type3_size;
 
 #[cfg(test)]
 pub(crate) use apart::TEST_MAX_WORK;
-pub(crate) use brackets::turned_brackets;
+pub(crate) use brackets::turned_bracket;
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
