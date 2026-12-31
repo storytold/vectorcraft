@@ -17,7 +17,7 @@ use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::live::PlacementCharges;
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::placed_document::BrushOwners;
+use vectorcraft_doc::placed_document::{BrushOwners, KnownFiles};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeKind, PlacedDocument, SymbolBoxes, fewest_solid_members};
 use vectorcraft_three_d::{spend_boolean_work, spend_face_work, spend_geometry_work};
@@ -139,22 +139,35 @@ pub fn any_placed_document(symbols: &SymbolBoxes, n: &Node, test: &mut dyn FnMut
     false
 }
 
-/// `doc` as commands give it to the 3D effects of `nodes`: with the files of its placed documents
-/// read and their resources added ([`Document::with_placed_art`]) when one of `nodes` shows a
-/// placed document, so that the solids build from its art and their faces find its patterns. The
+/// `doc` as commands give it to the 3D effects of `nodes`: with the files of the placed documents that
+/// `nodes` show read and their resources added ([`Document::with_placed_art_of`]) when there are any, so
+/// that the solids build from their art and their faces find its patterns. The
 /// colors of that art link to the swatches of its file
 /// ([`Document::separate_placed_swatches`]), not to different ones of `doc` with the same names, and
-/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]).
+/// the brushed strokes in its symbols and patterns name that file ([`BrushOwners`]). A linked file that
+/// was replaced by another one is not read again until it changes ([`KnownFiles`]).
 /// Drawing uses the files read already ([`Document::with_read_resources`]) and does not call this.
 pub fn three_d_document<'d, 'n>(doc: &'d Document, nodes: impl IntoIterator<Item = &'n Node>) -> Cow<'d, Document> {
+    // No placed document of a document without images has a file.
+    if doc.images.is_empty() {
+        return Cow::Borrowed(doc);
+    }
     let symbols = doc.symbol_boxes();
-    if !nodes.into_iter().any(|n| shows_placed_document(&symbols, n)) {
+    let mut keys = HashSet::new();
+    for n in nodes {
+        any_placed_document(&symbols, n, &mut |p| {
+            keys.insert(p.key.clone());
+            false
+        });
+    }
+    if keys.is_empty() {
         return Cow::Borrowed(doc);
     }
     let mut own = doc.clone();
     own.separate_placed_swatches();
     let _brushes = BrushOwners::name();
-    Cow::Owned(own.with_placed_art().into_owned())
+    let _known = KnownFiles::skip();
+    Cow::Owned(own.with_placed_art_of(&keys).into_owned())
 }
 
 /// Is `n` a symbol instance, a live object [`resolves_live`] takes, a clipping group or layer or a

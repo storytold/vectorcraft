@@ -16672,7 +16672,8 @@ strokes, or a shadow or glow beside that image. When the copies of a live object
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
-raster effects of their own an image.
+raster effects of their own an image: the images, patterns and symbols that the expanded art uses join the document,
+with a number after the name when the document has another of that name.
 Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
@@ -22482,10 +22483,17 @@ that come in. With either, a clipping layer whose bounds reach the artboard come
 artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
 its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
 left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
-bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
-draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add. Output
+draws what lies past that box too, and so does the canvas once the file is read; of a file of more than 5,000 objects the
+canvas draws only what is inside the box while it draws the file from a bitmap. It draws a file exactly, whatever its
+number of objects, when the bitmap would be longer than 4,096 pixels on a side. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
-effects add. A placed document's art and symbols draw, on the canvas and in
+effects add. Blend modes in a placed file reach the art below the placed document, unless it isolates blending, on the
+canvas too once the file is read; from a bitmap, the canvas draws a file of more than 5,000 objects by itself, without
+that art.
+When the document stores only a preview of a linked file, the canvas draws the preview, cut at the box and without
+those blends, until the zoom needs a finer picture or something else reads the file.
+A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
@@ -23751,7 +23759,9 @@ and those on a fill or stroke of a symbol instance keep `random` on, and can giv
 Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
-the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
+the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
+in a pattern, symbol or graph design of a file that joins the document with the expanded art. Expanding an envelope
+around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
