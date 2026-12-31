@@ -14979,8 +14979,10 @@ discard overprints too, and with `overprints: "simulate"` the colors are process
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
 gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, and those with
-raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
+than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
+objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because

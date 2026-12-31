@@ -4298,6 +4298,41 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, coverage_b
     Ok(outline)
 }
 
+/// The art of an image as its spot plates are made from it.
+struct Inked<'a> {
+    doc: Cow<'a, Document>,
+    /// The art of `doc` in one group. Its placed documents are replaced by the art of their files when a
+    /// spot ink could not have a plate otherwise.
+    art: Node,
+    spots: FlattenedSpots,
+    /// The Registration that misses a plate ([`FlattenedSpots::for_plates`]).
+    missed_registration: FlattenedSpots,
+}
+
+impl<'a> Inked<'a> {
+    fn of(doc: &'a Document, art: &[Node], o: &FlattenOptions) -> Self {
+        let art = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
+        let mut inked = Self { doc: Cow::Borrowed(doc), art, spots: FlattenedSpots::None, missed_registration: FlattenedSpots::None };
+        if !o.keeps_spots() {
+            return inked;
+        }
+        inked.find(o);
+        let mixed = |inked: &Self| [&inked.spots, &inked.missed_registration].into_iter().any(|spots| matches!(spots, FlattenedSpots::Mixed));
+        // A plate can't recolor what a placed document shows.
+        if mixed(&inked)
+            && let Some((opened, art)) = spots::opened::with_placed_art(doc, &inked.art)
+        {
+            (inked.doc, inked.art) = (Cow::Owned(opened), art);
+            inked.find(o);
+        }
+        inked
+    }
+
+    fn find(&mut self, o: &FlattenOptions) {
+        (self.spots, self.missed_registration) = FlattenedSpots::for_plates(&self.doc, &self.art, &o.converted_spots, &o.spot_plates);
+    }
+}
+
 /// [`draw_raster`] without the outline of the painted pixels of a gapped image, and whether the art was drawn with
 /// [`vectorcraft_render::RenderOptions::coverage_bands`].
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
@@ -4343,19 +4378,14 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let (width, height) = vectorcraft_render::region_pixels(region, scale);
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
-    let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let (spots, missed_registration) = if o.keeps_spots() {
-        let (spots, missed) = FlattenedSpots::for_plates(doc, &whole, &o.converted_spots, &o.spot_plates);
-        (spots.overprinting(overprints.clone()), missed.overprinting(overprints))
-    } else {
-        (FlattenedSpots::None, FlattenedSpots::None)
-    };
+    let Inked { doc: inked, art: whole, spots, missed_registration } = Inked::of(doc, art, o);
+    let (spots, missed_registration) = (spots.overprinting(overprints.clone()), missed_registration.overprinting(overprints));
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
     // Whether ink that belongs on a spot plate shows in an image without that plate. One with the
     // plates of `kept` still goes without that of `missed_registration`.
     let mixed_spots = |keeps_plates: bool| -> Result<bool> {
-        let prints = |spots: &FlattenedSpots| prints_spots(doc, &whole, spots, region, shown.as_ref(), scale);
+        let prints = |spots: &FlattenedSpots| prints_spots(&inked, &whole, spots, region, shown.as_ref(), scale);
         Ok(prints(&missed_registration)? || (!keeps_plates && prints(&spots)?))
     };
     let kept = match &spots {
@@ -4369,7 +4399,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         _ => None,
     };
     let process = kept.map(|s| {
-        let (d, art) = s.process(doc, &whole);
+        let (d, art) = s.process(&inked, &whole);
         isolated_doc(&d, vec![art])
     });
     // The plates of the kept spot inks that print there, by how much `cover`, premultiplied
@@ -4380,10 +4410,10 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), coverage_bands: bands, ..opts.clone() };
         let mut plates = vec![];
         for ink in spots.inks() {
-            // `doc` lacks the swatches of placed files that this art does not draw.
+            // The document lacks the swatches of placed files that this art does not draw.
             let job = || o.spot_plates.inks.iter().find(|plate| plate.name == ink).map(|plate| plate.color);
-            let Some(color) = spot_color(doc, ink).or_else(job) else { continue };
-            let (d, art) = spots.plate(doc, &whole, ink);
+            let Some(color) = spot_color(&inked, ink).or_else(job) else { continue };
+            let (d, art) = spots.plate(&inked, &whole, ink);
             let before = fallbacks();
             let mut plate = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![art]), region, scale, &opts).pixels;
             vectorcraft_doc::cancel::check()?;
