@@ -28266,7 +28266,7 @@ limit skips glyphs, unless every stroked outline in this comparison is read as u
 A search of the installed fonts for `type.retypeFonts` compares the stroked outlines without an exact match in the same way, and
 loads a font with a glyph whose outside one of them is, unless a font it lists has that outline as a glyph. It loads such fonts
 after it has read the files, after the fonts that match a glyph, while the list has room. While it reads, it keeps such fonts in
-up to 256 MiB of files, and at most 96 for each outline. The fonts of this kind past one of these limits count in `skipped`. The search for `type.retype` does so only with the stroked outlines that
+up to 256 MiB of files, and at most 96 for each outline. A font of this kind past one of these limits counts in `skipped`, unless the search loads it for a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that
 match nothing in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
 loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
 4,096 attempts. A font that these limits leave incompletely compared counts once in `skipped`, also when all the letters of an
@@ -29984,7 +29984,7 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 
 `type.retypeFonts {count?, installed?, script?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
-first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
+first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts, including those that the search of the installed fonts loaded, using the default image tolerance. These fonts are compared 96 at a time, each time with a new budget of 2 billion point comparisons. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
 matched whole at its default image tolerance. Each letter in an image's other ink is compared with all of these fonts
 and with the installed fonts the search found, 96 at a time, also after a font matches it. The original artwork stays unchanged.
@@ -29994,8 +29994,9 @@ fonts rank by how many shapes each matches, then by the mean distance left after
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
 `{fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installed}`: `matched` is the number of shapes the
 font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`,
-`imagesNotRead` lists the selected images that are not read, as for `type.retype`, and
-`truncated` is true when shapes past the limits of `type.retype` were left out or near matching ran out of comparisons. Shapes that `type.retype` would keep as
+`imagesNotRead` lists the selected images that cannot be read, for the reasons given under `type.retype`, and
+`truncated` is true when shapes past the limits of `type.retype` were left out (also when a readable image was not traced because
+the shapes before it used all 2,048 places; `imagesNotRead` does not list that image) or near matching ran out of comparisons. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
 listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
 is an error. `type.retypeFonts` also compares the outlines, exactly, and the traced letters with the installed fonts that are not
@@ -30118,7 +30119,8 @@ the group picked in the [scan mode](#retype-scan-mode), those of the marquee pic
 of `type.retype` (2,048 shapes, 16 nested groups) or ran out of comparisons; the panel then says that some shapes or fonts were not compared.
 `installedSkipped` counts the installed fonts that the search this list comes from, of the selection or of the marquee, did not
 fully compare, being past its limits (`installed.skipped` of `type.retypeScan`); the panel shows the count when it is not 0.
-`imagesNotRead` lists the selected images that this search did not read; the panel shows how many there are when there are any.
+`imagesNotRead` lists the selected images that this search could not read, as for `type.retypeFonts`; the panel shows how many there
+are when there are any. A readable image left out by the shape limit is reported by `truncated` instead.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
 changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
@@ -30139,7 +30141,7 @@ a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
 imagesNotRead, truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `imagesNotRead` lists the selected images that are not read, with `area` only those that reach into it. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+first. `imagesNotRead` lists the selected images that cannot be read, as for `type.retypeFonts`, with `area` only those that reach into it. A readable image left out by the shape limit is reported by `truncated` instead. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
 image's other ink right after those in its first. With `area`, the outlines and the parts in an image's first ink that reach
 into it from outside come after all the others. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.

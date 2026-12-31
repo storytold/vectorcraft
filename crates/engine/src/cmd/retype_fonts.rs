@@ -327,23 +327,29 @@ pub(super) fn rank_listed(
     }
     if letters.is_empty() {
         let unmatched: Vec<_> = shapes.iter().zip(exact).filter_map(|(shape, matched)| (!matched && !is_plain(shape)).then_some(*shape)).collect();
-        spent |= rank_near_outlines(db, loaded, &unmatched, script, &mut ranked);
+        spent |= rank_near_outlines(db, &loaded, &unmatched, script, &mut ranked)?;
     }
     Ok((ranked, found, left, spent))
 }
 
 /// Exact outline matches have priority. Only outline-only selections need another index,
-/// so raster lettering keeps its existing near-match work allowance. Returns whether the
-/// comparisons ran out.
-fn rank_near_outlines(db: &FontDb, faces: Vec<Arc<FontFace>>, shapes: &[&BezPath], script: Option<Script>, ranked: &mut Vec<Ranked>) -> bool {
+/// so raster lettering keeps its existing near-match work allowance. The faces, each given once, are
+/// indexed [`MAX_FACES`] at a time, each index with a work allowance of its own. Returns whether the
+/// comparisons of one ran out. A cancel stops it between the indexes.
+fn rank_near_outlines(db: &FontDb, faces: &[Arc<FontFace>], shapes: &[&BezPath], script: Option<Script>, ranked: &mut Vec<Ranked>) -> Result<bool> {
     let tolerance = super::image::DEFAULT_TOLERANCE;
     let (_, near) = super::lookup_keys(shapes.iter().map(|p| (*p, &[][..])), tolerance);
     if near.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let index = RetypeIndex::build_near_in(db, faces, &BTreeSet::new(), &near, script).with_near_work(super::near_work());
-    let _ = rank(shapes, ranked, |shape| index.near_matches(shape, tolerance));
-    super::is_spent(&index)
+    let mut spent = false;
+    for group in faces.chunks(MAX_FACES) {
+        vectorcraft_doc::cancel::check()?;
+        let index = RetypeIndex::build_near_in(db, group.iter().cloned(), &BTreeSet::new(), &near, script).with_near_work(super::near_work());
+        let _ = rank(shapes, ranked, |shape| index.near_matches(shape, tolerance));
+        spent |= super::is_spent(&index);
+    }
+    Ok(spent)
 }
 
 /// Adds matching fonts to `ranked` and reports whether each shape matched.

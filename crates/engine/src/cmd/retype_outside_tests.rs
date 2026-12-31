@@ -8,6 +8,7 @@ use vectorcraft_text::retype::MAX_FACES;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_font};
 
 use super::super::Piece;
+use super::super::fonts::{Hit, Listed, rank_listed};
 use super::super::installed::{Sought, search_every, search_for, search_outsides_within};
 use super::super::touching::tests::piece;
 use super::{ByFace, Outsides, read, read_with_outside_limit, roundness};
@@ -349,6 +350,30 @@ fn a_stroked_letter_takes_the_installed_font_whose_glyph_it_is_the_outside_of() 
     let matched = super::super::match_shapes(&db, &d, (vec![piece], false, vec![]), &asked, None, true).unwrap();
     let glyphs: Vec<(&str, char)> = matched.found.iter().flatten().flatten().map(|m| (m.face.family.as_str(), m.ch)).collect();
     assert_eq!(glyphs, [(FAMILY, 'H')]);
+}
+
+/// The font found by the outside of its H comes after as many loaded fonts as one index holds. An outline close to its T,
+/// with the bar 10 units higher, matches it nearly.
+#[test]
+fn a_font_found_past_the_faces_of_one_index_is_compared_nearly() {
+    let whole_t = FileGlyph { outline: stroke_boundary(&letter_t().outline).unwrap(), ..letter_t() };
+    let db = installed_font("near", font_of(FAMILY, &[letter_h(), whole_t]));
+    let load = |i: usize| {
+        let family = format!("Retype Many {i:03}");
+        assert_eq!(db.add_font(font_of(&family, &[square('A')])), 1);
+        db.face(&family, "Regular").unwrap()
+    };
+    let faces: Vec<Arc<FontFace>> = (0..MAX_FACES).map(load).collect();
+    let bars = [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(170.0, 340.0, 530.0, 480.0)];
+    let overlapping: BezPath = bars.iter().flat_map(|bar| bar.to_path(0.1)).collect();
+    let close = Affine::scale_non_uniform(0.04, -0.04) * stroke_boundary(&overlapping).unwrap();
+    let outside = outside_of_h();
+    let stroked = [Hit::address(&outside)].into();
+    let listed = Listed { shapes: &[&outside, &close], letters: &[], stroked: &stroked };
+    let (ranked, found, ..) = rank_listed(&db, faces, &listed, None, true, None).unwrap();
+    assert_eq!(families(&found.faces), [FAMILY]);
+    let hits: Vec<(&str, usize)> = ranked.iter().map(|font| (font.face().family.as_str(), font.hits().len())).collect();
+    assert_eq!(hits, [(FAMILY, 1)], "the near match of the second outline");
 }
 
 #[test]
