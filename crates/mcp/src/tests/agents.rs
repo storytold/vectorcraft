@@ -1075,7 +1075,7 @@ fn the_instructions_name_the_wider_access() {
     let off = instructions(Box::new(AnyFileSession::new(Box::new(Headless::new()), roots)));
     assert!(off.contains(ANY_FILE_OFF), "{off}");
     assert!(!off.contains(ANY_FILE_NOTE), "{off}");
-    assert!(!instructions(Box::new(Headless::new())).contains(ANY_FILE_NOTE));
+    assert!(!instructions(Box::<Headless>::default()).contains(ANY_FILE_NOTE));
 }
 
 #[test]
