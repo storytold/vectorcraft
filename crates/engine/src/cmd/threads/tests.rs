@@ -1921,6 +1921,45 @@ fn type_on_the_symbol_editing_layer_that_leaves_a_thread_starts_its_own_story() 
     assert_eq!(states_of(&s, &[second]), [OWN_STORY], "out of that thread");
 }
 
+/// A frame moved from the symbol editing layer to a layer of the page starts its paragraph there, with its
+/// first-line indent. The frame has no list numbers and no Greek, only the continued paragraph.
+#[test]
+fn a_frame_moved_off_the_symbol_editing_layer_starts_its_paragraph() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    assert_eq!(states_of(&s, &[a, b]), [OWN_STORY, (0, (false, false), true)]);
+    let page = s.doc().unwrap().doc.parent_of(NodeId(a)).unwrap().0;
+    s.execute("symbol.new", &json!({"name": "Story", "ids": [a, b], "keepArt": true})).unwrap();
+    let layer = NodeId(s.execute("symbol.edit", &json!({"name": "Story"})).unwrap()["layer"].as_u64().unwrap());
+    let ids: Vec<u64> = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    let second = ids.into_iter().find(|id| continues(&s, *id)).expect("the second frame continues the paragraph on the layer");
+    assert_eq!(first_line(&s, second), (true, 0.0, 0));
+    s.execute("layer.move", &json!({"ids": [second], "target": page})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(second)), Some(NodeId(page)));
+    assert_eq!(first_line(&s, second), (false, 24.0, 0));
+}
+
+/// A file can say that a paragraph of type in no thread continues from another frame. It opens as the start
+/// of a story, without the character a repeat mark would stand for.
+#[test]
+fn type_in_no_thread_opens_without_a_continued_paragraph() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    let mut d = (*s.doc().unwrap().doc).clone();
+    d.text_threads.clear();
+    let Some(NodeKind::Text(t)) = d.node_mut(NodeId(b)).map(|n| &mut n.kind) else { panic!("not text") };
+    assert!(t.first_para_continues);
+    t.first_para_lead = Some('時');
+    let read = vectorcraft_format::load(&vectorcraft_format::save(&d, false)).unwrap();
+    assert!(text_of(&read, NodeId(b)).unwrap().first_para_continues, "the file holds it");
+    let mut opened = Session::new();
+    opened.add_document(read, None);
+    assert_eq!(first_line(&opened, b), (false, 24.0, 0));
+    assert_eq!(text_of(&opened.doc().unwrap().doc, NodeId(b)).unwrap().first_para_lead, None);
+}
+
 /// The art of a symbol made of a thread keeps each frame's count, its marks of polytonic Greek and its
 /// continued paragraph on the symbol editing layer and after an edit there. A duplicate of a frame made on
 /// that layer is a story of its own.

@@ -488,28 +488,24 @@ pub(super) fn fitted_frame(
     Some(next)
 }
 
-/// Whether type `t` takes a paragraph ([`TextObject::first_para_continues`]), list numbers or a polytonic
-/// mark ([`holds_thread_state`]) from other frames of its thread. A copy in no thread has none of them.
+/// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
+/// before ([`TextObject::first_para_continues`]), numbered list paragraphs counted before it, or a first or
+/// last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none
+/// of them.
 pub(super) fn holds_frame_state(t: &TextObject) -> bool {
-    t.first_para_continues || holds_thread_state(t)
+    t.first_para_continues || t.list_count != 0 || !t.list_level_counts.is_empty() || t.polytonic_ends != PolytonicEnds::default()
 }
 
-/// Whether `t` holds what only a frame of a thread has: numbered list paragraphs counted before it,
-/// or a first or last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]).
-fn holds_thread_state(t: &TextObject) -> bool {
-    t.list_count != 0 || !t.list_level_counts.is_empty() || t.polytonic_ends != PolytonicEnds::default()
-}
-
-/// Type that is not a frame of a thread is a story of its own: its numbered list paragraphs count
-/// from 1, and only its own text can make a paragraph polytonic Greek. Each such type object with
-/// another [`TextObject::list_count`], [`TextObject::list_level_counts`] or
-/// [`TextObject::polytonic_ends`] (a copy of a frame, a frame taken out of its thread, a frame
-/// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and no
-/// mark, and is laid out again. The art of a symbol, pattern tile or opacity mask made of a thread keeps
-/// them, also on the layer where it is edited ([`frames_of_edited_art`]).
+/// Type that is not a frame of a thread is a story of its own: its first paragraph starts in it, its
+/// numbered list paragraphs count from 1, and only its own text can make a paragraph polytonic Greek.
+/// Each such type object that holds the state of a frame ([`holds_frame_state`]: a copy of a frame, a
+/// frame taken out of its thread or moved off an editing layer, a frame converted to point type, which
+/// [`reflow`] takes out of its thread) loses it and is laid out again. The art of a symbol, pattern tile
+/// or opacity mask made of a thread keeps it, also on the layer where it is edited
+/// ([`frames_of_edited_art`]).
 ///
 /// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
-/// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
+/// nodes that changed between `before` and `doc` can hold such state, and only they are looked at;
 /// otherwise every node is.
 pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::Arc<Document>) {
     let mut stale = vec![];
@@ -517,7 +513,7 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
         #[cfg(test)]
         COUNT_VISITS.with(|c| c.set(c.get() + 1));
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -546,12 +542,12 @@ fn editing_layers(d: &Document) -> impl Iterator<Item = NodeId> {
 }
 
 /// The area type and type on a path in layer `layer` of `d` that holds what only a frame of a thread has
-/// ([`holds_thread_state`]).
+/// ([`holds_frame_state`]).
 fn frames_on(d: &Document, layer: NodeId) -> std::collections::HashSet<NodeId> {
     let mut ids = std::collections::HashSet::new();
     if let Some(layer) = d.node(layer) {
         layer.walk(&mut |n| {
-            if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_thread_state(t)) {
+            if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_frame_state(t)) {
                 ids.insert(n.id);
             }
         });
@@ -559,9 +555,9 @@ fn frames_on(d: &Document, layer: NodeId) -> std::collections::HashSet<NodeId> {
     ids
 }
 
-/// The type on the editing layers of `doc` ([`editing_layers`]) that keeps the numbers and marks the art
-/// has from the thread it was made of: all of it in the edit that adds the layer, and then the type that had
-/// them there in `before` without being in a thread. Type converted to point type is left out.
+/// The type on the editing layers of `doc` ([`editing_layers`]) that keeps the state the art has from the
+/// thread it was made of: all of it in the edit that adds the layer, and then the type that had such state
+/// there in `before` without being in a thread. Type converted to point type is left out.
 fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::HashSet<NodeId> {
     let mut all = std::collections::HashSet::new();
     for layer in editing_layers(doc) {
@@ -587,7 +583,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -734,14 +730,11 @@ fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
     stale
 }
 
-/// Give each type object of `stale` 0 at every list level and no mark of polytonic Greek from a
-/// thread, and lay it out again.
+/// Make each type object of `stale` the start of a story ([`start_story`]), and lay it out again.
 fn restart_counts(stale: &[NodeId], doc: &mut Document) {
     for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.list_count = 0;
-            t.list_level_counts.clear();
-            t.polytonic_ends = PolytonicEnds::default();
+            start_story(t);
             refresh_bounds(t);
         }
     }
