@@ -428,6 +428,42 @@ fn optical_center_counts_only_placed_pattern_brush_corners() {
     }
 }
 
+/// The brush on a compound shape follows its combined path: two rectangles that make an L have the inner
+/// corner that neither of them has.
+#[test]
+fn optical_center_finds_pattern_brush_corners_on_the_combined_compound_shape() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let mut corner = node_mut(&mut s, source).clone();
+    corner.appearance.set_fill(Paint::solid(Color::BLACK));
+    corner.appearance.set_stroke(Paint::None);
+    let mut side = corner.clone();
+    side.appearance.set_fill(Paint::None);
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: None, inner_corner: Some(corner), ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Inner".into(), kind }]);
+
+    let bars = [(100.0, 40.0), (40.0, 100.0)]
+        .map(|(width, height)| id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": width, "height": height}))).0);
+    let shape = id(run(&mut s, "object.compoundShape.make", json!({"ids": bars, "mode": "add"})));
+    let mut appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Inner".into());
+    for bar in bars {
+        node_mut(&mut s, NodeId(bar)).appearance = appearance.clone().into();
+    }
+    node_mut(&mut s, shape).appearance = appearance.into();
+    run(&mut s, "select.set", json!({"ids": [shape.0]}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let bounds = em(&s, shape);
+    // The L is a 100 × 40 bar at (50, 20) and a 40 × 60 bar at (20, 70).
+    let center = craft_geom::Point::new(bounds.x0 + (4000.0 * 50.0 + 2400.0 * 20.0) / 6400.0, bounds.y0 + (4000.0 * 20.0 + 2400.0 * 70.0) / 6400.0);
+    assert!(center.distance(craft_geom::Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
 #[test]
 fn optical_center_uses_fallback_for_unplaceable_pattern_brush_corner() {
     use craft_geom::{PathData, Point, SubPath};

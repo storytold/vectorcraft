@@ -908,6 +908,8 @@ at up to eight weights from 401 to 899. For example, `{"650":"A=C"}`
 sets C as the 650-weight drawing for A. A also needs a heavy master at
 900. TTF, WOFF and WOFF2 require matching converted TrueType points in
 all drawings for A. Variable OTF requires matching cubic commands.
+With the width and slant axes at their endpoints, an export reproduces
+the drawing exactly at its weight.
 
 Enable **Width axis** to condense the base outlines and advances from 100%
 to 75%. Enable **Slant axis** to shear upright base outlines from 0 to
@@ -6218,6 +6220,7 @@ schema writes, and a test checks that they are the same.
 In the desktop app, a `view.capsLock` call with `on` outside a preview sets the Caps Lock state until the host's
 Caps Lock state changes, even if the call runs before the first canvas pass. If no such call has set the state
 before that pass, the app takes the host's state on that pass. Omit `on` to read the current state.
+Canceling a preview puts back the state from before it, unless a call outside the preview set the state since.
 
 The `engine.commands` list and the `command_list` and `list_commands` tools also give such a command an `inputSchema`
 field: the same schema in the form of an MCP tool's `inputSchema`
@@ -10812,7 +10815,8 @@ headless automation refuses them.
   with a `tool` param names the same tool button, and a tool id that names no tool is an error. A default Quick
   Action that this selection does not offer, such as Make Clipping Mask with a raster image in front or Create
   Outlines with perspective text that has stored frame paint, is an error. Adding `select.globalEdit` is an error
-  because the Global Edit control already runs it. This applies even when the control is hidden.
+  because the Global Edit control already runs it. This applies even when the control is hidden. A kind of selection
+  holds at most 64 commands. Adding one to a full list first drops the saved commands that no longer exist.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
@@ -20183,7 +20187,7 @@ Enable `alignOpticalCenters` in General preferences or the Align panel menu to u
 alignment and center distribution. Filled shapes and closed stroke-only shapes use their enclosed area, with
 compound-path holes subtracted. Paint on a group or layer can also contribute when an individual member
 is selected. Text uses the outlines of painted glyphs. Text with an inline graphic, image glyph, or color
-glyph in a painted run uses the center of its alignment bounds. Objects without a usable outline use the center of
+glyph, which draw without a painted run too, uses the center of its alignment bounds. Objects without a usable outline use the center of
 their alignment bounds. In preview mode (`bounds: "preview"`, or Use Preview Bounds with no override),
 objects with geometry-changing or projected 3D effects fall back to their preview bounds. For selected
 point or area text with ink and the corresponding Align to Glyph Bounds preference enabled, the fallback

@@ -976,8 +976,10 @@ impl PositionPick {
         (owner.index == 0 || owner.index < text.paragraph_count()) && text.para_at(owner.index).tabs == self.stops
     }
 
+    /// Pick the moved stop for as long as its paragraph keeps the stop list it was moved in.
     pub(crate) fn apply(self, app: &mut VectorcraftApp) {
         app.ui.tabs_panel.select_stop(self.target, self.at);
+        app.ui.tabs_panel.recovered_pick = Some(self);
     }
 
     /// A canvas press can select a different text or move the Type insertion point.
@@ -990,10 +992,61 @@ impl PositionPick {
 
 /// Retire a recovered pick as soon as a committed edit changes its list, even while another
 /// paragraph is selected or the panel is closed. A preview can temporarily show other stops.
+/// The pick of an X edit that waits for the panel's next frame after a command kept its preview is
+/// retired in the same way.
 pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
     if app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(|pick| !pick.is_committed(app)) {
         app.ui.tabs_panel.recovered_pick = None;
     }
+    if pending_pick(app).is_some_and(|pick| !pick.is_committed(app))
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// Whether the `command.batch` with `params` clears all the stops of the text that holds the recovered or
+/// the pending pick. A later step can make the same list again, so the list after the batch can equal the
+/// one before it. A step that names no object clears the stops of the selection, so it counts only while
+/// the steps before it are tab commands, which leave the selection as it is. A step for a range of the
+/// text, or for a group that holds it, does not count.
+pub(crate) fn batch_clears_picks(app: &VectorcraftApp, params: &Value) -> bool {
+    let pick = pending_pick(app).or_else(|| app.ui.tabs_panel.recovered_pick.clone());
+    let (Some(pick), Some(steps)) = (pick, params["commands"].as_array().filter(|_| params["discard"] != true)) else { return false };
+    let owner = pick.target.paragraph.node;
+    let mut selected = app.session.active().is_some_and(|st| st.selection.objects.contains(&owner));
+    steps.iter().any(|step| {
+        let given = &step["params"];
+        let clears = step["command"] == "text.tabs.clear" && ["start", "end", "typeSelection"].iter().all(|key| given[key].is_null());
+        selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
+        let names = |id: &Value| id.as_u64() == Some(owner.0);
+        clears
+            && match (&given["ids"], &given["id"]) {
+                (Value::Null, Value::Null) => selected,
+                (Value::Null, id) => names(id),
+                (ids, _) => ids.as_array().is_some_and(|ids| ids.iter().any(names)),
+            }
+    })
+}
+
+/// Drop the recovered pick and the pick of an X edit whose preview is kept.
+pub(crate) fn retire_picks(app: &mut VectorcraftApp) {
+    app.ui.tabs_panel.recovered_pick = None;
+    if pending_pick(app).is_some()
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// The stop that an X edit moved, once the edit's preview is kept and until the panel ends the edit.
+fn pending_pick(app: &VectorcraftApp) -> Option<PositionPick> {
+    let edit = app.ui.tabs_panel.edit.as_ref()?;
+    let open = app.edit_previews.get(&edit.id).filter(|open| !crate::edits::is_open(open, app))?;
+    if app.session.active().is_none_or(|st| open.was_canceled(st)) {
+        return None;
+    }
+    Some(PositionPick { at: edit.at?, target: edit.shown_target, stops: edit.shown.tabs.clone() })
 }
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
@@ -1165,7 +1218,8 @@ fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &
     let (node, text, paragraph) = stop_paragraph_in(doc, selection, editing)?;
     let stops = &text.para_at(paragraph).tabs;
     let target = stop_target(app, node.id, paragraph);
-    let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;
+    // [`retire_replaced_pick`] took the index out where a command replaced the committed stops, an Undo among them.
+    let same_paragraph = target.paragraph == edit.shown_target.paragraph;
     (same_paragraph && *stops == edit.shown.tabs && at < stops.len()).then(|| PositionPick { at, target, stops: stops.clone() })
 }
 

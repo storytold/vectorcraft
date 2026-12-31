@@ -1729,6 +1729,20 @@ fn as_area(boundary: &Node, path: craft_geom::PathData, rule: FillRule) -> Node 
     area
 }
 
+/// What the clipping path of a clipped Repeater with `boundary` costs. A compound boundary clips as one
+/// path with its own opacity mask, without the masks of its members.
+fn clip_cost(count: &NestedCount, boundary: &Arc<Node>) -> Cost {
+    if !matches!(boundary.kind, NodeKind::Compound { .. }) {
+        return count.nodes(std::slice::from_ref(boundary));
+    }
+    let mut path = Cost { instances: 0, copies: 1 };
+    boundary.walk(&mut |member| path.copies = path.copies.saturating_add(member.path_data().map_or(0, |p| p.anchor_count())));
+    match boundary.extras().mask.as_ref().filter(|mask| !mask.disabled) {
+        Some(mask) => path.plus(count.nodes(std::slice::from_ref(&mask.art))),
+        None => path,
+    }
+}
+
 /// Most instances a Repeat makes in all, those of the Repeats nested in its source included: as
 /// many as one 500 × 500 grid, the budget [`PatternDef::offsets_covering`] also keeps.
 const MAX_REPEAT_INSTANCES: usize = 250_000;
@@ -3847,7 +3861,7 @@ impl RepeatSpec {
         // A clipped Repeater copies its boundary and the Repeat and clip groups once, before any
         // copy. The boundary is counted with `count`, sharing its cached costs as [`Self::in_all`] does.
         let fixed = match (&self.kind, self.boundary()) {
-            (RepeatKind::Repeater(g), Some(b)) if g.clipped => count.nodes(std::slice::from_ref(b)).copies.saturating_add(2),
+            (RepeatKind::Repeater(g), Some(b)) if g.clipped => clip_cost(count, b).copies.saturating_add(2),
             _ => 0,
         };
         let copies = MAX_REPEAT_COPIES.saturating_sub(fixed);
@@ -3881,7 +3895,7 @@ impl RepeatSpec {
             && matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped)
             && let Some(boundary) = self.boundary()
         {
-            cost = cost.plus(count.nodes(std::slice::from_ref(boundary))).plus(Cost { instances: 0, copies: 1 });
+            cost = cost.plus(clip_cost(count, boundary)).plus(Cost { instances: 0, copies: 1 });
         }
         count.repeat_costs.borrow_mut().insert(key, cost);
         cost
@@ -9970,7 +9984,8 @@ mod tests {
             NodeKind::Compound { children: (0..2000).map(|_| sq(0.0, 0.0, 100.0)).collect(), rule: craft_geom::FillRule::NonZero },
         )));
         let count = NestedCount::new(None);
-        let boundary_cost = count.nodes(std::slice::from_ref(inner.boundary().unwrap())).copies;
+        // The clip group draws the 2,000 squares as one path of four anchors each.
+        let boundary_cost = 2000 * 4 + 1;
         let copy_cost = count.nodes(inner.repeated()).copies;
         let expanded_cost = inner.instances(None) * (copy_cost + 1) + boundary_cost + 2;
         assert_eq!(inner.in_all(&count).copies, expanded_cost, "the boundary and clip group are copied once per Repeater");
@@ -9981,6 +9996,29 @@ mod tests {
         let kept = outer.instances(None);
         assert!(kept > 0);
         assert!(kept * expanded_cost <= MAX_REPEAT_COPIES, "the outer copies include the complex boundary");
+    }
+
+    #[test]
+    fn a_compound_clip_costs_its_own_opacity_mask_and_not_its_members() {
+        let mask = || Box::new(crate::OpacityMask::new(sq(0.0, 0.0, 100.0).as_ref().clone(), true));
+        let cost = |on_member: bool, on_shape: bool| {
+            let mut member = sq(0.0, 0.0, 100.0);
+            if on_member {
+                Arc::make_mut(&mut member).extras_mut().mask = Some(mask());
+            }
+            let kind = NodeKind::Compound { children: vec![member, sq(20.0, 20.0, 10.0)], rule: craft_geom::FillRule::EvenOdd };
+            let mut boundary = Node::new(NodeId(2), kind);
+            if on_shape {
+                boundary.extras_mut().mask = Some(mask());
+            }
+            let mut r = repeater(true);
+            r.source.pop();
+            r.source.push(Arc::new(boundary));
+            r.in_all(&NestedCount::new(None)).copies
+        };
+        let plain = cost(false, false);
+        assert_eq!(cost(true, false), plain, "the clip leaves a member's mask out");
+        assert_eq!(cost(false, true), plain + 5, "the clip keeps the mask of the compound path, a square");
     }
 
     #[test]
