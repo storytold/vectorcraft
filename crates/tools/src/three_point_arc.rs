@@ -482,6 +482,13 @@ impl Tool for ThreePointArcTool {
         vec![]
     }
 
+    /// For the first two points only: the third can lie away from the snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        let snapped = self.snap.hover_object(cx, p).filter(|_| self.end.is_none())?;
+        let end = open_end(cx, self.snap.landed()).filter(|&end| self.join && (self.start.is_none() || self.can_join_end(cx, end)));
+        Some(end.map_or(snapped, |end| crate::HoverTarget::object(end.of.0)))
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.press.is_none() {
             self.pointer = None;

@@ -923,6 +923,11 @@ impl Tool for CircleTool {
         vec![]
     }
 
+    /// For the first point only: a typed or rounded diameter moves the second off the snapped one.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        if self.first.is_some() { None } else { self.snap.hover_object(cx, p) }
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.press.is_none() {
             // A circle with a value typed stays shown, so Enter draws what is seen.

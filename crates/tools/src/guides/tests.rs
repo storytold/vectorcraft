@@ -1442,6 +1442,11 @@ fn pen_click_near_a_glyph_anchor_lands_on_it() {
     };
     assert!(first_anchor(true, true).distance(anchor) < 1e-9, "{:?} vs {anchor:?}", first_anchor(true, true));
     assert!(first_anchor(false, true).distance(anchor) > 1e-3);
+    // Object Highlighting names the type the anchor belongs to.
+    let c = ToolContext { snap_to_glyph: true, ..cx(&d, &s, &p) };
+    let mut snap = DrawSnap::default();
+    snap.hover(&c, click, &[], None);
+    assert_eq!(snap.hover_object(&c, click).map(|h| h.id), Some(d.layers[0].children().unwrap()[0].id));
     // The Character panel's Snap to Glyph › Anchor Point off: no glyph anchors (#4232).
     assert!(first_anchor(true, false).distance(anchor) > 1e-3);
     // Snap to Glyph works with Smart Guides on: Snap to Point alone does not land on glyph anchors.
@@ -3065,6 +3070,134 @@ fn drawn_points_land_on_the_corners_of_turned_type_in_perspective() {
     let (q, ov) = Targets::for_drawing(&d, &[], None, None).snap_point(drawn + Vec2::new(1.0, 1.0), 4.0);
     assert!(q.distance(drawn) < 1e-9, "{q:?} vs {drawn:?}");
     assert_eq!(labels(&ov), ["corner"]);
+}
+
+/// A hover or press names the snapped object, including the path being drawn. At a crossing it
+/// names the nearer path. A side midpoint names its box. A drag or alignment alone names nothing.
+/// Changing snap settings clears the hover's object.
+#[test]
+fn a_drawn_point_names_the_object_it_landed_on() {
+    let (d, rect) = doc_with_rect();
+    let (d, line) = with_path(d, craft_geom::shapes::line(Point::new(150.0, 50.0), Point::new(150.0, 250.0)));
+    // A line through the artboard's center, (250, 250), which lies on neither its end nor its middle.
+    let (d, through) = with_path(d, craft_geom::shapes::line(Point::new(250.0, 230.0), Point::new(250.0, 330.0)));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let named = |snap: &DrawSnap, at: Point| snap.hover_object(&c, at).map(|h| h.id);
+    let mut snap = DrawSnap::default();
+    for (at, want) in [
+        (Point::new(170.0, 101.0), Some(rect)),
+        (Point::new(151.0, 220.0), Some(line)),
+        (Point::new(151.0, 102.0), Some(line)),
+        (Point::new(152.0, 101.0), Some(rect)),
+        (Point::new(251.0, 310.0), Some(through)),
+        (Point::new(251.0, 251.0), None),
+        (Point::new(300.0, 101.0), None),
+        (Point::new(350.0, 370.0), None),
+    ] {
+        snap.hover(&c, at, &[], None);
+        assert_eq!(named(&snap, at), want, "hover at {at:?}");
+        snap.press(&c, at, &[], None);
+        assert_eq!(named(&snap, at), want, "press at {at:?}");
+        snap.drag(&c, at, None);
+        assert_eq!(named(&snap, at), None, "drag at {at:?}");
+    }
+    let on_line = Point::new(151.0, 220.0);
+    snap.hover(&c, on_line, &[line], None);
+    assert_eq!(named(&snap, on_line), Some(line), "a segment of the path being drawn");
+    assert_eq!(named(&snap, Point::new(f64::NAN, on_line.y)), None);
+    assert_eq!(named(&snap, Point::new(on_line.x, f64::NAN)), None);
+    let pixels = ToolContext { snap_to_pixel: true, ..c };
+    assert!(snap.hover_object(&pixels, on_line).is_none(), "Snap to Pixel turned on");
+    let disabled = ToolContext { smart_guides: false, snap_to_point: false, ..c };
+    assert!(snap.hover_object(&disabled, on_line).is_none(), "Smart Guides and Snap to Point turned off");
+    snap.clear();
+    assert_eq!(named(&snap, on_line), None, "cleared");
+
+    let (objects, [a, b, ..]) = turned_objects();
+    let middle = a.midpoint(b);
+    assert!(!objects.is_empty());
+    for (what, d) in &objects {
+        let id = d.layers[0].children().unwrap()[0].id;
+        let (c, mut snap) = (cx(d, &s, &p), DrawSnap::default());
+        snap.hover(&c, middle, &[], None);
+        assert_eq!(snap.hover_object(&c, middle).map(|h| h.id), Some(id), "{what}");
+    }
+}
+
+#[test]
+fn hiding_a_guide_preserves_the_visible_paths_snap_owners() {
+    let shared = Point::new(300.0, 100.0);
+    let (mut d, path) = with_path(Document::new(500.0, 500.0), craft_geom::shapes::line(shared, Point::new(300.0, 260.0)));
+    let guide = add_guide_object(&mut d, craft_geom::shapes::line(Point::new(180.0, 100.0), shared));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut targets = Targets::for_drawing(&d, &[], None, None).styled(&c);
+    let on_guide = Point::new(210.0, 101.0);
+    let near_shared = Point::new(301.0, 101.0);
+    let hit = |t: &Targets, at| t.drawing_hit(at, None, c.snap_tol());
+    assert_eq!(hit(&targets, on_guide).3, Some(guide));
+    assert_eq!(hit(&targets, near_shared).3, Some(guide));
+
+    targets.forget_hidden_guides(&guides_hidden(&c));
+    let (q, guides, _, owner) = hit(&targets, Point::new(301.0, 140.0));
+    assert!(q.distance(Point::new(300.0, 140.0)) < 1e-9, "{q:?}");
+    assert_eq!((labels(&guides), owner), (vec!["path"], Some(path)));
+    let (q, guides, _, owner) = hit(&targets, near_shared);
+    assert_eq!((q, labels(&guides), owner), (shared, vec!["anchor"], Some(path)));
+    assert_eq!(hit(&targets, on_guide).3, None);
+}
+
+#[test]
+fn a_perpendicular_snap_names_the_path_it_touches() {
+    let (d, path) = with_path(Document::new(500.0, 500.0), craft_geom::shapes::line(Point::new(200.0, 100.0), Point::new(200.0, 220.0)));
+    let (d, nearer) = with_path(d, craft_geom::shapes::line(Point::new(194.0, 100.0), Point::new(209.0, 220.0)));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let leave = Leave::segment(&c, Point::new(300.0, 175.0), false);
+    let at = Point::new(203.0, 177.0);
+    let mut snap = DrawSnap::default();
+    snap.hover(&c, at, &[], None);
+    assert_eq!(snap.hover_object(&c, at).map(|h| h.id), Some(nearer));
+    let q = snap.hover(&c, at, &[], Some(&leave));
+    assert!(q.distance(Point::new(200.0, 175.0)) < 1e-9, "{q:?}");
+    assert_eq!(labels(snap.guides()), ["perpendicular"]);
+    assert_eq!(snap.hover_object(&c, at).map(|h| h.id), Some(path));
+}
+
+/// A point that Shift keeps on its angle names the object whose anchor it slides onto, and none where
+/// it only lines up with one.
+#[test]
+fn a_shift_constrained_point_names_the_object_it_slides_onto() {
+    let (d, rect) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    for (from, at, landed, want) in [
+        (Point::new(40.0, 100.0), Point::new(98.0, 101.0), Point::new(100.0, 100.0), Some(rect)),
+        (Point::new(40.0, 60.0), Point::new(98.0, 61.0), Point::new(100.0, 60.0), None),
+    ] {
+        let mut snap = DrawSnap::default();
+        let q = snap.hover(&c, at, &[], Some(&Leave::segment(&c, from, true)));
+        assert!(q.distance(landed) < 1e-9, "{q:?}");
+        assert_eq!(snap.hover_object(&c, at).map(|h| h.id), want, "from {from:?}");
+    }
+}
+
+#[test]
+fn a_side_midpoint_names_the_turned_image() {
+    let (objects, [a, b, ..]) = turned_objects();
+    let (_, d) = objects.into_iter().find(|(name, _)| *name == "image").unwrap();
+    let image = d.layers[0].children().unwrap()[0].id;
+    let middle = a.midpoint(b);
+    let across = (b - a).normalize().turn_90();
+    let (d, _) = with_path(d, craft_geom::shapes::line(middle - across * 20.0, middle + across * 60.0));
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let mut snap = DrawSnap::default();
+    let p = middle + across;
+    assert!(snap.hover(&c, p, &[], None).distance(middle) < 1e-9);
+    assert_eq!(labels(snap.guides()), ["midpoint"]);
+    assert_eq!(snap.hover_object(&c, p).map(|h| h.id), Some(image));
 }
 
 /// A side of no length has no middle.

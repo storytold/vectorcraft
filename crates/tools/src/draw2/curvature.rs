@@ -1064,6 +1064,10 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        let snapped = self.snap.hover_object(cx, p)?;
+        crate::pen::placed_or_continued(cx, p, self.cursor(cx, p, mods), snapped)
+    }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.drag.is_none() {
             self.hover = None;
