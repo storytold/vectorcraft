@@ -41,11 +41,12 @@ pub use file::{EpsFile, ReadError};
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
 pub use import::{
-    AiLayers, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD,
-    ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
-    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, family_style, import, import_ai, import_file, import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss,
-    is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page, page_picture_key, page_widths_note, put_back_on_layers,
+    AiLayers, Imported, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, PLACED_COPIES_LEFT_OUT, POSTSCRIPT_ERRORS,
+    PageFonts, STYLES_UNREAD, UNKNOWN_OPERATORS, UNKNOWN_PART, UNREAD_KINDS, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts,
+    ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts,
+    ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai, import_file, import_names,
+    import_trusting, import_with, is_graphic_style_tile_loss, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
+    page_picture_key, page_widths_note, put_back_on_layers,
 };
 
 #[cfg(any(test, feature = "work-count"))]

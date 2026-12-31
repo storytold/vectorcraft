@@ -24,44 +24,68 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// Keep Bounding Box Square to the Page, which leaves before every other member: the Transform link's panel and
-    /// the View menu also have it.
-    pub const SQUARE_BOX: u8 = 0;
+    /// The other fields of the selected live shapes with the Selection tool (arc, roundness, Reset), the last field
+    /// first. They leave before every other member; the shape's own tool shows them too.
+    pub const SHAPE_DETAIL: u8 = 0;
+    /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE_DETAIL`] and before every other member: the
+    /// Transform link's panel and the View menu also have it.
+    pub const SQUARE_BOX: u8 = 1;
     /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
-    pub const SELECT_SIMILAR: u8 = 1;
+    pub const SELECT_SIMILAR: u8 = 2;
     /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
     /// Similar.
-    pub const LOCKED_ART: u8 = 1;
+    pub const LOCKED_ART: u8 = 2;
     /// The Smart Guides menu, which leaves before the Snapping menu.
-    pub const SMART_GUIDES: u8 = 2;
+    pub const SMART_GUIDES: u8 = 3;
     /// The Snapping menu.
-    pub const SNAPPING: u8 = 3;
-    /// The active tool's options menu (Selection Options or New Type Options): it leaves after Select Similar, Smart
-    /// Guides and Snapping, and takes no room from the controls of the selected objects.
-    pub const TOOL_MENU: u8 = 4;
+    pub const SNAPPING: u8 = 4;
     /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar, Smart Guides, Snapping and the tool's options menu and before the type
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the tool's options menu and the type
     /// groups, the reference point first.
     pub const TYPE_FIELDS: [u8; 3] = [5, 6, 7];
+    /// The active tool's options menu (Selection Options or New Type Options), or its main settings and the button that
+    /// opens them all: they leave after Select Similar, Smart Guides and Snapping, and take no room from the controls of
+    /// the selected objects, except the X/Y/W/H fields while the type groups show ([`TYPE_FIELDS`]), which leave first.
+    pub const TOOL_MENU: u8 = 8;
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Smart Guides, Snapping, the tool's options menu and, while they show, the
-    /// X/Y/W/H fields ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork
-    /// show while type is selected.
-    pub const TYPE: u8 = 8;
+    /// they leave after Select Similar, Smart Guides, Snapping, the X/Y/W/H fields that show with them
+    /// ([`TYPE_FIELDS`]) and the tool's options menu, and before every other member, so Opacity, the Style chip and
+    /// Recolor Artwork show while type is selected.
+    pub const TYPE: u8 = 9;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
-    pub const DETAIL: u8 = 9;
+    pub const DETAIL: u8 = 10;
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
-    pub const OPACITY: u8 = 10;
+    pub const OPACITY: u8 = 11;
+    /// The main fields of the selected live shapes with the Selection tool: corner radii, points or sides with the
+    /// star's ratio, a spiral's segments and a 3D box's angles. They leave before the reference point, the Align buttons
+    /// and the X/Y and Width/Height fields.
+    pub const SHAPE: u8 = 12;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 11;
-    /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 12;
+    pub const FIELDS: u8 = 13;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while a shape tool's
+    /// fields show, which have the rank of the ordinary groups: the object's fields leave after Opacity and before those
+    /// groups, the reference point first.
+    pub const SHAPE_TOOL_FIELDS: [u8; 3] = [13, 14, 15];
+    /// The ordinary control groups, including the object's X/Y fields and the fields of a shape tool.
+    pub const GROUP: u8 = 16;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 13;
+    pub const SIZE: u8 = 17;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 14;
+    pub const EDIT_MODE: u8 = 18;
+}
+
+/// The ranks of the object's inline reference point, X/Y fields and Width/Height fields. They leave a narrow bar before
+/// the type groups while those show (`type_groups`), and before the fields of the shape tool in use.
+fn transform_ranks(app: &VectorcraftApp, type_groups: bool) -> [u8; 3] {
+    if type_groups {
+        rank::TYPE_FIELDS
+    } else if group_on(app, "toolOptions") && crate::addons::shapes::has_tool_fields(app.session.tool_id()) {
+        rank::SHAPE_TOOL_FIELDS
+    } else {
+        [rank::FIELDS, rank::GROUP, rank::SIZE]
+    }
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -121,7 +145,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         (
             tl!("Anchors:"),
             &[
-                ("pen-tool-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
+                ("dc-pen-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
                 ("dc-join", tl!("Connect Selected End Points"), "path.join", None),
                 ("scissors", tl!("Cut Path at Selected Anchor Points"), "path.cutAtAnchors", None),
             ],
@@ -521,7 +545,7 @@ fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str,
     let [one] = st.selection.objects[..] else { return None };
     let isolates =
         st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();
-    isolates.then_some(("square-dashed", tl!("Isolate Selected Object"), "object.isolate"))
+    isolates.then_some(("dc-isolate", tl!("Isolate Selected Object"), "object.isolate"))
 }
 
 /// The Control bar's isolation button ([`isolation_action`]).
@@ -762,12 +786,19 @@ pub(crate) fn control_bar_place(ui: &crate::state::UiState) -> OptionsBarPlace {
     OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos)
 }
 
-/// Keeps the place the shell moved the Control bar to. Floating keeps the edge and docking keeps the floating
-/// corner, as `window.control.dock` does; a corner that is not finite counts as unset.
-pub(crate) fn set_control_bar_place(ui: &mut crate::state::UiState, place: OptionsBarPlace) {
-    ui.control_bar_bottom = place.bottom;
-    ui.control_bar_floating = place.floating;
-    ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+/// Keeps the place the shell moved the Control bar to in the pass it drew at `drawn`; `place` equal to `drawn` is no move,
+/// and leaves a place that a command set during the pass (`window.control.dock`, a workspace) as it is. Floating keeps
+/// the edge and docking keeps the floating corner, as `window.control.dock` does; a corner that is not finite counts as
+/// unset. A bar that moved during the pass shows at its new place in the next one, which this asks for.
+pub(crate) fn keep_control_bar_place(ui: &mut crate::state::UiState, ctx: &egui::Context, drawn: OptionsBarPlace, place: OptionsBarPlace) {
+    if place != drawn {
+        ui.control_bar_bottom = place.bottom;
+        ui.control_bar_floating = place.floating;
+        ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+    }
+    if control_bar_place(ui) != drawn {
+        ctx.request_repaint();
+    }
 }
 
 /// The groups of the Control bar's options that its panel menu turns on or off
@@ -805,7 +836,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
@@ -1056,8 +1087,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             reference.reference = true;
             position.position = true;
             size.size = true;
-            // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = transform_ranks(app, type_groups);
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),
@@ -1133,6 +1163,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         || !app.edit_previews.is_empty()
         || app.ui.paint_popover.is_some()
         || app.ui.bar_popovers.any_open()
+        || app.ui.properties_panel.bar_tool_draft.is_some()
         || crate::panels::transform::memo_pending(app, ctx);
     let live = editing.then(|| ctx.cumulative_pass_nr());
     // This group owns a pass-scoped style popover and reads a private thumbnail preview
@@ -1154,6 +1185,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
                 SnapChecks::of(app),
                 crate::menus::point_options::states(&session.prefs),
                 crate::menus::selection_options::states(&session.prefs),
+                session.prefs.single_corner_radius,
                 crate::icons::ToolIcons::of(&session.prefs),
                 crate::i18n::current(),
             ),

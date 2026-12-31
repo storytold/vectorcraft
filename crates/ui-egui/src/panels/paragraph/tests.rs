@@ -86,6 +86,19 @@ fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_
     }
 }
 
+/// An indent or a space past the largest that `text.setFormat` takes is sent as the largest.
+#[test]
+fn a_length_past_the_limit_is_set_to_the_limit() {
+    let (mut app, a, _) = two_frames("A", 60);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    for change in [ParagraphChange::FirstLineIndent(5000.0), ParagraphChange::SpaceAfter(-5000.0)] {
+        apply(&mut app, &change);
+    }
+    let text = frame(&app, a);
+    let para = text.para_at(0);
+    assert_eq!((para.first_line_indent, para.space_after), (1296.0, -1296.0));
+}
+
 /// A size preview moves the paragraph with hyphenation on into the next frame.
 fn hyphenate_size_preview() -> (VectorcraftApp, u64, u64) {
     use super::super::character::range_style;

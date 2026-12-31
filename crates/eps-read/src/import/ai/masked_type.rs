@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{MAX_DEPTH, Node, NodeId, NodeKind};
 
-use super::envelope::{can_go, mask_for, take_place};
+use super::envelope::{can_go, take_place};
+use super::read::mask_for_look;
 use super::with_parts;
 use crate::import::native::compare::{non_printing_in, on_page};
 
@@ -91,6 +92,14 @@ pub(super) fn objects_in_masks(
     find.found
 }
 
+/// Those of `wanted` that show in the art of the opacity masks on `layers`: the ones a writer counts as
+/// compared with the pages they are on when its file is opened ([`super::WarpedType::settle_masked`]).
+/// Layers that don't print count as shown where `non_printing` is true.
+pub fn shown_in_masks(layers: &[Arc<Node>], wanted: &HashSet<NodeId>, non_printing: bool) -> HashSet<NodeId> {
+    let found = objects_in_masks(layers, &[], wanted, non_printing);
+    found.into_iter().filter(|(_, n)| n.shown).map(|(id, _)| id).collect()
+}
+
 /// Is all of `n`, the art of its opacity masks included, within the depth limit when it is `depth` deep?
 pub(super) fn fits(n: &Node, depth: usize) -> bool {
     let mask = n.extras().mask.as_ref().map(|m| &m.art);
@@ -141,11 +150,16 @@ impl Find<'_> {
 
 /// The objects with a drawn look in `looks` that are compared with it on their own: those that show in the
 /// art of an opacity mask on `layers` outside the other such objects. What such an object holds, in it or in
-/// its opacity mask, is compared as part of it there, but for a mask that its look takes too ([`mask_for`]).
-/// The masks on the parts of a compound path don't show: it is drawn as one path. Nor do those on what the
-/// page doesn't draw ([`Around::draws`], `non_printing` as in [`Around::layers`]).
-pub(super) fn compared_in_masks(layers: &[Arc<Node>], looks: &BTreeMap<NodeId, Node>, non_printing: bool) -> HashSet<NodeId> {
-    let mut outermost = Outermost { looks, passed: HashSet::new(), found: HashSet::new() };
+/// its opacity mask, is compared as part of it there, but for a mask that its look takes too ([`mask_for_look`]
+/// with `alpha_masked`). The masks on the parts of a compound path don't show: it is drawn as one path. Nor do
+/// those on what the page doesn't draw ([`Around::draws`], `non_printing` as in [`Around::layers`]).
+pub(super) fn compared_in_masks(
+    layers: &[Arc<Node>],
+    looks: &BTreeMap<NodeId, Node>,
+    non_printing: bool,
+    alpha_masked: &HashSet<NodeId>,
+) -> HashSet<NodeId> {
+    let mut outermost = Outermost { looks, alpha_masked, passed: HashSet::new(), found: HashSet::new() };
     let around = Around::layers(non_printing);
     for l in layers.iter().filter(|l| around.draws(l)) {
         outermost.node(l, false, around);
@@ -156,6 +170,8 @@ pub(super) fn compared_in_masks(layers: &[Arc<Node>], looks: &BTreeMap<NodeId, N
 /// The search of [`compared_in_masks`].
 struct Outermost<'a> {
     looks: &'a BTreeMap<NodeId, Node>,
+    /// The images whose alpha channel is their opacity mask.
+    alpha_masked: &'a HashSet<NodeId>,
     /// The mask art passed so far, by its address.
     passed: HashSet<*const Node>,
     found: HashSet<NodeId>,
@@ -166,7 +182,7 @@ impl Outermost<'_> {
     /// `around` it. The canvas draws the art's root whether the root is visible or not.
     fn node(&mut self, n: &Node, in_mask: bool, around: Around) {
         let look = self.looks.get(&n.id).filter(|_| in_mask);
-        let apart = look.is_none_or(|look| mask_for(n, look).is_some());
+        let apart = look.is_none_or(|look| mask_for_look(look, n, self.alpha_masked).is_some());
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| apart && !m.disabled && Around::MASK.paints(&m.art))
             && self.passed.insert(Arc::as_ptr(&mask.art))
         {
@@ -200,30 +216,36 @@ pub(super) fn with_looks_in(n: &Node, looks: &mut HashMap<NodeId, Node>) -> Opti
 /// Puts each of `looks` in the place of the object with its id in `n`, or of `n` itself where `whole`, with
 /// what the object keeps ([`take_place`]), and returns how many it put in. `n` is a copy with ids of its
 /// own, which shares no art and is `depth` deep in the document. An object whose place takes no other
-/// ([`can_go`]), or whose look would go past the depth limit there ([`fits`]), stays, and one that an object
-/// replaced here held is gone with it.
-pub(super) fn put_looks_in(n: &mut Node, whole: bool, looks: &mut HashMap<NodeId, Node>, depth: usize) -> usize {
+/// ([`can_go`]), or whose look would go past the depth limit there with the object's mask ([`fits`]), stays,
+/// and one that an object replaced here held is gone with it. `alpha_masked` has the images whose alpha channel
+/// is their opacity mask, and gets the new id of each such look.
+pub(super) fn put_looks_in(n: &mut Node, whole: bool, looks: &mut HashMap<NodeId, Node>, depth: usize, alpha_masked: &mut HashSet<NodeId>) -> usize {
     if looks.is_empty() || depth > MAX_DEPTH {
         return 0;
     }
     let mut put = 0;
-    if let Some(mut look) = looks.remove(&n.id).filter(|look| whole && fits(look, depth)) {
-        take_place(&mut look, n);
-        look.id = n.id;
-        // The mark is the mask's.
-        if n.extras().compact_unlinked_mask {
-            look.extras_mut().compact_unlinked_mask = true;
+    if let Some(mut look) = looks.remove(&n.id).filter(|_| whole) {
+        take_place(&mut look, n, alpha_masked);
+        if fits(&look, depth) {
+            if alpha_masked.contains(&look.id) {
+                alpha_masked.insert(n.id);
+            }
+            look.id = n.id;
+            // The mark is the mask's.
+            if n.extras().compact_unlinked_mask {
+                look.extras_mut().compact_unlinked_mask = true;
+            }
+            *n = look;
+            put = 1;
         }
-        *n = look;
-        put = 1;
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        put += put_looks_in(Arc::make_mut(&mut mask.art), true, looks, depth + 1);
+        put += put_looks_in(Arc::make_mut(&mut mask.art), true, looks, depth + 1, alpha_masked);
     }
     for at in 0..n.children().map_or(0, Vec::len) {
         let goes = can_go(n, at);
         if let Some(c) = n.children_mut().and_then(|c| c.get_mut(at)) {
-            put += put_looks_in(Arc::make_mut(c), goes, looks, depth + 1);
+            put += put_looks_in(Arc::make_mut(c), goes, looks, depth + 1, alpha_masked);
         }
     }
     put

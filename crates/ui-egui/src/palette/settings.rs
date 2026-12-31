@@ -283,7 +283,7 @@ const PANELS: &[(&str, &[&str])] = &[
         ],
     ),
     ("tabs", &["X:", "Y:", "Leader:", "Align On:"]),
-    ("assetExport", &["Scale", "Suffix", "Format:"]),
+    ("assetExport", &["Use Artboard Size", "Scale", "Suffix", "Format:"]),
     (
         "colorWheel",
         &[
@@ -1285,11 +1285,19 @@ pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = St
     labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
 }
 
-/// The names, in English and in `lang`, of the preference that the setting with result `id` turns on and off
-/// ([`TOOL_PREFERENCES`]): a search for the preference finds the setting by them.
-fn preference_names(id: &str, lang: Lang) -> Option<[String; 2]> {
-    let (.., key) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}"))?;
-    Some(<[String; 2]>::from(in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label)))
+/// Alternate names, in English and in `lang`, of preferences reached by the result `id`.
+fn preference_names(id: &str, lang: Lang) -> Vec<String> {
+    let keys = if id == "preferences:User Interface#Title Bar" {
+        &["systemTitleBar", "appTitleBar"][..]
+    } else if let Some((.., key)) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}")) {
+        std::slice::from_ref(key)
+    } else {
+        &[]
+    };
+    keys.iter()
+        .filter_map(|key| vectorcraft_engine::cmd::prefscmds::spec(key))
+        .flat_map(|spec| <[String; 2]>::from(in_both(lang, spec.label)))
+        .collect()
 }
 
 /// The results in `lang` of [`TOOL_PREFERENCES`], which the palette lists while the other settings are not listed:
@@ -1582,8 +1590,8 @@ impl<'a> Settings<'a> {
                 // The names of its preference are searched as ids too: the description words leave out "the", so the
                 // whole name would not be found among them. The first id stays the entry's own.
                 let names = preference_names(&entry.id, self.lang);
-                let words = names.as_ref().map(|names| names.join("\n"));
-                let ids = std::iter::once(entry.id).chain(names.into_iter().flatten());
+                let words = (!names.is_empty()).then(|| names.join("\n"));
+                let ids = std::iter::once(entry.id).chain(names);
                 let mut result = HelpEntry::new(command, shown).with_english(english).with_ids(ids).with_tie_order(entry.order);
                 if let Some(words) = words {
                     result = result.with_words(words);

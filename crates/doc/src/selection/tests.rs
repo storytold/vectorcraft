@@ -714,7 +714,9 @@ fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
     });
     assert!(!picked(&template, &[1, 0]), "the layer around it is a template");
     let hidden_root = edited(&|art| art.visible = false);
-    assert!(!picked(&hidden_root, &[0, 0]), "the art is hidden");
+    assert!(picked(&hidden_root, &[0, 0]), "an instance draws the root of its art even when that is hidden");
+    let locked_root = edited(&|art| art.locked = true);
+    assert!(!picked(&locked_root, &[0, 0]), "the art is locked");
 }
 
 #[test]

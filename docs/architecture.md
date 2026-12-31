@@ -35,7 +35,9 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L6 | `ui-egui`, `ui-dialogs`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); dialogs and panel modules that reach the front end only through the `HostApp` trait; the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
 | Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
-`testkit` holds test helpers (fixtures, generators, render comparison) and is only a dev-dependency.
+`testkit-core` holds the test helpers that do not need the engine (documents, hand-written files,
+render comparison), and `testkit` holds those that do (sessions, generators) and exports the first
+ones. Every other crate uses them only as dev-dependencies.
 
 The former local `geom` and `pathops` implementations are now supplied by
 `craft-geom` and `craft-pathops` from the official Craft Libs dependency pin.

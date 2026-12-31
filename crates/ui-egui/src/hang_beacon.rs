@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 // PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, ProcessWide, TryLaterRead, TryLaterReadWithText};
@@ -156,12 +157,36 @@ pub struct FrameTime {
     pub previous_total_ms: Option<f32>,
 }
 
+/// Times what follows a main window frame that asks for the next one at once: drawing and showing
+/// the window, and the wait for the display. Floating windows are drawn during the interface, so
+/// their drawing counts in [`FrameTime::work_ms`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Drawing(Option<Instant>);
+
+impl Drawing {
+    /// A frame ended in `stage` at `now`, with `shown` as the window it is for ([`shown_window`]).
+    /// Only a [`Stage::Drawing`] of the main window is timed.
+    pub fn ended(&mut self, stage: Stage, shown: Option<egui::ViewportId>, now: Instant) {
+        self.0 = (stage == Stage::Drawing && shown == Some(egui::ViewportId::ROOT)).then_some(now);
+    }
+
+    /// The next frame starts at `now` → the milliseconds since the last one ended, once, when that
+    /// one is timed ([`Self::ended`]) and did not end after `now`.
+    pub fn started(&mut self, now: Instant) -> Option<f32> {
+        Some(now.checked_duration_since(self.0.take()?)?.as_secs_f32() * 1000.0)
+    }
+}
+
 /// The marks: see the module documentation.
 pub struct Beacon {
     step: AtomicU64,
     stage: AtomicU8,
     activity: AtomicU8,
     documents: AtomicUsize,
+    /// The last drawn frame built an accessibility tree ([`Beacon::accessibility`]).
+    accessibility: AtomicBool,
+    /// The window's graphics device was lost ([`Beacon::lose_graphics`]).
+    graphics_lost: AtomicBool,
     /// A pass of some window had input since [`Beacon::take_input`] last ran.
     input: AtomicBool,
     /// The windows a pass handed to the system since [`Beacon::take_handed_off`] last ran. Only the
@@ -169,6 +194,27 @@ pub struct Beacon {
     handed_off: Mutex<Vec<egui::ViewportId>>,
     commands: Mutex<VecDeque<String>>,
     frames: Mutex<VecDeque<FrameTime>>,
+    /// What [`Drawing`] measured, in milliseconds.
+    drawings: Mutex<VecDeque<f32>>,
+}
+
+/// Adds `value` to the last [`RECENT_FRAMES`] values.
+fn keep_recent<T>(values: &Mutex<VecDeque<T>>, value: T) {
+    let mut values = values.lock().unwrap_or_else(PoisonError::into_inner);
+    if values.len() == RECENT_FRAMES {
+        values.pop_front();
+    }
+    values.push_back(value);
+}
+
+/// The values, oldest first; `None` while the interface thread is writing them.
+fn read_recent<T: Clone>(values: &Mutex<VecDeque<T>>) -> Option<Vec<T>> {
+    let values = match values.try_lock() {
+        Ok(v) => v,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(values.iter().cloned().collect())
 }
 
 impl Default for Beacon {
@@ -184,10 +230,13 @@ impl Beacon {
             stage: AtomicU8::new(Stage::Idle as u8),
             activity: AtomicU8::new(Activity::None as u8),
             documents: AtomicUsize::new(0),
+            accessibility: AtomicBool::new(false),
+            graphics_lost: AtomicBool::new(false),
             input: AtomicBool::new(false),
             handed_off: Mutex::new(Vec::new()),
             commands: Mutex::new(VecDeque::new()),
             frames: Mutex::new(VecDeque::new()),
+            drawings: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -268,11 +317,12 @@ impl Beacon {
     /// A frame ended with `time`, with `documents` documents open.
     pub fn frame(&self, time: FrameTime, documents: usize) {
         self.documents.store(documents, Ordering::Relaxed);
-        let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
-        if frames.len() == RECENT_FRAMES {
-            frames.pop_front();
-        }
-        frames.push_back(time);
+        keep_recent(&self.frames, time);
+    }
+
+    /// The drawing after a frame took `ms` ([`Drawing::started`]).
+    pub fn drew(&self, ms: f32) {
+        keep_recent(&self.drawings, ms);
     }
 
     /// The current marks.
@@ -284,28 +334,45 @@ impl Beacon {
     /// The ids of the last [`RECENT_COMMANDS`] commands, oldest first; `None` while the interface
     /// thread is writing them.
     pub fn recent_commands(&self) -> Option<Vec<String>> {
-        let commands = match self.commands.try_lock() {
-            Ok(c) => c,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        Some(commands.iter().cloned().collect())
+        read_recent(&self.commands)
     }
 
     /// The last [`RECENT_FRAMES`] frames' times, oldest first; `None` while the interface thread is
     /// writing them.
     pub fn recent_frames(&self) -> Option<Vec<FrameTime>> {
-        let frames = match self.frames.try_lock() {
-            Ok(f) => f,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        Some(frames.iter().copied().collect())
+        read_recent(&self.frames)
+    }
+
+    /// The last [`RECENT_FRAMES`] times given to [`Self::drew`], in milliseconds, oldest first;
+    /// `None` while the interface thread is writing them.
+    pub fn recent_drawings(&self) -> Option<Vec<f32>> {
+        read_recent(&self.drawings)
     }
 
     /// The documents open at the end of the last frame.
     pub fn documents(&self) -> usize {
         self.documents.load(Ordering::Relaxed)
+    }
+
+    /// Marks whether the pass that runs in `ctx` builds the accessibility tree, which egui does
+    /// once a screen reader or another program has asked the system for the window's contents.
+    pub fn read_accessibility(&self, ctx: &egui::Context) {
+        self.accessibility.store(ctx.with_accesskit_parents(|_| ()).is_some(), Ordering::Relaxed);
+    }
+
+    /// Whether the last drawn frame built the accessibility tree.
+    pub fn accessibility(&self) -> bool {
+        self.accessibility.load(Ordering::Relaxed)
+    }
+
+    /// The window's graphics device was lost. The desktop app can't replace it, so the mark stays.
+    pub fn lose_graphics(&self) {
+        self.graphics_lost.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the window's graphics device was lost in this session.
+    pub fn graphics_lost(&self) -> bool {
+        self.graphics_lost.load(Ordering::Relaxed)
     }
 }
 

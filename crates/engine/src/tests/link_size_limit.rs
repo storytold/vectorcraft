@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{Cms, ColorSettings, Policy, WIDE_GAMUT_RGB, with_active};
 use vectorcraft_doc::{Document, LinkInfo};
 
 use crate::cmd::fileio;
@@ -32,7 +33,8 @@ fn warnings_naming<'a>(reply: &'a Value, name: &str) -> Vec<&'a str> {
     reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains(name)).collect()
 }
 
-/// Saves a document at `path` that links to an image file at each of `files`.
+/// Saves a document at `path` that links to an image file at each of `files`. It stores only a preview of an
+/// image of more than 256 pixels a side, and a smaller one whole.
 fn save_linking(path: &str, files: &[(String, Vec<u8>)]) {
     let mut s = session();
     for (file, bytes) in files {
@@ -46,7 +48,7 @@ fn save_linking(path: &str, files: &[(String, Vec<u8>)]) {
 fn a_linked_file_past_the_limit_opens_as_its_preview_and_updates_later() {
     let dir = Folder::new("link-limit-open");
     let doc = dir.file("doc.vectorcraft");
-    let files = [("red.png", RED), ("blue.png", BLUE)].map(|(name, rgb)| (dir.file(name), png(40, 40, rgb)));
+    let files = [("red.png", RED), ("blue.png", BLUE)].map(|(name, rgb)| (dir.file(name), png(300, 20, rgb)));
     save_linking(&doc, &files);
 
     let mut whole = Session::new();
@@ -77,9 +79,9 @@ fn a_linked_file_past_the_limit_opens_as_its_preview_and_updates_later() {
 fn a_changed_file_past_the_limit_is_listed_as_modified_and_not_updated() {
     let dir = Folder::new("link-limit-modified");
     let (doc, photo) = (dir.file("doc.vectorcraft"), dir.file("photo.png"));
-    save_linking(&doc, &[(photo.clone(), png(8, 8, RED))]);
+    save_linking(&doc, &[(photo.clone(), png(300, 8, RED))]);
     let changed = png(300, 200, BLUE);
-    assert_ne!(changed.len(), png(8, 8, RED).len());
+    assert_ne!(changed.len(), png(300, 8, RED).len());
     write(&photo, &changed);
 
     let mut s = Session::new();
@@ -125,7 +127,7 @@ fn the_pages_of_one_placed_file_count_one_by_one() {
 #[test]
 fn updating_a_placed_document_names_the_files_it_links_to_that_stay_unread() {
     let dir = Folder::new("link-limit-nested");
-    let (art, photo) = (dir.file("art.vectorcraft"), (dir.file("photo.png"), png(40, 40, RED)));
+    let (art, photo) = (dir.file("art.vectorcraft"), (dir.file("photo.png"), png(300, 20, RED)));
     save_linking(&art, std::slice::from_ref(&photo));
     let mut s = session();
     let placed = s.execute("file.place", &json!({"path": art, "link": true})).unwrap();
@@ -146,7 +148,7 @@ fn updating_a_placed_document_names_the_files_it_links_to_that_stay_unread() {
 fn the_status_of_a_file_that_was_never_read_does_not_read_it() {
     let dir = Folder::new("link-limit-status");
     let (doc, photo) = (dir.file("doc.vectorcraft"), dir.file("photo.png"));
-    save_linking(&doc, &[(photo.clone(), png(40, 40, RED))]);
+    save_linking(&doc, &[(photo.clone(), png(300, 20, RED))]);
     let mut s = Session::new();
     with_limit(0, || open(&mut s, &doc));
     Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| *link = LinkInfo::new(link.path.clone()));
@@ -209,7 +211,7 @@ fn a_drawing_read_again_without_room_names_only_the_images_that_no_read_had() {
 #[test]
 fn a_link_left_unread_in_placed_art_updates_in_the_document_it_was_placed_in() {
     let dir = Folder::new("link-limit-place");
-    save_linking(&dir.file("made/art.vectorcraft"), &[(dir.file("made/links/photo.png"), png(40, 40, RED))]);
+    save_linking(&dir.file("made/art.vectorcraft"), &[(dir.file("made/links/photo.png"), png(300, 20, RED))]);
     std::fs::rename(dir.file("made"), dir.file("moved")).unwrap();
 
     let mut s = session();
@@ -227,7 +229,7 @@ fn a_link_left_unread_in_placed_art_updates_in_the_document_it_was_placed_in() {
 fn a_file_that_an_earlier_read_had_is_listed_when_there_is_no_room_to_read_it_again() {
     let dir = Folder::new("link-limit-again");
     let doc = dir.file("doc.vectorcraft");
-    save_linking(&doc, &[(dir.file("photo.png"), png(40, 40, RED))]);
+    save_linking(&doc, &[(dir.file("photo.png"), png(300, 20, RED))]);
     let opened = |limit| {
         let mut s = Session::new();
         with_limit(limit, || open(&mut s, &doc));
@@ -240,4 +242,105 @@ fn a_file_that_an_earlier_read_had_is_listed_when_there_is_no_room_to_read_it_ag
     let (of_read, of_unread) = (again(Some(&first)), again(Some(&unread)));
     assert_eq!([of_read.missing.len(), of_unread.missing.len()], [1, 0]);
     assert_eq!([of_read.warnings.len(), of_unread.warnings.len()], [0, 1]);
+}
+
+/// The reply of opening the document at `path`, tagged with a profile, whose linked files are read twice
+/// because Color Settings change before it opens: with a limit of `limits[0]` bytes, then, after `between`,
+/// of `limits[1]`.
+fn opened_in_two_reads(path: &str, update_links: bool, limits: [u64; 2], between: impl FnOnce()) -> Value {
+    let bytes = std::fs::read(path).unwrap();
+    let [before, after] = [Policy::PreserveEmbedded, Policy::Convert]
+        .map(|rgb_policy| Arc::new(Cms::new(&ColorSettings { rgb_policy, ..Default::default() }).unwrap()));
+    let first = || fileio::read_for_open_asking(path, &bytes, Some(path.into()), &json!({}), update_links, false, false).unwrap();
+    let read = with_active(before, || with_limit(limits[0], first));
+    between();
+    with_active(after, || {
+        assert!(read.read_left(), "the linked files are to be read again");
+        with_limit(limits[1], || fileio::open_read(&mut Session::new(), read).unwrap())
+    })
+}
+
+/// Saves a document at `path`, tagged with a profile, with the document at `art` placed in it. With
+/// `never_read`, only a preview of that file is known, as in a file of another app.
+fn save_tagged_with_placed(path: &str, art: &str, never_read: bool) {
+    let mut s = session();
+    place(&mut s, art);
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    doc.color_profiles.rgb = Some(WIDE_GAMUT_RGB.into());
+    if never_read {
+        doc.update_links(|link| *link = LinkInfo::new(link.path.clone()));
+    }
+    write(path, &vectorcraft_format::save(&doc, false));
+}
+
+/// How many missing, modified and updated links `reply` lists, and how many warnings name `name`.
+fn listed_and_named(reply: &Value, name: &str) -> ([usize; 3], usize) {
+    let listed = ["missingLinks", "modifiedLinks", "updatedLinks"].map(|list| reply[list].as_array().unwrap().len());
+    (listed, warnings_naming(reply, name).len())
+}
+
+/// Its saved preview shows after the first read, which is not a read of the file.
+#[test]
+fn a_placed_document_that_neither_read_had_is_named() {
+    let dir = Folder::new("link-limit-placed-twice");
+    let (doc, art) = (dir.file("doc.vectorcraft"), dir.file("art.vectorcraft"));
+    save_linking(&art, &[(dir.file("photo.png"), png(300, 20, RED))]);
+    save_tagged_with_placed(&doc, &art, true);
+
+    let r = opened_in_two_reads(&doc, false, [0, 0], || ());
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 0, 0], 1), "{r}");
+    // The first read had the file, so the document shows what it read.
+    let r = opened_in_two_reads(&doc, false, [u64::MAX, 0], || ());
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 0, 0], 0), "{r}");
+}
+
+/// A black bitmap file of 400 by 300 pixels, much larger than its preview.
+fn large_bmp() -> Vec<u8> {
+    let (width, height, pixels) = (400_u32, 300_u32, 400 * 300 * 3_u32);
+    let mut out = b"BM".to_vec();
+    let bits = 1 | (24 << 16);
+    for field in [54 + pixels, 0, 54, 40, width, height, bits, 0, pixels, 2835, 2835, 0, 0] {
+        out.extend(field.to_le_bytes());
+    }
+    out.resize(54 + pixels as usize, 0);
+    out
+}
+
+/// The placed document is kept as the first read had it, which left the image it links to unread.
+#[test]
+fn a_file_left_unread_in_a_placed_document_that_is_kept_is_still_named() {
+    let dir = Folder::new("link-limit-placed-nested");
+    let (doc, art) = (dir.file("doc.vectorcraft"), dir.file("art.vectorcraft"));
+    save_linking(&art, &[(dir.file("photo.bmp"), large_bmp())]);
+    save_tagged_with_placed(&doc, &art, true);
+    let room = std::fs::metadata(&art).unwrap().len();
+    assert!(room < large_bmp().len() as u64, "the placed document has room and its image has none: {room}");
+
+    let r = opened_in_two_reads(&doc, false, [room, 0], || ());
+    assert_eq!(listed_and_named(&r, "photo.bmp"), ([0, 0, 0], 1), "{r}");
+    assert_eq!(warnings_naming(&r, "art.vectorcraft").len(), 0, "{r}");
+}
+
+/// A changed placed document that the first read updated stays updated. One that it left unread is named, and
+/// so is one that changed again since.
+#[test]
+fn a_changed_placed_document_stays_as_the_first_read_updated_it() {
+    let dir = Folder::new("link-limit-placed-updated");
+    let (doc, art) = (dir.file("doc.vectorcraft"), dir.file("art.vectorcraft"));
+    let photo = (dir.file("photo.png"), png(300, 20, RED));
+    save_linking(&art, std::slice::from_ref(&photo));
+    save_tagged_with_placed(&doc, &art, false);
+    let next = dir.file("next.vectorcraft");
+    save_linking(&next, &[photo.clone(), photo.clone()]);
+    std::fs::copy(&next, &art).unwrap();
+
+    let r = opened_in_two_reads(&doc, true, [u64::MAX, 0], || ());
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 0, 1], 0), "{r}");
+    let r = opened_in_two_reads(&doc, true, [0, 0], || ());
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 1, 0], 1), "{r}");
+
+    save_linking(&next, &[photo.clone(), photo.clone(), photo]);
+    let change = || assert_ne!(std::fs::copy(&next, &art).unwrap(), 0);
+    let r = opened_in_two_reads(&doc, true, [u64::MAX, 0], change);
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 1, 0], 1), "{r}");
 }

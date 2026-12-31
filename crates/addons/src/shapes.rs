@@ -6,10 +6,10 @@ use craft_geom::shapes;
 use serde_json::Value;
 use vectorcraft_engine_base::Result;
 use vectorcraft_engine_base::params::{bad, number_or, str_param};
-use vectorcraft_tools::addons::box3d::CustomShape;
+use vectorcraft_tools::addons::box3d::{CustomShape, DEFAULT_CUT, spans_full_turn};
 
 /// The sides of a polygon and the points of a star: whole numbers in this range.
-const COUNTS: RangeInclusive<f64> = 3.0..=1000.0;
+const COUNTS: RangeInclusive<u32> = 3..=1000;
 /// `rounded` and `randomized` of a polygon or star.
 pub const ROUNDING: RangeInclusive<f64> = -10.0..=10.0;
 /// A star's inner radius as a fraction of its outer radius.
@@ -37,9 +37,13 @@ pub fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, c
 /// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out.
 /// A fraction or a number outside [`COUNTS`] is an error.
 pub fn count(p: &Value, key: &str, default: u32, cmd: &str) -> Result<u32> {
+    count_from(p, key, default, *COUNTS.start(), cmd)
+}
+
+fn count_from(p: &Value, key: &str, default: u32, min: u32, cmd: &str) -> Result<u32> {
     let x = number_or(p, key, f64::from(default), cmd)?;
-    if x.fract() != 0.0 || !COUNTS.contains(&x) {
-        let (min, max) = (COUNTS.start(), COUNTS.end());
+    let max = *COUNTS.end();
+    if x.fract() != 0.0 || !(f64::from(min)..=f64::from(max)).contains(&x) {
         return Err(bad(cmd, format!("`{key}` must be a whole number between {min} and {max} (got {x})")));
     }
     Ok(x as u32)
@@ -101,7 +105,7 @@ pub fn arc_mode(p: &Value, cmd: &str) -> Result<Option<shapes::EllipseMode>> {
     }
 }
 
-/// Error unless every bounded value `p` gives is in its range, before any shape changes.
+/// Checks the ranges of the given values. The command checks whether each shape can take two sides.
 pub fn check_configure(p: &Value, c: &str) -> Result<()> {
     size_or(p, "radius", 0.0, c)?;
     let radii = radii_param(p, c)?;
@@ -109,7 +113,8 @@ pub fn check_configure(p: &Value, c: &str) -> Result<()> {
         return Err(bad(c, "`corners` goes with `radius`, not with `radii`"));
     }
     arc_mode(p, c)?;
-    count(p, "sides", 6, c)?;
+    check_cut_whole(p, c)?;
+    count_from(p, "sides", 6, 2, c)?;
     ranged(p, "spokeRatio", 0.5, &SPOKE_RATIO, c)?;
     ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     ranged(p, "randomized", 0.0, &ROUNDING, c)?;
@@ -123,26 +128,43 @@ fn num_param(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite())
 }
 
+fn check_cut_whole(p: &Value, c: &str) -> Result<()> {
+    let Some(cut) = p.get("cutWhole") else { return Ok(()) };
+    if !cut.is_boolean() {
+        return Err(bad(c, "`cutWhole` must be a boolean"));
+    }
+    if p.get("arcMode").is_some() || p.get("reset").is_some() {
+        return Err(bad(c, "`cutWhole` cannot be used with `arcMode` or `reset`"));
+    }
+    if num_param(p, "startAngle").is_none() && num_param(p, "endAngle").is_none() {
+        return Err(bad(c, "`cutWhole` requires `startAngle` or `endAngle`"));
+    }
+    Ok(())
+}
+
 fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::EllipseMode) -> bool {
-    let mut changed = false;
-    if let Some(a0) = num_param(p, "startAngle") {
-        pie.0 = a0.rem_euclid(360.0);
-        changed = true;
-    }
-    if let Some(a1) = num_param(p, "endAngle") {
-        pie.1 = a1.rem_euclid(360.0);
-        changed = true;
-    }
-    if let Some(m) = str_param(p, "arcMode").and_then(parse_mode) {
-        *arc_mode = m;
-        if *arc_mode == shapes::EllipseMode::Whole {
-            *pie = (0.0, 360.0);
-        } else if (pie.1 - pie.0).abs() < 1e-6 || ((pie.1 - pie.0).abs() - 360.0).abs() < 1e-6 {
-            *pie = (0.0, 270.0);
+    let start = num_param(p, "startAngle").map(|angle| angle.rem_euclid(360.0));
+    let end = num_param(p, "endAngle").map(|angle| angle.rem_euclid(360.0));
+    let angles = (start.unwrap_or(pie.0), end.unwrap_or(pie.1));
+    if p["cutWhole"].as_bool() == Some(true) && *arc_mode == shapes::EllipseMode::Whole {
+        if spans_full_turn(angles) {
+            return false;
         }
-        changed = true;
+        *arc_mode = shapes::EllipseMode::Slice;
     }
-    changed
+    let has_angle = start.is_some() || end.is_some();
+    *pie = angles;
+    if let Some(m) = str_param(p, "arcMode").and_then(parse_mode)
+        && (m != *arc_mode || has_angle)
+    {
+        *arc_mode = m;
+        // A whole shape keeps the angles of its last cut for the next one.
+        if spans_full_turn(*pie) {
+            *pie = if m == shapes::EllipseMode::Whole { (0.0, 360.0) } else { DEFAULT_CUT };
+        }
+        return true;
+    }
+    has_angle
 }
 
 /// The corner radii `p` gives for a rectangle, as document lengths: `radii`, or `radius` for all
@@ -187,6 +209,9 @@ fn apply_poly_params(
             *spoke_ratio = Some(spoke_ratio.or(kept).unwrap_or(0.5));
         } else if let Some(sr) = spoke_ratio.take() {
             *star_ratio = Some(sr);
+            if p.get("spokeRatio").is_none() {
+                *sides = (*sides).max(*COUNTS.start());
+            }
         }
         changed = true;
     }

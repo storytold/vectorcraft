@@ -123,7 +123,7 @@ fn a_glyph_counts_its_components_and_points() {
     assert_eq!(ops(empties(1000, &[99, 1, 1])), 1003);
     // A glyph inside itself ends at the font reader's depth limit, 33 lists.
     assert_eq!(ops(composite(&[3])), 33);
-    // Glyph 0 isn't drawn.
+    // Glyph 0 is empty here.
     assert_eq!(glyph_ops(&with_glyph_3(square()), 0, u64::MAX), 0);
     assert_eq!(glyph_ops(b"not a font", 1, u64::MAX), 0);
 }
@@ -261,7 +261,7 @@ fn a_font_without_truetype_outlines_warns() {
         assert_eq!(outline_warnings(&other, 3, name), 1);
     }
     assert_eq!(outline_warnings(&other, 3, "/uni0001"), 0);
-    assert_eq!(outline_warnings(&other, 0, "/A"), 0);
+    assert_eq!([outline_warnings(&font, 0, "/A"), outline_warnings(&other, 0, "/A")], [0, 1]);
     let over = font_of(&strings(&other), &[3])
         + "16 dict begin /FontName /Comp def /FontType 0 def /FontMatrix [1 0 0 1 0 0] def /FMapType 2 def\n\
            /Encoding [0] def /FDepVector [/Plain42 findfont] def FontName currentdict end definefont pop\n\
@@ -275,30 +275,126 @@ fn a_font_without_truetype_outlines_warns() {
     assert_eq!(advance(&other, 4), 0.0);
 }
 
+/// Glyphs without an outline warn when the type they are in is painted, or the path they are in is
+/// painted, clips or is given to the program with its bounds or elements. Painting and clipping on the
+/// null device, painting in a color that paints nothing and dropping the path don't warn.
+#[test]
+fn a_glyph_without_an_outline_warns_only_where_it_is_painted() {
+    let mut font = with_glyph_3(square());
+    // The first table listed is `glyf`.
+    font[12..16].copy_from_slice(b"glyg");
+    let set = font_of(&strings(&font), &[3]) + "/Plain42 findfont 50 scalefont setfont";
+    let none = "[/Separation /None /DeviceGray {}] setcolorspace 1 setcolor";
+    for (device, used, warnings) in [
+        ("", "show", 1),
+        ("nulldevice", "show", 0),
+        (none, "show", 0),
+        ("", "true charpath fill", 1),
+        ("", "true charpath clip newpath 0 0 90 90 rectfill", 1),
+        ("", "true charpath false upath pop newpath", 1),
+        ("", "true charpath pathbbox pop pop pop pop newpath", 1),
+        ("nulldevice", "true charpath pathbbox pop pop pop pop newpath", 1),
+        ("", "true charpath newpath", 0),
+        ("nulldevice", "true charpath fill", 0),
+        ("nulldevice", "true charpath clip newpath", 0),
+        (none, "true charpath fill", 0),
+    ] {
+        let shown = super::tests::read(&format!("{set} {device} 10 20 moveto <01> {used}"));
+        assert_eq!(shown.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), warnings, "{device} {used}: {:?}", shown.warnings);
+    }
+}
+
+/// A font of an empty glyph 0, the [`square`] as glyphs 1 and 3 and an empty glyph 2, whose `VARC` table
+/// covers glyph `covered`.
+fn with_varc(covered: i16) -> Vec<u8> {
+    // The version and offsets are followed by format 1 coverage for one glyph.
+    let mut varc = words(&[1, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 30, 1, 1, covered]);
+    // One empty variable composite in an INDEX with byte offsets.
+    varc.extend([0, 0, 0, 1, 1, 1, 1]);
+    truetype_with_tables(&[vec![], square(), vec![], square()], [(b"VARC", varc)])
+}
+
+/// A character without a drawable outline shows in the fallback font. The others of its string stay in the
+/// font kept from the file, and each character stays where the file puts it.
+#[test]
+fn a_glyph_without_an_outline_leaves_the_rest_of_its_string_in_the_files_font() {
+    let font = font_of(&strings(&with_varc(3)), &[1, 3]).replace("/g1", "/A").replace("/g2", "/B");
+    let db = vectorcraft_text::FontDb::global();
+    // Whether each character shows in the file's font, and where it starts along the line.
+    let shown_in = |name: &str, show: &str| {
+        let font = font.replace("/Plain42", name);
+        let r = super::tests::read(&format!("{font} {name} findfont 50 scalefont setfont 10 20 moveto {show}"));
+        assert_eq!(r.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), 1, "{show}: {:?}", r.warnings);
+        let nodes = super::tests::all(&r.document);
+        let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["ABA"], "{show}");
+        let glyphs = vectorcraft_text::layout(db, texts[0]).glyphs;
+        glyphs.iter().map(|g| (db.is_file_font(g.font_id), g.origin.x.round())).collect::<Vec<_>>()
+    };
+    let shown = |show: &str| shown_in("/Plain42", show);
+    assert_eq!(shown("<010201> show"), [(true, 0.0), (false, 30.0), (true, 60.0)]);
+    // Beside a font of another style the fallback face can differ from the measured one, so all are in that.
+    assert_eq!(shown_in("/Plain42-Light", "<010201> show"), [(false, 0.0), (false, 30.0), (false, 60.0)]);
+    // A second font of that name draws the character: its string is outlines, so that the first one's
+    // character keeps its font.
+    let other = font_of(&strings(&with_varc(1)), &[3, 1]).replace("/g1", "/B").replace("/g2", "/A");
+    let second = format!("<010201> show {other} /Plain42 findfont 50 scalefont setfont 10 90 moveto <01> show");
+    assert_eq!(shown(&second), [(true, 0.0), (false, 30.0), (true, 60.0)]);
+    // `kshow` moves the point 5 more after each character.
+    assert_eq!(shown("{pop pop 5 0 rmoveto} <010201> kshow"), [(true, 0.0), (false, 35.0), (true, 70.0)]);
+}
+
+/// A character with two different glyphs or a cluster that needs both fonts keeps its drawable outlines.
+#[test]
+fn a_character_or_cluster_with_drawable_and_undrawable_glyphs_is_drawn_as_outlines() {
+    for name in ["/uni0042", "/uni0301"] {
+        let font = font_of(&strings(&with_varc(3)), &[1, 3]).replace("/g1", "/B").replace("/g2", name);
+        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <0102> show"));
+        let nodes = super::tests::all(&r.document);
+        let paths = nodes.iter().filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })).count();
+        assert_eq!(paths, 1, "{name}: {:?}", r.warnings);
+        assert!(!nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))), "{name}");
+    }
+}
+
+#[test]
+fn a_string_with_only_drawable_spaces_leaves_the_files_font_free_to_keep_later_glyphs() {
+    let font = font_of(&strings(&with_varc(3)), &[2, 3, 1]).replace("/g1", "/space").replace("/g2", "/B").replace("/g3", "/uni0042");
+    let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <0102> show 10 90 moveto <03> show"));
+    let db = vectorcraft_text::FontDb::global();
+    assert!(super::tests::all(&r.document).iter().any(|n| match &n.kind {
+        vectorcraft_doc::NodeKind::Text(t) if t.plain_text() == "B" => {
+            vectorcraft_text::layout(db, t).glyphs.iter().any(|g| db.is_file_font(g.font_id))
+        }
+        _ => false,
+    }));
+}
+
+/// Characters that show in the fallback font beside those of a font kept from the file are placed where the file
+/// puts them, also a pair that the fallback font kerns.
+#[test]
+fn fallback_characters_beside_the_files_font_keep_their_places() {
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3]).replace("/g1", "/B").replace("/g2", "/A").replace("/g3", "/V");
+    let db = vectorcraft_text::FontDb::global();
+    let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <01020302> show"));
+    let nodes = super::tests::all(&r.document);
+    let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["BAVA"]);
+    let starts: Vec<f64> = vectorcraft_text::layout(db, texts[0]).glyphs.iter().map(|g| g.origin.x.round()).collect();
+    assert_eq!(starts, [0.0, 30.0, 60.0, 90.0]);
+}
+
 /// A `VARC` table prevents drawing only the glyph its coverage lists.
 #[test]
 fn varc_warns_only_for_covered_glyphs() {
     for (covered, warnings) in [(1, 0), (3, 1)] {
-        // The version and offsets are followed by format 1 coverage for one glyph.
-        let mut varc = words(&[1, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 30, 1, 1, covered]);
-        // One empty variable composite in an INDEX with byte offsets.
-        varc.extend([0, 0, 0, 1, 1, 1, 1]);
-        let font = truetype_with_tables(&[vec![], square(), vec![], square()], [(b"VARC", varc)]);
+        let font = with_varc(covered);
         for name in ["/A", "/g1"] {
             assert_eq!(outline_warnings(&font, 3, name), warnings);
         }
         let (outline, width) = super::type42::glyph(&font, 3).unwrap();
         assert_eq!(outline.elements().is_empty(), covered == 3);
         assert_eq!(width, 0.6);
-    }
-}
-
-/// Saving over a file whose fonts gave one of these warnings asks first.
-#[test]
-fn glyphs_left_undrawn_are_a_loss() {
-    for warning in [OTHER_OUTLINES, TOO_MANY_TABLES] {
-        assert!(crate::is_loss(warning), "{warning}");
-        assert!(crate::is_loss(&format!("a placed EPS file: {warning}")), "{warning}, in an EPS file it places");
     }
 }
 

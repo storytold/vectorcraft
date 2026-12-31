@@ -163,7 +163,7 @@ fn same_stroke(a: &StrokeLayer, b: &StrokeLayer) -> bool {
 
 /// The area that the stroke `st` of `path` paints within: that of the stroke without its dashes, as
 /// the PDF export takes it for the box of a mask.
-fn stroked(path: &BezPath, st: &StrokeLayer) -> Option<BezPath> {
+pub(super) fn stroked(path: &BezPath, st: &StrokeLayer) -> Option<BezPath> {
     let props = StrokeProps {
         line_width: st.width as f32,
         line_cap: match st.cap {

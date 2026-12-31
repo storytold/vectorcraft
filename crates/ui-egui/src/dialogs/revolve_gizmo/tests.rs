@@ -130,6 +130,24 @@ fn a_press_without_a_drag_changes_nothing() {
     assert_eq!(h.fields(), before);
 }
 
+/// A press held past the longest click turns the object by a movement smaller than the click's slop, and changes nothing
+/// without a movement.
+#[test]
+fn a_slow_small_drag_orbits() {
+    for (by, turns) in [(0.0, false), (2.0, true)] {
+        let mut h = revolve();
+        let before = h.fields();
+        let at = geometry(&h).center;
+        h.fixture.drag_slowly_at(at, vec2(by, 0.0));
+        h.settle();
+        if turns {
+            assert_ne!(value(&h, "rotationY"), before.number("rotationY").unwrap());
+        } else {
+            assert_eq!(h.fields(), before);
+        }
+    }
+}
+
 #[test]
 fn free_orbit_and_light_drag_update_the_canvas_and_escape_restores_only_the_gesture() {
     let mut h = revolve();

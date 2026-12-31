@@ -317,6 +317,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     for node in sent {
         doc.tidy_tags_of(node);
     }
+    lay_mask_mockups(doc, ops)?;
     // An override's path in the JSON counts from a symbol's art with each clipping path first. Each
     // object is changed as it goes in, by the symbols as the patch leaves them.
     let placed_in = |doc: &Document, node: &Node| {
@@ -449,6 +450,24 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
+}
+
+/// Lays the artwork of the Mockups in the opacity-mask art that `ops` sends. Those in the layer tree are
+/// laid once they and what they hold are in it, and those of symbols and patterns as these are set.
+fn lay_mask_mockups(doc: &Document, ops: &mut Ops) -> Result<()> {
+    // An insert is a new object: its mask is no mask of the document's, whatever ids it has.
+    let none = super::mockup::MaskMockups::new();
+    let dropped = &ops.dropped;
+    for (_, (.., node)) in ops.inserts.iter_mut().enumerate().filter(|(k, _)| !dropped.contains(k)) {
+        super::mockup::lay_masks(node, &none, doc.canvas, CMD)?;
+    }
+    if ops.replaces.iter().any(|(node, _)| holds_mask_art(node)) {
+        let known = super::mockup::mask_mockups(doc);
+        for (node, _) in &mut ops.replaces {
+            super::mockup::lay_masks(node, &known, doc.canvas, CMD)?;
+        }
+    }
+    Ok(())
 }
 
 /// The Mockups in `replaces` whose surface is not the one they have in `doc`.
@@ -676,7 +695,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     let ids = apply(Arc::make_mut(&mut base), ops)?;
     // Both settle as an edit does: what follows art follows the patch.
     let mut inline = st.inline_resolved.clone();
-    let mut wrap_warning = None;
+    let mut wrap_warnings = vec![];
     let mut settle = |doc: &mut Arc<Document>, before: &Document, before_sel: &Selection| -> Result<Selection> {
         let mut selection = before_sel.clone();
         let edit = Edit {
@@ -690,7 +709,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
         };
         let settled = crate::session::settle(doc, &mut selection, &edit, st.global_edit.as_ref(), inline.as_ref(), &|_, _| Ok(()))?;
         inline = settled.inline;
-        wrap_warning = wrap_warning.or(settled.wrap_warning);
+        wrap_warnings.extend(settled.wrap_warnings);
         Arc::make_mut(doc).clear_clipping_records();
         Ok(selection)
     };
@@ -752,9 +771,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     }
     st.inline_resolved = inline;
     st.revision += 1;
-    if let Some(warning) = wrap_warning {
-        s.note_settled_warning(warning);
-    }
+    wrap_warnings.into_iter().for_each(|warning| s.note_settled_warning(warning));
     s.clear_deferred_overlay_cache();
     let open = s.active().and_then(|st| st.interaction.as_ref());
     let numbers = open.map_or(DragNumbers::Hold, |it| drag_numbers(&*s.tool, s.tool_drag, it, &began, &dragged, &it.doc, true));

@@ -902,6 +902,12 @@
 	Crop	ક્રોપ
 	Crop Image	ઇમેજ ક્રોપ કરો
 	Crop Marks	ક્રોપ માર્ક્સ
+page-box	Art	આર્ટવર્ક
+page-box	Bleed	બ્લીડ
+page-box	Bounding Box	સીમા બૉક્સ
+page-box	Crop	ક્રૉપ
+page-box	Media	મીડિયા
+page-box	Trim	ટ્રિમ
 	Crop To	આના પર ક્રોપ કરો
 	Crosshatch…	ક્રોસહૅચ…
 	Crystallize	ક્રિસ્ટલાઇઝ
@@ -8363,7 +8369,7 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	give base: "none", "hard", "soft" or a set's name	base આપો: "none", "hard", "soft" અથવા સેટનું નામ
 @msg	give both `start` and `end` [x, y] (or neither)	`start` અને `end` [x, y] બંને આપો (અથવા એક પણ નહીં)
 @msg	give color, none, swatch or gradient	color, none, swatch અથવા gradient આપો
-@msg	give color, none, swatch, gradient or opacity	color, none, swatch, gradient અથવા opacity આપો
+@msg	give color, none, swatch, gradient, pattern or opacity	color, none, swatch, gradient, pattern અથવા opacity આપો
 @msg	give corners of the path: anchors where its sides meet at an angle	પાથના ખૂણા આપો: એવા એન્કર જ્યાં તેની બાજુઓ ખૂણે મળે છે
 @msg	give dataBase64	dataBase64 આપો
 @msg	give either at (a click) or area (a path drawn around the overlaps)	at (એક ક્લિક) અથવા area (ઓવરલેપની આસપાસ દોરેલો પાથ) માંથી એક આપો

@@ -108,7 +108,7 @@ pub fn spend_boolean_work<'a>(areas: impl IntoIterator<Item = &'a PathData>) -> 
         let open = area.subpaths.iter().filter(|sp| !sp.closed && sp.anchors.len() >= 2);
         boxes.extend(open.filter_map(|sp| {
             let (last, first) = (sp.anchors.last()?, sp.anchors.first()?);
-            Some(Rect::from_points(last.p, first.p).union_pt(last.h_out).union_pt(first.h_in))
+            Some(Rect::from_points(last.p, first.p))
         }));
     }
     spend_overlap_work(&boxes, 1)
@@ -217,6 +217,19 @@ mod tests {
         let inner = within_geometry_work(10, || within_geometry_work(1_000, || spend_geometry_work(11)));
         assert!(!inner);
         assert_eq!(steps(|| within_geometry_work(1, || spend_geometry_work(5))), 5, "steps refused are counted");
+    }
+
+    #[test]
+    fn boolean_work_counts_the_straight_closing_chord() {
+        let mut open = square(0.0, 0.0, 10.0);
+        open.closed = false;
+        let plain = PathData::single(open.clone());
+        open.anchors[0].h_in = Point::new(-100.0, 0.0);
+        open.anchors[3].h_out = Point::new(-100.0, 10.0);
+        let handled = PathData::single(open);
+        let neighbor = PathData::single(square(-30.0, 0.0, 10.0));
+        let budget = steps(|| spend_boolean_work([&plain, &neighbor]));
+        assert!(within_geometry_work(budget, || spend_boolean_work([&handled, &neighbor])));
     }
 
     /// An extruded solid counts at least [`FACE`] for each face it builds, more for more points,

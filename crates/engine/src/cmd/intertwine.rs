@@ -22,20 +22,22 @@
 //! <https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-intertwined-objects.html>).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, SubPath};
 use craft_pathops as po;
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, TextWrap};
 pub(super) use vectorcraft_flatten::intertwine::{evaluated_for, marks_around};
+use vectorcraft_tools::builder::{is_live_paint, sources};
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_kind, refused_member,
 };
 
 use super::edit::{editable_roots, selected_roots};
 use super::pathops::Beside;
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_param, cmd, has_doc, has_selection, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -63,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Intertwine"],
             None,
-            "{} give the objects of the selected Intertwine groups back as they were made, dropping the arranged areas → {ids}",
+            "{} give the objects of the selected Intertwine groups back as they were made, dropping the arranged areas → {ids, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_intertwine,
             release
         ),
@@ -169,7 +171,8 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn release(s: &mut Session, _: &Value) -> Result<Value> {
     let groups = selected_groups(s);
-    let ids = s.edit_keeping_template_sources("Release Intertwine", &groups, |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let mut out = vec![];
         let mut released = Beside::replacing(d, &groups);
         for g in &groups {
@@ -189,10 +192,14 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
             released.put(d, *g, members)?;
         }
         released.finish(d)?;
+        fit_freed_wraps(&before, d, out.iter().copied())?;
         sel.set(out.iter().copied());
         Ok(out)
-    })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Intertwine", &groups, release))?;
+    let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 // ---------- members that come and go ----------
@@ -470,6 +477,8 @@ pub(crate) struct Placed {
     from: Option<NodeId>,
     /// The text wrap options it takes along ([`super::textwrap::wrap_to_take_along`]).
     wrap: Option<TextWrap>,
+    /// Whether it leaves a live object or compound path ([`super::textwrap::leaves_live_object`]).
+    freed: bool,
 }
 
 impl Placed {
@@ -480,14 +489,55 @@ impl Placed {
         ids.iter()
             .map(|&id| {
                 let from = d.parent_of(id);
-                Self { id, from, wrap: from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines)) }
+                let wrap = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
+                Self { id, from, wrap, freed: from.is_some_and(|from| super::textwrap::leaves_live_object(d, from, to)) }
             })
             .collect()
     }
 
-    /// A copy, which has the text wrap options it takes along already.
-    pub(crate) fn copy(id: NodeId) -> Self {
-        Self { id, from: None, wrap: None }
+    /// A copy, which has the text wrap options it takes along already. `freed`: the original stays in
+    /// a live object or compound path that the copy is not in.
+    pub(crate) fn copy(id: NodeId, freed: bool) -> Self {
+        Self { id, from: None, wrap: None, freed }
+    }
+
+    /// Whether fitting the wraps from [`settle_members`] needs the document before the edit.
+    pub(crate) fn needs_before(placed: &[Self], left: &[NodeId]) -> bool {
+        !left.is_empty() || placed.iter().any(|p| p.freed)
+    }
+}
+
+/// Groups and members whose text wraps may need to be fitted after moving objects.
+#[must_use]
+pub(crate) struct SettledWraps {
+    /// The Intertwine groups that are now plain groups of one member, and whether that member replaces
+    /// the group once its wrap is gone ([`bare`]).
+    kept: Vec<(NodeId, bool)>,
+    /// The last members, the objects that left a live object or compound path, and the released clipping
+    /// paths.
+    freed: Vec<NodeId>,
+}
+
+impl SettledWraps {
+    /// These and the clipping paths `released`, which clipped to where their members overlap.
+    pub(crate) fn with(mut self, released: Vec<NodeId>) -> Self {
+        self.freed.extend(released);
+        self
+    }
+
+    /// Fit the wraps once the edit has rebuilt any affected Live Paint groups.
+    pub(crate) fn fit(self, before: Option<&Document>, d: &mut Document) -> Result<()> {
+        let Some(before) = before else { return Ok(()) };
+        let mut roots = Vec::new();
+        for (g, bare) in self.kept {
+            if d.node(g).is_some_and(Node::holds_text_wrap) {
+                roots.push((g, bare));
+            }
+            // A group around it counts the outline of its member.
+            roots.extend(outermost_wrap_with(d, g).filter(|around| *around != g).map(|around| (around, false)));
+        }
+        roots.extend(freed_roots(d, self.freed));
+        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, super::textwrap::fit_limit()) }
     }
 }
 
@@ -500,15 +550,14 @@ impl Placed {
 /// goes in its place without areas and with the group's text wrap options, and an empty one is removed.
 /// A group with one member and something of its own, or text wrap options that the member does not take
 /// ([`gives_way`]), becomes a plain group of that member instead, keeping its id and all it has but its
-/// visible Pathfinder effects, which do nothing on an Intertwine group. The other members keep their
-/// areas. `before` is the document before the edit, needed when `left` is not empty: plain groups whose
-/// outlines are too much work for the type below them lose their text wrap options
-/// ([`fit_plain_wraps`]). An error, before anything is settled, when the opacity masks for the paths
-/// that left compound paths would hold too many objects.
-pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId], before: Option<&Document>) -> Result<()> {
+/// visible Pathfinder effects, which only combine the faces that a 3D effect builds from an Intertwine
+/// group. The other members keep their areas. Returns the groups and members to fit once the edit has
+/// rebuilt any affected Live Paint groups ([`SettledWraps::fit`]). Returns an error before settling anything if the opacity masks for the
+/// paths that left compound paths would hold too many objects.
+pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId]) -> Result<SettledWraps> {
     let taken_out = placed.iter().filter_map(|p| p.from.filter(|_| !super::object::in_compound(d, p.id)));
     super::object::check_mask_copies(d, taken_out)?;
-    for Placed { id, from, wrap } in placed {
+    for Placed { id, from, wrap, .. } in placed {
         if d.node(*id).is_some_and(|n| n.extras().intertwine.is_some() || !n.extras().intertwine_tiers.is_empty())
             && from.is_none_or(|f| d.parent_of(*id) != Some(f))
         {
@@ -525,23 +574,109 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId
         left.iter().copied().filter(|g| d.node(*g).is_some_and(|n| is_intertwine(n) && n.children().is_none_or(|c| c.len() < 2))).collect();
     let (kept, lone): (Vec<NodeId>, Vec<NodeId>) =
         lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !gives_way(n)));
-    let mut wrapped = Vec::new();
+    let mut plain = Vec::with_capacity(kept.len());
     for g in kept {
         let enclosing = super::live::in_knockout_group(d, g);
         let n = d.node_mut(g).ok_or(EngineError::NoNode(g))?;
-        if n.extras().wrap.is_some() {
-            wrapped.push((g, bare(n)));
-        }
+        plain.push((g, bare(n)));
         n.knockout = vectorcraft_doc::live::group_knockout(n, enclosing);
         make_plain(n);
+        if n.extras().object_pieces {
+            let mut plain = n.clone();
+            vectorcraft_render::effects::settle_object_pieces(d, &mut plain, super::flatten::in_clipping_path(d, g));
+            *d.node_mut(g).ok_or(EngineError::NoNode(g))? = plain;
+        }
     }
+    let last_members: Vec<NodeId> = lone.iter().filter_map(|g| d.node(*g)?.children()?.first().map(|c| c.id)).collect();
     replace_groups(d, &lone)?;
-    if let Some(before) = before
-        && !wrapped.is_empty()
-    {
-        fit_plain_wraps(before, d, wrapped)?;
+    let freed = last_members.into_iter().chain(placed.iter().filter(|p| p.freed).map(|p| p.id)).collect();
+    Ok(SettledWraps { kept: plain, freed })
+}
+
+/// The roots that [`fit_plain_wraps`] takes for the objects `ids`: each object that has text wrap
+/// options or holds some, or the outermost group with options around it, whose outline it is part of.
+fn freed_roots(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<(NodeId, bool)> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .filter_map(|id| outermost_wrap_with(d, id).or_else(|| d.node(id).is_some_and(Node::holds_text_wrap).then_some(id)))
+        .filter(|root| seen.insert(*root))
+        .map(|root| (root, false))
+        .collect()
+}
+
+/// The outermost object with text wrap options whose outline counts that of object `id`: it or a group or
+/// compound path around it. The shown paths in a Live Paint group's hidden sources group give it
+/// faces and edges. Other hidden objects count for none around them, and what a clip group clips
+/// does not count for the group.
+fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
+    let mut outermost = None;
+    let mut inside: Option<&Node> = None;
+    for n in d.ancestry(id)?.into_iter().rev().filter_map(|at| d.node(at)) {
+        let counted = inside.is_none_or(|c| {
+            c.visible
+                && match &n.kind {
+                    NodeKind::Group { clip, .. } => !clip || n.clips_by(c),
+                    NodeKind::Compound { .. } => true,
+                    _ => false,
+                }
+                || is_live_paint(n) && sources(n).is_some_and(|src| src.id == c.id)
+        });
+        if !counted || n.is_layer() {
+            break;
+        }
+        if n.extras().wrap.is_some() {
+            outermost = Some(n.id);
+        }
+        inside = Some(n);
     }
-    Ok(())
+    outermost
+}
+
+/// Take text wrap options off the objects `ids`, the largest first, as far as the edit from `before` to
+/// `d` needs it to fit the work limit ([`fit_plain_wraps`]). The type below did not wrap around the
+/// outlines that they have after the edit: it took them out of live objects or compound paths, released
+/// a clipping mask that they were or were in, or made them, as a Live Paint group or of brushed paths or
+/// gradient meshes.
+pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    fit_freed_wraps_within(before, d, ids, super::textwrap::fit_limit())
+}
+
+/// [`fit_freed_wraps`] with room for `limit` work.
+pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>, limit: usize) -> Result<()> {
+    let roots = freed_roots(d, ids);
+    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, limit) }
+}
+
+/// `join` puts the objects `ids` in one group or compound path, which it returns, where the last of them
+/// is. Those that leave a live object or compound path for it are then fitted to the work limit
+/// ([`fit_freed_wraps`]), and the joined object is when one of them, such as a group, is gone.
+pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: impl FnOnce(&mut Document) -> Result<NodeId>) -> Result<NodeId> {
+    let to = ids.last().and_then(|id| d.parent_of(*id));
+    let leaves = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, to));
+    let freed: Vec<NodeId> = ids.iter().copied().filter(leaves).collect();
+    let before = (!freed.is_empty()).then(|| d.clone());
+    let joined = join(d)?;
+    if let Some(before) = &before {
+        let roots: Vec<NodeId> = freed.into_iter().map(|id| if d.node(id).is_some() { id } else { joined }).collect();
+        fit_freed_wraps(before, d, roots)?;
+    }
+    Ok(joined)
+}
+
+/// [`super::textwrap_results::fit_made_wraps`] for the live objects of `before` in and under `roots` that
+/// the edit made plain groups of their art, each with the id it had.
+pub(crate) fn fit_expanded_wraps(before: &Document, d: &mut Document, roots: &[NodeId]) -> Result<()> {
+    use super::textwrap::stands_in_for_children;
+
+    let mut expanded = vec![];
+    for root in roots.iter().filter_map(|id| before.node(*id)) {
+        root.walk(&mut |n| {
+            if stands_in_for_children(n) && d.node(n.id).is_some_and(|n| !stands_in_for_children(n)) {
+                expanded.push(n.id);
+            }
+        });
+    }
+    super::textwrap_results::fit_made_wraps(before, d, expanded)
 }
 
 /// Put the member of each of `groups`, which have one or none, in the group's place without areas and
@@ -566,53 +701,79 @@ fn replace_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
     apart.finish(d)
 }
 
-/// Turn Intertwine group `n` into a plain group with no member areas or visible Pathfinder effects.
+/// Turn Intertwine group `n` into a plain group with no member areas, for the caller to settle where it
+/// is marked: its visible Pathfinder effects stay only with a 3D effect ([`Node::take_effects_as_group`]).
 fn make_plain(n: &mut Node) {
-    if let NodeKind::Intertwine { children } = &mut n.kind {
-        let children = std::mem::take(children)
-            .into_iter()
+    let woven = n.clone();
+    if let NodeKind::Intertwine { children } = &woven.kind {
+        let children = children
+            .iter()
             .map(|c| {
-                let mut c = (*c).clone();
+                let mut c = (**c).clone();
                 without_areas(&mut c);
                 Arc::new(c)
             })
             .collect();
-        n.appearance.effects = n.effects_as_group();
         n.kind = NodeKind::Group { children, clip: false };
+        n.take_effects_as_group(&woven);
     }
 }
 
-/// Drop wraps from plain groups in `wrapped` with area type below them in their layer, largest
-/// outlines first, until the refresh from `before` to `d` fits in one budget. Leave all wraps in
-/// place if dropping every eligible wrap still exceeds the budget. A group marked true has nothing
-/// else of its own.
-fn fit_plain_wraps(before: &Document, d: &mut Document, wrapped: Vec<(NodeId, bool)>) -> Result<()> {
-    use super::textwrap::WrapRefreshBudget;
-    use vectorcraft_doc::text::{wrap_ids_with_area_type_below, wrap_outline_units};
+/// Text wrap options that [`fit_plain_wraps`] can take off.
+#[derive(Clone, Copy)]
+struct PlainWrap {
+    /// The size of the object's outline.
+    units: usize,
+    id: NodeId,
+    /// Whether the object is a group that its one member replaces.
+    bare: bool,
+    /// The index of the root that the object is, or is in ([`find_plain_wraps`]).
+    root: usize,
+}
 
-    if WrapRefreshBudget::fits(before, d) {
+/// Drops wraps from `roots` and released clips together in the order of [`plain_wrap_order`] until the
+/// refresh fits in `limit`. Each root is marked true when its member replaces it. Keeps wraps with area
+/// type below them before the edit when their kind and options match and their outline does not grow.
+/// Keeps the original wraps if the refresh still exceeds the budget after all candidates are gone.
+fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)], limit: usize) -> Result<()> {
+    use super::textwrap::WrapRefreshBudget;
+
+    // The copy accounts for clips that stop clipping and can then lose their wraps too.
+    let mut settled = d.clone();
+    super::refresh_clips(before, &mut settled)?;
+    let released = super::released_clips(before, &settled);
+    if released.is_empty() && WrapRefreshBudget::fits_within(before, d, limit) {
         return Ok(());
     }
-    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
-    let mut ranked: Vec<_> = wrapped
-        .into_iter()
-        .filter(|(g, _)| with_text_below.contains(g))
-        .filter_map(|(g, bare)| {
-            let units = wrap_outline_units(d.node(g)?);
-            (units > 0).then_some((units, g, bare))
-        })
-        .collect();
-    ranked.sort_by_key(|&(units, _, _)| std::cmp::Reverse(units));
+    // The edit rebuilds Shaper Groups that lose shapes, or removes them when empty, before type layout.
+    let rebuilt = super::shaper::refresh(before, &mut settled)?;
+    let released = if rebuilt { super::released_clips(before, &settled) } else { released };
+    if (rebuilt || !released.is_empty()) && WrapRefreshBudget::fits_within(before, &settled, limit) {
+        return Ok(());
+    }
+    let mut roots = roots.to_vec();
+    let mut seen: HashSet<NodeId> = roots.iter().map(|&(id, _)| id).collect();
+    roots.extend(freed_roots(&settled, released).into_iter().filter(|&(id, _)| seen.insert(id)));
+    let mut order = plain_wrap_order(before, &settled, &roots)?;
+    order.retain(|w| d.node(w.id).is_some());
+    if order.is_empty() {
+        return Ok(());
+    }
     let fits_without = |count: usize| -> Result<bool> {
-        let mut trial = d.clone();
-        drop_plain_wraps(&mut trial, &ranked[..count])?;
-        Ok(WrapRefreshBudget::fits(before, &trial))
+        let mut trial = settled.clone();
+        drop_plain_wraps(&mut trial, &order[..count])?;
+        Ok(WrapRefreshBudget::fits_within(before, &trial, limit))
     };
-    let mut high = ranked.len();
-    if high == 0 || !fits_without(high)? {
-        return Ok(());
+    // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
+    // logarithmically many trials by doubling and narrowing the interval.
+    let (mut low, mut high) = (1usize, 1usize);
+    while !fits_without(high)? {
+        if high == order.len() {
+            return Ok(());
+        }
+        low = high + 1;
+        high = if high < 32 { low } else { high.saturating_mul(2).min(order.len()) };
     }
-    let mut low = 1usize;
     while low < high {
         let mid = low.midpoint(high);
         if fits_without(mid)? {
@@ -621,17 +782,107 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, wrapped: Vec<(NodeId, bo
             low = mid + 1;
         }
     }
-    drop_plain_wraps(d, &ranked[..low])
+    drop_plain_wraps(d, &order[..high])?;
+    super::textwrap_results::note_dropped(true);
+    Ok(())
 }
 
-/// Take the text wrap options off the groups `ranked` (each with the size of its outline). The member
-/// of one marked true goes in its place.
-fn drop_plain_wraps(d: &mut Document, ranked: &[(usize, NodeId, bool)]) -> Result<()> {
+/// Orders candidate wraps by outline size, largest first. A wrap exposed by dropping another
+/// joins the order after the wrap that exposes it. Each wrap appears once.
+fn plain_wrap_order(before: &Document, d: &Document, roots: &[(NodeId, bool)]) -> Result<Vec<PlainWrap>> {
+    use std::cmp::Reverse;
+
+    use vectorcraft_doc::text::wrap_ids_with_area_type_below;
+
+    let mut staged = d.clone();
+    let bare: HashSet<NodeId> = roots.iter().filter_map(|&(id, bare)| bare.then_some(id)).collect();
+    let wrapped_before = wrap_ids_with_area_type_below(before).collect();
+    let mut found = find_plain_wraps(d, roots.iter().map(|&(id, _)| id), &bare, before, &wrapped_before);
+    let mut found_ids: HashSet<_> = found.iter().map(|wrap| wrap.id).collect();
+    let shown = found.len();
+    // The indexes of the wraps that dropping each one exposes.
+    let mut exposes: Vec<Vec<usize>> = vec![vec![]; shown];
+    let mut from = 0;
+    while from < found.len() {
+        let round = &found[from..];
+        let inside: Vec<NodeId> = round
+            .iter()
+            .map(|w| {
+                let member = staged.node(w.id).filter(|_| w.bare).and_then(|n| Some(n.children()?.first()?.id));
+                member.unwrap_or(w.id)
+            })
+            .collect();
+        drop_plain_wraps(&mut staged, round)?;
+        let next = found.len();
+        for wrap in find_plain_wraps(&staged, inside, &bare, before, &wrapped_before) {
+            if found_ids.insert(wrap.id) {
+                exposes[from + wrap.root].push(found.len());
+                exposes.push(vec![]);
+                found.push(wrap);
+            }
+        }
+        from = next;
+    }
+    let ranked = |i: usize| (found[i].units, Reverse(i));
+    let mut ready: BinaryHeap<_> = (0..shown).map(ranked).collect();
+    let mut order = Vec::with_capacity(found.len());
+    while let Some((_, Reverse(i))) = ready.pop() {
+        order.push(found[i]);
+        ready.extend(exposes[i].iter().map(|&inner| ranked(inner)));
+    }
+    Ok(order)
+}
+
+/// Finds wraps with area type below them at or inside each root. Marks groups in `bare_groups`
+/// for replacement by their single member when dropped. Skips wraps that already affect area
+/// type and keep their kind and options without growing. Includes wraps whose clipping changes
+/// to expose more of their members. Includes wraps that lose a wrapped ancestor.
+fn find_plain_wraps(
+    d: &Document,
+    roots: impl IntoIterator<Item = NodeId>,
+    bare_groups: &HashSet<NodeId>,
+    before: &Document,
+    wrapped_before: &HashSet<NodeId>,
+) -> Vec<PlainWrap> {
+    use vectorcraft_doc::text::{overlap_masks_in, wrap_ids_with_area_type_below, wrap_outline_units};
+
+    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
+    let mut seen = HashSet::new();
+    let mut found = vec![];
+    for (root, id) in roots.into_iter().enumerate() {
+        let Some(n) = d.node(id) else { continue };
+        n.walk(&mut |c| {
+            if with_text_below.contains(&c.id) && seen.insert(c.id) {
+                let old = wrapped_before.get(&c.id).and_then(|&id| before.node(id)).filter(|old| {
+                    std::mem::discriminant(&old.kind) == std::mem::discriminant(&c.kind)
+                        && old.extras().wrap == c.extras().wrap
+                        && (!old.clips() || c.clips())
+                        && overlap_masks_in(before, old) <= overlap_masks_in(d, c)
+                        && wrapped_ancestor_count(d, c.id) >= wrapped_ancestor_count(before, c.id)
+                });
+                let units = wrap_outline_units(c);
+                let unchanged = old.is_some_and(|old| wrap_outline_units(old) >= units);
+                if units > 0 && !unchanged {
+                    found.push(PlainWrap { units, id: c.id, bare: bare_groups.contains(&c.id), root });
+                }
+            }
+        });
+    }
+    found
+}
+
+fn wrapped_ancestor_count(d: &Document, id: NodeId) -> usize {
+    d.ancestry(id).into_iter().flatten().filter(|&ancestor| ancestor != id && d.node(ancestor).is_some_and(|n| n.extras().wrap.is_some())).count()
+}
+
+/// Take the objects' own text wrap options off. The member of a `bare` group goes in its place.
+fn drop_plain_wraps(d: &mut Document, wraps: &[PlainWrap]) -> Result<()> {
     let mut replace = Vec::new();
-    for &(_, g, bare) in ranked {
-        d.node_mut(g).ok_or(EngineError::NoNode(g))?.extras_mut().wrap = None;
-        if bare {
-            replace.push(g);
+    for w in wraps {
+        let n = d.node_mut(w.id).ok_or(EngineError::NoNode(w.id))?;
+        n.extras_mut().wrap = None;
+        if w.bare {
+            replace.push(w.id);
         }
     }
     replace_groups(d, &replace)
@@ -676,7 +927,7 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
 /// Replace Intertwine group `id` by a plain group of the art it draws
 /// ([`vectorcraft_doc::intertwine::expand`]: its objects, then each part drawn over the others as a
 /// clip group), keeping everything about the group itself but three things: its visible Pathfinder
-/// effects, which do nothing on an Intertwine group and would combine its art, a Knockout Group
+/// effects, which would combine its art, unless its 3D effect builds faces for them, a Knockout Group
 /// that would make the art knock itself out ([`vectorcraft_doc::live::group_knockout`]), and the fills
 /// and strokes of its own, which it does not draw ([`super::expand::drop_unused_paint`]). The
 /// generated art gets ids of its own. The objects of the blends that expand in the copies are taken
@@ -689,21 +940,24 @@ fn expand_group(d: &mut Document, id: NodeId, left: &mut usize) -> Result<()> {
         room.set(room.get().and_then(|left| left.checked_sub(count)));
         room.get().is_some()
     };
-    let mut g = evaluated_for(d, id, || {
+    let mut art = evaluated_for(d, id, || {
         let art = vectorcraft_doc::intertwine::expand_charging_blends(children, &charge).into_iter().map(Arc::new).collect();
         let mut art = Node { kind: NodeKind::Group { children: art, clip: false }, ..g.clone() };
         // By the group as it was, whose effects are still those of an Intertwine group.
         let mut own = g.clone();
         super::expand::drop_unused_paint(d, &mut own);
         art.appearance = own.appearance;
-        art.appearance.effects = g.effects_as_group();
+        // A Pathfinder effect of the group combines faces, not shapes, so the copies of raised members
+        // are evaluated without it and get no marks for it.
+        art.appearance.effects = g.appearance.effects_on_art();
         art.knockout = vectorcraft_doc::live::group_knockout(&g, super::live::in_knockout_group(d, id));
         Ok(art)
     })?;
+    art.take_effects_as_group(&g);
+    vectorcraft_render::effects::settle_object_pieces(d, &mut art, super::flatten::in_clipping_path(d, id));
     *left = room.get().ok_or_else(|| EngineError::Other(super::live::TOO_MANY_BLEND_OBJECTS.into()))?;
-    vectorcraft_render::effects::settle_object_pieces(d, &mut g, super::flatten::in_clipping_path(d, id));
-    super::live::fix_ids(d, &mut g);
-    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+    super::live::fix_ids(d, &mut art);
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
     Ok(())
 }
 
@@ -733,9 +987,8 @@ pub(crate) fn expand_intertwines(
             });
         }
     }
-    for g in groups.iter().rev() {
-        expand_group(d, *g, left)?;
-    }
+    groups.reverse();
+    d.keep_envelope_sources_each(&groups, |d, g| expand_group(d, g, left))?;
     Ok(groups.len())
 }
 
@@ -794,19 +1047,16 @@ fn polygon(v: &Value) -> Option<PathData> {
     Some(PathData::single(SubPath::polyline(&pts, true)))
 }
 
-/// Area `old` with `face` added (`add`) or taken out.
-fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> Option<PathData> {
-    match (old, add) {
-        (None, true) => nonempty(face.clone()),
-        (None, false) => None,
-        (Some(a), true) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Union)),
-        (Some(a), false) => nonempty(po::boolean(&a, FillRule::NonZero, face, FillRule::NonZero, po::BoolOp::Difference)),
-    }
+/// Area `old` with `face` added (`add`) or taken out, or why the two cannot be combined.
+fn with_face(old: Option<PathData>, face: &PathData, add: bool) -> std::result::Result<Option<PathData>, po::PathOpsError> {
+    let Some(old) = old else { return Ok(if add { nonempty(face.clone()) } else { None }) };
+    let op = if add { po::BoolOp::Union } else { po::BoolOp::Difference };
+    po::try_boolean(&old, FillRule::NonZero, face, FillRule::NonZero, op, po::DEFAULT_PRECISION).map(nonempty)
 }
 
 /// Draw `n` at `tier` in `face` (0: in its own order): `face` joins its area of that tier and
-/// leaves its areas of the other tiers.
-fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
+/// leaves its areas of the other tiers. An error leaves `n` as it was.
+fn set_tier(n: &mut Node, face: &PathData, tier: usize) -> std::result::Result<(), po::PathOpsError> {
     let e = n.extras();
     let mut areas: Vec<Option<PathData>> =
         std::iter::once(e.intertwine.as_deref().cloned()).chain(e.intertwine_tiers.iter().map(|a| (!a.is_empty()).then(|| a.clone()))).collect();
@@ -814,7 +1064,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         areas.resize(tier, None);
     }
     for (k, a) in areas.iter_mut().enumerate() {
-        *a = with_face(a.take(), face, k + 1 == tier);
+        *a = with_face(a.take(), face, k + 1 == tier)?;
     }
     while areas.len() > 1 && areas.last().is_some_and(Option::is_none) {
         areas.pop();
@@ -827,6 +1077,7 @@ fn set_tier(n: &mut Node, face: &PathData, tier: usize) {
         e.intertwine = first.map(Box::new);
         e.intertwine_tiers = rest;
     }
+    Ok(())
 }
 
 /// The tiers that draw members in `order` (bottom first): each member one tier above the member
@@ -869,24 +1120,28 @@ fn raised_area(face: &PathData, i: usize, areas: &[Option<PathData>]) -> PathDat
             .filter(|a| a.bounds().is_some_and(|b| b.overlaps(near)))
             .map(|a| (a, FillRule::NonZero)),
     );
-    let only = po::boolean_n(&paths, |inside| inside == [0, 1]);
+    // Where the parts beside the face cannot be found or added, `i` is raised in the face alone.
+    let Ok(only) = po::try_boolean_n(&paths, |inside| inside == [0, 1]) else { return face.clone() };
     if only.is_empty() {
         return face.clone();
     }
-    nonempty(po::boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union)).unwrap_or_else(|| face.clone())
+    let grown = po::try_boolean(face, FillRule::NonZero, &only, FillRule::NonZero, po::BoolOp::Union, po::DEFAULT_PRECISION);
+    grown.ok().and_then(nonempty).unwrap_or_else(|| face.clone())
 }
 
 /// Draw the members of `face` in `order` there (bottom first), leaving the other areas as they
-/// are (`areas`: what each member paints, [`painted_areas`]).
-fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) {
+/// are (`areas`: what each member paints, [`painted_areas`]). An error when the face and the area a
+/// member has cross too often to combine.
+fn arrange_face(children: &mut [Arc<Node>], face: &Face, order: &[usize], areas: &[Option<PathData>]) -> std::result::Result<(), po::PathOpsError> {
     for (i, tier) in tiers(order) {
         let Some(c) = children.get_mut(i) else { continue };
         // A member drawn in its own order there with no areas has nothing to change.
         if tier == 0 && c.extras().intertwine.is_none() && c.extras().intertwine_tiers.is_empty() {
             continue;
         }
-        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier);
+        set_tier(Arc::make_mut(c), &raised_area(&face.path, i, areas), tier)?;
     }
+    Ok(())
 }
 
 /// `drawn` (the members of an area, bottom first) with member `x` moved as `order` says.
@@ -1009,7 +1264,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
         let n = d.node_mut(group).ok_or(EngineError::NoNode(group))?;
         let NodeKind::Intertwine { children } = &mut n.kind else { return Err(EngineError::NoNode(group)) };
         for (face, new) in &plans {
-            arrange_face(children, face, new, &painted);
+            arrange_face(children, face, new, &painted).map_err(|e| bad(C, e.to_string()))?;
         }
         Ok(())
     })?;
@@ -1027,8 +1282,31 @@ mod tests {
     use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
     use vectorcraft_render::effects::has_pathfinder;
 
-    use super::{Arrivals, expand_intertwines, refused_in_symbol, settle_members};
+    use super::{Arrivals, expand_intertwines, po, refused_in_symbol, set_tier, settle_members};
     use crate::Session;
+
+    /// An area that cannot be combined with the one an object is raised in is an error, and the object keeps
+    /// its area.
+    #[test]
+    fn a_raised_area_too_complex_to_change_stays() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = (0..1100)
+            .map(|i| f64::from(i) * 0.5)
+            .flat_map(|at| [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)])
+            .flat_map(|r| shapes::rectangle(r).subpaths)
+            .collect();
+        let face = shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0));
+        let mut n = Node::path(NodeId(1), face.clone(), Appearance::default_art());
+        n.extras_mut().intertwine = Some(Box::new(craft_geom::PathData::new(bars)));
+        let before = n.clone();
+        for tier in [0, 1] {
+            assert_eq!(set_tier(&mut n, &face, tier), Err(po::PathOpsError::TooComplex), "tier {tier}");
+            assert!(n == before, "tier {tier}");
+        }
+        n.extras_mut().intertwine = None;
+        assert_eq!(set_tier(&mut n, &face, 1), Ok(()));
+        assert_eq!(n.extras().intertwine.as_deref(), Some(&face));
+    }
 
     /// The plain group that Object › Expand makes of an Intertwine group, and the one that stays
     /// when a single member is left, carry the group's effects but for its visible Pathfinder
@@ -1055,7 +1333,7 @@ mod tests {
             d.insert(d.default_layer(), 0, group).unwrap();
             if members == 1 {
                 let before = d.clone();
-                settle_members(&mut d, &[], &[id], Some(&before)).unwrap();
+                settle_members(&mut d, &[], &[id]).unwrap().fit(Some(&before), &mut d).unwrap();
             } else {
                 assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1);
             }
@@ -1063,6 +1341,59 @@ mod tests {
             assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{members}");
             assert_eq!(made.appearance.effects, std::slice::from_ref(&hidden), "{members}");
             assert!(has_pathfinder(&made.children().unwrap()[0]), "{members}: the member still combines its own art");
+        }
+    }
+
+    /// With a 3D effect on an Intertwine group too, those plain groups keep its Pathfinder effect where
+    /// the 3D effect builds faces for it to combine. It builds none from art with an image, or in a
+    /// clipping path.
+    #[test]
+    fn a_plain_group_for_an_intertwine_group_keeps_its_pathfinder_effect_for_3d_faces() {
+        let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+        let (extrude, add) = (effect("threeD.extrude"), effect("pathfinder.add"));
+        for (members, image, clips) in [(1, false, false), (2, false, false), (1, true, false), (2, true, false), (2, false, true)] {
+            let what = format!("{members} members, image: {image}, clipping path: {clips}");
+            let mut d = Document::new(200.0, 100.0);
+            let square = |id: NodeId, x: f64| {
+                let look = Appearance::default_art();
+                Arc::new(Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 80.0, 80.0)), look))
+            };
+            let mut children = vec![];
+            for i in 0..members {
+                let mut art = vec![square(d.alloc_id(), f64::from(i) * 50.0)];
+                if image {
+                    let pixels = vectorcraft_doc::ImageObject {
+                        key: "k".into(),
+                        width: 10,
+                        height: 10,
+                        xf: craft_geom::Affine::IDENTITY,
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(pixels)))));
+                }
+                children.push(Arc::new(Node::group(d.alloc_id(), art)));
+            }
+            let id = d.alloc_id();
+            let mut group = Node::new(id, NodeKind::Intertwine { children });
+            group.appearance.effects = vec![extrude.clone(), add.clone()];
+            if clips {
+                let shown = square(d.alloc_id(), 0.0);
+                group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(group), shown], clip: true });
+            }
+            d.insert(d.default_layer(), 0, group).unwrap();
+            if members == 1 {
+                let before = d.clone();
+                settle_members(&mut d, &[], &[id]).unwrap().fit(Some(&before), &mut d).unwrap();
+            } else {
+                assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &HashSet::new(), &mut 100).unwrap(), 1, "{what}");
+            }
+            let made = d.node(id).unwrap();
+            assert!(matches!(made.kind, NodeKind::Group { clip: false, .. }), "{what}");
+            let kept = if image || clips { vec![extrude.clone()] } else { vec![extrude.clone(), add.clone()] };
+            assert_eq!(made.appearance.effects, kept, "{what}");
+            assert!(!made.extras().object_pieces, "{what}: a document holds no marked group");
         }
     }
 

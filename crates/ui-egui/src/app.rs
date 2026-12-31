@@ -84,7 +84,6 @@ impl VectorcraftApp {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::dialogs::install_catalogs();
         super::icons::register();
-        craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -174,6 +173,7 @@ impl VectorcraftApp {
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
+                rotate_view_ran: false,
                 selection_box: None,
                 selection_angle: None,
                 selection_page_bounds: None,
@@ -188,6 +188,8 @@ impl VectorcraftApp {
                 content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
+                three_d_renders: None,
+                three_d_clearable: None,
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
@@ -242,6 +244,8 @@ impl VectorcraftApp {
                 global_edit_count: None,
                 shape_angle: None,
                 shape_edit_target: None,
+                blend_selected: None,
+                selected_shapes: None,
                 radius_corners: None,
                 selected_rectangles: None,
                 trace_presets: None,
@@ -294,6 +298,7 @@ impl VectorcraftApp {
             home_previews: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: Default::default(),
+            whats_new: Default::default(),
             frame_rate: Default::default(),
             hover_doc: None,
             clipboard_out: None,
@@ -301,7 +306,7 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
-            titlebar_from_env: false,
+            titlebar_from_env: None,
             desktop_keeps_frame: false,
             frame: Default::default(),
             graphics_adapter: None,
@@ -345,6 +350,7 @@ impl VectorcraftApp {
             closing: None,
             close_waits: Default::default(),
             closed_docs: Default::default(),
+            closed_memory: Default::default(),
             prefs: None,
             applied_prefs: None,
             menus: Default::default(),
@@ -543,6 +549,8 @@ impl VectorcraftApp {
     pub(crate) fn poll_finished_work(&mut self) -> bool {
         if self.session.script_running() {
             plugin_runs::poll(self);
+            #[cfg(not(target_arch = "wasm32"))]
+            placing::note_waiting_updates(self);
             return false;
         }
         background::poll(self);
@@ -773,6 +781,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        crate::closed_memory::release(self, ctx);
         self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the tablet. A
         // held press, whose previews change the document each frame, keeps what it was told.
@@ -878,7 +887,7 @@ impl VectorcraftApp {
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
-            || !self.placing.pending.is_empty()
+            || !self.placing.idle()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()
@@ -919,8 +928,10 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
-            self.status(warning);
+        let (_, selection) = self.session.poll_fonts_with_warning();
+        let warnings: Vec<&str> = selection.into_iter().chain(self.session.take_type_wrap_warning()).collect();
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings);
         }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.
@@ -935,6 +946,7 @@ impl VectorcraftApp {
                 ctx.request_repaint();
             }
         }
+        panel_docking::check_switched_strips(self);
         // In the next frame's first pass, as production's one-pass frames did: a second pass of the frame that asked
         // for it (one a background run's result can bring) doesn't open it early.
         if ctx.current_pass_index() == 0
@@ -1136,7 +1148,8 @@ impl VectorcraftApp {
         panels::plugin_panel::tidy(self);
         chrome::note_status_before_work(self);
         let given = application_frame::shell_mode(self);
-        let mut control_bar_place = chrome::control_bar_place(&self.ui);
+        let control_bar_drawn = chrome::control_bar_place(&self.ui);
+        let mut control_bar_place = control_bar_drawn;
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shell = AppShell::new(WindowKey::main())
@@ -1189,7 +1202,7 @@ impl VectorcraftApp {
         // had there.
         chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
-        chrome::set_control_bar_place(&mut self.ui, control_bar_place);
+        chrome::keep_control_bar_place(&mut self.ui, &ctx, control_bar_drawn, control_bar_place);
         chrome::close_hidden_bar_popovers(self);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
@@ -1214,6 +1227,7 @@ impl VectorcraftApp {
         if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
             ctx.request_repaint();
         }
+        crate::whats_new::show(self, ui);
         prefs_dialog::show(self, ui);
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);

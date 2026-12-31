@@ -1,0 +1,1 @@
+A Template and a hex grid that size copies by the art of a turned symbol instance measure that art within the work left to the query for the bounds. When the work runs out, the query uses an estimate that can be larger than the art. The settings kept with measured repeats share one size limit.

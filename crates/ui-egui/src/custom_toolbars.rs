@@ -129,9 +129,18 @@ fn lowest_free(taken: impl Fn(u32) -> bool) -> u32 {
     (1..).find(|id| !taken(*id)).unwrap_or(1)
 }
 
-/// The id a toolbar made now gets.
-fn next_id(bars: &[CustomToolbar]) -> u32 {
-    lowest_free(|id| bars.iter().any(|b| b.id == id))
+/// The id a toolbar made now gets: the lowest that no toolbar has and that names no panel of the current workspace's
+/// saved layout, where Reset would open the new toolbar in the place of a deleted one.
+fn next_id(ui: &UiState) -> u32 {
+    let set = &ui.workspaces.set;
+    let saved = set.saved.iter().find(|w| w.id == set.current).map(|w| &w.layout);
+    lowest_free(|id| {
+        ui.custom_toolbars.iter().any(|b| b.id == id)
+            || saved.is_some_and(|ws| {
+                let panel = panel_id(id);
+                ws.layout().contains(&panel) || ws.hidden().iter().any(|(hidden, _)| hidden == &panel)
+            })
+    })
 }
 
 /// `name` as a toolbar's name: trimmed, not empty, at most [`MAX_NAME`] characters and not the name
@@ -178,7 +187,7 @@ pub(crate) fn create(app: &mut VectorcraftApp, name: &str) -> Result<String, Str
     if app.ui.custom_toolbars.len() >= MAX {
         return Err(format!("a workspace keeps at most {MAX} toolbars"));
     }
-    let id = next_id(&app.ui.custom_toolbars);
+    let id = next_id(&app.ui);
     app.ui.custom_toolbars.push(blank(id, name.clone()));
     float_new(app, id, NEW_AT, 0, 0.0)?;
     Ok(name)
@@ -266,7 +275,7 @@ pub(crate) fn duplicate(app: &mut VectorcraftApp, name: Option<&str>) -> Result<
     let ui = &app.ui;
     copy.name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base} {i}"))).find(|n| find(ui, n).is_none()).unwrap_or_default();
     let source = panel_docking::floating_window(panel_docking::layout_of(&app.ui), &panel_id(copy.id)).map(|w| w.rect);
-    copy.id = next_id(&app.ui.custom_toolbars);
+    copy.id = next_id(&app.ui);
     let (id, name) = (copy.id, copy.name.clone());
     icons::register_for(copy.commands.iter().map(String::as_str));
     app.ui.custom_toolbars.push(copy);
@@ -958,7 +967,7 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 /// for a command of a numbered family, [`icons::SLOT_ICONS`], whose name then starts with that
 /// number), or its own label or the
 /// command's, cut short with … when it is longer than the toolbar is wide, and the command's full
-/// name and shortcut in its tooltip (never the button's own label), with the reason under it while
+/// name and shortcuts in its tooltip (never the button's own label), with the reason under it while
 /// the command can't run; a screen reader says [`CommandLook::said`]. A click runs what the
 /// command's menu item runs, or opens the list of presets for Snapping Preset
 /// ([`CommandLook::opens_presets`]), and the button is dimmed while that item is dimmed and pressed while
@@ -969,22 +978,21 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 /// own (Rename Button…) and takes it out; `measuring`: the rail measures its footer, which draws the
 /// button alone.
 fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &CommandLook, place: (usize, usize), measuring: bool) {
-    // The button's tooltip ends with its command's own shortcut; a panel's item runs a command of its own, which has
-    // none, so the panel's shortcut goes in the text.
+    // The button's tooltip ends with its command's own shortcuts; a panel's item runs a command of its own, which has
+    // none, so the panel's shortcuts go in the text.
     // A button that opens a list runs no command of its own either.
     let opens_presets = look.opens_presets();
     let shown = !opens_presets && look.text.as_ref().is_some_and(|t| commands::chord(ui.ctx(), &t.command).is_some());
-    let shortcut = if shown { None } else { items::shortcut(app, &look.id).map(|c| c.display(crate::keymap::platform())) };
-    let tip = match (&look.text, shortcut) {
-        (Some(t), _) if look.unbuilt() => {
+    let tip = match &look.text {
+        Some(t) if look.unbuilt() => {
             TooltipSpec::new(t.name.clone()).disabled_text(format!("{}\n{}", t.name, tl!(crate::menus::model::TODO_TOOLTIP)))
         }
-        (None, _) => {
+        None => {
             let reason = crate::i18n::msg(&format!("command `{}` is not available right now", look.id));
             TooltipSpec::new(look.id.clone()).disabled_text(format!("{}\n{reason}", look.id))
         }
-        (Some(t), Some(keys)) => TooltipSpec::new(format!("{}  {keys}", t.name)),
-        (Some(t), None) => TooltipSpec::new(t.name.clone()),
+        Some(t) if shown => TooltipSpec::new(t.name.clone()),
+        Some(t) => TooltipSpec::new(crate::keymap::with_keys(&t.name, &items::shortcuts(app, &look.id))),
     };
     let mut response = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right

@@ -33,6 +33,35 @@ fn render(d: &Document, scale: f64) -> Rendered {
     Renderer::new().render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
 }
 
+/// Releasing a renderer drops the pattern art and tiles once drawing ends. The tiles can be drawn again.
+#[test]
+fn release_drops_pattern_art_between_tile_draws() {
+    let doc = doc_with_pattern(TileType::Grid);
+    let art = Arc::downgrade(&doc.patterns[0].art[0]);
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draw = |renderer: &mut Renderer, doc: &Document| renderer.render(doc, 200, 200, Affine::IDENTITY, &opts);
+    let first = draw(&mut renderer, &doc);
+    drop(doc);
+    assert!(art.strong_count() > 0, "the pattern cache holds the art");
+
+    let tiles = || CACHE.with_borrow(|cache| cache.tiles.iter().map(FrameCache::len).sum::<usize>());
+    let drawn = tiles();
+    assert!(drawn > 0);
+    with_tile_renderer(|_| {
+        renderer.release();
+        assert_eq!(tiles(), drawn);
+        assert!(art.strong_count() > 0, "the art stays while a tile draws");
+        assert!(CACHE.with_borrow(|cache| cache.page.renderer.is_some()));
+    });
+
+    renderer.release();
+    assert_eq!(tiles(), 0);
+    assert_eq!(art.strong_count(), 0, "the cache releases the art");
+    let again = draw(&mut renderer, &doc_with_pattern(TileType::Grid));
+    assert!(again.pixels == first.pixels);
+}
+
 fn is_red(p: [u8; 4]) -> bool {
     p[0] > 200 && p[1] < 60 && p[2] < 60
 }
@@ -1778,11 +1807,99 @@ fn draft_can_change_finds_3d_effects_behind_type_paints_and_opacity_masks() {
         Arc::new(Node::new(NodeId(911), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "A", style)))))
     };
     let masked = |art: Node| Arc::new(rect(912, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)))));
-    assert!(draft_can_change(&d, &[text(pattern_paint("Solid"), Paint::None)]), "a character fill");
-    assert!(draft_can_change(&d, &[text(Paint::None, pattern_paint("Solid"))]), "a character stroke");
-    assert!(!draft_can_change(&d, &[text(pattern_paint("Checks"), Paint::None)]), "a character fill without 3D");
-    assert!(draft_can_change(&d, &[masked(solid)]), "opacity-mask art");
-    assert!(!draft_can_change(&d, &[masked(rect(913, pattern_paint("Checks")))]), "opacity-mask art without 3D");
+    let symbols = d.symbol_boxes();
+    assert!(draft_can_change(&symbols, &[text(pattern_paint("Solid"), Paint::None)]), "a character fill");
+    assert!(draft_can_change(&symbols, &[text(Paint::None, pattern_paint("Solid"))]), "a character stroke");
+    assert!(!draft_can_change(&symbols, &[text(pattern_paint("Checks"), Paint::None)]), "a character fill without 3D");
+    assert!(draft_can_change(&symbols, &[masked(solid)]), "opacity-mask art");
+    assert!(!draft_can_change(&symbols, &[masked(rect(913, pattern_paint("Checks")))]), "opacity-mask art without 3D");
+}
+
+/// A 10 pt square, object `id`, filled with `fill`.
+fn filled_square(id: u64, fill: Paint) -> Node {
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// Adds the symbol "Shared", a group of 100 squares.
+fn add_shared_symbol(d: &mut Document) {
+    let squares = (0..100).map(|i| Arc::new(filled_square(1100 + i, Paint::solid(Color::BLACK)))).collect();
+    let art = Arc::new(Node::group(NodeId(1099), squares));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shared".into(), art });
+}
+
+fn shared_instance(id: u64) -> Node {
+    Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Shared".into(), xf: Affine::IDENTITY })
+}
+
+/// Ten instances show one symbol of 100 squares, and ten squares are filled with one pattern of 100
+/// squares. The check of whether the view can change them looks once at the art they share. The check
+/// for Low-quality 3D looks once at the art of the pattern.
+#[test]
+fn art_that_many_objects_show_is_looked_at_once() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    add_shared_symbol(&mut d);
+    let squares = (0..100).map(|i| Arc::new(filled_square(1300 + i, Paint::solid(Color::BLACK)))).collect();
+    d.patterns.push(PatternDef::new("Squares", squares));
+    let symbols = d.symbol_boxes();
+    let looked_at = |can_change: fn(&SymbolBoxes, &[Arc<Node>]) -> bool, art: &dyn Fn(u64) -> Node| {
+        let before = LOOKED_AT.get();
+        for id in 1500..1510 {
+            assert!(!can_change(&symbols, &[Arc::new(art(id))]), "object {id}");
+        }
+        LOOKED_AT.get() - before
+    };
+    let filled = |id: u64| filled_square(id, pattern_paint("Squares"));
+    assert_eq!(looked_at(view_can_change, &shared_instance), 111, "10 instances, and the group and squares of the symbol");
+    assert_eq!(looked_at(view_can_change, &filled), 110, "10 objects, and the squares of the pattern");
+    assert_eq!(looked_at(draft_can_change, &filled), 110, "10 objects, and the squares of the pattern");
+}
+
+/// A guide in a symbol that a pattern shows changes the tile, whichever of the patterns and symbols on
+/// the way to it is checked first. A symbol and a pattern of one name have answers of their own.
+#[test]
+fn view_can_change_keeps_the_right_answers_for_nested_art() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let mut guide = filled_square(1000, Paint::None);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("filled_square makes a path") };
+    *is_guide = true;
+    let instance = |id: u64, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Guide".into(), art: Arc::new(guide) });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Checks".into(), art: Arc::new(instance(1001, "Guide")) });
+    d.patterns.push(PatternDef::new("Holder", vec![Arc::new(instance(1002, "Checks"))]));
+    let holder = filled_square(1003, pattern_paint("Holder"));
+    let symbol = instance(1004, "Checks");
+    let pattern = filled_square(1005, pattern_paint("Checks"));
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let symbols = d.symbol_boxes();
+        for i in order {
+            let (what, art, can) =
+                [("a pattern", &holder, true), ("a symbol", &symbol, true), ("the pattern named like the symbol", &pattern, false)][i];
+            assert_eq!(view_can_change(&symbols, &[Arc::new(art.clone())]), can, "{what} in {order:?}");
+        }
+    }
+    // The object looked at first, the last one, shows art that can change: the squares are left out.
+    let symbols = d.symbol_boxes();
+    let art: Vec<_> = (1010..1030).map(|id| filled_square(id, Paint::None)).chain([symbol]).map(Arc::new).collect();
+    let before = LOOKED_AT.get();
+    assert!(view_can_change(&symbols, &art));
+    assert_eq!(LOOKED_AT.get() - before, 3, "the instance, the instance in \"Checks\" and the guide");
+}
+
+/// The tiles made inside another tile use the answers of the frame around it: a render of a pattern
+/// that shows a symbol of 100 squares, itself and through another pattern, looks at the squares once.
+#[test]
+fn nested_tiles_look_at_a_shared_symbol_once() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    add_shared_symbol(&mut d);
+    d.patterns.push(PatternDef::new("Inner", vec![Arc::new(shared_instance(1200))]));
+    let outer = [shared_instance(1201), filled_square(1202, pattern_paint("Inner"))].map(Arc::new).to_vec();
+    d.patterns.push(PatternDef::new("Outer", outer));
+    let page = page_filled_with(&d, "Outer");
+    let (drawn, looked_at) = (DRAWN.get(), LOOKED_AT.get());
+    render(&page, 1.0);
+    assert!(DRAWN.get() - drawn >= 2, "the tiles of both patterns are drawn");
+    let looked_at = LOOKED_AT.get() - looked_at;
+    assert!((101..202).contains(&looked_at), "the symbol's group and 100 squares are looked at once: {looked_at}");
 }
 
 /// A tile whose art carries a painted live-effect plug-in that fills its piece with another

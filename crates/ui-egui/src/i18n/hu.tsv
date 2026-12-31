@@ -1034,6 +1034,12 @@ arrowhead	Target	Céltábla
 	Apply Color Mask	Színmaszk alkalmazása
 	Edit Path	Útvonal szerkesztése
 	Crop Marks	Vágójelek
+page-box	Art	Grafika
+page-box	Bleed	Kifutó
+page-box	Bounding Box	Befoglaló keret
+page-box	Crop	Körülvágás
+page-box	Media	Hordozó
+page-box	Trim	Vágott méret
 	Crop To	Körülvágás
 	Cross	Kereszt
 	Crosshatch	Keresztsraffozás

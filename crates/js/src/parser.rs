@@ -7,6 +7,7 @@
 //! stack, and prefix operators, assignment chains, `else if` chains and labels with loops, so long
 //! runs of them do not nest at all.
 
+mod engines;
 mod module;
 mod pattern;
 mod xml;
@@ -150,6 +151,8 @@ pub(crate) struct Parser<'s> {
     e4x: bool,
     /// Read the ECMAScript 2015 forms of [`crate::Options::es2015`].
     es2015: bool,
+    /// Read the `const` statements of [`crate::Options::var_constants`].
+    var_constants: bool,
     /// The scopes open around the current token, outermost first (only with `es2015`).
     scopes: Vec<Scope>,
     /// What `super` and `new.target` may do in the function being read.
@@ -175,6 +178,8 @@ pub(crate) struct Parser<'s> {
     yields: Vec<u32>,
     /// Read async functions and `await` ([`crate::Options::es2017`]).
     es2017: bool,
+    /// Read the statements of [`crate::Options::engine_statements`].
+    engine_statements: bool,
     /// How many `await` expressions and `await` identifiers have been read.
     awaits: u32,
     /// The parenthesized expressions and calls to `async` read so far that may be arrow heads.
@@ -205,8 +210,10 @@ impl<'s> Parser<'s> {
             in_list: false,
             e4x: options.e4x,
             es2015,
+            var_constants: options.var_constants && !es2015,
             scopes: if es2015 { vec![Scope { function: true, ..Scope::default() }] } else { Vec::new() },
             es2017: options.es2017,
+            engine_statements: options.engine_statements,
             awaits: 0,
             heads: HashMap::new(),
             async_ident: None,
@@ -548,12 +555,12 @@ impl<'s> Parser<'s> {
                         return Err(self.error_at_offset(self.ast.expr_span(*p).start, "a destructuring declaration needs an initializer"));
                     }
                     Binding::Name(name) if kind == LexKind::Const => {
-                        return Err(self.error_at_offset(name.span.start, format!("const '{}' needs an initializer", name.name)));
+                        return Err(self.const_without_value(name));
                     }
                     Binding::Name(_) => {}
                 }
             }
-            decls.push(VarDecl { target, init });
+            decls.push(VarDecl { target, init, constant: false });
             if !self.eat(Punct::Comma)? {
                 return Ok(decls);
             }
@@ -723,6 +730,12 @@ impl<'s> Parser<'s> {
                 self.semicolon()?;
                 Ok(self.ast.push_stmt(Stmt::Var(decls), self.span_from(start)))
             }
+            Keyword::Const if self.var_constants => {
+                self.bump()?;
+                let decls = self.parse_var_constants()?;
+                self.semicolon()?;
+                Ok(self.ast.push_stmt(Stmt::Var(decls), self.span_from(start)))
+            }
             Keyword::If => self.parse_if(),
             Keyword::Do => self.parse_do_while(start),
             Keyword::While => self.parse_while(start),
@@ -739,6 +752,9 @@ impl<'s> Parser<'s> {
                 Ok(self.ast.push_stmt(Stmt::Debugger, self.span_from(start)))
             }
             Keyword::Default if self.at_default_xml_namespace() => self.parse_default_xml_namespace(start),
+            Keyword::Export | Keyword::Import if self.at_engine_statement(k == Keyword::Export) => {
+                self.parse_engine_statement(k == Keyword::Export, start)
+            }
             // A class declaration stands only in a statement list, and an expression statement
             // cannot start with `class` (ECMA-262 2015 sections 13 and 13.5).
             Keyword::Class if self.es2015 => Err(self.error_at_token(&self.tok, "a class declaration cannot stand here; put it in a block")),
@@ -803,11 +819,33 @@ impl<'s> Parser<'s> {
                     return Err(self.error_at_offset(self.ast.expr_span(*p).start, "a destructuring declaration needs an initializer"));
                 }
             }
-            decls.push(VarDecl { target, init });
+            decls.push(VarDecl { target, init, constant: false });
             if !self.eat(Punct::Comma)? {
                 return Ok(decls);
             }
         }
+    }
+
+    /// The declarations of a `const` statement with [`crate::Options::var_constants`], after the
+    /// `const`: each is a name and its value, and declares the name as `var` does.
+    fn parse_var_constants(&mut self) -> Result<Vec<VarDecl>> {
+        let mut decls = Vec::new();
+        loop {
+            let name = self.binding_identifier()?;
+            self.declare_var(&name)?;
+            if !self.eat(Punct::Eq)? {
+                return Err(self.const_without_value(&name));
+            }
+            let init = Some(self.parse_assignment(false)?);
+            decls.push(VarDecl { target: Binding::Name(name), init, constant: true });
+            if !self.eat(Punct::Comma)? {
+                return Ok(decls);
+            }
+        }
+    }
+
+    fn const_without_value(&self, name: &Name) -> SyntaxError {
+        self.error_at_offset(name.span.start, format!("const '{}' needs an initializer", name.name))
     }
 
     /// `if (…) … else if (…) … else …`, the `else if` chain read with a loop.

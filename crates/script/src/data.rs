@@ -64,6 +64,7 @@ pub fn to_json(d: &Data) -> Value {
             }
         }
         Data::String(s) => Value::String(s.clone()),
+        Data::Units(units) => Value::String(String::from_utf16_lossy(units)),
         Data::Array(a) => Value::Array(a.iter().map(to_json).collect()),
         Data::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
     }
@@ -115,6 +116,7 @@ pub fn data_size(d: &Data) -> u64 {
         Data::Undefined | Data::Null | Data::Bool(_) => 4,
         Data::Number(_) => 8,
         Data::String(s) => s.len() as u64 + 2,
+        Data::Units(units) => 2 * units.len() as u64 + 2,
         Data::Array(a) => 8 + a.iter().map(data_size).sum::<u64>(),
         Data::Object(o) => 8 + o.iter().map(|(k, v)| k.len() as u64 + 2 + data_size(v)).sum::<u64>(),
     }

@@ -341,6 +341,37 @@ fn a_knockout_group_can_show_the_white_stroke_under_it() {
     }
 }
 
+/// The stroke goes above the dots of its own fill. With a see-through object over it in the same group,
+/// which removes the art under it there, the stroke stays in the sample.
+#[test]
+fn a_knockout_group_keeps_its_white_strokes_unless_it_removes_art() {
+    let framed = || leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    let translucent = |x| {
+        let mut n = leaf(7, x, vec![fill(BLACK)]);
+        n.opacity = 0.5;
+        n
+    };
+    let knocking = |members: Vec<Node>| {
+        let mut n = group(9, members);
+        n.knockout = Knockout::On;
+        n
+    };
+    assert_eq!(kept(vec![knocking(vec![framed(), leaf(6, 10.0, vec![fill(BLACK)])])]), (0, 1), "opaque art over it");
+    assert_eq!(kept(vec![knocking(vec![framed(), translucent(60.0)])]), (0, 1), "see-through art beside it");
+    let over = vec![knocking(vec![framed(), translucent(10.0)])];
+    let out = apart(over.clone());
+    assert_eq!((out.art, out.below.len(), out.above.len()), (over, 0, 0), "see-through art over it");
+    // A group inside it takes its knockout, but for one that is off.
+    for (knockout, strokes) in [(Knockout::Neutral, (0, 0)), (Knockout::Off, (1, 1))] {
+        let mut inner = group(8, vec![framed(), translucent(10.0)]);
+        inner.isolate = true;
+        inner.knockout = knockout;
+        assert_eq!(kept(vec![knocking(vec![inner])]), strokes, "in a group with {knockout:?}");
+    }
+    let opaque = knocking(vec![leaf(6, 10.0, vec![fill(BLACK)]), leaf(7, 12.0, vec![fill(BLACK)])]);
+    assert_eq!(kept(vec![framed(), opaque]), (0, 1), "opaque members hide the stroke below the group");
+}
+
 #[test]
 fn a_translucent_freeform_point_leaves_part_of_the_white_stroke_in_the_sample() {
     let under = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);

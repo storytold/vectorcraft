@@ -63,6 +63,9 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting || self.loaded.is_some()
     }
+    fn holds_loaded_text(&self) -> bool {
+        self.press.is_none() && !self.selecting && self.loaded.is_some_and(|text| !text.pressed())
+    }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if !self.busy() {
             self.snap.clear();
@@ -528,8 +531,10 @@ impl Tool for TypeTool {
     /// Editing ends when a command takes the text out of the selection (Deselect, another object
     /// picked in the Layers panel) or removes it. After an Undo that takes back a list typed
     /// characters started, the caret goes on after the characters, and after its Redo the caret
-    /// goes before the paragraph's text.
+    /// goes before the paragraph's text. Text loaded from a port drops when its source type is
+    /// gone, locked or hidden.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.loaded = self.loaded.filter(|text| text.has_source(cx));
         self.after_typed_list(cx);
         self.after_outside_command(cx);
         match self.editing {

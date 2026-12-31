@@ -2,6 +2,8 @@
 //! characters, and the notes importers give on them.
 
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -175,19 +177,7 @@ impl FontDb {
                 if out.type1.len() >= MAX_NAMED || vectorcraft_doc::cancel::check().is_err() {
                     break;
                 }
-                let Some((font, by_name)) = type1_for(&fonts, family, style, postscript, name_only) else { continue };
-                // The font is installed in a format that can be read too.
-                if self.find_postscript(&font.postscript).is_some() {
-                    continue;
-                }
-                // So is the style, spelled out (`Bold It` is Bold Italic; Regular for Roman or
-                // Normal), under another PostScript name, unless the name the file kept is the
-                // Type 1 font's.
-                let spelled = style_name(style);
-                let installed = |style: &str| matches!(self.resolve(family, style), Some((_, FontMatch::Exact)));
-                if !by_name && (installed(&spelled) || (names_regular(&spelled) && installed("Regular"))) {
-                    continue;
-                }
+                let Some(font) = self.unread_type1(&fonts, family, style, postscript, name_only) else { continue };
                 // Type in an installed face is named by its kept name, which is the Type 1 font's.
                 let name = if name_only { font.postscript.clone() } else { format!("{} ({})", format!("{family} {style}").trim(), font.postscript) };
                 if !out.type1.contains(&name) {
@@ -199,6 +189,72 @@ impl FontDb {
         #[cfg(target_arch = "wasm32")]
         let _ = listed;
         out
+    }
+
+    /// The font of `fonts` that is the font of type in `family` and `style`, whose file kept the
+    /// PostScript name `postscript` for it ([`type1_for`]), and `None` when that font can be read
+    /// from another file.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unread_type1<'a>(
+        &self,
+        fonts: &'a [Type1Names],
+        family: &str,
+        style: &str,
+        postscript: Option<&str>,
+        name_only: bool,
+    ) -> Option<&'a Type1Names> {
+        let (font, by_name) = type1_for(fonts, family, style, postscript, name_only)?;
+        // The font is installed in a format that can be read too.
+        if self.find_postscript(&font.postscript).is_some() {
+            return None;
+        }
+        // So is the style, spelled out (`Bold It` is Bold Italic; Regular for Roman or
+        // Normal), under another PostScript name, unless the name the file kept is the
+        // Type 1 font's.
+        let spelled = style_name(style);
+        let installed = |style: &str| matches!(self.resolve(family, style), Some((_, FontMatch::Exact)));
+        let readable = !by_name && (installed(&spelled) || (names_regular(&spelled) && installed("Regular")));
+        (!readable).then_some(font)
+    }
+
+    /// For each family and style of `fonts`, which the type of `d` names and which aren't available as
+    /// named: the PostScript name of the installed Type 1 font that is that font and can't be read, as
+    /// [`TYPE1_FONTS_NOTE`] names it. A PostScript name the file kept for type in that family and
+    /// style finds the font first. All `None` on the web, which has no font folders to look in.
+    pub fn type1_names(&self, d: &Document, fonts: &[(&str, &str)]) -> Vec<Option<String>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = d;
+            vec![None; fonts.len()]
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if fonts.is_empty() {
+                return Vec::new();
+            }
+            let type1 = self.type1_fonts();
+            if type1.is_empty() {
+                return vec![None; fonts.len()];
+            }
+            let mut kept: HashMap<(&str, &str), BTreeSet<&str>> = HashMap::new();
+            for_each_text(d, |t| {
+                for run in t.runs.iter().filter(|run| !run.text.is_empty() && run.inline.is_none()) {
+                    if let Some(name) = run.style.font_postscript.as_deref() {
+                        kept.entry((run.style.font_family.as_str(), run.style.font_style.as_str())).or_default().insert(name);
+                    }
+                }
+            });
+            fonts
+                .iter()
+                .map(|&(family, style)| {
+                    // Every kept name is looked up before the family and style, which another font can answer.
+                    let mut names = kept.get(&(family, style)).into_iter().flatten().copied();
+                    let by_name = names.find_map(|name| self.unread_type1(&type1, family, style, Some(name), true));
+                    let found = by_name.or_else(|| self.unread_type1(&type1, family, style, None, false));
+                    found.map(|font| font.postscript.clone())
+                })
+                .collect()
+        }
     }
 
     /// Bring the notes on unavailable fonts ([`UnavailableFonts::notes`]) among `warnings`, given when
@@ -742,6 +798,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fonts.other_faces.len(), 2, "{fonts:?}");
         assert_eq!(fonts.type1, ["UnavtestKept-Regular"], "{fonts:?}");
+    }
+
+    /// Each missing font is given with the PostScript name of the Type 1 font installed for it: by
+    /// its family and style, or by the name the file kept, and with none for a font that has no
+    /// Type 1 file or that an installed face has too.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_font_is_given_the_installed_type1_font_of_its_name() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, postscript, family) in [
+            ("machine.pfb", "UnavtestMachine-Bold", "Unavtest Machine"),
+            ("other.pfb", "UnavtestOtherName", "Unavtest Other"),
+            ("both.pfb", "UnavtestBoth-BoldItalic", "Unavtest Both"),
+        ] {
+            std::fs::write(dir.join(file), type1_font(postscript, family, "", true)).unwrap();
+        }
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Both", "Bold Italic", "1.0", "UnavtestBoth-BoldItalic")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        let mut d = document(&[
+            ("Unavtest Machine", "Bold", "By name"),
+            ("Unavtest Kept", "Regular", "By the kept name"),
+            ("Unavtest Both", "Bold It", "Both formats"),
+            ("Unavtest Nowhere", "Regular", "No file"),
+        ]);
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[1]).kind else { panic!("text") };
+        t.runs[0].style.font_postscript = Some("UnavtestOtherName".into());
+        let asked = [("Unavtest Machine", "Bold"), ("Unavtest Kept", "Regular"), ("Unavtest Both", "Bold It"), ("Unavtest Nowhere", "Regular")];
+        let names = db.type1_names(&d, &asked);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, [Some("UnavtestMachine-Bold".into()), Some("UnavtestOtherName".into()), None, None]);
+    }
+
+    /// Type in one family and style that kept two PostScript names is given the font that one of them names, also when
+    /// the first name has no font and another font answers the family and style.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn each_kept_postscript_name_comes_before_the_family_and_style() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, postscript, family) in
+            [("family.pfb", "UnavtestShared-Bold", "Unavtest Shared"), ("original.pfb", "UnavtestZOriginal-Bold", "Unavtest Original")]
+        {
+            std::fs::write(dir.join(file), type1_font(postscript, family, "", true)).unwrap();
+        }
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let asked = ("Unavtest Shared", "Bold");
+        let name = |kept: [&str; 2]| {
+            let mut d = document(&[(asked.0, asked.1, "One"), (asked.0, asked.1, "Two")]);
+            for (layer, name) in d.layers.iter_mut().zip(kept) {
+                let NodeKind::Text(t) = &mut Arc::make_mut(layer).kind else { panic!("text") };
+                t.runs[0].style.font_postscript = Some(name.into());
+            }
+            db.type1_names(&d, &[asked])
+        };
+        let names = [name(["UnavtestAAbsent-Bold", "UnavtestZOriginal-Bold"]), name(["UnavtestAAbsent-Bold", "UnavtestBAbsent-Bold"])];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, [[Some("UnavtestZOriginal-Bold".to_string())], [Some("UnavtestShared-Bold".to_string())]]);
     }
 
     /// Type whose PostScript name an installed OpenType face has is not named in the Type 1 note,

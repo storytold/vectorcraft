@@ -12,6 +12,16 @@ fn b64(bytes: &[u8]) -> String {
     vectorcraft_format::base64_encode(bytes)
 }
 
+/// [`hpgl::check`] of a document whose links are looked for by their paths alone.
+fn check(doc: &vectorcraft_doc::Document, p: &Value) -> std::result::Result<(), String> {
+    hpgl::check(doc, p, Default::default())
+}
+
+/// [`hpgl::automatic_pens`] of a document whose links are looked for by their paths alone.
+fn automatic_pens(doc: &vectorcraft_doc::Document, p: &Value) -> std::result::Result<Vec<String>, String> {
+    hpgl::automatic_pens(doc, p, Default::default())
+}
+
 /// Puts the top-left corner of the first artboard at (`x`, `y`), also outside the drawing area, where
 /// `artboard.setProps` does not move it.
 fn move_first_artboard(s: &mut Session, x: f64, y: f64) {
@@ -900,6 +910,214 @@ fn a_plot_of_the_arts_bounds_leaves_out_repeats_of_art_it_does_not_plot() {
                 }
             }
         }
+    }
+}
+
+/// Clip groups, clipping layers, blends, envelopes and intertwined objects of art that a plot draws
+/// nothing of stay out of the bounds, on a layer and in symbols. A document of one alone has none.
+/// Those that hold painted art are measured.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_clipped_and_live_art_it_does_not_plot() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{BlendSpec, Document, EnvelopeKind, LayerColor, Node};
+
+    let far = Rect::new(300.0, 300.0, 320.0, 320.0);
+    let near = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let art = |d: &mut Document, painted: bool| {
+        if painted {
+            return vec![plot_rect(d, far, true)];
+        }
+        vec![plot_image(d, 300.0, 300.0), plot_rect(d, far, false), plot_clear_rect(d, far)]
+    };
+    let clipped = |d: &mut Document, painted: bool| {
+        let mut members = vec![plot_rect(d, Rect::new(290.0, 290.0, 400.0, 400.0), false)];
+        members.extend(art(d, painted));
+        members
+    };
+    let mesh = |d: &mut Document, x: f64, painted: bool| {
+        let at = |u: f64, v: f64| craft_geom::Point::new(x + 20.0 * u, 300.0 + 20.0 * v);
+        let opacity = if painted { 1.0 } else { 0.0 };
+        let mesh = vectorcraft_doc::live::GradientMesh::from_grid(&[0.0, 1.0], &[0.0, 1.0], &at, &|_, _, _| (Color::BLACK, opacity));
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Mesh(mesh)))
+    };
+    let clipping_layer = |d: &mut Document, painted: bool| {
+        let mut layer = Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(1));
+        *layer.children_mut().unwrap() = clipped(d, painted);
+        layer.set_clips(true);
+        layer
+    };
+    let make = |d: &mut Document, kind: &str, painted: bool| {
+        let kind = match kind {
+            "clipping layer" => return clipping_layer(d, painted),
+            "blend of meshes" => {
+                NodeKind::Blend { children: vec![mesh(d, 300.0, painted), mesh(d, 340.0, painted)], spec: Box::new(BlendSpec::default()) }
+            }
+            "clip group" => NodeKind::Group { children: clipped(d, painted), clip: true },
+            "blend" => {
+                let far_key = Rect::new(340.0, 300.0, 360.0, 320.0);
+                let keys = if painted {
+                    vec![plot_rect(d, far, true), plot_rect(d, far_key, true)]
+                } else {
+                    vec![plot_clear_rect(d, far), plot_clear_rect(d, far_key)]
+                };
+                NodeKind::Blend { children: keys, spec: Box::new(BlendSpec::default()) }
+            }
+            "envelope" => {
+                let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                let options = vectorcraft_doc::live::EnvelopeOptions::NEW;
+                let content = art(d, painted);
+                NodeKind::Envelope { content, kind: Box::new(warp), fidelity: 100.0, editing: false, options, frame: Default::default() }
+            }
+            _ => NodeKind::Intertwine { children: art(d, painted) },
+        };
+        Node::new(d.alloc_id(), kind)
+    };
+    let check = |d: &Document, painted: bool, what: &str| {
+        let b = super::export_art_bounds(d, "hpgl").expect("the square is plotted");
+        if painted {
+            assert!(b.x1 > 300.0 && b.y1 > 300.0, "{what}: {b:?}");
+        } else {
+            let off = [(b.x0, near.x0), (b.y0, near.y0), (b.x1, near.x1), (b.y1, near.y1)].map(|(a, e)| (a - e).abs());
+            assert!(off.into_iter().fold(0.0, f64::max) < 1e-6, "{what}: {b:?}");
+        }
+    };
+    for painted in [false, true] {
+        for kind in ["clip group", "clipping layer", "blend", "blend of meshes", "envelope", "intertwined objects"] {
+            let mut d = Document::new(400.0, 400.0);
+            let alone = make(&mut d, kind, painted);
+            plot_on_layer(&mut d, alone);
+            assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "{kind} alone, painted: {painted}");
+            for place in ["layer", "static symbol", "dynamic symbol"] {
+                let mut d = Document::new(400.0, 400.0);
+                let square = plot_rect(&mut d, near, true);
+                let n = Arc::new(make(&mut d, kind, painted));
+                let holder = if place == "layer" {
+                    Node::group(d.alloc_id(), vec![square, n])
+                } else {
+                    plot_symbol(&mut d, "Holder", vec![square, n], place == "dynamic symbol");
+                    plot_instance(&mut d, "Holder", Affine::IDENTITY)
+                };
+                plot_on_layer(&mut d, holder);
+                check(&d, painted, &format!("{kind} in a {place}, painted: {painted}"));
+            }
+        }
+        for sublayer in [false, true] {
+            let what = format!("a clipping layer, painted: {painted}, sublayer: {sublayer}");
+            let mut d = Document::new(400.0, 400.0);
+            let layer = clipping_layer(&mut d, painted);
+            if sublayer {
+                plot_on_layer(&mut d, layer);
+            } else {
+                d.layers.push(Arc::new(layer));
+            }
+            assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "{what}, alone");
+            let square = plot_rect(&mut d, near, true);
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(square);
+            check(&d, painted, &what);
+        }
+    }
+}
+
+/// An instance of a dynamic symbol that gives an unpainted path in a clip group a stroke is measured with
+/// the clip group. One that changes nothing is measured without it.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_a_clip_group_an_instance_paints_in() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Document, Node, SymbolOverride};
+
+    for painted in [true, false] {
+        let mut d = Document::new(400.0, 400.0);
+        let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+        let clip = plot_rect(&mut d, Rect::new(290.0, 290.0, 400.0, 400.0), false);
+        let path = plot_rect(&mut d, Rect::new(300.0, 300.0, 320.0, 320.0), false);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, path], clip: true });
+        plot_symbol(&mut d, "Holder", vec![square, Arc::new(group)], true);
+        let mut instance = plot_instance(&mut d, "Holder", Affine::IDENTITY);
+        if painted {
+            let stroke = Some(Paint::solid(Color::BLACK));
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1, 1], stroke, ..Default::default() });
+        }
+        plot_on_layer(&mut d, instance);
+        let b = super::export_art_bounds(&d, "hpgl").expect("the square is plotted");
+        assert_eq!(b.x1 > 300.0, painted, "painted: {painted}: {b:?}");
+    }
+}
+
+/// The steps between two hidden keys of a blend are plotted, so a blend of painted hidden keys is
+/// measured. One of hidden keys without paint is not.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_a_blend_whose_hidden_keys_have_paint() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Document, Node};
+
+    for painted in [true, false] {
+        let mut d = Document::new(400.0, 400.0);
+        let keys = [300.0, 360.0].map(|x| {
+            let mut key = plot_rect(&mut d, Rect::new(x, 300.0, x + 20.0, 320.0), painted);
+            Arc::make_mut(&mut key).visible = false;
+            key
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+        plot_on_layer(&mut d, blend);
+        assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), painted, "painted keys: {painted}");
+    }
+}
+
+/// A placed file whose art a plot draws nothing of stays out of the bounds, also when a group in it has a
+/// shadow. Painted art, art drawn by the file's own brush and an object with a shadow of its own count.
+#[test]
+fn a_plot_of_the_arts_bounds_leaves_out_a_placed_file_it_draws_nothing_of() {
+    use crate::tests_links::{Folder, session, write};
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+    let dir = Folder::new("hpgl-unpainted-placed");
+    for (name, measured) in [("unpainted", false), ("painted", true), ("brushed", true), ("shadowed path", true), ("shadowed group", false)] {
+        let (painted, brushed) = (name == "painted", name == "brushed");
+        let src = dir.file(&format!("{name}.vectorcraft"));
+        let mut file = Document::new(100.0, 50.0);
+        let art = plot_rect(&mut file, Rect::new(10.0, 10.0, 90.0, 40.0), painted);
+        let art = if brushed {
+            let brush = Brush { name: "Trim".into(), kind: BrushKind::Scatter(Scatter::default()) };
+            let mut clear = GradientPaint::new(Default::default());
+            clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+            let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 1.0);
+            look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            vectorcraft_brush::store(&mut file, &[brush]);
+            let mut group = Node::group(file.alloc_id(), vec![art]);
+            group.appearance = look.into();
+            group
+        } else if name.starts_with("shadowed") {
+            let mut art = Arc::unwrap_or_clone(art);
+            if name == "shadowed group" {
+                art = Node::group(file.alloc_id(), vec![Arc::new(art)]);
+            }
+            art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+            art
+        } else {
+            Arc::unwrap_or_clone(art)
+        };
+        plot_on_layer(&mut file, art);
+        write(&src, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        s.execute("file.place", &json!({"path": src, "at": [300, 300]})).unwrap();
+        let bounds = |s: &Session| super::output_art_bounds(&s.doc().unwrap().doc, "hpgl", Default::default());
+        assert_eq!(bounds(&s).is_some(), measured, "{name} alone");
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let near = Rect::new(-30.0, -30.0, -10.0, -10.0);
+        let square = plot_rect(d, near, true);
+        plot_on_layer(d, Arc::unwrap_or_clone(square));
+        let b = bounds(&s).expect("the square is plotted");
+        assert_eq!(b.x1 > near.x1 + 1.0, measured, "{name} beside a square: {b:?}");
     }
 }
 
@@ -1920,9 +2138,9 @@ fn export_options_are_checked() {
     assert_eq!(plot, "IN;PU;SP2;PU-141,141;PD-564,141,-564,564,-141,564,-141,141;PU;SP0;");
     // The check a dialog runs refuses the same options, and passes the given ones.
     let doc = s.doc().unwrap().doc.clone();
-    assert!(hpgl::check(&doc, &json!({"pens": ["#ff0000", "red"]})).unwrap_err().contains("`pens`"));
-    assert!(hpgl::check(&doc, &json!({"curveTolerance": 11})).unwrap_err().contains("`curveTolerance`"));
-    assert_eq!(hpgl::check(&doc, &p), Ok(()));
+    assert!(check(&doc, &json!({"pens": ["#ff0000", "red"]})).unwrap_err().contains("`pens`"));
+    assert!(check(&doc, &json!({"curveTolerance": 11})).unwrap_err().contains("`curveTolerance`"));
+    assert_eq!(check(&doc, &p), Ok(()));
     // It checks the artboard choice as the export does: an artboard or range past the document's,
     // a `useArtboards` that isn't true or false, and the art's bounds when no art shows.
     let mut blank = Session::new();
@@ -1936,26 +2154,26 @@ fn export_options_are_checked() {
         (true, json!({"format": "hpgl", "useArtboards": false})),
     ] {
         let (session, d) = if on_blank { (&mut blank, &blank_doc) } else { (&mut s, &doc) };
-        assert!(hpgl::check(d, &p).is_err(), "{p}");
+        assert!(check(d, &p).is_err(), "{p}");
         assert!(session.execute("document.export", &p).is_err(), "{p}");
     }
     // An artboard with no width is refused before the writer refuses it.
     let mut flat = vectorcraft_doc::Document::clone(&doc);
     flat.artboards[1].rect = craft_geom::Rect::new(200.0, 0.0, 200.0, 100.0);
-    assert_eq!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err(), hpgl::check(&flat, &json!({"useArtboards": true})).unwrap_err());
-    assert!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err().contains("the export region is empty"));
-    assert_eq!(hpgl::check(&flat, &json!({})), Ok(()));
+    assert_eq!(check(&flat, &json!({"artboard": 1})).unwrap_err(), check(&flat, &json!({"useArtboards": true})).unwrap_err());
+    assert!(check(&flat, &json!({"artboard": 1})).unwrap_err().contains("the export region is empty"));
+    assert_eq!(check(&flat, &json!({})), Ok(()));
     // A document with no artboard has nothing to plot on one, or on each.
     flat.artboards.clear();
     for p in [json!({}), json!({"useArtboards": true})] {
-        assert!(hpgl::check(&flat, &p).unwrap_err().contains("the document has no artboard"), "{p}");
+        assert!(check(&flat, &p).unwrap_err().contains("the document has no artboard"), "{p}");
     }
     // An area of the page is a raster export's option: the export refuses it, and so does the check.
     let rect = json!({"format": "hpgl", "rect": [0, 0, 10, 10]});
     assert!(s.execute("document.export", &rect).is_err());
-    assert!(hpgl::check(&doc, &rect).unwrap_err().contains("rect applies to raster formats"));
-    assert_eq!(hpgl::check(&doc, &json!({"useArtboards": true, "range": "2"})), Ok(()));
-    assert_eq!(hpgl::check(&doc, &json!({"useArtboards": false})), Ok(()));
+    assert!(check(&doc, &rect).unwrap_err().contains("rect applies to raster formats"));
+    assert_eq!(check(&doc, &json!({"useArtboards": true, "range": "2"})), Ok(()));
+    assert_eq!(check(&doc, &json!({"useArtboards": false})), Ok(()));
 }
 
 /// The pens an export without a pen table uses: one per color the plotted art draws in, in the
@@ -1964,7 +2182,7 @@ fn export_options_are_checked() {
 fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     let s = two_boards();
     let doc = &s.doc().unwrap().doc;
-    let pens = |p: Value| hpgl::automatic_pens(doc, &p).unwrap();
+    let pens = |p: Value| automatic_pens(doc, &p).unwrap();
     assert_eq!(pens(json!({})), ["#000000"], "the first artboard");
     assert_eq!(pens(json!({"artboard": 1})), ["#ff0000"]);
     assert_eq!(pens(json!({"useArtboards": true})), ["#000000", "#ff0000"], "one numbering for every file");
@@ -1972,10 +2190,10 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     // The pens given and the path order are not the export's own pens.
     assert_eq!(pens(json!({"useArtboards": true, "pens": ["#00ff00"], "sortPaths": true})), ["#000000", "#ff0000"]);
     // A refused artboard choice or option is an error, not an empty table.
-    assert!(hpgl::automatic_pens(doc, &json!({"artboard": 5})).is_err());
-    assert!(hpgl::automatic_pens(doc, &json!({"curveTolerance": 20})).unwrap_err().contains("`curveTolerance`"));
+    assert!(automatic_pens(doc, &json!({"artboard": 5})).is_err());
+    assert!(automatic_pens(doc, &json!({"curveTolerance": 20})).unwrap_err().contains("`curveTolerance`"));
     // So is an area of the page, which the export and the check refuse for HP-GL.
-    assert!(hpgl::automatic_pens(doc, &json!({"rect": [0, 0, 10, 10]})).unwrap_err().contains("rect applies to raster formats"));
+    assert!(automatic_pens(doc, &json!({"rect": [0, 0, 10, 10]})).unwrap_err().contains("rect applies to raster formats"));
 
     // Art outside every artboard is plotted only with the art's bounds.
     let mut off = Session::new();
@@ -1984,8 +2202,8 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     off.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
     off.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 30, "height": 30})).unwrap();
     let doc = &off.doc().unwrap().doc;
-    assert_eq!(hpgl::automatic_pens(doc, &json!({})), Ok(vec![]));
-    assert_eq!(hpgl::automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
+    assert_eq!(automatic_pens(doc, &json!({})), Ok(vec![]));
+    assert_eq!(automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
 }
 
 /// The pens and the check leave the template sublayers of a layer out of the layer's own fill, as
@@ -2012,11 +2230,11 @@ fn automatic_pens_leave_template_sublayers_out_of_a_layers_fill() {
         d
     };
     let red = "#ff0000".to_string();
-    assert!(hpgl::automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
-    assert_eq!(hpgl::automatic_pens(&doc(true), &json!({})), Ok(vec![]));
+    assert!(automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
+    assert_eq!(automatic_pens(&doc(true), &json!({})), Ok(vec![]));
     let whole = json!({"useArtboards": false});
-    assert!(hpgl::automatic_pens(&doc(false), &whole).unwrap().contains(&red));
-    assert!(hpgl::check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
+    assert!(automatic_pens(&doc(false), &whole).unwrap().contains(&red));
+    assert!(check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
 }
 
 /// A placed document opened with only its preview is plotted with its file's art (the plot reads
@@ -2042,11 +2260,60 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy), "opened with the preview only");
     for p in [json!({}), json!({"useArtboards": false})] {
-        assert_eq!(hpgl::automatic_pens(doc, &p), Ok(vec!["#ff0000".to_string()]), "{p}");
-        assert_eq!(hpgl::check(doc, &p), Ok(()), "{p}");
+        assert_eq!(automatic_pens(doc, &p), Ok(vec!["#ff0000".to_string()]), "{p}");
+        assert_eq!(check(doc, &p), Ok(()), "{p}");
     }
     let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
     assert!(plot.contains("SP1;") && plot.contains("PD"), "{plot}");
+}
+
+/// The check and the pens of a dialog read a placed file that the document holds only a preview of and
+/// that no command has read, found beside the document, as the export does.
+#[test]
+fn a_placed_file_that_was_never_read_gives_the_pens_of_its_art() {
+    use crate::tests_links::{Folder, open, place, save, session, write};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_engine::cmd::links::LinkBase;
+    let dir = Folder::new("hpgl-never-read");
+    let art = |color| {
+        let mut d = vectorcraft_doc::Document::new(100.0, 50.0);
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+        let path = vectorcraft_doc::Node::path(d.alloc_id(), rect, look);
+        d.insert(Some(d.layers[0].id), 0, path).unwrap();
+        vectorcraft_format::save_file(&d)
+    };
+    let (red, poster) = (dir.file("red.vectorcraft"), dir.file("poster.vectorcraft"));
+    write(&red, &art(Color::rgb8(255, 0, 0)));
+    let mut s = session();
+    let id = place(&mut s, &red);
+    save(&mut s, &poster);
+    open(&mut s, &poster);
+
+    // The object now stands for the blue file, with the preview of the red one.
+    let blue = art(Color::rgb8(0, 0, 255));
+    write(&dir.file("blue.vectorcraft"), &blue);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::PlacedDocument(p) = &mut doc.node_mut(id).unwrap().kind else { panic!("a placed document") };
+    let (hash, was) = (vectorcraft_doc::links::hash_bytes(&blue), p.link.hash.clone().unwrap());
+    let key = p.key.replace(&was, &hash);
+    assert_ne!(key, p.key);
+    p.link = vectorcraft_doc::LinkInfo { hash: Some(hash), ..vectorcraft_doc::LinkInfo::new(dir.file("gone/blue.vectorcraft")) };
+    let preview = std::mem::replace(&mut p.key, key.clone());
+    let preview = doc.images.remove(&preview).unwrap();
+    assert!(preview.is_proxy());
+    doc.images.insert(key, preview);
+
+    let st = s.doc().unwrap();
+    let art_bounds = json!({"useArtboards": false});
+    assert_eq!(automatic_pens(&st.doc, &json!({})), Ok(vec![]), "the file is not at the path of its link");
+    assert_eq!(hpgl::check(&st.doc, &art_bounds, LinkBase::of(st)), Ok(()));
+    for p in [json!({}), art_bounds] {
+        assert_eq!(hpgl::automatic_pens(&st.doc, &p, LinkBase::of(st)), Ok(vec!["#0000ff".to_string()]), "{p}");
+    }
+    let export = s.execute("document.export", &json!({"format": "hpgl", "hpglVersion": "hpgl2"})).unwrap();
+    let plot = String::from_utf8_lossy(&bytes(&export)).into_owned();
+    assert!(plot.contains("PC1,0,0,255;"), "{plot}");
 }
 
 /// A stroke with a clear gradient plots when its brush has art of its own. In a placed file, that
@@ -2088,7 +2355,7 @@ fn a_placed_file_s_stroke_plots_by_the_brush_of_its_file() {
                 let params = json!({"moveH": 10});
                 s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": params})).unwrap();
             }
-            let pens = hpgl::automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
+            let pens = automatic_pens(&s.doc().unwrap().doc, &json!({})).unwrap();
             assert_eq!(pens.len(), usize::from(plotted), "{case}, moved: {moved}: {pens:?}");
             let plot = String::from_utf8(bytes(&s.execute("document.export", &json!({"format": "hpgl"})).unwrap())).unwrap();
             assert_eq!(plot.matches("PD").count(), usize::from(plotted), "{case}, moved: {moved}: {plot}");

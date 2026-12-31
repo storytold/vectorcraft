@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
+use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared, TransformedMasks};
 use vectorcraft_render::effects;
 
 use super::paint::expands;
@@ -325,12 +325,12 @@ fn style_node(n: &mut Node, g: &GraphicStyle, shared: &mut Option<Shared<Appeara
     g.apply_transparency(n);
 }
 
-/// Give `id` style `g` ([`style_node`]) and link it.
-fn apply_style(d: &mut Document, id: NodeId, g: &GraphicStyle, shared: &mut Option<Shared<Appearance>>, chars: bool) {
+/// Give `id` style `g` ([`style_node`]) and link it. `masks` is for all the objects of the edit.
+fn apply_style(d: &mut Document, id: NodeId, g: &GraphicStyle, shared: &mut Option<Shared<Appearance>>, chars: bool, masks: &mut TransformedMasks) {
     if let Some(n) = d.node_mut(id) {
         style_node(n, g, shared, chars);
         n.extras_mut().graphic_style = Some(g.id);
-        super::object::snap_if_aligned(n);
+        super::object::snap_if_aligned_with(n, masks);
     }
 }
 
@@ -450,9 +450,9 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             d.graphic_style_id(i);
             let g = d.graphic_styles[i].clone();
-            let mut shared = None;
+            let (mut shared, mut masks) = (None, TransformedMasks::default());
             for id in &ids {
-                apply_style(d, *id, &g, &mut shared, chars);
+                apply_style(d, *id, &g, &mut shared, chars, &mut masks);
                 // A face or edge that keeps only the rows of its kind no longer has the style's look, so it is not linked.
                 if let (Some(fill), Some(n)) = (part(id), d.node_mut(*id)) {
                     super::appearance::keep_rows_of_kind(n, fill);
@@ -644,10 +644,10 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
         group_looks.get(&before.parent_of(nid)?).copied()
     };
     let g = d.graphic_styles[i].clone();
-    let mut shared = None;
+    let (mut shared, mut masks) = (None, TransformedMasks::default());
     for nid in &follow_marks {
         let was = group_look(*nid).or_else(|| d.node(*nid).and_then(placed_look)).cloned();
-        apply_style(d, *nid, &g, &mut shared, chars);
+        apply_style(d, *nid, &g, &mut shared, chars, &mut masks);
         // The object is still placed as it was.
         if let Some((was, n)) = was.zip(d.node_mut(*nid)) {
             effects::keep_reference_maps(&was, &mut n.appearance);

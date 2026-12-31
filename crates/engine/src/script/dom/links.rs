@@ -13,7 +13,7 @@ use vectorcraft_js::{Data, HostError};
 use super::matrix::Matrix;
 use super::resources::{assigned_gradient, assigned_pattern, assigned_spot};
 use super::{Doc, Host, colors, gradients, patterns, with_doc};
-use crate::cmd::gradient::unplaced;
+use crate::cmd::gradient::paint_for_each;
 use crate::cmd::paint_from;
 
 /// A `SpotColor`, a `GradientColor` or a `PatternColor`, with the name of the resource it uses.
@@ -72,8 +72,9 @@ impl Linked {
 }
 
 /// The paint a style of the active document stores for `params` ([`Linked::style_params`]). Many
-/// type objects share it, so a gradient holds no vector and no aspect ratio and fits each of them.
+/// type objects share it, so a gradient holds no vector and fits each of them, with the aspect ratio
+/// and focal point of its swatch.
 pub(super) fn style_paint(h: &Host, params: &Value) -> std::result::Result<Paint, HostError> {
     let paint = paint_from(&h.session.borrow(), params).map_err(|e| HostError::Error(e.to_string()))?;
-    Ok(paint.map_or(Paint::None, |p| unplaced(&p)))
+    Ok(paint.map_or(Paint::None, |p| paint_for_each(&p, params)))
 }

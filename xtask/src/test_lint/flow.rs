@@ -106,6 +106,21 @@ pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
+/// The expression without the `&` in front of it and the parentheses around it.
+pub(super) fn bare(m: &[u8], span: Span) -> Span {
+    let (mut from, mut to) = unborrowed(m, span);
+    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
+        (from, to) = unborrowed(m, (from + 1, to - 1));
+    }
+    (from, to)
+}
+
+/// Whether the name at `at` is the one that a `fn` declares, which [`calls_at`] also gives.
+pub(super) fn is_declared(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    head.len() < at && head.strip_suffix(b"fn").is_some_and(|before| !before.last().copied().is_some_and(is_ident))
+}
+
 /// The index in `all` of the function or named closure that has `at` in its body. A closure that
 /// no `let` binds belongs to the one around it.
 pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
@@ -356,7 +371,7 @@ pub(super) fn runs(file: &File, all: &[Callable], own: usize) -> Vec<usize> {
 }
 
 /// Whether the name at `at` is in the pattern of a `let`, which gives it to another value.
-fn binds(m: &[u8], at: usize) -> bool {
+pub(super) fn binds(m: &[u8], at: usize) -> bool {
     // The name after `let` or `let mut`; `&mut put` is a value.
     let head = m[..at].trim_ascii_end();
     let start = skip_ws(m, statement_start(m, 0, at));

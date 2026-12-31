@@ -3231,7 +3231,7 @@ digits	Malayalam	Malayalam
 	Full Width	Volledige breedte
 	Chamfer	Afkanting
 	Inverted Round	Omgekeerd rond
-	Bleed:	Afrulling:
+	Bleed:	Afloop:
 	Discard White Overprint in Output	Witte overprint negeren bij uitvoer
 	Double Quotes:	Dubbele aanhalingstekens:
 	Export and Clipboard Transparency Flattener Settings	Instellingen voor de transparantiepletter bij exporteren en klembord
@@ -3343,7 +3343,7 @@ digits	Malayalam	Malayalam
 	Format Settings…	Indelingsinstellingen…
 	Formats:	Indelingen:
 	Full Document	Volledig document
-	Include Bleed	Afrulling opnemen
+	Include Bleed	Afloop opnemen
 	No assets yet. Collect art with Object › Collect for Export, or drag it into the Asset Export panel.	Nog geen assets. Verzamel artwork via Object › Verzamelen voor exporteren, of sleep het naar het paneel Asset-export.
 	Open Location after Export	Locatie openen na exporteren
 	PDF Preset:	PDF-voorinstelling:
@@ -3417,8 +3417,8 @@ digits	Malayalam	Malayalam
 	Built-in presets don't change: New makes a copy you can edit.	Ingebouwde voorinstellingen veranderen niet: Nieuw maakt een kopie die je kunt bewerken.
 	Horizontal %	Horizontaal %
 	Include Cmy Blacks	CMY-zwart opnemen
-	Make all bleed settings the same	Alle afrullingsinstellingen gelijk maken
-	Make the bleed values differ	De afrullingswaarden laten verschillen
+	Make all bleed settings the same	Alle afloopinstellingen gelijk maken
+	Make the bleed values differ	De afloopwaarden laten verschillen
 	Miter Limit:	Hoeklimiet:
 	Radius 1	Radius 1
 	Radius 2	Radius 2
@@ -3439,6 +3439,12 @@ digits	Malayalam	Malayalam
 	Live curve fitting	Curve aanpassen tijdens het tekenen
 	The document has no colour swatches.	Het document heeft geen kleurstalen.
 	Style Name:	Stijlnaam:
+page-box	Art	Illustratie
+page-box	Bleed	Afloop
+page-box	Bounding Box	Begrenzingskader
+page-box	Crop	Uitsnede
+page-box	Media	Media
+page-box	Trim	Snijformaat
 	Crop To	Bijsnijden tot
 	e.g. 1-3, 5	bijv. 1-3, 5
 	First Page	Eerste pagina
@@ -3507,7 +3513,7 @@ digits	Malayalam	Malayalam
 	Advanced Options	Geavanceerde opties
 	Background Contents	Achtergrondinhoud
 	BLANK DOCUMENT PRESETS	LEGE DOCUMENTVOORINSTELLINGEN
-	Bleed	Afrulling
+	Bleed	Afloop
 	Change to Right-to-Left Layout	Omschakelen naar lay-out van rechts naar links
 	Columns	Kolommen
 	Columns:	Kolommen:
@@ -3633,7 +3639,7 @@ digits	Malayalam	Malayalam
 	How colors outside the press's gamut are separated.	Hoe kleuren buiten het gamut van de drukpers worden gescheiden.
 	Ignore Artboards (all the art as one page)	Tekenborden negeren (alle artwork als één pagina)
 	Image:	Afbeelding:
-	Marks and Bleed	Drukkerstekens en afrulling
+	Marks and Bleed	Drukkerstekens en afloop
 	Media	Media
 	New Print Preset	Nieuwe afdrukvoorinstelling
 	Next page	Volgende pagina
@@ -3827,7 +3833,7 @@ antiAlias	Sharp	Scherp
 	Save as Template	Opslaan als sjabloon
 	Save each artboard to a separate file	Elk tekenbord in een apart bestand opslaan
 	All printer's marks	Alle drukkerstekens
-	Bleeds	Afrullingen
+	Bleeds	Afloop
 	Bottom:	Onder:
 	Changes allowed:	Toegestane wijzigingen:
 	Color bars	Kleurcontrolestroken
@@ -3879,7 +3885,7 @@ antiAlias	Sharp	Scherp
 	Write pages longer than 200 in at full size in points	Pagina's langer dan 200 in op ware grootte in punten schrijven
 	Left:	Links:
 	Mark as trapped	Markeren als getrapt
-	Marks and Bleeds	Steker en afloop
+	Marks and Bleeds	Drukkerstekens en afloop
 	Monochrome images	Monochrome afbeeldingen
 	Monochrome	Monochroom
 	New PDF Preset	Nieuwe PDF-voorinstelling

@@ -197,7 +197,7 @@ impl<'a> Inline<'a> {
         let data = self.data.take().unwrap_or_else(|| data(self.file, &mut self.drawings));
         let seen = match data.as_deref().map_err(|why| *why).and_then(|data| Shape::read(data, at)) {
             Ok((shape, _, _)) if shape.hidden => (None, None),
-            Ok((_, Some(shows), _)) if shows.before.is_none() => (Some(Err(LeftOut::Unreadable)), shows.behind),
+            Ok((_, Some(shows), _)) if shows.before.is_none() && !shows.linked => (Some(Err(LeftOut::Unreadable)), shows.behind),
             Ok((_, Some(shows), file)) => (self.show(shows, file, None), shows.behind),
             Ok((_, None, _)) => {
                 self.shapes = true;
@@ -303,11 +303,12 @@ impl Image<'_> {
     /// The image of a shape whose files are in a BLIP store. 0 is no file's number, and an image that
     /// names a file outside the document isn't in the store.
     fn with_store(self) -> Self {
-        let blip = match self.blip {
-            None | Some(Blip::Store(0)) => self.linked.then_some(Blip::Store(0)),
-            blip => blip,
-        };
-        Self { blip, ..self }
+        Self { blip: self.blip.filter(|blip| self.linked || !matches!(blip, Blip::Store(0))), ..self }
+    }
+
+    /// The image of a shape, also when it names a file outside the document without a `pib` or `fillBlip`.
+    fn with_link(self) -> Self {
+        Self { blip: self.blip.or(self.linked.then_some(Blip::Store(0))), ..self }
     }
 }
 
@@ -408,6 +409,7 @@ impl<'d> Shape<'d> {
         let mut left = MAX_RECORDS;
         let mut shape = Self::of(container.body, &mut left, false).ok_or(broken)?;
         shape.image.linked |= linked;
+        shape = shape.with_links();
         let shows = shape.shows(shape.sides(Space::DRAWING), size_of_picture(picf));
         let files = std::iter::from_fn(|| record(&mut rest).filter(|r| r.kind == FBSE || BLIPS.contains(&r.kind)));
         let file = shows.and_then(|shows| files.take(MAX_RECORDS).nth(shows.before?));
@@ -480,7 +482,15 @@ impl<'d> Shape<'d> {
 
     /// The shape of a drawing whose files are in a BLIP store.
     pub(super) fn with_store(self) -> Self {
-        Self { image: self.image.with_store(), fill: Fill { image: self.fill.image.with_store(), ..self.fill }, ..self }
+        Self { image: self.image.with_store(), fill: Fill { image: self.fill.image.with_store(), ..self.fill }, ..self }.with_links()
+    }
+
+    /// The shape with its images that only name a file outside the document. Its own picture without a `pib`
+    /// is one only when no picture fills the shape, since it would cover that one.
+    fn with_links(self) -> Self {
+        let fill = Fill { image: self.fill.image.with_link(), ..self.fill };
+        let image = if fill.placed(true).is_some() { self.image } else { self.image.with_link() };
+        Self { image, fill, ..self }
     }
 
     /// The space of its sides, when it is in `space`.

@@ -110,6 +110,7 @@ mod script_dom_paths;
 mod script_dom_prefs;
 mod script_dom_resources;
 mod script_dom_tracing;
+mod script_engine_names;
 mod script_engines;
 mod script_folder;
 mod script_include;

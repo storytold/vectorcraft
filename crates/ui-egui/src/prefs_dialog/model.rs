@@ -21,7 +21,7 @@ use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PREF_GROUPS, PrefKind, PrefSpec, spec};
 use vectorcraft_engine::units::{Measure, named_type_unit};
 
-use super::{APP_TITLE_BAR_SHOWN, FOLDER_ROWS, PrefsWindow, UI_FIELDS, controls, descriptions, moved, placement, script_access};
+use super::{FOLDER_ROWS, PrefsWindow, TITLE_BAR_CHOICE, UI_FIELDS, controls, descriptions, moved, placement, script_access};
 use crate::VectorcraftApp;
 use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
@@ -318,7 +318,8 @@ pub(super) fn keywords_in(lang: Lang, key: &str, english: &str) -> &'static str 
         _ => ("", ""),
     };
     let words = [english, key, title, english_title, placement::synonyms(key)];
-    intern(words.iter().filter(|w| !w.is_empty()).copied().collect::<Vec<_>>().join(" "))
+    let set = set_labels(key).flat_map(|label| [label, crate::i18n::tr(lang, label)]);
+    intern(words.into_iter().chain(set).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
 /// Whether the window shows the row `key` on this platform and with `app`'s host services.
@@ -330,17 +331,19 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
             "editOriginal" => app.services.check_application.is_some() && app.services.open_in_application.is_some(),
             // Only where a hosting page can hand files over (the web).
             "hostSaveInPlace" => app.services.page_inbox.is_some(),
+            // Title Bar sets both.
+            "systemTitleBar" | "appTitleBar" => !TITLE_BAR_CHOICE,
             _ => true,
         }
 }
 
-/// Whether the preference `key` has an effect in the app on this platform.
+/// Whether the preference or window row `key` has an effect in the app on this platform.
 pub(super) fn on_this_platform(key: &str) -> bool {
     match key {
         key if UNREAD.contains(&key) => false,
         // macOS always has the system's title bar, the web has none.
         "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
-        "appTitleBar" => APP_TITLE_BAR_SHOWN,
+        controls::TITLE_BAR_KEY | "appTitleBar" => TITLE_BAR_CHOICE,
         "linuxDisplayServer" => cfg!(target_os = "linux"),
         "explorerAppIcon" => cfg!(windows),
         // The macOS menu bar is the system's, and Alt (Option) does not reach it.
@@ -382,8 +385,22 @@ pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> 
     english.iter().map(|label| (*label, crate::i18n::tr(lang, label))).collect()
 }
 
-/// The English label of the row `key` that is a preference, a UI-only field or an options dialog's button.
-pub(super) fn label_of(key: &str) -> Option<&'static str> {
+/// The English labels of the preferences that the window row `key` sets in place of rows of their own.
+fn set_labels(key: &str) -> impl Iterator<Item = &'static str> {
+    let set: &[&str] = if key == controls::TITLE_BAR_KEY { &["systemTitleBar", "appTitleBar"] } else { &[] };
+    set.iter().filter_map(|key| spec(key)).map(|sp| sp.label)
+}
+
+/// The English names that find the row `key`: its label ([`label_of`]), then those of the preferences it sets.
+pub(super) fn labels_of(key: &str) -> impl Iterator<Item = &'static str> {
+    label_of(key).into_iter().chain(set_labels(key))
+}
+
+/// The English label of the row `key` that is a preference, a UI-only field, an options dialog's button or Title Bar.
+fn label_of(key: &str) -> Option<&'static str> {
+    if key == controls::TITLE_BAR_KEY {
+        return Some(controls::TITLE_BAR_LABEL);
+    }
     spec(key)
         .map(|sp| sp.label)
         .or_else(|| UI_FIELDS.iter().find(|field| field.0 == key).map(|field| field.2))
@@ -407,6 +424,19 @@ impl Live<'_> {
     /// as `8.0` is a count, as the engine reads it.
     fn threads_automatic(&self) -> bool {
         self.num_of("renderThreads").is_none_or(|n| n < 0.0)
+    }
+
+    /// Title Bar as the draft's `systemTitleBar` and `appTitleBar` set it.
+    fn title_bar_choice(&self) -> RowKind<'static> {
+        let value = controls::title_bar(self.bool_of("systemTitleBar"), self.bool_of("appTitleBar"));
+        RowKind::choice(value, controls::TITLE_BARS.iter().map(|o| Entry::new(o.0, tl!(o.1))).collect())
+    }
+
+    /// Sets both preferences under Title Bar to what the choice `id` means.
+    fn set_title_bar(&mut self, id: &str) {
+        let Some((system, app)) = controls::title_bar_prefs(id) else { return };
+        let _ = self.w.put("systemTitleBar", &json!(system));
+        let _ = self.w.put("appTitleBar", &json!(app));
     }
 
     /// Whether the panels are drawn dark at the window's Brightness.
@@ -438,10 +468,8 @@ impl Live<'_> {
             // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
             "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
             controls::AUTO_THREADS_KEY => !cfg!(target_arch = "wasm32"),
-            // VECTORCRAFT_TITLEBAR chooses the frame while it is set.
-            "systemTitleBar" => !self.app.titlebar_from_env,
-            // System Title Bar and VECTORCRAFT_TITLEBAR take precedence over it.
-            "appTitleBar" => !self.app.titlebar_from_env && !self.bool_of("systemTitleBar"),
+            // The environment variable chooses the frame while it is set.
+            controls::TITLE_BAR_KEY | "systemTitleBar" => self.app.titlebar_from_env.is_none(),
             // The Classic colour scheme has its own accent.
             "uiAccent" => crate::theme::Scheme::parse(self.text_of("uiColorScheme")).unwrap_or_default() == crate::theme::Scheme::Modern,
             "editOriginal" => !self.bool_of("editOriginalSystemDefaults"),
@@ -463,39 +491,24 @@ impl Live<'_> {
 
     /// The notes drawn under the row `key`, in order.
     fn notes(&self, key: &str) -> Vec<String> {
-        let from_env = self.app.titlebar_from_env;
+        if matches!(key, controls::TITLE_BAR_KEY | "systemTitleBar")
+            && let Some(variable) = self.app.titlebar_from_env
+        {
+            // The sentence with the name of the variable that is set, in every translation.
+            let note = tl!("The VECTORCRAFT_TITLEBAR environment variable chooses the title bar while it is set.");
+            return vec![note.replace("VECTORCRAFT_TITLEBAR", variable)];
+        }
         match key {
-            "systemTitleBar" => {
-                let mut notes = Vec::new();
-                // The window's decorations are chosen once, when the app starts. On Linux and the BSDs the note is
-                // under the next row, which also applies at the next start.
-                if !APP_TITLE_BAR_SHOWN {
-                    notes.push(applies_at_start());
-                }
-                // Where the desktop draws the frame, its title bar stays with this option on or off until
-                // VectorCraft Title Bar on Every Desktop is turned on.
-                if APP_TITLE_BAR_SHOWN && self.app.desktop_keeps_frame && !from_env && !self.bool_of("appTitleBar") {
-                    notes.push(
-                        tl!(
-                            "This desktop draws the window's title bar with this option on or off while VectorCraft Title Bar on Every Desktop is off."
-                        )
-                        .to_string(),
-                    );
-                }
-                notes
-            }
-            "appTitleBar" => {
-                let mut notes = Vec::new();
-                if self.bool_of("systemTitleBar") && !from_env {
-                    notes.push(tl!("System Title Bar takes precedence over this option while it is on.").to_string());
-                }
-                notes.push(if from_env {
-                    tl!("The VECTORCRAFT_TITLEBAR environment variable chooses the title bar while it is set.").to_string()
+            controls::TITLE_BAR_KEY => {
+                let automatic = if self.app.desktop_keeps_frame {
+                    tl!("On this desktop, Automatic uses the desktop's title bar.")
                 } else {
-                    applies_at_start()
-                });
-                notes
+                    tl!("On this desktop, Automatic uses VectorCraft's title bar.")
+                };
+                vec![automatic.to_string(), applies_at_start()]
             }
+            // The window's decorations are chosen once, when the app starts.
+            "systemTitleBar" => vec![applies_at_start()],
             "gpuPreference" | "lowLatencyDrawing" => vec![applies_at_start()],
             "linuxDisplayServer" => vec![
                 applies_at_start(),
@@ -635,6 +648,7 @@ impl Live<'_> {
             "editOriginal" => ("", "Edit Original with PhotoCraft", RowKind::Custom),
             TRANSPARENCY_GRID_PREVIEW => ("", "Transparency Grid Preview", RowKind::Custom),
             controls::AUTO_THREADS_KEY => (tl!("Automatic Render Threads"), controls::AUTO_THREADS_LABEL, RowKind::Bool(self.threads_automatic())),
+            controls::TITLE_BAR_KEY => (tl!("Title Bar"), controls::TITLE_BAR_LABEL, self.title_bar_choice()),
             _ => return None,
         };
         Some(self.row(key, label, english, kind))
@@ -910,6 +924,12 @@ impl PreferencesModel for Live<'_> {
                 } else {
                     let _ = self.w.put("renderThreads", &json!(controls::AUTO_THREADS));
                 }
+            }
+            return;
+        }
+        if key == controls::TITLE_BAR_KEY {
+            if let PrefValue::Choice(id) = value {
+                self.set_title_bar(&id);
             }
             return;
         }

@@ -1114,7 +1114,7 @@ fn elements_with_brushed_strokes_knock_out_a_clipping_path_fill_when_they_paint_
 
 /// The two pieces of a mesh-warped image of `pixels`, one point a pixel. The triangles clip the pieces,
 /// or mask them when `masked`.
-fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
+pub(super) fn warped_pieces(d: &mut Document, pixels: &image::RgbaImage, masked: bool) -> Vec<Node> {
     use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
 
     let (width, height) = pixels.dimensions();
@@ -1961,17 +1961,17 @@ fn a_masked_opaque_element_keeps_the_art_below_along_its_edge() {
 
 /// Under an element that blends with or overprints what is below it, the masks hide all that its
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
-/// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
-/// in opacity-mask art or of what is clear or has no paint, or overprinting inside an element below
-/// full opacity, which is written as an isolated group, or of a white under Discard White Overprint.
+/// opacity mask. Blending and overprinting that an isolated group keeps to itself do not count, nor does
+/// blending in opacity-mask art or of what is clear or has no paint, or overprinting of a white under
+/// Discard White Overprint. An element below full opacity does not isolate its overprinting.
 #[test]
 fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
-    let hidden = ["blend", "member", "fill", "overprint", "brushed mask", "white overprint in a stained symbol"];
+    let hidden = ["blend", "member", "fill", "overprint", "translucent overprint", "brushed mask", "white overprint in a stained symbol"];
     let shown = [
         "plain",
         "isolated",
         "mask art",
-        "translucent overprint",
+        "isolated overprint",
         "fill without a paint",
         "clear fill",
         "clear member",
@@ -2008,7 +2008,10 @@ fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
                 (over.opacity, std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]).opacity) = (1.0, 1.0);
                 fill(&mut over, &|f| (f.overprint, f.opacity) = (true, 0.5));
             }
-            "translucent overprint" => fill(&mut over, &|f| f.overprint = true),
+            "translucent overprint" | "isolated overprint" => {
+                over.isolate = case == "isolated overprint";
+                fill(&mut over, &|f| f.overprint = true);
+            }
             "white overprint"
             | "white overprint in a symbol"
             | "white overprint in a stained symbol"

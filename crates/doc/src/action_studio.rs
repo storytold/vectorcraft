@@ -35,6 +35,39 @@ impl Lock {
     }
 }
 
+/// The ids of the objects a recorded command, or a step of a recorded `command.batch`, made, in the
+/// order it made them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MadeArt {
+    /// The place of the step in the batch, counting from 0. `None` when the whole command made them.
+    pub step: Option<usize>,
+    /// Those in art that was there before the command.
+    pub roots: Vec<u64>,
+    /// Those inside other objects the command made.
+    pub inner: Vec<u64>,
+    /// The list's next id when an Undo took the objects back. An entry recorded since that has one of
+    /// their ids names another object.
+    pub undone_at: Option<u64>,
+}
+
+impl MadeArt {
+    /// Whether an object has an id from `next_id` on.
+    fn reaches(&self, next_id: u64) -> bool {
+        self.roots.iter().chain(&self.inner).any(|&id| id >= next_id)
+    }
+
+    /// Whether these objects are in the document and one has an id from `next_id` on.
+    fn is_taken_back_to(&self, next_id: u64) -> bool {
+        self.undone_at.is_none() && self.reaches(next_id)
+    }
+
+    /// Whether the ids of these objects, which the entry `maker` made, name them in the entry `entry`:
+    /// it was recorded after them and before an Undo took them back.
+    pub fn is_named_in(&self, maker: u64, entry: u64) -> bool {
+        maker <= entry && self.undone_at.is_none_or(|at| entry < at)
+    }
+}
+
 /// One recorded command in the list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,6 +81,9 @@ pub struct LiveEntry {
     /// The entry of the preceding hand-drawn stroke that this command ran on, by selection or by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_on_stroke: Option<u64>,
+    /// What the command or its steps made, when type is among it: a later step can name that type.
+    #[serde(skip)]
+    pub made: Vec<MadeArt>,
     #[serde(default)]
     pub lock: Lock,
     /// Pause recording commands of this entry's type while ticked.
@@ -348,23 +384,24 @@ impl ActionStudio {
     /// Record a command and return take-back info for the journal entry that recorded it,
     /// or `None` when nothing was recorded (paused, type-paused, limit 0, or id overflow).
     pub fn record_tracked(&mut self, name: String, command: String, params: serde_json::Value) -> Option<RecordedEntry> {
-        self.record_tracked_on_stroke(name, command, params, None)
+        self.record_tracked_with_art(name, command, params, None, Vec::new())
     }
 
-    /// Record a command with the id of the stroke it ran on, if any.
-    pub fn record_tracked_on_stroke(
+    /// Record a command with the id of the stroke it ran on, if any, and the art it made.
+    pub fn record_tracked_with_art(
         &mut self,
         name: String,
         command: String,
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
+        made: Vec<MadeArt>,
     ) -> Option<RecordedEntry> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
             return None;
         }
         let id = self.alloc_id()?;
         self.revision = new_revision();
-        let entry = LiveEntry { id, name, command, params, ran_on_stroke, lock: Lock::None, pause_type: false, hotkey: None };
+        let entry = LiveEntry { id, name, command, params, ran_on_stroke, made, lock: Lock::None, pause_type: false, hotkey: None };
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
         self.set_size(id, size);
@@ -381,6 +418,49 @@ impl ActionStudio {
         // The new entry itself can go again when everything older is locked.
         let entry = self.find_entry(id).is_some().then_some(id);
         Some(RecordedEntry { id: entry, evicted })
+    }
+
+    /// The entries in list order, with those in groups.
+    fn entries(&self) -> impl Iterator<Item = &LiveEntry> {
+        self.nodes.iter().flat_map(|node| match node {
+            LiveNode::Entry(e) => std::slice::from_ref(e),
+            LiveNode::Group(g) => g.children.as_slice(),
+        })
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut LiveEntry> {
+        self.nodes.iter_mut().flat_map(|node| match node {
+            LiveNode::Entry(e) => std::slice::from_mut(e),
+            LiveNode::Group(g) => g.children.as_mut_slice(),
+        })
+    }
+
+    /// Note that the document took back the objects with an id from `next_id` on, and that other
+    /// objects can get those ids. The entries recorded until now go on naming the objects taken back.
+    /// Returns the entries that made them, for [`Self::note_redone`].
+    pub fn note_undone(this: &mut std::sync::Arc<Self>, next_id: u64) -> Vec<u64> {
+        let made_them = |e: &&LiveEntry| e.made.iter().any(|made| made.is_taken_back_to(next_id));
+        let makers: Vec<u64> = this.entries().filter(made_them).map(|e| e.id).collect();
+        if !makers.is_empty() {
+            let live = std::sync::Arc::make_mut(this);
+            let at = live.next_id;
+            for made in live.entries_mut().flat_map(|e| &mut e.made).filter(|made| made.is_taken_back_to(next_id)) {
+                made.undone_at = Some(at);
+            }
+        }
+        makers
+    }
+
+    /// Note that a Redo brought back the objects that the entries `makers` made ([`Self::note_undone`]),
+    /// `next_id` being the document's next id after it.
+    pub fn note_redone(this: &mut std::sync::Arc<Self>, makers: &[u64], next_id: u64) {
+        if makers.is_empty() {
+            return;
+        }
+        let live = std::sync::Arc::make_mut(this);
+        for made in live.entries_mut().filter(|e| makers.contains(&e.id)).flat_map(|e| &mut e.made).filter(|made| !made.reaches(next_id)) {
+            made.undone_at = None;
+        }
     }
 
     /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
@@ -621,9 +701,9 @@ impl ActionStudio {
                 self.drop_size(group.id);
                 GroupOutcome::Emptied { group }
             }
-            // A fully locked last child stays put: promoting it to the top level
+            // A fully locked group or last child stays put: promoting the child to the top level
             // would move a locked entry, so the group keeps it.
-            1 if !group.children[0].lock.survives_clear() => {
+            1 if !group.lock.survives_clear() && !group.children[0].lock.survives_clear() => {
                 self.drop_size(group.id);
                 let only = group.children.remove(0);
                 let last = only.id;
@@ -760,17 +840,10 @@ impl ActionStudio {
     }
 
     /// Replace an entry's recorded params (what playing it replays). Groups hold no
-    /// params, and a locked entry stays as it is, as does one in a locked group.
+    /// params, and a locked entry stays as it is.
     pub fn set_params(&mut self, id: u64, params: serde_json::Value) -> bool {
         self.revision = new_revision();
         if self.find_entry(id).is_none() {
-            return false;
-        }
-        let parent_locked = self.nodes.iter().any(|node| match node {
-            LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => g.lock.survives_clear(),
-            _ => false,
-        });
-        if parent_locked {
             return false;
         }
         match self.find_entry_mut(id) {
@@ -883,7 +956,7 @@ impl ActionStudio {
     }
 
     /// Delete an entry or a group. A locked item stays, and so does a group that
-    /// holds a locked entry.
+    /// holds a locked entry. An entry of a locked group goes once it is unlocked itself.
     pub fn delete(&mut self, id: u64) -> bool {
         self.revision = new_revision();
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
@@ -911,8 +984,7 @@ impl ActionStudio {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        // A fully locked entry stays, and so does an entry in a fully locked group.
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -949,7 +1021,7 @@ impl ActionStudio {
     }
 
     /// Take a node or an entry out of the list, returning it. Locked items stay put,
-    /// and so does a group holding a locked entry or an entry in a locked group.
+    /// and so does a group holding a locked entry.
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             let protected = match &self.nodes[index] {
@@ -962,7 +1034,7 @@ impl ActionStudio {
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -978,10 +1050,15 @@ impl ActionStudio {
         Some(LiveNode::Entry(entry))
     }
 
+    /// The place of the group that goes away when entry `id` is taken out.
+    fn position_of_group_with_only(&self, id: u64) -> Option<usize> {
+        self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if matches!(g.children.as_slice(), [only] if only.id == id)))
+    }
+
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
-    /// two children left disbands. Locked items do not move, and nothing moves into a
-    /// locked group; a refused move leaves the list unchanged.
+    /// two children left disbands, unless it is locked. Locked items do not move, and nothing
+    /// moves into a locked group from outside; a refused move leaves the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
         self.revision = new_revision();
         if parent == Some(id) {
@@ -992,7 +1069,7 @@ impl ActionStudio {
             && let Some(group) = self.find_group(group_id)
             && let Some(child) = group.children.iter().position(|e| e.id == id)
         {
-            if group.lock.survives_clear() || self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
+            if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
                 return false;
             }
             let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
@@ -1016,9 +1093,12 @@ impl ActionStudio {
         {
             return false;
         }
+        let emptied = self.position_of_group_with_only(id);
         let Some(node) = self.take(id) else { return false };
         match parent {
             None => {
+                // The emptied group is gone, so every place after it is one lower.
+                let index = if emptied.is_some_and(|at| at < index) { index - 1 } else { index };
                 let at = index.min(self.nodes.len());
                 self.nodes.insert(at, node);
             }
@@ -1125,7 +1205,9 @@ fn group_header_bytes(g: &LiveGroup) -> usize {
 }
 
 fn entry_bytes(e: &LiveEntry) -> usize {
-    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params)
+    let ids = |made: &MadeArt| (made.roots.capacity() + made.inner.capacity()) * std::mem::size_of::<u64>();
+    let made = e.made.capacity() * std::mem::size_of::<MadeArt>() + e.made.iter().map(ids).sum::<usize>();
+    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params) + made
 }
 
 fn json_heap_bytes(v: &serde_json::Value) -> usize {
@@ -1150,6 +1232,44 @@ mod tests {
             live.record((*command).into(), (*command).into(), serde_json::json!({}));
         }
         live
+    }
+
+    #[test]
+    fn undone_art_stays_named_in_the_entries_recorded_before() {
+        let mut live = recorded(&[]);
+        for (command, roots, inner) in [("a", vec![4], vec![]), ("b", vec![5], vec![6]), ("c", vec![7], vec![])] {
+            let made = vec![MadeArt { roots, inner, ..MadeArt::default() }];
+            live.record_tracked_with_art(command.into(), command.into(), serde_json::json!({}), None, made).unwrap();
+        }
+        let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
+        live.group_onto(ids[2], ids[1]).unwrap();
+        let mut live = std::sync::Arc::new(live);
+        let named =
+            |live: &ActionStudio, entry: u64| ids.iter().map(|&id| live.find_entry(id).unwrap().made[0].is_named_in(id, entry)).collect::<Vec<_>>();
+
+        // A later Undo, which takes nothing more back, leaves the place of the first one.
+        assert_eq!(ActionStudio::note_undone(&mut live, 6), ids[1..]);
+        let later = std::sync::Arc::make_mut(&mut live).record("d".into(), "d".into(), serde_json::json!({})).unwrap();
+        assert!(ActionStudio::note_undone(&mut live, 6).is_empty());
+        assert_eq!((named(&live, ids[2]), named(&live, later)), (vec![true; 3], vec![true, false, false]));
+        // An entry does not name art that a later one made.
+        assert_eq!(named(&live, ids[0]), [true, false, false]);
+
+        // The Redo of a step brings back only the art with ids below the next one.
+        ActionStudio::note_redone(&mut live, &ids[1..], 7);
+        assert_eq!(named(&live, later), [true, true, false]);
+        ActionStudio::note_redone(&mut live, &ids[1..], 8);
+        assert_eq!(named(&live, later), [true; 3]);
+        assert_eq!(live.bytes(), live.estimated_bytes());
+    }
+
+    /// The commands of the list, those of a group in brackets.
+    fn outline(live: &ActionStudio) -> String {
+        let node = |node: &LiveNode| match node {
+            LiveNode::Entry(e) => e.command.clone(),
+            LiveNode::Group(g) => format!("({})", g.children.iter().map(|e| e.command.as_str()).collect::<String>()),
+        };
+        live.nodes.iter().map(node).collect()
     }
 
     fn commands(live: &ActionStudio) -> Vec<String> {
@@ -1383,6 +1503,63 @@ mod tests {
         assert_eq!(commands(&live), ["a", "b", "d"], "the limit takes c, not the locked group's children");
         assert!(!live.delete(a), "a child of a locked group cannot be deleted");
         assert!(!live.move_to(a, None, 2), "a child of a locked group cannot be moved out");
+    }
+
+    /// #16541: in a locked group, the entry the user unlocks is free, and only that one.
+    #[test]
+    fn an_entry_unlocked_in_a_locked_group_can_be_deleted_moved_and_edited() {
+        type Change = fn(&mut ActionStudio, u64, u64) -> bool;
+        // Each change, and the list it leaves: its commands, those in the group in brackets.
+        let changes: [(&str, Change, &str); 4] = [
+            ("delete", |live, id, _| live.delete(id), "(b)"),
+            ("move out", |live, id, _| live.move_to(id, None, 0), "a(b)"),
+            ("reorder", |live, id, group| live.move_to(id, Some(group), 1), "(ba)"),
+            ("edit", |live, id, _| live.set_params(id, serde_json::json!({ "x": 1 })), "(ab)"),
+        ];
+        for unlocked in [Lock::None, Lock::History] {
+            for (name, change, left) in changes {
+                let mut live = recorded(&["a", "b"]);
+                let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+                let group = live.group_onto(b, a).expect("grouped");
+                live.set_lock(group, Lock::Full);
+                live.set_lock(a, unlocked);
+                assert!(!change(&mut live, b, group), "{name}, {unlocked:?}: the other entry stays locked");
+                assert!(!live.delete(group), "{name}, {unlocked:?}: the group stays locked");
+                assert!(change(&mut live, a, group), "{name}, {unlocked:?}: the unlocked entry is free");
+                assert_eq!(outline(&live), left, "{name}, {unlocked:?}");
+                let edited = live.find_entry(a).is_some_and(|e| e.params["x"] == 1);
+                assert_eq!(edited, name == "edit", "{name}, {unlocked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_group_keeps_its_last_unlocked_entry() {
+        let mut live = recorded(&["a", "b"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        live.set_lock(group, Lock::Full);
+        live.set_locks(&[a, b], Lock::None).expect("unlocked");
+        assert!(live.delete(a));
+        assert_eq!(live.find_group(group).map(|g| (g.lock, g.children.len())), Some((Lock::Full, 1)));
+        assert!(live.delete(b), "the last one can go too");
+        assert!(live.nodes.is_empty(), "with nothing left in it, the group goes");
+    }
+
+    #[test]
+    fn the_last_entry_of_a_locked_group_lands_where_it_was_moved() {
+        // The list is z(a)bc: places 0 and 1 are before the group, 2 to 4 after it.
+        for (index, left) in [(0, "azbc"), (1, "zabc"), (2, "zabc"), (3, "zbac"), (4, "zbca"), (usize::MAX, "zbca")] {
+            let mut live = recorded(&["z", "a", "b", "c", "x"]);
+            let (a, x) = (live.nodes[1].id(), live.nodes[4].id());
+            let group = live.group_onto(x, a).expect("grouped");
+            live.set_lock(group, Lock::Full);
+            live.set_locks(&[a, x], Lock::None).expect("unlocked");
+            assert!(live.delete(x));
+            assert_eq!(outline(&live), "z(a)bc");
+            assert!(live.move_to(a, None, index));
+            assert_eq!(outline(&live), left, "moved to {index}");
+        }
     }
 
     #[test]

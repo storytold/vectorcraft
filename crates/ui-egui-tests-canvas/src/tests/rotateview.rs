@@ -117,9 +117,11 @@ fn control_rotate_view_keeps_press_coordinates_and_shift_snapping_across_request
     for _ in 0..2 {
         send(&mut app, &ctx, "ui.pointer", json!({"mods": {"shift": true}, "events": [{"kind": "drag", "x": x, "y": y}]}));
         assert_eq!(app.view().unwrap().rotation, 45.0, "the same document point does not turn again as the view changes");
+        // A `leave`, which needs no position, keeps the press.
+        send(&mut app, &ctx, "ui.pointer", json!({"events": [{"kind": "leave"}]}));
     }
-    // Null `mods` keep the default, as an omitted value does.
-    send(&mut app, &ctx, "ui.pointer", json!({"mods": null, "events": [{"kind": "up", "x": x, "y": y, "mods": null}]}));
+    // Null `mods` and `space` keep the default, as an omitted value does.
+    send(&mut app, &ctx, "ui.pointer", json!({"mods": null, "events": [{"kind": "up", "x": x, "y": y, "mods": null, "space": null}]}));
     assert_eq!(app.view().unwrap().rotation, 45.0);
 }
 

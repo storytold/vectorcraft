@@ -107,7 +107,8 @@ impl BrushLibrary {
     }
 
     /// Document `src`'s brushes `names` (empty: all of them, in panel order) as a library named
-    /// `name`: the brushes and every resource their art uses.
+    /// `name`: the brushes and every resource their art uses. An error when the library would copy the
+    /// opacity masks shared in the art of those resources into too many objects.
     pub fn from_document(src: &Document, names: &[String], name: String) -> std::result::Result<Self, String> {
         let all = brush::library(src);
         // Names looked up in sets: scanning the lists for each brush made a library of N brushes
@@ -119,6 +120,7 @@ impl BrushLibrary {
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
         let picked = all.iter().filter(|b| names.is_empty() || wanted.contains(b.name.as_str()));
         let clip = Clipboard::gather(src, picked.map(|b| stroke(&b.name)).collect());
+        clip.check_document_masks().map_err(|e| e.to_string())?;
         let mut doc = clip.to_document();
         for l in &mut doc.layers {
             if let Some(ch) = Arc::make_mut(l).children_mut() {

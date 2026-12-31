@@ -196,13 +196,35 @@ fn a_render_threads_change_restarts_the_renderer_at_the_next_push() {
 }
 
 #[test]
-fn dialog_ok_with_invalid_value_keeps_dialog_and_prefs() {
+fn values_a_preference_does_not_take_are_refused_and_keep_the_draft() {
     let mut a = app();
     open(&mut a, None);
-    set_field(&mut a, "anchorSize", json!(42)).unwrap();
-    assert!(confirm(&mut a).is_err());
+    for (key, bad) in [
+        ("anchorSize", json!(42)),
+        ("anchorSize", json!("big")),
+        ("transparencyGridSize", json!("huge")),
+        ("unitsGeneral", json!("cubits")),
+        ("unitsGeneral", json!(3)),
+    ] {
+        let before = field(&a, key);
+        let refused = set_field(&mut a, key, bad.clone());
+        assert!(refused.is_err_and(|reason| reason.contains(key)), "{key} {bad}");
+        assert_eq!(field(&a, key), before, "{key} {bad}");
+    }
     assert!(is_open(&a));
+    confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs, Prefs::default());
+}
+
+/// A menu's choice can be set by its label, in any case, and the draft holds its id.
+#[test]
+fn a_menu_preference_takes_a_choice_by_its_label() {
+    let mut a = app();
+    open(&mut a, None);
+    set_field(&mut a, "transparencyGridSize", json!("Large")).unwrap();
+    assert_eq!(field(&a, "transparencyGridSize"), json!("large"));
+    set_field(&mut a, "unitsGeneral", json!("feet & inches")).unwrap();
+    assert_eq!(field(&a, "unitsGeneral"), json!("feetInches"));
 }
 
 #[test]
@@ -478,7 +500,7 @@ fn a_saved_preset_that_cannot_be_read_leaves_the_other_presets() {
 #[test]
 fn the_documented_title_bar_state_is_not_a_preferences_field() {
     let mut a = app();
-    a.titlebar_from_env = true;
+    a.titlebar_from_env = Some("VECTORCRAFT_TITLEBAR");
     a.desktop_keeps_frame = true;
     open(&mut a, Some("User Interface"));
     let listed = fields(&a).expect("Preferences is open");

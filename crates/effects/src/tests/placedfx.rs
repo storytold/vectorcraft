@@ -40,6 +40,7 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
     };
     let cases = [
         ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
+        ("distort.transform", json!({"moveH": 50, "rotate": 30, "copies": 2}), Affine::scale_non_uniform(0.6, 1.8)),
         ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
         ("distort.tweak", json!({"h": 27, "v": 14, "relative": true, "seed": 12}), Affine::scale_non_uniform(-1.0, 1.0)),
         ("distort.freeDistort", json!({"corners": [[0, 0], [1, -0.6], [1, 1], [0, 1]], "version": 1}), Affine::scale_non_uniform(-1.0, 1.0)),
@@ -64,6 +65,30 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
     let mut path = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
     path.appearance.effects.push(transform(json!({"rotate": 90})));
     assert!(crate::placed::materialize_path_effects(&path, &doc, Affine::scale_non_uniform(2.0, 1.0)).is_none());
+}
+
+/// Hidden effects stay on the objects that placed art becomes, also where the visible one becomes art, and
+/// follow the stretch as visible ones do.
+#[test]
+fn placed_objects_keep_and_scale_their_hidden_effects() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let hidden = |id: &str, params| Effect { visible: false, ..fx(id, params) };
+    let mut turned = Node::path(NodeId(31), triangle(30.0), Appearance::default_art());
+    turned.appearance.effects.extend([transform(json!({"rotate": 45})), hidden("path.offsetPath", json!({"offset": 4}))]);
+    let mut moved = Node::path(NodeId(32), triangle(30.0), Appearance::default_art());
+    moved.appearance.effects.push(hidden("distort.transform", json!({"moveH": 10})));
+    let mut art = Node::group(NodeId(30), vec![Arc::new(turned), Arc::new(moved)]);
+    let xf = Affine::scale_non_uniform(4.0, 1.0);
+    let evaluated = crate::place_as_objects(&mut art, &Document::new(120.0, 100.0), xf, None, |n, scale| {
+        place_art(n, xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+    });
+    assert!(evaluated, "the turned triangle is the art of its effect");
+    let effects = art.children().unwrap().iter().map(|c| c.appearance.effects.iter().map(|e| (e.id.as_str(), e.visible)).collect::<Vec<_>>());
+    assert_eq!(effects.collect::<Vec<_>>(), [[("path.offsetPath", false)], [("distort.transform", false)]]);
+    let param = |child: usize, key: &str| art.children().unwrap()[child].appearance.effects[0].params[key].as_f64().unwrap();
+    assert!((param(0, "offset") - 8.0).abs() < 1e-6, "the mean of the two scales is 2");
+    assert!((param(1, "moveH") - 40.0).abs() < 1e-6, "the move follows the horizontal scale");
 }
 
 /// Under reflections and quarter turns a Transform effect does to the placed art what it does to
@@ -535,6 +560,14 @@ fn a_long_move_takes_the_scale_of_the_placement() {
     assert_eq!((back["moveH"].as_f64(), back.get("moveMap")), (Some(6.0e6), None));
 }
 
+/// `n`, an object of a placed file, with its random Transform effects settled. Blends stay blends.
+fn settled(n: Node) -> Node {
+    let mut art = [Arc::new(n)];
+    vectorcraft_doc::random_transform::settle_before_new_ids(&mut art, &mut 0, &|_| false);
+    let [n] = art;
+    Arc::unwrap_or_clone(n)
+}
+
 /// A settled random Transform effect does what the id of its object made it do, whatever id the
 /// object has then. One on a fill of a symbol instance takes the ids of the instance's art, and the
 /// steps of a blend take the effects of its keys without an id, so those are left alone.
@@ -552,30 +585,38 @@ fn settled_random_effects_do_not_follow_a_new_id() {
     let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
     look.effects = vec![fx("distort.transform", random.clone()), fx("distort.transform", plain.clone())];
     look.items[0].effects_mut().push(Effect { visible: false, ..fx("distort.transform", random.clone()) });
-    let mut n = Node::path(NodeId(502), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
     let b = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let n = Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look);
     let from_file = transform_affine(b, &random, 502);
     assert_ne!(transform_affine(b, &random, 7), from_file);
     let key = Arc::new(n.clone());
-    crate::settle_random(&mut n);
-    assert!(!crate::has_random(&n));
+    let n = settled(n);
     for e in [&n.appearance.effects[0], &n.appearance.items[0].effects()[0]] {
+        assert_eq!(e.params["random"], json!(false));
         assert_same(transform_affine(b, &e.params, 7), from_file, "settled");
     }
     assert_eq!(n.appearance.effects[1].params, plain);
 
     // A turned placement takes it as it takes the random one, and the raster effects listed before
     // it follow it as they followed the random one. The limit of a move that the file's own map
-    // makes too long applies once placed.
+    // makes too long applies once placed. A reflection turns with the art, which one with Random on
+    // can't do.
     let turned = Affine::rotate(0.5);
     let long = json!({"moveH": 1.0e7, "moveMap": [1.0e6, 0, 0, 1], "random": true});
-    for params in [&random, &json!({"rotate": 40, "reflectX": true, "random": true}), &long] {
-        let mut settled = fx("distort.transform", params.clone());
-        crate::distort::settle_random(&mut settled.params, 502);
+    for (params, turns) in [(&random, false), (&json!({"rotate": 40, "reflectX": true, "random": true}), true), (&long, false)] {
+        let effect = fx("distort.transform", params.clone());
+        let look = Appearance { effects: vec![effect.clone()], ..Default::default() };
+        let from_file = settled(Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look));
+        let kept = &from_file.appearance.effects[0];
         let step = |e: &Effect, seed| crate::raster::transform_step(e, seed).expect("one step without copies");
-        assert_same(step(&settled, None), step(&fx("distort.transform", params.clone()), Some(502)), "raster effects");
-        let want = transform_affine(b, &placed(params.clone(), turned), 502);
-        assert_same(transform_affine(b, &placed(settled.params, turned), 7), want, "settled, then placed");
+        assert_same(step(kept, None), step(&effect, Some(502)), "raster effects");
+        let at = turned.transform_rect_bbox(b);
+        let want = if turns {
+            turned * transform_affine(b, params, 502) * turned.inverse()
+        } else {
+            transform_affine(at, &placed(params.clone(), turned), 502)
+        };
+        assert_same(transform_affine(at, &placed(kept.params.clone(), turned), 7), want, "settled, then placed");
     }
 
     // A random effect that another Transform effect stores is settled with it, though that one is
@@ -583,10 +624,7 @@ fn settled_random_effects_do_not_follow_a_new_id() {
     let mut look = Appearance::basic(Paint::None, Paint::None, 1.0);
     let stored = json!([{"id": "distort.transform", "params": {"moveH": 80, "random": true}, "visible": true}]);
     look.effects = vec![fx("distort.transform", json!({"rotate": 40, "_rasterEffects": stored}))];
-    let mut storing = Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look);
-    assert!(crate::has_random(&storing));
-    crate::settle_random(&mut storing);
-    assert!(!crate::has_random(&storing));
+    let storing = settled(Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look));
     let params = &storing.appearance.effects[0].params;
     let inner = &params["_rasterEffects"][0]["params"];
     let want = transform_affine(b, &json!({"moveH": 80, "random": true}), 502);
@@ -598,10 +636,8 @@ fn settled_random_effects_do_not_follow_a_new_id() {
     let mut instance = Node::new(NodeId(502), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::IDENTITY });
     instance.appearance = look.into();
     let blend = Node::new(NodeId(503), NodeKind::Blend { children: vec![key.clone(), key], spec: Default::default() });
-    for mut left in [instance, blend] {
-        let before = left.clone();
-        crate::settle_random(&mut left);
-        assert_eq!(left, before);
+    for left in [instance, blend] {
+        assert_eq!(settled(left.clone()), left);
     }
 }
 
@@ -721,6 +757,215 @@ fn a_shadow_before_a_random_transform_effect_follows_the_placement() {
     }
 }
 
+/// A placed document in a group with a Transform effect.
+fn placed_in_a_turned_group() -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/badge.vectorcraft"),
+        key: "badge".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 10.0,
+        height: 10.0,
+        xf: Affine::rotate(0.4),
+        placement: Default::default(),
+    };
+    let badge = Node::new(NodeId(2), vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)));
+    let mut group = Node::group(NodeId(1), vec![Arc::new(badge)]);
+    group.appearance.effects.push(transform(json!({"rotate": 45})));
+    group
+}
+
+/// The only placed document in `group` ([`placed_in_a_turned_group`]).
+fn badge(group: &Node) -> &Node {
+    let [badge] = group.children().unwrap().as_slice() else { panic!("one member") };
+    badge
+}
+
+/// The art in `group` placed by `a`.
+fn placed_group(group: &Node, a: Affine) -> Node {
+    let mut group = group.clone();
+    vectorcraft_doc::pattern::place_art(&mut group, a, vectorcraft_doc::Scaling::default());
+    follow_placement(&mut group, a, Later::NONE);
+    group
+}
+
+/// Art that is made editable and then placed again: what the Transform effects do to a placed document
+/// in it is the same as when the art is placed once by both placements.
+#[test]
+fn a_placed_document_keeps_what_the_effects_around_it_do_when_it_is_placed_again() {
+    let group = placed_in_a_turned_group();
+    let (first, second) = (Affine::scale_non_uniform(4.0, 1.0), Affine::scale_non_uniform(1.0, 3.0));
+    let once = placed_group(&group, second * first);
+    let made = placed_group(&group, first);
+    let twice = placed_group(&made, second);
+    let around = |group: &Node| **badge(group).extras().placed_around.as_ref().unwrap();
+    assert!(around(&made)[0] != around(&made)[1], "the turn can't follow the stretch");
+    for (got, want) in around(&twice).into_iter().zip(around(&once)) {
+        assert_same(got, want, "placed twice");
+    }
+}
+
+/// A placed document forgets what the Transform effects around it did to its art once they are gone or
+/// changed. It keeps that when it is turned itself, or when another group with such an effect holds the rest.
+#[test]
+fn a_placed_document_forgets_the_effects_that_are_gone_from_around_it() {
+    use vectorcraft_doc::Document;
+
+    let with = |root: Node| {
+        let mut d = Document::new(120.0, 100.0);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(root));
+        d
+    };
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let before = with(made.clone());
+    let edited = |edit: &dyn Fn(&mut Node)| {
+        let mut n = made.clone();
+        edit(&mut n);
+        n
+    };
+    let turn_badge = |n: &mut Node| {
+        let badge = Arc::make_mut(&mut n.children_mut().unwrap()[0]);
+        let vectorcraft_doc::NodeKind::PlacedDocument(p) = &mut badge.kind else { panic!("a placed document") };
+        p.xf = Affine::rotate(0.3) * p.xf;
+    };
+    let mut wrapped = Node::group(NodeId(5), vec![Arc::new(made.clone())]);
+    wrapped.appearance.effects.push(transform(json!({"rotate": 20})));
+    let cases = [
+        ("turned", edited(&turn_badge), true),
+        ("in another turned group", wrapped, true),
+        ("effect removed", edited(&|n| n.appearance.effects.clear()), false),
+        ("effect hidden", edited(&|n| n.appearance.effects[0].visible = false), false),
+        ("effect changed", edited(&|n| n.appearance.effects[0].params = json!({"rotate": 30})), false),
+        ("moved out", badge(&made).clone(), false),
+    ];
+    for (case, root, want) in cases {
+        let mut d = with(root);
+        crate::drop_stale_around(&before, &mut d);
+        let mut kept = vec![];
+        d.walk(|n| kept.extend(matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.is_some())));
+        assert_eq!(kept, [want], "{case}");
+    }
+}
+
+/// Placed documents in opacity masks and in the art of symbols, graph designs and patterns forget the
+/// effects that are gone from around them too.
+#[test]
+fn placed_documents_in_masks_and_definitions_forget_the_effects_that_are_gone() {
+    use vectorcraft_doc::{Document, GraphDesign, NodeKind, OpacityMask, PatternDef, Symbol};
+
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let mut cleared = made.clone();
+    cleared.appearance.effects.clear();
+    for place in ["mask", "symbol", "graph design", "pattern"] {
+        let with = |root: &Node| {
+            let mut d = Document::new(120.0, 100.0);
+            let art = Arc::new(root.clone());
+            match place {
+                "mask" => {
+                    let mut masked = Node::path(NodeId(30), triangle(10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(root.clone(), true)));
+                    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(masked));
+                }
+                "symbol" => d.symbols.push(Symbol { name: "Badge".into(), art, dynamic: false }),
+                "graph design" => d.graph_designs.push(GraphDesign { name: "Badge".into(), art }),
+                _ => d.patterns.push(PatternDef::new("Badge", vec![art])),
+            }
+            d
+        };
+        for (root, want) in [(&made, true), (&cleared, false)] {
+            let mut d = with(root);
+            crate::drop_stale_around(&with(&made), &mut d);
+            let mut kept = vec![];
+            d.visit_stored(|n, _| {
+                if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+                    kept.push(n.extras().placed_around.is_some());
+                }
+            });
+            assert_eq!(kept, [want], "{place}");
+        }
+    }
+}
+
+/// A placed document that was scaled on its own becomes objects. The placed document in its art keeps what
+/// the effects around both do to it, also those that were added to the outer one later, until one of them
+/// is gone.
+#[test]
+fn a_placed_document_in_a_scaled_one_that_becomes_objects_keeps_the_effects_around_it() {
+    use vectorcraft_doc::{Document, NodeKind, Scaling, pattern::place_art};
+
+    let with = |root: Node| {
+        let mut d = Document::new(120.0, 100.0);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(root));
+        d
+    };
+    let kept = |d: &Document| {
+        let mut kept = vec![];
+        d.walk(|n| kept.extend(matches!(n.kind, NodeKind::PlacedDocument(_)).then(|| n.extras().placed_around.is_some())));
+        kept
+    };
+    let mut made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    made.id = NodeId(21);
+    for added in [false, true] {
+        let mut group = made.clone();
+        let outer = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        outer.id = NodeId(22);
+        let NodeKind::PlacedDocument(p) = &mut outer.kind else { panic!("a placed document") };
+        p.xf = Affine::scale_non_uniform(1.0, 3.0) * p.xf;
+        let xf = p.xf;
+        if added {
+            outer.appearance.effects.push(transform(json!({"rotate": 20})));
+        }
+        let outer = outer.clone();
+        let before = with(group.clone());
+
+        // The art of the outer document: another one in a turned group.
+        let mut art = placed_in_a_turned_group();
+        art.id = NodeId(31);
+        Arc::make_mut(&mut art.children_mut().unwrap()[0]).id = NodeId(32);
+        crate::place_as_objects(&mut art, &before, xf, Some(&outer), |n, scale| {
+            place_art(n, xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+        });
+        let mut objects = Node::group(outer.id, vec![Arc::new(art)]);
+        objects.appearance = outer.appearance.clone();
+        group.children_mut().unwrap()[0] = Arc::new(objects);
+
+        let mut d = with(group.clone());
+        crate::drop_stale_around(&before, &mut d);
+        assert_eq!(kept(&d), [true], "effect added: {added}");
+
+        let objects = d.clone();
+        group.appearance.effects.clear();
+        d = with(group);
+        crate::drop_stale_around(&objects, &mut d);
+        assert_eq!(kept(&d), [false], "turn removed, effect added: {added}");
+    }
+}
+
+/// The art of a placed document that becomes objects follows the effects around the document, when it is
+/// told which document shows it.
+#[test]
+fn objects_of_a_placed_document_follow_the_effects_around_it() {
+    use vectorcraft_doc::{Document, Scaling, pattern::place_art};
+
+    let made = placed_group(&placed_in_a_turned_group(), Affine::scale_non_uniform(4.0, 1.0));
+    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &badge(&made).kind else { panic!("a placed document") };
+    let mut shadowed = Node::path(NodeId(3), triangle(10.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({"x": 5, "y": 3, "blur": 4})));
+    let in_file = shadow_offset(&shadowed.appearance.effects, 3);
+    let turn = |group: &Node| crate::raster::transform_step(&group.appearance.effects[0], None).unwrap();
+    // The group turns the art of the file, and the placement then stretches it.
+    let want = Affine::scale_non_uniform(4.0, 1.0) * turn(&placed_in_a_turned_group()) * Affine::rotate(0.4) * in_file;
+    let drawn = |within: Option<&Node>| {
+        let mut n = shadowed.clone();
+        crate::place_as_objects(&mut n, &Document::new(120.0, 100.0), p.xf, within, |n, scale| {
+            place_art(n, p.xf, Scaling { strokes: true, effects: Some(scale), ..Default::default() });
+        });
+        turn(&made) * shadow_offset(&n.appearance.effects, 3)
+    };
+    assert!((drawn(Some(badge(&made))) - want).hypot() < 1e-6, "{:?}, expected {want:?}", drawn(Some(badge(&made))));
+    assert!((drawn(None) - want).hypot() > 0.1, "the effects around the document change the shadow");
+}
+
 /// The offset of the first drop shadow that `effects`, those of object `seed`, draw.
 fn shadow_offset(effects: &[Effect], seed: u64) -> Point {
     match raster_effects_of(effects, seed).first() {
@@ -737,4 +982,46 @@ fn a_twist_follows_a_reflection() {
         follow_effects(&mut effects, a, Later::NONE, 1);
         assert_eq!(effects[0].params["angle"].as_f64(), Some(angle), "{a:?}");
     }
+}
+
+/// The paths of a file that are evaluated before they are placed share one limit on what they hold. A
+/// path past it keeps its effects.
+#[test]
+fn paths_evaluated_before_placement_share_a_limit() {
+    use std::cell::Cell;
+
+    use crate::placed::materialize_within;
+    use vectorcraft_doc::Document;
+
+    let doc = Document::new(120.0, 100.0);
+    let stretch = Affine::scale_non_uniform(2.0, 1.0);
+    let turned = |id| {
+        let mut path = Node::path(NodeId(id), triangle(30.0), Appearance::default_art());
+        path.appearance.effects.push(transform(json!({"rotate": 45})));
+        path
+    };
+    let (first, second) = (turned(41), turned(42));
+    let left = Cell::new(u64::MAX);
+    let evaluated = materialize_within(&first, &doc, stretch, &left).unwrap();
+    let one = u64::MAX - left.get();
+    assert!(one > 3, "at least a triangle and its anchors: {one}");
+    let art = Node::group(NodeId(40), vec![Arc::new(first.clone()), Arc::new(second.clone())]);
+    let within = |limit: u64| {
+        let left = Cell::new(limit);
+        let made = materialize_within(&art, &doc, stretch, &left);
+        (made.map(|made| made.children().unwrap().clone()), left.get())
+    };
+
+    let before = crate::art_left_out();
+    let (both, rest) = within(2 * one);
+    let both = both.unwrap();
+    assert_eq!((&*both[0], rest), (&evaluated, 0));
+    assert_ne!(*both[1], second);
+    assert_eq!(crate::art_left_out(), before);
+    let (some, rest) = within(2 * one - 1);
+    let some = some.unwrap();
+    assert_eq!((&*some[0], &*some[1], rest), (&evaluated, &second, 0));
+    assert_eq!(crate::art_left_out(), before + 1, "an export warns of the path past the limit");
+    assert_eq!(within(one - 1), (None, 0));
+    assert_eq!(crate::art_left_out(), before + 3, "of both");
 }

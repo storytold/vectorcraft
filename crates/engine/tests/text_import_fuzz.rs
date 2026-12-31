@@ -1428,12 +1428,24 @@ const RTF_WORDS: &str = "par line pard plain b i ul ulnone fs f cf u uc qc qj li
                          line intbl ls ilvl listtext pntext pn pnlvl pnlvlblt pnlvlcont pnseclvl pndec pnprev \
                          pnrestart pnstart pnhang pnindent pnf pntxta pntxtb listtable list listlevel listid listoverridetable \
                          listoverride lfolevel levelstartat levelnfcn levellegal leveltext \
-                         trowd trleft tcelld cellx clmgf clmrg clvmgf clvmrg itap nestcell nestrow nesttableprops nonesttables";
+                         trowd trleft tcelld cellx clmgf clmrg clvmgf clvmrg cldel itap nestcell nestrow nesttableprops nonesttables";
 
 /// A row of a table or of a nested one: its cells, some hidden or with several paragraphs or a note, and
-/// their definitions before them, after them or both, with merged cells and edges in or out of order.
+/// their definitions before them, after them or both, with merged and deleted cells and edges in or out of order.
 fn arb_rtf_row() -> impl Strategy<Value = Vec<u8>> {
-    let merge = prop::sample::select(vec!["", "", "\\clmgf", "\\clmrg", "\\clvmgf", "\\clvmrg", "\\clmgf\\clvmgf", "\\clmrg\\clvmrg"]);
+    let merge = prop::sample::select(vec![
+        "",
+        "",
+        "\\clmgf",
+        "\\clmrg",
+        "\\clvmgf",
+        "\\clvmrg",
+        "\\clmgf\\clvmgf",
+        "\\clmrg\\clvmrg",
+        "\\cldel",
+        "\\cldel\\clmgf",
+        "\\cldel\\clvmgf",
+    ]);
     let edge = prop_oneof![6 => (1i64..5).prop_map(|n| n * 100), 1 => prop::sample::select(vec![-1, i64::from(i32::MAX), i64::from(i32::MIN)])];
     let cell = (merge, edge).prop_map(|(words, right)| format!("{words}\\cellx{right}"));
     let definitions = || {

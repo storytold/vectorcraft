@@ -432,6 +432,59 @@ fn gradient_edits_skip_characters_of_generated_design_art() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 
+/// Overprint edits of selected type paths leave out the type of a graph design in a series, and an aligned `item` is
+/// still a row of that type when it comes first. `attributes.info` reads the type paths an edit changes, and the graph
+/// design's own when no other type path is selected.
+#[test]
+fn overprint_of_type_paths_leaves_a_graph_designs_type_out() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, StrokeLayer};
+    let (mut s, art) = generated_area_text_design();
+    let made = s.execute("text.create", &json!({"x": 600, "y": 700, "text": "Own", "size": 20, "area": {"width": 120, "height": 40}})).unwrap();
+    let frame = NodeId(made["id"].as_u64().unwrap());
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    let fill = |overprint| AppearanceItem::Fill(FillLayer { overprint, ..FillLayer::new(black()) });
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(black(), 2.0));
+    s.edit("Paint the type paths", |doc, _| {
+        for (id, items) in [(art, vec![fill(true), stroke()]), (frame, vec![stroke(), fill(false)])] {
+            let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let overprints = |s: &Session, id: NodeId| -> Vec<bool> {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+        t.type_path_paint.as_deref().unwrap().items.iter().map(|item| item.overprint()).collect()
+    };
+    let info = |s: &mut Session| {
+        let info = s.execute("attributes.info", &json!({})).unwrap();
+        [info["overprintFill"].clone(), info["overprintStroke"].clone()]
+    };
+
+    s.execute("select.typePath", &json!({"ids": [art.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("object.setOverprint", json!({"fill": false, "stroke": true})),
+        ("attributes.set", json!({"overprintFill": false, "overprintStroke": true})),
+    ] {
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "{cmd}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{cmd}");
+    }
+    assert_eq!(info(&mut s), [json!(true), json!(false)], "the rows of the graph design's type");
+
+    s.execute("select.typePath", &json!({"ids": [art.0, frame.0]})).unwrap();
+    assert_eq!(info(&mut s), [json!(false), json!(false)], "the rows of the other type path alone");
+    assert_eq!(s.execute("object.setOverprint", &json!({"stroke": true})).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, false]), "the stroke of the frame");
+    assert_eq!(info(&mut s), [json!(false), json!(true)]);
+
+    let aligned = json!({"ids": [art.0, frame.0], "typePaths": true, "item": 0, "aligned": true, "fill": true});
+    assert_eq!(s.execute("object.setOverprint", &aligned).unwrap()["changed"], json!(1));
+    assert_eq!((overprints(&s, art), overprints(&s, frame)), (vec![true, false], vec![true, true]), "the frame's only fill");
+}
+
 #[test]
 fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
     let (mut s, _, _, art, _) = design_art();
@@ -5410,7 +5463,11 @@ fn value_axis_tick_marks_take_a_length_and_a_count_per_division() {
     let v = s.execute("graph.setType", &json!({})).unwrap();
     assert_eq!((v["tickLength"].clone(), v["tickMarks"].clone(), v["rightTickMarks"].clone()), (json!("short"), json!(2), json!(4)));
     assert!(s.execute("graph.setType", &json!({"tickLength": "long"})).is_err());
-    s.execute("graph.setType", &json!({"tickMarks": 1_000_000})).unwrap();
+    let past = json!({"tickMarks": 1_000_000});
+    let error = s.execute("graph.setType", &past).unwrap_err().to_string();
+    assert!(error.contains("`tickMarks` must be"), "{error}");
+    assert_eq!(spec(&s, id).tick_marks, 2);
+    s.replay("graph.setType", &past).unwrap();
     assert_eq!(spec(&s, id).tick_marks, 20);
 }
 
@@ -5518,7 +5575,11 @@ fn counts_come_back_from_the_dialog_as_floats_and_are_capped() {
     s.execute("graph.setType", &json!({"tickMarks": 3.0, "ticks": 4.0, "categoryTickMarks": 2.6})).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.tick_marks, g.ticks, g.category_tick_marks), (3, 4, 3));
-    s.execute("graph.setType", &json!({"categoryTickMarks": 0, "rightTickMarks": 1e300})).unwrap();
+    // A count past its limit is refused, and a saved step stops at the limit.
+    let past = json!({"categoryTickMarks": 0, "rightTickMarks": 1e300});
+    s.execute("graph.setType", &past).unwrap_err();
+    assert!(spec(&s, id) == g);
+    s.replay("graph.setType", &past).unwrap();
     let g = spec(&s, id);
     assert_eq!((g.category_tick_marks, g.right_tick_marks, g.right_ticks), (1, 20, 0));
     // A negative count is refused.
@@ -6594,6 +6655,619 @@ fn a_design_only_a_graph_in_a_symbol_or_a_mask_draws_with_is_not_unused() {
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
 }
 
+/// Lay out the type of the documents again, as after a change of the fonts.
+fn measure_in_fonts_now(s: &mut Session) {
+    s.doc().unwrap().doc.type_measured.set(u64::MAX);
+    s.poll_fonts();
+}
+
+/// The width of the frame of the document's first graph design.
+fn design_width(s: &Session) -> f64 {
+    s.doc().unwrap().doc.graph_designs[0].art.geometric_bounds().unwrap().width()
+}
+
+/// Put graph `id` in `place`: a new "symbol", "mask" or "pattern", or the "canceled" tile, the one that canceling the
+/// editing of a pattern brings back. It stays in its layer for any other. → the object with the mask, else the graph.
+fn put_graph_in(s: &mut Session, id: NodeId, place: &str) -> NodeId {
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    match place {
+        "symbol" => {
+            s.execute("symbol.new", &json!({"name": "Chart"})).unwrap();
+        }
+        "mask" => {
+            let masked = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 300, "height": 200})).unwrap()["id"].as_u64().unwrap();
+            s.execute("object.arrange.sendToBack", &json!({"ids": [masked]})).unwrap();
+            s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, id.0]})).unwrap();
+            return NodeId(masked);
+        }
+        "pattern" | "canceled" => {
+            s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Chart", "edit": false})).unwrap();
+            if place == "canceled" {
+                s.execute("object.pattern.edit", &json!({"name": "Chart"})).unwrap();
+            }
+        }
+        _ => {}
+    }
+    id
+}
+
+/// Columns and markers keep their places when their design's type is measured in other fonts, in the layers and in stored
+/// art, and keep their ids.
+#[test]
+fn marks_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for ty in ["column", "line"] {
+        for place in ["layer", "mask", "symbol", "pattern", "canceled"] {
+            let (mut s, graph) = graph_of_narrow_tags(ty);
+            let id = put_graph_in(&mut s, graph, place);
+            let copies = |s: &Session| {
+                let d = &s.doc().unwrap().doc;
+                design_copies(match place {
+                    "mask" => &d.node(id).unwrap().extras().mask.as_deref().unwrap().art,
+                    "symbol" => &d.symbols.iter().find(|x| x.name == "Chart").unwrap().art,
+                    "pattern" => &d.pattern("Chart").unwrap().art[0],
+                    "canceled" => &d.pattern_edit.as_ref().unwrap().original.as_ref().unwrap().art[0],
+                    _ => d.node(id).unwrap(),
+                })
+            };
+            let (was, narrow) = (copies(&s), design_width(&s));
+            measure_in_fonts_now(&mut s);
+            assert!((design_width(&s) - 2.0 * narrow).abs() < 1e-6, "CONTROL: the design is twice as wide");
+            assert_same_copies(&was, &copies(&s), &format!("{ty} graph in a {place}"));
+        }
+    }
+}
+
+/// The columns, markers and legend swatches of a graph in a symbol, which is stored scaled, fit a design that has an
+/// unlinked opacity mask when its type is measured in other fonts.
+#[test]
+fn masked_marks_in_a_symbol_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for (ty, command) in [("column", "graph.column"), ("line", "graph.marker")] {
+        let (mut s, graph) = graph_of_narrow_tags(ty);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = std::sync::Arc::make_mut(&mut d.graph_designs[0].art);
+        let outline = craft_geom::shapes::rectangle(art.geometric_bounds().unwrap());
+        let mut mask = vectorcraft_doc::OpacityMask::new(vectorcraft_doc::Node::path(NodeId(0), outline, Default::default()), true);
+        mask.linked = false;
+        art.extras_mut().mask = Some(Box::new(mask));
+        s.execute(command, &json!({"id": graph.0, "design": "Tag"})).unwrap();
+        put_graph_in(&mut s, graph, "symbol");
+        let copies = |s: &Session| design_copies(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        assert_same_copies(&was, &copies(&s), ty);
+        // The mask is as wide as the type was, which is now half the width of the design.
+        let mut masks = vec![];
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| {
+            masks.extend(n.extras().mask.as_deref().map(|m| (m.linked, m.art.geometric_bounds().unwrap())));
+        });
+        assert_eq!(masks.len(), was.len(), "{ty}");
+        for ((_, copy), (linked, mask)) in was.iter().zip(&masks) {
+            assert!(!linked, "{ty}");
+            let off = [mask.x0 - copy.x0, mask.x1 - copy.center().x, mask.y0 - copy.y0, mask.y1 - copy.y1];
+            assert!(off.iter().all(|by| by.abs() < 1e-6), "{ty}: the mask {mask:?} of {copy:?}");
+        }
+    }
+}
+
+/// The markers of a graph without a legend in a symbol, which is stored scaled, fit a design whose type is measured in other
+/// fonts. A marker that was moved by hand stays as it is.
+#[test]
+fn markers_without_a_legend_in_a_symbol_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    for moved in [false, true] {
+        let (mut s, graph) = graph_of_narrow_tags("line");
+        s.execute("graph.setType", &json!({"id": graph.0, "legend": false})).unwrap();
+        if moved {
+            let marker = design_copies(s.doc().unwrap().doc.node(graph).unwrap())[0].0;
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(marker).unwrap().transform(craft_geom::Affine::translate((3.0, 2.0)), false);
+        }
+        put_graph_in(&mut s, graph, "symbol");
+        let copies = |s: &Session| design_copies(&s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        let now = copies(&s);
+        // Type that was only measured again is wider than its marker was.
+        let wider = now[0].1.width() - was[0].1.width();
+        assert_eq!(wider > 1e-3, moved, "the first marker is {wider} pt wider");
+        let fitted = usize::from(moved);
+        assert_same_copies(&was[fitted..], &now[fitted..], &format!("moved {moved}"));
+    }
+}
+
+/// A column changed by hand keeps its change and stays as it is when the design's type is measured in other fonts, and the
+/// other columns fit the design.
+#[test]
+fn a_column_changed_by_hand_is_not_drawn_again_when_its_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let was = copies(&s);
+    let edited = was[0].0;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(edited).unwrap().opacity = 0.5;
+    measure_in_fonts_now(&mut s);
+    let now = copies(&s);
+    assert_eq!(s.doc().unwrap().doc.node(edited).unwrap().opacity, 0.5);
+    assert!((now[0].1.width() - 2.0 * was[0].1.width()).abs() < 1e-6, "{:?} became {:?}", was[0].1, now[0].1);
+    assert_same_copies(&was[1..], &now[1..], "the other columns");
+    assert_eq!(now.len(), was.len());
+    assert!(now.len() > 1);
+}
+
+/// Type moved by half a point in a column keeps its place when its design's type is measured in other fonts, however far
+/// from the origin the graph is, and the other columns fit the design.
+#[test]
+fn a_small_move_in_a_column_far_from_the_origin_is_kept_when_its_design_is_measured() {
+    for (far, canvas) in [(2.0e6, vectorcraft_doc::CanvasKind::Standard), (9.0e8, vectorcraft_doc::CanvasKind::Infinite)] {
+        let (mut s, id) = graph_of_narrow_tags("column");
+        let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+        let edited = copies(&s)[0].0;
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.canvas = canvas;
+        d.node_mut(id).unwrap().transform(craft_geom::Affine::translate((far, 0.0)), false);
+        d.node_mut(edited).unwrap().transform(craft_geom::Affine::translate((0.5, 0.0)), false);
+        let was = copies(&s);
+        measure_in_fonts_now(&mut s);
+        let now = copies(&s);
+        assert_eq!(was.iter().map(|(id, _)| *id).collect::<Vec<_>>(), now.iter().map(|(id, _)| *id).collect::<Vec<_>>(), "{far}");
+        assert!(was.len() > 1, "{far}");
+        for (i, ((_, was), (_, now))) in was.iter().zip(&now).enumerate() {
+            let widened = if i == 0 { 2.0 } else { 1.0 };
+            assert!((now.x0 - was.x0).abs() < 1e-3, "copy {i} at {far}: {was:?} became {now:?}");
+            assert!((now.width() - widened * was.width()).abs() < 1e-3, "copy {i} at {far}: {was:?} became {now:?}");
+        }
+    }
+}
+
+/// A legend swatch fits its design where it is, also when a redraw of the graph would put it elsewhere.
+#[test]
+fn a_moved_legend_swatch_fits_its_design_in_its_place() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let swatch = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap().last().unwrap().id;
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(swatch).unwrap().transform(craft_geom::Affine::translate((5.0, 0.0)), false);
+    let was = copies(&s);
+    assert!(was.iter().any(|(id, _)| *id == swatch), "the swatch draws the design");
+    measure_in_fonts_now(&mut s);
+    assert_same_copies(&was, &copies(&s), "the swatch and the columns");
+}
+
+/// Uniformly scaled columns that reach farther past the plot once their design's type is measured in other fonts leave the
+/// legend swatches beside their labels, which stay.
+#[test]
+fn a_legend_swatch_stays_beside_its_label_when_the_columns_get_wider() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+    let boxes = |s: &Session| {
+        let mut parts: Vec<_> = series_parts(s, id, 1).iter().map(|n| (n.id, n.geometric_bounds().unwrap())).collect();
+        let swatch = parts.pop().unwrap();
+        (parts, swatch)
+    };
+    let (columns, swatch) = boxes(&s);
+    measure_in_fonts_now(&mut s);
+    let (wider, now) = boxes(&s);
+    let reach = |columns: &[(NodeId, craft_geom::Rect)]| columns.iter().map(|(_, b)| b.x1).fold(f64::MIN, f64::max);
+    assert!(reach(&columns) > 400.0 && reach(&wider) > reach(&columns) + 1.0, "CONTROL: {columns:?} became {wider:?}");
+    assert_same_copies(&[swatch], &[now], "the swatch");
+}
+
+/// Give the type at the back of the document's first graph design half the width it has.
+fn narrow_type_at_the_back(s: &mut Session) {
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = std::sync::Arc::make_mut(&mut d.graph_designs[0].art);
+    let back = std::sync::Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut back.kind else { panic!("the design has type at the back") };
+    let laid = t.cached_bounds.unwrap();
+    t.cached_bounds = Some(craft_geom::Rect::new(laid.x0, laid.y0, laid.x0 + laid.width() / 2.0, laid.y1));
+}
+
+/// The legend swatch of a design with a column total at the back leaves the total out. Its other objects keep the place
+/// they have in the frame that the total gives the design when its type is measured in other fonts.
+#[test]
+fn a_legend_swatch_fits_a_design_with_a_total_at_the_back() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let total = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "%20", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    let front = s.execute("shape.rectangle", &json!({"x": 605, "y": 585, "width": 8, "height": 5})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [total, front]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+    narrow_type_at_the_back(&mut s);
+    let id = graph(&mut s, "column");
+    let swatch = |s: &Session| series_parts(s, id, 0).last().unwrap().geometric_bounds().unwrap();
+    // The default swatch fills the cell.
+    let cell = swatch(&s);
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag"})).unwrap();
+    let expected = |s: &Session| {
+        let frame = s.doc().unwrap().doc.graph_designs[0].art.children().unwrap()[0].geometric_bounds().unwrap();
+        [605.0, 613.0].map(|x| cell.x0 + (x - frame.x0) / frame.width() * cell.width())
+    };
+    let check = |s: &Session, what: &str| {
+        let (drawn, expected) = (swatch(s), expected(s));
+        assert!((drawn.x0 - expected[0]).abs() < 1e-6 && (drawn.x1 - expected[1]).abs() < 1e-6, "{what}: {drawn:?}, not {expected:?}");
+    };
+    check(&s, "drawn");
+    let was = swatch(&s);
+    measure_in_fonts_now(&mut s);
+    assert!((swatch(&s).width() - was.width() / 2.0).abs() < 1e-6, "the frame is twice as wide");
+    check(&s, "measured in other fonts");
+}
+
+/// A graph that a column was deleted from keeps the other columns as they are when its design's type is measured in other
+/// fonts.
+#[test]
+fn a_graph_with_a_deleted_column_is_not_drawn_again_when_its_design_is_measured() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    let copies = |s: &Session| design_copies(s.doc().unwrap().doc.node(id).unwrap());
+    let deleted = copies(&s)[0].0;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove(deleted).unwrap();
+    let was = copies(&s);
+    measure_in_fonts_now(&mut s);
+    let now = copies(&s);
+    assert_eq!(was.iter().map(|(id, _)| *id).collect::<Vec<_>>(), now.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    for ((_, was), (_, now)) in was.iter().zip(&now) {
+        assert!((now.width() - 2.0 * was.width()).abs() < 1e-6, "{was:?} became {now:?}");
+    }
+}
+
+/// The chopped last copy in a column of repeating designs is clipped around what it paints. A column whose clipping path
+/// ends elsewhere below the cut, as other type gives it, fits its design again. One whose cut was moved by hand stays.
+#[test]
+fn a_chopped_column_fits_its_design_unless_its_cut_was_moved() {
+    for (moved, widened) in [(0.0, 1.0), (3.0, 2.0)] {
+        let (mut s, _) = graph_of_narrow_tags("column");
+        let id = one_series(&mut s, "column", &[35.0, 20.0]);
+        let options = json!({"id": id.0, "design": "Tag", "columnType": "repeating", "each": 10, "fractions": "chop"});
+        s.execute("graph.column", &options).unwrap();
+        let mut cuts = vec![];
+        series_parts(&s, id, 0)[0].walk(&mut |n| cuts.extend(n.clipping_path().map(|c| (c.id, c.geometric_bounds().unwrap()))));
+        assert_eq!(cuts.len(), 1);
+        let (cut, b) = cuts[0];
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(cut).unwrap().kind else { panic!("the clipping path is a rectangle") };
+        *path = craft_geom::shapes::rectangle(craft_geom::Rect::new(b.x0, b.y0 + moved, b.x1, b.y1 + 5.0));
+        let widths = |s: &Session| {
+            let mut widths = vec![];
+            series_parts(s, id, 0)[0].walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Text(_)) {
+                    widths.push(n.geometric_bounds().unwrap().width());
+                }
+            });
+            widths
+        };
+        let was = widths(&s);
+        measure_in_fonts_now(&mut s);
+        let now = widths(&s);
+        assert_eq!((was.len(), now.len()), (4, 4), "three whole copies and the chopped one");
+        for (was, now) in was.iter().zip(&now) {
+            assert!((now - widened * was).abs() < 1e-6, "the cut moved by {moved}: {was} became {now}");
+        }
+    }
+}
+
+/// A chopped column or bar stays as it is when its clipping path was moved across it or slanted by hand, also in a rotated
+/// graph. It fits its design again when only one side of the path along the column is elsewhere, as other type gives it.
+#[test]
+fn a_chopped_column_whose_clipping_path_was_moved_across_it_is_kept() {
+    // Moves of the two sides of the clipping path along the column, how far it is slanted along the cut, and how many
+    // times as wide the type in the column becomes.
+    let edits = [((0.0, 0.0), 0.0, 1.0), ((0.0, 4.0), 0.0, 1.0), ((4.0, 4.0), 0.0, 2.0), ((-0.5, -0.5), 0.0, 2.0), ((0.0, 0.0), 0.5, 2.0)];
+    for (ty, turn) in [("column", 0.0), ("bar", 0.0), ("column", 30.0)] {
+        for ((low, high), slant, widened) in edits {
+            let what = format!("{ty} at {turn}°, sides moved by {low} and {high}, slant {slant}");
+            let (mut s, _) = graph_of_narrow_tags("column");
+            let id = one_series(&mut s, ty, &[35.0, 20.0]);
+            let options = json!({"id": id.0, "design": "Tag", "columnType": "repeating", "each": 10, "fractions": "chop"});
+            s.execute("graph.column", &options).unwrap();
+            let mut cuts = vec![];
+            series_parts(&s, id, 0)[0].walk(&mut |n| cuts.extend(n.clipping_path().map(|c| (c.id, c.geometric_bounds().unwrap()))));
+            assert_eq!(cuts.len(), 1, "{what}");
+            let (cut, b) = cuts[0];
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Path { path, .. } = &mut d.node_mut(cut).unwrap().kind else { panic!("the clipping path is a rectangle") };
+            // The column is cut at its top and the bar at its right.
+            let (outline, slanted) = if ty == "bar" {
+                (craft_geom::Rect::new(b.x0, b.y0 + low, b.x1, b.y1 + high), [1.0, slant, 0.0, 1.0, 0.0, -slant * b.x1])
+            } else {
+                (craft_geom::Rect::new(b.x0 + low, b.y0, b.x1 + high, b.y1), [1.0, 0.0, slant, 1.0, -slant * b.y0, 0.0])
+            };
+            *path = craft_geom::shapes::rectangle(outline).transformed(craft_geom::Affine::new(slanted));
+            if turn != 0.0 {
+                d.node_mut(id).unwrap().transform(craft_geom::rotate_deg(turn), false);
+            }
+            // The width of each line of type along its own baseline.
+            let widths = |s: &Session| {
+                let mut widths = vec![];
+                series_parts(s, id, 0)[0].walk(&mut |n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        let [a, b, ..] = t.xf.as_coeffs();
+                        widths.push(t.cached_bounds.unwrap().width() * a.hypot(b));
+                    }
+                });
+                widths
+            };
+            let was = widths(&s);
+            measure_in_fonts_now(&mut s);
+            let now = widths(&s);
+            assert_eq!((was.len(), now.len()), (4, 4), "{what}: three whole copies and the chopped one");
+            for (was, now) in was.iter().zip(&now) {
+                assert!((now - widened * was).abs() < 1e-6, "{what}: {was} became {now}");
+            }
+        }
+    }
+}
+
+/// The columns of a design with type fitted to a path get new ids when they are fitted to the design again, and the type
+/// in each follows the path in the same column.
+#[test]
+fn type_fitted_to_a_path_follows_the_path_of_its_own_column_when_its_design_is_measured() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let tag = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Tag", "size": 20})).unwrap()["id"].as_u64().unwrap();
+    let path = s.execute("path.create", &json!({"d": "M600 620 L640 620"})).unwrap()["id"].as_u64().unwrap();
+    let along = s.execute("text.create", &json!({"x": 600, "y": 640, "text": "Go", "size": 8})).unwrap()["id"].as_u64().unwrap();
+    let fitted = s.execute("type.fitTextToPath", &json!({"ids": [along], "path": path})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [tag, fitted]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+    narrow_type_at_the_back(&mut s);
+    let id = one_series(&mut s, "column", &[35.0, 20.0]);
+    s.execute("graph.column", &json!({"id": id.0, "design": "Tag"})).unwrap();
+    // The legend swatch comes last.
+    let columns = |s: &Session| {
+        let mut parts = series_parts(s, id, 0);
+        parts.pop();
+        parts
+    };
+    let was = columns(&s);
+    measure_in_fonts_now(&mut s);
+    let now = columns(&s);
+    assert_eq!((was.len(), now.len()), (2, 2));
+    for (was, now) in was.iter().zip(&now) {
+        assert_ne!(was.id, now.id);
+        let (a, b) = (frames(was)[0], frames(now)[0]);
+        assert!((a.x0 - b.x0).abs() < 1e-6 && (a.x1 - b.x1).abs() < 1e-6, "{a:?} became {b:?}");
+        let (mut ids, mut followed) = (vec![], vec![]);
+        now.walk(&mut |n| {
+            ids.push(n.id);
+            followed.extend(vectorcraft_doc::fitted_text::fitted(n).map(|(_, record)| record.path));
+        });
+        assert_eq!(followed.len(), 1);
+        assert!(ids.contains(&followed[0]), "{followed:?} is not in {ids:?}");
+    }
+}
+
+/// With Size Tile to Art on, a tile fits its graph once the columns take the proportions of a design whose type is
+/// measured in other fonts, and so does the tile that canceling pattern editing brings back.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_graph_whose_design_is_measured() {
+    for place in ["pattern", "canceled"] {
+        let (mut s, id) = graph_of_narrow_tags("column");
+        s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+        // The wider columns reach past the plot, which no legend is beside.
+        s.execute("graph.setType", &json!({"id": id.0, "legendAcrossTop": true})).unwrap();
+        put_graph_in(&mut s, id, "pattern");
+        s.execute("pattern.options", &json!({"name": "Chart", "sizeTileToArt": true})).unwrap();
+        if place == "canceled" {
+            s.execute("object.pattern.edit", &json!({"name": "Chart"})).unwrap();
+        }
+        let tile = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            if place == "canceled" { d.pattern_edit.as_ref().unwrap().original.clone().unwrap() } else { d.pattern("Chart").unwrap().clone() }
+        };
+        let was = tile(&s).tile;
+        measure_in_fonts_now(&mut s);
+        let now = tile(&s);
+        let mut fitted = now.clone();
+        fitted.fit_tile_to_art(&s.doc().unwrap().doc);
+        assert_ne!(now.tile, was, "{place}");
+        assert_eq!(now.tile, fitted.tile, "{place}");
+    }
+}
+
+/// With Size Tile to Art on, a tile that shows a graph only in a symbol, directly or through another symbol, fits the
+/// symbol once the graph fits a design whose type is measured in other fonts, and once the design is deleted. So does the
+/// tile that canceling pattern editing brings back.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_symbol_whose_graph_is_drawn_again() {
+    for (nested, canceled, deleted) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, true, true)] {
+        let what = format!("nested {nested}, canceled {canceled}, deleted {deleted}");
+        let (mut s, id) = graph_of_narrow_tags("column");
+        s.execute("graph.column", &json!({"id": id.0, "design": "Tag", "columnType": "uniform"})).unwrap();
+        // The wider columns reach past the plot, which no legend is beside.
+        s.execute("graph.setType", &json!({"id": id.0, "legendAcrossTop": true})).unwrap();
+        let mut shown = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        if nested {
+            shown = s.execute("symbol.new", &json!({"name": "Outer", "ids": [shown]})).unwrap()["id"].as_u64().unwrap();
+        }
+        s.execute("object.pattern.make", &json!({"ids": [shown], "name": "Tile", "edit": false})).unwrap();
+        s.execute("pattern.options", &json!({"name": "Tile", "sizeTileToArt": true})).unwrap();
+        if deleted {
+            // The tile is that of the wide columns, which the plain ones are narrower than.
+            measure_in_fonts_now(&mut s);
+        }
+        if canceled {
+            s.execute("object.pattern.edit", &json!({"name": "Tile"})).unwrap();
+        }
+        let tile = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            if canceled { d.pattern_edit.as_ref().unwrap().original.clone().unwrap() } else { d.pattern("Tile").unwrap().clone() }
+        };
+        let was = tile(&s).tile;
+        if deleted {
+            s.execute("graph.design", &json!({"delete": "Tag"})).unwrap();
+        } else {
+            measure_in_fonts_now(&mut s);
+        }
+        let now = tile(&s);
+        let mut fitted = now.clone();
+        fitted.fit_tile_to_art(&s.doc().unwrap().doc);
+        assert_ne!(now.tile, was, "{what}");
+        assert_eq!(now.tile, fitted.tile, "{what}");
+    }
+}
+
+/// The graphs on the clipboard fit the clipboard's designs when its type is measured in other fonts.
+#[test]
+fn copied_marks_fit_a_design_whose_type_is_measured_in_other_fonts() {
+    let (mut s, id) = graph_of_narrow_tags("column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let width = |s: &Session| s.clipboard.graph_designs[0].art.geometric_bounds().unwrap().width();
+    let (was, narrow) = (design_copies(&s.clipboard.nodes[0]), width(&s));
+    s.clipboard.type_measured.set(u64::MAX);
+    s.poll_fonts();
+    assert!((width(&s) - 2.0 * narrow).abs() < 1e-6, "CONTROL: the design is twice as wide");
+    let boxes = |copies: &[(NodeId, craft_geom::Rect)]| copies.iter().map(|(_, b)| (was[0].0, *b)).collect::<Vec<_>>();
+    assert_same_copies(&boxes(&was), &boxes(&design_copies(&s.clipboard.nodes[0])), "copied");
+}
+
+/// A new document with the design "Coin" and the pattern "Chart tile", whose tile is a column graph drawn with it, the
+/// graph in the layers deleted.
+fn chart_tile() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    make_chart_tile(&mut s);
+    s
+}
+
+/// The pattern "Chart tile" of [`chart_tile`], made with the design "Coin" that the document has.
+fn make_chart_tile(s: &mut Session) {
+    let id = graph(s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Chart tile", "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+}
+
+/// The graph in the tile of pattern "Chart tile".
+fn tile_graph(s: &Session) -> vectorcraft_doc::Node {
+    let tile = s.doc().unwrap().doc.pattern("Chart tile").unwrap().art[0].clone();
+    graphs_in(&tile).remove(0)
+}
+
+/// The names of the designs graph `g` keeps for its columns.
+fn column_designs(g: &vectorcraft_doc::Node) -> Vec<String> {
+    g.extras().graph.as_deref().unwrap().series_columns.iter().flatten().map(|c| c.design.clone()).collect()
+}
+
+/// A design that only a graph in a pattern tile draws with isn't listed as unused, and renaming it
+/// renames it in that graph, whose art stays as it is.
+#[test]
+fn a_design_is_used_and_renamed_in_the_graphs_of_pattern_tiles() {
+    let mut s = chart_tile();
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+    let before = tile_graph(&s);
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    let after = tile_graph(&s);
+    assert_eq!(column_designs(&after), ["Medal", "Medal"]);
+    assert_eq!(after.children(), before.children());
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+}
+
+/// A graph in a pattern tile is drawn again when its design is deleted, and when a design of that name is
+/// added; undo brings the tile's art back.
+#[test]
+fn deleting_and_adding_a_design_redraws_the_graphs_of_pattern_tiles() {
+    // A copy of a design is a group, and a default column a path.
+    let drawn_with_design = |s: &Session| matches!(series(&tile_graph(s), 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    let mut s = chart_tile();
+    let coins = tile_graph(&s);
+    assert!(drawn_with_design(&s));
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    let plain = tile_graph(&s);
+    assert!(!drawn_with_design(&s));
+    // The graph keeps the name "Coin", and draws its columns with the new design of that name.
+    save_design(&mut s, "Coin");
+    assert!(drawn_with_design(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tile_graph(&s), plain, "undoing New Design");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(tile_graph(&s), coins, "undoing Delete Design");
+}
+
+/// With Size Tile to Art on, a tile fits its graph when that is drawn again without a design that reaches
+/// past the columns. Otherwise the tile stays as it is.
+#[test]
+fn a_tile_sized_to_its_art_fits_a_graph_that_loses_its_design() {
+    for sized in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        // The rectangle at the back takes the size of a column, and the ellipse is 40 times as wide.
+        let r = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let e = s.execute("shape.ellipse", &json!({"x": 405, "y": 600, "width": 400, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [r, e]})).unwrap();
+        s.execute("graph.design", &json!({"new": "Coin"})).unwrap();
+        make_chart_tile(&mut s);
+        s.execute("pattern.options", &json!({"name": "Chart tile", "sizeTileToArt": sized})).unwrap();
+        let tile = |s: &Session| s.doc().unwrap().doc.pattern("Chart tile").unwrap().tile;
+        let wide = tile(&s);
+        s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+        let now = tile(&s);
+        if sized {
+            assert!(now.width() < wide.width() / 2.0, "{now:?} from {wide:?}");
+            let d = &s.doc().unwrap().doc;
+            let mut fitted = d.pattern("Chart tile").unwrap().clone();
+            fitted.fit_tile_to_art(d);
+            assert_eq!(now, fitted.tile);
+        } else {
+            assert_eq!(now, wide);
+        }
+    }
+}
+
+/// A pasted pattern whose design comes with it keeps its tile as it was copied: the tile's graph is drawn
+/// with that design already.
+#[test]
+fn a_pasted_tile_that_brings_its_design_is_not_drawn_again() {
+    let first_column = |s: &Session| series(&tile_graph(s), 0).children().unwrap()[0].name.as_deref().map(str::to_string);
+    let mut s = chart_tile();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tile = std::sync::Arc::make_mut(&mut d.pattern_mut("Chart tile").unwrap().art[0]);
+    let columns = tile.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(columns).children_mut().unwrap()[0]).name = Some("Saved column".into());
+    let r = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [r], "pattern": "Chart tile"})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Coin"]);
+    assert_eq!(first_column(&s).as_deref(), Some("Saved column"));
+    // A redraw makes the columns again.
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    assert_ne!(first_column(&s).as_deref(), Some("Saved column"));
+}
+
+/// While a pattern is edited, the graph in the tile that canceling brings back is drawn again when its
+/// design is deleted, and when a design of that name is added.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_drawn_with_the_designs_there_are() {
+    let mut s = chart_tile();
+    let drawn_with_design = |s: &Session| matches!(series(&tile_graph(s), 0).children().unwrap()[0].kind, NodeKind::Group { .. });
+    assert!(drawn_with_design(&s));
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert!(!drawn_with_design(&s), "deleted");
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    save_design(&mut s, "Coin");
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert!(drawn_with_design(&s), "added");
+}
+
+/// While a pattern is edited, a renamed design is renamed in the tile that canceling brings back.
+#[test]
+fn canceling_pattern_editing_brings_back_a_tile_with_the_renamed_design() {
+    let mut s = chart_tile();
+    s.execute("object.pattern.edit", &json!({"name": "Chart tile"})).unwrap();
+    s.execute("graph.design", &json!({"rename": "Coin", "to": "Medal"})).unwrap();
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    assert_eq!(column_designs(&tile_graph(&s)), ["Medal", "Medal"]);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["unused"], json!([]));
+}
+
 #[test]
 fn a_library_copied_to_user_defined_keeps_its_graph_designs_under_the_loaded_id() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-user");
@@ -7459,7 +8133,8 @@ fn widths_past_100_overlap_and_the_first_row_or_column_goes_in_front() {
     let (a, b) = (marks(&s, id, 0), marks(&s, id, 1));
     assert!(a[0].x1 > b[0].x0, "the columns of a cluster overlap: {:?} {:?}", a[0], b[0]);
     assert!(b[0].x1 > a[1].x0, "and so do the clusters: {:?} {:?}", b[0], a[1]);
-    assert_eq!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
+    assert!(s.execute("graph.setType", &json!({"clusterWidth": 5000})).is_err());
+    assert_eq!(s.replay("graph.setType", &json!({"clusterWidth": 5000})).map(|_| spec(&s, id).cluster_width).unwrap(), 1000.0);
     let order = |s: &Session| -> Vec<u32> {
         s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().filter_map(|c| c.extras().series_index).collect()
     };
@@ -8850,6 +9525,169 @@ fn paint_on_a_labels_highlighted_text_is_kept_for_its_kind() {
     assert!(looks.iter().any(|(t, _, fill)| t == "0" && fill == "#ff8800"), "{looks:?}");
 }
 
+/// Character attributes that a range command gives to all of a label's text are kept for its kind, and those given to
+/// a part of it are not.
+#[test]
+fn a_range_style_over_a_whole_label_is_kept_for_its_kind() {
+    for command in ["text.setRangeStyle", "text.setStyle"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+        s.execute(command, &json!({"start": 0, "end": 1, "size": 17})).unwrap();
+        assert_eq!(spec(&s, id).label_styles.categories, None, "{command}: a part is not kept");
+        s.execute(command, &json!({"start": 0, "end": 2, "size": 17, "tracking": 30, "fill": "#ff8800"})).unwrap();
+        let looks = label_looks(&mut s, id);
+        assert!(looks.iter().any(|(t, size, fill)| t == "Q1" && *size == 17.0 && fill == "#ff8800"), "{command}: {looks:?}");
+        assert!(looks.iter().any(|(t, size, fill)| t == "2024" && *size != 17.0 && fill == "#000000"), "{command}: {looks:?}");
+        assert_eq!(label_run_style(&s, id, "Axes", "Q1").tracking, 30.0, "{command}");
+    }
+}
+
+/// `text.setRangeStyle` without a range on a label keeps its size and stroke weight as the label shows them on a scaled
+/// graph, and a gradient without its place.
+#[test]
+fn a_range_style_on_a_label_is_kept_without_the_labels_scale() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "size": 24, "stroke": stroke})).unwrap();
+    let NodeKind::Text(t) = label_node(&s, id, "Axes", "Q2").kind else { panic!("Q2 is not type") };
+    assert!(matches!(&t.runs[0].style.stroke, Paint::Gradient(g) if g.geom.is_some()), "{:?}", t.runs[0].style.stroke);
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
+    assert!((kept.stroke_width - 2.0).abs() < 1e-6, "the label shows a stroke of 2 pt: {}", kept.stroke_width);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"})).unwrap();
+    for label in ["Q1", "Q2"] {
+        let [size, _] = shown_type(&s, id, label);
+        assert!((size - 24.0).abs() < 1e-6, "{label} shows {size} pt");
+    }
+}
+
+/// A stroke that `text.setStyle` gives the labels of two graphs at once is kept in each with the weight its labels show.
+#[test]
+fn a_new_stroke_on_labels_is_kept_with_the_weight_each_graph_shows() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let graphs = [graph(&mut s, "column"), graph(&mut s, "column")];
+    s.execute("select.set", &json!({"ids": [graphs[1].0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let labels = graphs.map(|id| text_id(&s, id, "Axes", "Q2").0);
+    s.execute("text.setStyle", &json!({"ids": labels, "stroke": "#ff0000"})).unwrap();
+    let kept = graphs.map(|id| spec(&s, id).label_styles.categories.unwrap().stroke_width);
+    assert!((kept[0] - 1.0).abs() < 1e-6 && (kept[1] - 2.0).abs() < 1e-6, "{kept:?}");
+}
+
+/// A graph keeps the least leading a label can have, and a stroke weight of 0 given with a stroke. A leading past the
+/// limits of the label is refused and leaves the graph as it is.
+#[test]
+fn a_range_style_on_a_label_is_kept_as_the_label_takes_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    let before = s.doc().unwrap().doc.clone();
+    let mut style = json!({"id": q2.0, "leading": -1, "stroke": stroke, "strokeWidth": 0});
+    s.execute("text.setRangeStyle", &style).unwrap_err();
+    assert_eq!(s.doc().unwrap().doc, before);
+    style["leading"] = json!(0.1);
+    s.execute("text.setRangeStyle", &style).unwrap();
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert_eq!((kept.leading, kept.stroke_width), (Some(0.1), 0.0));
+}
+
+/// A gradient that a label has from edits of parts of its text, which a graph does not keep, is not kept either when
+/// `keepSame` leaves it on the whole label. Without `keepSame` it is.
+#[test]
+fn a_paint_that_keep_same_leaves_on_a_label_is_not_kept_for_its_kind() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    let stroke = json!({"gradient": {"start": [30, 60], "end": [90, 60]}});
+    for start in [0, 1] {
+        s.execute("text.setRangeStyle", &json!({"id": q2.0, "start": start, "end": start + 1, "stroke": stroke})).unwrap();
+    }
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke, "keepSame": true})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+    s.execute("text.setRangeStyle", &json!({"id": q2.0, "stroke": stroke})).unwrap();
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
+}
+
+/// Add a font `family` that has the letter Q alone.
+fn add_font_with_q(family: &str) {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = [vectorcraft_text::FileGlyph { ch: 'Q', outline, advance: 500.0 }];
+    let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+}
+
+/// Where one of the labels in a change keeps its font for a character that the new font lacks, the font of their kind
+/// stays, also when another label takes the new font whole. The graph is then drawn again without it.
+#[test]
+fn a_label_that_keeps_its_font_in_part_keeps_the_font_of_its_kind() {
+    const FONT: &str = "Mixed Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ,3,2\nQ2,5,4";
+    let created = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap();
+    let id = NodeId(created["id"].as_u64().unwrap());
+    let before = label_run_style(&s, id, "Axes", "Q2").font_family;
+    let labels = ["Q", "Q2"].map(|text| text_id(&s, id, "Axes", text).0);
+    s.execute("select.set", &json!({"ids": labels})).unwrap();
+    s.execute("text.setStyle", &json!({"start": 0, "end": 2, "font": FONT, "size": 17})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q").font_family, FONT);
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert_eq!((kept.font_family, kept.size), (before, 17.0));
+}
+
+/// Keeping a font from Compare Fonts for a label that the font does not cover leaves the font of its kind alone too.
+#[test]
+fn a_font_kept_for_a_label_in_part_is_not_kept_for_its_kind() {
+    const FONT: &str = "Kept Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.keepFont", &json!({"id": q2.0, "font": FONT})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q2").font_family, FONT, "the first letter takes it");
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+}
+
+/// A label with characters that keep their font, because the new one lacks them, leaves the font of its kind alone. The
+/// other attributes of the change are kept.
+#[test]
+fn a_font_a_label_takes_in_part_is_not_kept_for_its_kind() {
+    const FONT: &str = "Label Protection Test";
+    add_font_with_q(FONT);
+    for command in ["text.setRangeStyle", "text.setStyle"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let q2 = text_id(&s, id, "Axes", "Q2");
+        s.execute("select.set", &json!({"ids": [q2.0]})).unwrap();
+        s.execute(command, &json!({"start": 0, "end": 2, "font": FONT, "size": 17})).unwrap();
+        let NodeKind::Text(t) = label_node(&s, id, "Axes", "Q2").kind else { panic!("Q2 is not type") };
+        assert_eq!(
+            t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family == FONT)).collect::<Vec<_>>(),
+            [("Q", true), ("2", false)],
+            "{command}"
+        );
+        let kept = spec(&s, id).label_styles.categories.unwrap();
+        assert_ne!(kept.font_family, FONT, "{command}");
+        assert_eq!(kept.size, 17.0, "{command}");
+    }
+}
+
 /// Paint given to the whole graph without a row is kept for the characters of every kind of label.
 #[test]
 fn paint_on_the_whole_graph_is_kept_for_every_kind_of_label() {
@@ -8881,6 +9719,56 @@ fn a_placed_gradient_on_a_label_is_kept_to_fit_each_label() {
     let g = spec(&s, id);
     assert!(g.label_styles.values.is_some_and(|st| matches!(st.fill, Paint::Gradient(_)) && !placed(&st.fill)));
     assert!(g.label_styles.categories_rows.and_then(|r| r.paint.fill).is_some_and(|f| matches!(f, Paint::Gradient(_)) && !placed(&f)));
+}
+
+/// A gradient swatch saved with an aspect ratio keeps it on every label of the kind of the label it was given to, on the
+/// characters and on a row, when the graph is drawn again.
+#[test]
+fn a_gradient_swatch_on_a_label_keeps_its_aspect_ratio_on_each_label() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let stops = json!([{"offset": 0, "color": "#ff8800"}, {"offset": 1, "color": "#220044"}]);
+    s.execute("swatch.new", &json!({"name": "Fan", "gradient": {"kind": "conic", "aspect": -50, "stops": stops}})).unwrap();
+    let v = text_id(&s, id, "Axes", "4");
+    s.execute("paint.setFill", &json!({"ids": [v.0], "swatch": "Fan"})).unwrap();
+    let c = text_id(&s, id, "Axes", "Q2");
+    s.execute("appearance.addFill", &json!({"ids": [c.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [c.0], "item": 0, "swatch": "Fan"})).unwrap();
+    label_looks(&mut s, id);
+    let row = label_node(&s, id, "Axes", "Q1").appearance.items.iter().find(|it| it.is_fill()).map(|it| it.paint().clone());
+    for (what, paint) in [("characters", label_run_style(&s, id, "Axes", "0").fill), ("row", row.unwrap())] {
+        let Paint::Gradient(g) = paint else { panic!("{what}: no gradient") };
+        let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert!((on.aspect + 0.5).abs() < 1e-9, "{what}: {on:?}");
+    }
+}
+
+/// The aspect ratio that `paint.setGradientGeom` gives the gradient of a label's whole text, and that of a gradient picked
+/// from other type with the Eyedropper, are kept for every label of the kind.
+#[test]
+fn an_edited_or_picked_gradient_on_a_label_keeps_its_aspect_ratio_on_each_label() {
+    for picked in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let label = text_id(&s, id, "Axes", "4");
+        if picked {
+            let src = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "size": 14})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"ids": [src.0], "gradient": {"kind": "radial", "aspect": 50}})).unwrap();
+            s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [label.0]})).unwrap();
+        } else {
+            s.select_tool("type", crate::ViewInfo::default()).unwrap();
+            s.set_tool_option("textSelection", &json!({"id": label.0, "start": 0, "end": 1}));
+            s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": false})).unwrap();
+            s.execute("paint.setGradientGeom", &json!({"aspect": 50, "stroke": false})).unwrap();
+            s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+        }
+        label_looks(&mut s, id);
+        let Paint::Gradient(g) = label_run_style(&s, id, "Axes", "0").fill else { panic!("picked {picked}: no gradient") };
+        let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert!((on.aspect - 0.5).abs() < 1e-9, "picked {picked}: {on:?}");
+    }
 }
 
 /// A graphic style applied to a label is kept with the label's rows for its kind.
@@ -10509,6 +11397,284 @@ fn labels_keep_an_edit_of_their_styles_when_the_graph_is_drawn_again() {
     assert_eq!((st.fill.color().unwrap().to_hex(), st.baseline_shift), ("#ffffff".into(), 3.0), "on the black wedge");
 }
 
+/// A character or paragraph style applied to a graph label, or to the whole graph, is kept for every label of the kind, so
+/// drawing the graph again brings it back. A style given to a range of a label's text is not kept.
+#[test]
+fn labels_keep_an_applied_style_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("charStyle.new", &json!({"name": "Spaced", "attrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {"space_before": 2.0}, "charAttrs": {"baseline_shift": 3.0}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {"space_before": 1.0}})).unwrap();
+    // The character style's name and tracking, and the paragraph style's name, space before and baseline shift.
+    type Look = (Option<String>, f64, Option<String>, f64, f64);
+    let redrawn = |s: &mut Session, first: &str, text: &str| -> Look {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first}\nQ2,5,4\nQ3,-1,6")})).unwrap();
+        let group = if text == "2024" { "Legend" } else { "Axes" };
+        let label = text_id(s, id, group, text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        let st = &t.runs[0].style;
+        (st.style_name.clone(), st.tracking, t.para.style_name.clone(), t.para.space_before, st.baseline_shift)
+    };
+    let name = |n: &str| Some(n.to_string());
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "id": label.0, "start": 0, "end": 1})).unwrap();
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (None, 0.0, None, 0.0, 0.0), "a range of the text");
+    let label = text_id(&s, id, "Axes", "4");
+    s.execute("charStyle.apply", &json!({"name": "Spaced", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "0"), (name("Spaced"), 40.0, None, 0.0, 0.0), "another value label");
+    assert_eq!(redrawn(&mut s, "4,2", "Q1"), (None, 0.0, None, 0.0, 0.0), "a label of another kind");
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": id.0})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "over the character style");
+    for text in ["Q1", "2024"] {
+        assert_eq!(redrawn(&mut s, "4,2", text), (None, 0.0, name("Wide"), 2.0, 3.0), "{text}");
+    }
+    // The next style leaves the baseline shift out, so the labels lose the one the old style gave them.
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [label.0]})).unwrap();
+    assert_eq!(redrawn(&mut s, "3,2", "Q1"), (None, 0.0, name("Plain"), 1.0, 0.0), "all category labels");
+    assert_eq!(redrawn(&mut s, "4,2", "4"), (name("Spaced"), 40.0, name("Wide"), 2.0, 3.0), "value labels stay");
+    // Clearing overrides also takes away what the graph keeps beside the style.
+    let kept = |s: &Session| spec(s, id).label_styles.categories.map(|st| (st.style_name, st.tracking));
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.setStyle", &json!({"ids": [label.0], "tracking": 25})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)));
+    s.execute("charStyle.apply", &json!({"name": "[Normal Character Style]", "ids": [label.0], "clearOverrides": true})).unwrap();
+    assert_eq!(kept(&s), Some((None, 0.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&s), Some((None, 25.0)), "undone with the edit");
+}
+
+/// On a pie with Legends in Wedges, legend labels show the fill that an applied style gives them, black included. When a
+/// style without a fill, an edit of the style or `clearOverrides` takes the fill away, the pie picks black or white by the
+/// wedge again. The label shows its fill at once, as it does when the graph is drawn again.
+#[test]
+fn wedge_legend_labels_show_the_fill_of_a_style_and_the_contrast_without_one() {
+    let clear = |name: &str| json!({"name": name, "clearOverrides": true});
+    let style = |name: &str| json!({"name": name});
+    let black_fill = || ("paint.setFill", json!({"color": "#000000"}));
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let cases = [
+        (vec![("charStyle.apply", clear("[Normal Character Style]"))], white),
+        (vec![("charStyle.apply", clear("Plain"))], white),
+        (vec![("charStyle.apply", style("Black"))], black),
+        (vec![("charStyle.apply", style("Black")), ("charStyle.apply", clear("Plain"))], white),
+        (vec![black_fill(), ("charStyle.apply", style("Plain"))], black),
+        (vec![black_fill(), ("charStyle.apply", clear("Plain"))], white),
+        (vec![("paraStyle.apply", style("Red"))], red),
+        (vec![("paraStyle.apply", style("Black"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![("paraStyle.apply", style("Black")), ("paraStyle.apply", style("Plain"))], white),
+        (vec![black_fill(), ("paraStyle.apply", style("Plain"))], black),
+        (vec![("paraStyle.apply", style("Red")), ("appearance.copyFrom", json!({"apply": picks}))], white),
+        (vec![("paraStyle.apply", style("Red")), ("paraStyle.setAttrs", json!({"name": "Red", "charAttrs": {"tracking": 10.0}}))], white),
+    ];
+    every_case(cases, |(steps, want)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        let fill = |hex: &str| Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap());
+        s.execute("charStyle.new", &json!({"name": "Plain", "attrs": {"tracking": 10.0}})).unwrap();
+        s.execute("charStyle.new", &json!({"name": "Black", "attrs": {"fill": fill(black)}})).unwrap();
+        for (name, chars) in [("Plain", json!({})), ("Black", json!({"fill": fill(black)})), ("Red", json!({"fill": fill(red)}))] {
+            s.execute("paraStyle.new", &json!({"name": name, "attrs": {}, "charAttrs": chars})).unwrap();
+        }
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source]})).unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let shown = |s: &Session| label_run_style(s, id, "Legend", "a").fill.color().map(|c| c.to_hex()).unwrap_or_default();
+        assert_eq!(shown(&s), white, "on the black wedge");
+        for (command, params) in steps {
+            let mut params = params.clone();
+            if *command != "paraStyle.setAttrs" {
+                params["ids"] = json!([text_id(&s, id, "Legend", "a").0]);
+            }
+            if *command == "appearance.copyFrom" {
+                params["source"] = json!(source);
+            }
+            s.execute(command, &params).unwrap();
+        }
+        assert_eq!(shown(&s), *want, "after the commands");
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+        assert_eq!(shown(&s), *want, "drawn again");
+    });
+}
+
+/// Legend labels of a pie with Legends in Wedges follow an edit that gives their style a fill or takes it away, in the
+/// layers, an opacity mask, a symbol and a graph design. Without the fill, the pie picks white on the black wedge.
+#[test]
+fn wedge_legend_labels_follow_the_fill_an_edit_gives_their_style_wherever_the_pie_is() {
+    let (white, black, red) = ("#ffffff", "#000000", "#ff0000");
+    let places = ["layer", "mask", "symbol", "design"];
+    every_case(["charStyle", "paraStyle"].into_iter().flat_map(|kind| places.map(|place| (kind, place))), |(kind, place)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+        s.execute(&format!("{kind}.new"), &json!({"name": "Own", "attrs": {}})).unwrap();
+        let under = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 500})).unwrap()["id"].as_u64().unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        let label = text_id(&s, id, "Legend", "a");
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Own", "ids": [label.0]})).unwrap();
+        match *place {
+            "mask" => {
+                s.execute("transparency.makeOpacityMask", &json!({"ids": [under, id.0]})).unwrap();
+            }
+            "symbol" => {
+                s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+            }
+            "design" => {
+                let art = std::sync::Arc::new(s.doc().unwrap().doc.node(id).unwrap().clone());
+                s.edit("Design", |d, _| {
+                    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Chart".into(), art });
+                    Ok(())
+                })
+                .unwrap();
+                s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+            }
+            _ => {}
+        }
+        // The fill each label "a" of the document shows, and whether its pie keeps that fill as the labels' own.
+        let shown = |s: &Session| {
+            let mut found = vec![];
+            for root in s.doc().unwrap().doc.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                    let Some(g) = n.extras().graph.as_deref() else { return };
+                    for t in group(n, "Legend").children().into_iter().flatten() {
+                        if let NodeKind::Text(text) = &t.kind
+                            && text.plain_text() == "a"
+                        {
+                            let fill = text.runs[0].style.fill.color().map(|c| c.to_hex()).unwrap_or_default();
+                            found.push((fill, g.label_styles.legend_fill_is_own()));
+                        }
+                    }
+                });
+            }
+            found
+        };
+        assert_eq!(shown(&s), [(white.to_string(), false)], "on the black wedge");
+        for (fill, want) in [(Some(black), (black, true)), (Some(red), (red, true)), (None, (white, false)), (Some(red), (red, true))] {
+            let attrs = fill.map_or(json!({}), |hex| json!({"fill": Paint::solid(vectorcraft_color::Color::from_hex(hex).unwrap())}));
+            let key = if *kind == "charStyle" { "attrs" } else { "charAttrs" };
+            s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Own", key: attrs})).unwrap();
+            assert_eq!(shown(&s), [(want.0.to_string(), want.1)], "after the fill {fill:?}");
+        }
+    });
+}
+
+/// A gradient that a paragraph style places on its characters is kept without that placement for the labels in the style,
+/// and still follows the style: another style, or another paint in the style, replaces it.
+#[test]
+fn a_placed_gradient_of_a_paragraph_style_on_labels_follows_the_style() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "rgb"})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = NodeId(s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap());
+    let gradient = json!({"start": [600, 600], "end": [650, 600]});
+    s.execute("paint.setFill", &json!({"ids": [source.0], "gradient": gradient})).unwrap();
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(source).unwrap().kind else { panic!("not text") };
+    let fill = t.runs[0].style.fill.clone();
+    assert!(matches!(&fill, Paint::Gradient(g) if g.geom.is_some()));
+    s.execute("paraStyle.new", &json!({"name": "Fade", "attrs": {}, "charAttrs": {"fill": fill}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Plain", "attrs": {}, "charAttrs": {}})).unwrap();
+    let kept = |s: &Session| spec(s, id).label_styles.values.unwrap().fill;
+    let fitted = |fill: &Paint| matches!(fill, Paint::Gradient(g) if g.geom.is_none());
+    let drawn = |s: &Session| {
+        let label = text_id(s, id, "Axes", "4");
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs[0].style.fill.clone()
+    };
+    let redraw = |s: &mut Session, first| {
+        s.execute("graph.setData", &json!({"id": id.0, "csv": format!(",2024,2025\nQ1,{first},2\nQ2,5,4\nQ3,-1,6")})).unwrap();
+    };
+    let apply = |s: &mut Session, name: &str| {
+        let label = text_id(s, id, "Axes", "4");
+        s.execute("paraStyle.apply", &json!({"name": name, "ids": [label.0]})).unwrap();
+    };
+    let before = spec(&s, id).label_styles.values.map_or(Paint::solid(vectorcraft_color::Color::BLACK), |st| st.fill);
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    assert!(fitted(&drawn(&s)), "the label before the graph is drawn again: {:?}", drawn(&s));
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    apply(&mut s, "Plain");
+    assert_eq!(kept(&s), before, "the style without a fill");
+    assert_eq!(drawn(&s), before, "the drawn label follows Plain");
+    apply(&mut s, "Fade");
+    assert!(fitted(&kept(&s)), "{:?}", kept(&s));
+    redraw(&mut s, 3);
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": red}})).unwrap();
+    assert_eq!(kept(&s), red, "the style's new fill");
+    assert_eq!(drawn(&s), red, "the drawn label follows the new fill");
+
+    s.execute("paraStyle.setAttrs", &json!({"name": "Fade", "charAttrs": {"fill": fill}})).unwrap();
+    redraw(&mut s, 4);
+    assert!(fitted(&drawn(&s)), "{:?}", drawn(&s));
+    s.execute("paraStyle.apply", &json!({"name": "Plain", "ids": [source.0], "clearOverrides": true})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [label.0], "apply": picks})).unwrap();
+    assert_eq!(drawn(&s), before, "the drawn label follows the picked style");
+
+    // One paragraph of a label of two takes the style and leaves it again.
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ|1,4,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let label = text_id(&s, id, "Axes", "Q\n1");
+    let second = |s: &Session| {
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        t.runs.last().unwrap().style.fill.clone()
+    };
+    let own = second(&s);
+    for (name, gradient) in [("Fade", true), ("Plain", false)] {
+        s.execute("paraStyle.apply", &json!({"name": name, "id": label.0, "start": 2, "end": 3})).unwrap();
+        assert_eq!(fitted(&second(&s)), gradient, "{name}: {:?}", second(&s));
+    }
+    assert_eq!(second(&s), own, "the second paragraph follows Plain");
+
+    // The style's gradient fits the label as a fill although the stroke holds the placed gradient.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(label).unwrap().kind else { panic!("not text") };
+    t.runs.iter_mut().for_each(|r| r.style.stroke = fill.clone());
+    s.execute("paraStyle.apply", &json!({"name": "Fade", "id": label.0, "start": 2, "end": 3})).unwrap();
+    assert!(fitted(&second(&s)), "{:?}", second(&s));
+}
+
+/// A radial gradient that a character or paragraph style gives graph labels fits each label with the aspect ratio and focal
+/// point it has in the style, also when the graph is drawn again, and the labels follow the style.
+#[test]
+fn a_radial_gradient_of_a_style_on_labels_keeps_its_aspect_ratio_and_focal_point() {
+    for (kind, key) in [("charStyle", "attrs"), ("paraStyle", "charAttrs")] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let source = s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+        let gradient = json!({"kind": "radial", "start": [600, 600], "end": [650, 600], "aspect": 25, "focal": [620, 603]});
+        s.execute("paint.setFill", &json!({"ids": [source], "gradient": gradient})).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(source)).unwrap().kind else { panic!("not text") };
+        let mut style = json!({"name": "Oval", "attrs": {}});
+        style[key] = json!({"fill": t.runs[0].style.fill});
+        s.execute(&format!("{kind}.new"), &style).unwrap();
+        let before = label_run_style(&s, id, "Axes", "4").fill;
+        let label = text_id(&s, id, "Axes", "4");
+        s.execute(&format!("{kind}.apply"), &json!({"name": "Oval", "ids": [label.0]})).unwrap();
+        let oval = |fill: &Paint, what: &str| {
+            let Paint::Gradient(g) = fill else { panic!("{kind}, {what}: {fill:?}") };
+            assert_eq!(g.geom, None, "{kind}, {what}: it fits each label");
+            let on = g.resolve(craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+            let focal = on.focal.unwrap_or_else(|| panic!("{kind}, {what}: no focal point")) - on.start;
+            let off = [on.aspect - 0.25, focal.x - 40.0, focal.y - 6.0];
+            assert!(off.iter().all(|by| by.abs() < 1e-6), "{kind}, {what}: {on:?}");
+        };
+        oval(&label_run_style(&s, id, "Axes", "4").fill, "the label");
+        oval(&spec(&s, id).label_styles.values.unwrap().fill, "what the graph keeps");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+        oval(&label_run_style(&s, id, "Axes", "0").fill, "drawn again");
+        s.execute(&format!("{kind}.setAttrs"), &json!({"name": "Oval", key: {"fill": before}})).unwrap();
+        assert_eq!(label_run_style(&s, id, "Axes", "0").fill, before, "{kind}: the label follows the style");
+    }
+}
+
 #[test]
 fn a_legend_across_top_spaces_its_labels_by_their_kept_paragraph_settings() {
     let mut s = Session::new();
@@ -10742,10 +11908,11 @@ fn graph_commands_refuse_params_of_the_wrong_type() {
         ("columnWidth", json!("50"), "`columnWidth` must be a number, not \"50\""),
         ("clusterWidth", json!(false), "`clusterWidth` must be a number"),
         ("ticks", json!("5"), "`ticks` must be a number, not \"5\""),
-        ("ticks", json!(-2), "`ticks` must be 0 or more"),
+        ("ticks", json!(-2), "`ticks` must be from 0 to 100, not -2"),
+        ("ticks", json!(-0.4), "`ticks` must be from 0 to 100, not -0.4"),
         ("rightTicks", json!("5"), "`rightTicks` must be a number"),
         ("tickMarks", json!("2"), "`tickMarks` must be a number"),
-        ("rightTickMarks", json!(-1), "`rightTickMarks` must be 0 or more"),
+        ("rightTickMarks", json!(-1), "`rightTickMarks` must be from 1 to 20, not -1"),
         ("categoryTickMarks", json!(true), "`categoryTickMarks` must be a number"),
         ("legend", json!("false"), "`legend` must be true or false"),
         ("markPoints", json!(0), "`markPoints` must be true or false"),

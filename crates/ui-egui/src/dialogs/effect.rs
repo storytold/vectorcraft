@@ -20,6 +20,8 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::memory::{Lifetime, SaveKey};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
+use vectorcraft_doc::appearance::ON_ART;
+use vectorcraft_effects::pixel::{LOADED, TEXTURE_IMAGE, texture};
 
 use super::effect_params::{EffectCx, effect_params, heading, label};
 use super::form::{self, RecordedColors};
@@ -84,6 +86,9 @@ pub(crate) struct Open {
     /// The values the command's absent keys stand for, as the rows show them: the stored ones for
     /// an edit, the effect's defaults for a new effect.
     opened: Map<String, Value>,
+    /// For an edited Transform effect, the `stackOrder` that every edited object stored before opening
+    /// ([`stored_stack_order`]); `None` for a new one.
+    stored_stack_order: Option<String>,
     /// The live preview OK keeps and Cancel rolls back.
     pub preview: LivePreview,
     preview_owner: Option<PreviewOwner>,
@@ -96,6 +101,8 @@ pub(crate) struct Open {
     action_studio_entry: Option<(u64, u64, u64)>,
     /// The Action Studio entry's colors, which the preview and OK keep until their rows are edited.
     recorded: RecordedColors,
+    /// Last Effect had `onArt` off and the dialog has no box for it: OK applies the effect with it off.
+    off_art: bool,
 }
 
 /// The interaction and preview last written by this opening.
@@ -111,6 +118,25 @@ fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
 impl Open {
     pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
         self.source.map(|(uid, _)| (self.id, uid))
+    }
+
+    /// Finds what the Apply to Fills and Strokes box opens at ([`EffectCx::on_art`]) and puts it in the values: in
+    /// `baseline`, and in `shown` unless Last Effect gives one. Without the box, both leave the option out. A
+    /// recorded step has no box, since the objects it plays on aren't known here, and keeps its values.
+    fn resolve_on_art(&mut self, app: &VectorcraftApp, baseline: &mut Map<String, Value>, shown: &mut Map<String, Value>) {
+        if self.action_studio_entry.is_some() || !vectorcraft_effects::takes_on_art(&self.cx.id) {
+            return;
+        }
+        let (_, params) = command_for(&self.cx.id, self.item.as_ref(), self.index, &self.edit_target, self.aligned, Map::new(), None);
+        self.cx.on_art = app.session.effect_on_art(&self.cx.id, &params, self.index);
+        let given = shown.remove(ON_ART).filter(Value::is_boolean);
+        if let Some(on) = self.cx.on_art {
+            baseline.insert(ON_ART.into(), on.into());
+            shown.insert(ON_ART.into(), given.unwrap_or_else(|| on.into()));
+        } else {
+            baseline.remove(ON_ART);
+            self.off_art = self.index.is_none() && given == Some(Value::Bool(false));
+        }
     }
 
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
@@ -227,12 +253,14 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         item: given,
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, id, false),
         asking: false,
         action_studio_entry: None,
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -305,12 +333,14 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         item: None,
         aligned: false,
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, effect, false),
         asking: false,
         action_studio_entry: None,
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -340,12 +370,14 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         item: None,
         aligned: false,
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, effect, true),
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
         recorded: RecordedColors::default(),
+        off_art: false,
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -453,6 +485,8 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
         super::raster_effects::preset_of(&mut values);
     } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
         super::halftone::canonical_choices(&mut values);
+    } else if id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }
@@ -515,10 +549,18 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         }
         return super::three_d::open(app, &record, open.read);
     }
-    let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
+    open.stored_stack_order = open.index.and_then(|index| stored_stack_order(app, &open.edit_target, index));
+    // The order that Last Effect or an Action Studio entry gives counts as chosen, also when it is the default.
+    let given_stack_order = fresh && id == "distort.transform" && seed.get("stackOrder").and_then(Value::as_str).is_some();
+    let (mut baseline, mut shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
+    open.resolve_on_art(app, &mut baseline, &mut shown);
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
-    let fields = form::fields_of(&rows, &shown);
+    let mut fields = form::fields_of(&rows, &shown);
+    let opened_without_texture = is_loaded_texture(fields.text("texture")) && fields.text(TEXTURE_IMAGE).and_then(texture).is_none();
+    if given_stack_order {
+        fields.set(super::effect_rows::STACK_ORDER_CHOSEN, true);
+    }
     if open.action_studio_entry.is_some() {
         let opening = params_of_rows(&id, &effect_params(&open.cx, &fields), &fields);
         open.recorded = RecordedColors::new(&rows, seed, opening);
@@ -561,7 +603,8 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         }
     });
     let options = HeldOptions { cancel: Some(cancel), ..Default::default() };
-    let dialog_id = open_held_with(app, dialog, move |app, result| finish(app, &ctx, &confirmed, result), options).ok_or("no window")?;
+    let dialog_id =
+        open_held_with(app, dialog, move |app, result| finish(app, &ctx, &confirmed, result, opened_without_texture), options).ok_or("no window")?;
     open.id = dialog_id;
     open.asking = false;
     app.effect_dialogs.effect = Some(open);
@@ -576,13 +619,23 @@ fn take_opening(app: &mut VectorcraftApp, opening: &Arc<()>) -> Option<Open> {
 
 /// What OK runs: the command keeps the preview as one undo step. An `Err` keeps the dialog open
 /// with the reason, and the record with a fresh preview.
-fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, result: &ParamResult) -> Result<(), String> {
+fn finish(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    opening: &Arc<()>,
+    result: &ParamResult,
+    opened_without_texture: bool,
+) -> Result<(), String> {
     let Some(mut open) = take_opening(app, opening) else { return Ok(()) };
     if let Err(why) = open.check_source(app) {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
     }
     if let Err(why) = ReadEffects::check(open.read.as_ref(), app, &open.edit_target) {
+        app.effect_dialogs.effect = Some(open);
+        return Err(why);
+    }
+    if !opened_without_texture && let Err(why) = check_loaded_texture(&open.cx.id, result.fields.text("texture"), result.fields.text(TEXTURE_IMAGE)) {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
     }
@@ -593,6 +646,22 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
         let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
+        }
+        if open.cx.id == "distort.transform" {
+            edited.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+            if result.fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) != Some(true)
+                && edited.get("stackOrder").and_then(Value::as_str) == Some("below")
+            {
+                let had = app
+                    .session
+                    .active()
+                    .and_then(|st| st.action_studio.find_entry(entry_id))
+                    .and_then(|e| e.params.get("params").and_then(|p| p.get("stackOrder")))
+                    .is_some();
+                if !had {
+                    edited.remove("stackOrder");
+                }
+            }
         }
         if let Err(why) = update_action_studio_effect(app, entry_id, &open.cx.id, edited, style) {
             app.effect_dialogs.effect = Some(open);
@@ -638,6 +707,18 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
             Err(e)
         }
     }
+}
+
+fn is_loaded_texture(selected: Option<&str>) -> bool {
+    selected.is_some_and(|id| id.eq_ignore_ascii_case(LOADED))
+}
+
+/// Refuses Loaded Texture on an effect with a texture menu when its stored image is missing or unreadable.
+pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: Option<&str>) -> Result<(), String> {
+    if super::effect_params::loads_texture(effect) && is_loaded_texture(selected) && image.and_then(texture).is_none() {
+        return Err(tl!("Load a texture image before applying the effect.").into());
+    }
+    Ok(())
 }
 
 /// What an edit of an applied effect read in the objects it names, kept to tell at OK whether the command would still
@@ -704,12 +785,43 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     open.recorded.restore(&mut params);
     params.retain(|k, v| open.opened.get(k) != Some(v));
+    if open.off_art {
+        params.insert(ON_ART.into(), false.into());
+    }
     let style = take_warp_style(&open.cx.id, fields, &mut params);
+    keep_chosen_stack_order(&open.cx.id, fields, &mut params, open.stored_stack_order.as_deref());
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     if super::effect_params::loads_texture(&open.cx.id) {
         params.remove("texturePath");
     }
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// The `stackOrder` stored in every Transform effect that `effect.setParams` of `index` edits with the parameters
+/// `target`; `None` when one leaves it out or they differ.
+pub(crate) fn stored_stack_order(app: &VectorcraftApp, target: &Value, index: usize) -> Option<String> {
+    let doc = &app.session.active()?.doc;
+    let targets = app.session.effect_dialog_targets(target, Some(index)).ok()?;
+    let effects = targets.iter().filter_map(|&(id, item, index)| doc.node(id)?.appearance.effects_at(item)?.get(index));
+    let mut orders = effects.filter(|e| e.id == "distort.transform").map(|e| e.params.get("stackOrder").and_then(Value::as_str));
+    let first = orders.next()??;
+    orders.all(|order| order == Some(first)).then(|| first.to_owned())
+}
+
+/// Drops the internal `stackOrderChosen` companion from `params` (only for `distort.transform`)
+/// and, when the user explicitly used Transform's `Stacking Order:` row in `fields`, ensures
+/// `"stackOrder"` stays in `params` unless it already matches `stored`.
+pub(crate) fn keep_chosen_stack_order(id: &str, fields: &DialogFields, params: &mut Map<String, Value>, stored: Option<&str>) {
+    if id != "distort.transform" {
+        return;
+    }
+    params.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+    if fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) == Some(true)
+        && let Some(order) = fields.text("stackOrder")
+        && stored != Some(order)
+    {
+        params.insert("stackOrder".to_string(), json!(order));
+    }
 }
 
 /// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
@@ -927,7 +1039,7 @@ pub(super) fn pick_texture_while(
     then: impl FnOnce(&mut VectorcraftApp, PathBuf, [(&'static str, FieldValue); 2]) + 'static,
 ) {
     use vectorcraft_engine::cmd::fileio;
-    let rasters = fileio::FORMATS.iter().filter(|f| f.read && f.raster);
+    let rasters = fileio::read_formats().filter(|f| f.raster);
     let request = rasters.fold(PickRequest::open("texture"), |r, f| r.filter(f.label, fileio::read_extensions(f)));
     file_asks::ask_while(app, request, owner, current, move |app: &mut VectorcraftApp, picked: Picked| {
         if let Picked::Failed(reason) = picked {
@@ -950,10 +1062,7 @@ pub(super) fn pick_texture_while(
 /// Texture.
 pub(super) fn texture_fields(bytes: &[u8]) -> Result<[(&'static str, FieldValue); 2], String> {
     let stored = vectorcraft_engine::cmd::fileio::texture_image(bytes).map_err(|e| e.to_string())?;
-    Ok([
-        (vectorcraft_effects::pixel::TEXTURE_IMAGE, FieldValue::Text(stored)),
-        ("texture", FieldValue::Text(vectorcraft_effects::pixel::LOADED.to_string())),
-    ])
+    Ok([(TEXTURE_IMAGE, FieldValue::Text(stored)), ("texture", FieldValue::Text(LOADED.to_string()))])
 }
 
 #[cfg(test)]
@@ -1181,6 +1290,115 @@ mod tests {
             let p = params(&app, node);
             assert_eq!((&p["texture"], &p["textureImage"]), (&json!("loaded"), &json!(stored)), "{effect}");
         }
+    }
+
+    #[test]
+    fn texture_source_objects_are_decoded_for_the_row_preview_and_ok() {
+        let mut png = Vec::new();
+        let img: image::DynamicImage = image::RgbaImage::from_pixel(6, 4, image::Rgba([40, 60, 90, 255])).into();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("effect-texture-source");
+        let path = dir.join("texture.png");
+        std::fs::write(&path, &png).unwrap();
+        let inline = json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)});
+        let on_disk = json!({"path": path});
+
+        for (effect, source, built_in) in [(GLASS, inline.clone(), "blocks"), (TEXTURIZER, inline, "brick"), (ROUGH_PASTELS, on_disk, "brick")] {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("select.all", json!({})).unwrap();
+            app.run("effect.dialog", json!({"effect": effect})).unwrap();
+            let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id(&app));
+            for bad in [json!({"name": "texture.png"}), json!({"name": "texture.png", "dataBase64": "bm90IGFuIGltYWdl"})] {
+                let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "textureImage", bad));
+                assert!(result.is_err(), "{effect}");
+            }
+            let initial = fields(&app, dialog);
+            set(&mut app, "textureImage", source.clone());
+            let row = fields(&app, dialog);
+            let stored = row.text("textureImage").unwrap();
+            assert_eq!(vectorcraft_effects::pixel::texture(stored).unwrap().size(), (6, 4), "{effect}");
+            assert_eq!(row.text("texture"), initial.text("texture"), "{effect}");
+
+            let selection = ("texture".to_owned(), json!(built_in));
+            let image = ("textureImage".to_owned(), source);
+            for batch in [[selection.clone(), image.clone()], [image, selection]] {
+                app.dialogs().unwrap().with(|h| h.set_json_fields(&ctx, dialog, &batch)).unwrap();
+                let row = fields(&app, dialog);
+                assert_eq!(row.text("texture"), Some(built_in), "{effect}");
+                assert_eq!(row.text("textureImage"), Some(stored), "{effect}");
+            }
+
+            set(&mut app, "texture", json!("loaded"));
+            set(&mut app, "preview", json!(true));
+            effect_frame(&mut app);
+            assert!(app.session.active().unwrap().interaction.is_some(), "{effect}");
+            let preview = params(&app, node);
+            assert_eq!(preview["textureImage"], stored, "{effect}");
+            assert_eq!(preview["texture"], "loaded", "{effect}");
+            ok(&mut app);
+            assert!(app.session.active().unwrap().interaction.is_none(), "{effect}");
+            assert_eq!(params(&app, node), preview, "{effect}");
+        }
+    }
+
+    #[test]
+    fn ok_refuses_a_new_loaded_texture_without_an_image() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.dialog", json!({"effect": GLASS, "item": null})).unwrap();
+        let dialog = id(&app);
+        set(&mut app, "preview", json!(false));
+        set(&mut app, "texture", json!("loaded"));
+        ok(&mut app);
+
+        let held = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Load a texture image")));
+        assert_eq!(id(&app), dialog);
+        assert!(effects_of(&app, node, None).is_empty());
+
+        set(&mut app, "texture", json!("blocks"));
+        ok(&mut app);
+        assert_eq!(params(&app, node)["texture"], "blocks");
+    }
+
+    #[test]
+    fn ok_keeps_an_effect_that_opened_with_a_loaded_texture_and_no_image() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.apply", json!({"effect": GLASS, "item": null, "params": {"texture": "loaded"}})).unwrap();
+        app.run("effect.dialog", json!({"effect": GLASS, "item": null, "index": 0})).unwrap();
+
+        set(&mut app, "distortion", json!(12));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none());
+        assert_eq!(params(&app, node)["texture"], "loaded");
+        assert_eq!(params(&app, node)["distortion"], 12);
+    }
+
+    #[test]
+    fn a_null_texture_image_is_refused_and_the_stored_image_stays() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 60, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let source = json!({"name": "texture.png", "dataBase64": vectorcraft_format::base64_encode(&png)});
+        app.run("effect.apply", json!({"effect": GLASS, "item": null, "params": {"textureImage": source, "texture": "blocks"}})).unwrap();
+        let before = params(&app, node);
+        assert!(before["textureImage"].is_string());
+        app.run("effect.dialog", json!({"effect": GLASS, "item": null, "index": 0})).unwrap();
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id(&app));
+        let refused = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "textureImage", Value::Null));
+        assert!(refused.is_err());
+        assert_eq!(fields(&app, dialog).text("textureImage"), before["textureImage"].as_str());
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none());
+        assert_eq!(params(&app, node), before);
     }
 
     #[test]
@@ -1485,5 +1703,120 @@ mod tests {
             effect_frame(&mut app);
             assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{at}: the question closed");
         }
+    }
+
+    #[test]
+    fn transform_dialog_leaves_default_stack_order_out_and_keeps_unchanged_edit_clean() {
+        let mut app = app();
+        let node = rect(&mut app, 40);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+
+        // A new Transform confirmed without touching Stacking Order stores no stackOrder key.
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app);
+        set(&mut app, "copies", json!(2));
+        ok(&mut app);
+        assert!(params(&app, node).get("stackOrder").is_none(), "new Transform dialog should omit stackOrder");
+
+        // Re-opening and confirming without changes stores no stackOrder and adds no undo step.
+        let undo = steps(&app);
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app);
+        ok(&mut app);
+        assert_eq!(steps(&app), undo, "unchanged Transform edit must not add an undo step");
+        assert!(params(&app, node).get("stackOrder").is_none(), "unchanged Transform edit should omit stackOrder");
+    }
+
+    /// Below picked for two objects goes to both when one of them has another order or none, and changes nothing when
+    /// both have it.
+    #[test]
+    fn transform_dialog_picking_an_order_reaches_every_selected_object() {
+        for (other, added) in [(Some("above"), 1), (None, 1), (Some("below"), 0)] {
+            let mut app = app();
+            let nodes = [rect(&mut app, 10), rect(&mut app, 80)];
+            for (node, order) in nodes.into_iter().zip([Some("below"), other]) {
+                let mut given = json!({"copies": 2, "moveH": 10});
+                if let Some(order) = order {
+                    given["stackOrder"] = json!(order);
+                }
+                app.run("effect.apply", json!({"ids": [node], "effect": "distort.transform", "item": null, "params": given})).unwrap();
+            }
+            app.run("select.set", json!({"ids": nodes})).unwrap();
+            let undo = steps(&app);
+            app.run("effect.dialog", json!({"effect": "distort.transform", "index": 0, "item": null})).unwrap();
+            assert_eq!(app.effect_dialogs.effect.as_ref().unwrap().edit_target["ids"], json!(nodes), "the first object's values show");
+            set(&mut app, "stackOrder", json!("below"));
+            ok(&mut app);
+            assert_eq!(nodes.map(|node| params(&app, node)["stackOrder"].clone()), [json!("below"), json!("below")], "{other:?}");
+            assert_eq!(steps(&app), undo + added, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn transform_dialog_picking_below_on_brushed_stroke_stores_stack_order() {
+        let brushed_rect = |app: &mut VectorcraftApp| {
+            let node = rect(app, 40);
+            let nid = vectorcraft_doc::NodeId(node);
+            app.session
+                .edit("Brushed stroke only", |d, _| {
+                    let n = d.node_mut(nid).unwrap();
+                    n.appearance.items.retain(|i| !i.is_fill());
+                    n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+                    Ok(())
+                })
+                .unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            (node, nid)
+        };
+
+        // New Transform dialog: explicitly picking Below stores "below" and splits brushed copies.
+        let mut app1 = app();
+        let (node, nid) = brushed_rect(&mut app1);
+        assert!(app1.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app1);
+        set(&mut app1, "copies", json!(2));
+        set(&mut app1, "stackOrder", json!("below"));
+        ok(&mut app1);
+        assert_eq!(params(&app1, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app1, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        let n = app1.session.active().unwrap().doc.node(nid).unwrap();
+        assert!(vectorcraft_effects::has_transform_art(n));
+
+        // Editing an existing brushed-stroke Transform with no stored stackOrder: picking Below stores it.
+        let mut app2 = app();
+        let (node, nid) = brushed_rect(&mut app2);
+        app2.run("effect.apply", json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}})).unwrap();
+        assert!(params(&app2, node).get("stackOrder").is_none());
+        assert!(!vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
+        assert!(app2.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app2);
+        set(&mut app2, "stackOrder", json!("below"));
+        ok(&mut app2);
+        assert_eq!(params(&app2, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app2, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        assert!(vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
+
+        // Re-clicking the already-stored stackOrder ("below" or "above") adds no undo step.
+        for order in ["below", "above"] {
+            if order == "above" {
+                app2.run("effect.setParams", json!({"index": 0, "params": {"stackOrder": "above"}})).unwrap();
+            }
+            let undo = steps(&app2);
+            assert!(app2.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+            effect_frame(&mut app2);
+            set(&mut app2, "stackOrder", json!(order));
+            ok(&mut app2);
+            assert_eq!(steps(&app2), undo, "re-picking stored {order} must not add an undo step");
+        }
+
+        // Last Effect… preserves a stored "below" on a second brushed stroke.
+        let (second, second_nid) = brushed_rect(&mut app1);
+        let (last_id, last_params) = app1.last_effect.clone().expect("last_effect recorded");
+        super::open_last(&mut app1, &last_id, last_params).unwrap();
+        effect_frame(&mut app1);
+        ok(&mut app1);
+        assert_eq!(params(&app1, second).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app1, second).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        assert!(vectorcraft_effects::has_transform_art(app1.session.active().unwrap().doc.node(second_nid).unwrap()));
     }
 }

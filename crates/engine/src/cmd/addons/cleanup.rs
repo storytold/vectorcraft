@@ -10,6 +10,7 @@ mod tests;
 mod text;
 
 pub use release::selection_has_releasable_container;
+pub(in crate::cmd) use release::{keep_clip_paint, keep_out, layers_keeping_out};
 
 use std::collections::{HashMap, HashSet};
 

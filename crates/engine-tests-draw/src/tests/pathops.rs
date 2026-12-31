@@ -1,9 +1,10 @@
 //! Tests for Pathfinder, Object → Path and Type commands.
 
-use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
+use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
+use vectorcraft_render::effects::within_geometry_work;
 
 use crate::*;
 
@@ -297,6 +298,123 @@ fn trim_and_merge() {
     let r = ids(&s.execute("object.pathfinder.merge", &json!({})).unwrap());
     let g = node(&s, r[0]);
     assert_eq!(g.children().unwrap().len(), 1);
+}
+
+/// A rectangle cuts a circle exactly on its straight side, wherever the side crosses the curves: both ends of the cut
+/// have the side's own coordinate, the cut between them is straight, and the pieces of Divide share its ends.
+#[test]
+fn a_rectangle_cuts_a_circle_exactly_on_its_edge() {
+    for command in ["divide", "trim", "minusFront"] {
+        for (at, size) in [(403.7196, 41.3), (217.137, 180.7), (96.018, 12.9)] {
+            for share in [0.23, 0.4999, 0.71] {
+                let mut s = session();
+                let r = s.execute("shape.ellipse", &json!({"x": at, "y": 77.77, "width": size, "height": size})).unwrap();
+                let circle = r["id"].as_u64().unwrap();
+                let cutter = rect(&mut s, at + share * size, 50.0, 300.0, 300.0);
+                let edge = path_of(&s, cutter).0.subpaths[0].anchors.iter().map(|a| a.p.x).fold(f64::INFINITY, f64::min);
+                s.execute("select.set", &json!({"ids": [circle, cutter.0]})).unwrap();
+                let out = ids(&s.execute(&format!("object.pathfinder.{command}"), &json!({})).unwrap());
+                let mut pieces = Vec::new();
+                for id in &out {
+                    leaves_of(&node(&s, *id), &mut pieces);
+                }
+                let case = format!("{command}, {size} wide, cut at {share}");
+                let left: Vec<_> = pieces.iter().filter(|n| n.geometric_bounds().unwrap().x0 < edge - 1.0).collect();
+                let [left] = left.as_slice() else { panic!("{case}: {} pieces left of the edge", left.len()) };
+                let near_edge = |n: &vectorcraft_doc::Node| -> Vec<Anchor> {
+                    let anchors = n.path_data().unwrap().subpaths.iter().flat_map(|sp| sp.anchors.clone());
+                    anchors.filter(|a| (a.p.x - edge).abs() < 0.01).collect()
+                };
+                let ends = near_edge(left);
+                assert_eq!(ends.iter().map(|a| a.p.x).collect::<Vec<_>>(), [edge, edge], "{case}");
+                let (first, second) = left
+                    .path_data()
+                    .unwrap()
+                    .subpaths
+                    .iter()
+                    .flat_map(|sp| sp.anchors.iter().zip(sp.anchors.iter().cycle().skip(1)))
+                    .find(|(a, b)| a.p.x == edge && b.p.x == edge)
+                    .unwrap_or_else(|| panic!("{case}: no cut segment on the edge"));
+                assert!(first.h_out == first.p && second.h_in == second.p, "{case}: the cut is straight, {ends:?}");
+                if command == "divide" {
+                    let shares = |n: &&vectorcraft_doc::Node| ends.iter().all(|end| near_edge(n).iter().any(|a| a.p == end.p));
+                    assert_eq!(pieces.iter().filter(shares).count(), 3, "{case}: the pieces beside the cut have its ends too");
+                }
+            }
+        }
+    }
+}
+
+/// Shapes whose edges touch but for a gap within the Precision become one path in Unite, Exclude and Merge, in
+/// one undo step, also when they are members of a group. A wider gap stays.
+#[test]
+fn operations_that_join_shapes_close_a_thin_gap_between_them() {
+    for (gap, precision, contours) in [(0.004, 0.01, 1), (0.02, 0.01, 2), (0.02, 0.1, 1)] {
+        for (op, grouped) in [("unite", false), ("unite", true), ("exclude", false), ("merge", false)] {
+            let mut s = session();
+            let mut selected = vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0).0, rect(&mut s, 50.0 + gap, 0.0, 50.0, 50.0).0];
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            if grouped {
+                selected = vec![s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()];
+                selected.push(rect(&mut s, 200.0, 0.0, 50.0, 50.0).0);
+                s.execute("select.set", &json!({"ids": selected})).unwrap();
+            }
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            let made = ids(&s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": precision})).unwrap());
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+            let mut paths = vec![];
+            for id in made {
+                let result = node(&s, id);
+                let parts: Vec<NodeId> = if op == "merge" { result.children().unwrap().iter().map(|c| c.id).collect() } else { vec![id] };
+                paths.extend(parts.into_iter().flat_map(|part| path_of(&s, part).0.subpaths));
+            }
+            assert_eq!(paths.len(), contours + usize::from(grouped), "{op}, gap {gap}, precision {precision}, grouped {grouped}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        }
+    }
+}
+
+/// Unite keeps both contours and warns when the gap search has no steps left.
+#[test]
+fn unite_keeps_the_gap_when_the_search_stops() {
+    let mut s = session();
+    let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let front = rect(&mut s, 50.004, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [back.0, front.0]})).unwrap();
+    let reply = within_geometry_work(0, || s.execute("object.pathfinder.unite", &json!({"precision": 0.01}))).unwrap();
+    let made = ids(&reply);
+    assert_eq!(made.len(), 1);
+    assert_eq!(path_of(&s, made[0]).0.subpaths.len(), 2);
+    let warning = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
+    assert_eq!(reply, json!({"ids": [made[0].0], "warning": warning, "warningDetails": [warning]}));
+}
+
+/// A group whose effects are a Transform and a plug-in that is not installed takes part where the Transform puts
+/// it, as on the canvas, each of its shapes once, and the reply warns about the plug-in.
+#[test]
+fn pathfinder_applies_the_transform_of_a_group_with_a_missing_plug_in() {
+    use crate::cmd::INCOMPLETE_EFFECT_WARNING;
+    let effect = |id: &str, params: Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let transform = effect("distort.transform", json!({"moveH": 100}));
+    let missing = effect("plugin.test.engine.pathfinderabsent", json!({}));
+    for effects in [[transform.clone(), missing.clone()], [missing, transform]] {
+        for (op, area) in [("unite", 4500.0), ("exclude", 4500.0), ("minusFront", 2500.0)] {
+            let mut s = session();
+            let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+            let members = [rect(&mut s, 0.0, 0.0, 20.0, 50.0), rect(&mut s, 30.0, 0.0, 20.0, 50.0)];
+            s.execute("select.set", &json!({"ids": members.map(|m| m.0)})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(group).unwrap().appearance.effects.extend(effects.clone());
+            s.execute("select.set", &json!({"ids": [back.0, group.0]})).unwrap();
+            let reply = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap();
+            assert_eq!(reply["warningDetails"], json!([INCOMPLETE_EFFECT_WARNING]), "{op}, {effects:?}");
+            let made = area_of(&s, ids(&reply)[0]);
+            assert!((made - area).abs() < 0.01, "{op}, {effects:?}: area {made}");
+        }
+    }
 }
 
 #[test]
@@ -1436,6 +1554,10 @@ fn shape_modes_report_lines_that_enclose_no_area() {
     fn line_of(s: &mut Session) -> NodeId {
         id_of(s.execute("shape.line", &json!({"x1": 20, "y1": 50, "x2": 80, "y2": 50})).unwrap())
     }
+    fn line_with_end_handles_of(s: &mut Session) -> NodeId {
+        let anchors = json!([{"x": 20, "y": 50, "in": [20, 190]}, {"x": 80, "y": 50, "out": [80, 190]}]);
+        id_of(s.execute("path.create", &json!({ "anchors": anchors })).unwrap())
+    }
     fn vee_of(s: &mut Session) -> NodeId {
         let anchors = json!([{"x": 20, "y": 50}, {"x": 50, "y": 150}, {"x": 80, "y": 50}]);
         id_of(s.execute("path.create", &json!({ "anchors": anchors })).unwrap())
@@ -1466,8 +1588,9 @@ fn shape_modes_report_lines_that_enclose_no_area() {
     type Build = fn(&mut Session) -> NodeId;
     // (case, command, the other object, whether it goes behind the 100 pt square, warned, area drawn)
     type Case = (&'static str, &'static str, Build, bool, bool, Option<f64>);
-    let cases: [Case; 12] = [
+    let cases: [Case; _] = [
         ("a line", "unite", line_of, false, true, Some(10_000.0)),
+        ("a line with handles past its ends", "unite", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("a line in front", "minusFront", line_of, false, true, Some(10_000.0)),
         ("a line", "exclude", line_of, false, true, Some(10_000.0)),
         ("a line behind", "minusBack", line_of, true, true, Some(10_000.0)),
@@ -1493,6 +1616,7 @@ fn shape_modes_report_lines_that_enclose_no_area() {
         let r = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap_or_else(|e| panic!("{what}, {op}: {e}"));
         let warning = r.get("warning").and_then(Value::as_str);
         assert_eq!(warning, warned.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA), "{what}, {op}: {r}");
+        assert_eq!(r.get("warningDetails").cloned(), warned.then(|| json!([SHAPE_MODE_OPEN_PATH_NO_AREA])), "{what}, {op}: {r}");
         if let Some(want) = want {
             let got = area_of(&s, ids(&r)[0]);
             assert!((got - want).abs() < 1.0, "{what}, {op}: area {got}, want {want}");
@@ -3034,6 +3158,48 @@ fn divide_keeps_implicitly_closed_filled_paths_including_zero_signed_area() {
         assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
         assert!(pieces.iter().all(|n| n.appearance == source.appearance));
     }
+}
+
+/// Divide takes a filled open contour traced twice by its fill rule: under evenodd its fill paints
+/// nothing, so its lines cut the art below, and under nonzero it is an area like any other.
+#[test]
+fn divide_cuts_along_a_filled_open_contour_whose_rule_paints_nothing() {
+    let paint = Paint::solid(Color::rgb(0.1, 0.7, 0.2));
+    // The areas of the pieces, smallest first, in the paint of the square and in that of the triangle.
+    let areas = |rule: &str| {
+        let mut s = session();
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        // The triangle runs past three sides of the square.
+        let twice = "M-20 50L120 50L120 130L-20 50L120 50L120 130";
+        let triangle = NodeId(s.execute("path.create", &json!({ "d": twice })).unwrap()["id"].as_u64().unwrap());
+        s.execute("path.setFillRule", &json!({"rule": rule, "ids": [triangle.0]})).unwrap();
+        s.edit("fill", |d, _| {
+            d.node_mut(triangle).unwrap().appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [square.0, triangle.0]})).unwrap();
+        let group = ids(&s.execute("object.pathfinder.divide", &json!({})).unwrap())[0];
+        let (mut below, mut own) = (vec![], vec![]);
+        for piece in node(&s, group).children().unwrap() {
+            if piece.appearance.fill_paint() == paint { &mut own } else { &mut below }.push(area_of(&s, piece.id));
+        }
+        below.sort_by(f64::total_cmp);
+        (below, own)
+    };
+
+    // The top half of the square, what the triangle covers of the rest, and the corner below its long side.
+    let corner = 67.5 * 270.0 / 7.0 / 2.0;
+    let (below, own) = areas("evenOdd");
+    assert!(own.is_empty(), "{own:?}");
+    assert_eq!(below.len(), 3, "{below:?}");
+    for (area, expected) in below.iter().zip([corner, 5000.0 - corner, 5000.0]) {
+        assert!((area - expected).abs() < 0.5, "{below:?}");
+    }
+
+    let (below, own) = areas("nonZero");
+    assert!((own.iter().sum::<f64>() - 5600.0).abs() < 0.5, "{own:?}");
+    assert!((below.iter().sum::<f64>() - 5000.0 - corner).abs() < 0.5, "{below:?}");
 }
 
 /// #1570: Trim, Merge and Crop remove the objects' strokes; Merge then merges same-coloured

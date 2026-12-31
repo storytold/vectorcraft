@@ -1,0 +1,1 @@
+Crop Image keeps a box typed in the Control bar for the image it was typed for; another selected image starts with its own box, on the canvas and in the bar. The status bar shows the range when a typed resolution is held to it, and the error when the tool refuses one, and Escape in the Resolution field puts the resolution back.

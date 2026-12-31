@@ -755,8 +755,7 @@ fn blob_brush_shift_keeps_the_stroke_horizontal_or_vertical() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    // Precise cursors: no tip outline, only the stroke's own overlay.
-    let mut cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let mut cx = cx(&d, &s, &p);
     let shift = Mods { shift: true, ..Default::default() };
     let mut t = GestureTool::new("blobBrush");
     let ev = |k, x, y, m| PointerEvent::new(k, x, y).with_mods(m);
@@ -2842,8 +2841,7 @@ fn the_eraser_sends_its_tip_and_shows_the_area_it_covers() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    // Precise cursors: no tip outline, only the stroke's own overlay.
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("eraser");
     t.set_option("size", &json!(20));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0));
@@ -2979,7 +2977,7 @@ fn the_blob_brush_and_the_eraser_outline_a_long_drag_a_bounded_amount_per_frame(
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     for (id, angle, roundness, pressure) in [
         ("blobBrush", 0.0, 100.0, false),
         ("blobBrush", 30.0, 40.0, false),
@@ -3033,7 +3031,7 @@ fn the_settled_outline_of_a_long_drag_is_the_same_shared_path_each_frame() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let settled = |o: &[Overlay]| -> Vec<std::sync::Arc<BezPath>> {
         o.iter().filter_map(|o| if let Overlay::SharedPath { path, .. } = o { Some(std::sync::Arc::clone(path)) } else { None }).collect()
     };
@@ -3113,7 +3111,7 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
     let mut s = Selection::default();
     s.set([id]);
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     // Each shared path with its width when it is a band, and where its dashes start.
     let shared = |o: &[Overlay]| -> Vec<(std::sync::Arc<BezPath>, Option<f32>, Option<f64>)> {
         o.iter()
@@ -3194,7 +3192,7 @@ fn drawing_the_outline_of_a_drag_does_not_change_what_its_release_sends() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     for (id, angle, roundness, pressure) in
         [("blobBrush", 0.0, 100.0, false), ("blobBrush", 30.0, 40.0, true), ("eraser", -60.0, 30.0, false), ("eraser", 45.0, 50.0, true)]
     {
@@ -3280,7 +3278,7 @@ fn the_outline_of_a_long_drag_is_the_edge_of_the_whole_area() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     for (id, angle, roundness) in [("blobBrush", 0.0, 100.0), ("eraser", 30.0, 40.0)] {
         let mut t = GestureTool::new(id);
         t.set_option("size", &json!(12));
@@ -3319,7 +3317,7 @@ fn a_long_jump_in_a_blob_brush_drag_is_outlined_a_bounded_amount_at_a_time() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("blobBrush");
     t.set_option("size", &json!(1));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
@@ -3351,7 +3349,7 @@ fn long_steps_of_a_drag_are_listed_in_a_bounded_number_of_squares() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("eraser");
     t.set_option("size", &json!(1));
     t.set_option("roundness", &json!(50));
@@ -3423,9 +3421,8 @@ fn brackets_step_the_stroke_weight_with_the_paintbrush() {
 
 /// #4977: the Blob Brush and the Eraser show their tip at the pointer before a press and while
 /// painting: its outline at its size, angle and roundness, a black line on a white halo, following
-/// `[` / `]` and Tool Options at once. It goes when the hover ends, with precise cursors (Caps
-/// Lock), while Cmd/Ctrl lends a selection tool and while Alt lends the Blob Brush the Smooth
-/// tool. The other gesture tools show none.
+/// `[` / `]` and Tool Options at once. It goes when the hover ends, while Cmd/Ctrl lends a selection
+/// tool and while Alt lends the Blob Brush the Smooth tool. The other gesture tools show none.
 #[test]
 fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
     let (d, _) = doc_with_rect();
@@ -3461,8 +3458,6 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 200.0, 50.0));
         near(bounds(&t, &cx), (197.5, 40.0, 202.5, 60.0));
         t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 200.0, 50.0));
-        let precise = ToolContext { precise_cursors: true, ..crate::testutil::cx(&d, &s, &p) };
-        assert_eq!(bounds(&t, &precise), None, "{id}: precise cursors show the crosshair alone");
         t.hover_ended(&cx);
         assert_eq!(bounds(&t, &cx), None, "{id}: gone with the hover");
         hover(&mut t, &cx, Mods::default());
@@ -3485,7 +3480,7 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
 }
 
 /// A rotation-capable pen shows the current Bristle brush's tip before and during a Paintbrush
-/// stroke. A mouse, a pen without rotation, precise cursors and a borrowed selection tool do not.
+/// stroke. A mouse, a pen without rotation and a borrowed selection tool do not.
 #[test]
 fn bristle_tip_annotator_follows_a_rotation_capable_pen() {
     let (mut d, id) = doc_with_rect();
@@ -3566,9 +3561,7 @@ fn bristle_tip_annotator_follows_a_rotation_capable_pen() {
     assert_eq!(newly_selected.cursor(&selected_view, new_stroke.pos, new_stroke.mods), Cursor::Smooth);
     assert!(bounds(&newly_selected, &selected_view).is_none(), "post-commit selection also hides the tip");
     tool.pointer(&view, &at(Some(0.0)));
-    assert!(bounds(&tool, &view).is_some(), "a normal pen hover shows the tip before Precise Cursors hides it");
-    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
-    assert!(bounds(&tool, &precise).is_none());
+    assert!(bounds(&tool, &view).is_some(), "a normal pen hover shows the tip");
     tool.pointer(&view, &at(Some(0.0)).with_mods(Mods { cmd: true, ..Default::default() }));
     assert!(bounds(&tool, &view).is_none(), "selection tool borrowed by Cmd");
     tool.pointer(&view, &at(Some(0.0)));
@@ -3679,8 +3672,6 @@ fn the_blob_brush_tip_follows_its_modes() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    // Precise cursors: no tip outline, only the outline of the area.
-    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
     let cx = cx(&d, &s, &p);
     let tip = |t: &GestureTool| tip_bounds(t, &cx).unwrap_or_else(|| panic!("no tip"));
     let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
@@ -3740,8 +3731,8 @@ fn the_blob_brush_tip_follows_its_modes() {
     // the drag.
     t.set_option("sizeMode", &json!("fixed"));
     let area = |t: &GestureTool| {
-        drain_area(t, &precise);
-        let o = t.overlays(&precise);
+        drain_area(t, &cx);
+        let o = t.overlays(&cx);
         o.iter()
             .filter_map(|o| match o {
                 Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
@@ -3753,18 +3744,18 @@ fn the_blob_brush_tip_follows_its_modes() {
     };
     let at = |kind, x, pen| PointerEvent { pen, ..PointerEvent::new(kind, x, 150.0) };
     let turned = Some(PenPose { tilt: None, rotation: Some(180.0), wheel: None });
-    t.pointer(&precise, &at(PointerKind::Down, 50.0, turned));
-    t.pointer(&precise, &at(PointerKind::Drag, 150.0, turned));
+    t.pointer(&cx, &at(PointerKind::Down, 50.0, turned));
+    t.pointer(&cx, &at(PointerKind::Drag, 150.0, turned));
     near(area(&t), (47.5, 140.0, 152.5, 160.0));
-    t.pointer(&precise, &at(PointerKind::Up, 150.0, turned));
+    t.pointer(&cx, &at(PointerKind::Up, 150.0, turned));
     // Roundness 25% less 40 with the wheel at 0 is 0%: a level tip under a tenth of a point tall, where
     // the Eraser's stays 1% round, 0.2 pt tall.
     for (k, v) in [("angleMode", json!("fixed")), ("roundnessMode", json!("stylusWheel")), ("roundnessVariation", json!(40))] {
         t.set_option(k, &v);
     }
     let low = Some(PenPose { tilt: None, rotation: None, wheel: Some(0.0) });
-    t.pointer(&precise, &at(PointerKind::Down, 50.0, low));
-    t.pointer(&precise, &at(PointerKind::Drag, 150.0, low));
+    t.pointer(&cx, &at(PointerKind::Down, 50.0, low));
+    t.pointer(&cx, &at(PointerKind::Drag, 150.0, low));
     let flat = area(&t);
     assert!((flat.width() - 120.0).abs() < 0.01 && flat.height() < 0.1, "{flat:?}");
 }
@@ -3972,8 +3963,7 @@ fn the_eraser_drag_area_follows_its_variation_modes() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    // Precise cursors: no tip outline, only the outline of the area.
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let bounds = |t: &GestureTool| {
         let o = t.overlays(&cx);
         o.iter()
@@ -4068,7 +4058,7 @@ fn the_eraser_drag_area_matches_the_release_when_pressure_or_a_mode_starts_durin
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let bounds = |t: &GestureTool| {
         drain_area(t, &cx);
         let o = t.overlays(&cx);
@@ -4144,7 +4134,7 @@ fn the_eraser_drag_area_gives_the_first_lean_to_the_points_before_it() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let bounds = |t: &GestureTool| {
         drain_area(t, &cx);
         let o = t.overlays(&cx);
@@ -4208,7 +4198,7 @@ fn the_eraser_drag_area_takes_the_tip_halfway_along_each_step() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("eraser");
     for (k, v) in [("size", json!(20)), ("roundness", json!(25)), ("angleMode", json!("pressure")), ("angleVariation", json!(90))] {
         t.set_option(k, &v);
@@ -4241,7 +4231,7 @@ fn a_round_eraser_drag_step_is_as_wide_as_the_tip_halfway_along_it() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("eraser");
     for (k, v) in [("size", json!(10)), ("sizeMode", json!("pressure")), ("sizeVariation", json!(20))] {
         t.set_option(k, &v);
@@ -4262,7 +4252,7 @@ fn the_eraser_drag_area_takes_the_new_tip_halfway_along_a_step_whose_end_tip_sta
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let bounds = |t: &GestureTool| {
         drain_area(t, &cx);
         let o = t.overlays(&cx);
@@ -4307,7 +4297,7 @@ fn the_blob_brush_drag_area_follows_the_tip_along_a_step() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let step = |t: &mut GestureTool, from: PenPose, to: PenPose| {
         t.pointer(&cx, &PointerEvent { pen: Some(from), ..PointerEvent::new(PointerKind::Down, 100.0, 150.0) });
         t.pointer(&cx, &PointerEvent { pen: Some(to), ..PointerEvent::new(PointerKind::Drag, 200.0, 150.0) });
@@ -4412,7 +4402,7 @@ fn the_blob_brush_drag_area_keeps_the_edges_of_a_thin_crossed_step() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("blobBrush");
     for (k, v) in [("size", json!(100)), ("sizeMode", json!("pressure")), ("sizeVariation", json!(100))] {
         t.set_option(k, &v);
@@ -4441,7 +4431,7 @@ fn the_blob_brush_drag_area_keeps_a_short_straight_edge_a_thin_step_crosses() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("blobBrush");
     for (k, v) in [
         ("size", json!(500)),
@@ -4484,7 +4474,6 @@ fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let precise = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
     let cx = cx(&d, &s, &p);
     let pen = Some(PenPose { tilt: Some([0.0, 0.0]), rotation: Some(0.0), wheel: Some(0.0) });
     for (mode_key, mode, variation_key, thick) in [
@@ -4506,8 +4495,8 @@ fn a_flat_blob_brush_tip_shows_as_thick_as_it_is_painted() {
         }
         let tip = tip_bounds(&t, &cx).unwrap_or_else(|| panic!("no tip")).height();
         assert!((tip - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the tip is {tip} thick");
-        drain_area(&t, &precise);
-        let points = shown_points(&t.overlays(&precise)).into_iter().map(|(a, _)| a.y);
+        drain_area(&t, &cx);
+        let points = shown_points(&t.overlays(&cx)).into_iter().map(|(a, _)| a.y);
         let (low, high) = points.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| (low.min(y), high.max(y)));
         assert!((high - low - thick).abs() < 0.1 * thick, "{mode_key} {mode}: the area is {} thick", high - low);
     }
@@ -4576,7 +4565,7 @@ fn the_blob_brush_drag_area_keeps_up_with_a_turning_tip() {
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("blobBrush");
     for (k, v) in [("size", json!(50)), ("roundness", json!(25)), ("angleMode", json!("pressure")), ("angleVariation", json!(180))] {
         t.set_option(k, &v);
@@ -4606,7 +4595,7 @@ fn the_outline_of_a_long_varied_eraser_drag_is_bounded_and_shows_nothing_inside(
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
-    let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
+    let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("eraser");
     for (k, v) in [
         ("size", json!(12)),

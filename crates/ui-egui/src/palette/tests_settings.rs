@@ -364,6 +364,27 @@ fn a_preferences_setting_opens_its_page() {
     assert_eq!(fields["__category"], json!("General"));
 }
 
+/// The old names of the two boxes find the one Title Bar setting, on the systems that show it.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
+#[test]
+fn title_bar_search_aliases_open_the_combined_setting_page() {
+    let mut app = listing();
+    let built = built_for(&app);
+    let id = "preferences:User Interface#Title Bar";
+    let de = Lang::from_code("de").unwrap();
+    let localized = super::super::entries(&app, de);
+    for old_key in ["systemTitleBar", "appTitleBar"] {
+        let old_name = vectorcraft_engine::cmd::prefscmds::spec(old_key).unwrap().label;
+        assert!(!built.by_id.contains_key(&format!("preferences:User Interface#{old_name}")));
+        assert!(entry(&localized, id).ids().iter().any(|alias| alias == tr(de, old_name)));
+        let results = ranked(&built, old_name);
+        let found = results.iter().find(|found| found.as_str() == id).expect("the old name finds Title Bar");
+        pick(&mut app, &built, found);
+        assert_eq!(crate::prefs_dialog::page(&app), Some("User Interface"));
+        crate::prefs_dialog::cancel(&mut app);
+    }
+}
+
 /// The scratch disks and the older clipboard format are stored but not shown, and a test session has no program to edit
 /// placed files with, so Edit Original with has no row either.
 #[test]

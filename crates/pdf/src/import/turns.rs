@@ -2,10 +2,14 @@
 //! the order of the page's content, in as many turns as it likes (ISO 32000-1, 8.11), and a layer holds
 //! all of its art in one place. Where the layers as the pages mark them would draw overlapping art in
 //! another order than a page does, they are stacked so that they don't, or the import warns.
+//!
+//! The import first compares the boxes of all the objects that a page paints in one turn. Where they allow
+//! no order, each object counts on its own, and paths are compared by the areas they paint.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 
+use super::apart::Areas;
 use super::entry::{Nesting, Slot, UNSORTED};
 use super::state::Builder;
 use super::{Arc, HashMap, HashSet, Node, NodeId, NodeKind, Ocgs, Rect};
@@ -103,6 +107,24 @@ struct Piece {
     rect: Rect,
     leaf: Leaf,
     turn: usize,
+    /// Its index among the objects compared by their areas.
+    object: usize,
+}
+
+/// How art is compared, and what that may still take.
+struct Look {
+    /// How many comparisons of boxes the import may still make ([`MAX_COMPARISONS`]).
+    left: usize,
+    /// Compares the objects whose boxes overlap by the areas they paint. `None`: only their boxes count.
+    areas: Option<Areas>,
+}
+
+/// The layers as they are stacked now.
+struct Stacks<'a> {
+    slots: &'a mut Vec<Slot>,
+    nesting: &'a mut Nesting,
+    /// How many objects each run of a group's own art has, where it has several.
+    runs: HashMap<usize, Vec<usize>>,
 }
 
 /// The turns that the pages paint their layers in, in painting order.
@@ -157,37 +179,87 @@ impl Turns {
         art: HashMap<usize, Vec<Arc<Node>>>,
     ) -> GroupArt {
         let places = places(slots, nesting, ocgs);
-        let mut runs = HashMap::new();
+        let mut stacks = Stacks { slots, nesting, runs: HashMap::new() };
         // The layers in the warning, by their rank.
         let mut told = self.painted_out_of_order(&places);
-        let shown = |turn: usize| self.leaf(turn).and_then(|leaf| places.get(&leaf)).is_some_and(|p| p.shown);
-        let mut left = max_comparisons();
+        let mut look = Look { left: max_comparisons(), areas: None };
         if !told.is_empty()
-            && let Some(mut pairs) = self.overlapping(b, slots, &art, &shown, false, &mut left)
+            && let Some(pairs) = self.all_overlapping(b, stacks.slots, &art, &places, &mut look)
         {
-            // The hidden layers too, unless that takes more comparisons than are left.
-            pairs.extend(self.overlapping(b, slots, &art, &shown, true, &mut left).unwrap_or_default());
             told.clear();
-            let own = self.of_groups();
-            for (layer, ends) in self.parted(&pairs, &places) {
-                let needed: Vec<(End, End)> = ends.iter().copied().filter(|((_, under), (_, over))| shown(*under) && shown(*over)).collect();
-                if needed.is_empty() {
-                    continue;
-                }
-                let mut stack = |ends: &[(End, End)]| match layer {
-                    None => restack_slots(slots, ends),
-                    Some(g) => self.restack_layer(g, own.get(&g).map_or(&[], Vec::as_slice), nesting, ends, &mut runs),
-                };
-                if !stack(&ends) && !stack(&needed) {
-                    self.tell_out_of_order(&needed, &places, &mut told);
+            let stuck = self.stack(&pairs, &places, None, &mut stacks, &mut told);
+            if !stuck.is_empty() {
+                let objects = self.by_object();
+                let mut look = Look { left: max_comparisons(), areas: Some(Areas::default()) };
+                if let Some(pairs) = objects.all_overlapping(b, stacks.slots, &art, &places, &mut look) {
+                    told.clear();
+                    objects.stack(&pairs, &places, Some(&stuck), &mut stacks, &mut told);
                 }
             }
         }
+        let Stacks { slots, runs, .. } = stacks;
         if !told.is_empty() {
-            let note = format!("{PAINTED_IN_TURNS} {}", names(&told, slots, ocgs));
-            b.warn(&note);
+            b.warn(&turns_warning(&told, slots, ocgs));
         }
         art.into_iter().map(|(g, art)| (g, in_runs(art, runs.get(&g).map_or(&[], Vec::as_slice)))).collect()
+    }
+
+    /// The same art with each object as a turn of its own.
+    fn by_object(&self) -> Self {
+        Self(self.0.iter().flat_map(|t| (0..t.len).map(|_| Turn { page: t.page, leaf: t.leaf, len: 1 })).collect())
+    }
+
+    /// The pairs of [`Self::overlapping`] of the shown layers, and those of the hidden ones too unless that
+    /// takes more comparisons than are left. `None` when those left don't suffice for the shown ones.
+    fn all_overlapping(
+        &self,
+        b: &Builder<'_>,
+        slots: &[Slot],
+        art: &HashMap<usize, Vec<Arc<Node>>>,
+        places: &HashMap<Leaf, Place>,
+        look: &mut Look,
+    ) -> Option<HashSet<(usize, usize)>> {
+        let shown = |turn: usize| self.is_shown(turn, places);
+        let mut pairs = self.overlapping(b, slots, art, &shown, false, look)?;
+        // Two shown turns count as the first comparison tells, which can take more steps than are left now.
+        let with_hidden = self.overlapping(b, slots, art, &shown, true, look).unwrap_or_default();
+        pairs.extend(with_hidden.into_iter().filter(|(under, over)| !shown(*under) || !shown(*over)));
+        Some(pairs)
+    }
+
+    /// Stacks the layers so that the art of each of `pairs` is drawn in painting order: what the document
+    /// holds (`None`) and what each layer holds, or only that of `only`. Gives those that no order does it
+    /// for, which stay as they are, and adds the layers drawn the wrong way round there to `told`.
+    fn stack(
+        &self,
+        pairs: &HashSet<(usize, usize)>,
+        places: &HashMap<Leaf, Place>,
+        only: Option<&HashSet<Option<usize>>>,
+        stacks: &mut Stacks<'_>,
+        told: &mut BTreeMap<usize, Leaf>,
+    ) -> HashSet<Option<usize>> {
+        let own = self.of_groups();
+        let mut stuck = HashSet::new();
+        for (layer, ends) in self.parted(pairs, places) {
+            let shown = |turn: usize| self.is_shown(turn, places);
+            let needed: Vec<(End, End)> = ends.iter().copied().filter(|((_, under), (_, over))| shown(*under) && shown(*over)).collect();
+            if needed.is_empty() || only.is_some_and(|only| !only.contains(&layer)) {
+                continue;
+            }
+            let mut stack = |ends: &[(End, End)]| match layer {
+                None => restack_slots(stacks.slots, ends),
+                Some(g) => self.restack_layer(g, own.get(&g).map_or(&[], Vec::as_slice), stacks.nesting, ends, &mut stacks.runs),
+            };
+            if !stack(&ends) && !stack(&needed) {
+                self.tell_out_of_order(&needed, places, told);
+                stuck.insert(layer);
+            }
+        }
+        stuck
+    }
+
+    fn is_shown(&self, turn: usize, places: &HashMap<Leaf, Place>) -> bool {
+        self.leaf(turn).and_then(|leaf| places.get(&leaf)).is_some_and(|p| p.shown)
     }
 
     fn leaf(&self, turn: usize) -> Option<Leaf> {
@@ -225,9 +297,8 @@ impl Turns {
     }
 
     /// The turns of different layers whose art may overlap, each pair in painting order: the `shown` ones of
-    /// every page, or all those of the pages with a hidden one (`hidden_too`).
-    /// `left`: how many comparisons the import may still make ([`MAX_COMPARISONS`]). `None` when they don't
-    /// suffice. Art that paints nothing overlaps none.
+    /// every page, or all those of the pages with a hidden one (`hidden_too`). `None` when the comparisons
+    /// left don't suffice. Art that paints nothing overlaps none.
     fn overlapping(
         &self,
         b: &Builder<'_>,
@@ -235,7 +306,7 @@ impl Turns {
         art: &HashMap<usize, Vec<Arc<Node>>>,
         shown: &dyn Fn(usize) -> bool,
         hidden_too: bool,
-        left: &mut usize,
+        look: &mut Look,
     ) -> Option<HashSet<(usize, usize)>> {
         let mut nodes: HashMap<Leaf, &[Arc<Node>]> = art.iter().map(|(g, art)| (Leaf::Group(*g), art.as_slice())).collect();
         for slot in slots {
@@ -245,23 +316,29 @@ impl Turns {
         }
         let (mut pairs, mut first) = (HashSet::new(), 0);
         for page in self.0.chunk_by(|a, b| a.page == b.page) {
-            let mut pieces = vec![];
+            let (mut pieces, mut objects) = (vec![], vec![]);
+            let several_layers = page.windows(2).any(|t| t[0].leaf != t[1].leaf);
             let all = hidden_too && (first..).zip(page).any(|(turn, _)| !shown(turn));
             for (turn, t) in (first..).zip(page) {
                 let rest = nodes.get(&t.leaf).copied().unwrap_or_default();
                 let (painted, rest) = rest.split_at(t.len.min(rest.len()));
                 nodes.insert(t.leaf, rest);
-                // A page with one turn paints one layer.
-                if page.len() > 1 && (all || (!hidden_too && shown(turn))) {
+                if several_layers && (all || (!hidden_too && shown(turn))) {
                     b.painted_objects(painted, None, 0, &mut |n, rect| {
                         if rect.width() > 0.0 && rect.height() > 0.0 && paints(n) {
-                            pieces.push(Piece { rect, leaf: t.leaf, turn });
+                            pieces.push(Piece { rect, leaf: t.leaf, turn, object: objects.len() });
+                            objects.extend(look.areas.is_some().then(|| Arc::clone(n)));
                         }
                     });
                 }
             }
             first += page.len();
-            if !sweep(pieces, left, &mut pairs) {
+            let areas = &mut look.areas;
+            let mut may_overlap = |a: &Piece, z: &Piece| {
+                let (Some(areas), Some(a), Some(z)) = (areas.as_mut(), objects.get(a.object), objects.get(z.object)) else { return true };
+                areas.may_overlap(a, z)
+            };
+            if !sweep(pieces, &mut look.left, &mut pairs, &mut may_overlap) {
                 return None;
             }
         }
@@ -377,8 +454,9 @@ fn places(slots: &[Slot], nesting: &Nesting, ocgs: &Ocgs) -> HashMap<Leaf, Place
 }
 
 /// Adds the pairs of turns of different layers whose `pieces` overlap to `pairs`, each in painting order.
-/// `left`: how many comparisons may still be made. `false` when they don't suffice.
-fn sweep(mut pieces: Vec<Piece>, left: &mut usize, pairs: &mut HashSet<(usize, usize)>) -> bool {
+/// `left`: how many comparisons may still be made. `false` when they don't suffice. `may_overlap` tells of
+/// two pieces whose boxes overlap whether they count.
+fn sweep(mut pieces: Vec<Piece>, left: &mut usize, pairs: &mut HashSet<(usize, usize)>, may_overlap: &mut dyn FnMut(&Piece, &Piece) -> bool) -> bool {
     pieces.sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
     // The pieces that reach as far right as the one looked at.
     let mut open: Vec<Piece> = vec![];
@@ -389,7 +467,8 @@ fn sweep(mut pieces: Vec<Piece>, left: &mut usize, pairs: &mut HashSet<(usize, u
             let ahead = p.rect.x0 + TOUCH < o.rect.x1;
             let over = o.rect.x0 + TOUCH < p.rect.x1 && o.rect.y0 + TOUCH < p.rect.y1 && p.rect.y0 + TOUCH < o.rect.y1;
             if ahead && over && o.leaf != p.leaf {
-                let new = pairs.insert((o.turn.min(p.turn), o.turn.max(p.turn)));
+                let pair = (o.turn.min(p.turn), o.turn.max(p.turn));
+                let new = !pairs.contains(&pair) && may_overlap(o, &p) && pairs.insert(pair);
                 cost += if new { PAIR_COST } else { REPEAT_COST };
             }
             ahead
@@ -453,9 +532,9 @@ fn in_runs(art: Vec<Arc<Node>>, lens: &[usize]) -> VecDeque<Vec<Arc<Node>>> {
     runs
 }
 
-/// The names of the layers `told`, from the bottom, as the warning gives them. Both the names and how many
-/// there are come from the file, so the list is cut short.
-fn names(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
+/// The warning that names the layers `told`, from the bottom. Both the names and how many there are come from
+/// the file, so the list is cut short.
+fn turns_warning(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
     let pages: HashMap<NodeId, &str> =
         slots.iter().filter_map(|s| if let Slot::Page(l) = s { Some((l.id, l.name.as_deref()?)) } else { None }).collect();
     let name = |leaf: &Leaf| match leaf {
@@ -463,11 +542,11 @@ fn names(told: &BTreeMap<usize, Leaf>, slots: &[Slot], ocgs: &Ocgs) -> String {
         Leaf::Group(g) => ocgs.list.get(*g).map(|o| o.name.as_str()),
     };
     let all: Vec<&str> = told.values().filter_map(name).collect();
-    let more = all.len().saturating_sub(MAX_NAMED);
+    let n = all.len().saturating_sub(MAX_NAMED);
     // test-lint: allow silent-cut the text ends with how many more names there are
     let shown: Vec<String> = all.iter().take(MAX_NAMED).map(|n| format!("`{}`", n.chars().take(MAX_NAME).collect::<String>())).collect();
-    let shown = shown.join(", ");
-    if more > 0 { format!("{shown} and {more} more") } else { shown }
+    let names = shown.join(", ");
+    if n > 0 { format!("{PAINTED_IN_TURNS} {names} and {n} more") } else { format!("{PAINTED_IN_TURNS} {names}") }
 }
 
 #[cfg(test)]
@@ -479,7 +558,12 @@ mod tests {
     use crate::import_scan::Ocg;
 
     fn piece(x: f64, width: f64, leaf: usize, turn: usize) -> Piece {
-        Piece { rect: Rect::new(x, 0.0, x + width, 10.0), leaf: Leaf::Group(leaf), turn }
+        Piece { rect: Rect::new(x, 0.0, x + width, 10.0), leaf: Leaf::Group(leaf), turn, object: turn }
+    }
+
+    /// [`super::sweep`] by boxes alone.
+    fn sweep(pieces: Vec<Piece>, left: &mut usize, pairs: &mut HashSet<(usize, usize)>) -> bool {
+        super::sweep(pieces, left, pairs, &mut |_, _| true)
     }
 
     /// The sweep finds the pairs of different layers that overlap, in painting order, and not those
@@ -537,8 +621,8 @@ mod tests {
         ocgs.list.extend([long.as_str(), "B", "C", "D", "E", "F"].map(ocg));
         let told = |n: usize| (0..n).map(|g| (g, Leaf::Group(g))).collect::<BTreeMap<_, _>>();
         let cut = "é".repeat(40);
-        assert_eq!(names(&told(4), &[], &ocgs), format!("`{cut}`, `B`, `C`, `D`"));
-        assert_eq!(names(&told(6), &[], &ocgs), format!("`{cut}`, `B`, `C`, `D` and 2 more"));
+        assert_eq!(turns_warning(&told(4), &[], &ocgs), format!("{PAINTED_IN_TURNS} `{cut}`, `B`, `C`, `D`"));
+        assert_eq!(turns_warning(&told(6), &[], &ocgs), format!("{PAINTED_IN_TURNS} `{cut}`, `B`, `C`, `D` and 2 more"));
     }
 
     /// Objects next to each other take two comparisons each at most, however many there are, and a limit
