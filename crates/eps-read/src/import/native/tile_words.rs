@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::Vec2;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::art_size;
 use vectorcraft_doc::{Appearance, AppearanceItem, PatternDef, SymbolBoxes};
@@ -24,6 +25,9 @@ const BYTES_AS_ONE: usize = 64;
 /// multiple: their fonts can differ.
 const MAX_LARGER: f64 = 1.5;
 
+/// The sine of the most that the lines of two repeats on one line can turn from each other.
+const MAX_TURN: f64 = 0.03;
+
 /// The most positions of a tile looked at for a text of the page.
 const MAX_REPEATS: f64 = 10_000.0;
 
@@ -31,20 +35,34 @@ const MAX_REPEATS: f64 = 10_000.0;
 struct TileText {
     words: HashSet<String>,
     bounds: Rect,
-    /// The type's space → the tile's art.
-    xf: Affine,
-    /// Its lines run down.
-    vertical: bool,
+    /// The tile's art turned so that the lines of the type run across → the tile's art.
+    level: Affine,
+    /// Its box in the turned art.
+    level_box: Rect,
 }
 
 impl TileText {
-    /// Do the lines of this type run across the page, rather than up or down it, where `at` places the
-    /// pattern?
-    fn runs_across(&self, at: Affine) -> bool {
-        let [a, b, c, d, ..] = (at * self.xf).as_coeffs();
-        let (x, y) = if self.vertical { (c, d) } else { (a, b) };
-        x.abs() >= y.abs()
+    /// The way the lines of this type run on the page where `at` places the pattern.
+    fn along(&self, at: Affine) -> Vec2 {
+        let [x, y, ..] = (at * self.level).as_coeffs();
+        Vec2::new(x, y)
     }
+}
+
+/// The turn after which lines that run along `along` run across.
+fn leveling(along: Vec2) -> Affine {
+    craft_geom::rotate_deg(-along.y.atan2(along.x).to_degrees())
+}
+
+/// The box of `n`, whose own box is `b`, once `turn` turns it.
+fn turned_box(n: &Node, b: Rect, turn: Affine) -> Option<Rect> {
+    let [cos, sin, ..] = turn.as_coeffs();
+    if cos.abs().min(sin.abs()) < 1e-6 {
+        return Some(turn.transform_rect_bbox(b));
+    }
+    let mut turned = n.clone();
+    turned.transform(turn, false);
+    turned.visual_bounds()
 }
 
 /// A pattern whose tile has type that shows.
@@ -201,10 +219,10 @@ impl<'a> TilePlaces<'a> {
         found
     }
 
-    /// Does a pattern draw page text with the words `words` and the box `b` on the object it paints, as one
-    /// repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])?
+    /// Does a pattern draw the page text `n` with the words `words` and the box `b` on the object it paints,
+    /// as one repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])?
     /// `false` once `work`, the comparisons left, runs out.
-    fn draws(&self, words: &[String], b: Rect, work: &mut usize) -> bool {
+    fn draws(&self, n: &Node, (words, b): (&[String], Rect), work: &mut usize) -> bool {
         let compared = words.iter().map(|w| bytes_cost(w)).fold(0, usize::saturating_add);
         for place in &self.places {
             if !spend(work, 1) {
@@ -221,7 +239,7 @@ impl<'a> TilePlaces<'a> {
             if words.iter().any(|w| !texts.iter().any(|t| t.words.contains(w))) {
                 continue;
             }
-            if drawn_alone((tile, place), &texts, (words, b), work) || drawn_together((tile, place), &texts, (words, b), work) {
+            if drawn_alone((tile, place), &texts, (words, b), work) || drawn_together((tile, place), &texts, (n, words, b), work) {
                 return true;
             }
         }
@@ -235,33 +253,42 @@ fn drawn_alone(on: (&Tile<'_>, &Place<'_>), texts: &[&TileText], (words, b): (&[
     let whole: Vec<&TileText> = texts.iter().copied().filter(|t| words.iter().all(|w| t.words.contains(w))).collect();
     let middle = Rect::from_center_size(b.center(), (0.0, 0.0)).inflate(OUTLINE_REACH, OUTLINE_REACH);
     let mut found = false;
-    each_repeat(on, &whole, middle, work, |_, drawn| found |= about_there(b, drawn));
+    each_repeat(on, &whole, middle, work, |_, drawn, _| found |= about_there(b, drawn));
     found
 }
 
-/// Do two or more repeats of `texts` whose middles are in the box `b` have every one of `words` between
-/// them, and take up about as much as `b`, which is one line of them? The page can have the repeats
-/// on a line as one text.
-fn drawn_together(on: (&Tile<'_>, &Place<'_>), texts: &[&TileText], (words, b): (&[String], Rect), work: &mut usize) -> bool {
+/// Do two or more repeats of `texts` whose middles are on the page text `n` have every one of `words`
+/// between them, and take up about as much as `n`, which is one line of them? `b` is the box of `n`. The
+/// page can have the repeats on a line as one text. All is measured with the page turned so that the line
+/// runs across.
+fn drawn_together(on: (&Tile<'_>, &Place<'_>), texts: &[&TileText], (n, words, b): (&Node, &[String], Rect), work: &mut usize) -> bool {
     let at = on.1.at;
     // Type that runs as the first of them does makes the line, and is as thick as one repeat of it.
-    let across = texts.first().is_some_and(|t| t.runs_across(at));
-    let thickness = |r: Rect| if across { r.height() } else { r.width() };
+    let Some(along) = texts.first().map(|t| t.along(at)) else { return false };
+    let parallel = |t: &TileText| {
+        let own = t.along(at);
+        own.cross(along).abs() <= MAX_TURN * own.hypot() * along.hypot()
+    };
+    let turn = leveling(along);
+    if !spend(work, cost_of(n)) {
+        return false;
+    }
+    let Some(line) = turned_box(n, b, turn) else { return false };
     let (mut joined, mut all, mut thickest) = (0_usize, None::<Rect>, 0.0_f64);
-    let mut used: Vec<Option<bool>> = texts.iter().map(|t| (t.runs_across(at) == across).then_some(false)).collect();
-    each_repeat(on, texts, b, work, |i, drawn| {
-        if let Some(Some(used)) = used.get_mut(i)
-            && b.contains(drawn.center())
-        {
+    let mut used: Vec<Option<bool>> = texts.iter().map(|t| parallel(t).then_some(false)).collect();
+    each_repeat(on, texts, b, work, |i, _, at| {
+        let (Some(text), Some(Some(used))) = (texts.get(i), used.get_mut(i)) else { return };
+        let drawn = (turn * at * text.level).transform_rect_bbox(text.level_box);
+        if line.contains(drawn.center()) {
             *used = true;
             joined += 1;
             all = Some(all.map_or(drawn, |all| all.union(drawn)));
-            thickest = thickest.max(thickness(drawn));
+            thickest = thickest.max(drawn.height());
         }
     });
     joined > 1
-        && thickness(b) <= thickest * MAX_LARGER
-        && all.is_some_and(|all| about_there(b, all))
+        && line.height() <= thickest * MAX_LARGER
+        && all.is_some_and(|all| about_there(line, all))
         && words.iter().all(|w| texts.iter().zip(&used).any(|(t, used)| *used == Some(true) && t.words.contains(w)))
 }
 
@@ -273,9 +300,9 @@ fn about_there(b: Rect, drawn: Rect) -> bool {
 }
 
 /// Calls `f` with the index and the box of each repeat of `texts`, type in the tile, that shows on the
-/// object at the place and whose tile can reach `region`. Calls it for none when `work` runs out or
-/// [`Tile::search_cost`] gives nothing.
-fn each_repeat((tile, place): (&Tile<'_>, &Place<'_>), texts: &[&TileText], region: Rect, work: &mut usize, mut f: impl FnMut(usize, Rect)) {
+/// object at the place and whose tile can reach `region`, and with where the tile's art is placed for it.
+/// Calls it for none when `work` runs out or [`Tile::search_cost`] gives nothing.
+fn each_repeat((tile, place): (&Tile<'_>, &Place<'_>), texts: &[&TileText], region: Rect, work: &mut usize, mut f: impl FnMut(usize, Rect, Affine)) {
     if texts.is_empty() {
         return;
     }
@@ -292,7 +319,7 @@ fn each_repeat((tile, place): (&Tile<'_>, &Place<'_>), texts: &[&TileText], regi
         for (i, text) in texts.iter().enumerate() {
             let drawn = at.transform_rect_bbox(text.bounds);
             if !drawn.intersect(place.bounds).is_zero_area() {
-                f(i, drawn);
+                f(i, drawn, at);
             }
         }
     }
@@ -362,8 +389,12 @@ fn shown_texts(n: &Node, clip: Option<Rect>, depth: usize, out: &mut Vec<TileTex
         && clip.is_none_or(|clip| !clip.intersect(bounds).is_zero_area())
     {
         let words: HashSet<String> = whole_words(n).into_iter().collect();
-        if !words.is_empty() {
-            out.push(TileText { words, bounds, xf: t.xf, vertical: t.vertical });
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        let turn = leveling(if t.vertical { Vec2::new(c, d) } else { Vec2::new(a, b) });
+        if !words.is_empty()
+            && let Some(level_box) = turned_box(n, bounds, turn)
+        {
+            out.push(TileText { words, bounds, level: turn.inverse(), level_box });
         }
     }
     let inside = match n.clipping_path() {
@@ -404,7 +435,7 @@ fn take_within(objects: &mut Vec<Vec<Arc<Node>>>, doc: &Document, non_printing: 
         let (mut drawn, mut rest, mut type_left) = (vec![], vec![], false);
         for n in object {
             let words = whole_words(&n);
-            if !words.is_empty() && n.visual_bounds().is_some_and(|b| tiles.draws(&words, b, &mut work)) {
+            if !words.is_empty() && n.visual_bounds().is_some_and(|b| tiles.draws(&n, (words.as_slice(), b), &mut work)) {
                 drawn.push(n);
             } else {
                 type_left |= !words.is_empty();
@@ -689,22 +720,57 @@ mod tests {
         ] {
             assert_eq!(taken(text, doc), found, "{what}");
         }
-        // The box, its pattern and the text of the page turned together: the line runs down.
-        let turn = craft_geom::rotate_deg(90.0);
-        let mut turned = one.clone();
-        let mut painted = Node::clone(&members(&mut turned)[0]);
-        painted.transform(turn, false);
-        let placed = Paint::Pattern { pattern: "Words".into(), xf: turn };
-        painted.appearance = Appearance::basic(placed, Paint::None, 0.0).into();
-        *members(&mut turned) = vec![Arc::new(painted)];
-        for (what, text, found) in [
-            ("two repeats down", typed("Words Words", 10.0, 100.0), true),
-            ("over several lines down, larger", sized("Words", 24.0, 10.0, 104.0), false),
-        ] {
-            let mut text = Node::clone(&text);
-            text.transform(turn, false);
-            assert_eq!(taken(Arc::new(text), &turned), found, "{what}");
+        // The box, its pattern and the text of the page turned together: the line runs down, up or at an angle.
+        for degrees in [90.0, -90.0, 180.0, 45.0, -30.0, 160.0] {
+            let turn = craft_geom::rotate_deg(degrees);
+            let mut turned = one.clone();
+            let mut painted = Node::clone(&members(&mut turned)[0]);
+            painted.transform(turn, false);
+            let placed = Paint::Pattern { pattern: "Words".into(), xf: turn };
+            painted.appearance = Appearance::basic(placed, Paint::None, 0.0).into();
+            *members(&mut turned) = vec![Arc::new(painted)];
+            for (what, text, found) in [
+                ("three repeats", typed("Words Words Words", 10.0, 100.0), true),
+                ("another word after a repeat", typed("Words Other", 10.0, 100.0), false),
+                ("over several lines, larger", sized("Words Words", 24.0, 10.0, 104.0), false),
+            ] {
+                let mut text = Node::clone(&text);
+                text.transform(turn, false);
+                assert_eq!(taken(Arc::new(text), &turned), found, "{what}, turned by {degrees}");
+            }
         }
+    }
+
+    /// Repeats of type that runs up in its tile are joined along the line that the page draws, and a text
+    /// that runs across them is not theirs.
+    #[test]
+    fn repeats_of_turned_type_are_joined_along_its_line() {
+        let turn = craft_geom::rotate_deg(-60.0);
+        let turned = |spelled: &str, size: f64| {
+            let mut n = Node::clone(&sized(spelled, size, 0.0, 0.0));
+            n.transform(Affine::translate((40.0, 40.0)) * turn, false);
+            Arc::new(n)
+        };
+        let width = |spelled: &str| typed(spelled, 0.0, 0.0).visual_bounds().unwrap().width();
+        let step = width("Words Words") - width("Words");
+        // Two texts of the tile, one after the other on a line.
+        let mut second = Node::clone(&turned("Other", 8.0));
+        let along = turn * craft_geom::Point::new(step, 0.0);
+        second.transform(Affine::translate(along.to_vec2()), false);
+        let doc = tiled(vec![turned("Words", 8.0), Arc::new(second)], &|n| {
+            *n = {
+                let mut whole = rectangle(0.0, 0.0, 200.0, 200.0);
+                whole.appearance = n.appearance.clone();
+                whole
+            }
+        });
+        // What is at (x, 40) in the tile is at (x, 40) on the page too, one tile up.
+        assert!(taken(turned("Words Other", 8.0), &doc), "the two texts as one");
+        assert!(!taken(turned("Words Other", 24.0), &doc), "as large as several lines");
+        let mut across = Node::clone(&turned("Words Other", 8.0));
+        let middle = across.visual_bounds().unwrap().center();
+        across.transform(Affine::translate(middle.to_vec2()) * craft_geom::rotate_deg(75.0) * Affine::translate(-middle.to_vec2()), false);
+        assert!(!taken(Arc::new(across), &doc), "across their line");
     }
 
     /// Tiles so small that a great many of them reach the text aren't searched.

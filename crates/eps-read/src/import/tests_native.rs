@@ -9403,10 +9403,15 @@ fn page_type_without_outlines_or_beside_unread_art_keeps_the_pdf_part() {
 /// The page of a file whose pattern Words draws "Point" from (30, 60), as text, beside the lines `lines`
 /// of [`pdf_part_with_lines`].
 fn pdf_part_with_a_tiles_text(lines: &[f64]) -> Document {
+    pdf_part_with_text(lines, "Point", (30.0, 60.0))
+}
+
+/// The page [`pdf_part_with_lines`] gives for `lines`, with the text `spelled` of 8 points from `at`.
+fn pdf_part_with_text(lines: &[f64], spelled: &str, at: (f64, f64)) -> Document {
     let mut page = pdf_part_with_lines(lines);
     let layer = page.layers[0].id;
     let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(30.0, 60.0), "Point", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(at.0, at.1), spelled, style);
     let id = page.alloc_id();
     page.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     page
@@ -9430,6 +9435,23 @@ fn page_text_that_a_patterns_tile_draws_opens_from_the_layers() {
         let counted: Vec<&String> = notes.iter().filter(|n| n.ends_with(PAGE_TYPE_AS_OUTLINES)).collect();
         assert_eq!(counted.len(), usize::from(!lines.is_empty()), "{what}: {notes:?}");
         assert!(counted.iter().all(|n| n.starts_with("2 ")), "{what}: {notes:?}");
+    }
+}
+
+/// A file whose page joins two repeats of a pattern's tile into one text opens from its layers. With a word that
+/// the tile doesn't have in place of the second repeat, it keeps its PDF part.
+#[test]
+fn page_text_that_joins_two_repeats_of_a_tile_opens_from_the_layers() {
+    let doc = document_of(&[point_frame(2.0, 5.0)], &[story("Point\\r", &[0], "/0 0", "/1 8.0")]);
+    let tile = typed_tile(&text_object(0)).replace("(Words) 0 0 100 100", "(Words) 0 0 26 20");
+    let art = native_with_text(&(tile + &layer("Art", true, &(square(10, 10) + "\n" + WORDS_BOX))), &doc);
+    for (spelled, opens) in [("Point Point", true), ("Point Other", false)] {
+        // The second repeat across and the third up.
+        let page = pdf_part_with_text(&[], spelled, (28.0, 55.0));
+        let (d, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(read, opens, "{spelled}: {notes:?}");
+        let left = if opens { vec![] } else { vec![spelled.to_string()] };
+        assert_eq!(all_texts(&d), left, "{spelled}: {notes:?}");
     }
 }
 
