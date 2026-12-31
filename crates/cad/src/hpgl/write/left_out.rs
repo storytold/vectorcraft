@@ -383,7 +383,7 @@ fn without_made_masks(nodes: &[Arc<Node>], makes: &mut HashMap<*const Node, bool
 }
 
 /// Does `art`, the art of an opacity mask, hold live objects, symbol instances, placed files or geometry
-/// effects, also in the masks in it?
+/// effects, of an object or of one of its fills and strokes, also in the masks in it?
 fn makes_art(art: &Node) -> bool {
     let mut makes = false;
     vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
@@ -396,7 +396,10 @@ fn makes_art(art: &Node) -> bool {
                 | NodeKind::PlacedDocument(_)
                 | NodeKind::Intertwine { .. }
         );
-        makes = makes || live || vectorcraft_effects::has_geometry(&n.appearance.effects);
+        makes = makes
+            || live
+            || vectorcraft_effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|item| vectorcraft_effects::has_geometry(item.effects()));
     });
     makes
 }

@@ -16,7 +16,7 @@ use vectorcraft_doc::overprint::{
 use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, stain};
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
-use super::exporter::{address, covers};
+use super::exporter::{address, covers, rects_share_area};
 use super::nodes::{OPACITY_KNOCKS_OUT, character_overprints};
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::parts::{Whole, marker_runs, run_paints};
@@ -338,6 +338,15 @@ fn paints_brushed_stroke(art: &Node, instance: &Node) -> bool {
         let clipped = || (0..o.path.len()).any(clipped_in);
         part(art, &o.path).and_then(|n| n.appearance.stroke()).is_some_and(|stroke| stroke.visible && stroke.brush.is_some()) && !clipped()
     })
+}
+
+/// The box of the path that the fills and strokes of `n` paint on, for a path or compound path without
+/// effects of its own.
+fn plain_path_box(n: &Node) -> Option<Rect> {
+    if !n.appearance.effects.is_empty() {
+        return None;
+    }
+    vectorcraft_brush::node_bezpath(n).map(|path| path.bounding_box())
 }
 
 fn transparent_gradient(p: &Paint) -> bool {
@@ -1266,11 +1275,24 @@ impl<'s, 'a> Search<'s, 'a> {
     fn rows(&mut self, n: &Node, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
         // A paint at opacity 0 draws nothing that blends or overprints.
         let shown = self.sought == Sought::Transparency;
+        let path = std::cell::LazyCell::new(|| if text.is_none() { plain_path_box(n) } else { None });
+        // A row of a path counts where it paints, within `reach` of the path. The box of the object holds
+        // all of them.
+        let path_reaches = |reach: f64| page.is_none_or(|page| (*path).is_none_or(|path| rects_share_area(path.inflate(reach, reach), page)));
         n.appearance.items.iter().filter(|i| i.visible() && (shown || i.opacity() > 0.0)).any(|i| match i {
             AppearanceItem::Fill(fl) => {
-                matches!(fl.paint, Paint::Pattern { .. }) && text.is_none_or(|text| text.reaches(page, 0.0)) && self.paint(&fl.paint, fl.opacity, at)
+                matches!(fl.paint, Paint::Pattern { .. })
+                    && text.is_none_or(|text| text.reaches(page, 0.0))
+                    && (!fl.effects.is_empty() || path_reaches(0.0))
+                    && self.paint(&fl.paint, fl.opacity, at)
             }
-            AppearanceItem::Stroke(st) => !st.paint.is_none() && st.width > 0.0 && self.stroke(n, st, page, at, text),
+            // Brush art counts where its pieces are.
+            AppearanceItem::Stroke(st) => {
+                !st.paint.is_none()
+                    && st.width > 0.0
+                    && (st.brush.is_some() || (matches!(st.paint, Paint::Pattern { .. }) && (!st.effects.is_empty() || path_reaches(st.reach()))))
+                    && self.stroke(n, st, page, at, text)
+            }
         })
     }
 
@@ -1864,6 +1886,30 @@ mod tests {
         ] {
             ex.shown = shown;
             assert_eq!((ex.shows_transparency(page, room), ex.blends_with_paper(page, room)), expected, "shown: {shown:?}");
+        }
+    }
+
+    /// Tiles count on the pages that the fill or stroke they paint reaches. A wider stroke of the same object
+    /// can reach another page.
+    #[test]
+    fn a_pattern_counts_where_the_fill_or_stroke_with_it_paints() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Node { blend: BlendMode::Multiply, ..painted(Paint::solid(Color::BLACK)) };
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let tiles = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let look = |fill: Paint| Appearance::basic(fill, Paint::solid(Color::BLACK), 40.0);
+        let mut narrow = look(Paint::None);
+        let stroke = StrokeLayer { paint: tiles.clone(), width: 2.0, ..narrow.stroke().unwrap().clone() };
+        narrow.items.push(AppearanceItem::Stroke(stroke));
+        let set = crate::PdfSettings::default();
+        for (case, look) in [("fill", look(tiles)), ("narrow stroke", narrow)] {
+            let mut d = d.clone();
+            let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let ex = Exporter::new(&d, &set);
+            let blends = [(40.0, 60.0), (62.0, 80.0), (100.0, 200.0)]
+                .map(|(x0, x1)| ex.blends_with_paper(Rect::new(x0, 0.0, x1, 50.0), vectorcraft_doc::MAX_SYMBOL_NODES));
+            assert_eq!(blends, [true, false, false], "{case}");
         }
     }
 
