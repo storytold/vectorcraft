@@ -979,6 +979,7 @@ impl Parts<'_> {
 
     /// `n` drawn alone, visible, at full opacity in normal blending (its record carries those).
     fn draw(&mut self, n: &Node) -> Record {
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         let name = n.display_name();
         let mut part = n.clone();
         self.art.push(Arc::new(Node { visible: true, opacity: 1.0, ..n.clone() }));

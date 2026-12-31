@@ -2601,7 +2601,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     }
     let art = vectorcraft_render::instance_art(&sym.art, c);
     let row = rasterfx::split_at(d, c);
-    let before = has_raster.then(|| Unexpanded::of(d, true, false, raster));
+    let before = has_raster.then(|| Unexpanded::of(d, effects::shows_placed_document(&d.symbol_boxes(), c), true, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
     *budget -= count;
     let mut v = c.clone();

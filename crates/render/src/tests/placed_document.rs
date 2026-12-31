@@ -3936,6 +3936,36 @@ fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
     assert!(!read(hidden), "nothing draws it");
 }
 
+/// A document that shows more files than stay read is measured with all of them read: the brush art of the
+/// first file and of the last one both count, and drawing it before does not change the size.
+#[test]
+fn output_is_measured_with_every_file_read_past_the_limit() {
+    let _serial = serial();
+    const SIZE: usize = 4 << 20;
+    const FILES: usize = 72;
+    let brushed = || {
+        let mut bytes = b"nib measured with many".to_vec();
+        bytes.resize(SIZE, b' ');
+        bytes
+    };
+    // Its box is (10, 10)–(90, 50), and its nib paints 20 pt left of x 10.
+    let mut d = doc_with("nib-many-first", &brushed());
+    let l = d.layers[0].id;
+    let id = |i: usize| 100 + u64::try_from(i).unwrap();
+    for i in 1..FILES {
+        let last = i + 1 == FILES;
+        let key = format!("nib-many-{i}");
+        d.images.insert(key.clone(), ImageBlob::new("application/json", if last { brushed() } else { vec![0; SIZE] }));
+        // The last one is mirrored in the same box.
+        let xf = if last { Affine::new([-2.0, 0.0, 0.0, 2.0, 90.0, 10.0]) } else { Affine::translate((10.0, 10.0)) * Affine::scale(2.0) };
+        d.insert(Some(l), i, placed_node(id(i), &key, 40.0, 20.0, xf)).unwrap();
+    }
+    for time in ["first", "again"] {
+        let b = encode::read_output_bounds(&d).unwrap();
+        assert!(b.x0 < -5.0 && b.x1 > 105.0, "measured {time}: {b:?}");
+    }
+}
+
 /// The brush art of a placed file in a hidden layer paints over the orange on the layer below: with
 /// its own blend mode it is a layer of its own in the first PSD, before anything read the file.
 #[test]

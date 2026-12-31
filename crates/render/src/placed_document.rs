@@ -2145,6 +2145,13 @@ pub fn read_drawn_files(doc: &Document) {
             }
         }
     }
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+    // Keep cached root bytes available while reading nested files.
+    for p in &drawn_placements(doc, None, false) {
+        if let Some(blob) = doc.images.get(&p.key) {
+            let _ = vectorcraft_doc::placed_document::full_bytes_cached(p, blob);
+        }
+    }
     read(doc, None, 0, &mut HashSet::new());
 }
 
