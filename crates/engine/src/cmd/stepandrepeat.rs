@@ -551,7 +551,9 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     // The pitch and the first cell's place are rounded up, so neighbors never come closer than asked
     // and the first cell stays inside the sheet.
     let symbols = super::object::aligned_symbols(art_doc);
-    let aligned = art_roots.iter().filter_map(|r| art_doc.node(*r)).any(|n| super::object::snaps_after_edit(n, &symbols));
+    // A trial has taken a separate cut out of the artwork.
+    let separate_cut = cut_output.as_ref().and_then(|output| d.node(output.cut));
+    let aligned = art_roots.iter().filter_map(|r| art_doc.node(*r)).chain(separate_cut).any(|n| super::object::snaps_after_edit(n, &symbols));
     let whole = |v: f64| if aligned { (v - GRID_EPS).ceil() } else { v };
     // A half turn about the center maps x to 2 × center − x. On the pixel grid, twice the center is
     // rounded up to whole points, so a turned copy also moves its objects by whole points; it then

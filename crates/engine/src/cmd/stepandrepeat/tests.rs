@@ -4189,6 +4189,26 @@ fn repeats_a_whole_clip_with_an_independent_bridged_cut() {
     }
 }
 
+/// Only the separate cut is on the pixel grid, and the clip group beside it is not.
+#[test]
+fn a_separate_pixel_aligned_cut_keeps_its_place_against_a_whole_clip_in_every_copy() {
+    let (mut s, cut) = setup();
+    s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
+    let art = repeat_rectangle(&mut s, 70.0, 40.0);
+    let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, mask, cut]})).unwrap();
+    let r = s.execute(CMD, &json!({"columns": 3, "gapX": 0.25, "cutId": cut, "cutLayer": "Die Cut"})).unwrap();
+    let places = |key: &str| r[key].as_array().unwrap().iter().map(|id| bounds(&s, id.as_u64().unwrap()).0).collect::<Vec<_>>();
+    let (artwork, cuts) = (places("ids"), places("cutIds"));
+    assert_eq!((artwork.len(), cuts.len()), (3, 3));
+    for i in 0..3 {
+        let moved = 51.0 * i as f64;
+        assert!((cuts[i] - cuts[0] - moved).abs() < EPS, "cut {i}: {cuts:?}");
+        assert!((artwork[i] - artwork[0] - moved).abs() < EPS, "artwork {i}: {artwork:?}");
+    }
+}
+
 fn repeat_rectangle(s: &mut Session, x: f64, width: f64) -> u64 {
     s.execute("shape.rectangle", &json!({"x": x, "y": 5, "width": width, "height": 20})).unwrap()["id"].as_u64().unwrap()
 }

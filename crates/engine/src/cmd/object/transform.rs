@@ -521,6 +521,7 @@ fn uses_pattern_tiles(node: &Node) -> bool {
 }
 
 fn note_transform_patterns(s: &mut Session, p: &Value, uses: bool) -> bool {
+    // test-lint: allow ignored-type the commands check it with `check_switches`
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     if uses {
         s.note_journal("patterns", json!(on));
