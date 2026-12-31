@@ -55,14 +55,120 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }
 
+/// The type of [`doc_with_type`] in perspective through `projection`.
+fn doc_with_projected_type(projection: [f64; 9]) -> (Document, NodeId, Selection, Homography) {
+    let (mut d, id, s) = doc_with_type();
+    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    attachment.projection = Some(projection);
+    let projection = attachment.homography().unwrap();
+    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+    (d, id, s, projection)
+}
+
+/// Checks the box, the handles, the drags and the arrow keys of the second character of the horizontal, unscaled type
+/// `id`, which the canvas draws through `page`, away from where it is stored. `resize` lists the cursors of the vertical,
+/// the proportional and the horizontal scale handle.
+fn assert_follows_the_drawn_character(d: &Document, id: NodeId, s: &Selection, resize: [Cursor; 3], page: impl Fn(Point) -> Point) {
+    let p = paint();
+    // Zoomed in, so that the handles of one letter do not overlap.
+    let cx = ToolContext { zoom: 4.0, ..cx(d, s, &p) };
+    let mut tool = TouchTypeTool { target: Some((id, 1)), ..Default::default() };
+    let flat = quad(&tool, &cx);
+    let [tl, tr, br, bl] = flat;
+    let corners: Vec<Point> = tool
+        .overlays(&cx)
+        .iter()
+        .filter_map(|o| match o {
+            Overlay::Line { a, .. } => Some(*a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(corners.len(), 4);
+    for (corner, stored) in corners.iter().zip(flat) {
+        assert!(corner.distance(page(stored)) < 1e-6, "{corner:?} is not where {stored:?} is drawn");
+    }
+    // The resize cursors point the way each handle is dragged on the canvas.
+    let shown = [tl, tr, br].map(|p| tool.cursor(&cx, page(p), Mods::default()));
+    assert_eq!(shown, resize);
+    assert_eq!(tool.cursor(&cx, page(tl.midpoint(br)), Mods::default()), Cursor::Move);
+    assert_eq!(tool.cursor(&cx, tl.midpoint(br), Mods::default()), Cursor::Arrow, "nothing is drawn at the stored place");
+
+    // The lower-left handle moves the character with the pointer.
+    let acts = drag(&mut tool, &cx, page(bl), page(bl + Vec2::new(6.0, -4.0)));
+    let moved = preview(&acts[1]);
+    assert!(close(moved["dx"].as_f64().unwrap(), 6.0) && close(moved["dy"].as_f64().unwrap(), 4.0), "{moved}");
+    // The lower-right handle at half the width again.
+    let acts = drag(&mut tool, &cx, page(br), page(br + Vec2::new((br.x - bl.x) / 2.0, 0.0)));
+    let scaled = preview(&acts[1]);
+    assert!(close(scaled["hScale"].as_f64().unwrap(), 150.0), "{scaled}");
+    // The top handle, a quarter turn counter-clockwise about the pen position.
+    let pivot = {
+        let (_, t, b) = tool.current(&cx).unwrap();
+        t.xf * b.pivot
+    };
+    let top = tl.midpoint(tr);
+    let r = top - pivot;
+    let acts = drag(&mut tool, &cx, page(top), page(pivot + Vec2::new(r.y, -r.x)));
+    let turned = preview(&acts[1]);
+    assert!(close(turned["rotation"].as_f64().unwrap(), 90.0), "{turned}");
+
+    // An arrow key moves the character by one point on the canvas.
+    let pen = {
+        let (_, t, b) = tool.current(&cx).unwrap();
+        t.xf * b.pen
+    };
+    let acts = tool.key(&cx, ToolKey::Right, Mods::default());
+    let [Action::Exec(command, nudge)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(command, "text.touchType");
+    let by = |key: &str| nudge.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    let to = page(pen + Vec2::new(by("dx"), -by("dy")));
+    assert!(to.distance(page(pen) + Vec2::new(1.0, 0.0)) < 1e-6, "{nudge}");
+}
+
+#[test]
+fn the_box_and_the_drags_follow_projected_type() {
+    let (d, id, s, projection) = doc_with_projected_type([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
+    let resize = [Cursor::ResizeV, Cursor::ResizeNeSw, Cursor::ResizeH];
+    assert_follows_the_drawn_character(&d, id, &s, resize, |p| projection.apply(p).unwrap());
+}
+
+#[test]
+fn the_box_and_the_drags_follow_type_in_a_turned_blend_key() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(craft_geom::Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let mut s = Selection::default();
+    s.add(id);
+    let resize = [Cursor::ResizeH, Cursor::ResizeNwSe, Cursor::ResizeV];
+    assert_follows_the_drawn_character(&d, id, &s, resize, |p| m * p);
+}
+
+/// Past the horizon of the type's perspective a drag has no character to move: it previews nothing there and goes on
+/// when the pointer is back.
+#[test]
+fn a_drag_past_the_horizon_previews_nothing() {
+    // Drawn left of x = 500.
+    let (d, id, s, projection) = doc_with_projected_type([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut tool = TouchTypeTool { target: Some((id, 1)), ..Default::default() };
+    let from = quad(&tool, &cx)[3];
+    let [at, back] = [from, from + Vec2::new(6.0, -4.0)].map(|p| projection.apply(p).unwrap());
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)), vec![]);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 600.0, at.y)), vec![]);
+    let acts = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, back.x, back.y));
+    assert_eq!(acts[0], Action::Begin("Touch Type".into()));
+    let moved = preview(&acts);
+    assert!(close(moved["dx"].as_f64().unwrap(), 6.0) && close(moved["dy"].as_f64().unwrap(), 4.0), "{moved}");
+}
+
 /// A click on type in perspective selects the character drawn there.
 #[test]
 fn a_click_selects_the_character_under_projected_type() {
-    let (mut d, id, s) = doc_with_type();
-    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
-    attachment.projection = Some([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
-    let projection = attachment.homography().unwrap();
-    d.node_mut(id).unwrap().extras_mut().perspective = Some(Box::new(attachment));
+    let (d, id, s, projection) = doc_with_projected_type([0.5, 0.0, 200.0, 0.0, 0.5, 50.0, 0.0002, 0.0, 1.0]);
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut tool = TouchTypeTool::default();
@@ -552,7 +658,7 @@ fn touch_type_direction_boundary_offers_only_vertical_movement() {
     let at = lay.glyphs.iter().position(|g| g.byte == 4).unwrap();
     let b = char_box(&text, &lay, at).unwrap();
     assert!(!b.kerned, "the previous logical character has a different reading direction");
-    let params = TouchTypeTool::nudge_params(NodeId(1), &text, &b, -5.0, -3.0);
+    let params = TouchTypeTool::move_params(NodeId(1), &text, &b, Vec2::new(-5.0, -3.0));
     assert!(params.get("dx").is_none(), "{params}");
     assert!(params.get("dy").is_some(), "{params}");
 }

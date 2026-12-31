@@ -29921,7 +29921,10 @@ The Touch Type tool (`touchType`, Shift+T) changes one character at a time. A cl
 (`pointer_gesture` with `touchType`) selects the object and that character and shows a box around the character.
 Dragging the box or its lower-left handle moves the character along its line and up or down. The upper-left handle
 scales it vertically, the lower-right handle scales it horizontally, the upper-right handle scales it proportionally,
-and the handle in the middle of the top edge rotates it about its pen position on the baseline. Escape lets go of the character. Each
+and the handle in the middle of the top edge rotates it about its pen position on the baseline. The box and its handles are where the canvas draws the character, also for type in
+perspective and for type in a blend key that the blend moves or turns, and there a drag and an arrow key are measured on
+the canvas. An edit that changes the size of a blend key makes the blend place the key again, which moves all its
+characters. Escape lets go of the character. Each
 drag is one `text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte
 offset of the character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and
 `end` give its bytes. `dx` (document points, in reading order) changes the kerning of the character before it on

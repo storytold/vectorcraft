@@ -1123,6 +1123,49 @@ fn a_batch_that_recreates_the_stops_retires_the_recovered_pick() {
     }
 }
 
+/// The index that the pick of a removed X field left goes back to the first stop when the stops are cleared, in one batch
+/// or in commands with no frame between them, so Delete Tab does not remove the moved stop of a list made again. It
+/// stays for a list that replaces the stops without clearing them.
+#[test]
+fn a_recovered_picks_index_does_not_outlive_the_stops_it_was_moved_in() {
+    for case in ["batch", "batch with an empty list", "commands", "replaced"] {
+        let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+        panel.wheel_field("X:", 5);
+        let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+        let mut app = panel.app();
+        crate::edits::end_removed(&mut app, &[gesture]);
+        assert!(!app.session.in_interaction(), "{case}: the removal keeps the preview");
+        assert_eq!(app.ui.tabs_panel.stop, 1, "{case}: the moved stop is picked");
+        let mut stops = stops_json(&current(&app).unwrap().1);
+        match case {
+            "batch" | "batch with an empty list" => {
+                let clear = if case == "batch" {
+                    json!({"command": "text.tabs.clear", "params": {"ids": [id]}})
+                } else {
+                    json!({"command": "text.tabs.set", "params": {"ids": [id], "stops": []}})
+                };
+                let commands = json!([
+                    clear,
+                    {"command": "text.tabs.set", "params": {"ids": [id], "stops": stops}},
+                ]);
+                app.run("command.batch", json!({"commands": commands})).unwrap();
+            }
+            "commands" => {
+                app.run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+                app.run("text.tabs.set", json!({"ids": [id], "stops": stops})).unwrap();
+            }
+            _ => {
+                stops.as_array_mut().unwrap().push(json!({"position": 80, "leader": "d"}));
+                app.run("text.tabs.set", json!({"ids": [id], "stops": stops})).unwrap();
+            }
+        }
+        tab_command(&mut app, DELETE_TAB);
+        drop(app);
+        let left: &[(f64, &str)] = if case == "replaced" { &[(32.0, "b"), (60.0, "c"), (80.0, "d")] } else { &[(35.0, "a"), (60.0, "c")] };
+        assert_eq!(led_stops(&panel, id), led(left), "{case}");
+    }
+}
+
 /// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document
 /// that may be open already leaves that open until a later step shows one by its tab.
 #[test]
