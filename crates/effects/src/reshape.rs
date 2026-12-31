@@ -239,14 +239,15 @@ fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
 }
 
 /// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
-/// effect that can open a closed path (Dashes to Geometry, Split at Anchors, a live-effect plug-in),
+/// effect that can open a closed path (Dashes to Geometry with a pattern, Split at Anchors, a live-effect plug-in),
 /// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset Path by a
 /// distance, Scribble, Convert to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
 fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
-    use crate::addons::path::{CLOSE, DASHES, SPLIT};
+    use crate::addons::path::{CLOSE, DASHES, SPLIT, dash_pattern};
     effects.iter().rev().filter(|e| e.visible).find_map(|e| {
         let id = e.id.as_str();
-        if matches!(id, DASHES | SPLIT) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
+        let dashed = || dash_pattern(&merged_params(id, &e.params)).is_some();
+        if id == SPLIT || (id == DASHES && dashed()) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
             return Some(true);
         }
         let outlines = || merged_params(id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0;
@@ -14360,7 +14361,9 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         if lifts_all {
             lift_all_raster(&mut p);
         } else if lifts && !kept_apart {
-            let carried = carried.map_or(0, |k| fx[at + 1..k].iter().filter(|e| !is_geometry(&e.id)).count());
+            // Hidden geometry effects stay in the list of each copy too ([`transform_piece`]).
+            let stays = |e: &&Effect| !(e.visible && is_geometry(&e.id));
+            let carried = carried.map_or(0, |k| fx[at + 1..k].iter().filter(stays).count());
             lift_later_raster(&mut p, after + carried);
         }
         pieces.push(Arc::new(p));

@@ -795,6 +795,12 @@ fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
         n.appearance.effects = of_object;
         assert_eq!(heads_of(&reshape(None, &n, None).expect("each copy an object")), [1, 1, 1, 1], "{:?}", n.appearance.effects);
     }
+    // Dashes to Geometry opens the path too, unless its pattern has no length.
+    let dashes = |params| Effect { id: crate::addons::path::DASHES.into(), params, visible: true };
+    assert!(has_transform_art(&arrow_with_own_effects(true, vec![dashes(json!({})), copying()])));
+    let none = dashes(json!({"dash1": 0, "gap1": 0}));
+    assert!(!has_transform_art(&arrow_with_own_effects(true, vec![none.clone(), copying()])));
+    assert!(has_transform_art(&arrow_with_own_effects(true, vec![split(), none, copying()])));
     // Cut after they are made, the copies are one path.
     let mut n = arrow_with_own_effects(true, vec![]);
     n.appearance.effects = vec![copying(), split()];
@@ -887,17 +893,26 @@ fn svg_filter_between_stroke_effects_preserves_shadow_offset_and_arrowheads() {
     assert_eq!(heads_of(&art), [1, 1, 1, 1]);
 }
 
-/// A shadow between two Transform effects goes with the copies of the second, each turned with its copy.
+/// A shadow between two Transform effects goes with the copies of the second, each turned with its copy, also
+/// after a hidden effect.
 #[test]
 fn copies_with_arrowheads_keep_the_shadow_a_later_transform_turns() {
     let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 10, "y": 0, "blur": 0}), visible: true };
     let turn = transform(json!({"moveV": 300, "rotate": 180, "copies": 1}));
-    let n = arrow_with_own_effects(false, vec![transform(json!({"moveV": 40, "copies": 1})), shadow, turn]);
-    let art = reshape(None, &n, None).expect("each copy an object");
-    assert_eq!(heads_of(&art), [1, 1, 1, 1]);
-    let across = |c: &Node| c.appearance.stroke()?.effects.first()?.params["x"].as_f64();
-    let shifts: Vec<i64> = leaves(&art).into_iter().filter_map(across).map(|x| x.round() as i64).collect();
-    assert_eq!((shifts.len(), shifts.iter().filter(|x| **x == 10).count(), shifts.iter().filter(|x| **x == -10).count()), (4, 2, 2), "{shifts:?}");
+    let hidden = Effect { id: "distort.roughen".into(), params: json!({}), visible: false };
+    for between in [vec![shadow.clone()], vec![hidden, shadow]] {
+        let copying = transform(json!({"moveV": 40, "copies": 1}));
+        let effects = [vec![copying], between, vec![turn.clone()]].concat();
+        let art = reshape(None, &arrow_with_own_effects(false, effects), None).expect("each copy an object");
+        assert_eq!(heads_of(&art), [1, 1, 1, 1]);
+        let across = |c: &Node| c.appearance.stroke()?.effects.iter().find(|e| e.visible)?.params["x"].as_f64();
+        let shifts: Vec<i64> = leaves(&art).into_iter().filter_map(across).map(|x| x.round() as i64).collect();
+        assert_eq!(
+            (shifts.len(), shifts.iter().filter(|x| **x == 10).count(), shifts.iter().filter(|x| **x == -10).count()),
+            (4, 2, 2),
+            "{shifts:?}"
+        );
+    }
 }
 
 /// A group of two squares side by side, each with a black fill and a white stroke, with the
