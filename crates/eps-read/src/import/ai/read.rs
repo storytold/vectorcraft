@@ -362,9 +362,9 @@ pub struct Structure {
     /// gradient, placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
     pub text_paints: HashMap<String, Arc<TypePaint>>,
-    /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
-    /// of a font apart for type whose font record keeps no version (see
-    /// `ate::Texts::with_page_widths`): none until the importer sets them.
+    /// The widths a `.ai`'s PDF part gives the characters of its fonts. They tell copies apart and
+    /// can pick the only matching face of a given version when the search is complete (see
+    /// `ate::Texts::with_page_widths`). The importer sets them.
     pub page_widths: vectorcraft_pdf::PageWidths,
     /// The file's `%AI24_LargeCanvasScale` (1 when it declares none), applied or not.
     pub canvas_scale: f64,

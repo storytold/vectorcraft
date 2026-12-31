@@ -30,8 +30,18 @@ pub enum Mode {
 pub struct McpArgs {
     /// Where the server runs tool calls.
     pub mode: Mode,
-    /// The folders the agent may open files from and save them to; both kinds have at least one.
-    pub roots: Arc<AutomationRoots>,
+    /// The files the agent may use.
+    pub files: Files,
+}
+
+/// The files the agent may use.
+#[derive(Debug)]
+pub enum Files {
+    /// Those in the folders given, to open files from and to save them to; both kinds have at least one.
+    Folders(Arc<AutomationRoots>),
+    /// Any file: no folder was given, and “Let agents use files outside their folders” is on. With `--connect` the
+    /// setting is the one of the app, which has not been asked yet.
+    Any,
 }
 
 /// The arguments as written, before they are checked against each other.
@@ -130,7 +140,8 @@ impl Given {
             return Err(format!(
                 "mcp needs --automation-read-root, a folder the agent may open files from, and --automation-write-root, a folder it may save files to: {missing}.\n\
                  {hint}\n\
-                 VectorCraft has this setup ready to copy in Preferences › AI Integrations, while Let AI agents use this window and Allow Agent Control are on."
+                 VectorCraft has this setup ready to copy in Preferences › AI Integrations, while Let AI agents use this window and Allow Agent Control are on.\n\
+                 Without either folder, mcp starts only while “Let agents use files outside their folders” is on in that page: an agent can then open, change and replace any file that you can."
             ));
         }
         let paths = |dirs: &[String]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -140,16 +151,20 @@ impl Given {
     }
 }
 
-/// Checks the arguments after `mcp` and whether `--safe-mode` came before it.
-pub fn parse(args: &[String], safe_mode: bool) -> Result<McpArgs, String> {
+/// Checks the arguments after `mcp` and whether `--safe-mode` came before it. `any_file` says whether “Let agents use files
+/// outside their folders” is on, on this computer; it counts only when no folder is given at all.
+pub fn parse(args: &[String], safe_mode: bool, any_file: impl FnOnce() -> bool) -> Result<McpArgs, String> {
     let given = Given::parse(args)?;
     let mode = given.mode(safe_mode)?;
+    if given.read_roots.is_empty() && given.write_roots.is_empty() && (matches!(mode, Mode::Connect(_)) || any_file()) {
+        return Ok(McpArgs { mode, files: Files::Any });
+    }
     let roots = given.roots(|| {
         let folder = vectorcraft_mcp::agents::default_folder().unwrap_or_else(|| "agent-files".into());
         let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft-cli".into());
         example(&exe, |key| std::env::var_os(key), &given, safe_mode, &folder)
     })?;
-    Ok(McpArgs { mode, roots })
+    Ok(McpArgs { mode, files: Files::Folders(roots) })
 }
 
 /// `folder` as the example for a Flatpak names it. `Err` says why Flatpak can't open it to the tool.
@@ -249,19 +264,44 @@ mod tests {
         ];
         for (mode, safe_mode, runs) in modes {
             for (folders, why) in incomplete {
-                let error = parse(&words(&[mode, folders].concat()), safe_mode).map(drop);
+                // Without a folder, the app that --connect names is asked.
+                if folders.is_empty() && matches!(runs, Mode::Connect(_)) {
+                    continue;
+                }
+                let error = parse(&words(&[mode, folders].concat()), safe_mode, || false).map(drop);
                 let error = error.err().unwrap_or_default();
-                assert!([READ_ROOT, WRITE_ROOT, why, "AI Integrations"].iter().all(|part| error.contains(part)), "{mode:?}: {error}");
+                let parts = [READ_ROOT, WRITE_ROOT, why, "AI Integrations", "“Let agents use files outside their folders”"];
+                assert!(parts.iter().all(|part| error.contains(part)), "{mode:?}: {error}");
                 let hint = error.lines().nth(2).unwrap_or_default();
                 assert!([" mcp ", READ_ROOT, WRITE_ROOT].iter().all(|part| hint.contains(part)), "{mode:?}: {error}");
             }
-            let error = parse(&words(&[mode, &[missing_read.as_str(), write.as_str()]].concat()), safe_mode).map(drop);
+            let error = parse(&words(&[mode, &[missing_read.as_str(), write.as_str()]].concat()), safe_mode, || false).map(drop);
             assert!(error.as_ref().is_err_and(|e| e.contains("cannot open the automation read root")), "{mode:?}: {error:?}");
-            let error = parse(&words(&[mode, &[read.as_str(), missing_write.as_str()]].concat()), safe_mode).map(drop);
+            let error = parse(&words(&[mode, &[read.as_str(), missing_write.as_str()]].concat()), safe_mode, || false).map(drop);
             assert!(error.as_ref().is_err_and(|e| e.contains("cannot open the automation write root")), "{mode:?}: {error:?}");
-            let started = parse(&words(&[mode, &[read.as_str(), write.as_str()]].concat()), safe_mode);
+            let started = parse(&words(&[mode, &[read.as_str(), write.as_str()]].concat()), safe_mode, || false);
             assert_eq!(started.map(|args| args.mode), Ok(runs), "{mode:?}");
         }
+    }
+
+    /// With “Let agents use files outside their folders” on, `mcp` starts without folders, a start that names only one
+    /// is refused as before, and folders that are given stay the limit.
+    #[test]
+    fn the_setting_counts_only_when_no_folder_is_given() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = dir.path().to_string_lossy().into_owned();
+        let (read, write) = (format!("{READ_ROOT}={dir}"), format!("{WRITE_ROOT}={dir}"));
+        let modes: [(&[&str], bool); _] = [(&[], false), (&["--headless"], false), (&[], true), (&["--connect", "127.0.0.1:1"], false)];
+        for (mode, safe_mode) in modes {
+            let start = |folders: &[&str]| parse(&words(&[mode, folders].concat()), safe_mode, || true).map(|args| args.files);
+            assert!(matches!(start(&[]), Ok(Files::Any)), "{mode:?}");
+            for (folder, missing) in [(&read, "--automation-write-root is missing"), (&write, "--automation-read-root is missing")] {
+                assert!(start(&[folder.as_str()]).is_err_and(|e| e.contains(missing)), "{mode:?}: {folder}");
+            }
+            assert!(matches!(start(&[read.as_str(), write.as_str()]), Ok(Files::Folders(roots)) if !roots.grants_any_file()), "{mode:?}");
+        }
+        // The setting of this computer says nothing about the app that --connect names.
+        assert!(matches!(parse(&words(&["--connect", "127.0.0.1:1"]), false, || false), Ok(McpArgs { files: Files::Any, .. })));
     }
 
     /// Each path is one word, and PowerShell runs a quoted program instead of printing it.
@@ -388,7 +428,7 @@ mod tests {
         let missing = dir.path().join("missing");
         let roots = [READ_ROOT, missing.to_str().unwrap(), WRITE_ROOT, missing.to_str().unwrap()];
         for (options, expected) in cases {
-            assert_eq!(parse(&words(&[options, &roots].concat()), false).unwrap_err(), expected);
+            assert_eq!(parse(&words(&[options, &roots].concat()), false, || false).unwrap_err(), expected);
         }
     }
 
@@ -400,7 +440,7 @@ mod tests {
             (READ_ROOT, format!("{READ_ROOT} needs a folder; use {READ_ROOT}=<dir> for a folder starting with '-'")),
             (WRITE_ROOT, format!("{WRITE_ROOT} needs a folder; use {WRITE_ROOT}=<dir> for a folder starting with '-'")),
         ] {
-            assert_eq!(parse(&words(&[flag, "--headless"]), false).unwrap_err(), expected);
+            assert_eq!(parse(&words(&[flag, "--headless"]), false, || false).unwrap_err(), expected);
         }
         let given = Given::parse(&words(&["--automation-read-root=-in", "--automation-write-root=-out"])).unwrap();
         assert_eq!(given.read_roots, ["-in"]);
@@ -414,7 +454,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().to_str().unwrap();
         let args = words(&["--when-closed", "headless", READ_ROOT, folder, WRITE_ROOT, folder]);
-        assert!(parse(&args, true).unwrap_err().starts_with("--when-closed is for the open window"));
+        assert!(parse(&args, true, || false).unwrap_err().starts_with("--when-closed is for the open window"));
     }
 
     #[cfg(unix)]

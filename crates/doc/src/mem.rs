@@ -431,6 +431,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
         b += e.objects_on_path.as_deref().map_or(0, |o| {
             ALLOC + size_of::<crate::objects_on_path::ObjectsOnPath>() + o.members.capacity() * size_of::<crate::objects_on_path::Member>()
         });
+        b += measured_bytes(e, other.map(Node::extras), counted);
     }
     b += match &n.kind {
         NodeKind::Path { path, live, .. } => path_bytes(path) + boxed(live),
@@ -454,6 +455,20 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
         NodeKind::SymbolInstance { symbol, .. } => symbol.capacity(),
         _ => OTHER_KIND,
     };
+    b
+}
+
+/// The objects that `extras` keep to be measured in place of a node ([`NodeExtras::measured_as`],
+/// [`NodeExtras::laid_out_as`]), without those that `other`, the extras of its other version, share.
+fn measured_bytes(extras: &NodeExtras, other: Option<&NodeExtras>, counted: &mut Counted) -> usize {
+    let kept = |x: &NodeExtras| [x.measured_as.clone(), x.laid_out_as.clone()];
+    let theirs = other.map_or([None, None], kept);
+    let mut b = 0;
+    for (kept, shared) in kept(extras).into_iter().zip(theirs) {
+        if let Some(kept) = kept.filter(|kept| shared.is_none_or(|shared| !Arc::ptr_eq(kept, &shared))) {
+            kept.walk(&mut |n| b += node_bytes(n, None, counted));
+        }
+    }
     b
 }
 
@@ -684,6 +699,28 @@ mod tests {
         let mut filtered = Node::clone(&b);
         filtered.appearance.effects.push(Effect { id: "svg".into(), params: serde_json::json!({"xml": "x".repeat(1 << 20)}), visible: true });
         assert!(Node::group(a.id, vec![a, Arc::new(filtered)]).held_bytes() >= both + (1 << 20));
+    }
+
+    /// The objects kept to be measured in place of a node count with it, and an edit of the node that leaves
+    /// them alone costs nothing for them.
+    #[test]
+    fn the_objects_measured_in_place_of_a_node_count() {
+        let mut kept = Node::clone(&doc_with_rects(1).layers[0].children().unwrap()[0]);
+        kept.appearance.effects.push(Effect { id: "svg".into(), params: serde_json::json!({"xml": "x".repeat(1 << 20)}), visible: true });
+        let kept = Arc::new(kept);
+        for layout in [false, true] {
+            let mut doc = doc_with_rects(1);
+            let id = doc.layers[0].children().unwrap()[0].id;
+            {
+                let mut extras = doc.node_mut(id).unwrap().extras_mut();
+                let measured = if layout { &mut extras.laid_out_as } else { &mut extras.measured_as };
+                *measured = Some(kept.clone());
+            }
+            assert!(doc.node(id).unwrap().held_bytes() > 1 << 20, "layout: {layout}");
+            let mut renamed = doc.clone();
+            renamed.node_mut(id).unwrap().name = Some("Renamed".into());
+            assert!(doc.retained_bytes(&renamed) < kept.held_bytes(), "layout: {layout}");
+        }
     }
 
     #[test]

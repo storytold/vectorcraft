@@ -29,7 +29,7 @@ use craft::automation::security::{self, ProofRole};
 use craft::control::agents::{AgentFolders, folders_answer};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel;
-use vectorcraft_engine::file_access::{Access, AutomationRoots};
+use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF, Access, AutomationRoots};
 
 use crate::backend::{Backend, closes_undo_group, for_call};
 use crate::headless::Headless;
@@ -84,6 +84,9 @@ pub(crate) fn headless_folders(roots: Option<&AutomationRoots>) -> Value {
             "note": "This session was started without automation roots: its file commands open and save wherever the user can.",
         });
     };
+    if roots.grants_any_file() {
+        return json!({"read_folder": null, "write_folder": null, "unrestricted": true, "note": ANY_FILE_NOTE});
+    }
     let (read, write): (Vec<&Path>, Vec<&Path>) = (roots.folders(Access::Read).collect(), roots.folders(Access::Write).collect());
     let mut folders = AgentFolders::default();
     folders.read = read.first().map(|p| p.to_path_buf());
@@ -97,6 +100,62 @@ pub(crate) fn headless_folders(roots: Option<&AutomationRoots>) -> Value {
         }
     }
     answer
+}
+
+// ---- A session started without folders ---------------------------------------------------------
+
+/// What a session started without folders may use, and why: in the MCP server's `instructions`, on stderr and in the
+/// `agent_folders` answer.
+pub const ANY_FILE_NOTE: &str = "the agent can open, change and replace any file that the person can, because “Let agents use files outside their folders” is on in VectorCraft's Preferences › AI Integrations";
+
+/// `method` with `params` as a session started without folders sends it to the app.
+pub(crate) fn in_any_file(method: &str, params: Value) -> (&'static str, Value) {
+    (ANY_FILE_METHOD, json!({"method": method, "params": params}))
+}
+
+/// The app's error `e` for a call in [`ANY_FILE_METHOD`]: an app from before the setting doesn't know the method.
+pub(crate) fn any_file_error(e: String) -> String {
+    if e.contains(&format!("unknown method `{ANY_FILE_METHOD}`")) {
+        return "this session was started without folders, and the open VectorCraft is a version that has no “Let agents use files outside their folders”: update VectorCraft, or start `mcp` with --automation-read-root and --automation-write-root; nothing was run".into();
+    }
+    e
+}
+
+/// A session started without folders, by “Let agents use files outside their folders”. Once the setting is off its
+/// calls are refused, except the one that closes an undo group, which leaves no batch half open.
+pub struct AnyFileSession {
+    inner: Box<dyn Backend>,
+    roots: Arc<AutomationRoots>,
+}
+
+impl AnyFileSession {
+    /// `inner` while `roots` ([`AutomationRoots::any_file`]) grant any file.
+    pub fn new(inner: Box<dyn Backend>, roots: Arc<AutomationRoots>) -> Self {
+        Self { inner, roots }
+    }
+}
+
+impl Backend for AnyFileSession {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if !self.roots.grants_any_file() && !closes_undo_group(method, &params) {
+            return Err(ANY_FILE_OFF.into());
+        }
+        self.inner.call(method, params)
+    }
+
+    fn has_ui(&self) -> bool {
+        self.roots.grants_any_file() && self.inner.has_ui()
+    }
+
+    /// `Err` once the setting is off, before the answer could start the app.
+    fn ui(&self) -> Result<bool, String> {
+        if self.roots.grants_any_file() { self.inner.ui() } else { Err(ANY_FILE_OFF.into()) }
+    }
+
+    fn describe(&self) -> String {
+        let note = if self.roots.grants_any_file() { ANY_FILE_NOTE } else { ANY_FILE_OFF };
+        format!("{}; {note}", self.inner.describe())
+    }
 }
 
 // ---- The open window ---------------------------------------------------------------------------
@@ -121,12 +180,14 @@ pub struct Window {
     conn: Option<BufReader<TcpStream>>,
     next_id: u64,
     sign_in_timeout: Duration,
+    /// The session was started without folders: each call is sent in [`ANY_FILE_METHOD`].
+    any_file: bool,
 }
 
 impl Window {
     /// A client for the window on `127.0.0.1:port` with `token`; connects on the first call.
     pub fn new(port: u16, token: String) -> Self {
-        Self { addr: SocketAddr::from(([127, 0, 0, 1], port)), token, conn: None, next_id: 1, sign_in_timeout: SIGN_IN_TIMEOUT }
+        Self { addr: SocketAddr::from(([127, 0, 0, 1], port)), token, conn: None, next_id: 1, sign_in_timeout: SIGN_IN_TIMEOUT, any_file: false }
     }
 
     /// Gives a sign-in `timeout` instead of [`SIGN_IN_TIMEOUT`].
@@ -345,8 +406,11 @@ impl Backend for Window {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let any_file = self.any_file;
+        let (sent, params) = if any_file { in_any_file(method, params) } else { (method, params) };
         let Some(conn) = self.conn.as_mut() else { return Err("not connected".into()) };
-        match round_trip(conn, id, method, params, None) {
+        match round_trip(conn, id, sent, params, None) {
+            Ok(Err(e)) if any_file => Err(any_file_error(e)),
             Ok(answer) => answer,
             // The app closes a connection after most refusals: the next call reconnects.
             Err(NoAnswer::Refused(why)) => {
@@ -397,9 +461,8 @@ pub struct LiveConfig {
     pub read_settings: fn(&Path) -> AgentSettings,
     /// Overrides the app's closed-app choice (`--when-closed`).
     pub when_closed: Option<WhenAppClosed>,
-    /// The command's folders (`--automation-read-root`, `--automation-write-root`): all that a headless
-    /// session may use. `None`: such a session has the app's agent folders while agents may use the
-    /// app, and no file access while they may not.
+    /// The command's file access. Any-file roots also ask the window for any file.
+    /// With `None`, a headless session uses the app's agent folders while agents may use the app.
     pub roots: Option<Arc<AutomationRoots>>,
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
@@ -468,6 +531,7 @@ impl LiveBackend {
             headless,
             sign_in_timeout,
         } = cfg;
+        let any_file = roots.as_deref().is_some_and(AutomationRoots::is_any_file);
         let consent = move |dir: &Path| {
             let (settings, connect_agents) = match read_agents {
                 Some(read) => read(dir),
@@ -480,6 +544,7 @@ impl LiveBackend {
         let connect = move |w: &shared::Window| -> Result<SharedWindow, String> {
             let mut window = Window::new(w.port, w.token.clone());
             window.sign_in_timeout = sign_in_timeout;
+            window.any_file = any_file;
             let timeout = if closing.load(Ordering::SeqCst) { CALL_TIMEOUT } else { sign_in_timeout };
             window.sign_in(timeout).map_err(|e| format!("{e}; nothing was sent"))?;
             Ok(Arc::new(Mutex::new(window)))
@@ -505,6 +570,11 @@ impl LiveBackend {
         if let Some(roots) = &roots {
             shared_cfg.read_roots = roots.folders(Access::Read).map(Path::to_path_buf).collect();
             shared_cfg.write_root = roots.folders(Access::Write).next().map(Path::to_path_buf);
+        }
+        if any_file {
+            // `make_headless` takes `roots`; a folder named here only keeps the app's own from being looked up.
+            shared_cfg.read_roots = vec![config_dir.clone()];
+            shared_cfg.write_root = Some(config_dir.clone());
         }
         shared_cfg.launch = launch;
         shared_cfg.launch_timeout = launch_timeout;

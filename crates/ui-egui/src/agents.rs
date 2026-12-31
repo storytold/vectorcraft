@@ -10,9 +10,15 @@
 //! own control methods ([`crate::control`]) and confines every file they open or save to the agent
 //! folders: those set in Preferences › AI Integrations, or `Documents/ArtCraft/Agents/VectorCraft`
 //! for an empty one. Without a folder of a kind, that kind of access is refused.
+//!
+//! While the person has “Let agents use files outside their folders” on, a session started without
+//! folders may use any file. It sends each request in [`crate::control::ANY_FILE_METHOD`]; every
+//! other request keeps to the agent folders. Only the page turns the setting on
+//! ([`set_files_outside_folders`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use craft::automation::ControlChannel;
 use craft::automation::agents::{AgentLink, AgentLinkStatus, AgentSettings, AgentSwitch, LinkProblem};
@@ -51,6 +57,13 @@ pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
 /// them); `None` when nothing changed.
 pub type ReloadFn = Box<dyn Fn() -> Option<(AgentSettings, bool)>>;
 
+/// Saves “Let agents use files outside their folders” where `vectorcraft-cli mcp` reads it, and returns what is
+/// saved there afterwards (another window may have saved it since); `Err` says why it couldn't.
+pub type SaveOutsideFn = Box<dyn Fn(bool) -> Result<bool, String>>;
+
+/// Reads “Let agents use files outside their folders” again when it changed since the last read; `None` when it didn't.
+pub type ReloadOutsideFn = Box<dyn Fn() -> Option<bool>>;
+
 /// The agents link of the open window.
 pub struct Agents {
     /// The link; `None` while the launch options (`--control`) manage the control channel.
@@ -64,6 +77,16 @@ pub struct Agents {
     save: SaveFn,
     /// Follows what another window saves ([`Self::with_reload`]).
     reload: Option<ReloadFn>,
+    /// The saved “Let agents use files outside their folders”, as this window last read or saved it.
+    files_outside_folders: Arc<AtomicBool>,
+    /// The person turned the setting off here and it couldn't be saved: this window's sessions have no wider access,
+    /// while the setting still shows as on, so it can be turned off again.
+    ended: Arc<AtomicBool>,
+    /// Any file, while the setting is on.
+    any_file: Arc<AutomationRoots>,
+    save_outside: Option<SaveOutsideFn>,
+    /// Follows what another window saves ([`Self::with_files_outside_folders`]).
+    reload_outside: Option<ReloadOutsideFn>,
     default_folder: Option<PathBuf>,
     /// How a client starts this install's `vectorcraft-cli mcp`, looked up when Preferences first shows it.
     setup: Option<Result<AgentSetup, SetupProblem>>,
@@ -71,12 +94,24 @@ pub struct Agents {
     setup_folders: Option<(AgentSettings, PathBuf, PathBuf)>,
 }
 
+/// Roots for any file while the setting is `on` in the window and in what `saved` reads, and the person has not `ended` it.
+fn any_file_while_on(on: &Arc<AtomicBool>, ended: &Arc<AtomicBool>, saved: impl Fn() -> bool + Send + Sync + 'static) -> Arc<AutomationRoots> {
+    let (on, ended) = (Arc::clone(on), Arc::clone(ended));
+    AutomationRoots::any_file(move || on.load(Ordering::SeqCst) && !ended.load(Ordering::SeqCst) && saved())
+}
+
 impl Agents {
     /// The link for the window, keeping its token and connection file in `settings_dir` and naming
     /// `app` (the version string) in the connection file, following `switch` with the saved
     /// `settings`; `save` stores the settings when `prefs.agents` changes them.
     pub fn new(settings_dir: Option<PathBuf>, app: String, switch: AgentSwitch, settings: AgentSettings, save: SaveFn) -> Self {
+        let (files_outside_folders, ended) = (Arc::default(), Arc::default());
         Self {
+            any_file: any_file_while_on(&files_outside_folders, &ended, || true),
+            files_outside_folders,
+            ended,
+            save_outside: None,
+            reload_outside: None,
             link: Some(AgentLink::new(settings_dir, app)),
             launch: AgentLinkStatus::default(),
             switch,
@@ -154,6 +189,33 @@ impl Agents {
     pub fn with_reload(mut self, reload: ReloadFn) -> Self {
         self.reload = Some(reload);
         self
+    }
+
+    /// `on` is the saved “Let agents use files outside their folders”; `save` stores it when the person changes it, and
+    /// each pass first takes what `reload` read when another window saved it. `saved` reads it for each file that work on
+    /// another thread uses, which doesn't wait for a pass of this window.
+    pub fn with_files_outside_folders(
+        mut self,
+        on: bool,
+        save: SaveOutsideFn,
+        reload: ReloadOutsideFn,
+        saved: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.files_outside_folders.store(on, Ordering::SeqCst);
+        self.any_file = any_file_while_on(&self.files_outside_folders, &self.ended, saved);
+        self.save_outside = Some(save);
+        self.reload_outside = Some(reload);
+        self
+    }
+
+    /// Whether “Let agents use files outside their folders” is saved as on.
+    pub fn files_outside_folders(&self) -> bool {
+        self.files_outside_folders.load(Ordering::SeqCst)
+    }
+
+    /// Any file while the setting is on, none once it is off.
+    pub(crate) fn any_file(&self) -> Arc<AutomationRoots> {
+        Arc::clone(&self.any_file)
     }
 
     /// The window was started with `--control`, listening on `port` (none when it couldn't): that
@@ -236,6 +298,14 @@ pub(crate) fn folders(roots: Option<&AutomationRoots>) -> Value {
     let Some(roots) = roots else {
         return json!({"read_folder": null, "write_folder": null, "unrestricted": true});
     };
+    if roots.grants_any_file() {
+        return json!({
+            "read_folder": null,
+            "write_folder": null,
+            "unrestricted": true,
+            "note": "“Let agents use files outside their folders” is on in Preferences › AI Integrations: this session can open, change and replace any file that the person can",
+        });
+    }
     let (read, write): (Vec<&std::path::Path>, Vec<&std::path::Path>) =
         (roots.folders(Access::Read).collect(), roots.folders(Access::Write).collect());
     let mut folders = AgentFolders::default();
@@ -257,6 +327,12 @@ pub(crate) fn folders(roots: Option<&AutomationRoots>) -> Value {
 /// and run inside the agent folders ([`VectorcraftApp::run_control`]).
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(agents) = app.agents.as_mut() else { return };
+    let outside = agents.reload_outside.as_ref().and_then(|reload| reload());
+    if let Some(on) = outside {
+        agents.files_outside_folders.store(on, Ordering::SeqCst);
+    }
+    app.end_any_file(ctx);
+    let Some(agents) = app.agents.as_mut() else { return };
     if let Some((settings, connect_agents)) = agents.reload.as_ref().and_then(|reload| reload()) {
         agents.settings = settings;
         agents.connect_agents = connect_agents;
@@ -274,16 +350,43 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !update.changed {
         return;
     }
-    app.automation_roots = Some(if link.status().port.is_none() {
-        AutomationRoots::none()
-    } else {
+    let folders = link.status().port.is_some().then(|| {
         // Opened only when something changed: the default folder is created on the way.
         roots_for(&agents.settings, agents.default_folder.as_deref()).unwrap_or_else(|e| {
             link.note(LinkProblem::App(format!("Agents can't open or save files: {e}")));
             AutomationRoots::none()
         })
     });
+    app.set_agent_folders(folders);
 }
+
+/// Turns “Let agents use files outside their folders” on or off and saves it: Preferences calls this for what a person
+/// pressed. Automation can't turn it on. Off ends the wider access of running sessions at once, also when it couldn't
+/// be saved.
+pub(crate) fn set_files_outside_folders(app: &mut VectorcraftApp, on: bool) -> Result<(), String> {
+    if on && (app.automation_is_acting() || file_access::current().is_some()) {
+        return Err(ONLY_A_PERSON.into());
+    }
+    let agents = app.agents.as_mut().ok_or("this window keeps no agent settings")?;
+    if !on {
+        agents.ended.store(true, Ordering::SeqCst);
+    }
+    let saved = agents.save_outside.as_ref().map_or(Ok(on), |save| save(on));
+    let saved = saved.map_err(|e| if on { e } else { format!("{e}. {STILL_ON_ELSEWHERE}") })?;
+    agents.files_outside_folders.store(saved, Ordering::SeqCst);
+    agents.ended.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+/// What turning the setting off reports when it couldn't be saved.
+const STILL_ON_ELSEWHERE: &str = "Agents in this window keep to their folders now. Other windows and sessions without a window can still use all your files: turn the setting off again.";
+
+/// The key of “Let agents use files outside their folders” in the answer of `prefs.agents`, which does not take it.
+pub(crate) const FILES_OUTSIDE_FOLDERS: &str = "filesOutsideFolders";
+
+/// Why “Let agents use files outside their folders” was not turned on.
+pub(crate) const ONLY_A_PERSON: &str =
+    "only a person can turn on “Let agents use files outside their folders”, in the VectorCraft window: Preferences › AI Integrations";
 
 /// The keys `prefs.agents` takes.
 const KEYS: [&str; 6] = [CONNECT_AGENTS, "allowAgentControl", "controlPort", "readRoot", "writeRoot", "whenAppClosed"];
@@ -292,7 +395,8 @@ const KEYS: [&str; 6] = [CONNECT_AGENTS, "allowAgentControl", "controlPort", "re
 /// launcher's switch. `{connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
 /// settings first. Agents can't change them: their requests run confined to the agent folders, and
 /// widening those is the person's choice. A control client started without automation roots can't
-/// change them either.
+/// change them either. “Let agents use files outside their folders” is only in the answer: the command never changes it
+/// ([`set_files_outside_folders`]).
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let given = match p {
         Value::Null => None,
@@ -304,6 +408,9 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         return Err("agents can't use this window: it keeps no preferences (VECTORCRAFT_NO_PREFS), or it is a nightly".into());
     };
     if let Some(given) = given {
+        if given.contains_key(FILES_OUTSIDE_FOLDERS) {
+            return Err(ONLY_A_PERSON.into());
+        }
         if let Some(unknown) = given.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("unknown agent setting `{unknown}` ({})", KEYS.join(", ")));
         }
@@ -326,7 +433,13 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         }
         agents.set(next, connect)?;
     }
-    Ok(json!({"settings": agents.saved(), "status": agents.status(), "allowed": agents.allowed(), "mcpFlag": agents.mcp_flag()}))
+    Ok(json!({
+        "settings": agents.saved(),
+        FILES_OUTSIDE_FOLDERS: agents.files_outside_folders(),
+        "status": agents.status(),
+        "allowed": agents.allowed(),
+        "mcpFlag": agents.mcp_flag(),
+    }))
 }
 
 /// The agent settings as Preferences shows them: under [`PAGE`] in its draft.

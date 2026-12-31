@@ -1016,7 +1016,7 @@ fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
     });
     let symbols = d.symbol_boxes();
     let measure = |order: &[usize], r: &mut crate::Renderer| -> Vec<f64> {
-        let left = |i: &usize| drawn_bounds_with(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r)).unwrap().x0;
+        let left = |i: &usize| drawn_bounds_as(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r), true, false).unwrap().x0;
         fx::sharing_live_brushes(|| order.iter().map(left).collect())
     };
     for order in [[0, 1], [1, 0]] {
