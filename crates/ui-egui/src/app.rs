@@ -306,7 +306,7 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
-            titlebar_from_env: false,
+            titlebar_from_env: None,
             desktop_keeps_frame: false,
             frame: Default::default(),
             graphics_adapter: None,

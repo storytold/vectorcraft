@@ -1046,7 +1046,7 @@ fn main() -> std::process::ExitCode {
         |key| std::env::var(key).ok(),
         |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
     );
-    let titlebar_from_env = decision.overridden.is_some();
+    let titlebar_from_env = window_frame::titlebar_variable(&decision, |key| std::env::var(key).ok());
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]

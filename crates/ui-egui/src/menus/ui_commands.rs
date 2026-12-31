@@ -264,7 +264,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.preferences.toggle",
         "Toggle Preference",
         "",
-        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on. On Linux and the BSDs, systemTitleBar and appTitleBar select the System or VectorCraft choice of Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.",
     ),
     (
         "ui.whileHeld",

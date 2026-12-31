@@ -19903,7 +19903,8 @@ Edit › Keyboard Shortcuts › Preferences has a row for each on/off preference
 current platform, grouped by its page and section in Preferences. The row's id is
 `ui.preferences.toggle {"key":"usePreciseCursors"}`, and its key turns the preference on or off for good, as
 `ui.preferences.toggle {key}` does; the command returns whether the preference is on, and rejects a key that has no
-row on the tab.
+row on the tab. On Linux and the BSDs, `systemTitleBar` and `appTitleBar` select the System or VectorCraft choice of
+Title Bar, respectively, set both preferences, and return to Automatic when that choice is already selected.
 
 Edit › Keyboard Shortcuts › While Held has a row for each setting that a key can invert while it is down: Smart Guides,
 Snap to Grid, Point, Pixel and Glyph, Outline, Pixel Preview, Trim View, Guides, Grid, Rulers, Edges, Artboards,
@@ -32175,8 +32176,11 @@ Type and symbol instances in perspective are drawn on their plane first, and the
 a 3D effect of their own are not: the envelope distorts the solid of their flat art. A group with a 3D effect builds the
 solids of the type and symbol instances in it from their art on their plane, unless they have a 3D effect of their own,
 and the envelope distorts those solids. A symbol instance with a 3D effect that is directly, or in groups, in the symbol
-of an instance in perspective builds its solid from its art on the plane of the outer instance. This is VectorCraft's own
-rule.
+of an instance in perspective builds its solid from its art on the plane of the outer instance. The blends, repeats,
+envelopes, Intertwine groups and placed documents in the symbol of an instance in perspective are drawn on its plane as
+well. Those without a 3D effect run their own geometry effects first. One with a 3D effect keeps all of its effects and
+builds its solid from its art on the plane, and its Pathfinder effects combine the faces of that solid. A symbol instance
+with a 3D effect there keeps its effects except for Pathfinder effects. This is VectorCraft's own rule.
 An envelope maps type from the bounds of its glyph outlines, underlines and strikethroughs instead of its laid-out
 box (ascent to descent, or an area's frame) when the type is on its own, in groups and layers, or used as a clipping
 path. Inline graphics in the type count by their boxes. Rotated type and type in perspective map from the bounds of

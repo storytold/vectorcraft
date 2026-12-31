@@ -1,6 +1,7 @@
 //! How the Preferences window draws some of its rows: the decimals and step of each number row, the unit an integer
 //! row counts, the choices drawn as segments, the swatches of the accent colors, the labels that name a modifier key
-//! as the platform does, and the Automatic Render Threads box over Render Threads.
+//! as the platform does, the Title Bar choice over its two preferences, and the Automatic Render Threads box over
+//! Render Threads.
 
 use craft::theme::Rgba;
 use craft::ui::runtime::env::UnitKind;
@@ -102,6 +103,36 @@ pub fn modifier_name(key: &str, mac: bool) -> Option<&'static str> {
         ("cmdRulerDragArtboardGuides", false) => tl_later!("Artboard Guides with Ctrl + Ruler Drag"),
         _ => return None,
     })
+}
+
+/// The row key of User Interface › Title Bar on Linux and the BSDs, one choice over the preferences `systemTitleBar` and
+/// `appTitleBar` that is no preference of its own.
+pub const TITLE_BAR_KEY: &str = "titleBar";
+
+/// The English label of [`TITLE_BAR_KEY`].
+pub const TITLE_BAR_LABEL: &str = "Title Bar";
+
+/// The choices of [`TITLE_BAR_KEY`]: each one's id and its English label.
+pub const TITLE_BARS: [(&str, &str); 3] = [("automatic", tl_later!("Automatic")), ("system", tl_later!("System")), ("app", tl_later!("VectorCraft"))];
+
+/// The saved choice of [`TITLE_BARS`] represented by `systemTitleBar` and `appTitleBar`. When both are on, the saved
+/// choice is System. An environment override can still choose the running window's frame.
+pub fn title_bar(system: bool, app: bool) -> &'static str {
+    match (system, app) {
+        (true, _) => "system",
+        (false, true) => "app",
+        (false, false) => "automatic",
+    }
+}
+
+/// The values of `systemTitleBar` and `appTitleBar` that the choice `id` of [`TITLE_BARS`] sets; `None` for another id.
+pub fn title_bar_prefs(id: &str) -> Option<(bool, bool)> {
+    match id {
+        "automatic" => Some((false, false)),
+        "system" => Some((true, false)),
+        "app" => Some((false, true)),
+        _ => None,
+    }
 }
 
 /// The row key of Performance › Automatic Render Threads, a box over Render Threads that is no preference of its own:
