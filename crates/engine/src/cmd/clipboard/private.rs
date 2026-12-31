@@ -535,7 +535,7 @@ mod tests {
             stored_set_densities: BTreeMap::from([(NodeId(5), Value::from(2.0))]),
             ..Clipboard::default()
         };
-        let same = |c: &vectorcraft_color::Color| c.clone();
+        let same = |c: &vectorcraft_color::Color| *c;
         for (how, made) in [
             ("private", Clipboard::from_private(&clip.to_private()).unwrap()),
             ("colors", clip.with_colors(&same, &same, false)),
