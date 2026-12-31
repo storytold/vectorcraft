@@ -774,6 +774,10 @@ fn copies_of_one_stroke_with_an_arrowhead_each_have_it() {
     let outline = Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true };
     assert!(!has_transform_art(&arrow_with_own_effects(false, vec![outline, copying(40.0, 3)])), "a stroke's outline has no end");
     assert!(!has_transform_art(&arrow_with_own_effects(false, vec![copying(40.0, 3), offset()])), "one outline of all the copies");
+    assert!(!has_transform_art(&arrow_with_own_effects(false, vec![offset(), copying(40.0, 3)])), "an offset band has no end");
+    let offset_zero = Effect { id: "path.offsetPath".into(), params: json!({"offset": 0}), visible: true };
+    let n = arrow_with_own_effects(false, vec![offset_zero, copying(40.0, 3)]);
+    assert_eq!(heads_of(&reshape(None, &n, None).expect("each copy an object")), [1, 1, 1, 1]);
     for id in ["stylize.scribble", "convertToShape.ellipse", crate::addons::path::CLOSE] {
         let closing = Effect { id: id.into(), params: json!({}), visible: true };
         assert!(!has_transform_art(&arrow_with_own_effects(false, vec![closing, copying(40.0, 3)])), "{id} leaves no end");

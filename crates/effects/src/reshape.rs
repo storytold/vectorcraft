@@ -240,8 +240,8 @@ fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
 
 /// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
 /// effect that can open a closed path (Dashes to Geometry, Split at Anchors, a live-effect plug-in),
-/// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Scribble, Convert
-/// to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
+/// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset Path by a
+/// distance, Scribble, Convert to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
 fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
     use crate::addons::path::{CLOSE, DASHES, SPLIT};
     effects.iter().rev().filter(|e| e.visible).find_map(|e| {
@@ -250,7 +250,10 @@ fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
             return Some(true);
         }
         let outlines = || merged_params(id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0;
-        let closes = matches!(id, "stylize.scribble" | CLOSE) || id.starts_with("convertToShape.") || (id == "path.outlineStroke" && outlines());
+        let closes = matches!(id, "stylize.scribble" | CLOSE)
+            || id.starts_with("convertToShape.")
+            || (id == "path.outlineStroke" && outlines())
+            || crate::offset::offsets(std::slice::from_ref(e));
         closes.then_some(false)
     })
 }
