@@ -4,6 +4,7 @@ use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
 use super::actual_text::Change;
+use super::builder::objects_of_points;
 use super::entry::{ALPHA_KEY, INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, SOFT_MASK_KEY, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, opacity_in_range, resize_alpha, rgba_png,
@@ -176,6 +177,29 @@ impl Builder<'_> {
         self.layer_begins |= self.aligned && self.scan.layer_forms.contains(&at);
     }
 
+    /// Returns the charge for the points of `bp`, or `None` if the path is empty or the charge is refused.
+    /// A refused charge clears the previous fill. A stroke that can merge with the preceding fill takes
+    /// up to its point charge from the remaining budget without reserving another object.
+    fn charge_drawing(&mut self, bp: &BezPath, draw_mode: &PathDrawMode) -> Option<usize> {
+        if bp.elements().is_empty() {
+            return None;
+        }
+        let of_fill = matches!(draw_mode, PathDrawMode::Stroke(_))
+            && !self.masks_stroke_apart()
+            && self.last_fill.as_ref().is_some_and(|(_, outline, ..)| same_outline(outline, bp));
+        let objects = objects_of_points(bp.elements().len());
+        if of_fill {
+            let taken = objects.min(self.objects_left);
+            self.objects_left -= taken;
+            return Some(taken);
+        }
+        if !self.charge(objects) {
+            self.last_fill = None;
+            return None;
+        }
+        Some(objects)
+    }
+
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
     /// under the same mask and blend mode, which a stroke along `bp` belongs to, and the opacity that
     /// the file fills it with. The fill is forgotten.
@@ -244,7 +268,7 @@ impl Builder<'_> {
         if let Some((path, rule)) = unpainted {
             let path = PathData::from_bezpath(&path);
             let id = self.id();
-            self.push_node(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
+            self.push_path(Node::new(id, NodeKind::Path { path, rule, live: None, clipping: false, guide: false }));
         }
     }
 
@@ -393,6 +417,7 @@ impl Builder<'_> {
 
     /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
     /// `background` and in its box `boxed` ([`Self::push_shaded`]).
+    /// Charges the points of the stroke outline used as the clip. A fill's path is already charged.
     fn push_meshes(
         &mut self,
         meshes: Vec<vectorcraft_doc::live::GradientMesh>,
@@ -402,6 +427,10 @@ impl Builder<'_> {
         boxed: Option<&BezPath>,
         background: Option<FillLayer>,
     ) {
+        let stroke = matches!(draw_mode, PathDrawMode::Stroke(_));
+        if stroke && !self.charge(objects_of_points(region.elements().len())) {
+            return;
+        }
         let under = background.map(|fill| {
             let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
             let mut n = Node::path(self.id(), PathData::from_bezpath(region), look);
@@ -411,7 +440,7 @@ impl Builder<'_> {
             (n, opacity)
         });
         let opacity = if under.is_some() { 1.0 } else { opacity };
-        let art = self.mesh_art(meshes, region, opacity, matches!(draw_mode, PathDrawMode::Stroke(_)));
+        let art = self.mesh_art(meshes, region, opacity, stroke);
         self.push_shaded(art, None, boxed, under);
     }
 
@@ -546,17 +575,6 @@ impl<'a> Device<'a> for Builder<'_> {
         self.settle_strokes();
         self.flush_type3();
         let walked = self.walked(false);
-        // A form drawn over and over repeats its paths: each drawing is charged for its anchors
-        // (an object per `ELEMENTS_PER_OBJECT`) before they are copied, on top of the object itself.
-        let cost = path.elements().len() / super::entry::ELEMENTS_PER_OBJECT;
-        let Some(left) = self.objects_left.checked_sub(cost) else {
-            self.flush_text();
-            self.path_overprint();
-            self.objects_left = 0;
-            self.warn(super::entry::TOO_MANY_OBJECTS);
-            return;
-        };
-        self.objects_left = left;
         let mut bp = path.clone();
         bp.apply_affine(transform);
         // Check the actual stroke before trying to join it to a preceding text fill. That
@@ -569,9 +587,8 @@ impl<'a> Device<'a> for Builder<'_> {
         }
         self.flush_text();
         let overprint = self.path_overprint();
-        if bp.elements().is_empty() {
-            return;
-        }
+        // The type before the path has its objects by now, and the path has taken its turn in the walk.
+        let Some(charged) = self.charge_drawing(&bp, draw_mode) else { return };
         let shading = match paint {
             craft::pdf::interpret::Paint::Pattern(p) => match p.as_ref() {
                 Pattern::Shading(sp) => Some(sp),
@@ -603,7 +620,9 @@ impl<'a> Device<'a> for Builder<'_> {
             if let Some(meshes) = mesh_shading(sp, &mut self.colors, walked.and_then(|w| self.scan.ink(w, stroke.is_some(), true))) {
                 let region = match stroke {
                     None => Some(bp.clone()),
-                    Some(p) => stroke_outline(path, transform, p, true),
+                    Some(p) => stroke_outline(path, transform, p, true).inspect(|_| {
+                        self.objects_left = self.objects_left.saturating_add(charged);
+                    }),
                 };
                 if let Some(region) = region {
                     let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
@@ -719,6 +738,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     && (!in_knockout || takes_replacing_stroke(last, &mut st, (fill_written, written), inside))
                 {
                     stroke_filled(last, pd, st, rows);
+                    // The two are one path, which the fill counted.
+                    self.objects_left = self.objects_left.saturating_add(charged);
                     self.warn_shared_mask();
                     return;
                 }
@@ -775,14 +796,14 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         self.flush();
-        let kind = if !covers {
-            FrameKind::Clip(Box::new(self.clip_node(path, rule)), self.current_group())
+        let frame = if !covers {
+            self.clip_frame(path, rule)
         } else if self.page_boxes.is_empty() {
-            FrameKind::Skip
+            Frame::new(FrameKind::Skip)
         } else {
-            FrameKind::Covering(Box::new((path.clone(), rule)))
+            Frame::new(FrameKind::Covering(Box::new((path.clone(), rule))))
         };
-        self.stack.push(Frame::new(kind));
+        self.stack.push(frame);
         self.clip_pair.opened(path, rule, 0);
     }
 

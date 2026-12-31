@@ -53,11 +53,14 @@ pub(super) struct Frame {
     /// Where the first `measured` of `children` paint ([`Builder::art_below`]).
     pub(super) painted: Painted,
     pub(super) measured: usize,
+    /// Is its art left out, as there is no room for the clip round it ([`Builder::clip_frame`])?
+    pub(super) no_room: bool,
 }
 
 impl Frame {
+    /// An empty frame whose art is kept.
     pub(super) fn new(kind: FrameKind) -> Self {
-        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0 }
+        Self { kind, children: vec![], group: None, child_groups: vec![], painted: Painted::default(), measured: 0, no_room: false }
     }
 }
 

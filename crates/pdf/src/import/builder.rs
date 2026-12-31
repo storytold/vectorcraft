@@ -71,8 +71,9 @@ const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
 /// copies made to mask objects that overlap one by one ([`Builder::flush_split`]) have as many of their own.
 const MAX_MASK_COPY_POINTS: usize = 1 << 20;
 
-/// How many points take the memory of about one object, for the points that mask art used by several
-/// objects does not share with its copies ([`MaskCopy::unshared`]).
+/// How many points take the memory of about one object, for the points of the paths drawn and of the clips
+/// round art ([`objects_of_points`]), and those that mask art used by several objects does not share
+/// with its copies ([`MaskCopy::unshared`]).
 const POINTS_PER_OBJECT: usize = 16;
 
 /// The most corners of opaque polygons read in one import to tell whether they hide art
@@ -1033,6 +1034,48 @@ impl<'p> Builder<'p> {
         shows
     }
 
+    /// Charges the points of a path, leaving one object for the path itself. If a nonzero charge
+    /// would leave no room for the path, warns and returns `false` without spending anything.
+    pub(super) fn charge(&mut self, objects: usize) -> bool {
+        if objects > 0 && self.objects_left < objects.saturating_add(1) {
+            self.warn(TOO_MANY_OBJECTS);
+            return false;
+        }
+        self.objects_left -= objects;
+        true
+    }
+
+    /// [`Self::push_node`] for the path `n` that the file draws, whose points count too.
+    pub(super) fn push_path(&mut self, n: Node) {
+        if self.charge(objects_of_path(&n)) {
+            self.push_node(n);
+        }
+    }
+
+    /// The frame of a clip to `path`, whose points count toward the import's objects unless it ends with
+    /// no art in it ([`Self::pop_clip`]). Without room for them the frame has no clip, and its art is left
+    /// out ([`Self::leave_out_unclipped`]).
+    pub(super) fn clip_frame(&mut self, path: &BezPath, rule: FillRule) -> Frame {
+        let clip = self.clip_node(path, rule);
+        let Some(left) = self.objects_left.checked_sub(objects_of_path(&clip)) else {
+            return Frame { no_room: true, ..Frame::new(FrameKind::Skip) };
+        };
+        self.objects_left = left;
+        Frame::new(FrameKind::Clip(Box::new(clip), self.current_group()))
+    }
+
+    /// Leaves out the art of the frame `f`, which ends, with a warning, when there was no room for the clip
+    /// round it.
+    /// Cached soft masks and patterns stay counted.
+    fn leave_out_unclipped(&mut self, f: &mut Frame) {
+        if f.no_room && !f.children.is_empty() {
+            self.objects_left = self.objects_left.saturating_add(f.children.len());
+            f.children.clear();
+            f.child_groups.clear();
+            self.warn(TOO_MANY_OBJECTS);
+        }
+    }
+
     /// A clip path node.
     pub(super) fn clip_node(&mut self, path: &BezPath, rule: FillRule) -> Node {
         let mut clip = Node::new(self.id(), NodeKind::Path { path: PathData::from_bezpath(path), rule, live: None, clipping: true, guide: false });
@@ -1492,7 +1535,8 @@ impl<'p> Builder<'p> {
         if self.stack.len() <= 1 {
             return;
         }
-        let Some(f) = self.stack.pop() else { return };
+        let Some(mut f) = self.stack.pop() else { return };
+        self.leave_out_unclipped(&mut f);
         let group = f.group;
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
@@ -1700,6 +1744,7 @@ impl<'p> Builder<'p> {
     /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
     fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>, opened: Option<usize>) {
         if art.is_empty() {
+            self.objects_left = self.objects_left.saturating_add(objects_of_path(&clip));
             return;
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
@@ -3437,7 +3482,8 @@ impl<'p> Builder<'p> {
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
     /// before it on the open line was stroked so too, is held with the line instead of ending it
     /// (an editor writes type on a path glyph by glyph, each followed by the stroke added to the
-    /// type). `false`: it isn't one. `walked`: the path in the page's walk.
+    /// type). `false`: it isn't one. `true` also covers a stroke left out because there is no room
+    /// for its points. `walked`: the path in the page's walk.
     pub(super) fn hold_glyph_stroke(
         &mut self,
         path: &BezPath,
@@ -3463,6 +3509,9 @@ impl<'p> Builder<'p> {
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         let overprint = self.path_overprint();
+        if !self.charge(objects_of_points(path.elements().len())) {
+            return true;
+        }
         // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
         let n = self.line_node(&bp, transform, props, (p.clone(), opacity, overprint)).unwrap_or_else(|| {
             let mean = mean_scale(transform);
@@ -4766,6 +4815,17 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
 /// How many gradient stops `p` holds.
 pub(super) fn paint_stops(p: &Paint) -> usize {
     if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 }
+}
+
+/// How many objects the `points` count for in addition to the path itself. These are the path elements
+/// of a drawn path or the anchors of a clip or path node.
+pub(super) fn objects_of_points(points: usize) -> usize {
+    points / POINTS_PER_OBJECT
+}
+
+/// [`objects_of_points`] for the anchors of the path `n`.
+fn objects_of_path(n: &Node) -> usize {
+    objects_of_points(n.path_data().map_or(0, PathData::anchor_count))
 }
 
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
@@ -6130,6 +6190,23 @@ mod tests {
                 let mut square = || Node::path(b.id(), PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1)), Appearance::default());
                 let (area, mask) = (square(), square());
                 b.push_node(area.with_mask(Some(Box::new(OpacityMask::new(mask, true)))));
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
+                assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
+            });
+        }
+    }
+
+    /// A path pushed with its points takes an object for each [`POINTS_PER_OBJECT`] of them and one for
+    /// itself. Without room for them it is left out, with a warning.
+    #[test]
+    fn a_path_pushed_with_its_points_counts_them() {
+        for (objects, added, left) in [(4, 1, 1), (3, 1, 0), (2, 0, 2), (1, 0, 1)] {
+            with_builder(objects, usize::MAX, |b| {
+                let mut path = BezPath::new();
+                path.move_to((0.0, 0.0));
+                (1..2 * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+                let n = Node::path(b.id(), PathData::from_bezpath(&path), Appearance::default());
+                b.push_path(n);
                 assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
                 assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
             });

@@ -4690,29 +4690,97 @@ fn a_form_drawn_over_and_over_stops_at_the_import_s_objects() {
     assert!(left_out(&cut), "{:?}", cut.warnings);
 }
 
-/// A form with one long path drawn over and over is charged for its path elements, not only one
-/// object a drawing: with the import's objects lowered, the drawings past the budget are left out
-/// with a warning (security: retained anchors were unbounded across drawings).
+/// An open path of 321 points in a box of 20 × 20 pt, which counts as 20 objects besides its own.
+fn long_path() -> String {
+    let lines: String = (1..=320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
+    format!("0 0 m {lines}")
+}
+
+/// How many paths other than clipping paths the import of `bytes` makes within `limit` objects, how many
+/// of them have a stroke, and whether it says that it left the rest out.
+fn paths_within(limit: usize, bytes: &[u8]) -> (usize, usize, bool) {
+    let r = read_within(limit, bytes);
+    let mut paths = all(&r.document);
+    paths.retain(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. }));
+    let stroked = paths.iter().filter(|n| n.appearance.stroke().is_some()).count();
+    (paths.len(), stroked, r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS))
+}
+
+/// A long path drawn over and over counts for its points at each drawing, also as a clip round other
+/// art and as a path that the file only clips to. The drawings past the limit are left out.
 #[test]
-fn a_long_path_drawn_over_and_over_is_charged_for_its_elements() {
-    let path: String = (0..320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
-    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", &format!("0 0 m {path}f"));
-    let bytes = one_page(&"/F Do ".repeat(100), &format!("/XObject << /F {} 0 R >>", first_extra(1)), &[&form]);
-    let open_within = |limit: usize| {
-        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
-        let r = crate::import::read(&bytes, &ImportOptions::default());
-        crate::import::TEST_MAX_OBJECTS.set(old);
-        r.unwrap()
-    };
-    let paths = |r: &ImportReport| all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
-    let left_out = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("the rest were left out"));
-    let whole = open_within(10_000);
-    assert_eq!(paths(&whole), 100);
-    assert!(!left_out(&whole), "{:?}", whole.warnings);
-    // 100 drawings cost 100 objects and about 1000 more for their elements: 500 cannot hold them.
-    let cut = open_within(500);
-    assert!(paths(&cut) < 100 && paths(&cut) > 0, "{}", paths(&cut));
-    assert!(left_out(&cut), "{:?}", cut.warnings);
+fn a_long_path_drawn_over_and_over_is_charged_for_its_points() {
+    let long = long_path();
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", &format!("{long}f"));
+    let filled = one_page(&"/F Do ".repeat(100), &format!("/XObject << /F {} 0 R >>", first_extra(1)), &[&form]);
+    let clipping = one_page(&format!("q {long}W n 1 0 0 rg 0 0 20 20 re f Q ").repeat(100), "", &[]);
+    let unpainted = one_page(&format!("q {long}W n q {long}W n Q Q ").repeat(100), "", &[]);
+    for (case, bytes) in [("filled", filled), ("clipping", clipping), ("unpainted", unpainted)] {
+        assert_eq!(paths_within(10_000, &bytes), (100, 0, false), "{case}");
+        // Each drawing takes 21 objects.
+        assert_eq!(paths_within(500, &bytes), (23, 0, true), "{case}");
+    }
+}
+
+/// The points of a path count once when its fill and its stroke become one object, and those of a clip
+/// with nothing in it don't count.
+#[test]
+fn the_points_of_a_path_the_art_does_not_keep_are_not_charged() {
+    let long = long_path();
+    let both = one_page(&format!("{long}B ").repeat(10), "", &[]);
+    assert_eq!(paths_within(210, &both), (10, 10, false));
+    // With room for one of the clips at a time, and for none of them.
+    let empty_clips = one_page(&format!("{}0 0 5 5 re f", format!("q {long}W n Q ").repeat(100)), "", &[]);
+    for limit in [50, 1] {
+        assert_eq!(paths_within(limit, &empty_clips), (1, 0, false), "{limit}");
+    }
+    let followed_by_short = one_page(&format!("{long}f 0 0 5 5 re f"), "", &[]);
+    assert_eq!(paths_within(20, &followed_by_short), (1, 0, true));
+}
+
+/// A dashed mesh stroke counts the points of its clip even when its centerline is short.
+#[test]
+fn a_dashed_mesh_stroke_is_charged_for_its_outline() {
+    let s = first_extra(1);
+    let sh = stream(COONS_MESH, &hex(&coons_patch()));
+    let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {s} 0 R >> >>");
+    let bytes = one_page("/Pattern CS /P0 SCN 2 w [0.5 0.5] 0 d 10 50 m 90 50 l S", &resources, &[&sh]);
+    let report = open_with(&bytes, |_| {});
+    assert!(!report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(all(&report.document).iter().any(|n| match &n.kind {
+        NodeKind::Group { children, clip: true } => match children.as_slice() {
+            [clip, mesh] if matches!(mesh.kind, NodeKind::Mesh(_)) => {
+                clip.path_data().is_some_and(|path| path.to_bezpath().elements().len() >= 200)
+            }
+            _ => false,
+        },
+        _ => false,
+    }));
+
+    let report = read_within(5, &bytes);
+    assert!(report.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS));
+    assert!(!all(&report.document).iter().any(|n| matches!(n.kind, NodeKind::Mesh(_))));
+}
+
+/// Without room for a long clip the art in it is left out, and art after it that fits still comes in.
+#[test]
+fn art_in_a_clip_without_room_is_left_out() {
+    let bytes = one_page(&format!("q {}W n 0 0 20 20 re f Q 0 0 5 5 re f", long_path()), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(5, &bytes), (1, 0, true));
+    assert_eq!(paths_within(22, &bytes), (2, 0, false));
+}
+
+/// A stroke after a fill that is left out does not go to an earlier fill of the same outline.
+#[test]
+fn a_stroke_after_a_fill_left_out_is_not_joined_to_an_earlier_fill() {
+    // Closed, the path has 16 elements and counts as an object more. A stroke of the open one is still of
+    // the same outline.
+    let lines: String = (1..15).map(|i| format!("{} {} l ", i * 5, i % 2 * 20 + 10)).collect();
+    let open = format!("0 0 m {lines}");
+    let bytes = one_page(&format!("1 0 0 rg 0 0 1 RG {open}f {open}h f {open}S"), "", &[]);
+    assert_eq!(paths_within(1, &bytes), (1, 0, true));
+    assert_eq!(paths_within(3, &bytes), (2, 1, false));
 }
 
 /// A colour that changes in step with the sampling grid along y only (one colour at every grid

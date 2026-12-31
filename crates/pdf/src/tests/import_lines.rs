@@ -842,6 +842,71 @@ fn a_pattern_cell_leaves_the_open_line_its_object() {
     }
 }
 
+/// The type before a long path takes its object before the points of the path are counted, so it stays when
+/// the path is left out.
+#[test]
+fn type_before_a_long_path_that_is_left_out_stays() {
+    // 321 points count as 20 objects, besides the one that the path is.
+    let lines: String = (1..=320).map(|i| format!("{} {} l ", i % 20, i / 20)).collect();
+    let content = format!("BT /F1 10 Tf 20 60 Td (HH) Tj ET 0 0 m {lines}f");
+    let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, &content) };
+    let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[], None);
+    for (limit, paths) in [(22, 1), (21, 0), (20, 0), (1, 0)] {
+        // The limit is this thread's, and `import_with_report` may read the file on another.
+        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let r = r.unwrap();
+        assert_eq!(plain(&texts(&r.document)), ["HH"], "{limit}: {:?}", r.warnings);
+        let mut drawn = 0;
+        r.document.walk(|n| drawn += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(drawn, paths, "{limit}");
+        assert_eq!(r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS), paths == 0, "{limit}: {:?}", r.warnings);
+    }
+}
+
+/// The points of a stroke along the outline of the glyph before it count too. Without room for them the
+/// stroke is left out and the type stays.
+#[test]
+fn a_long_stroke_along_a_glyph_counts_for_its_points() {
+    let page = |more: &str| {
+        let content = format!("BT /F1 40 Tf 20 40 Td (H) Tj ET {more}");
+        vectorcraft_testkit::pdf::pdf_with(&[PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, &content) }], &[], None)
+    };
+    let outlined = import_with_report(&page(""), &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document;
+    let mut corners = vec![];
+    outlined.walk(|n| corners.extend(n.path_data().iter().flat_map(|p| &p.subpaths).flat_map(|s| &s.anchors).map(|a| a.p)));
+    assert_eq!(corners.len(), 12, "the letter is one shape with twelve corners");
+    // The letter's outline with each side in four parts, 48 points.
+    let mut outline = String::new();
+    for (i, a) in corners.iter().enumerate() {
+        let b = corners[(i + 1) % corners.len()];
+        for part in 0..4 {
+            let at = a.lerp(b, f64::from(part) / 4.0);
+            outline += &format!("{} {} {} ", at.x, 100.0 - at.y, if outline.is_empty() { "m" } else { "l" });
+        }
+    }
+    let bytes = page(&format!("{outline}h S"));
+    for (limit, left_out) in [(100, false), (3, true)] {
+        // The limit is this thread's, and `import_with_report` may read the file on another.
+        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_OBJECTS.set(old);
+        let r = r.unwrap();
+        assert_eq!(plain(&texts(&r.document)), ["H"], "{limit}: {:?}", r.warnings);
+        let mut has_stroke = false;
+        r.document.walk(|n| {
+            has_stroke |= match &n.kind {
+                NodeKind::Text(text) => text.runs.iter().any(|run| !run.style.stroke.is_none()),
+                NodeKind::Path { .. } => n.appearance.stroke().is_some(),
+                _ => false,
+            };
+        });
+        assert_eq!(has_stroke, !left_out, "{limit}");
+        assert_eq!(r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS), left_out, "{limit}: {:?}", r.warnings);
+    }
+}
+
 /// The letters of a span wait for its end while the cell of their pattern is read for each of them:
 /// they stay one line with the span's replacement text, and none goes into the pattern.
 #[test]
