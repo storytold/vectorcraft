@@ -474,7 +474,8 @@ impl Exporter<'_> {
     /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`])
     /// as outlines, not text (text is set straight), and leaves those that show another glyph's
     /// picture to be drawn; `Some(true)` writes only those two ([`written_unseen`]), as text where
-    /// they stand straight; `None` writes all of them as text.
+    /// they stand straight; `None` writes all of them as text. With any `bent`, a pass without
+    /// `shown` leaves out glyphs the font itself paints, except those that show another glyph's picture.
     ///
     /// `stands_in`: the text stands in for the object's own paint, drawn as outlines otherwise: a
     /// line it leaves out ([`Self::draw_glyph_line`]) comes back as its glyphs' outlines too.

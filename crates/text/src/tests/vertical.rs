@@ -1246,6 +1246,23 @@ fn standard_vertical_roman_alignment_stands_half_width_characters_upright() {
     assert!((ink(&row, 0).height() - hl.height()).abs() < 0.01, "horizontal type stays as it is");
 }
 
+#[test]
+fn standard_vertical_roman_alignment_gives_format_controls_no_cell() {
+    use crate::test_fonts::{SYMBOLS_FAMILY, symbols_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(symbols_font().unwrap()), 1);
+    let text = "∞\u{1D173}∴";
+    let style = CharStyle { font_family: SYMBOLS_FAMILY.into(), size: 20.0, tracking: 200.0, ..CharStyle::default() };
+    let plain = layout(&db, &vertical_styled(text, style.clone()));
+    let marked = layout(&db, &vertical_styled(text, CharStyle { standard_vertical_roman: true, ..style }));
+    assert_eq!((plain.glyphs.len(), marked.glyphs.len()), (3, 3));
+    let control = &marked.glyphs[1];
+    assert_eq!(control.byte, '∞'.len_utf8());
+    assert!(control.outline.elements().is_empty());
+    assert!((control.advance - plain.glyphs[1].advance).abs() < 1e-9, "the control adds no cell");
+    assert!(!control.upright);
+}
+
 /// A combining mark shaped as a glyph of its own turns upright with its letter and stays over it,
 /// as in horizontal type, and takes no cell of its own down the column.
 #[test]

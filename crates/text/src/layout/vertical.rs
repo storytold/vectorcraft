@@ -442,7 +442,7 @@ fn unicode_upright(ch: char) -> bool {
 /// Standard Vertical Roman Alignment (Character panel menu): a marked Latin letter, digit or other
 /// character outside the classes above stands upright instead of lying on its side, except spaces
 /// and control characters (they keep their width down the column) and the glyphs of a
-/// tate-chu-yoko block, which stays across the column.
+/// tate-chu-yoko block, which stays across the column. Format controls draw nothing and take no cell.
 /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
 pub(super) fn stands_upright(g: &SGlyph) -> bool {
     if g.inline.is_none() && unicode_upright(g.ch) {
@@ -460,7 +460,12 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
         | 0xE000..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE4F | 0xFE50..=0xFE6F | 0xFF00..=0xFFE7
         | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF);
     if !upright {
-        return g.vertical_roman && g.tcy.is_none() && g.inline.is_none() && !g.ch.is_whitespace() && !g.ch.is_control();
+        return g.vertical_roman
+            && g.tcy.is_none()
+            && g.inline.is_none()
+            && !g.ch.is_whitespace()
+            && !g.ch.is_control()
+            && !crate::justify::is_format_control(g.ch);
     }
     let needs_vertical_form = matches!(c,
         0x3008..=0x3011 | 0x3014..=0x301F | 0x3030 | 0x30A0 | 0x30FC

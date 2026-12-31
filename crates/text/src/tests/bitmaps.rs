@@ -182,6 +182,26 @@ fn a_bitmap_past_the_caps_or_without_a_header_is_no_image() {
     }
 }
 
+#[test]
+fn a_flip_whose_largest_named_png_is_too_wide_has_no_image() {
+    use crate::bitmap::MAX_SIDE;
+    use crate::test_fonts::{COLOUR_LARGE, COLOUR_SMALL, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Sbixtest Wide Flip";
+    let mut wide = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    wide[16..20].copy_from_slice(&(MAX_SIDE + 1).to_be_bytes());
+    let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
+    let flip = ('F', SbixRecord::Named(b"flip", 'E'));
+    let large = (COLOUR_PPEM, &[('E', SbixRecord::Png(&wide, (0, 0))), flip][..]);
+    let small = (COLOUR_PPEM / 2, &[('E', SbixRecord::Png(&small, (0, 0))), flip][..]);
+    for strikes in [&[large][..], &[small, large][..]] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(sbix_font(FAMILY, strikes).unwrap()), 1);
+        let st = CharStyle { font_family: FAMILY.into(), ..CharStyle::default() };
+        let l = layout(&db, &TextObject::point(Point::ZERO, "F", st));
+        assert!(l.glyphs[0].image.is_none(), "with {} strikes", strikes.len());
+    }
+}
+
 /// A colour bitmap font without outline tables, as in Noto Color Emoji.
 fn bitmap_only_font(sbix: bool) -> Vec<u8> {
     let full = colour_bitmap_font(sbix).unwrap();

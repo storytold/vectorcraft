@@ -1210,16 +1210,21 @@ fn colour_bitmap_glyphs_export_as_images() {
 /// character is written as invisible text: the font's plain outline doesn't show.
 #[test]
 fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
-    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, COLOUR_SMALL, SbixRecord, sbix_font, solid_png};
     const FAMILY: &str = "Pdfflip Emoji";
     let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
-    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
-    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E')), ('H', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global()
+        .add_font(sbix_font(FAMILY, &[(COLOUR_PPEM / 2, &[('H', SbixRecord::Png(&small, (0, 0)))]), (COLOUR_PPEM, &records)]).unwrap());
     let exported = |text: &str, fill: Paint| {
         let mut d = doc(300.0, 100.0);
         let st = CharStyle { font_family: FAMILY.into(), size: 24.0, fill, ..CharStyle::default() };
         add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), text, st)))));
-        let r = import_with_report(&export(&d, &PdfOptions::uncompressed()).unwrap(), &ImportOptions::default()).unwrap();
+        export(&d, &PdfOptions::uncompressed()).unwrap()
+    };
+    let imported = |bytes: &[u8]| {
+        let r = import_with_report(bytes, &ImportOptions::default()).unwrap();
         let (mut mirrored, mut characters) = (vec![], vec![]);
         for n in leaves(&r.document) {
             match &n.kind {
@@ -1233,9 +1238,14 @@ fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
         (mirrored, characters)
     };
     let black = Paint::solid(Color::BLACK);
-    assert_eq!(exported("FG", black), (vec![true], vec![('F', true), ('G', false)]), "each character is text, F without paint");
+    assert_eq!(imported(&exported("FG", black.clone())), (vec![true], vec![('F', true), ('G', false)]), "each character is text, F without paint");
     // Type without paint draws its images once, and the glyphs that would show stay out of its text.
-    assert_eq!(exported("EFG", Paint::None), (vec![false, true], vec![('F', true), ('G', true)]));
+    assert_eq!(imported(&exported("EFG", Paint::None)), (vec![false, true], vec![('F', true), ('G', true)]));
+    // Krilla takes H's own PNG from the smaller strike.
+    let pdf = exported("H", black);
+    let text = String::from_utf8_lossy(&pdf).replace(' ', "");
+    assert!(text.contains("/Type3") && text.contains("/Subtype/Image"), "H is an image in a Type 3 glyph");
+    assert_eq!(imported(&pdf), (vec![false], vec![]), "one unmirrored image");
 }
 
 fn tiny_png() -> Vec<u8> {
