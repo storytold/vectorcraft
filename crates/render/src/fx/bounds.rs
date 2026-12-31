@@ -3338,6 +3338,8 @@ pub(crate) fn drawn_raster_effects(effects: &[Effect], seed: u64) -> Vec<effects
 /// of the paint boxes and the outline contour boxes. It unites more than 16 of them within each
 /// contour first, and across neighboring contours when more than 16 are left. A hole's box repeats
 /// part of its outer contour's box. Without an outline, neither effect clips.
+/// The outline is that of all that the art paints, with its symbol instances as their symbols' art and
+/// with the bars, frames and inline graphics of its type ([`painted_outline`]).
 /// A piece with no paint left returns no boxes.
 ///
 /// Effects measured around the whole art include Rasterize on white, SVG filters and Radial Blur.
@@ -3351,7 +3353,7 @@ pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> SideReach {
     let outline = stack
         .iter()
         .any(|fx| matches!(fx, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
-        .then(|| effects::clip_outline(art))
+        .then(|| painted_outline(symbols, art, effects::clip_outline, Rows::drawn(false)))
         .flatten()
         .map(|(outline, _)| {
             let subpaths = craft_geom::PathData::from_bezpath(&outline).subpaths;
