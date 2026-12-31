@@ -14,8 +14,4 @@ AddType text/javascript .js
   <FilesMatch "^(index\.html|vectorcraft-plugin-worker.*)$">
     Header set Cache-Control "no-cache"
   </FilesMatch>
-  # These names stay the same when a font changes.
-  <If "%{REQUEST_URI} =~ m#/fonts/ui/#">
-    Header set Cache-Control "no-cache"
-  </If>
 </IfModule>

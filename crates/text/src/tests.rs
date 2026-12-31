@@ -3100,8 +3100,8 @@ fn japanese_text_uses_the_craft_fonts_mincho_after_the_bundled_fonts() {
 /// Korean document text uses the supplied Hangul face without relying on installed fonts.
 #[test]
 fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
-    let nanum = CRAFT_FONTS.iter().find(|f| f.family == "NanumGothic" && f.style == "Regular");
-    if nanum.is_none() {
+    if !CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "NanumGothic is required");
         eprintln!("skipped: built without NanumGothic (set CRAFT_FONTS_DIR to a craft-fonts checkout that includes it)");
         return;
     }

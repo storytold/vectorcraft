@@ -105,9 +105,12 @@ impl VectorcraftApp {
         self.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Once per frame and before each document check for `ui.pdfSummary.save`, take up changes
-    /// from the font watch, Fonts panel, browser session or downloaded document fonts. A rescan
-    /// advances document revisions, so let scripts and plug-ins finish before changing the layout.
+    /// Once per frame, and before each document check that `ui.pdfSummary.save` runs: when the watch
+    /// ([`Self::watch_fonts`]) found fonts installed or removed since the last look, or the Fonts panel scanned them after
+    /// an install or a removal, or a font was added to the browser session ([`crate::session_fonts::changes`]) or
+    /// downloaded for documents ([`Self::note_document_fonts_changed`]), runs `text.rescanFonts`, so documents and lists
+    /// take up the fonts. It reads no input, so a second pass of a frame changes nothing. The fonts wait while
+    /// [`Self::fonts_held`].
     /// The command is not added to an action being recorded, since nobody chose it.
     // PLAN: contract row ty.S2 keys this on the catalog's generation; that also moves when a document's own fonts are
     // added or removed and when another app in the process rescans, which production's look at the installed fonts
@@ -120,7 +123,7 @@ impl VectorcraftApp {
         if self.fonts_panel.fonts_scanned() {
             self.fonts_changed.store(true, Ordering::Release);
         }
-        if self.session.script_running() || self.session.plugin_calls_open() || crate::plugin_runs::any_running(self) {
+        if self.fonts_held() {
             return;
         }
         // Fonts added in the browser: picked, kept from an earlier visit, or given by the page.
@@ -132,13 +135,27 @@ impl VectorcraftApp {
         }
     }
 
-    /// After the final filter, the progress timer no longer schedules the deferred font check.
-    pub(super) fn wake_deferred_fonts(&self, ctx: &egui::Context, filter_was_running: bool) {
-        if filter_was_running
-            && !crate::plugin_runs::any_running(self)
-            && (self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes())
-        {
+    /// Whether new fonts wait, so that the layout stays as it is: while a script or a plug-in holds the documents, a filter
+    /// runs, or a font menu shows its preview on the selected type.
+    fn fonts_held(&self) -> bool {
+        self.session.script_running()
+            || self.session.plugin_calls_open()
+            || crate::plugin_runs::any_running(self)
+            || crate::font_menu::owns_preview(self)
+    }
+
+    /// Asks for the frame that takes up the fonts that waited, once nothing holds them.
+    pub(crate) fn wake_waiting_fonts(&self, ctx: &egui::Context) {
+        let waiting = self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes();
+        if waiting && !self.fonts_held() {
             ctx.request_repaint();
+        }
+    }
+
+    /// [`Self::wake_waiting_fonts`] when the last filter ended in this frame: the progress timer asks for no more frames.
+    pub(super) fn wake_deferred_fonts(&self, ctx: &egui::Context, filter_was_running: bool) {
+        if filter_was_running {
+            self.wake_waiting_fonts(ctx);
         }
     }
 

@@ -273,6 +273,37 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
 }
 
+/// A document font that arrives while a row of the font menu shows on the type does not lay the documents
+/// out under the preview. The end of the preview asks for the frame that does.
+#[test]
+fn a_font_that_arrives_during_a_preview_waits_for_its_end() {
+    use std::sync::atomic::Ordering;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    app.note_document_fonts_changed();
+    app.follow_fonts();
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the preview");
+    assert!(crate::font_menu::owns_preview(&app));
+    assert_eq!(font_of(&app, id), "Source Serif 4");
+
+    for _ in 0..8 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        let _ = ctx.run_ui(Default::default(), |_| {});
+    }
+    assert!(!ctx.has_requested_repaint(), "the window settles");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert!(ctx.has_requested_repaint(), "the end of the preview asks for a frame");
+    assert_eq!(font_of(&app, id), "Inter");
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
 #[test]
 fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
     for event in ["leave row", "remove picker", "hover another row"] {
