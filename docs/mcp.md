@@ -3938,7 +3938,8 @@ while the dialog is open, `ui.dialogReset` returns an error naming it and leaves
 Raster exports default to the document's raster effects resolution. An explicit `scale` sets pixels per
 point (72 times that value in ppi); `options.ppi` wins over either scale option. CLI `run --export` and
 `convert` follow the same rule and accept `--ppi N` (which wins over `--scale N`). Documents at the
-default 72 ppi still use 72 ppi; use `--ppi 300` for print output from those documents.
+default 72 ppi still use 72 ppi; use `--ppi 300` for print output from those documents. A `--scale`, `--ppi`,
+`--width` or `--height` that is not a finite number above 0 is an error, also for formats that do not use it.
 
 Raster exports take more options in `options`: `ppi` (72, 150, 300…; stored in the file, except in GIF, WebP,
 JPEG XL and Targa), `background` (`transparent`, `white`, `black` or `"#rrggbb"`; `#rrggbbaa` and `#rgba` are refused; drawn under the finished art, so blend modes do not read it), `antiAlias` (`none`, `art`, `type`: text

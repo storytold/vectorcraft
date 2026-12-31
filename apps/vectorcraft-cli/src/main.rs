@@ -137,7 +137,8 @@ USAGE:
       other side in proportion (--width wins over --height, and both win over --ppi and --scale),
       within 0.01 to 64 pixels per point.
       --background is transparent, none, white, black or a color such as #ff8800. Other formats
-      leave these options out. Prints one JSON result per step.
+      leave these options out, but a scale, resolution or size that is not a number above 0 is
+      always an error. Prints one JSON result per step.
       --commands reads steps from FILE, or from standard input for -, where it stands among the
       --cmd and --export steps: a JSON array of {\"command\": ID, \"params\": {...}} (or \"id\" for
       \"command\"), or one such object per line (JSON Lines), at most 64 MiB and 100000 steps.
@@ -154,7 +155,8 @@ USAGE:
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
       effects resolution. --background
       is transparent, none, white, black or a color such as #ff8800. Other formats leave these
-      options out. --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
+      options out, but a scale, resolution or size that is not a number above 0 is always an error.
+      --artboard is 0-based, --range 1-based (\"1-3,5\"); a PDF gets every artboard
       unless one of them is given, EPS the bounds of the art, the other formats the first artboard.
       A .ait OUT is a template of every artboard, written as file.saveAsTemplate writes it (not with
       --artboard or --range).

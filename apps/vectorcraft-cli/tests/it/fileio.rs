@@ -177,16 +177,21 @@ fn raster_sizes_refuse_what_is_no_positive_finite_number() {
         assert!(!out.status.success(), "{args:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains(wanted), "{args:?}: {out:?}");
     };
+    let (source, png, dxf) = (tmp("no-size.vectorcraft"), tmp("no-size.png"), tmp("no-size.dxf"));
+    ok(&["run", "--export", &source]);
     for (flag, value) in cases {
         let wanted = format!("{flag} needs a positive finite number, not {value}");
-        refused(&["run", "--export", "unused.png", flag, value], &wanted);
-        refused(&["convert", "unused.svg", "unused.png", flag, value], &wanted);
+        refused(&["run", "--export", &png, flag, value], &wanted);
+        refused(&["convert", &source, &png, flag, value], &wanted);
     }
-    let wanted = "--scale needs a positive finite number";
-    refused(&["run", "--export", "unused.svg", "-s", "nan"], wanted);
-    refused(&["convert", "unused.svg", "unused.dxf", "-s", "nan"], wanted);
-    refused(&["run", "--export", "unused.png", "--scale"], wanted);
-    refused(&["convert", "unused.svg", "unused.png", "--scale"], wanted);
+    refused(&["run", "--export", &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    refused(&["convert", &source, &dxf, "-s", "nan"], "--scale needs a positive finite number");
+    for flag in ["--scale", "--ppi", "--width", "--height"] {
+        let wanted = format!("{flag} needs a positive finite number");
+        refused(&["run", "--export", &png, flag], &wanted);
+        refused(&["convert", &source, &png, flag], &wanted);
+    }
+    assert!(!std::path::Path::new(&png).exists() && !std::path::Path::new(&dxf).exists(), "nothing is written");
 }
 
 /// The pixel size in a PNG's IHDR.
