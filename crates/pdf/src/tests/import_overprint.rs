@@ -183,6 +183,24 @@ fn a_page_whose_paths_cant_be_counted_knocks_out_with_a_warning() {
     assert_eq!(about_overprint(&r).len(), 1, "{:?}", r.warnings);
 }
 
+/// A path left out for its points once the import's objects are spent still takes its turn in the page's
+/// paint count: the art kept before it keeps its overprint, with no overprint warning.
+#[test]
+fn a_path_left_out_for_its_points_keeps_the_rest_overprinting() {
+    // A square, then long paths of 321 elements, which take 21 objects each. The limit is this thread's.
+    let long: String = (0..320).map(|i| format!("{} {} l ", 100 + i % 20, 100 + i / 20)).collect();
+    let content = format!("0 0 1 rg /On gs 10 10 50 50 re f {}", format!("100 100 m {long}f ").repeat(10));
+    let page = PdfPage { resources: ON.into(), ..PdfPage::new(400.0, 400.0, &content) };
+    let bytes = pdf_with(&[page], &[], None);
+    let old = crate::import::TEST_MAX_OBJECTS.replace(50);
+    let r = crate::import::read(&bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    let r = r.unwrap();
+    assert_eq!(overprints(&r.document), [(Some(true), None); 3]);
+    assert!(about_overprint(&r).is_empty(), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS), "{:?}", r.warnings);
+}
+
 #[test]
 fn hidden_optional_content_and_pattern_cells_dont_shift_the_count() {
     let ocg = "<< /Type /OCG /Name (Hidden) >>";
