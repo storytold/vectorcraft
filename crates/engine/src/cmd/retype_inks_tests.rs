@@ -9,6 +9,7 @@ use vectorcraft_text::retype::{MAX_FACES, MAX_NEAR_KEYS, NearKey, RetypeIndex, n
 use vectorcraft_trace::Raster;
 
 use super::super::image::{DEFAULT_TOLERANCE, Ink, MAX_ANCHORS, MAX_PARTS, ink_parts, other_parts, outlines};
+use super::super::inks::InCrop;
 use super::super::{MAX_PIECES, inks, retype_pieces, retype_pieces_in, touching};
 use super::{drawn, lettering, light_lettering, outline_of, outlined, placed_image, session};
 use crate::Session;
@@ -644,7 +645,7 @@ fn a_heavy_letter_is_a_letter_in_either_ink_and_its_counters_are_none() {
         let (parts, first) = ink_parts(&raster, 128, true).unwrap();
         assert_eq!(first, Ink::dark(128));
         let parts = outlines(parts);
-        let keep = |_| (true, false);
+        let keep = |_| InCrop::WHOLE;
         let found = inks::letters(&raster, first, &parts, keep).unwrap();
         let traced = outlines(other_parts(&raster, first, MAX_ANCHORS).unwrap().unwrap());
         let reused = inks::letters_from_outlines(&raster, first, &parts, traced, keep).unwrap();
@@ -672,11 +673,18 @@ fn a_search_for_the_parts_around_letters_that_hits_its_limit_is_reported() {
     let (parts, first) = ink_parts(&raster, 128, false).unwrap();
     assert_eq!(first, Ink::dark(128));
     let first_parts = outlines(parts);
-    let read = |work| inks::letters_within(&raster, first, &first_parts, |_| (true, false), work).unwrap();
-    let whole = read(usize::MAX);
-    assert_eq!((whole.groups.len(), whole.limited), (1, false));
-    let cut = read(0);
-    assert_eq!((cut.groups.len(), cut.limited), (0, true));
+    // The scanned area ends at `side`.
+    let read = |work, side: f64| {
+        let keep = |b: Rect| InCrop { across: b.x0 < side && b.x1 > side, ..InCrop::WHOLE };
+        inks::letters_within(&raster, first, &first_parts, keep, work).unwrap()
+    };
+    // The side at 30 cuts the letter, and the one at 52 only the black around it.
+    for (side, across) in [(30.0, true), (52.0, false)] {
+        let whole = read(usize::MAX, side);
+        assert_eq!((whole.groups.len(), whole.limited, whole.across), (1, false, across), "{side}");
+        let cut = read(0, side);
+        assert_eq!((cut.groups.len(), cut.limited, cut.across), (0, true, across), "{side}");
+    }
 }
 
 /// The outline of `text`, `size` points high, with the middle of its box at `at`.
@@ -779,7 +787,7 @@ fn both_inks_share_the_anchors_of_one_image() {
     }
     first.close_path();
     let raster = Raster::from_fn(40, 40, |_, _| WHITE);
-    let found = inks::letters(&raster, Ink::dark(128), &[first], |_| (true, false)).unwrap();
+    let found = inks::letters(&raster, Ink::dark(128), &[first], |_| InCrop::WHOLE).unwrap();
     assert!(found.limited && found.groups.is_empty());
 }
 
@@ -792,7 +800,7 @@ fn already_traced_ink_obeys_the_shared_anchor_limit_and_skip_rule() {
         other.line_to((10.0 + (k % 7) as f64, 10.0));
     }
     let ink = Ink::dark(128);
-    let keep = |_| (true, false);
+    let keep = |_| InCrop::WHOLE;
     let opaque = Raster::from_fn(40, 40, |_, _| WHITE);
     let clear = Raster::from_fn(40, 40, |_, _| CLEAR);
     let first = [first];
@@ -817,6 +825,61 @@ fn a_wider_crop_that_hits_the_other_ink_limit_keeps_the_earlier_groups() {
     }
 }
 
+/// An L 8 pixels high and one 5 pixels high beside it, on one banner: the higher one shows that both are lettering.
+#[test]
+fn a_low_letter_across_the_side_of_an_area_is_told_by_the_letters_beside_it() {
+    let l = |x: f64, height: f64| {
+        let (top, foot) = (30.0 - height, 28.5);
+        BezPath::from_svg(&format!("M{x} {top}H{}V{foot}H{}V30H{x}Z", x + 1.5, x + 5.0)).unwrap()
+    };
+    let (high, low) = (l(20.0, 8.0), l(27.0, 5.0));
+    let mut banner = Rect::new(5.0, 5.0, 55.0, 55.0).to_path(0.1);
+    banner.extend(high.iter().chain(low.iter()));
+    let raster = Raster::from_fn(60, 60, |_, _| WHITE);
+    let across = |others: Vec<BezPath>| {
+        let keep = |b: Rect| InCrop { across: b.x0 < 30.0 && b.x1 > 30.0, ..InCrop::WHOLE };
+        let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[banner.clone()], others, keep).unwrap();
+        (found.groups.iter().map(Vec::len).collect::<Vec<_>>(), found.across)
+    };
+    assert_eq!(across(vec![high, low.clone()]), (vec![2], true));
+    assert_eq!(across(vec![low]), (vec![], false), "a low shape alone is no lettering");
+    let speck = Rect::new(29.5, 10.0, 30.5, 11.0).to_path(0.1);
+    assert_eq!(across(vec![l(8.0, 8.0), speck]), (vec![1], false), "a speck away from the letters");
+}
+
+/// An L that touches the edge of the crop and lies across a side of the area. Among clear pixels it may be a light
+/// letter. In an opaque image it is the paper.
+#[test]
+fn a_light_letter_on_no_ground_at_the_edge_of_a_crop_is_reported_among_clear_pixels() {
+    let letter = BezPath::from_svg("M0 10H3V27H12V30H0Z").unwrap();
+    let mut ring = Rect::new(30.0, 30.0, 50.0, 50.0).to_path(0.1);
+    ring.extend(Rect::new(35.0, 35.0, 45.0, 45.0).to_path(0.1).iter());
+    let bar = Rect::new(0.0, 10.0, 3.0, 30.0).to_path(0.1);
+    // `cut`: the letter goes on past the crop, as one across the sides of the area and of its margin does.
+    for cut in [false, true] {
+        let keep = |b: Rect| InCrop { whole: !cut || b.x0 >= 1.0, goes_on: cut && b.x0 < 1.0, across: b.x0 < 1.0, ..InCrop::WHOLE };
+        for (ground, part, across) in [(CLEAR, &letter, true), (CLEAR, &bar, false), (WHITE, &letter, false)] {
+            let raster = Raster::from_fn(60, 60, |_, _| ground);
+            let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[ring.clone()], vec![part.clone()], keep).unwrap();
+            assert_eq!((found.groups.len(), found.across), (0, across), "{ground:?}, cut {cut}: {part:?}");
+        }
+    }
+}
+
+/// The groups of a wider crop have the letter that lies across the side of the area, unlike those of the area alone.
+/// Wider crops that hit a limit do not take the place of the letters that were read.
+#[test]
+fn a_letter_cut_off_from_the_groups_of_the_area_alone_is_reported() {
+    let letter = Rect::new(2.0, 2.0, 6.0, 6.0).to_path(0.1);
+    for (alone, across, truncated) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let mut groups = inks::Groups { groups: vec![vec![letter.clone()]], alone, ..inks::Groups::default() };
+        for round in 1..3 {
+            groups.keep_round(inks::Groups { limited: true, across, ..inks::Groups::default() }, false);
+            assert_eq!((groups.groups.len(), groups.truncated()), (1, truncated), "alone: {alone}, across: {across}, round {round}");
+        }
+    }
+}
+
 #[test]
 fn a_wider_crop_swaps_inks_only_when_the_assigned_tones_differ() {
     for light in [false, true] {
@@ -832,11 +895,11 @@ fn a_wider_crop_swaps_inks_only_when_the_assigned_tones_differ() {
 fn a_free_standing_letter_at_an_internal_crop_edge_asks_for_more_pixels() {
     let make = |width| Raster::from_fn(width, 60, |x, y| if within(18..24, 10..48)(x, y) || within(18..42, 42..48)(x, y) { WHITE } else { CLEAR });
     let first = Ink::dark(128);
-    let clipped = inks::letters(&make(32), first, &[], |b| (b.x1 < 31.0, b.x1 >= 31.0)).unwrap();
+    let clipped = inks::letters(&make(32), first, &[], |b| InCrop { whole: b.x1 < 31.0, goes_on: b.x1 >= 31.0, ..InCrop::WHOLE }).unwrap();
     assert!(clipped.goes_on && clipped.groups.is_empty());
-    let same_edge_at_image_end = inks::letters(&make(32), first, &[], |_| (true, false)).unwrap();
+    let same_edge_at_image_end = inks::letters(&make(32), first, &[], |_| InCrop::WHOLE).unwrap();
     assert!(!same_edge_at_image_end.goes_on && same_edge_at_image_end.groups.is_empty());
-    let wider = inks::letters(&make(60), first, &[], |_| (true, false)).unwrap();
+    let wider = inks::letters(&make(60), first, &[], |_| InCrop::WHOLE).unwrap();
     assert!(!wider.goes_on);
     assert_eq!(wider.groups.iter().map(Vec::len).collect::<Vec<_>>(), [1]);
 }
@@ -1080,7 +1143,7 @@ fn a_group_without_letters_takes_its_room_from_the_groups_after_it() {
         let raster = page(panels);
         let (parts, ink) = ink_parts(&raster, 128, false).unwrap();
         assert_eq!(parts.len(), panels as usize);
-        let found = inks::letters(&raster, ink, &outlines(parts), |_| (true, false)).unwrap();
+        let found = inks::letters(&raster, ink, &outlines(parts), |_| InCrop::WHOLE).unwrap();
         assert!(found.groups.is_empty());
         assert_eq!(found.limited, limited, "{panels} panels");
     }

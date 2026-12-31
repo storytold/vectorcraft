@@ -1050,78 +1050,32 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
     nodes.iter().filter_map(besides).collect()
 }
 
-/// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them. Of what follows
-/// it, only what `shows_file` tells stays, without its own effects, as the art of placed files is baked before all
-/// the layers. `clip` is the clipping path among `nodes`, which keeps its place. Where all of `nodes` follow the last
-/// object, a plain path stands for it.
-fn through_last(nodes: &[Arc<Node>], clip: Option<NodeId>, ids: &HashSet<NodeId>, shows_file: &dyn Fn(&Node) -> bool) -> Vec<Arc<Node>> {
-    let last = nodes.iter().rposition(|n| ids.contains(&n.id));
-    let keep = |(at, n): (usize, &Arc<Node>)| {
-        if clip == Some(n.id) && last.is_none() {
-            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
-            let mut path = Node::path(n.id, square, vectorcraft_doc::Appearance::default());
-            if let NodeKind::Path { clipping, .. } = &mut path.kind {
-                *clipping = true;
-            }
-            return Some(Arc::new(path));
-        }
-        if last.is_some_and(|last| at < last) || clip == Some(n.id) {
-            return Some(n.clone());
-        }
-        let follows = last != Some(at);
-        if follows && !shows_file(n) {
-            return None;
-        }
-        let mut kept = n.clone();
-        if follows {
-            let kept = Arc::make_mut(&mut kept);
-            kept.appearance.items.clear();
-            kept.appearance.effects.clear();
-            if kept.extras().mask.as_ref().is_some_and(|m| !shows_file(&m.art)) {
-                kept.extras_mut().mask = None;
-            }
-        }
-        if is_plain_container(&kept)
-            && let Some(children) = n.children()
-        {
-            let children = through_last(children, n.clipping_path().map(|c| c.id), ids, shows_file);
-            if let Some(all) = Arc::make_mut(&mut kept).children_mut() {
-                *all = children;
-            }
-        }
-        Some(kept)
-    };
-    nodes.iter().enumerate().filter_map(keep).collect()
-}
-
-/// The names of the symbols of `doc` whose art shows a placed document, also through other symbols.
-fn symbols_with_files(doc: &Document) -> HashSet<&str> {
-    let mut names = HashSet::new();
-    loop {
-        let before = names.len();
-        for s in &doc.symbols {
-            if !names.contains(s.name.as_str()) && shows_placed_file(&s.art, &names) {
-                names.insert(s.name.as_str());
-            }
-        }
-        if names.len() == before {
-            return names;
+/// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them, without what
+/// follows it in the plain groups and layers that hold it.
+fn through_last(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let Some(last) = nodes.iter().rposition(|n| ids.contains(&n.id)) else { return vec![] };
+    let mut kept: Vec<_> = nodes.iter().take(last + 1).cloned().collect();
+    if let Some(n) = kept.last_mut().filter(|n| is_plain_container(n))
+        && let Some(children) = n.children()
+    {
+        let children = through_last(children, ids);
+        if let Some(all) = Arc::make_mut(n).children_mut() {
+            *all = children;
         }
     }
+    kept
 }
 
-/// Whether `n` holds a placed document, or shows one of `symbols` as an instance or an inline graphic.
-fn shows_placed_file(n: &Node, symbols: &HashSet<&str>) -> bool {
-    let mut shows = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        shows |= match &n.kind {
-            NodeKind::PlacedDocument(_) => true,
-            NodeKind::SymbolInstance { symbol, .. } => symbols.contains(symbol.as_str()),
-            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| symbols.contains(g.symbol.as_str())),
-            _ => false,
-        };
-    });
-    shows
+/// Whether adding the shown art leaves a layer effect incomplete after earlier art shares the limits.
+fn loses_effect_after_other_art(doc: &Document, shown: &Document, held: HeldArt) -> bool {
+    use vectorcraft_render::effects::layers_left_incomplete;
+
+    let written = held.written_layers();
+    let incomplete_in = |layers| vectorcraft_render::without_rasterize_band_fallbacks(|| layers_left_incomplete(doc, layers, written));
+    let ids = ids_with_masks(shown);
+    let baked = through_last(&doc.layers, &ids);
+    let besides = objects_besides(&baked, &ids);
+    incomplete_in(baked) && !incomplete_in(besides)
 }
 
 /// Whether `n` is a group or layer without an appearance of its own.
@@ -1133,9 +1087,8 @@ fn is_plain_container(n: &Node) -> bool {
 /// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
 /// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
 /// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
-/// none, because the two share a limit. Art baked after it takes nothing from it, except from the pattern tiles
-/// it paints with, which are baked after all the layers. The art of placed files is baked before the layers,
-/// wherever they are.
+/// none, because the two share a limit. Pattern tiles share limits with all layers. Placed files are
+/// baked before the layers, and clipping copies are checked across the whole document.
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
@@ -1156,30 +1109,31 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
     let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
     // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
     let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
-    let after_other_art = || {
-        let ids = ids_with_masks(shown);
-        let symbols = symbols_with_files(doc);
-        let baked = cut_to_layers(doc, through_last(&doc.layers, None, &ids, &|n| shows_placed_file(n, &symbols)));
-        let written = held.written_layers();
-        incomplete(&baked, written) && !incomplete(&cut_to_layers(&baked, objects_besides(&baked.layers, &ids)), written)
-    };
-    let shows = incomplete(shown, all) || after_other_art() || held.tiles && shows_incomplete_tile(doc, shown, held);
+    let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
     restore_uncut_strokes(count);
     shows
 }
 
-/// Whether the art `shown` of `doc` paints with a pattern whose tile is left incomplete when a file that holds what
-/// `held` says is baked. All the layers take from the limits before the tiles, also those outside the file's area.
-fn shows_incomplete_tile(doc: &Document, shown: &Document, held: HeldArt) -> bool {
-    use vectorcraft_render::effects::{WrittenLayers, drawn_patterns, patterns_left_incomplete};
+/// Checks whether the export shows incomplete placed files or pattern tiles, or loses clipping copies
+/// when the full document exceeds a clipping limit.
+fn shows_incomplete_resource(doc: &Document, shown: &Document, held: HeldArt, all: vectorcraft_render::effects::WrittenLayers) -> bool {
+    use vectorcraft_render::effects::{drawn_files, drawn_patterns, resources_left_incomplete};
 
-    let painted = drawn_patterns(shown, held.masks);
-    if painted.is_empty() {
+    let painted = if held.tiles { drawn_patterns(shown, held.masks) } else { HashSet::new() };
+    let placed = drawn_files(shown, all);
+    if painted.is_empty() && placed.is_empty() && !doc.any_node(|n| n.clips() || matches!(n.kind, NodeKind::PlacedDocument(_))) {
         return false;
     }
-    let written = WrittenLayers { tiles: true, ..held.written_layers() };
-    let left = vectorcraft_render::without_rasterize_band_fallbacks(|| patterns_left_incomplete(doc, written));
-    !painted.is_disjoint(&left)
+    let probe = |d, written| vectorcraft_render::without_rasterize_band_fallbacks(|| resources_left_incomplete(d, written));
+    let left = probe(doc, held.written_layers());
+    if !painted.is_disjoint(&left.patterns) || !placed.is_disjoint(&left.files) {
+        return true;
+    }
+    if left.clip_repeats.passed || left.file_clips.passed {
+        let visible = probe(shown, all);
+        return left.clip_repeats.passed && visible.clip_repeats.made || left.file_clips.passed && visible.file_clips.made;
+    }
+    false
 }
 
 /// Whether preparing the raster effects of the artwork that reaches any of `regions`, with only

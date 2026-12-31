@@ -12,6 +12,10 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in ASSETS.md.
 
+The license files named below are in the repository and in the packages at the same paths. A nightly
+build has no folders for them: its copy of this file ends with their texts, each under its path, and
+the font licenses are beside it.
+
 - Lucide icons (assets/icons/*.svg except dc-*.svg) — ISC License; the icons Lucide derived from Feather are also under the MIT License (Cole Bemis). See assets/icons/LICENSE-lucide.txt.
 - Source Sans 3 and Source Serif 4 (assets/fonts/Source*) — SIL Open Font License 1.1. See assets/fonts/OFL-SourceSans3.txt, assets/fonts/OFL-SourceSerif4.txt.
 - Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. See assets/fonts/OFL-Inter.txt.
@@ -51,10 +55,11 @@ Public License 2.0; its source is available at that address. Its license text an
 notices (code adapted from ACadSharp, Copyright (c) 2021 Albert Domenech, MIT License) are in
 licenses/acadrust-0.6.6/.
 
-The .cdr reader (crates/cdr) reads the record layouts that the Kaitai Struct specification
-coreldraw_cdr.ksy (https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) and its fork by Zach
-Wolfe (https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part
-of either specification is copied into the crate; the license text is in crates/cdr/LICENSE-kaitai.txt.
+The .cdr reader (the craft-cdr crate from https://github.com/storytold/craft-libs) reads the record
+layouts that the Kaitai Struct specification coreldraw_cdr.ksy
+(https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) and its fork by Zach Wolfe
+(https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part of
+either specification is copied into the crate; the license text is in licenses/craft-cdr/LICENSE-kaitai.txt.
 
 Builds made with craft-fonts (the CRAFT_FONTS_DIR build option; all official releases) embed the
 fonts listed in https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (BIZ UDPGothic,

@@ -500,7 +500,7 @@ pub(crate) fn refresh_placed_files<'a>(symbols: &SymbolBoxes<'a>, art: impl Into
 }
 
 /// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
-fn mapped_symbols(n: &Node) -> Vec<String> {
+pub(crate) fn mapped_symbols(n: &Node) -> Vec<String> {
     let mut names = crate::effects::graphic_symbols(n);
     if let NodeKind::Text(t) = &n.kind
         && let Some(paint) = t.type_path_paint.as_deref()

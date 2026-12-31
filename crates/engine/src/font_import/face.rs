@@ -124,6 +124,8 @@ pub(super) struct FacePart {
     /// The ascender at 1,000 units per em.
     pub ascender: f64,
     pub true_type: bool,
+    /// The embedding that the font allows. A font without the table for it sets no restriction.
+    pub fs_type: u16,
     scale: f64,
     /// The gap between two vertical lines and the advance of the space in them, at 1,000 units per em.
     pub vertical_lines: Option<(f64, Option<f64>)>,
@@ -292,6 +294,7 @@ impl<'a> Face<'a> {
             family: family_name(&self.name(ttf_parser::name_id::FAMILY).unwrap_or_default()),
             ascender: f64::from(self.face.ascender()) * self.scale,
             true_type: self.true_type,
+            fs_type: vectorcraft_text::embed::fs_type_of(&self.font).unwrap_or(0),
             scale: self.scale,
             vertical_lines,
             glyphs: glyphs.into_iter(),

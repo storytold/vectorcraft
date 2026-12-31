@@ -317,7 +317,7 @@ impl RenderOptions {
     }
 
     /// The Image Trace view this render uses for a group.
-    pub(crate) fn trace_view(&self, n: &Node) -> TraceView {
+    pub fn trace_view(&self, n: &Node) -> TraceView {
         if !self.trace_views || self.outline || !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
             return TraceView::Result;
         }
@@ -325,6 +325,13 @@ impl RenderOptions {
             Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
             _ => n.trace_view(),
         }
+    }
+
+    /// The Outline state inside a layer, including its Layer Options.
+    pub fn layer_outline(&self, n: &Node) -> bool {
+        crate::placed_document::LayerMode { options: self.dim_templates && !self.skip_templates, outline: self.outline, images: false }
+            .inside(n)
+            .map_or(self.outline, |mode| mode.outline)
     }
 
     /// The source image the trace view draws, including a hidden source.
