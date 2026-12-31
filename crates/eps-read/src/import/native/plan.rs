@@ -9,8 +9,8 @@ use std::collections::btree_map::Entry;
 use super::ai::PaintRoom;
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_LINE_WORK, MAX_PAIRS, OUTLINE_REACH, OutOfWork, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, PageType, SlotInfo, assign, box_with_line,
-    covered, extent, join_pieces, letters, lines_of_letters, matched_box, path_glyph_box, private_use, region_boxes, word_pieces, words,
+    Content, MAX_PAIRS, OUTLINE_REACH, OutOfWork, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, PageType, SlotInfo, assign, box_with_line, covered,
+    extent, join_pieces, letters, lines_of_letters, matched_box, path_glyph_box, private_use, region_boxes, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -3704,15 +3704,15 @@ fn reserve_fallback_matches(
 /// or with the nearest text object that has page type, else it is left out with a note. A look's
 /// copy is assigned separately by [`fill_look_slots`]. (When blank stories are all that isn't made,
 /// [`made_only`] fills the slots instead.) Fails when matching the page's type with the stories' lines
-/// takes more than [`MAX_LINE_WORK`].
+/// takes more than `line_work`.
 pub(super) fn plan(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
     made: Vec<Option<Made>>,
-    template: Option<(f64, f64)>,
-    to_doc: Affine,
+    (template, to_doc): (Option<(f64, f64)>, Affine),
     pages: [&[Vec<Arc<Node>>]; 2],
     warn: &mut Vec<String>,
+    line_work: usize,
 ) -> Result<Vec<Content>, OutOfWork> {
     let [shown, hidden] = pages;
     let lines: Vec<Option<Vec<(String, Point)>>> = stories
@@ -3727,7 +3727,7 @@ pub(super) fn plan(
     let made_stories: std::collections::BTreeSet<u32> = infos.iter().zip(&made).filter(|(_, m)| m.is_some()).filter_map(|(i, _)| i.story).collect();
     // The page draws the steps of a blend, not its key objects' type.
     let open: Vec<bool> = infos.iter().zip(&made).map(|(i, m)| m.is_none() && !i.key && i.story.is_none_or(|s| !made_stories.contains(&s))).collect();
-    let owner = match_page_objects(&lines, &open, shown, MAX_LINE_WORK)?;
+    let owner = match_page_objects(&lines, &open, shown, line_work)?;
     // Where the made type that doesn't show lies, and the letters of its lines (it has lines).
     let hidden_at: Vec<(Rect, Vec<String>)> = infos
         .iter()
@@ -4070,7 +4070,7 @@ mod tests {
         pages: [&[Vec<Arc<Node>>]; 2],
         warn: &mut Vec<String>,
     ) -> Vec<Content> {
-        super::plan(infos, stories, made, template, to_doc, pages, warn).unwrap()
+        super::plan(infos, stories, made, (template, to_doc), pages, warn, super::super::slots::MAX_LINE_WORK).unwrap()
     }
 
     fn made_only(
@@ -5951,7 +5951,7 @@ mod tests {
         let mut open = vec![true; count];
         // Each object looks up a window in every story and searches its one matching line.
         let work = count * count + count * (1 + 6 + 6);
-        assert!(work < MAX_LINE_WORK);
+        assert!(work < super::super::slots::MAX_LINE_WORK);
         let own: Vec<_> = (0..count).map(Some).collect();
         assert_eq!(match_page_objects(&lines, &open, &shown, work), Ok(own.clone()));
         assert_eq!(match_page_objects(&lines, &open, &shown, work - 1), Err(OutOfWork));

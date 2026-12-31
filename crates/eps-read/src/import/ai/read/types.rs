@@ -63,7 +63,7 @@ impl NodeRoom {
 }
 
 /// How many times the parts that objects may hold are read, for the styles that their objects don't take.
-const STYLE_READS: usize = 16;
+pub(super) const STYLE_READS: usize = 16;
 
 /// The room for the parts ([`crate::import::ai::style::ArtStyle::parts`]) of the graphic styles that the
 /// objects of an import take: each object holds its own.
@@ -1198,8 +1198,8 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
 
-/// The note for objects that didn't take their style because the objects before them left no
-/// [`StyleRoom`] for it: they come in as the file draws them.
+/// The note when an object has no [`StyleRoom`] for its style. It keeps its drawn look if it has one.
+/// Otherwise it keeps what it was written with and takes the style's transparency where the style applies.
 pub(crate) const STYLES_PAST_LIMIT: &str =
     "objects whose graphic styles have more fills, strokes and effects together than VectorCraft reads came in without their live appearance";
 

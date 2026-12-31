@@ -8070,6 +8070,44 @@ mod tests {
         assert_eq!(reader.style_room.held(), 2);
     }
 
+    #[test]
+    fn dashed_type_holds_style_parts_while_it_waits() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        use vectorcraft_doc::{Dash, StrokeAlign};
+
+        let mut reader = reader_of_styles(2);
+        let black = Paint::solid(vectorcraft_color::Color::BLACK);
+        let stroke = StyleItem::Stroke {
+            paint: black.clone(),
+            width: 2.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter: 10.0,
+            dash: Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true }),
+            profile: None,
+            align: StrokeAlign::Center,
+            gradient_mode: StrokeGradientMode::Within,
+            brush: None,
+            arrows: None,
+            pattern: None,
+        };
+        reader.styles.insert("Dashed".into(), ArtStyle { plain: true, items: vec![stroke], counted: 1, ..Default::default() });
+        let mut slot = Node::group(NodeId(10), vec![]);
+        slot.name = Some(format!("{}0", super::super::document::TEXT_SLOT));
+        let look = Node::group(NodeId(11), vec![square(12, black)]);
+        reader.frames.last_mut().unwrap().children.extend([look, slot]);
+        reader.hidden_ids.insert(NodeId(10));
+        reader.set_after_object(true);
+        reader.style_marker(&[V::Num(1.0), V::Name("Dashed".into())], false);
+
+        let [waiting] = reader.dashed_type.as_slice() else { panic!("expected one waiting style") };
+        assert_eq!((waiting.slot, waiting.look), (NodeId(10), Some(NodeId(11))));
+        assert_eq!(reader.style_room.held(), 1);
+        assert_eq!(reader.styles_note(), None);
+        assert_eq!(fills_with_style(&mut reader, 20, "Two", true), 1);
+        assert_eq!(reader.styles_note(), Some(super::super::types::STYLES_PAST_LIMIT));
+    }
+
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.
     #[test]
     fn an_image_with_a_brush_keeps_its_drawn_look() {

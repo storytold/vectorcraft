@@ -2598,23 +2598,80 @@ mod tests {
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
     }
 
+    /// A square with a drawn look and its live style.
+    fn styled_square() -> (String, crate::import::ai::style::ArtStyle) {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let square = "0 0 m\n0 9 L\n9 9 L\n9 0 L\n";
+        let art = format!("u\n0 0 0 0 1 0 0 Xa\n{square}f\nU\n%_{}\n%_n\n1 (Red) XW\n", square.trim_end().replace('\n', "\n%_"));
+        let red = vectorcraft_doc::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let style = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red)], counted: 1, ..Default::default() };
+        (art, style)
+    }
+
     /// Kept definitions share the page's style budget and pass along its limit note.
     #[test]
     fn readers_of_definitions_share_the_room_for_styles() {
-        let square = "0 0 m\n0 9 L\n9 9 L\n9 0 L\n";
-        let art = format!("u\n0 0 0 0 1 0 0 Xa\n{square}f\nU\n%_{}\n%_n\n1 (Red) XW\n", square.trim_end().replace('\n', "\n%_"));
+        let (art, style) = styled_square();
         // A definition whose last group doesn't end isn't kept.
         for (room, end, kept) in [(1, "E\n", 1), (1, "u\n", 0), (0, "E\n", 1), (0, "u\n", 0)] {
             let mut reader = Reader::new(b"");
             reader.style_room = super::super::types::StyleRoom::of(room);
-            let red = vectorcraft_doc::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
-            let items = vec![crate::import::ai::style::StyleItem::Fill(red)];
-            let style = crate::import::ai::style::ArtStyle { plain: true, simple: true, items, counted: 1, ..Default::default() };
-            reader.styles.insert("Red".into(), style);
+            reader.styles.insert("Red".into(), style.clone());
             reader.define_pattern(format!("(P) 0 0 9 9\n0 A\n0 Xw\n0 Ae\n{art}{end}").as_bytes());
             assert_eq!((reader.doc.patterns.len(), reader.style_room.held()), (kept, kept * room), "{end:?}, room {room}");
             assert_eq!(reader.styles_note(), (room == 0 && kept == 1).then_some(STYLES_PAST_LIMIT), "{end:?}, room {room}");
         }
+    }
+
+    #[test]
+    fn brush_art_and_symbols_keep_their_drawn_looks_past_the_style_limit() {
+        let (art, style) = styled_square();
+        for brush in [true, false] {
+            let mut reader = Reader::new(b"");
+            reader.style_room = super::super::types::StyleRoom::of(0);
+            reader.styles.insert("Red".into(), style.clone());
+            let kept = if brush {
+                reader.define_brush_art(format!("(Art)\n0 A\n{art}").as_bytes());
+                &reader.brush_art["Art"]
+            } else {
+                reader.define_symbol(symbol_section("Art", &art).as_bytes());
+                let [symbol] = reader.doc.symbols.as_slice() else { panic!("expected one symbol") };
+                symbol.art.as_ref()
+            };
+            let mut filled_paths = 0;
+            kept.walk(&mut |node| {
+                if matches!(node.kind, NodeKind::Path { .. }) && node.appearance.fill().is_some_and(|fill| !fill.paint.is_none()) {
+                    filled_paths += 1;
+                }
+            });
+            assert_eq!(filled_paths, 1, "brush: {brush}");
+            assert_eq!(reader.style_room.held(), 0);
+            assert_eq!(reader.styles_note(), Some(STYLES_PAST_LIMIT), "brush: {brush}");
+        }
+    }
+
+    #[test]
+    fn discarded_definitions_spend_style_reads() {
+        let (art, style) = styled_square();
+        let incomplete = format!("(P) 0 0 9 9\n0 A\n0 Xw\n0 Ae\n{art}u\n");
+        let mut reader = Reader::new(art.as_bytes());
+        reader.style_room = super::super::types::StyleRoom::of(1);
+        reader.styles.insert("Red".into(), style);
+        // Each discarded pattern reads one part and holds none of the reader's room.
+        for _ in 0..super::super::types::STYLE_READS {
+            reader.define_pattern(incomplete.as_bytes());
+        }
+        assert!(reader.doc.patterns.is_empty());
+        assert_eq!(reader.style_room.held(), 0);
+        assert_eq!(reader.styles_note(), None);
+
+        reader.open(Kind::Group, false).unwrap();
+        reader.run().unwrap();
+        let [look] = reader.frames.last().unwrap().children.as_slice() else { panic!("expected one look") };
+        let [square] = look.children().unwrap().as_slice() else { panic!("expected the drawn square") };
+        assert!(square.appearance.fill().is_some_and(|fill| !fill.paint.is_none()));
+        assert_eq!(reader.style_room.held(), 0);
+        assert_eq!(reader.styles_note(), Some(STYLES_PAST_LIMIT));
     }
 
     /// The readers of definitions, one inside another too, take what geometry effects make for their
