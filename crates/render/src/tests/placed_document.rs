@@ -201,7 +201,16 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
         page.appearance = Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.7, 0.1, 0.1)), Paint::None, 0.0).into();
     }
+    if bytes.starts_with(b"multiply") {
+        page.blend = vectorcraft_color::BlendMode::Multiply;
+    }
     let mut children = vec![Arc::new(page)];
+    if bytes.starts_with(b"multiply many") {
+        // Hidden: they count, and the art shows the same.
+        let mut hidden = Node::group(NodeId(20), vec![]);
+        hidden.visible = false;
+        children.extend(std::iter::repeat_n(Arc::new(hidden), 5_000));
+    }
     if bytes.starts_with(b"cut") {
         d.images.insert("cut-image".into(), ImageBlob::new("image/png", b"not a PNG: placed document".to_vec()));
         let im = vectorcraft_doc::ImageObject {
@@ -2442,6 +2451,44 @@ fn on_screen_a_file_in_a_placed_image_is_read_again_once_it_is_let_go() {
     // An export that reads no files lets go of the read.
     vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
     assert_eq!([asked(), asked()], [2, 2], "the file, read again once");
+}
+
+/// On screen, art with a blend mode in a placed file blends with the art below the placed document, as in
+/// output, once the file is read, and again after its read is let go. A placed document that isolates
+/// blending, and a file with more objects than a frame draws exactly, show the bitmap.
+#[test]
+fn on_screen_art_in_a_placed_file_blends_with_the_art_below() {
+    let _serial = serial();
+    let below = |mut d: Document, isolate: bool| {
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let page = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), red);
+        let mut placed = Arc::unwrap_or_clone(d.remove(NodeId(50)).unwrap());
+        placed.isolate = isolate;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, page).unwrap();
+        d.insert(Some(l), 1, placed).unwrap();
+        d
+    };
+    let (black, blue) = ([0, 0, 0, 255], [0, 0, 255, 255]);
+    for (bytes, isolate, in_output, on_screen) in
+        [("multiply", false, black, black), ("multiply alone", true, blue, blue), ("multiply many", false, black, blue)]
+    {
+        let key = format!("blends-below {bytes}");
+        let d = below(doc_with(&key, bytes.as_bytes()), isolate);
+        let shown = || {
+            render(&d, true);
+            settle();
+            render(&d, true)
+        };
+        let output = render(&d, false);
+        assert_eq!(output.pixel(50, 30), in_output, "{bytes}: output");
+        assert_eq!(shown().pixel(50, 30), on_screen, "{bytes}: the canvas");
+        if on_screen == in_output {
+            assert!(shown().pixels == output.pixels, "{bytes}: the whole canvas");
+        }
+        vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
+        assert_eq!(shown().pixel(50, 30), on_screen, "{bytes}: after the read was let go");
+    }
 }
 
 /// A file placed in a file that an effect shows is read in the background as well, also when the

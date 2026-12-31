@@ -1701,6 +1701,8 @@ struct ReadCaches {
     /// it get the same one.
     numbered: Mutex<Option<Arc<ReadDocument>>>,
     image_places: OnceLock<bool>,
+    objects: OnceLock<usize>,
+    places_files: OnceLock<bool>,
 }
 
 impl Clone for ReadCaches {
@@ -1720,6 +1722,8 @@ impl std::fmt::Debug for ReadCaches {
         f.debug_struct("ReadCaches")
             .field("named", &self.named.each_ref().map(|made| made.get().is_some()))
             .field("image_places", &self.image_places)
+            .field("objects", &self.objects)
+            .field("places_files", &self.places_files)
             .finish_non_exhaustive()
     }
 }
@@ -1743,6 +1747,38 @@ impl ReadDocument {
         } else {
             make()
         }
+    }
+
+    /// How many objects the art and the symbols and patterns of the file hold, opacity-mask art included.
+    pub fn object_count(&self) -> usize {
+        *self.caches.objects.get_or_init(|| self.art_and_resources().map(|art| art.count_with_masks()).sum())
+    }
+
+    /// The art, then that of the symbols and patterns of the file.
+    fn art_and_resources(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let doc = &self.doc;
+        std::iter::once(&self.art).chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art))
+    }
+
+    /// Visit the placed documents in the art and in the symbols and patterns of the file, opacity-mask art
+    /// included.
+    pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a PlacedDocument)) {
+        for art in self.art_and_resources() {
+            walk_all(art, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    f(p);
+                }
+            });
+        }
+    }
+
+    /// Whether [`Self::visit_placed`] visits any.
+    pub fn places_files(&self) -> bool {
+        *self.caches.places_files.get_or_init(|| {
+            let mut any = false;
+            self.visit_placed(|_| any = true);
+            any
+        })
     }
 
     /// Whether the art, or that of a symbol it shows, holds objects that can place images of their own.
