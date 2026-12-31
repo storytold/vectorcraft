@@ -61,6 +61,9 @@ const PATTERN_SHAPES: &str = "pattern fills are written as their tiles, one shap
 const OVERLAPPING_IMAGES: &str = "the opacity of overlapping images or gradients in one object is applied to each of them";
 const KNOCKOUT: &str = "knockout groups, and distorted images with clear pixels, are written without their knockout";
 const NESTED: &str = "symbols nested more than 8 deep are left out, and brush strokes that deep are written plain";
+/// The warning for symbol instances past [`vectorcraft_doc::MAX_SYMBOL_NODES`].
+pub(crate) const SYMBOLS_LEFT_OUT: &str =
+    "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
 /// Most images compared with one another for [`OVERLAPPING_IMAGES`]; more count as overlapping.
 pub(crate) const MAX_COMPARED_IMAGES: usize = 1_000;
 /// A stroke whose outline could not be filled was drawn with the original pen settings.
@@ -271,6 +274,10 @@ pub(crate) struct Scene<'a> {
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
     nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    symbol_nodes: u64,
+    /// How many symbol instances did not fit in what `symbol_nodes` may reach.
+    symbols_left_out: usize,
     /// Pattern tiles being written inside one another.
     pattern_depth: u32,
     /// Pattern tiles left to write ([`MAX_TILES`]).
@@ -318,6 +325,8 @@ impl<'a> Scene<'a> {
             brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
+            symbol_nodes: 0,
+            symbols_left_out: 0,
             pattern_depth: 0,
             tiles_left: MAX_TILES,
             tile_work: TileWork::default(),
@@ -352,6 +361,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tiles(mut self, tiles: usize) -> Self {
         self.tiles_left = tiles;
+        self
+    }
+
+    /// The scene with `used` objects of symbol instances written already.
+    #[cfg(test)]
+    pub fn with_symbol_nodes(mut self, used: u64) -> Self {
+        self.symbol_nodes = used;
         self
     }
 
@@ -494,17 +510,8 @@ impl<'a> Scene<'a> {
                 }
                 None => self.image(n, &self.doc.shown_image(n, im)),
             },
-            NodeKind::SymbolInstance { symbol, .. } if self.nest >= MAX_NEST => {
-                if self.symbols.symbol(symbol).is_some() {
-                    self.warn(NESTED);
-                }
-            }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n)
-                    && let Some(art) =
-                        if self.clips { self.doc.place_symbol_art(symbol, &art, *xf) } else { self.doc.place_symbol_art_unclipped(symbol, &art, *xf) }
-                {
+                if let Some(art) = self.symbol_art(n, symbol, *xf) {
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -542,6 +549,44 @@ impl<'a> Scene<'a> {
         if off && !written && self.cropped == cropped {
             self.count_cropped(n);
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the picture may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with
+    /// a warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left.
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let (doc, clips) = (self.doc, self.clips);
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.leave_out_symbol();
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(NESTED);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = match doc.symbol_slice_map(symbol, xf) {
+            Some(map) if clips => map.most_placed(&art, doc),
+            Some(map) => map.most_placed_unclipped(&art, doc),
+            None => art.count_with_masks() as u64,
+        };
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = if clips { doc.place_symbol_art(symbol, &art, xf) } else { doc.place_symbol_art_unclipped(symbol, &art, xf) };
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.leave_out_symbol();
+        }
+        placed.flatten()
+    }
+
+    /// Count and report a symbol instance past the objects they may hold together.
+    fn leave_out_symbol(&mut self) {
+        self.symbols_left_out += 1;
+        self.warn(SYMBOLS_LEFT_OUT);
     }
 
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
@@ -859,11 +904,12 @@ impl<'a> Scene<'a> {
         self.tile_work.reserve(doc, def, count, writer, &mut art)
     }
 
-    /// Try whole tiles first. If they cannot merge, replay the visible parts with the
-    /// original budgets and diagnostics.
+    /// Try whole tiles first. If they cannot merge, or the symbols off the page took the room of
+    /// others, replay the visible parts with the original budgets and diagnostics.
     fn try_merge_tiles(&mut self, tiles: &[Tile<'_>], per_tile: usize) -> bool {
         let (first, whole, left, work, gradient_px, warned, painted) =
             (self.ops.len(), self.whole_tiles, self.tiles_left, self.tile_work.left(), self.gradient_px_left, self.warnings.len(), self.painted);
+        let (symbol_nodes, symbols_left_out) = (self.symbol_nodes, self.symbols_left_out);
         self.whole_tiles = true;
         let mut chunks = Vec::new();
         let (_, fallback) = stroke::without_lobe_fallback(|| {
@@ -877,7 +923,7 @@ impl<'a> Scene<'a> {
             })
         });
         self.whole_tiles = whole;
-        if merge_tiles(&mut self.ops, &chunks) {
+        if self.symbols_left_out == symbols_left_out && merge_tiles(&mut self.ops, &chunks) {
             if fallback {
                 stroke::note_lobe_fallback();
             }
@@ -887,6 +933,7 @@ impl<'a> Scene<'a> {
         self.tiles_left = left;
         self.tile_work.give_back(work);
         self.gradient_px_left = gradient_px;
+        self.symbol_nodes = symbol_nodes;
         self.warnings.truncate(warned);
         self.painted = painted;
         tiles.iter().for_each(|t| self.tile(*t));
