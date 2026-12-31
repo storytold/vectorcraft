@@ -30,7 +30,7 @@ artwork. Licence: see `LICENSE.txt`.
 | `vectorcraft.icns` | macOS icon set, 16 to 1024 px | `cargo xtask bundle` (`CFBundleIconFile`) |
 | `vectorcraft.ico` | Windows icon, 16 to 256 px | `apps/vectorcraft/build.rs` (embedded in the `.exe`) |
 | `hicolor/<size>/apps/ai.storyteller.vectorcraft.png` | Linux theme icons, 16 to 512 px; the 256 one is also the runtime icon on Windows and Linux, the 128 one the brand mark in the app bar and About box (`crates/ui-egui/src/brand.rs`) | `packaging/linux/ai.storyteller.vectorcraft.desktop` |
-| `hicolor/scalable/apps/ai.storyteller.vectorcraft.svg` | Linux scalable icon (wraps the 512 px render because QtSvg drops the trace's ink path) | as above |
+| `hicolor/scalable/apps/ai.storyteller.vectorcraft.svg` | Linux scalable icon: the 512 px render in an SVG, because QtSvg cuts off the ink path of the trace | as above; the browser tab icon (`apps/vectorcraft-web/index.html`) |
 | `vectorcraft-nightly.png` | the full tile with a deeper field, 1024 px | the Nightly feed's art (`packaging/nightly-icons.py`) |
 | `vectorcraft-nightly-1024.png` | the same tile with Apple's margin, 1024 px | the Nightly `.app` master |
 | `vectorcraft-nightly.ico` | Windows icons for the Nightly executable, 16 to 256 px | `apps/vectorcraft/build.rs` when built for `nightly-v1` |
@@ -48,9 +48,10 @@ artwork. Licence: see `LICENSE.txt`.
 
 ## Regenerate
 
-Edit or replace `vectorcraft.svg` and `vectorcraft-small.svg` (the DMG background links the small trace), then run `packaging/icons.sh`
-(needs `resvg`; `iconutil` on macOS for the `.icns`). It writes every PNG, the `.ico` (via
-`cargo xtask ico`) and the `.icns`.
+Edit or replace `vectorcraft.svg` and `vectorcraft-small.svg` (the DMG background links the small
+trace), then run `packaging/icons.sh` (needs `resvg`; `iconutil` on macOS for the `.icns`). It writes
+every PNG, the scalable icon, the `.ico` (via `cargo xtask ico`) and the `.icns`.
+`packaging/icons-tests.py` checks the scalable icon.
 
 The Nightly art comes from the committed stable art, not from a new drawing: `python3
 packaging/nightly-icons.py` solves each pixel's field contribution from the three-colour palette
