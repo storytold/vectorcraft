@@ -34,7 +34,8 @@ const MAX_STOP_INKS: usize = 1 << 16;
 pub enum InkParts {
     /// Fills, which can hold a spot ink with process inks ([`flat_paint`]).
     Steps,
-    /// Meshes without a point that prints a spot ink with process inks.
+    /// Mesh layers that can carry both spot and process inks at a stop.
+    /// If a mesh point needs both, the caller rejects the layer and retries with [`Self::Apart`].
     Mesh,
     /// Meshes, with the process colors in a layer without spot inks.
     Apart,
@@ -199,7 +200,7 @@ fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent
             plated,
             on_plate: !spot && !plated && inks.spot.is_some(),
             // A link to a spot swatch named like a process ink prints none of the plates beside it.
-            link: s.swatch.clone().filter(|n| !spot && !plated && d.global_color(n).is_some()).map(|n| (n, s.tint)),
+            link: s.swatch.clone().filter(|n| !spot && !plated && d.global_color(n).is_some()).map(|n| (n, ink_amount(s.tint))),
         }
     };
     let stops: Vec<Mix> = g.stops.iter().map(own).collect();
@@ -354,10 +355,11 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    let fades =
+    let fades = vectorcraft_color::cms::with_active(Arc::clone(&cms), || {
         g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).any(|w| {
             fades_apart(d, &cms, parts, &w[0], &w[1]) || fades_apart(d, &cms, parts, &w[1], &w[0]) || inks_apart(d, &cms, parts, &w[0], &w[1])
-        });
+        })
+    });
     // Process plate amounts can replace the colors shown at stops that print no separate spot ink.
     let replated = stops.windows(2).filter(|w| w[0].offset < w[1].offset && w[0].plated_toward(&w[1])).any(|w| {
         let no_spots = w.iter().all(|m| m.spots.iter().all(|v| *v <= NO_INK));
@@ -401,8 +403,7 @@ fn faded(d: &Document, cms: &Cms, parts: InkParts, name: &str, a: &GradientStop,
     d.tint_paint(name, tint).and_then(|p| p.color())
 }
 
-/// Do the inks of stops `a` and `b`, two different ones, printed over each other show another color than the
-/// canvas does halfway? The canvas mixes the two in a model they share, such as Lab, and the parts multiply.
+/// Do two different spot inks show another color at the midpoint when their expanded layers multiply?
 fn inks_apart(d: &Document, cms: &Cms, parts: InkParts, a: &GradientStop, b: &GradientStop) -> bool {
     if a.swatch == b.swatch || a.plates.is_some() || b.plates.is_some() {
         return false;
@@ -410,11 +411,16 @@ fn inks_apart(d: &Document, cms: &Cms, parts: InkParts, a: &GradientStop, b: &Gr
     // Each ink fades to white in its own part.
     let half = |s: &GradientStop| -> Option<Color> {
         let name = s.swatch.as_deref().filter(|name| s.tint > NO_INK && has_plate(d, name))?;
-        let color = faded(d, cms, parts, name, s, &GradientStop::new(s.offset, s.color.tinted(0.0)), s.tint / 2.0)?;
-        Some(if d.color_mode == ColorMode::Cmyk { cms.convert(&color, Model::Cmyk, cms.settings().intent) } else { color })
+        faded(d, cms, parts, name, s, &GradientStop::new(s.offset, s.color.tinted(0.0)), s.tint / 2.0)
     };
     let (Some(lower), Some(upper)) = (half(a), half(b)) else { return false };
-    !same_color(d, &over(&upper, &lower), &shown_between(d, cms, a, b), 3.0)
+    let shown = shown_between(d, cms, a, b);
+    if d.color_mode == ColorMode::Cmyk {
+        let inks = |c| cms.convert(c, Model::Cmyk, cms.settings().intent);
+        return !same_color(d, &over(&inks(&upper), &inks(&lower)), &shown, 3.0);
+    }
+    let [lower, upper, shown] = [&lower, &upper, &shown].map(|c| cms.display_rgb(c));
+    lower.iter().zip(upper).zip(shown).any(|((a, b), want)| (a * b - want).abs() > 3.0 / 255.0)
 }
 
 /// The color the canvas shows halfway between stops `a` and `b` of a Classic gradient: mixed on screen, or
@@ -659,6 +665,24 @@ pub fn note_missing_plate_links<'a>(d: &Document, g: &Gradient, remaining: impl 
     }
 }
 
+/// Bakes appearance and notes printing inks lost when strokes become gradient meshes.
+pub(crate) fn bake_noting_inks(d: &Document, n: &Node) -> Result<Option<Node>, vectorcraft_render::effects::stroke::TooComplex> {
+    let (art, inks) =
+        noting_inks(|| vectorcraft_render::effects::try_bake_appearance_noting_meshes(Some(d), n, &|g, meshes| note_mesh_inks(d, g, meshes)));
+    if matches!(art, Ok(Some(_))) {
+        note_inks(inks);
+    }
+    art
+}
+
+/// Notes any printing ink in `g` missing from the meshes before their links are settled.
+pub fn note_mesh_inks(d: &Document, g: &Gradient, meshes: &[GradientMesh]) {
+    if !meshes.is_empty() {
+        let links = meshes.iter().flat_map(|m| &m.points).filter(|p| ink_amount(p.tint) > 0.0).filter_map(|p| p.swatch.as_deref());
+        note_missing_plate_links(d, g, links);
+    }
+}
+
 /// Runs `f` with the strokes it outlines as art that isn't see-through where they are opaque: a gradient
 /// along or across a stroke becomes one set of meshes in the colors it shows ([`shown_colors`]), not parts
 /// that multiply. Flattening asks for it, since nothing flattens the outlines it leaves.
@@ -725,6 +749,58 @@ mod tests {
             }
         }
         d
+    }
+
+    /// CMYK spot layers in an RGB document warn when the profile makes RGB multiplication change the mix.
+    #[test]
+    fn cmyk_spot_layers_compare_in_the_document_blend_space() {
+        use vectorcraft_color::cms::{DEVICE_CMYK, GENERIC_CMYK, SRGB};
+
+        let mut d = with_spots(["Cyan Ink", "Magenta Ink"].map(String::from));
+        d.color_mode = ColorMode::Rgb;
+        d.color_profiles.rgb = Some(SRGB.into());
+        let colors = [Color::cmyk(1.0, 0.0, 0.0, 0.5), Color::cmyk(0.0, 1.0, 0.0, 0.5)];
+        let stops = ["Cyan Ink", "Magenta Ink"]
+            .into_iter()
+            .zip(colors)
+            .enumerate()
+            .map(|(i, (name, color))| {
+                d.swatch_mut(name).unwrap().paint = Paint::solid(color);
+                GradientStop { swatch: Some(name.into()), ..GradientStop::new(i as f32, color) }
+            })
+            .collect();
+        let g = Gradient::new(GradientKind::Linear, stops);
+        for (profile, shifted) in [(GENERIC_CMYK, true), (DEVICE_CMYK, false)] {
+            d.color_profiles.cmyk = Some(profile.into());
+            assert_eq!(ink_layers(&d, &g, InkParts::Steps).unwrap().shifted, shifted, "{profile}");
+        }
+        d.color_mode = ColorMode::Cmyk;
+        d.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+        assert!(!ink_layers(&d, &g, InkParts::Steps).unwrap().shifted);
+    }
+
+    /// Nonfinite tints in a global process link become zero in the fitted layers.
+    #[test]
+    fn fitted_process_links_sanitize_nonfinite_tints() {
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(Swatch { name: "Global Gray".into(), paint: Paint::solid(Color::gray(0.8)), global: true, spot: false });
+        for tint in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let start = GradientStop { swatch: Some("Global Gray".into()), tint, ..GradientStop::new(0.0, Color::WHITE) };
+            let g = Gradient::new(GradientKind::Linear, vec![start, GradientStop::new(1.0, Color::WHITE)]);
+            let made = ink_layers(&d, &g, InkParts::Steps).unwrap();
+            let first = &made.layers[0].stops[0];
+            assert_eq!((first.swatch.as_deref(), first.tint), (Some("Global Gray"), 0.0));
+        }
+    }
+
+    /// Descending offsets leave a linked gradient to the process-color fallback.
+    #[test]
+    fn descending_offsets_have_no_ink_layers() {
+        let d = with_spots(["Red Ink".into()]);
+        let start = GradientStop { swatch: Some("Red Ink".into()), ..GradientStop::new(0.75, Color::cmyk(0.0, 0.9, 0.8, 0.0)) };
+        let end = GradientStop::new(0.25, Color::WHITE);
+        let g = Gradient::new(GradientKind::Linear, vec![start, end]);
+        assert!(ink_layers(&d, &g, InkParts::Steps).is_none());
     }
 
     /// Where a stop prints process inks beside none of its spot ink, or beside an ink named like one of them, the

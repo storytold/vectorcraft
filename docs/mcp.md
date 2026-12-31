@@ -17174,8 +17174,8 @@ hold both either, so a mesh that needs one gets the process colors and the ink i
 look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
 wheel and in one that mixes Registration with other colors become process colors, with a warning; PDF export writes
 the first two in process colors too. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
-Flatten Transparency and exports that flatten make one opaque set of meshes of such a stroke instead of parts that multiply: two inks, or an
-ink and process colors, become process colors there, with a warning. PDF/X-1a and EPS files flatten the
+Flatten Transparency and exports that flatten make one set of meshes without multiplied layers. The meshes are opaque where the gradient is.
+Two inks, or an ink and process colors, become process colors there, with a warning. PDF/X-1a and EPS files flatten the
 multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
@@ -23739,7 +23739,7 @@ and, with a warning, a stroke that is too complex to outline. So do all strokes 
 placed document, or an effect, an envelope, a blend or the own paint of what holds it, makes other art of the document.
 `file.place` without `link` treats the strokes the same way when `replace` gives a document the uneven scale of the
 placed document or image that it replaces. A gradient along or across such a stroke keeps its spot inks as with
-`object.path.outlineStroke`, with the same warnings, and becomes opaque meshes where flattening outlines the stroke.
+`object.path.outlineStroke`, with the same warnings, and becomes one set of meshes without multiplied layers where flattening outlines the stroke. The meshes are opaque where the gradient is.
 
 A `distort.transform` with `random` on in the file, in the art of its symbols, patterns and graph designs too, becomes
 one with the values that it takes in the file and `random` off, also when it is hidden. It gets `randomSettled`, which

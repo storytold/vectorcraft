@@ -25,6 +25,7 @@ use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+use vectorcraft_doc::inks::ink_amount;
 use vectorcraft_doc::live::{GradientMesh, MeshPoint, is_live};
 use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, keeps_open, parts};
 use vectorcraft_doc::random_transform::settle_own;
@@ -2184,11 +2185,10 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
         let frame = Frame::new(&g, bounds);
         // The layers are mixes of inks already.
         let mixed = if in_layers { Cow::Borrowed(&g.gradient) } else { as_drawn(&g.gradient, d) };
-        let art: Vec<Node> = match to {
+        match to {
             GradientTo::Mesh => {
-                let mut mesh = frame.mesh(&mixed)?;
-                settle_links(d, &mut mesh);
-                vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))]
+                let mesh = frame.mesh(&mixed)?;
+                Some(vec![Node::new(d.alloc_id(), NodeKind::Mesh(mesh))])
             }
             GradientTo::Objects(n) => {
                 // Where the inks change, steps that overprint lie side by side: the ink of one would print through the next.
@@ -2199,13 +2199,9 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                     let fill = FillLayer { opacity: stop.opacity, overprint, ..FillLayer::new(unprinted.unwrap_or_else(|| flat_paint(d, &stop))) };
                     Node::path(d.alloc_id(), shape, Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() })
                 };
-                steps.map(step).collect()
+                Some(steps.map(step).collect())
             }
-        };
-        if runs.is_some() && !art.is_empty() {
-            note_missing_plate_links(d, gradient, g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref()));
         }
-        Some(art)
     };
     let one_part = |d: &mut Document, mut art: Vec<Node>| -> Option<Node> {
         if art.len() == 1 { art.pop() } else { Some(Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect())) }
@@ -2213,8 +2209,8 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     let kinds = if to == GradientTo::Mesh { [InkParts::Mesh, InkParts::Apart].as_slice() } else { &[InkParts::Steps] };
     for parts in kinds {
         let Some(InkLayers { layers, opacity, shifted }) = ink_layers(d, &g.gradient, *parts) else { break };
-        let (arts, inks) = noting_inks(|| layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>());
-        let Some(mut arts) = arts else { continue };
+        let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>() else { continue };
+        let ((), inks) = noting_inks(|| finish_gradient_links(d, all, &mut arts));
         let inks = inks.and(InkNotes { lost: false, shifted });
         if arts.len() == 1 && opacity.is_none() {
             note_inks(inks);
@@ -2239,6 +2235,39 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     Some(art)
 }
 
+/// Notes inks missing from the generated art before settling its mesh links.
+fn finish_gradient_links(d: &Document, gradient: &Gradient, arts: &mut [Vec<Node>]) {
+    let art = arts.iter().flatten();
+    let mesh_links = art
+        .clone()
+        .flat_map(|n| match &n.kind {
+            NodeKind::Mesh(mesh) => mesh.points.as_slice(),
+            _ => &[],
+        })
+        .filter(|p| ink_amount(p.tint) > 0.0)
+        .filter_map(|p| p.swatch.as_deref());
+    let step_links = art.filter_map(|n| n.appearance.fill()).flat_map(|f| step_ink_links(&f.paint));
+    note_missing_plate_links(d, gradient, mesh_links.chain(step_links));
+    for n in arts.iter_mut().flatten() {
+        if let NodeKind::Mesh(mesh) = &mut n.kind {
+            settle_links(d, mesh);
+        }
+    }
+}
+
+/// Printing links in the actual paint of a step.
+fn step_ink_links(paint: &Paint) -> impl Iterator<Item = &str> {
+    let solid = match paint {
+        Paint::Solid { swatch, tint, .. } if ink_amount(*tint) > 0.0 => swatch.as_deref(),
+        _ => None,
+    };
+    let stops = match paint {
+        Paint::Gradient(g) => g.gradient.stops.as_slice(),
+        _ => &[],
+    };
+    solid.into_iter().chain(stops.iter().filter(|s| ink_amount(s.tint) > 0.0).filter_map(|s| s.swatch.as_deref()))
+}
+
 /// Replace every pattern fill of the selected paths by the tiles it paints (see [`expand_patterns`]).
 /// A path whose geometry effects could not be applied in full stays as it is, and `effects.left` is set.
 /// So does one in a compound shape ([`only_shapes`]). `effects.patterns` gets why other pattern fills stay.
@@ -2258,14 +2287,18 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 let definitions = Definitions::of(d);
                 let left = std::mem::take(&mut effects.left);
                 let mut kept = PatternsKept::default();
-                let art = with_whole_effects(effects, objects, own_fill, |found| {
-                    expand_patterns(d, &drawn, &mut kept, found).map(|art| with_open_parts(d, l, &drawn, art))
+                let (art, inks) = noting_inks(|| {
+                    with_whole_effects(effects, objects, own_fill, |found| {
+                        expand_patterns(d, &drawn, &mut kept, found).map(|art| with_open_parts(d, l, &drawn, art))
+                    })
                 });
                 if !effects.left {
                     effects.patterns = effects.patterns.union(kept);
                 }
                 effects.left |= left;
-                if art.is_none() {
+                if art.is_some() {
+                    note_inks(inks);
+                } else {
                     definitions.restore(d);
                 }
                 Ok(art)

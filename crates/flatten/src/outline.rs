@@ -18,8 +18,8 @@ use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
 };
 use crate::gradient_inks::{
-    InkLayers, InkNotes, InkParts, ink_layers, is_in_one_set, note_inks, note_missing_plate_links, note_unlinked, noting_inks, settle_links,
-    shown_colors, stacked,
+    InkLayers, InkNotes, InkParts, ink_layers, is_in_one_set, note_inks, note_mesh_inks, note_unlinked, noting_inks, settle_links, shown_colors,
+    stacked,
 };
 use crate::wraps::{note_dropped, take_joinable_wrap};
 
@@ -331,9 +331,7 @@ pub fn outlined_stroke(
         let meshes = |d: &mut Document, g: &Gradient| -> Vec<Node> {
             let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, g);
             // Compare links before settling, which drops zero-tint links on purpose.
-            if !meshes.is_empty() {
-                note_missing_plate_links(d, g, meshes.iter().flat_map(|m| &m.points).filter_map(|p| p.swatch.as_deref()));
-            }
+            note_mesh_inks(d, g, &meshes);
             let mut made = Vec::with_capacity(meshes.len());
             for mut m in meshes {
                 settle_links(d, &mut m);

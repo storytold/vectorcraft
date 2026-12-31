@@ -1451,6 +1451,39 @@ fn an_outlined_stroke_gradient_prints_on_its_own_plates() {
     }
 }
 
+/// One step reports an ink confined to an unsampled interval and keeps an ink in an ordinary ramp.
+#[test]
+fn a_step_reports_an_unsampled_spot_ink() {
+    let white = json!({"offset": 1, "color": "#ffffff"});
+    let hard = json!([
+        {"offset": 0, "swatch": "Red Ink"}, {"offset": 0.1, "swatch": "Red Ink"},
+        {"offset": 0.1, "color": "#ffffff"}, white.clone()
+    ]);
+    for (stops, lost) in [(hard, true), (red_to(white), false)] {
+        let mut s = two_inks("rgb");
+        square(&mut s, 20.0, 160.0, json!({"gradient": {"stops": stops}}));
+        let reply = run(&mut s, "object.expand", json!({"steps": 1}));
+        if lost {
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), "{reply}");
+        } else {
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+    }
+}
+
+/// Expanding a stretched pattern reports the inks lost when its gradient stroke becomes meshes.
+#[test]
+fn a_stretched_pattern_reports_the_inks_lost_in_its_tile_stroke() {
+    for (matrix, lost) in [([1, 0, 0, 1, 0, 0], false), ([2, 0, 0, 1, 0, 0], true)] {
+        let mut s = two_inks("rgb");
+        let stroke = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.pattern.make", json!({"ids": [stroke], "name": "Ink Tile", "edit": false}));
+        square(&mut s, 20.0, 160.0, json!({"pattern": "Ink Tile", "patternMatrix": matrix}));
+        let reply = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("became process colors")), lost, "{reply}");
+    }
+}
+
 /// A step that prints an ink and process colors is a fill Expand leaves alone, and an ink that the
 /// expanded art can't keep gives a warning.
 #[test]
@@ -1546,11 +1579,11 @@ fn a_stretched_placed_document_that_becomes_objects_says_what_happens_to_its_ink
     }
 }
 
-/// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes opaque meshes in
+/// Flatten Transparency leaves an opaque stroke with two inks along it as it is, and makes one set of meshes in
 /// its colors with Convert All Strokes to Outlines, as a PDF file without transparency does. So does the stroke of
 /// an unevenly scaled placed document.
 #[test]
-fn a_flattened_gradient_stroke_becomes_opaque_meshes_in_its_colors() {
+fn a_flattened_gradient_stroke_becomes_one_set_of_meshes_in_its_colors() {
     let drawn = |doc: &Document| {
         let origin = doc.artboards[0].rect.origin();
         Renderer::new().render_region(doc, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true)
@@ -1725,6 +1758,25 @@ fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
             let warnings = run(&mut s, command, p)["warnings"].to_string();
             assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{command}, placed, {dx}: {warnings}");
         }
+    }
+}
+
+/// A clipping opacity mask keeps ink-loss warnings off the pages where it hides the stroke.
+#[test]
+fn an_export_says_nothing_about_the_inks_of_a_masked_stroke() {
+    for (x, warns) in [(300.0, false), (175.0, true)] {
+        let mut s = two_inks("rgb");
+        run(&mut s, "artboard.new", json!({"x": 300, "y": 0, "width": 200, "height": 200}));
+        let mask = square(&mut s, 40.0, 100.0, json!({"color": "#ffffff"}));
+        run(&mut s, "object.move", json!({"ids": [mask], "dx": x - 40.0, "dy": 0}));
+        let id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        run(&mut s, "object.move", json!({"ids": [id], "dx": 150, "dy": 0}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = d.remove(NodeId(mask)).unwrap();
+        d.node_mut(NodeId(id)).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*art).clone(), true)));
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
+        let warnings = run(&mut s, "document.exportPdf", p)["warnings"].to_string();
+        assert_eq!(warnings.contains("Spot colors became process colors"), warns, "{x}: {warnings}");
     }
 }
 
