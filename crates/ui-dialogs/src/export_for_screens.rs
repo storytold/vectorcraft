@@ -1063,7 +1063,7 @@ pub struct ExportForScreensDialog {
     example_computed_at: Option<f64>,
     /// The example changed since the last pass, for the next pass to announce.
     example_changed: bool,
-    /// Clear Selection, All Assets or All Layers was used since the pump last counted.
+    /// Clear Selection, Select, All Assets or All Layers was used since the pump last counted.
     bulk_picked: bool,
     /// The pump has counted what a bulk pick chose, for the next pass to announce.
     announce_counts: bool,
@@ -1616,7 +1616,9 @@ impl ExportForScreensDialog {
         }
         if on_artboards(fields) {
             let n = self.doc.as_ref().map_or(0, |s| s.doc.artboards.len());
+            let before = text(fields, "select").to_owned();
             crate::panels::section(tl!("Select:")).show(ui, |ui, _| select_options(ui, fields, n));
+            self.bulk_picked |= text(fields, "select") != before;
         } else {
             self.check_all(ui, fields);
             let off = only_3d.then(asset_export::only_3d_reason);

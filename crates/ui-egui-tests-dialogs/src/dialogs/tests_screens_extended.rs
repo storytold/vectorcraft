@@ -415,23 +415,50 @@ fn all_layers_checks_every_layer_or_none() {
     assert_eq!(fields(&panel)["assets"], assets);
 }
 
-/// All Layers and Clear Selection announce how many layers are then selected and how many files the export writes.
+/// All Layers, Clear Selection and Select announce how many items are then selected and how many files the export writes.
 #[test]
 fn a_bulk_pick_announces_the_new_counts() {
     let (mut panel, _) = layered(false);
     set(&panel, "tab", json!("layers"));
     panel.frame();
-    for (role, name, counts) in [
+    let counts = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        panel.take_said().into_iter().filter(|line| line.contains("Selected: ")).collect::<Vec<_>>()
+    };
+    for (role, name, said) in [
         (Role::CHECK_BOX, "All Layers", "Selected: 3, Total number of files to export: 3"),
         (Role::BUTTON, "Clear Selection", "Selected: 0, Total number of files to export: 0"),
     ] {
-        panel.take_said();
-        panel.click_role(name, role);
-        panel.frame();
-        panel.frame();
-        let said = panel.take_said();
-        assert_eq!(said.iter().filter(|line| line.contains("Selected: ")).collect::<Vec<_>>(), [counts], "{name}");
+        panel.focus_role(name, role);
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(counts(&mut panel), [said], "{name}");
+        assert!(panel.focused_role(name, role), "{name} keeps the focus");
     }
+    // Select's All does the same for the artboards.
+    set(&panel, "tab", json!("artboards"));
+    panel.click("Clear Selection");
+    assert_eq!(counts(&mut panel), ["Selected: 0, Total number of files to export: 0"]);
+    panel.click_role("All", Role::RADIO_BUTTON);
+    assert_eq!(counts(&mut panel), ["Selected: 2, Total number of files to export: 2"]);
+}
+
+/// With every layer hidden while the dialog is open, All Layers is unchecked and disabled, although the hidden layers
+/// were checked.
+#[test]
+fn all_layers_is_off_without_layers_to_list() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    set(&panel, "layers", json!([second, inner, first]));
+    panel.frame();
+    assert!(panel.enabled_role("All Layers", Role::CHECK_BOX));
+    for id in [second, first] {
+        panel.app().run("layer.setProps", json!({"id": id, "visible": false})).unwrap();
+    }
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Same(false)));
+    assert!(!panel.enabled_role("All Layers", Role::CHECK_BOX), "there is nothing to check");
 }
 
 /// A drag from All Layers over Use Artboard Size, or back, changes neither.
