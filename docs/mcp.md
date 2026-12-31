@@ -9973,7 +9973,9 @@ clipped object opens on that object in the same way.
 A fill or stroke with a blur or Feather of its own has its blend mode written on the group of that effect's SVG filter,
 so that it blends with the art below. The blend mode stays inside the filter's group, and the export reports a warning,
 when the fill or stroke has a shadow or glow of its own, which the canvas draws in a mode of its own, when it has an SVG
-filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. The export can
+filter or a transparent Bitmap Rasterize beside the blur or Feather, or when it is drawn as overprinting. It reports the
+same warning for a fully opaque stroke without a blend mode whose brush art has one, when shadows and glows are the stroke's only
+raster effects: the canvas blends that brush art with the art below, and the filter's group isolates it. The export can
 report this warning for paint with nothing below it, such as that of the lowest of several members of an isolated group.
 
 SVG import turns Isolate Blending on for a group that SVG isolates (translucent, clipped, masked, filtered or with a
@@ -26910,8 +26912,8 @@ for a stroke with dashes or effects, and where an effect, a symbol, a placed doc
 path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
 symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
 A brush tile at no opacity and an instance in a tile whose symbol draws with a brush don't count, because a stroke draws
-neither. A placed document drawn from its saved preview doesn't count either, also in brush art. In a placed document's own art
-and brushes, every inline graphic and saved preview counts. When the layers split this
+neither. A placed document drawn from its saved preview doesn't count either, also in brush art and in the art and brushes of
+another placed document. In a placed document's own art and brushes, every inline graphic counts. When the layers split this
 way would pass what a file holds (4 GB of layers, 32767 layer records), every layer with blending objects stays one
 pixel layer; when the whole layers pass it too, the export is an error. When that art overlaps the layers below it,
 `warnings` names the layer: a reader that shows the layers no longer blends the art with them, while the merged image is

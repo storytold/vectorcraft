@@ -1501,7 +1501,7 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
         p.borrow().as_ref().is_some_and(|p| {
             let mut shows = false;
             let layers = p.layers.get();
-            if let Some((_, repeaters)) = p.repeaters.iter().find(|(written, symbols)| *written == layers && !symbols.any.is_empty()) {
+            if let Some((_, repeaters)) = p.repeaters.iter().find(|(written, symbols)| *written == layers && !symbols.is_empty()) {
                 shown_instances(n, in_blend, layers, &mut |instance, symbol| shows |= repeaters.shown_by(instance, symbol));
             }
             shows
@@ -1513,21 +1513,22 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
 /// of the instances in it at any depth, there is a distorted Repeater that is not hidden? A Pathfinder
 /// operation, and an effect around an instance with effects of its own, take that art in. False while
 /// [`bake_document_placing_symbols`] bakes ([`shows_repeater_symbol`]). A Repeater at 0% opacity counts,
-/// as an instance can give it another opacity. `in_blend` as in [`shown_instances`].
+/// as an instance can give it another opacity, and one in an inline graphic of type that only clips counts
+/// for an instance that gives its art a paint. `in_blend` as in [`shown_instances`].
 fn reaches_repeater(d: &Document, n: &Node, in_blend: bool) -> bool {
     if PLACING.with(|p| p.borrow().is_some()) {
         return false;
     }
     let layers = WrittenLayers { non_printing: true, ..WrittenLayers::default() };
     let mut names = vec![];
-    shown_instances(n, in_blend, layers, &mut |_, symbol| names.push(symbol.to_owned()));
+    shown_instances(n, in_blend, layers, &mut |instance, symbol| names.push((symbol.to_owned(), Revealed::by(instance).with_clear())));
     if names.is_empty() {
         return false;
     }
-    let holds = |reached: &HashSet<String>| names.iter().any(|name| reached.contains(name));
+    let holds = |reached: &RepeaterSymbols| names.iter().any(|(name, revealed)| reached.holds(name, *revealed));
     let known = REACHED.with_borrow(|r| r.as_ref().filter(|r| r.is_of(d)).map(|r| holds(&r.symbols)));
     known.unwrap_or_else(|| {
-        let symbols = symbols_holding_repeaters(d, layers);
+        let symbols = repeater_symbols(d, layers);
         let holds = holds(&symbols);
         REACHED.with_borrow_mut(|r| {
             if let Some(r) = r {
@@ -1545,7 +1546,7 @@ struct ReachedRepeaters {
     /// The name and art of each symbol of the document they were looked for in. The art is held, so that no
     /// other art takes its address.
     source: Vec<(String, Arc<Node>)>,
-    symbols: HashSet<String>,
+    symbols: RepeaterSymbols,
 }
 
 impl ReachedRepeaters {
@@ -1571,46 +1572,97 @@ impl Drop for ReachedBefore {
     }
 }
 
-/// The symbols whose art has a distorted Repeater ([`repeater_symbols`]).
+/// What an instance with overrides can show of its symbol's art that the symbol does not draw.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Revealed {
+    /// Objects at 0% opacity, and what is in them.
+    clear: bool,
+    /// The inline graphics of type in a clipping path that only clips.
+    clips: bool,
+}
+
+impl Revealed {
+    const ALL: Self = Self { clear: true, clips: true };
+
+    /// What `instance` can show: one that changes the opacity of objects in its art shows those at 0%, and
+    /// one that gives them a paint can paint type that only clips.
+    fn by(instance: &Node) -> Self {
+        let clear = instance.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
+        Self { clear, clips: symbol_overrides::gives_paint(instance) }
+    }
+
+    /// This and objects at 0% opacity.
+    fn with_clear(self) -> Self {
+        Self { clear: true, ..self }
+    }
+
+    /// This and `other`.
+    fn and(self, other: Self) -> Self {
+        Self { clear: self.clear || other.clear, clips: self.clips || other.clips }
+    }
+
+    /// The place of the symbols for it in [`RepeaterSymbols::with`].
+    fn place(self) -> usize {
+        usize::from(self.clear) + 2 * usize::from(self.clips)
+    }
+}
+
+/// The symbols whose art shows a distorted Repeater, directly or through the instances in it
+/// ([`repeater_symbols`]).
 #[derive(Default)]
 struct RepeaterSymbols {
-    /// Those whose art shows one, directly or through the instances in it.
-    shown: HashSet<String>,
-    /// Those, and the ones in which it or such an instance is at 0% opacity.
-    any: HashSet<String>,
+    /// Those for each [`Revealed`], at [`Revealed::place`].
+    with: [HashSet<String>; 4],
 }
 
 impl RepeaterSymbols {
-    /// Can `instance`, which is one of `symbol`, show a distorted Repeater? One that changes the opacity of
-    /// objects in its art can show a Repeater that is at 0% opacity in the symbol.
+    fn is_empty(&self) -> bool {
+        self.with.iter().all(HashSet::is_empty)
+    }
+
+    /// Does the art of `symbol` show a distorted Repeater when `revealed` shows too?
+    fn holds(&self, symbol: &str, revealed: Revealed) -> bool {
+        self.with.get(revealed.place()).is_some_and(|names| names.contains(symbol))
+    }
+
+    /// Can `instance`, which is one of `symbol`, show a distorted Repeater?
     fn shown_by(&self, instance: &Node, symbol: &str) -> bool {
-        let changes_opacity = instance.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
-        if changes_opacity { self.any.contains(symbol) } else { self.shown.contains(symbol) }
+        self.holds(symbol, Revealed::by(instance))
     }
 }
 
 /// Calls `found` with `n` and its symbol, when it is an instance, with `n` and each symbol that it shows
 /// inline, when it is type, and with those of each instance and type in it that is not at 0% opacity and
 /// that an export of `layers` writes, a hidden one included. What the art of those symbols shows is left
-/// out. `in_blend`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
+/// out, and so are the inline graphics of type in a clipping path that only clips. `in_blend`: `n` is in a
+/// blend, whose steps can show members that are hidden or at 0% opacity and paint type that only clips.
 fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
-    instances_in(n, in_blend, false, layers, found);
+    instances_in(n, in_blend, Revealed::default(), layers, found);
 }
 
-/// [`shown_instances`], with `clear` also those that are at 0% opacity or in an object that is.
-fn instances_in(n: &Node, in_blend: bool, clear: bool, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
-    if n.opacity <= 0.0 && !in_blend && !clear {
+/// [`shown_instances`], and those that `revealed` tells.
+fn instances_in(n: &Node, in_blend: bool, revealed: Revealed, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
+    instances_drawn(n, (in_blend, false), revealed, layers, found);
+}
+
+/// [`instances_in`] for `n`, which with `only_clips` is in a clipping path that only clips.
+fn instances_drawn(n: &Node, (in_blend, only_clips): (bool, bool), revealed: Revealed, layers: WrittenLayers, found: &mut dyn FnMut(&Node, &str)) {
+    if n.opacity <= 0.0 && !in_blend && !revealed.clear {
         return;
     }
-    graphics::inline_symbols(n).for_each(|symbol| found(n, symbol));
+    if !only_clips {
+        graphics::inline_symbols(n).for_each(|symbol| found(n, symbol));
+    }
     let blend = shows_hidden_members(n, in_blend);
     let members = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => return found(n, symbol),
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], Vec::as_slice),
     };
-    for c in members.iter().filter(|c| blend || !layers.leave_out(c)) {
-        instances_in(c, blend, clear, layers, found);
+    // The steps of a blend can take the paint of the other key's type.
+    let clip = if blend || revealed.clips { None } else { n.unpainted_clip_index() };
+    for (at, c) in members.iter().enumerate().filter(|(_, c)| blend || !layers.leave_out(c)) {
+        instances_drawn(c, (blend, only_clips || clip == Some(at)), revealed, layers, found);
     }
 }
 
@@ -2017,33 +2069,34 @@ fn drawn_symbols(d: &Document, layers: WrittenLayers) -> HashSet<String> {
     symbols_drawing(d, live, |art, names| used(art, names, &mut Seen::new()))
 }
 
-/// [`RepeaterSymbols::any`] of [`repeater_symbols`].
-fn symbols_holding_repeaters(d: &Document, layers: WrittenLayers) -> HashSet<String> {
-    let written = WrittenArt { clear: true, ..charged_art(layers.with_hidden()) };
-    symbols_drawing(
-        d,
-        |art| holds_distorted_repeater(d, art, written),
-        |art, names| instances_in(art, false, true, layers, &mut |_, symbol| names.push(symbol.to_owned())),
-    )
-}
-
 /// The names of the symbols of `d` whose art shows a distorted Repeater
 /// ([`holds_distorted_repeater`]), and of those whose art shows an instance of one of them at any
 /// depth. Hidden ones count when an export of `layers` writes them.
 fn repeater_symbols(d: &Document, layers: WrittenLayers) -> RepeaterSymbols {
-    let written = charged_art(layers.with_hidden());
-    let any = symbols_holding_repeaters(d, layers);
-    if any.is_empty() {
-        return RepeaterSymbols::default();
+    let mut symbols = RepeaterSymbols::default();
+    let [clear, clips] = [Revealed { clear: true, clips: false }, Revealed { clear: false, clips: true }];
+    // Each after those that show more than it.
+    for revealed in [Revealed::ALL, clear, clips, Revealed::default()] {
+        let written = WrittenArt { clear: revealed.clear, ..charged_art(layers.with_hidden()) };
+        let shows = |art: &Node| {
+            let mut shows = holds_distorted_repeater(d, art, written);
+            // The symbols for `revealed` itself are not found yet, so only the instances that show more count.
+            if !shows && !symbols.is_empty() {
+                let mut found = |instance: &Node, symbol: &str| shows |= symbols.holds(symbol, revealed.and(Revealed::by(instance)));
+                instances_in(art, false, revealed, layers, &mut found);
+            }
+            shows
+        };
+        let names =
+            symbols_drawing(d, shows, |art, names| instances_in(art, false, revealed, layers, &mut |_, symbol| names.push(symbol.to_owned())));
+        // The first ones hold all the others.
+        if revealed == Revealed::ALL && names.is_empty() {
+            break;
+        }
+        if let Some(place) = symbols.with.get_mut(revealed.place()) {
+            *place = names;
+        }
     }
-    let mut symbols = RepeaterSymbols { shown: HashSet::new(), any };
-    let shows = |art: &Node| {
-        let mut shows = holds_distorted_repeater(d, art, written);
-        // With no symbol in `shown` yet, only the instances that change the opacity of their art count.
-        shown_instances(art, false, layers, &mut |instance, symbol| shows |= symbols.shown_by(instance, symbol));
-        shows
-    };
-    symbols.shown = symbols_drawing(d, shows, |art, names| shown_instances(art, false, layers, &mut |_, symbol| names.push(symbol.to_owned())));
     symbols
 }
 
@@ -2943,7 +2996,10 @@ fn reshapes_repeater_masks(d: &Document, n: &Node, around: bool) -> bool {
         return true;
     }
     while let Some((art, in_mask)) = look.left.pop() {
-        let found = if in_mask { look.holds_repeater(art) } else { look.reshaped_in(art, MaskScope::default(), true) };
+        let found = match in_mask {
+            Some(clips) => look.holds_repeater(art, clips),
+            None => look.reshaped_in(art, MaskScope::default(), true),
+        };
         if found {
             return true;
         }
@@ -2955,10 +3011,11 @@ fn reshapes_repeater_masks(d: &Document, n: &Node, around: bool) -> bool {
 struct RepeaterMasks<'a> {
     d: &'a Document,
     masks: HashSet<*const Node>,
-    /// Symbol names paired with whether the instance is in a reshaped mask.
-    symbols: HashSet<(String, bool)>,
-    /// Symbol art still to check.
-    left: Vec<(&'a Node, bool)>,
+    /// Symbol names. For an instance in a reshaped mask, also whether it can paint type that only clips
+    /// ([`Revealed::clips`]).
+    symbols: HashSet<(String, Option<bool>)>,
+    /// Symbol art still to check, with the same.
+    left: Vec<(&'a Node, Option<bool>)>,
 }
 
 impl<'a> RepeaterMasks<'a> {
@@ -2970,34 +3027,37 @@ impl<'a> RepeaterMasks<'a> {
             || n.projection().is_some()
             || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
         if around && let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-            self.find_symbol(symbol, false);
+            self.find_symbol(symbol, None);
         }
         let mask = n.extras().mask.as_ref().filter(|m| around && scope.moves(m) && self.masks.insert(Arc::as_ptr(&m.art)));
         let (members, boundary) = match &n.kind {
             NodeKind::Repeat(r) => (r.repeated(), clipping_boundary(r)),
             _ => (n.children().map_or(&[][..], Vec::as_slice), None),
         };
-        mask.is_some_and(|m| self.holds_repeater(&m.art))
+        mask.is_some_and(|m| self.holds_repeater(&m.art, false))
             || members.iter().map(Arc::as_ref).chain(boundary).any(|c| self.reshaped_in(c, scope, around))
     }
 
-    /// Checks mask art for distorted Repeaters and queues the symbols it uses.
-    fn holds_repeater(&mut self, n: &Node) -> bool {
+    /// Checks mask art for distorted Repeaters and queues the symbols it uses. With `clips`, type in it that
+    /// only clips can get a paint.
+    fn holds_repeater(&mut self, n: &Node, clips: bool) -> bool {
         let layers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, ..WrittenLayers::default() };
-        instances_in(n, false, true, layers, &mut |_, symbol| self.find_symbol(symbol, true));
+        let revealed = Revealed { clear: true, clips };
+        instances_in(n, false, revealed, layers, &mut |instance, symbol| self.find_symbol(symbol, Some(Revealed::by(instance).clips)));
         if holds_distorted_repeater(self.d, n, WrittenArt { hidden: true, clear: true, masks: true, nested: true }) {
             return true;
         }
         // The expansion scan follows only the masks taken in by envelopes.
         let mut found = false;
         n.walk_art(&mut |node| {
-            found = found || node.extras().mask.as_ref().is_some_and(|m| self.masks.insert(Arc::as_ptr(&m.art)) && self.holds_repeater(&m.art));
+            found =
+                found || node.extras().mask.as_ref().is_some_and(|m| self.masks.insert(Arc::as_ptr(&m.art)) && self.holds_repeater(&m.art, false));
         });
         found
     }
 
-    /// Queues the named symbol's art for this mask context.
-    fn find_symbol(&mut self, name: &str, in_mask: bool) {
+    /// Queues the named symbol's art, `in_mask` as in [`Self::symbols`].
+    fn find_symbol(&mut self, name: &str, in_mask: Option<bool>) {
         let d = self.d;
         if self.symbols.insert((name.to_owned(), in_mask))
             && let Some(symbol) = d.symbols.iter().find(|s| s.name == name)

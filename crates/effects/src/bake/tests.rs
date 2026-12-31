@@ -8290,7 +8290,52 @@ fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
     let mut d = doc_with_copies();
     d.symbols.push(symbol("Typed", typed(813, "Copies")));
     d.symbols.push(symbol("Clear", Node { opacity: 0.0, ..typed(814, "Copies") }));
-    assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown, HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+    let symbols = repeater_symbols(&d, WrittenLayers::default());
+    assert_eq!(symbols.with[Revealed::default().place()], HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+}
+
+/// Type as a clipping path draws its inline graphics only when its characters have a paint, so a symbol with
+/// such type shows the distorted Repeater of the graphic only then.
+#[test]
+fn the_symbols_an_object_shows_leave_out_the_inline_graphics_of_type_that_only_clips() {
+    for painted in [true, false] {
+        let mut clip = showing_inline(811, vec![vectorcraft_doc::InlineArt::new("Copies")]);
+        let NodeKind::Text(text) = &mut clip.kind else { panic!("expected type") };
+        for run in &mut text.runs {
+            run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        }
+        let mut group = Node::group(NodeId(820), vec![Arc::new(clip), Arc::new(shows("Member"))]);
+        group.set_clips(true);
+        let mut names = vec![];
+        shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, if painted { vec!["Copies", "Member"] } else { vec!["Member"] }, "painted: {painted}");
+
+        // The steps of a blend can take the paint of the other key's type.
+        let keys = vec![Arc::new(group.clone()), Arc::new(shows("Key"))];
+        let blend = Node::new(NodeId(821), NodeKind::Blend { children: keys, spec: Default::default() });
+        names.clear();
+        shown_instances(&blend, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, ["Copies", "Member", "Key"], "painted: {painted}, in a blend");
+
+        let mut d = doc_with_copies();
+        d.symbols.push(symbol("Clipped", group));
+        d.symbols.push(symbol("Clear", Node::group(NodeId(822), vec![Arc::new(Node { opacity: 0.0, ..shows("Copies") })])));
+        // An instance can give the type a fill that the symbol does not give it, or another opacity to an object.
+        let changed = |name: &str, fill: Option<Paint>, opacity: Option<f32>| {
+            let mut instance = shows(name);
+            instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill, opacity, ..Default::default() }];
+            instance
+        };
+        let black = || Some(Paint::solid(Color::BLACK));
+        d.symbols.push(symbol("Filled", changed("Clipped", black(), None)));
+        let symbols = repeater_symbols(&d, WrittenLayers::default());
+        assert_eq!(["Clipped", "Filled"].map(|name| symbols.shown_by(&shows(name), name)), [painted, true], "painted: {painted}");
+        let clipped = [(Some(Paint::None), None), (None, Some(1.0)), (black(), None)].map(|(fill, opacity)| changed("Clipped", fill, opacity));
+        assert_eq!(clipped.each_ref().map(|n| symbols.shown_by(n, "Clipped")), [painted, painted, true], "painted: {painted}");
+        assert_eq!(clipped.each_ref().map(|n| reaches_repeater(&d, n, false)), [painted, painted, true], "painted: {painted}, left in place");
+        let clear = [changed("Clear", black(), None), changed("Clear", None, Some(1.0))];
+        assert_eq!(clear.map(|n| symbols.shown_by(&n, "Clear")), [false, true], "at 0% opacity");
+    }
 }
 
 /// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
@@ -8515,7 +8560,7 @@ fn the_symbols_with_repeaters_stay_known_while_groups_are_evaluated_before_raste
     d.symbols = doc_with_copies().symbols;
     let known = evaluating_before_raster(|| {
         drop(drawn_container_before_raster(&d, &group));
-        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.contains("Copies"))))
+        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.holds("Copies", Revealed::default()))))
     });
     assert_eq!(known, Some((2, true)));
     assert!(REACHED.with_borrow(Option::is_none));
