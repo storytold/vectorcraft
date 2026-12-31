@@ -17,7 +17,7 @@ const HALFTONE: &str = "pixelate.colorHalftone";
 const RADIUS: &str = "maxRadius";
 /// The key of `Document::unknown` that holds the brush definitions (`vectorcraft-brush`'s
 /// `DOC_KEY`), whose art can carry effects.
-const BRUSHES: &str = "brushes";
+pub(crate) const BRUSHES: &str = "brushes";
 /// The radius (points) an older document's halftone without one drew with.
 const OLD_DEFAULT: f64 = 8.0;
 /// The range the radius was kept within in points, and is kept within in pixels.
