@@ -23520,7 +23520,8 @@ With a color adjustment such as `adjust.hueSaturation` in the list, it makes one
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
-per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+per side. The shadow moves onto each copy also when a visible fill or stroke has a geometry effect of its own, unless
+the path has Crop Marks too. A shadow listed after the Transform effect stays on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
