@@ -18,10 +18,13 @@ use craft::ui::dialog::DialogId;
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::READ_ONLY_LOCATION;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::cmd::fileio::OwnFile;
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::{file_url, open_in_app_for_person};
 use super::open::{HOST_FILE_NAME_LIMIT, cleaned_host_file_name, host_file_name, host_name_taken, note_recent, other_host_names};
+use super::own_file::OwnTarget;
 use super::{
     EngineError, Format, Progress, SAVE_FORMATS, SaveMode, SavePlan, SavedView, Services, TEMPLATE_FORMATS, Value, VectorcraftApp, Writer,
     background, dialogs, fileio, json, progress, svg_options,
@@ -857,7 +860,7 @@ fn holds(path: &Path, digest: [u8; 32]) -> bool {
 }
 
 /// `fill`, writing through a SHA-256 of the bytes it writes into `hash`, started again on each call.
-fn digesting_fill<'a>(
+pub(super) fn digesting_fill<'a>(
     fill: &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
     hash: &'a mut Option<Sha256>,
 ) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
@@ -882,6 +885,16 @@ impl std::io::Write for Digesting<'_> {
     }
 }
 
+/// Records the version that a save with the reply `out` wrote (`wrote`) as the one of document `uid`'s own
+/// file, when it wrote that file, also when it stopped at a later file to ask.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>) {
+    let path = out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str());
+    if let (Some(path), Some((stamp, digest))) = (path, wrote) {
+        app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest));
+    }
+}
+
 /// A save's end: the flow is free again (and the watcher knows the new version of a file the
 /// document took), and the caller that waits for it is told, unless a question or a fallback picker
 /// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
@@ -899,6 +912,7 @@ fn finish(
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
+    note_own_version(app, uid, out, wrote);
     let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -3738,6 +3752,11 @@ fn write_claimed(
             );
         }
     }
+    // A save that automation asked for asks no question about a changed file.
+    let own_file = match plan.path.as_deref() {
+        Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
+        None => OwnTarget::default(),
+    };
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3889,6 +3908,7 @@ fn write_claimed(
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
+            own_file.check(p)?;
             let (written, taken) = fileio::asking_if_taken(write);
             if taken && written.is_err() {
                 late = Some(p.to_string());
@@ -3909,29 +3929,33 @@ fn write_claimed(
             (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
                 put(p, &mut || {
                     let mut hash = None;
-                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
-                    note(p, hash.map(|h| h.finalize().into()));
-                    observed(p, r)
+                    let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
+                    let digest = hash.map(|h| h.finalize().into());
+                    note(p, digest);
+                    observed(p, r.inspect(|()| own_file.written(p, || digest)))
                 })
             }),
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
-                    note(p, Some(content_digest(b)));
-                    observed(p, write(p, b))
+                    let digest = Some(content_digest(b));
+                    note(p, digest);
+                    observed(p, write(p, b).inspect(|()| own_file.written(p, || digest)))
                 })
             }),
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
                 put(p, &mut || {
                     let mut hash = None;
-                    let r = stream(p, &mut digesting_fill(&mut *fill, &mut hash));
-                    note(p, hash.map(|h| h.finalize().into()));
-                    r.map_err(writer_error)
+                    let r = stream(p, &mut digesting_fill(&mut own_file.checking_fill(p, &mut *fill), &mut hash));
+                    let digest = hash.map(|h| h.finalize().into());
+                    note(p, digest);
+                    r.inspect(|()| own_file.written(p, || digest)).map_err(writer_error)
                 })
             }),
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
-                    note(p, Some(content_digest(b)));
-                    write(p, b).map_err(writer_error)
+                    let digest = Some(content_digest(b));
+                    note(p, digest);
+                    write(p, b).inspect(|()| own_file.written(p, || digest)).map_err(writer_error)
                 })
             }),
         };

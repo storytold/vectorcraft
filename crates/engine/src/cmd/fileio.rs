@@ -74,6 +74,7 @@ mod metafile;
 mod naming;
 mod native;
 mod outlines;
+mod own_file;
 pub mod pdf;
 mod pdfimport;
 pub mod progress;
@@ -162,6 +163,8 @@ pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, rend
 pub(crate) use native::preview_png;
 pub(crate) use native::small_preview_png;
 pub use native::with_compression_pref;
+pub(crate) use own_file::over_own_file;
+pub use own_file::{OwnFile, OwnFileCell};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;

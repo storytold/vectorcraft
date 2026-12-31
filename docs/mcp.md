@@ -35572,6 +35572,10 @@ not use this code. Choose a writable destination and explicitly save there; auto
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves may already have written other output files.
 
+A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
+`CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The file is
+left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before
 completion; any later failure opens no panel. MCP retains its usual tool-name prefix around

@@ -1577,6 +1577,11 @@ pub(super) fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Optio
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
+    super::over_own_file(s, |s| write_pdf(s, p))
+}
+
+/// [`export_pdf`] while the document's own file is compared before it is replaced.
+fn write_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     super::export::own_format(C, p, "pdf", &[])?;
     if let Some(path) = str_param(p, "path") {

@@ -57,11 +57,41 @@ pub struct SourceStamp {
     /// when the stamp was taken); `None` in a stamp read back from a saved record.
     #[serde(skip)]
     pub(crate) link_time: Option<u64>,
+    /// What tells the file apart from another one of the same size and time: on Unix its device, inode and
+    /// change time (seconds and nanoseconds). `None` elsewhere, when it isn't known and in a stamp read back
+    /// from a saved record.
+    #[serde(skip)]
+    pub(crate) id: Option<[u64; 4]>,
 }
 
 impl PartialEq for SourceStamp {
     fn eq(&self, other: &Self) -> bool {
         (self.size, self.modified) == (other.size, other.modified)
+    }
+}
+
+impl SourceStamp {
+    /// The stamp of a file of `size` bytes last changed at `modified`, from which no link keeps its time.
+    pub(crate) fn new(size: u64, modified: Option<std::time::SystemTime>) -> Self {
+        let modified = modified.map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => (false, after),
+            Err(e) => (true, e.duration()),
+        });
+        Self { size, modified, link_time: None, id: None }
+    }
+
+    /// [`Self::new`] for the file with `metadata`, with its identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some([metadata.dev(), metadata.ino(), metadata.ctime().cast_unsigned(), metadata.ctime_nsec().cast_unsigned()])
+        };
+        // Windows can give a file that replaces another one the creation time of that one.
+        #[cfg(not(unix))]
+        let id = None;
+        Self { id, ..Self::new(metadata.len(), metadata.modified().ok()) }
     }
 }
 
@@ -342,6 +372,9 @@ pub struct DocState {
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
     /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
     pub source_file: Option<SourceFile>,
+    /// The version of the document's own file that the app last read or wrote ([`Self::own_file_at`]).
+    /// Its writes in the background share the cell. Not saved.
+    pub(crate) own_file: cmd::fileio::OwnFileCell,
     /// The `textAs` the document's file was opened with (`document.open`): File › Revert reads the
     /// file again with it. Not saved.
     pub opened_text_as: vectorcraft_pdf::TextAs,
@@ -933,6 +966,7 @@ impl DocState {
             other_losses: Default::default(),
             links_from: None,
             source_file: None,
+            own_file: Default::default(),
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
             preview_only: false,

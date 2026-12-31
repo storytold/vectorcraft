@@ -1,0 +1,292 @@
+//! The version of a document's own file that the app last read or wrote. A save or an export that
+//! nobody can answer a question about refuses to replace a file that another program changed since.
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+use super::access::{file_sha256, source_stamp};
+use super::same_file;
+use crate::{DocState, EngineError, Result, Session, SourceStamp};
+
+/// The largest file whose contents are read again as it opens, in bytes. A larger file counts as
+/// changed when its modification time does.
+const MAX_COMPARED: u64 = 64 << 20;
+
+/// A version of a document's own file ([`DocState::own_file_at`]).
+#[derive(Clone, Debug)]
+pub struct OwnFile {
+    path: String,
+    /// Without its identity when only the contents, or else its size and time, tell it from another version.
+    stamp: SourceStamp,
+    /// The SHA-256 of its contents; `None` when it isn't known.
+    digest: Option<[u8; 32]>,
+}
+
+/// The stamp of the file at `path` now, also where automation may not read. `None` when no file is there.
+fn current(path: &str) -> Option<SourceStamp> {
+    crate::file_access::unconfined(|| source_stamp(path))
+}
+
+impl OwnFile {
+    /// The version at `path` now, whose contents aren't read. `None` when no file is there.
+    pub fn now(path: &str) -> Option<Self> {
+        Some(Self { path: path.to_string(), stamp: current(path)?, digest: None })
+    }
+
+    /// The version at `path` that was read when it had `stamp`.
+    pub(crate) fn read(path: &str, stamp: Option<SourceStamp>) -> Option<Self> {
+        let stamp = stamp?;
+        let digest = (stamp.size <= MAX_COMPARED).then(|| file_sha256(path)).flatten();
+        // Contents that replaced the ones read are not this version's.
+        let digest = digest.filter(|_| source_stamp(path).is_some_and(|now| now == stamp && now.id == stamp.id));
+        Some(Self { path: path.to_string(), stamp, digest })
+    }
+
+    /// The version at `path` that a write left, with the `size` and time (`modified`) of the file
+    /// written and the SHA-256 of the bytes written, when it is known.
+    pub fn written(path: &str, size: u64, modified: Option<SystemTime>, digest: Option<[u8; 32]>) -> Self {
+        Self { path: path.to_string(), stamp: SourceStamp::new(size, modified), digest }
+    }
+
+    /// The version at `path` that a write of bytes with the SHA-256 `digest` just left. `None` when no
+    /// file is there.
+    pub fn just_written(path: &str, digest: [u8; 32]) -> Option<Self> {
+        // Another program may have replaced the file already: only the contents tell.
+        Some(Self { path: path.to_string(), stamp: SourceStamp { id: None, ..current(path)? }, digest: Some(digest) })
+    }
+
+    /// The path of the file, as the document names it.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether `target` names this file, also through `..` or a link.
+    pub fn is_at(&self, target: &str) -> bool {
+        self.path == target || same_file(&self.path, target)
+    }
+
+    /// Refuses a write over the file when another program changed it since this version
+    /// ([`Self::changed`]).
+    pub fn check(&self) -> Result<()> {
+        if self.changed() { Err(EngineError::ChangedOnDisk) } else { Ok(()) }
+    }
+
+    /// Whether another program changed the file since this version. A file that is gone, or that has
+    /// the same contents under another time, has not changed. Neither has one that automation may not
+    /// write: the writer refuses it, and no answer tells the state of the file.
+    pub fn changed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if super::access::may_write(&self.path).is_err() {
+            return false;
+        }
+        let Some(now) = current(&self.path) else { return false };
+        if now == self.stamp && now.id.is_some() && now.id == self.stamp.id {
+            return false;
+        }
+        if now.size != self.stamp.size {
+            return true;
+        }
+        if let Some((digest, contents)) = self.digest.and_then(|digest| Some((digest, file_sha256(&self.path)?))) {
+            return digest != contents;
+        }
+        // The contents are not known: another file has another device or inode.
+        let other_file =
+            now.id.zip(self.stamp.id).is_some_and(|([device, inode, ..], [was_device, was_inode, ..])| (device, inode) != (was_device, was_inode));
+        now != self.stamp || other_file
+    }
+}
+
+/// The version of a document's own file, which the document shares with its writes in the background:
+/// a write behind another one compares the file with what that one wrote.
+#[derive(Clone, Debug, Default)]
+pub struct OwnFileCell(Arc<Mutex<Option<OwnFile>>>);
+
+impl OwnFileCell {
+    /// The version it holds.
+    pub fn get(&self) -> Option<OwnFile> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the version it holds, for the document and for each write that shares it.
+    pub fn set(&self, file: Option<OwnFile>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = file;
+    }
+}
+
+impl DocState {
+    /// The version of the document's own file that the app last read or wrote; `None` when it isn't known.
+    pub fn own_file(&self) -> Option<OwnFile> {
+        self.own_file.get().filter(|file| self.path.as_deref() == Some(file.path()))
+    }
+
+    /// [`Self::own_file`] when `target` names that file ([`OwnFile::is_at`]).
+    pub fn own_file_at(&self, target: &str) -> Option<OwnFile> {
+        self.own_file().filter(|file| file.is_at(target))
+    }
+
+    /// The cell that holds [`Self::own_file`], for a write in the background.
+    pub fn own_file_cell(&self) -> OwnFileCell {
+        self.own_file.clone()
+    }
+}
+
+impl Session {
+    /// Records that the app wrote the version `written` of `target` for document `uid`, when that is the
+    /// document's own file.
+    pub fn note_own_file(&mut self, uid: u64, target: &str, written: OwnFile) {
+        let Some(st) = self.document_mut(uid) else { return };
+        let Some(own) = st.path.clone().filter(|own| own == target || same_file(own, target)) else { return };
+        // The writes that wait for the file the document had before go on comparing that one.
+        if st.own_file.get().is_some_and(|file| file.path != own) {
+            st.own_file = OwnFileCell::default();
+        }
+        st.own_file.set(Some(OwnFile { path: own, ..written }));
+    }
+}
+
+/// The document's own file while a command writes the front document ([`over_own_file`]).
+struct Writing {
+    /// The version the app last read or wrote, also one that the command wrote.
+    file: OwnFile,
+    /// The command wrote it.
+    written: bool,
+}
+
+thread_local! {
+    static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
+}
+
+/// Ends the comparison when the command ends, also by a panic.
+struct EndWriting;
+
+impl Drop for EndWriting {
+    fn drop(&mut self) {
+        WRITING.set(None);
+    }
+}
+
+/// Runs `write`, a command that writes the front document to files. The engine's writers refuse to
+/// replace the document's own file there when another program changed it, whichever name the command
+/// gives the file. The version it writes is the document's.
+pub(crate) fn over_own_file(s: &mut Session, write: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    let own = s.active().and_then(|st| Some((st.uid, st.own_file()?)));
+    let Some((uid, file)) = own.filter(|_| WRITING.with_borrow(Option::is_none)) else { return write(s) };
+    let _end = EndWriting;
+    WRITING.set(Some(Writing { file, written: false }));
+    let out = write(s);
+    if let Some(Writing { file, written: true }) = WRITING.take() {
+        // Also when the command failed at a later file.
+        let path = file.path.clone();
+        s.note_own_file(uid, &path, file);
+    }
+    out
+}
+
+/// Whether the file at `path` is the one of [`over_own_file`]; an error when another program changed it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn may_replace(path: &str) -> Result<bool> {
+    let file = WRITING.with_borrow(|writing| writing.as_ref().map(|writing| writing.file.clone()));
+    let Some(file) = file.filter(|file| file.is_at(path)) else { return Ok(false) };
+    file.check()?;
+    Ok(true)
+}
+
+/// Records that the file at `path` was written, when it is the one of [`over_own_file`]: `metadata` is
+/// that of the file written and `digest` the SHA-256 of its bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn replaced(path: &str, metadata: &std::fs::Metadata, digest: [u8; 32]) {
+    WRITING.with_borrow_mut(|writing| {
+        if let Some(writing) = writing.as_mut().filter(|writing| writing.file.is_at(path)) {
+            writing.file.stamp = SourceStamp::of(metadata);
+            writing.file.digest = Some(digest);
+            writing.written = true;
+        }
+    });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use serde_json::json;
+
+    use super::super::access::{write_file, write_file_with};
+    use super::*;
+
+    /// A document with an own file that the app wrote, and that file's path.
+    fn saved(folder: &vectorcraft_testkit::TempFolder) -> (Session, String) {
+        let path = folder.path().join("own.svg").to_string_lossy().to_string();
+        let mut s = Session::new();
+        s.execute("document.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": path})).unwrap();
+        (s, path)
+    }
+
+    /// Another program writes the file while the export is encoded: its version stays.
+    #[test]
+    fn a_version_written_during_the_encoding_is_kept() {
+        let folder = vectorcraft_testkit::TempFolder::new("own-file-late");
+        let (mut s, path) = saved(&folder);
+        let r = over_own_file(&mut s, |_| {
+            write_file_with(&path, &mut |w| {
+                w.write_all(b"export")?;
+                std::fs::write(&path, "another program's version")
+            })?;
+            Ok(Value::Null)
+        });
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
+    }
+
+    /// The document knows the version a command wrote before it failed at a later file.
+    #[test]
+    fn a_command_that_fails_after_the_file_leaves_no_other_version() {
+        let folder = vectorcraft_testkit::TempFolder::new("own-file-partial");
+        let (mut s, path) = saved(&folder);
+        let r = over_own_file(&mut s, |_| {
+            write_file(&path, b"first file")?;
+            Err(EngineError::Other("the second file".into()))
+        });
+        assert!(r.is_err(), "{r:?}");
+        assert!(!s.active().unwrap().own_file().unwrap().changed());
+        s.execute("document.save", &json!({})).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_flush_failure_keeps_the_version_written() {
+        let folder = vectorcraft_testkit::TempFolder::new("own-file-flush");
+        let (mut s, path) = saved(&folder);
+        for export in [false, true] {
+            let before = std::fs::read(&path).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+            vectorcraft_format::fail_next_folder_flush();
+            let result = if export {
+                over_own_file(&mut s, |_| {
+                    write_file_with(&path, &mut |w| w.write_all(b"export"))?;
+                    Ok(Value::Null)
+                })
+            } else {
+                s.execute("document.save", &json!({}))
+            };
+            assert!(result.unwrap_err().to_string().contains("injected folder flush failure"));
+            assert_ne!(std::fs::read(&path).unwrap(), before);
+            let own = s.active().unwrap().own_file().unwrap();
+            assert!(!own.changed());
+            assert_eq!(own.digest, Some(file_sha256(&path).unwrap()));
+            s.execute("document.save", &json!({})).unwrap();
+        }
+    }
+
+    /// Automation that may not write the file learns nothing about its state from the comparison.
+    #[test]
+    fn a_file_outside_the_write_folders_is_not_compared() {
+        let folder = vectorcraft_testkit::TempFolder::new("own-file-outside");
+        let (s, path) = saved(&folder);
+        std::fs::write(&path, "another program's version").unwrap();
+        let file = s.active().unwrap().own_file().unwrap();
+        assert!(file.changed());
+        crate::file_access::confine(Some(&crate::file_access::AutomationRoots::none()), || assert!(!file.changed()));
+    }
+}

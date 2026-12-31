@@ -2575,6 +2575,8 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The version of that file that was read, when a save can write back to it.
+    own_file: Option<super::OwnFile>,
     /// The file the document counts as open from when Save doesn't write back to it
     /// ([`crate::DocState::source_file`]).
     source_file: Option<crate::SourceFile>,
@@ -3422,12 +3424,14 @@ fn read_source_for_open(
         format: loaded.format.id.to_owned(),
         stamp,
     });
+    let own_file = path.as_deref().filter(|_| SAVE_FORMATS.contains(&loaded.format.id)).and_then(|path| super::OwnFile::read(path, stamp));
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        own_file,
         source_file,
         links: Resolved::default(),
         policy_changed: false,
@@ -3520,6 +3524,7 @@ fn read_file_for_template(name: &str, input: FileSource<'_>, path: Option<&str>,
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        own_file: None,
         source_file: None,
         links: Resolved::default(),
         policy_changed: false,
@@ -4170,8 +4175,10 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
     let source_file = file.source_file.take().filter(|_| as_file_open);
+    let own_file = file.own_file.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    st.own_file.set(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;

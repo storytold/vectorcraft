@@ -864,7 +864,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_lobe_warning(|| print_job(s, p, preview))
+    with_print_lobe_warning(|| super::fileio::over_own_file(s, |s| print_job(s, p, preview)))
 }
 
 /// Report a fallback during preparation or writing once, preserving a writer's existing warning.
