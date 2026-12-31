@@ -769,7 +769,7 @@ pub struct Prefs {
     pub recent_new_docs: Vec<cmd::newdoc::DocSettings>,
     /// Edit → PDF Presets: the user's presets (the built-in ones aren't stored). A local library,
     /// not a Preferences dialog field: resetting the preferences keeps it; `pdf.preset.*` edit it.
-    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::cmd::pdfcmds::untagged_presets")]
+    #[serde(skip_serializing_if = "Vec::is_empty", with = "crate::cmd::pdfcmds::untagged_presets")]
     pub pdf_presets: Vec<vectorcraft_pdf::PdfPreset>,
     /// File → Export for Screens: the user's batch export presets (`document.exportPresets.*`;
     /// the built-in ones aren't stored). A local library, not a Preferences dialog field.
