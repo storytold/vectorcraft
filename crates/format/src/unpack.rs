@@ -477,6 +477,7 @@ fn within(wanted: &[[u64; 2]], each: Most, all: Most) -> Result<(), FormatError>
     Ok(())
 }
 
+/// The compressed file read again from its start, within a limit on the encoded bytes.
 struct ReplayInput<'a> {
     reader: BufReader<io::Take<SourceReader<'a>>>,
     /// Encoded bytes from the current decoder position to the end of the source.
@@ -522,6 +523,7 @@ impl Read for ReplayInput<'_> {
 /// The data after a compressed file's JSON, being unpacked.
 struct Stream<'a> {
     r: Box<dyn Read + 'a>,
+    /// The active reader in place of `r` once an entry has started the stream over.
     replay: Option<flate2::bufread::GzDecoder<ReplayInput<'a>>>,
     /// Position of the active reader in the data after the JSON.
     pos: u64,
@@ -540,11 +542,14 @@ struct Stream<'a> {
 const MAX_WORK: u64 = MAX_BLOBS + MAX_JSON;
 
 impl Stream<'_> {
+    /// Count `n` bytes against the budget.
     fn spend(&mut self, n: u64) -> Result<(), FormatError> {
         self.left = self.left.checked_sub(n).ok_or(FormatError::TooBig)?;
         Ok(())
     }
 
+    /// Let `read` unpack up to `n` bytes → how many there were. Counts them against the budget or,
+    /// after a restart, the encoded bytes they took when those are more.
     fn read_with(&mut self, n: u64, read: impl FnOnce(&mut dyn Read) -> io::Result<u64>) -> Result<u64, FormatError> {
         let cap = n.min(self.left.saturating_add(1));
         let (got, encoded) = match &mut self.replay {
@@ -562,12 +567,15 @@ impl Stream<'_> {
         Ok(got)
     }
 
+    /// Unpack and drop up to `n` bytes → how many there were.
     fn skip(&mut self, n: u64) -> Result<u64, FormatError> {
         let skipped = self.read_with(n, |r| io::copy(r, &mut io::sink()))?;
         self.pos = self.pos.checked_add(skipped).ok_or(FormatError::TooBig)?;
         Ok(skipped)
     }
 
+    /// Start the stream over and unpack to `offset` in the data after the JSON → whether the data
+    /// goes that far. Only entries out of order or overlapping (hand-made files) need it.
     fn restart(&mut self, offset: u64) -> Result<bool, FormatError> {
         let prefix = self.at.checked_add(offset).ok_or(FormatError::TooBig)?;
         if let Some(old) = self.replay.take() {
@@ -584,6 +592,8 @@ impl Stream<'_> {
         Ok(skipped == prefix)
     }
 
+    /// Unpack up to `remaining` more bytes, so the stream's checksum is verified. A capped file's
+    /// data must end within them.
     fn finish(mut self, remaining: u64, capped: bool) -> Result<(), FormatError> {
         let r: &mut dyn Read = match &mut self.replay {
             Some(dec) => {
@@ -687,24 +697,66 @@ mod tests {
         // entries larger than the cap together, or data that goes on past the cap after the
         // entries, are refused.
         let capped = |cap: u64| Unpacked::within_capped(&file, 64, MAX_UNPACKED, cap).unwrap();
-        let mut body = b"{}".to_vec();
-        body.extend(crate::BLOB_MAGIC);
-        body.extend([7u8; 128]);
-        let replayed = gzip(&body);
-        let read = |file: &[u8]| Unpacked::within_capped(file, 64, MAX_UNPACKED, 128).and_then(|u| u.entries(&[[1, 2], [2, 1], [127, 1]]));
-        assert!(read(&replayed).is_ok());
-        body.push(7);
-        assert!(matches!(read(&gzip(&body)), Err(FormatError::TooBig)));
-        let mut damaged = replayed;
-        let trailer = damaged.len() - 8;
-        damaged[trailer] ^= 1;
-        assert!(matches!(read(&damaged), Err(FormatError::NotVectorcraft(_))));
         assert_eq!(capped(4096).entries(&[[0, 16]]).unwrap(), vec![Some(Arc::new(tail[..16].to_vec()))]);
         assert!(matches!(capped(4095).entries(&[[0, 16]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(4095).entries(&[[4095, 1]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(16).entries(&[[4000, 1]]), Err(FormatError::TooBig)));
         assert!(matches!(capped(16).entries(&[[0, 17]]), Err(FormatError::TooBig)));
         assert_eq!(Unpacked::new(&file).unwrap().entries(&[[4000, 1]]).unwrap(), vec![Some(Arc::new(vec![tail[4000]]))]);
+    }
+
+    /// After a restart, a capped file's data still ends within the cap and its checksum is still
+    /// verified. The data is longer than the first [`CHUNK`], so opening the file does not reach
+    /// its end.
+    #[test]
+    fn a_restarted_stream_is_checked_to_its_end() {
+        let n = 2 * CHUNK;
+        let mut body = b"{}".to_vec();
+        body.extend(crate::BLOB_MAGIC);
+        body.resize(body.len() + n as usize, 7);
+        let read = |file: &[u8]| {
+            let u = Unpacked::within_capped(file, 4096, MAX_UNPACKED, n).unwrap();
+            assert!(matches!(u.tail, Tail::Stream { .. }), "read as a stream");
+            u.entries(&[[1, 2], [2, 1], [n - 1, 1]])
+        };
+        let mut file = gzip(&body);
+        assert_eq!(read(&file).unwrap(), vec![Some(Arc::new(vec![7, 7])), Some(Arc::new(vec![7])), Some(Arc::new(vec![7]))]);
+        let checksum = file.len() - 8;
+        file[checksum] ^= 1;
+        assert!(matches!(read(&file), Err(FormatError::NotVectorcraft(_))));
+        body.push(7);
+        assert!(matches!(read(&gzip(&body)), Err(FormatError::TooBig)));
+    }
+
+    /// A compressed file on disk, longer than the bytes held from its start, gives an entry inside
+    /// the one before it, and the restart counts against the work budget.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn an_entry_on_disk_reads_back_after_a_restart() {
+        use vectorcraft_doc::source::{HEAD, OpenFile};
+        // Bytes that do not compress.
+        let mut x = 1u32;
+        let tail: Vec<u8> = (0..200_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let file = gzip(&[&b"{}"[..], crate::BLOB_MAGIC, &tail].concat());
+        assert!(file.len() > 2 * HEAD);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("art.vectorcraft");
+        std::fs::write(&path, &file).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        // The first entry ends at 170,000. The second starts the stream over and ends there too.
+        let wanted = [[150_000, 20_000], [160_000, 10_000]];
+        let read = |work| Unpacked::of(Source::File(&open)).unwrap().entries_within(&wanted, work);
+        let expected = vec![Some(Arc::new(tail[150_000..170_000].to_vec())), Some(Arc::new(tail[160_000..170_000].to_vec()))];
+        assert_eq!(read(MAX_WORK).unwrap(), expected);
+        assert!(matches!(read(250_000), Err(FormatError::TooBig)));
+        assert!(!open.is_held_whole());
     }
 
     /// Entries that start the stream again each read the compressed bytes before them again, which
