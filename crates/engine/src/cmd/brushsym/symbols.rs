@@ -11,7 +11,7 @@ use super::{
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
 use crate::cmd::object::check_shared_masks;
-use crate::cmd::repeater::{refresh_stored_inline_wrap, same_stored_wrap_inputs};
+use crate::cmd::repeater::{WrappedMasks, refresh_stored_inline_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap_results::{
     append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
 };
@@ -700,7 +700,7 @@ fn break_link(d: &mut Document, id: NodeId, nested: Option<Nested<'_>>) -> Resul
     // The changes that the symbol's instances make to this one follow to its art by its id.
     if in_edited_dynamic_art(d, id) {
         art = with_own_look_inside(art, &inst);
-        art.id = id;
+        d.take_instance_id(&mut art, id);
     }
     take_nested_instance_wrap(&mut art, &inst, |art| {
         let (names, settled) = nested?;
@@ -915,7 +915,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         // A nested symbol replaced for one instance stays replaced while the new art has it.
         super::variants::derive_variants(d, &mut wrap)?;
         // Each instance keeps its appearance changes to the objects the new art still has.
-        fit_all_overrides(d, &name);
+        fit_all_overrides(d, &name)?;
         if keep_art {
             // The art stays where it is and stays selected, apart from art that is hidden or
             // locked, in a hidden or locked group or layer, or on a locked artboard.
@@ -943,8 +943,8 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
 /// Scale each instance of symbol `name` and of its variants by `by`, across and down, from its middle, so
 /// that it shows the symbol's new art at the size that art has: in the layers and in stored art
 /// ([`edit_instances`]). The replacements in variants follow ([`super::variants::resize_replacements`]), and
-/// area type in the symbols, graph designs, pattern tiles and opacity masks flows around the instances at
-/// their new size. Fails when that exceeds the limit of `wrap`.
+/// area type in the symbols, graph designs, pattern tiles, brushes and opacity masks flows around the
+/// instances at their new size. Fails when that exceeds the limit of `wrap`.
 fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapRefreshBudget) -> Result<()> {
     let scale = Affine::scale_non_uniform(by[0], by[1]);
     if scale == Affine::IDENTITY {
@@ -952,11 +952,12 @@ fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapR
     }
     let before = d.clone();
     let names = d.symbol_family(name);
-    edit_instances(d, &names, &mut |n| {
+    let resize = &mut |n: &mut Node| {
         if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
             *xf *= scale;
         }
-    });
+    };
+    edit_instances(d, &names, Some(&mut *wrap), resize)?;
     super::variants::resize_replacements(d, &names, by);
     refresh_stored_inline_wrap(&before, d, wrap)?;
     Ok(())
@@ -964,11 +965,11 @@ fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapR
 
 /// [`fit_overrides`] for each instance of symbol `name` and of its variants, in the layers and in stored
 /// art ([`edit_instances`]).
-fn fit_all_overrides(d: &mut Document, name: &str) {
+fn fit_all_overrides(d: &mut Document, name: &str) -> Result<()> {
     let names = d.symbol_family(name);
     let arts: HashMap<String, Arc<Node>> =
         d.symbols.iter().rev().filter(|sym| sym.dynamic && names.contains(&sym.name)).map(|sym| (sym.name.clone(), sym.art.clone())).collect();
-    edit_instances(d, &names, &mut |n| {
+    edit_instances(d, &names, None, &mut |n| {
         let art = match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => arts.get(symbol),
             _ => return,
@@ -978,20 +979,23 @@ fn fit_all_overrides(d: &mut Document, name: &str) {
             Some(art) => super::dynamic::fit_parts(&mut extras.symbol_overrides, art),
             None => extras.symbol_overrides.clear(),
         }
-    });
+    })
 }
 
 /// Run `f` on each instance of the symbols `names` in `d`: in the layers, the art of symbols, graph
 /// designs, pattern tiles (with the tile that pattern editing's Cancel puts back) and the stored brushes,
-/// their opacity masks included. Trees without such an instance stay shared.
-fn edit_instances(d: &mut Document, names: &[String], f: &mut dyn FnMut(&mut Node)) {
+/// their opacity masks included. Trees without such an instance stay shared. With `wrap`, area type in the
+/// changed brush art is wrapped again, which fails when it exceeds the limit of `wrap`. The caller wraps
+/// the type in the other art ([`refresh_stored_inline_wrap`]).
+fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut WrapRefreshBudget>, f: &mut dyn FnMut(&mut Node)) -> Result<()> {
     let mut masks = ChangedMasks::default();
     for tree in d.art_roots_mut() {
         if places_any(tree, names) {
             edit_instances_in(Arc::make_mut(tree), names, &mut masks, f);
         }
     }
-    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(()) };
+    let mut wrapped = WrappedMasks::default();
     // An entry that does not parse, or that shows none, stays as it was read, and a changed one keeps the
     // fields the brush definition does not read, as in [`rename_in_brushes`].
     for raw in stored {
@@ -1000,9 +1004,19 @@ fn edit_instances(d: &mut Document, names: &[String], f: &mut dyn FnMut(&mut Nod
             continue;
         }
         let base = json!(b);
-        b.art_mut().into_iter().for_each(|art| edit_instances_in(art, names, &mut masks, f));
+        for art in b.art_mut() {
+            if !places_any(art, names) {
+                continue;
+            }
+            let old = Arc::new(art.clone());
+            edit_instances_in(art, names, &mut masks, f);
+            if let Some(wrap) = wrap.as_deref_mut() {
+                *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &Arc::new(art.clone()), wrap)?);
+            }
+        }
         *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
     }
+    Ok(())
 }
 
 /// [`edit_instances`] for the tree `n`. `masks` is for all the trees of one pass, whose objects go on
@@ -1426,7 +1440,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         take_nested_instance_wrap(&mut art, &n, |art| take.wraps.settled.of(d, art, take.names, !take.in_dynamic));
         art.visible &= n.visible;
         art.locked |= n.locked;
-        art.id = n.id;
+        d.take_instance_id(&mut art, n.id);
         take.placed.push(art.id);
         take.rewrapped.push(art.id);
         return Some(art);
@@ -2671,6 +2685,55 @@ mod tests {
             assert_eq!(stored_shapes(&s), vec![shapes; STORED], "expand {expand}");
             s.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(stored_shapes(&s), around_boxes, "expand {expand}");
+        }
+    }
+
+    /// Area type in every kind of stored art, the opacity mask of a brush's art included, wraps around an
+    /// instance there at the size that Redefine Symbol gives it.
+    #[test]
+    fn redefining_a_symbol_wraps_the_type_in_stored_art_again() {
+        let mut s = type_under_instances();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let big = s
+            .edit("Mask", |d, _| {
+                let library = d.unknown[brush::DOC_KEY].as_array().unwrap().clone();
+                let stroke = brush::Brush::from_json(library[0].clone()).unwrap();
+                let mut masked = triangles(d, 1);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(stroke.art()[0].clone(), true)));
+                let kind = brush::BrushKind::Scatter(brush::Scatter { art: masked, ..Default::default() });
+                let spray = brush::Brush { name: "Spray".into(), kind };
+                d.unknown.insert(brush::DOC_KEY.into(), json!([stroke, spray]));
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 300.0, 450.0, 450.0));
+                let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let big = Node::path(d.alloc_id(), square, look);
+                let id = big.id;
+                d.insert(Some(layer), 0, big)?;
+                Ok(id)
+            })
+            .unwrap();
+        // The size of the shape that each area type wraps around.
+        let sizes = |s: &Session| {
+            let mut found = vec![];
+            each_stored_art(&s.doc().unwrap().doc, &[], &mut |n| {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+                    if let NodeKind::Text(t) = &m.kind {
+                        assert_eq!(t.wrap.len(), 1);
+                        found.push(t.wrap[0].path.bounds().unwrap().size());
+                    }
+                });
+            });
+            found
+        };
+        let was = sizes(&s);
+        assert_eq!(was.len(), STORED + 1);
+        let old = natural_size(&s.doc().unwrap().doc, "Dot");
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+        let now = sizes(&s);
+        assert_eq!(now.len(), STORED + 1);
+        for (i, (was, now)) in was.iter().zip(&now).enumerate() {
+            let wanted = (was.width * 150.0 / old.0, was.height * 150.0 / old.1);
+            assert!((wanted.0 - was.width).abs() > 1.0, "{i}: the symbol has another size");
+            assert!((now.width - wanted.0).abs() < 1e-6 && (now.height - wanted.1).abs() < 1e-6, "{i}: {was:?} -> {now:?}");
         }
     }
 

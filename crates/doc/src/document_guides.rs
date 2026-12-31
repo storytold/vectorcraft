@@ -1161,7 +1161,7 @@ impl Document {
                 && n.name == set.name
                 && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind)
                 && ids(n).eq(ids(set))
-                && spaced_alike(n, set)
+                && (n == set || spaced_alike(n, set))
         }
         // `masks` holds the opacity masks looked in, which objects can share.
         fn holds(n: &Node, set: &Node, masks: &mut HashSet<*const Node>) -> bool {
@@ -1176,6 +1176,23 @@ impl Document {
         // masks here, come last.
         let mut masks = HashSet::new();
         self.art_roots().skip(self.layers.len()).chain(self.layers.iter()).any(|art| holds(art, set, &mut masks))
+    }
+
+    /// Give `copy`, a [`Self::reid`] copy, the id `id` of the symbol instance it replaces. The Symbol Set
+    /// Density recorded for the copy goes to `id`, unless a layer holds another kind of object with that id,
+    /// whose record stays.
+    pub fn take_instance_id(&mut self, copy: &mut Node, id: NodeId) {
+        let old = std::mem::replace(&mut copy.id, id);
+        if old == id {
+            return;
+        }
+        let Some(serde_json::Value::Object(record)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY) else { return };
+        let Some(density) = record.remove(&old.0.to_string()) else { return };
+        if self.node(id).is_none_or(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
+            && let Some(serde_json::Value::Object(record)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)
+        {
+            record.insert(id.0.to_string(), density);
+        }
     }
 
     /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants, opacity masks
@@ -1465,24 +1482,37 @@ impl Document {
 
 /// Are the symbol instances in `a` placed as those in `b`, apart from one transform of them all? A set
 /// packed at another density is not. An instance that draws another symbol in `b` is not compared, since
-/// its transform has the size of that symbol.
+/// its transform has the size of that symbol. Positions are compared to a millionth of the size of the set,
+/// wherever it is, and to the rounding of its coordinates.
 fn spaced_alike(a: &Node, b: &Node) -> bool {
-    let mut moved: Option<Affine> = None;
-    a.children().into_iter().flatten().zip(b.children().into_iter().flatten()).all(|(a, b)| {
-        let (NodeKind::SymbolInstance { symbol: old, xf: from }, NodeKind::SymbolInstance { symbol: new, xf: to }) = (&a.kind, &b.kind) else {
-            return true;
-        };
-        if old != new {
-            return true;
-        }
-        let there = (*moved.get_or_insert_with(|| *to * from.inverse()) * *from).as_coeffs();
-        let to = to.as_coeffs();
-        // The scale and turn, then the position, each to a millionth of its size.
-        [0..4, 4..6].into_iter().all(|part| {
-            let (there, to) = (&there[part.clone()], &to[part]);
-            let size = to.iter().fold(0.0_f64, |size, v| size.max(v.abs()));
-            there.iter().zip(to).all(|(a, b)| (a - b).abs() <= 1e-6 * size + 1e-9)
+    let pairs: Vec<(Affine, Affine)> = a
+        .children()
+        .into_iter()
+        .flatten()
+        .zip(b.children().into_iter().flatten())
+        .filter_map(|(a, b)| match (&a.kind, &b.kind) {
+            (NodeKind::SymbolInstance { symbol: old, xf: from }, NodeKind::SymbolInstance { symbol: new, xf: to }) if old == new => {
+                Some((*from, *to))
+            }
+            _ => None,
         })
+        .collect();
+    // The largest instance gives the turn and scale of them all. When every instance is flat, only sets that
+    // were moved without a turn or scale match.
+    let area = |xf: &Affine| xf.determinant().abs();
+    let Some(&(from, to)) = pairs.iter().max_by(|(a, _), (b, _)| area(a).total_cmp(&area(b))) else { return true };
+    let turn = if area(&from) == 0.0 { Affine::IDENTITY } else { (to * from.inverse()).with_translation(Vec2::ZERO) };
+    let largest = |values: &[f64]| values.iter().fold(0.0_f64, |size, v| size.max(v.abs()));
+    let apart = |xf: &Affine, first: &Affine| xf.translation() - first.translation();
+    let size = pairs.iter().fold(0.0_f64, |size, (_, xf)| size.max(apart(xf, &to).hypot()));
+    let scale = largest(&turn.as_coeffs()[..4]);
+    let far = pairs.iter().fold(0.0_f64, |far, (a, b)| far.max(scale * largest(&a.as_coeffs()[4..])).max(largest(&b.as_coeffs()[4..])));
+    let near = 1e-6 * size + 1e-12 * far + 1e-9;
+    pairs.iter().all(|(a, b)| {
+        let (there, here) = ((turn * *a).as_coeffs(), b.as_coeffs());
+        let turned = there[..4].iter().zip(&here[..4]).all(|(x, y)| (x - y).abs() <= 1e-6 * largest(&here[..4]) + 1e-9);
+        let place = (turn * apart(a, &from).to_point()).to_vec2();
+        turned && (place - apart(b, &to)).hypot() <= near
     })
 }
 

@@ -1024,6 +1024,76 @@ fn reid_copies_a_density_only_to_a_set_spaced_as_the_one_it_is_recorded_for() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// The copy of a set takes its density also when the transform of an instance has no inverse.
+#[test]
+fn reid_copies_the_density_of_a_set_with_a_flat_instance() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let flat = Affine::new([0.0, 0.0, 0.0, 1.0, 20.0, 30.0]);
+    // Of two flat instances, and of a flat one with another that has an inverse.
+    for (second, moved) in [(flat, false), (Affine::translate((60.0, 30.0)), true)] {
+        let instances = [flat, second].map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf })));
+        let mut set = Node::group(d.alloc_id(), instances.to_vec());
+        d.insert(Some(layer), usize::MAX, set.clone()).unwrap();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.id.0.to_string(): 2.0 }));
+        if moved {
+            set.transform(craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+        }
+        let copy = d.reid(&set);
+        let density = d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(copy.id.0.to_string());
+        assert_eq!(density, Some(&serde_json::json!(2.0)), "moved: {moved}");
+    }
+}
+
+/// Far from the origin too, a copy takes a density only when its instances are as far apart as those of the
+/// set it is recorded for.
+#[test]
+fn reid_compares_the_spacing_of_sets_far_from_the_origin() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((1e8 + apart * i as f64, 1e8)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(10.0)).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 2.0 }));
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let copy = d.reid(&row(25.0));
+    assert_eq!(density(&d, copy.id), None);
+
+    let mut moved = row(10.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+}
+
+/// The art that takes the id of a symbol instance takes its density along, and leaves the record of another
+/// object with that id on a layer.
+#[test]
+fn take_instance_id_moves_the_density_to_the_id_of_the_instance() {
+    let (mut d, a, _) = doc_with_rects();
+    let instance = d.alloc_id();
+    for (id, was, now) in [(instance, None, 2.0), (a, Some(7.0), 7.0)] {
+        let made = d.alloc_id();
+        let mut record = serde_json::Map::new();
+        record.insert(made.0.to_string(), serde_json::json!(2.0));
+        if let Some(was) = was {
+            record.insert(id.0.to_string(), serde_json::json!(was));
+        }
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        let mut art = Node::group(made, vec![]);
+        d.take_instance_id(&mut art, id);
+        assert_eq!(art.id, id);
+        assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ id.0.to_string(): now }));
+    }
+}
+
 /// The copy of a set in an object's opacity mask takes the density recorded for the set.
 #[test]
 fn carry_set_densities_follows_an_opacity_mask() {
