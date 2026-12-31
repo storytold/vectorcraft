@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 craft-geom = { workspace = true }
+# The SVG document of a tool's own icon, and the transforms in it (`tool_icon.rs`).
+craft-xml = { workspace = true }
+svgtypes = "0.16"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 log = { workspace = true }
@@ -29,13 +32,6 @@ wasmparser = { workspace = true }
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 web-time = { version = "1", optional = true }
 
-[features]
-# The web UI and the plug-in worker enable wall-clock deadlines. Without a clock,
-# fuel, memory and output budgets still apply.
-web-clock = ["dep:web-time"]
-# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
-test-steady = []
-
 # Opens a `.wasm` in the plug-ins folder without waiting when it is a named pipe (`registry.rs`).
 # Already in Cargo.lock, so this adds no new crate.
 [target.'cfg(unix)'.dependencies]
@@ -52,3 +48,12 @@ wat = { workspace = true }
 # The `steady` gate vectorcraft-engine's tests turn on, also when this crate is tested without
 # vectorcraft-engine (`cargo xtask ci shard`).
 vectorcraft-plugins = { path = ".", features = ["test-steady"] }
+
+[features]
+# The web UI and the plug-in worker enable wall-clock deadlines. Without a clock,
+# fuel, memory and output budgets still apply.
+web-clock = ["dep:web-time"]
+# `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only). It also gives each
+# tool event and event handler whose time budget is above 0 at least a minute, and the loads of
+# plug-in files and live effects at least a minute too, so that a loaded machine doesn't end one early.
+test-steady = []

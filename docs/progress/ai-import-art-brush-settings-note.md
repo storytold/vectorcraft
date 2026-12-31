@@ -1,0 +1,3 @@
+# Notes for Art brushes that open without their settings
+
+A `.ai` or EPS whose editing data has an Art brush with settings VectorCraft can't read opens with a note that counts such brushes. The note covers a width, a spacing or an adjustment that isn't read, Scale Proportionately together with Stretch Between Guides, guides that leave no art between them, a field after the art's names that isn't known, and brushes in the older form of the object whose numbers aren't those of the default settings. An Art brush still opens with the art from its first slot. The note also counts brushes that name art in another slot. Tests: `crates/eps-read/src/import/ai/tests.rs`.

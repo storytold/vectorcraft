@@ -1,0 +1,1 @@
+- Rendering statistics count 3D art made for group members while measuring uncached canvas bounds.

@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::breaking::{KinsokuRules, Metrics, Pen, word_width};
+use super::breaking::{KinsokuRules, Metrics, Pen, first_word_width, largest_em};
 use super::flow::line_indents;
 use super::{ParaStyle, SGlyph};
 use crate::composer::{Exhausted, Measure};
@@ -41,12 +41,29 @@ const MAX_LAYOUT_STEPS: usize = 2 * MAX_STEPS;
 pub(super) struct Budget {
     probes: Cell<usize>,
     steps: Cell<usize>,
+    /// The baseline steps left for checking the lines files laid type out in against the frame.
+    source_steps: Cell<usize>,
 }
 
 impl Budget {
     /// A budget of `probes` lines to try and `steps` baseline steps.
     pub(super) fn new(probes: usize, steps: usize) -> Self {
-        Self { probes: Cell::new(probes), steps: Cell::new(steps) }
+        Self { probes: Cell::new(probes), steps: Cell::new(steps), source_steps: Cell::new(MAX_LAYOUT_STEPS) }
+    }
+
+    /// What `check` gives for a copy of `pen` that takes its baseline steps from those left for
+    /// checking a file's lines, so the frame's layout and the composer's search keep their own.
+    /// None when they ran out: the lines past that weren't checked.
+    pub(super) fn check_source<'r, T>(pen: &Pen<'r>, check: impl FnOnce(&Pen<'r>) -> Option<T>) -> Option<T> {
+        let left = pen.search.source_steps.get();
+        if left == 0 {
+            return None;
+        }
+        let given = left.min(MAX_STEPS);
+        let steps = Rc::new(Cell::new(given));
+        let found = check(&Pen { steps_left: Rc::clone(&steps), ..pen.clone() });
+        pen.search.source_steps.set(left - (given - steps.get()));
+        found.filter(|_| steps.get() > 0)
     }
 
     /// The lines left to try and the baseline steps left.
@@ -74,9 +91,10 @@ struct Start<'r> {
     past: bool,
     /// The line placed at each of the metrics it was tried with, or `None` when it can't be set.
     placed: Vec<(Metrics, Option<Placed<'r>>)>,
-    /// The metrics of glyphs `pos..to`, measured so far.
+    /// The metrics and the largest em of glyphs `pos..to`, measured so far.
     to: usize,
     m: Option<Metrics>,
+    em: f64,
 }
 
 /// A line set from a [`Start`]: its width, the pen after it, the width of the span it was set
@@ -114,8 +132,9 @@ fn key(pos: usize, first: bool, pen: &Pen<'_>, span: Option<f64>, past: bool) ->
 /// What placing a line reads from the paragraph.
 struct Para<'a> {
     sg: &'a [SGlyph],
-    /// How much narrower a line ending with each glyph is set (`ParagraphData::line_end`).
-    line_end: &'a [f64],
+    /// How much narrower a line ending with each glyph is set (`ParagraphData::line_end`), and a line
+    /// with that glyph alone ([`first_word_width`]).
+    line_end: (&'a [f64], &'a [f64]),
     para: &'a ParaStyle,
     /// The width a line starting with each glyph gives back (Mojikumi's flush opening bracket).
     start_credit: &'a dyn Fn(usize) -> f64,
@@ -138,20 +157,23 @@ pub(super) struct Shaped<'a, 'r> {
     max_steps: usize,
     /// The layout's budget, which takes what the search spent when it ends.
     budget: Rc<Budget>,
-    /// The tallest metrics of glyphs `k..` for each `k`, `None` past the last glyph.
+    /// The tallest metrics of glyphs `k..` for each `k`, `None` past the last glyph: with an inline
+    /// graphic as far as Character Alignment can move it, beside the paragraph's largest character.
     rest: Vec<Option<Metrics>>,
+    /// The largest em of glyphs `k..` for each `k`, 0 past the last glyph.
+    rest_em: Vec<f64>,
 }
 
 impl<'a, 'r> Shaped<'a, 'r> {
     /// The measures of the lines of glyphs `sg` of paragraph `para`, set from `pen`. `line_end`
-    /// and `start_credit` are how much narrower a line ending with each glyph is set and how much
-    /// a line starting with it gives back; `continued`: the paragraph's first line is in the
+    /// and `start_credit` are how much narrower a line ending with each glyph is set (then a line
+    /// with that glyph alone, empty when it is the same) and how much a line starting with it gives back; `continued`: the paragraph's first line is in the
     /// frame before; `mirror`: its indents are mirrored. The search places its lines with a copy
     /// of `pen` and takes its baseline steps from the layout's search budget ([`Pen::search`]),
     /// so the frame's layout keeps its own steps.
     pub(super) fn new(
         sg: &'a [SGlyph],
-        line_end: &'a [f64],
+        line_end: (&'a [f64], &'a [f64]),
         para: &'a ParaStyle,
         start_credit: &'a dyn Fn(usize) -> f64,
         continued: bool,
@@ -163,10 +185,13 @@ impl<'a, 'r> Shaped<'a, 'r> {
         let max_steps = budget.steps.get().min(pen.steps_left.get()).min(MAX_STEPS);
         let steps = Rc::new(Cell::new(max_steps));
         pen.steps_left = Rc::clone(&steps);
+        let para_em = largest_em(sg);
         let mut rest = vec![None; sg.len() + 1];
+        let mut rest_em = vec![0.0; sg.len() + 1];
         for (k, g) in sg.iter().enumerate().rev() {
-            let m = Metrics::of(g);
+            let m = Metrics::of(g).union(Metrics::beside(g, para_em));
             rest[k] = Some(rest[k + 1].map_or(m, |r: Metrics| r.union(m)));
+            rest_em[k] = largest_em(std::slice::from_ref(g)).max(rest_em[k + 1]);
         }
         Self {
             para: Para { sg, line_end, para, start_credit, mirror, steps },
@@ -179,6 +204,7 @@ impl<'a, 'r> Shaped<'a, 'r> {
             max_steps,
             budget,
             rest,
+            rest_em,
         }
     }
 
@@ -189,7 +215,7 @@ impl<'a, 'r> Shaped<'a, 'r> {
         if let Some(&id) = self.known.get(&k) {
             return id;
         }
-        self.starts.push(Start { pos, first, pen, span, past, placed: vec![], to: pos, m: None });
+        self.starts.push(Start { pos, first, pen, span, past, placed: vec![], to: pos, m: None, em: 0.0 });
         let id = self.starts.len() - 1;
         self.known.insert(k, id);
         id
@@ -215,12 +241,19 @@ impl Measure for Shaped<'_, '_> {
     }
 
     /// A longer line is placed as this one is, and gets the same room, unless a glyph after it
-    /// changes the line's tallest metrics. Past the frame's end every line is as wide.
+    /// changes the line's tallest metrics, or is a character larger than all of the line's, which
+    /// moves the line's inline graphics: its em box top can be the lower one, in a font whose em box
+    /// lies lower. Past the frame's end every line is as wide.
     fn may_widen(&mut self, &id: &usize, pos: usize, end: usize) -> bool {
         let Some(start) = self.starts.get(id).filter(|start| !start.past) else { return false };
-        let m = if start.pos == pos && start.to == end { start.m } else { self.para.sg.get(pos..end).and_then(Metrics::max) };
+        let (m, em) = if start.pos == pos && start.to == end {
+            (start.m, start.em)
+        } else {
+            let line = self.para.sg.get(pos..end).unwrap_or_default();
+            (Metrics::max(line), largest_em(line))
+        };
         match (m, self.rest.get(end).copied().flatten()) {
-            (Some(m), Some(rest)) => m.union(rest) != m,
+            (Some(m), Some(rest)) => m.union(rest) != m || (m.has_art() && self.rest_em.get(end).is_some_and(|rest| *rest > em)),
             _ => false,
         }
     }
@@ -245,15 +278,19 @@ fn line<'r>(p: &Para<'_>, start: &mut Start<'r>, pos: usize, end: usize) -> Resu
         return Ok(past_end(p, start));
     }
     // The line's tallest metrics, measured on from the glyphs already measured.
-    if end < start.to {
-        start.m = p.sg.get(pos..end).and_then(Metrics::max);
-        start.to = end;
-    } else if end > start.to {
-        let more = p.sg.get(start.to..end).and_then(Metrics::max);
-        start.m = match (start.m, more) {
-            (Some(m), Some(more)) => Some(m.union(more)),
-            (m, more) => m.or(more),
-        };
+    if end != start.to {
+        let more = p.sg.get(start.to..end).unwrap_or_default();
+        let em = start.em.max(largest_em(more));
+        // A larger character moves the graphics before it.
+        let moved = em > start.em && start.m.is_some_and(Metrics::has_art);
+        if end < start.to || moved {
+            let line = p.sg.get(pos..end).unwrap_or_default();
+            (start.m, start.em) = (Metrics::max(line), largest_em(line));
+        } else {
+            let more = Metrics::max_beside(more, em);
+            start.m = start.m.zip(more).map(|(m, more)| m.union(more)).or(start.m).or(more);
+            start.em = em;
+        }
         start.to = end;
     }
     let Some(m) = start.m else { return Ok(None) };
@@ -278,7 +315,7 @@ fn past_end<'r>(p: &Para<'_>, start: &Start<'r>) -> Option<Placed<'r>> {
 /// frame's end ([`past_end`]) when no frame cell has room for it.
 fn place<'r>(p: &Para<'_>, start: &Start<'r>, m: Metrics) -> Result<Option<Placed<'r>>, Exhausted> {
     let (ind_l, ind_r) = line_indents(p.para, start.first, p.mirror);
-    let word = word_width(p.sg, start.pos, p.line_end, KinsokuRules::of(p.para), p.para.burasagari) - (p.start_credit)(start.pos);
+    let word = first_word_width(p.sg, start.pos, p.line_end, KinsokuRules::of(p.para), p.para.burasagari) - (p.start_credit)(start.pos);
     let mut pen = start.pen.clone();
     loop {
         match pen.place(m, ind_l, ind_r, word) {

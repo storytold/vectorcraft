@@ -4,24 +4,60 @@ on:
   push:
     branches: [main]
     paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
+  # A pull request runs these tests only when it changes the Affinity import, its tests or the
+  # dependencies, and only after a label starts them (start-ci.yml). Pushes to main run them for every
+  # other code change.
   pull_request:
-    paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
+    types: [synchronize, labeled]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/affinity/**"
+      - "crates/engine/Cargo.toml"
+      - "crates/engine/src/cmd/fileio.rs"
+      - "crates/engine/src/cmd/fileio/formats.rs"
+      - "crates/engine/src/cmd/fileio/load.rs"
+      - "crates/import/Cargo.toml"
+      - "crates/import/src/affinity.rs"
+      - "crates/import/src/affinity/**"
+      - "crates/import/src/load.rs"
+      - "crates/engine-tests-files/src/cmd/fileio/tests_affinity.rs"
+      - "crates/engine/tests/affinity_*.rs"
+      - "crates/engine/tests/it/affinity_*.rs"
+      - "crates/engine/tests/support/affinity_docs.rs"
+      - "xtask/Cargo.toml"
+      - "xtask/affinity-corpus.sha256"
+      - "xtask/src/affinity_corpus.rs"
+      - "xtask/src/main.rs"
+      - "xtask/src/sha256.rs"
+      - ".github/workflows/affinity-corpus.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: affinity-corpus-${{ github.ref }}
+  group: affinity-corpus-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   affinity3:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      timeout-minutes: 30
-      toolchain: "1.100"
+      # A run that restores no dependency cache (the first ones after a Rust release or a lockfile
+      # change) builds everything from source. One took 29 minutes on 2026-12-24.
+      timeout-minutes: 45
       # As before: no craft-fonts, apt packages, wasm target or nextest.
       craft-fonts-ref: ""
       targets: ""
@@ -39,3 +75,8 @@ jobs:
         cargo test -p vectorcraft-affinity --all-features -- --nocapture
         # Every artboard, native save, SVG, PDF and PSD export.
         cargo test -p vectorcraft-engine --test affinity_artboards --test affinity_text --test affinity_corpus -- --nocapture
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      # plus the hosts this app's build reached in the audit logs.
+      egress-policy: block
+      allowed-endpoints: >
+        raw.githubusercontent.com:443

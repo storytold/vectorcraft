@@ -16,7 +16,7 @@ use vectorcraft_doc::text::CompositeClasses;
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, CompositePart, Digits, TextObject, TextRun};
 
 use super::face::FALLBACK_FAMILY;
-use super::{Arc, FontDb, FontFace, FontMatch};
+use super::{Arc, FontDb, FontFace, FontMatch, FontWait};
 
 /// A face [`FontDb::resolve`] found and how it matched.
 type Resolved = Option<(Arc<FontFace>, FontMatch)>;
@@ -58,7 +58,21 @@ thread_local! {
 /// The number of the next loan.
 static NEXT_LOAN: AtomicU64 = AtomicU64::new(1);
 
+/// Run `f` on a thread with a deep stack ([`vectorcraft_doc::depth::with_deep_stack`]), with the
+/// composite fonts the guards of this thread lend lent there too: a file read under a guard is
+/// measured in the same fonts on that thread. This thread's [`FontWait`] is in effect there.
+pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
+    let loans = LENT.try_with(|l| l.borrow().clone()).unwrap_or_default();
+    let wait = FontWait::current();
+    vectorcraft_doc::depth::with_deep_stack(|| {
+        let _wait = wait.clone().enter();
+        let _lent: Vec<LentCompositeFonts> = loans.iter().map(LentCompositeFonts::again).collect();
+        f()
+    })
+}
+
 /// The composite fonts one guard lends, on the thread that made it.
+#[derive(Clone)]
 struct Loan {
     /// The lending database's [`FontDb::id`].
     db: u64,
@@ -152,8 +166,25 @@ impl FontDb {
         map.get(&name.to_lowercase()).cloned()
     }
 
+    /// The names of the composite fonts [`FontDb::composite_font`] finds on this thread, sorted:
+    /// those the latest guard of this thread lends, else those the database holds.
+    pub(super) fn composite_names_in_use(&self) -> Vec<String> {
+        if !self.lends() {
+            return self.composite_font_names();
+        }
+        let mut v: Vec<String> = LENT
+            .try_with(|l| {
+                let loans = l.borrow();
+                let latest = loans.iter().rev().find(|loan| loan.db == self.id);
+                latest.into_iter().flat_map(|loan| loan.fonts.values()).map(|f| f.name.clone()).collect()
+            })
+            .unwrap_or_default();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
+    }
+
     /// Whether a guard of this thread lends composite fonts of this database.
-    fn lends(&self) -> bool {
+    pub(super) fn lends(&self) -> bool {
         LENT.try_with(|l| l.borrow().iter().any(|loan| loan.db == self.id)).unwrap_or(false)
     }
 
@@ -246,19 +277,22 @@ impl FontDb {
 
     /// The fonts (family, style) composite font `name` sets `text` in: those of the parts its
     /// grapheme clusters fall in (each by its first character, as layout splits them), each once,
-    /// in the order first used; the Kanji part's for text without characters. `None` when `name` is
-    /// no composite font.
+    /// in the order first used; the Kanji part's for empty text. Control characters, such as line
+    /// breaks, draw no glyph and don't count, so text of them alone has none. The list markers and tab
+    /// leaders drawn at them are in [`FontDb::composite_control_fonts`]. `None` when `name` is no
+    /// composite font.
     pub fn composite_fonts_for(&self, name: &str, text: &str) -> Option<Vec<(String, String)>> {
         let f = self.composite_font(name)?;
         let lookup = self.custom_lookup(&f);
         let mut classes: Vec<CompositeClass> = Vec::new();
-        for g in text.graphemes(true) {
+        let mut seen = std::collections::HashSet::new();
+        for g in text.graphemes(true).filter(|g| !g.chars().all(char::is_control)) {
             let c = g.chars().next().map_or(KANJI, |c| lookup.of(c));
-            if !classes.contains(&c) {
+            if seen.insert(c) {
                 classes.push(c);
             }
         }
-        if classes.is_empty() {
+        if text.is_empty() {
             classes.push(KANJI);
         }
         let mut fonts: Vec<(String, String)> = Vec::with_capacity(classes.len());
@@ -269,6 +303,13 @@ impl FontDb {
             }
         }
         Some(fonts)
+    }
+
+    /// The font (family, style) of the part that composite font `name` sets character `c` in, control
+    /// characters included. `None` when `name` is no composite font.
+    pub(crate) fn composite_part_of(&self, name: &str, c: char) -> Option<(String, String)> {
+        let f = self.composite_font(name)?;
+        Some(self.part_font(&f, self.composite_class(&f, c)))
     }
 
     /// How composite font `name` draws the runs of text `texts` (each split into grapheme clusters
@@ -318,6 +359,7 @@ impl FontDb {
         if graphemes.is_empty() {
             graphemes.push("");
         }
+        let as_typed = CharStyle::default();
         for g in graphemes {
             let class = g.chars().next().map_or(KANJI, |c| lookup.of(c));
             let found = face_of(class);
@@ -325,10 +367,10 @@ impl FontDb {
             if worst.as_ref().is_none_or(|(w, _)| rank(m) > rank(*w)) {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
-            let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+            let face = found.as_ref().map(|(face, _)| &**face);
             match style {
-                Some(st) => lacking.extend(crate::cased_chars(g, st).filter(missing)),
-                None => lacking.extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control()).filter(missing)),
+                Some(st) => lacking.extend(crate::undrawn_chars(face, g, st)),
+                None => lacking.extend(crate::undrawn_chars(face, g, &as_typed).into_iter().filter(|c| !c.is_whitespace())),
             }
         }
         lacking.sort_unstable();
@@ -381,9 +423,10 @@ impl FontDb {
     /// guard of this thread lends fonts of this database (and the database holds some), else
     /// nothing.
     fn lend(&self, fonts: &[CompositeFont], always: bool) -> LentCompositeFonts<'_> {
-        // A font a document can't use (its name an installed family's, or a value out of range)
-        // is not lent: an app leaves it out when it opens the document.
-        let usable: Vec<&CompositeFont> = fonts.iter().filter(|f| f.check().is_ok() && !self.has_installed_family(&f.name)).collect();
+        // A font a document can't use (a value out of range) is not lent: an app leaves it out when
+        // it opens the document. One named like an installed family is lent, and type naming it is
+        // set in the document's font.
+        let usable: Vec<&CompositeFont> = fonts.iter().filter(|f| f.check().is_ok()).collect();
         if usable.is_empty() && !always && (self.lends() || self.composites.read().unwrap_or_else(|e| e.into_inner()).is_empty()) {
             return LentCompositeFonts { number: None, thread: PhantomData };
         }
@@ -514,6 +557,15 @@ pub struct LentCompositeFonts<'a> {
     /// The loan's number, when it lends any font.
     number: Option<u64>,
     thread: PhantomData<(&'a FontDb, *const ())>,
+}
+
+impl LentCompositeFonts<'_> {
+    /// Lend what `loan` lends, on this thread.
+    fn again(loan: &Loan) -> Self {
+        let number = NEXT_LOAN.fetch_add(1, Ordering::Relaxed);
+        let pushed = LENT.try_with(|l| l.borrow_mut().push(Loan { number, ..loan.clone() })).is_ok();
+        Self { number: pushed.then_some(number), thread: PhantomData }
+    }
 }
 
 impl Drop for LentCompositeFonts<'_> {

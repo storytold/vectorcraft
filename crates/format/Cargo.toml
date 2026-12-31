@@ -17,14 +17,28 @@ serde ={ workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 flate2 = { workspace = true }
+memchr = { workspace = true }
 
 # A plain fsync where a volume refuses the full flush (`sync_file`, atomic.rs), and the replaced
-# file's access ACL on Linux (`keep_permissions`). Already in Cargo.lock (tempfile), so this adds
-# no new crate.
+# file's access ACL on Linux (`keep_permissions`), and the rename that replaces nothing on Linux and
+# macOS (`rename_no_replace_at`). Already in Cargo.lock (tempfile), so this adds no new crate.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 
+# A safe call of `MoveFileExW` that replaces nothing (`rename_no_replace`, atomic.rs). Already in
+# Cargo.lock.
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+
+[features]
+test-access = []
+
 [dev-dependencies]
-vectorcraft-testkit = { workspace = true }
+vectorcraft-doc = { workspace = true, features = ["image-room"] }
+# So that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-format = { path = ".", features = ["test-access"] }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
+tempfile = "3"
 proptest = { workspace = true }
 craft-geom = { workspace = true }

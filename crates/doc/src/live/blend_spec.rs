@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Deserialize, NodeId, PathData, Serialize};
 use crate::Node;
@@ -17,7 +18,10 @@ pub enum BlendSpacing {
     SmoothColor,
     /// Specified number of steps between each pair of key objects (1–1000).
     Steps(u32),
-    /// Specified distance (pt) between the steps.
+    /// Specified distance in points between steps, with values below 0.01 pt counted as 0.01 pt.
+    /// Measures along an edited or replaced spine where it has length between the keys.
+    /// Otherwise, measures between corresponding edges, or between centers if either key has no
+    /// bounds, is a symbol instance, or contains one.
     Distance(f64),
 }
 
@@ -107,6 +111,12 @@ pub struct BlendSpec {
     /// evenly along the spine by arc length (Replace Spine).
     #[serde(default, rename = "keyAnchors", skip_serializing_if = "Vec::is_empty")]
     pub key_anchors: Vec<u32>,
+    /// The steps between two keys pinned to the spine's anchors (`key_anchors`) go evenly by the
+    /// curve parameter of the spine's segments, so they sit closer together where a curve's
+    /// handles are short. Off: evenly by arc length. The `.ai` reader sets it for a blend whose
+    /// file draws its steps so.
+    #[serde(default, rename = "evenAlongCurves", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub even_along_curves: bool,
     /// Per key object, the anchor the blend starts from (Blend tool clicks on anchor points),
     /// counted through the key's paths and their subpaths in order
     /// ([`crate::blend::start_paths`]); `None`: chosen so closed shapes don't twist.
@@ -117,6 +127,18 @@ pub struct BlendSpec {
     /// key centers. Replace Spine gives it one.
     #[serde(default, rename = "noSpine", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
     pub no_spine: bool,
+    /// Fill to Stroke as Rings: between a closed key with only a fill and a closed key with only a
+    /// stroke, each step draws no fill and an inside stroke whose weight goes from filling the
+    /// step to the part of the stroke key's stroke inside its path
+    /// ([`crate::blend::Lerp::with_rings`]). Off: the steps keep the fill and grow or hide the
+    /// stroke.
+    #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub rings: bool,
+    /// Blend Stroke Edges: between two closed keys whose strokes have different alignments, the
+    /// inner and the outer edge of each step's stroke go evenly from one key's to the other's
+    /// ([`crate::blend::Lerp::with_stroke_edges`]). Off: the alignment switches halfway.
+    #[serde(default, rename = "strokeEdges", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub stroke_edges: bool,
     /// Per pair of neighboring keys, how their closed contours were matched when the blend was
     /// made ([`crate::blend::blend_matches`]). A match is used while the pair keeps its contour
     /// layout and member order, and the match keeps its drawn winding, normalization, and fold.
@@ -129,9 +151,38 @@ pub struct BlendSpec {
     /// Composite keys for measuring Smooth Color after separation changes strokes and fills.
     #[serde(skip)]
     pub plate_source_keys: Vec<Arc<Node>>,
+    /// Which numbering of its points the spine has ([`Self::renumber_spine`]).
+    #[serde(skip)]
+    pub spine_numbering: SpineNumbering,
+}
+
+/// Which numbering of its points a blend's spine has. An edit that gives numbers to other points, some
+/// or all of them, gives the spine a new one, and Undo brings back the one before. Editing state, not document
+/// content: two blends are equal whatever numbering they have ([`Self::is`] compares them).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpineNumbering(u64);
+
+impl SpineNumbering {
+    /// Whether the two are the same numbering.
+    pub fn is(self, other: Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq for SpineNumbering {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl BlendSpec {
+    /// Note that an edit gave the numbers of the spine's points to other points, so that a tool which
+    /// holds points by number can tell ([`Self::spine_numbering`]).
+    pub fn renumber_spine(&mut self) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        self.spine_numbering = SpineNumbering(LAST.fetch_add(1, Ordering::Relaxed) + 1);
+    }
+
     /// Retarget stored matches after a copy assigns fresh IDs to the keys and their descendants.
     /// For ambiguous old key IDs, use a complete match list by position when the key counts
     /// agree; otherwise discard the matches. A pair with a member ID that several descendants
@@ -295,12 +346,13 @@ pub struct BlendMatch {
     /// Whether the second contour was reversed to match the first contour's winding.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reversed: bool,
-    /// The sign of each closed contour's drawn area before winding normalization. Zero is used
-    /// for an open contour or zero area. Older files omit this field and keep their stored start
+    /// The sign of each contour's drawn area before winding normalization, an open one's once a
+    /// straight segment closes it. Zero is used for a folded contour or zero area. Older files omit this field and keep their stored start
     /// when the other match checks agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winding: Option<[i8; 2]>,
-    /// Which contour was folded and from which end.
+    /// Which open contour was folded, run along itself and back, and from which end. None when both
+    /// are closed or a straight segment closed the open one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold: Option<BlendFold>,
     /// For the contour with fewer anchors, how many parts each of its segments was split into to
@@ -327,6 +379,12 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
+    /// Whether the steps turn with the spine they sit on, which without a stored spine is the lines
+    /// between the centers of the keys.
+    pub(crate) fn turns_steps(&self) -> bool {
+        self.orientation == BlendOrientation::AlignToPath
+    }
+
     /// The start anchor of key `i` (see [`Self::starts`]).
     pub fn start(&self, i: usize) -> Option<usize> {
         self.starts.get(i).copied().flatten().map(|a| a as usize)
@@ -384,6 +442,12 @@ pub struct BlendDefaults {
     /// Create Spine (`object.blend.createSpine`).
     #[serde(default, rename = "createSpine", skip_serializing_if = "is_auto", deserialize_with = "spine_mode")]
     pub create_spine: BlendSpineMode,
+    /// Fill to Stroke as Rings ([`BlendSpec::rings`]) for new blends.
+    #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub rings: bool,
+    /// Blend Stroke Edges ([`BlendSpec::stroke_edges`]) for new blends.
+    #[serde(default, rename = "strokeEdges", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub stroke_edges: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -402,18 +466,25 @@ fn is_auto(v: &BlendSpineMode) -> bool {
     *v == BlendSpineMode::Auto
 }
 
-/// Reading a native file never fails over a `noSpine` that is not a boolean: the blend keeps its
-/// spine.
+/// Reading a native file never fails over a switch that is not a boolean, such as `noSpine`: it
+/// is read as off.
 fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
 }
 
 /// Reading a native file keeps each valid pair of matches. Invalid pairs are skipped, and a
-/// value that is not a list gives no matches. Missing matches are worked out when drawn.
+/// value that is not a list gives no matches; [`crate::lost::counting`] counts a blend that loses
+/// some. Missing matches are worked out when drawn.
 fn lenient_matches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BlendPairMatches>, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    let serde_json::Value::Array(pairs) = value else { return Ok(vec![]) };
-    Ok(pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect())
+    let (saved, kept): (usize, Vec<BlendPairMatches>) = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => return Ok(vec![]),
+        serde_json::Value::Array(pairs) => (pairs.len(), pairs.into_iter().filter_map(|pair| serde_json::from_value(pair).ok()).collect()),
+        _ => (1, vec![]),
+    };
+    if kept.len() < saved {
+        crate::lost::count(|lost| lost.blends += 1);
+    }
+    Ok(kept)
 }
 
 /// Reading the preferences never fails over an unknown Create Spine value: it becomes Auto.

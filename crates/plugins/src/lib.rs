@@ -3,15 +3,16 @@
 //! A plug-in is a WebAssembly module that implements the VectorCraft plug-in ABI (v1, documented
 //! in `docs/plugins.md`). It runs in [`wasmi`], a pure-Rust interpreter, with:
 //!
-//! - **no host imports but those of API level 2** ([`host`]: progress, Cancel and log lines with
-//!   the `progress` permission, and settings and a cache of its own with the `settings` and `cache`
-//!   permissions, [`storage`], and the commands its `commandAllowlist` names with the `commands`
-//!   permission): no WASI, file system, network, clock or randomness. A module that
+//! - **no host imports but those of [`host`]**: progress, Cancel and log lines with
+//!   the `progress` permission, settings and a cache of its own with the `settings` and `cache`
+//!   permissions ([`storage`]), the commands its `commandAllowlist` names with the `commands`
+//!   permission, and the files a person picked for the run with the `files.read` permission
+//!   ([`picked`]): no WASI, file system, network, clock or randomness. A module that
 //!   imports anything else is rejected;
 //! - an **instruction budget** (fuel) per call, metered in slices. Fuel stops infinite loops
 //!   even without a clock. When a clock is available the host also checks a deadline between
-//!   slices. A filter may request a larger budget ([`Budget::Heavy`]), which the user can
-//!   approve before installing it;
+//!   slices. A filter or an exporter may request a larger budget ([`Budget::Heavy`]),
+//!   which the user can approve before installing it;
 //! - a **linear-memory cap**, a **recursion-depth cap** and wasmi's strict module limits;
 //! - a **fresh instance per run**, so no state leaks between calls; what a plug-in keeps is only
 //!   what it writes to its settings and cache.
@@ -30,8 +31,9 @@
 //! its own into a new document, and at `api` 4 may also return type, embedded images, layers and
 //! artboards ([`OutputKind`]); a **generator** ([`generate`]) draws art from its parameters alone,
 //! which the document keeps with them so the art can be drawn again; a **panel** ([`panel`]) has a
-//! panel of its own, whose events it answers with new contents and host commands to run. The
-//! process-wide [`registry`] holds the installed
+//! panel of its own, whose events it answers with new contents and host commands to run; a **tool**
+//! ([`tool`]) is a tool in the toolbar, which answers the presses and drags made with it on the
+//! canvas with guides and with new or changed paths. The process-wide [`registry`] holds the installed
 //! plug-ins; in [`safe_mode`] none of them loads or runs. A plug-in's parameters ([`manifest`]) come with what the host's dialogs need to show
 //! them well: labels, units, groups, help and conditions ([`dialog`]). What a plug-in may do is
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
@@ -54,6 +56,7 @@ pub mod effect;
 pub mod events;
 pub mod export;
 pub mod generate;
+pub mod gradients;
 pub mod host;
 pub mod import;
 pub mod js;
@@ -64,12 +67,15 @@ pub mod overlay;
 pub mod painted;
 pub mod panel;
 pub mod permissions;
+pub mod picked;
 pub mod registry;
 mod runtime;
 pub mod safe_mode;
 #[cfg(any(test, feature = "test-steady"))]
 pub mod steady;
 pub mod storage;
+pub mod tool;
+pub mod tool_icon;
 pub mod translations;
 pub mod wat;
 pub mod worker;

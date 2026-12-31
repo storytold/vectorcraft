@@ -1,0 +1,1 @@
+SVG export measures the region of a live SVG filter given in percentages of the object's box with the shadows, glows, blurs and other raster effects of the object's fills, strokes and members, as the canvas does. They were left out of the box, so a region of 100% cut them off in the file.

@@ -27,6 +27,32 @@ pub(crate) fn polygon_length(p: &BezPath) -> f64 {
     if len.is_nan() { f64::INFINITY } else { len }
 }
 
+/// Can the subpaths of `bp`, each closed, go around a point more than once: are there several, or can
+/// the only one overlap itself? False only when no point is covered twice, so that the non-zero and
+/// the even-odd rule fill the same area.
+pub fn may_overlap(bp: &BezPath) -> bool {
+    bp.elements().iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).count() > 1 || turns_twice(bp)
+}
+
+/// Can the one subpath of `bp`, closed, go around a point twice? Its line then turns by two full
+/// turns or more in all, and the polygon of its control points turns at least as much as its line.
+fn turns_twice(bp: &BezPath) -> bool {
+    let mut points: Vec<kurbo::Point> = vec![];
+    for el in bp.elements() {
+        match *el {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+            kurbo::PathEl::QuadTo(a, p) => points.extend([a, p]),
+            kurbo::PathEl::CurveTo(a, b, p) => points.extend([a, b, p]),
+            kurbo::PathEl::ClosePath => {}
+        }
+    }
+    points.dedup();
+    let next = points.iter().cycle().skip(1);
+    let edges: Vec<kurbo::Vec2> = points.iter().zip(next).map(|(a, b)| *b - *a).filter(|e| *e != kurbo::Vec2::ZERO).collect();
+    let turns = edges.iter().zip(edges.iter().cycle().skip(1)).map(|(a, b)| a.cross(*b).atan2(a.dot(*b)).abs());
+    turns.sum::<f64>() >= 2.0 * std::f64::consts::TAU - 1e-6
+}
+
 /// The pixel size of `region` rendered at `scale` pixels per point (at least 1×1).
 pub fn region_pixels(region: Rect, scale: f64) -> (u32, u32) {
     ((region.width() * scale).round().max(1.0) as u32, (region.height() * scale).round().max(1.0) as u32)

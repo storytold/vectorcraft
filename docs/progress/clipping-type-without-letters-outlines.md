@@ -1,0 +1,1 @@
+Create Outlines and Flatten Transparency add no empty group for the fills and strokes of a clipping path of type without letters. A painted type frame still becomes art, and the clipped art stays hidden. In a clipping group of several type frames, a frame without letters no longer prevents outlining the others alone.

@@ -34,6 +34,33 @@ fn inline_glyph(l: &TextLayout) -> &PositionedGlyph {
     l.glyphs.iter().find(|g| g.run == 1).expect("inline glyph")
 }
 
+/// Text typed after an inline graphic, or over it, has the leading of the text around it.
+#[test]
+fn typed_text_does_not_take_a_graphics_leading() {
+    let led = |t: &mut TextObject, leading: [Option<f64>; 3]| {
+        assert_eq!(t.runs.len(), 3);
+        for (r, l) in t.runs.iter_mut().zip(leading) {
+            r.style.leading = l;
+        }
+    };
+    let typed = |t: &TextObject, start: usize, end: usize| edit::insertion_style(&t.runs, start, end);
+    let after = 1 + INLINE_CHAR.len_utf8();
+    let mut t = text("A", art(1.0), "B", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    assert_eq!(typed(&t, after, after).leading, Some(24.0));
+    assert_eq!(typed(&t, 1, after).leading, Some(24.0), "over the graphic");
+    assert_eq!(typed(&t, after, after + 1).leading, Some(30.0), "over the text after it");
+    // Nothing before the graphic: the text after it.
+    let mut t = text("", art(1.0), "B", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    assert_eq!(typed(&t, after - 1, after - 1).leading, Some(30.0));
+    // The graphic alone: Auto.
+    let mut t = text("", art(1.0), "", 20.0);
+    led(&mut t, [Some(24.0), Some(400.0), Some(30.0)]);
+    let style = typed(&t, after - 1, after - 1);
+    assert_eq!((style.leading, style.size), (None, 20.0));
+}
+
 #[test]
 fn inline_art_advances_by_its_scaled_width_and_centres_on_the_cap_height() {
     let t = text("A", art(1.0), "B", 20.0);
@@ -151,6 +178,19 @@ fn inline_art_on_a_path_and_in_vertical_type_moves_with_the_text() {
     let l = layout(db(), &v);
     assert_eq!(l.inlines.len(), 1);
     assert!(l.bounds.contains(l.inlines[0].bounds.center()));
+}
+
+#[test]
+fn vertical_inline_art_turns_with_the_column_and_advances_by_its_width() {
+    let mut t = text("ab", art(1.0), "cd", 20.0);
+    let horizontal = layout(db(), &t).inlines[0].bounds;
+    t.vertical = true;
+    let l = layout(db(), &t);
+    let vertical = l.inlines[0].bounds;
+    let g = inline_glyph(&l);
+    assert!((vertical.width() - horizontal.height()).abs() < 1e-6);
+    assert!((vertical.height() - horizontal.width()).abs() < 1e-6);
+    assert!(!g.upright && (g.advance - horizontal.width()).abs() < 1e-6);
 }
 
 #[test]
@@ -362,12 +402,126 @@ fn a_pushed_in_line_leaves_the_gap_after_inline_art() {
     t.para.kinsoku_type = vectorcraft_doc::KinsokuShoriType::PushInFirst;
     t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 300.0, 200.0).to_path(0.1)) };
     let l = layout(FontDb::global(), &t);
-    if (l.glyphs[0].advance - 20.0).abs() > 2.0 {
-        return; // no font with full-width Japanese here
+    if super::vertical::no_full_width_japanese_fonts(l.glyphs[0].advance) {
+        return;
     }
     assert!(l.glyphs[1].advance < 20.0 - 0.5, "the other gaps close up: {}", l.glyphs[1].advance);
     let art = inline_glyph(&l);
     assert!((art.advance - 20.0).abs() < 1e-6, "the art keeps its advance: {}", art.advance);
+}
+
+/// A line measured by its cap height has room for all of a graphic in it, a tall one or one raised by
+/// its Baseline Shift: the graphic's corners are inside a round frame.
+#[test]
+fn a_tall_or_raised_graphic_stays_inside_a_round_frame() {
+    let circle = kurbo::Circle::new((200.0, 200.0), 200.0);
+    for (scale, raised) in [(3.0, 0.0), (1.0, 12.0)] {
+        let mut t = text("", art(scale), "B", 20.0);
+        t.runs[1].style.baseline_shift = raised;
+        t.set_new_frame(PathData::from_bezpath(&circle.to_path(0.01)));
+        let l = layout(db(), &t);
+        let [graphic] = l.inlines.as_slice() else { panic!("{} graphics", l.inlines.len()) };
+        let b = graphic.bounds;
+        for (x, y) in [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)] {
+            assert!((Point::new(x, y) - circle.center).hypot() <= circle.radius + 0.5, "scale {scale}, raised {raised}: {b:?}");
+        }
+    }
+}
+
+/// The corners of the one graphic of `t`, set in a circle of radius 200, that are outside the circle.
+fn corners_outside_the_circle(t: &mut TextObject, from_file: bool) -> Vec<Point> {
+    let circle = kurbo::Circle::new((200.0, 200.0), 200.0);
+    t.set_new_frame(PathData::from_bezpath(&circle.to_path(0.01)));
+    if from_file {
+        t.cap_height_lines = false;
+        t.keep_source_lines(vec![t.plain_text().len()], vec![]);
+        assert!(t.source_lines_in_use().is_some());
+    }
+    let l = layout(db(), t);
+    assert_eq!((l.lines.len(), l.inlines.len()), (1, 1));
+    let b = l.inlines[0].bounds;
+    let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x0, b.y1), (b.x1, b.y1)];
+    corners.map(Point::from).into_iter().filter(|&p| (p - circle.center).hypot() > circle.radius + 0.5).collect()
+}
+
+/// A line kept from a file is measured by its cap height in type without that setting too, and has
+/// room for all of a tall graphic.
+#[test]
+fn a_tall_graphic_on_a_line_kept_from_a_file_stays_inside_a_round_frame() {
+    let mut t = text("", art(3.0), "B", 20.0);
+    assert_eq!(corners_outside_the_circle(&mut t, true), []);
+}
+
+/// A graphic that Character Alignment raises beside a larger character has room where it is drawn.
+#[test]
+fn a_graphic_aligned_with_a_larger_character_stays_inside_a_round_frame() {
+    use vectorcraft_doc::{CharAlign, Composer};
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        for align in [CharAlign::RomanBaseline, CharAlign::EmBoxTop, CharAlign::IcfTop, CharAlign::EmBoxBottom] {
+            for from_file in [false, true] {
+                let mut t = text("", art(1.0), "B", 20.0);
+                t.runs[1].style.char_align = align;
+                t.runs[2].style.size = 60.0;
+                t.para.composer = composer;
+                assert_eq!(corners_outside_the_circle(&mut t, from_file), [], "{composer:?}, {align:?}, from a file: {from_file}");
+            }
+        }
+    }
+}
+
+/// Under a flat top edge, a line whose first baseline is fixed moves down until a graphic raised by
+/// its Baseline Shift is inside the frame.
+#[test]
+fn a_raised_graphic_stays_inside_a_flat_topped_frame() {
+    let mut frame = kurbo::BezPath::new();
+    frame.move_to((0.0, 0.0));
+    frame.line_to((300.0, 0.0));
+    frame.line_to((250.0, 150.0));
+    frame.line_to((50.0, 150.0));
+    frame.close_path();
+    let bounds = frame.bounding_box();
+    let mut t = text("", art(1.0), "B", 20.0);
+    t.runs[1].style.baseline_shift = 18.0;
+    t.set_new_frame(PathData::from_bezpath(&frame));
+    t.area.first_baseline = FirstBaseline::Fixed;
+    t.area.first_baseline_min = 12.0;
+    let l = layout(db(), &t);
+    let [graphic] = l.inlines.as_slice() else { panic!("{} graphics", l.inlines.len()) };
+    let b = graphic.bounds;
+    assert!(b.y0 >= bounds.y0 - 0.01 && b.y1 <= bounds.y1 + 0.01, "{b:?} outside {bounds:?}");
+}
+
+/// An underlined inline graphic has the bar that the letters beside it have, whatever the size of its
+/// art.
+#[test]
+fn an_inline_graphic_is_underlined_as_the_letters_beside_it_are() {
+    for scale in [1.0, 3.0] {
+        let mut t = text("A", art(scale), "B", 20.0);
+        t.runs.iter_mut().for_each(|r| r.style.underline = true);
+        let l = layout(db(), &t);
+        let bars: Vec<(usize, Rect)> = decorations(&l, db(), &t).iter().map(|(run, bar)| (*run, bar.bounding_box())).collect();
+        assert_eq!(bars.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [0, 1, 2]);
+        let (letter, graphic) = (bars[0].1, bars[1].1);
+        assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "scale {scale}: {graphic:?}, {letter:?}");
+        assert!((graphic.width() - inline_glyph(&l).advance).abs() < 1e-6, "scale {scale}: {graphic:?}");
+    }
+}
+
+/// An underlined inline graphic in a warichu block has the bar that the letters of the block have, at
+/// each Warichu Settings Scale.
+#[test]
+fn a_warichu_inline_graphic_is_underlined_at_the_size_it_is_set_at() {
+    for percent in [30.0, 50.0, 100.0] {
+        let mut t = text("a", art(1.0), "b", 40.0);
+        for r in &mut t.runs {
+            (r.style.underline, r.style.warichu, r.style.warichu_lines, r.style.warichu_scale) = (true, true, 1, percent);
+        }
+        let l = layout(db(), &t);
+        let bars: Vec<(usize, Rect)> = decorations(&l, db(), &t).iter().map(|(run, bar)| (*run, bar.bounding_box())).collect();
+        assert_eq!(bars.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [0, 1, 2], "{percent}%");
+        let (letter, graphic) = (bars[0].1, bars[1].1);
+        assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "{percent}%: {graphic:?}, {letter:?}");
+    }
 }
 
 #[test]

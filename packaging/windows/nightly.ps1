@@ -1,4 +1,6 @@
-<# First nightly target only: Windows x86_64 GUI ZIP. No MSI, CLI, portable marker or association registration. #>
+<# First nightly target only: Windows x86_64 GUI ZIP. No MSI, CLI, portable marker or association registration.
+   -BuildStage builds or packages a part of it (build-stage.ps1); every stage needs -BuildOnly, and only
+   all, package and link-package write the ZIP. #>
 param(
   [string] $Arch = 'x64',
   [string] $Version,
@@ -7,9 +9,12 @@ param(
   [string] $Dist,
   [switch] $SkipBuild,
   [switch] $BuildOnly,
+  [ValidateSet('all', 'libraries', 'link', 'package', 'link-package')] [string] $BuildStage = 'all',
   [switch] $FunctionsOnly
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'build-stage.ps1')
+. (Join-Path $PSScriptRoot 'font-licenses.ps1')
 
 function Get-NightlyArchiveSpec([string] $Version, [string] $Arch) {
   if ($Arch -ne 'x64') { throw 'nightly-v1 supports only Windows x86_64' }
@@ -59,11 +64,12 @@ function Copy-NightlyNotices([string] $RepositoryRoot, [string] $FontRepository,
   if ($FontRepository) {
     $fonts = Join-Path $FontRepository 'fonts'
     if (-not (Test-Path -LiteralPath $fonts -PathType Container)) { throw 'CRAFT_FONTS_DIR has no fonts directory for the bundled notices' }
-    foreach ($family in Get-ChildItem -LiteralPath $fonts -Directory) {
-      $license = Join-Path $family.FullName 'OFL.txt'
-      if (Test-Path -LiteralPath $license) { Copy-Item -LiteralPath $license -Destination (Join-Path $Destination "OFL-$($family.Name).txt") }
-    }
+    Copy-CraftFontLicenses $fonts $Destination
   }
+  # The archive is flat, and the launcher installs it only with the notice names it knows.
+  Add-NoticeLicenses $RepositoryRoot (Join-Path $Destination 'NOTICE')
+  # craft-fonts can have a family of the same name.
+  Copy-BundledFontLicenses $RepositoryRoot (Join-Path $Destination 'OFL-bundled-')
 }
 
 if ($FunctionsOnly) { return }
@@ -87,8 +93,13 @@ try {
   # The nightly GUI compiles its fonts in and has no font folder.
   $env:VECTORCRAFT_EMBED_FONTS = '1'
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
-  cargo build --profile nightly --locked -p vectorcraft --target $Target --target-dir $TargetDir
-  if ($LASTEXITCODE -ne 0) { throw "nightly cargo build failed: $LASTEXITCODE" }
+  $CargoArguments = '--profile', 'nightly', '--locked', '-p', 'vectorcraft', '--target', $Target, '--target-dir', $TargetDir
+  if ($BuildStage -eq 'all') {
+    cargo build @CargoArguments
+    if ($LASTEXITCODE -ne 0) { throw "nightly cargo build failed: $LASTEXITCODE" }
+  } else {
+    Invoke-StageBuild $BuildStage 'nightly' $Root $TargetDir $Version (Join-Path $TargetDir "$Target\nightly\vectorcraft.exe") $CargoArguments
+  }
 } finally {
   $env:VECTORCRAFT_BUILD_CHANNEL = $oldChannel
   $env:VECTORCRAFT_OVERRIDE_VERSION = $oldVersionOverride
@@ -97,14 +108,17 @@ try {
 $Source = Get-NightlySourceState $Root
 try { Assert-NightlySource $Version $env:VECTORCRAFT_BUILD_SHA $env:VECTORCRAFT_BUILD_DATE $Source.Head $Source.Status }
 catch { throw "source changed during the build: $_" }
+if ($BuildStage -eq 'libraries') { return }
 $Exe = Join-Path $TargetDir "$Target\nightly\vectorcraft.exe"
 $pe = [System.IO.File]::ReadAllBytes($Exe)
 if ($pe.Length -lt 64) { throw 'truncated nightly PE executable' }
 $offset = [BitConverter]::ToInt32($pe, 0x3C)
-if ($offset -lt 0 -or $offset -gt $pe.Length - 0x5E) { throw 'invalid nightly PE header offset' }
+if ($offset -lt 0 -or $offset -gt $pe.Length - 0x68) { throw 'invalid nightly PE header offset' }
 if ([BitConverter]::ToUInt16($pe, $offset + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($pe, $offset + 0x5C) -ne 2) {
   throw 'nightly executable must be x86_64 Windows GUI'
 }
+# apps/vectorcraft/windows_stack.rs sets it.
+if ([BitConverter]::ToUInt64($pe, $offset + 0x60) -ne 8MB) { throw 'nightly executable must reserve 8 MiB of stack' }
 $VersionInfo = (Get-Item -LiteralPath $Exe).VersionInfo
 $ProductName = $VersionInfo.ProductName
 if ($VersionInfo.ProductVersion -cne $Version) { throw 'nightly PE ProductVersion differs from the feed identity' }
@@ -113,6 +127,7 @@ if ($ProductName -ne 'VectorCraft Nightly') { throw 'nightly executable is missi
 $VersionOutput = (& $Exe --version | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'nightly --version query failed' }
 Assert-NightlyFlavor $ProductName $VersionOutput $Version
+if ($BuildStage -eq 'link') { return }
 $Stage = Join-Path $TargetDir 'windows-package\nightly-v1-x86_64'
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null

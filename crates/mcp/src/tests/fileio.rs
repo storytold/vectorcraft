@@ -53,12 +53,232 @@ fn headless_opens_pdf_ai_and_templates() {
 }
 
 #[test]
+fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
+    let dir = TempFolder::new("fileio-reopen");
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path})));
+    // An edit that is not saved, then another document in front.
+    h.call("engine.execute", json!({"command": "shape.ellipse", "params": {"x": 50, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let edited = h.call("document.json", json!({})).unwrap();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    // The same file, also spelled another way.
+    let other = format!("{}/./a.vectorcraft", dir.file("").to_string_lossy().trim_end_matches('/'));
+    for given in [&path, &other] {
+        let r = text(&call_tool(&mut h, "open_file", &json!({"path": given})));
+        assert_eq!(r["activated"], true, "{r}");
+        assert_eq!(h.session.documents().len(), 2, "no second copy of the file: {r}");
+        assert_eq!(h.call("document.json", json!({})).unwrap(), edited, "the open document, edits and all, is in front");
+        h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
+    }
+    // `file.open` does the same; `document.open` reads the file, without the edit, as a new document.
+    let r = text(&call_tool(&mut h, "run_command", &json!({"command": "file.open", "params": {"path": path}})));
+    assert_eq!(r["activated"], true, "{r}");
+    assert_eq!(h.call("document.json", json!({})).unwrap(), edited);
+    assert_eq!(r["fileInfoTitle"], h.call("document.inspect", json!({})).unwrap()["fileInfoTitle"], "{r}");
+    assert!(r.get("restored").is_none(), "no file was read: {r}");
+    text(&call_tool(&mut h, "run_command", &json!({"command": "document.open", "params": {"path": path}})));
+    assert_eq!(h.session.documents().len(), 3);
+    assert_ne!(h.call("document.json", json!({})).unwrap(), edited, "the file as it was saved");
+    // Of the two documents from this file, the one in front stays there.
+    let r = text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+    assert_eq!((r["activated"].as_bool(), h.session.active_index()), (Some(true), Some(2)), "{r}");
+}
+
+/// [`two_boards`] with its art exported as `a.dxf` in `dir`, a file Save does not write back to,
+/// and that file open as the second document → (session, the file's path).
+fn open_dxf(dir: &TempFolder) -> (Headless, String) {
+    let mut h = two_boards();
+    let path = tmp(dir, "a.dxf");
+    text(&call_tool(&mut h, "export", &json!({"path": path, "format": "dxf"})));
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_eq!((h.session.documents().len(), h.session.doc().unwrap().path.as_deref()), (2, None));
+    (h, path)
+}
+
+/// `open_file` with `args` reads the file into a new document in front.
+fn assert_opens_new(h: &mut Headless, args: &Value) {
+    let before = h.session.documents().len();
+    let r = text(&call_tool(h, "open_file", args));
+    assert!(r.get("activated").is_none(), "read into a new document: {r}");
+    assert_eq!((h.session.documents().len(), h.session.active_index()), (before + 1, Some(before)), "{r}");
+}
+
+/// `open_file` with `args` brings the open document `index` to the front → its answer.
+fn assert_brings_forward(h: &mut Headless, args: &Value, index: usize) -> Value {
+    let before = h.session.documents().len();
+    let r = text(&call_tool(h, "open_file", args));
+    assert_eq!(r["activated"], true, "{r}");
+    assert_eq!((h.session.documents().len(), h.session.active_index()), (before, Some(index)), "{r}");
+    r
+}
+
+/// A document converted from a file Save does not write back to comes to the front with its unsaved
+/// edits when the file is opened again, also once the file is gone.
+#[test]
+fn headless_open_of_a_converted_file_brings_its_document_to_the_front() {
+    let dir = TempFolder::new("fileio-reopen-dxf");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "shape.ellipse", "params": {"x": 50, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let edited = h.call("document.json", json!({})).unwrap();
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    let r = assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    assert_eq!(r["format"], "dxf", "the format of the file asked for: {r}");
+    for none in [json!(null), json!({})] {
+        let r = h.open(&json!({"path": path, "params": none})).unwrap();
+        assert_eq!(r["activated"], true, "no parameters are given: {r}");
+    }
+    assert_eq!(h.call("document.json", json!({})).unwrap(), edited, "with its edits");
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+}
+
+/// A converted document counts as its file only until it is saved under a name.
+#[test]
+fn a_converted_document_saved_under_a_name_no_longer_stands_for_its_file() {
+    let dir = TempFolder::new("fileio-reopen-saved");
+    let (mut h, path) = open_dxf(&dir);
+    let named = tmp(&dir, "b.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": named})));
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_brings_forward(&mut h, &json!({"path": named}), 1);
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A converted document can't be reverted to its file, so a file that changed on disk since opens
+/// as a new document.
+#[test]
+fn a_converted_file_that_changed_on_disk_opens_again() {
+    let dir = TempFolder::new("fileio-reopen-changed");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 0}})).unwrap();
+    h.call("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 40, "y": 10, "width": 20, "height": 20}})).unwrap();
+    let longer = tmp(&dir, "longer.dxf");
+    text(&call_tool(&mut h, "export", &json!({"path": longer, "format": "dxf"})));
+    let size = |p: &str| std::fs::metadata(p).unwrap().len();
+    assert!(size(&longer) > size(&path));
+    std::fs::copy(&longer, &path).unwrap();
+    assert_opens_new(&mut h, &json!({"path": path}));
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A file opened with import options can be another document than the file opened without them.
+#[test]
+fn a_converted_file_opened_with_import_options_opens_again() {
+    let dir = TempFolder::new("fileio-reopen-options");
+    let (mut h, path) = open_dxf(&dir);
+    assert_opens_new(&mut h, &json!({"path": path, "params": {"density": 7}}));
+    // The document opened with options isn't the one that comes forward, though it is in front.
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    h.call("engine.execute", json!({"command": "file.close", "params": {"index": 1}})).unwrap();
+    for options in [
+        json!({"path": path, "dxf": {"mergeLayers": true}}),
+        json!({"path": path, "colorMode": "cmyk"}),
+        json!({"path": path, "loadDocumentFonts": true}),
+    ] {
+        text(&call_tool(&mut h, "run_command", &json!({"command": "document.open", "params": options})));
+    }
+    assert_opens_new(&mut h, &json!({"path": path}));
+}
+
+/// A document whose own file is asked for comes before one converted from that file.
+#[test]
+fn a_document_with_the_file_as_its_own_comes_before_a_converted_one() {
+    let dir = TempFolder::new("fileio-reopen-own");
+    let (mut h, path) = open_dxf(&dir);
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 2}})).unwrap();
+    h.session.doc_mut().unwrap().path = Some(path.clone());
+    // The converted document is in front.
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 2);
+}
+
+/// A template opens as a new untitled document each time, by opening it and by New from Template.
+#[test]
+fn a_template_opens_again_each_time() {
+    let dir = TempFolder::new("fileio-reopen-template");
+    let (mut h, path) = open_dxf(&dir);
+    let template = tmp(&dir, "t.vctemplate");
+    h.call("engine.execute", json!({"command": "file.saveAsTemplate", "params": {"path": template}})).unwrap();
+    for _ in 0..2 {
+        assert_opens_new(&mut h, &json!({"path": template}));
+    }
+    h.call("engine.execute", json!({"command": "file.close", "params": {"index": 1}})).unwrap();
+    h.call("engine.execute", json!({"command": "file.newFromTemplate", "params": {"path": path}})).unwrap();
+    assert_opens_new(&mut h, &json!({"path": path}));
+}
+
+/// A session confined to some folders gets no document whose file lies outside them, one that is
+/// already open included, whichever way it asks.
+#[test]
+fn headless_open_of_an_open_file_outside_the_read_folders_is_refused() {
+    let dir = TempFolder::new("fileio-reopen-confined");
+    let granted = dir.file("granted");
+    std::fs::create_dir(&granted).unwrap();
+    let mut h = two_boards();
+    let path = tmp(&dir, "a.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path})));
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    let front = h.call("document.json", json!({})).unwrap();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&granted], &[]).unwrap();
+    let mut h = h.with_automation_roots(roots);
+    let r = call_tool(&mut h, "open_file", &json!({"path": path}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("outside the read root"), "{r:?}");
+    // Called straight on the session, not through `Backend::call`.
+    let e = h.open(&json!({"path": path})).unwrap_err();
+    assert!(e.contains("outside the read root"), "{e}");
+    assert_eq!(h.session.documents().len(), 2);
+    assert_eq!(h.call("document.json", json!({})).unwrap(), front, "the document in front stays there");
+}
+
+/// A file tool given a path that is not a string is an error: `save_file` does not write over the document's own file, and
+/// `screenshot` does not answer without the file it was asked to write.
+#[test]
+fn a_tool_path_that_is_not_a_string_is_refused() {
+    let dir = TempFolder::new("fileio-path-type");
+    let mut h = two_boards();
+    let own = tmp(&dir, "own.vectorcraft");
+    text(&call_tool(&mut h, "save_file", &json!({"path": own})));
+    let before = std::fs::read(&own).unwrap();
+    h.call("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 5, "height": 5}})).unwrap();
+    let wrong = json!([tmp(&dir, "copy.vectorcraft")]);
+    for tool in ["save_file", "screenshot", "export"] {
+        let r = call_tool(&mut h, tool, &json!({"path": wrong, "format": "svg"}));
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("`path` must be a string"), "{tool}: {r:?}");
+    }
+    for (method, params) in [
+        ("app.open", json!({"path": wrong})),
+        ("app.save", json!({"path": wrong})),
+        ("ui.render", json!({"path": wrong})),
+        ("engine.execute", json!({"command": "file.open", "params": {"path": wrong}})),
+    ] {
+        let e = h.call(method, params).unwrap_err();
+        assert!(e.contains("`path` must be a string"), "{method}: {e}");
+    }
+    // The type is checked before Save looks for a document.
+    let save = json!({"command": "file.save", "params": {"path": wrong}});
+    assert!(Headless::new().call("engine.execute", save).unwrap_err().contains("`path` must be a string"));
+    assert_eq!(Headless::new().call("app.save", json!({"path": wrong})).unwrap_err(), "`path` must be a string");
+    assert_eq!(std::fs::read(&own).unwrap(), before, "the document's own file is not written");
+    assert_eq!(h.session.documents().len(), 1);
+}
+
+#[test]
 fn export_tool_lists_engine_formats_and_options() {
     let tools = tool_definitions();
     let export = tools.iter().find(|t| t["name"] == "export").unwrap();
     let props = &export["inputSchema"]["properties"];
+    let mut listed = props["format"]["enum"].as_array().unwrap().clone();
+    if !vectorcraft_engine::dwg::DECODES {
+        // Web builds and FreeBSD on aarch64 don't offer DWG. The list below is the other builds'.
+        assert!(!listed.contains(&json!("dwg")));
+        listed.push(json!("dwg"));
+    }
     assert_eq!(
-        props["format"]["enum"],
+        json!(listed),
         json!([
             "vectorcraft",
             "svg",
@@ -81,6 +301,7 @@ fn export_tool_lists_engine_formats_and_options() {
             "hpgl",
             "tga",
             "psd",
+            "jxl",
             "cmx",
             "pict",
             "dwg"
@@ -106,9 +327,9 @@ fn recording_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
+        let mut out = &stream;
         let mut seen = vec![];
-        for line in BufReader::new(stream).lines() {
+        for line in BufReader::new(&stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {}})).unwrap();
             // The connection's token comes first; the calls after it are recorded.
@@ -182,6 +403,25 @@ fn saved_with(h: &mut Headless, dir: &TempFolder, name: &str, mut args: Value) -
     let r = text(&call_tool(h, "save_file", &args));
     assert_eq!(r["format"], "vectorcraft", "{r}");
     std::fs::read(&path).unwrap()
+}
+
+/// `save_file` without a path saves a document opened from a library graphic to its library, and
+/// still asks for a path for any other document without a file.
+#[test]
+fn save_file_puts_an_edited_library_graphic_back() {
+    let mut h = Headless::new();
+    let mut run = |command: &str, params: Value| h.call("engine.execute", json!({"command": command, "params": params})).unwrap();
+    run("file.new", json!({"width": 100, "height": 100}));
+    run("library.create", json!({"name": "Brand"}));
+    let id = run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    let item = run("library.add", json!({"kind": "graphic", "ids": [id], "name": "Logo"}))["id"].clone();
+    assert!(h.call("app.save", json!({})).unwrap_err().contains("missing `path`"));
+    let mut run = |command: &str, params: Value| h.call("engine.execute", json!({"command": command, "params": params})).unwrap();
+    run("library.editGraphic", json!({"item": item}));
+    run("shape.rectangle", json!({"x": 50, "y": 0, "width": 10, "height": 10}));
+    let r = h.call("app.save", json!({})).unwrap();
+    assert_eq!((&r["kind"], &r["item"]), (&json!("graphic"), &item));
+    assert!(h.session.libraries.get("Brand").unwrap().graphics[0].width > 50.0);
 }
 
 #[test]
@@ -330,12 +570,128 @@ fn save_file_is_the_same_call_in_the_app_and_headless() {
     let path = tmp(&dir, "app.vectorcraft");
     let (addr, app) = recording_app();
     let mut remote = Remote::connect(&addr, "test").unwrap();
-    let args = json!({"path": path, "compress": true, "version": 3, "preview": null, "precision": 2, "options": {"preview": true}});
+    let args =
+        json!({"path": path, "compress": true, "version": 3, "preview": null, "precision": 2, "options": {"preview": true}, "acknowledgeLoss": true});
     assert!(!call_tool(&mut remote, "save_file", &args).is_error);
     drop(remote);
     let seen = app.join().unwrap();
     assert_eq!(seen[0]["method"], "app.save");
-    assert_eq!(seen[0]["params"], json!({"path": path, "compress": true, "version": 3, "precision": 2, "options": {"preview": true}, "wait": true}));
+    let want =
+        json!({"path": path, "compress": true, "version": 3, "precision": 2, "options": {"preview": true}, "acknowledgeLoss": true, "wait": true});
+    assert_eq!(seen[0]["params"], want);
+}
+
+/// `save_file` and `export` take `acknowledgeLoss`, which the refusal to replace a file that opened
+/// with losses asks for. A value they don't take is an error, and nothing is written.
+#[test]
+fn save_file_and_export_replace_a_file_that_opened_with_losses_when_told_to() {
+    let dir = TempFolder::new("fileio-lossy");
+    let shapes = r##"<rect width="9" height="9" fill="lab(1 2 3)"/><rect x="20" width="9" height="9" fill="#f00"/>"##;
+    let lossy = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48">{shapes}</svg>"#);
+    // A selection is exported with the answer in `options`.
+    for (tool, name) in [("save_file", "save.svg"), ("export", "export.svg"), ("export", "selection.svg")] {
+        let selection = name == "selection.svg";
+        let path = tmp(&dir, name);
+        std::fs::write(&path, &lossy).unwrap();
+        let answer = |loss: Value| {
+            if selection {
+                json!({"path": path, "selection": true, "options": {"acknowledgeLoss": loss}})
+            } else {
+                json!({"path": path, "acknowledgeLoss": loss})
+            }
+        };
+        // Through the server, whose schema check refuses an argument the tool doesn't list.
+        let mut s = Server::new(Box::new(Headless::new()));
+        let mut call = |tool: &str, args: Value| {
+            s.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})).unwrap()["result"]
+                .clone()
+        };
+        assert_eq!(call("open_file", json!({"path": path}))["isError"], false);
+        assert_eq!(call("run_command", json!({"command": "select.all"}))["isError"], false);
+        for (loss, says) in [
+            (json!(null), "pass acknowledgeLoss"),
+            (json!(false), "pass acknowledgeLoss"),
+            (json!("true"), "`acknowledgeLoss` must be true"),
+            (json!([1]), "`acknowledgeLoss` must be true"),
+        ] {
+            let r = call(tool, answer(loss.clone()));
+            assert!(r["isError"] == true && r["content"][0]["text"].as_str().unwrap().contains(says), "{name} {loss}: {r}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lossy, "{name}: nothing is written");
+        let r = call(tool, answer(json!(true)));
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), lossy, "{name}: the file is replaced");
+    }
+    // `save_file` also takes the list of the files whose loss is accepted, and refuses any other.
+    let path = tmp(&dir, "list.svg");
+    std::fs::write(&path, &lossy).unwrap();
+    let mut h = Headless::new();
+    text(&call_tool(&mut h, "open_file", &json!({"path": path})));
+    let source = vectorcraft_engine::cmd::fileio::lossy_source(h.session.doc().unwrap(), &json!({})).unwrap();
+    let accepted = source.lost(&path).unwrap().file;
+    let r = call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [tmp(&dir, "other.svg")]}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("pass acknowledgeLoss"), "{r:?}");
+    let r = call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [accepted, "list.svg"]}));
+    assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("absolute file paths"), "{r:?}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lossy, "nothing is written");
+    text(&call_tool(&mut h, "save_file", &json!({"path": path, "acknowledgeLoss": [accepted]})));
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), lossy, "the file is replaced");
+    // A file that is not there needs no answer, and a wrong one is still an error: a relative path or
+    // too many paths, and for `export` any list, also in `options`.
+    let new = tmp(&dir, "new.svg");
+    let most = vectorcraft_engine::cmd::fileio::MAX_ACKNOWLEDGED;
+    let too_many = vec![new.as_str(); most + 1];
+    for (tool, args, says) in [
+        ("save_file", json!({"path": new, "acknowledgeLoss": ["new.svg"]}), "absolute file paths"),
+        ("save_file", json!({"path": new, "acknowledgeLoss": too_many}), "absolute file paths"),
+        ("export", json!({"path": new, "acknowledgeLoss": [new]}), "must be true or false"),
+        ("export", json!({"path": new, "options": {"acknowledgeLoss": "true"}}), "must be true or false"),
+        ("export", json!({"path": new, "options": true}), "`options` must be an object"),
+    ] {
+        let r = call_tool(&mut two_boards(), tool, &args);
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains(says), "{tool}: {r:?}");
+        assert!(!dir.file("new.svg").exists(), "{tool}: nothing is written");
+    }
+    text(&call_tool(&mut two_boards(), "save_file", &json!({"path": new, "acknowledgeLoss": vec![new.as_str(); most]})));
+    assert!(dir.file("new.svg").exists(), "the longest list is accepted");
+}
+
+/// `export` passes `acknowledgeLoss` on for a raster format and for a selection too.
+#[test]
+fn export_passes_acknowledge_loss_for_rasters_and_selections() {
+    let (addr, app) = recording_app();
+    let mut remote = Remote::connect(&addr, "test").unwrap();
+    for args in [
+        json!({"format": "png", "acknowledgeLoss": true}),
+        json!({"format": "png", "selection": true, "acknowledgeLoss": true}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": true, "options": {"acknowledgeLoss": false}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": false, "options": {"acknowledgeLoss": true}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": null, "options": {"acknowledgeLoss": true}}),
+        json!({"format": "svg", "selection": true, "acknowledgeLoss": true, "options": null}),
+    ] {
+        assert!(!call_tool(&mut remote, "export", &args).is_error);
+    }
+    // A wrong value is refused here: nothing is sent to an app that may not check it.
+    for (tool, args) in [
+        ("save_file", json!({"path": "new.svg", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "png", "acknowledgeLoss": "true"})),
+        ("export", json!({"format": "svg", "selection": true, "options": {"acknowledgeLoss": 1}})),
+    ] {
+        let r = call_tool(&mut remote, tool, &args);
+        assert!(r.is_error && r.content[0]["text"].as_str().unwrap().contains("`acknowledgeLoss` must be true"), "{tool} {args}: {r:?}");
+    }
+    drop(remote);
+    let seen: Vec<Value> = app.join().unwrap().into_iter().map(|m| m["params"].clone()).collect();
+    let want = [
+        ("document.export", "png", true),
+        ("document.exportSelection", "png", true),
+        ("document.exportSelection", "svg", true),
+        ("document.exportSelection", "svg", false),
+        ("document.exportSelection", "svg", true),
+        ("document.exportSelection", "svg", true),
+    ]
+    .map(|(command, format, acknowledge_loss)| json!({"command": command, "params": {"format": format, "acknowledgeLoss": acknowledge_loss}}));
+    assert_eq!(seen, want);
 }
 
 /// The app is asked to write the file before it replies (`wait`), even with Background Save on, so a
@@ -500,4 +856,24 @@ fn open_file_passes_the_importer_s_params_on() {
     let [(method, params)] = &b.0[..] else { panic!("one call: {:?}", b.0) };
     assert_eq!(method, "app.open");
     assert_eq!(params, &args);
+}
+
+/// `open_file` on a picture answers its object id as `imageId` without selecting it, so
+/// `image.info` can take `imageId` directly.
+#[test]
+fn open_file_on_a_picture_returns_image_id() {
+    let dir = TempFolder::new("fileio-image-id");
+    let png = tmp(&dir, "pic.png");
+    let raw =
+        craft_image_codecs::Image::from_raw(4, 3, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, vec![200u8; 4 * 3 * 3])
+            .unwrap();
+    let bytes = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    std::fs::write(&png, bytes).unwrap();
+    let mut h = Headless::new();
+    let opened = text(&call_tool(&mut h, "open_file", &json!({"path": png})));
+    assert_eq!(opened["format"], "png", "{opened}");
+    let image_id = opened["imageId"].as_u64().expect("imageId in open_file reply");
+    assert!(h.session.doc().unwrap().selection.objects.is_empty(), "selection stays empty");
+    let info = text(&call_tool(&mut h, "run_command", &json!({"command": "image.info", "params": {"id": image_id}})));
+    assert_eq!((info["id"].as_u64(), info["pixelWidth"].as_u64(), info["pixelHeight"].as_u64()), (Some(image_id), Some(4), Some(3)));
 }

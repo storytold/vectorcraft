@@ -1,0 +1,3 @@
+# Number keys for a Bristle brush's paint opacity
+
+With the Paintbrush and a Bristle brush, the number keys set the brush's paint opacity: 1 to 9 set 10% to 90%, and 0 sets 100% ([painting keys](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=498)). The key edits the brush as Brush Options does, so strokes that already use it update. A change is one undo step, and a key for the opacity the brush already has adds none. No number key sets the opacity while a stroke is being painted or in Presentation Mode. While the perspective grid shows, 1 to 4 pick its planes, also during a stroke, and no number key sets the opacity. Those rules, and the update of existing strokes, are VectorCraft's own.

@@ -118,7 +118,9 @@ fn transform_body(p: &mut SectionProps<'_, TransformInputs>, ui: &mut Ui) {
     super::transform_section::corner_rows(p.app, ui);
 }
 
-/// The Align section reads only command states, which its view follows, besides the interface language of its labels.
+/// The Align section reads only command states, which its view follows, besides the interface language of its labels. The
+/// menu of More Align options also reads whether the Align panel shows, only while the menu is open: the click that opens
+/// it runs the section.
 #[derive(MemoProps)]
 struct Language {
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -137,8 +139,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
     super::section(tl!("Align")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             panels::align::align_buttons(p.app, ui);
-            // The rest (Distribute Objects, Distribute Spacing, Align To) is the Align panel's.
-            super::more_options(ui, "align", tl!("More Align options"));
+            panels::align::more_options(p.app, ui);
         });
     });
 }
@@ -146,7 +147,7 @@ fn align_body(p: &mut SectionProps<'_, Language>, ui: &mut Ui) {
 /// What can change the Pathfinder section from outside it, besides command states.
 #[derive(MemoProps)]
 struct PathfinderInputs {
-    /// How many shapes the Shape Modes combine ([`panels::pathfinder::operands`]).
+    /// The count that the Shape Mode buttons are on by ([`panels::pathfinder::button_operands`]).
     operands: usize,
     /// A generation of the modes of the selected compound-shape members.
     modes: u64,
@@ -160,7 +161,7 @@ struct PathfinderInputs {
 pub(super) fn pathfinder(app: &mut VectorcraftApp, ui: &mut Ui) {
     let modes = vectorcraft_engine::cmd::selected_member_modes(&app.session);
     let inputs = PathfinderInputs {
-        operands: panels::pathfinder::operands(app),
+        operands: panels::pathfinder::button_operands(app, ui),
         modes: inputs::generation(ui.ctx(), "properties-pathfinder", modes),
         compound: app.ui.shape_modes_compound,
         lang: crate::i18n::current(),

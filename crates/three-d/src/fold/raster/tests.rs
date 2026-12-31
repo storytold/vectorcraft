@@ -243,7 +243,7 @@ fn a_scene_whose_panels_claim_any_depth_still_draws() {
         p.depth = usize::MAX;
     }
     let img = render(&Scene { blank: &b, folded: &f, print: None, inside: [0, 0, 0, 255], outside: WHITE, camera: front() }).expect("drawn");
-    assert!(img.panel_at(50, 50).is_some());
+    assert_eq!(img.panel_at(50, 50), Some(1), "a tie goes to the panel later in the order");
 }
 
 #[test]

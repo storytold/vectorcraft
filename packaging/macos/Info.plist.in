@@ -75,6 +75,11 @@
   <false/>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © the VectorCraft authors. MIT OR Apache-2.0.</string>
+  <!-- AppleScript: the dictionary scripting.sh puts in Contents/Resources. -->
+  <key>NSAppleScriptEnabled</key>
+  <true/>
+  <key>OSAScriptingDefinition</key>
+  <string>VectorCraft.sdef</string>
 
   <!-- Every format File › Open reads (OPEN_EXTS in crates/engine/src/cmd/fileio/formats.rs; a test in
        apps/vectorcraft checks this list), so Finder offers VectorCraft for them (Open With,
