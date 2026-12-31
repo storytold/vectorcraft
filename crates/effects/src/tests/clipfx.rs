@@ -3823,6 +3823,59 @@ fn effects_on_overlapping_clipping_pieces_place_the_region_and_fill_alike() {
     }
 }
 
+/// A Transform after a Pathfinder effect places the region and the painted fills of a group of clipping
+/// pieces about what the operation makes of all the pieces, also in a nested group and in the operation of
+/// the group around it.
+#[test]
+fn effects_after_an_operation_on_clipping_pieces_place_the_region_and_fills_alike() {
+    // Each piece has one row, so the fills hold the blue pieces alone.
+    let piece = |id: u64, x0: f64, x1: f64, fill: bool| {
+        let mut look = Appearance::basic(blue(), green(), 4.0);
+        look.items.retain(|i| i.is_fill() == fill);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 100.0)), look))
+    };
+    let across = |x0: f64, x1: f64| Rect::new(x0, 0.0, x1, 100.0);
+    let halved = || fx("distort.transform", json!({"scaleH": 50, "reference": 0}));
+    let copied = || fx("distort.transform", json!({"scaleH": 50, "reference": 0, "moveH": 100, "copies": 1}));
+    let moved = || fx("distort.transform", json!({"reference": 0, "moveH": 100, "copies": 1}));
+    let shadow = || fx("stylize.dropShadow", json!({}));
+    // All the pieces unite to 0..100 across and share 40..60, so the effects are about 0 and about 40. An
+    // operation runs first wherever it is listed, also after a Transform whose copies carry a shadow.
+    for (operation, before, after, region, fill) in [
+        ("pathfinder.add", vec![], halved(), across(0.0, 50.0), across(10.0, 40.0)),
+        ("pathfinder.intersect", vec![], halved(), across(40.0, 50.0), across(30.0, 50.0)),
+        ("pathfinder.intersect", vec![], copied(), across(40.0, 150.0), across(20.0, 150.0)),
+        ("pathfinder.intersect", vec![shadow(), moved()], halved(), across(40.0, 100.0), across(30.0, 100.0)),
+    ] {
+        let pieces = if operation == "pathfinder.add" {
+            vec![piece(4, 20.0, 60.0, true), piece(5, 40.0, 80.0, true), piece(6, 0.0, 100.0, false)]
+        } else {
+            vec![piece(4, 0.0, 60.0, true), piece(5, 20.0, 80.0, true), piece(6, 40.0, 100.0, false)]
+        };
+        let mut combined = Node::group(NodeId(3), pieces);
+        combined.appearance.effects = before;
+        combined.appearance.effects.extend([fx(operation, json!({})), after]);
+        let nested = |effects: Vec<Effect>| {
+            let mut n = Node::group(NodeId(2), vec![Arc::new(combined.clone())]);
+            n.appearance.effects = effects;
+            n
+        };
+        for (what, mut clip) in
+            [("alone", combined.clone()), ("nested", nested(vec![])), ("in an operation", nested(vec![fx("pathfinder.add", json!({}))]))]
+        {
+            clip.extras_mut().clip_pieces = true;
+            let painted = clip.clip_paint().fill.expect("two pieces paint a fill");
+            // An effect that moves nothing draws the members of its group.
+            let mut still = Node::group(NodeId(1), vec![Arc::new(painted)]);
+            still.appearance.effects = vec![fx("distort.transform", json!({}))];
+            let art = crate::evaluate_container(None, &still).expect("the Transform draws the fill");
+            let drawn = art.geometric_bounds().expect("the fill has bounds");
+            assert!(near_rect(bounds(&clip), region), "{operation}, {what}: region {:?}, expected {region:?}", bounds(&clip));
+            assert!(near_rect(drawn, fill), "{operation}, {what}: fill {drawn:?}, expected {fill:?}");
+        }
+    }
+}
+
 /// The copies of groups to measure are removed from the art and from the opacity masks in it.
 #[test]
 fn copies_of_groups_to_measure_are_removed_from_masks_too() {

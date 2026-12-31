@@ -5043,7 +5043,13 @@ pub(crate) struct SymbolNodes {
     copied: Cell<u64>,
     /// Is the art evaluated now for the paths in it alone ([`Self::for_leaves`])?
     for_leaves: Cell<bool>,
+    /// How many refused operations have given back their room ([`Self::restore_refused`]).
+    given_back: Cell<u32>,
 }
+
+/// Most operations past [`SYMBOL_ART_MAX_NODES`] that give back their room in one count of
+/// [`SymbolNodes`], which bounds the work of gathering their members again.
+pub(crate) const MAX_GIVEN_BACK: u32 = 16;
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
 /// ([`has_instance_geometry`]) in the art it evaluates.
@@ -5084,9 +5090,11 @@ impl SymbolNodes {
             measured: self.measured.clone(),
             compared: self.compared.clone(),
             copied: self.copied.clone(),
+            given_back: self.given_back.clone(),
             ..Self::default()
         };
         let out = f(&inner);
+        self.given_back.set(inner.given_back.get());
         self.count.set(inner.count.get());
         self.measured.set(inner.measured.get());
         self.compared.set(inner.compared.get());
@@ -5147,6 +5155,28 @@ impl SymbolNodes {
         if count <= SYMBOL_ART_MAX_NODES {
             self.count.set(count);
         }
+    }
+
+    /// [`Self::restore`] after an operation was refused, for the operation around it to gather the same
+    /// members. The count stays spent once [`MAX_GIVEN_BACK`] operations that passed it had their room back.
+    /// An operation that started with the count spent gets nothing back and is not one of those.
+    pub(crate) fn restore_refused(&self, count: u64) {
+        if count > SYMBOL_ART_MAX_NODES {
+            return;
+        }
+        if self.spent() {
+            let given_back = self.given_back.get();
+            if given_back >= MAX_GIVEN_BACK {
+                return;
+            }
+            self.given_back.set(given_back + 1);
+        }
+        self.restore(count);
+    }
+
+    /// How many refused operations have had their room back ([`Self::restore_refused`]).
+    pub(crate) fn given_back(&self) -> u32 {
+        self.given_back.get()
     }
 
     /// `make` run to count the anchors of the art it gives, which is not drawn. Its objects are

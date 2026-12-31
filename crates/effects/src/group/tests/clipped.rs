@@ -35,6 +35,66 @@ fn operands_of(n: &Node, op: PathfinderOp, left: u64) -> (Vec<Node>, bool) {
     (out, nodes.spent())
 }
 
+/// A nested Trim without room to cut its clip group takes part by the rules of the operation around it: Add
+/// takes the clip group whole, which needs no room, and another Trim has no room for it either. Operations
+/// get their room back a limited number of times.
+#[test]
+fn an_operation_without_room_to_cut_its_clip_group_leaves_the_room_to_the_one_around_it() {
+    let group = Node::group(NodeId(12), vec![Arc::new(half_shown())]);
+    let nested = with_effect(group.clone(), effect("pathfinder.trim", serde_json::json!({})));
+    let taken = |n: &Node, op: PathfinderOp| {
+        let (out, spent) = operands_of(n, op, 4);
+        (out.iter().map(|l| l.id.0).collect::<Vec<_>>(), spent)
+    };
+    assert_eq!(taken(&nested, PathfinderOp::Unite), (vec![4, 5], false));
+    assert_eq!(taken(&group, PathfinderOp::Unite), (vec![4, 5], false), "without the effect");
+    assert!(taken(&nested, PathfinderOp::Trim).1, "no room in Trim");
+
+    let nodes = SymbolNodes::default();
+    let refused_again = || {
+        nodes.spend();
+        nodes.restore_refused(0);
+        nodes.spent()
+    };
+    let spent: Vec<bool> = (0..=crate::reshape::MAX_GIVEN_BACK).map(|_| refused_again()).collect();
+    assert_eq!(spent.iter().position(|spent| *spent), Some(crate::reshape::MAX_GIVEN_BACK as usize));
+
+    // An operation refused before others took their turns is refused after them, and not the other way around.
+    let (fresh, later) = (CountedArt::now(&SymbolNodes::default()), CountedArt { nodes: 0, ..CountedArt::now(&nodes) });
+    assert!(fresh.refuses(later, true), "the room is not larger later");
+    assert!(!later.refuses(fresh, true), "more operations get their room back");
+
+    // One that starts without room has none to get back, and leaves the turns to the others.
+    let nodes = SymbolNodes::default();
+    nodes.spend();
+    let start = nodes.count();
+    nodes.restore_refused(start);
+    assert_eq!((nodes.given_back(), nodes.spent()), (0, true));
+}
+
+/// The art that the effects of clipping pieces measure clips by the shapes its operation makes, and by the
+/// overlap of its pieces when the operation is refused.
+#[test]
+fn measured_pieces_clip_by_their_overlap_only_without_an_operation() {
+    let line = |count: usize| {
+        let points: Vec<Point> = (0..count).map(|i| Point::new(100.0 * i as f64 / count as f64, 5.0 + (i % 2) as f64)).collect();
+        let outline: Vec<Point> = [Point::new(100.0, 100.0), Point::new(0.0, 100.0)].into_iter().chain(points).collect();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(4), PathData::single(SubPath::polyline(&outline, true)), black))
+    };
+    for (count, refused) in [(4, false), (PATHFINDER_MAX_SEGMENTS + 1, true)] {
+        let pieces = Node::group(NodeId(3), vec![line(count), sq(5, 5.0, Color::BLACK)]);
+        let mut whole = with_effect(pieces, effect("pathfinder.divide", serde_json::json!({})));
+        whole.extras_mut().clip_intersect = true;
+        let mut n = Node::group(NodeId(3), vec![]);
+        n.extras_mut().measured_as = Some(Arc::new(whole));
+        combine_measured_pieces(None, &mut n);
+        let whole = n.extras().measured_as.clone().expect("the art stays");
+        assert_eq!(whole.extras().clip_intersect, refused, "{count} segments");
+        assert!(!has_pathfinder(&whole), "{count} segments: the operation runs once");
+    }
+}
+
 /// The paths that `n` takes part in Trim as.
 fn shown(n: &Node) -> Vec<Node> {
     operands_of(n, PathfinderOp::Trim, crate::SYMBOL_ART_MAX_NODES).0
