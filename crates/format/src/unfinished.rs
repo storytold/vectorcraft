@@ -1,6 +1,7 @@
 //! A save uses the stem `.{name}.{process}-{n}w{host}` for its temporary and recovery files. The extension
 //! is `tmp` for new content, `old` for a copy of the original content, or `new` for whole new content
-//! kept for recovery. The host hash identifies which computer can clean up a `.tmp` file.
+//! kept for recovery. An empty `keep` file marks a `.tmp` file whose whole content an error named.
+//! The host hash identifies which computer can clean up a `.tmp` file.
 //! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
 use std::collections::{BTreeSet, HashSet};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use crate::atomic::{file_there, temp_stem};
+use crate::atomic::{KEPT_MARK, file_there, temp_stem};
 
 /// The eight-digit FNV-1a hash of this computer's name.
 pub(crate) fn host_hash() -> &'static str {
@@ -76,12 +77,26 @@ fn parts(name: &str, stem: &str) -> Option<(u32, Ext, bool, bool)> {
     Some((process.parse().ok()?, ext, host == Some(host_hash()), host.is_none()))
 }
 
+/// The stem that a save's file named `name` has, when `name` has the form of one.
+fn stem_in(name: &str) -> Option<&str> {
+    let (save, _) = name.strip_prefix('.')?.rsplit_once('.')?;
+    Some(save.rsplit_once('.')?.0)
+}
+
+/// Whether the file system takes the name of `file`, which has the stem `named`, with `stem` in its
+/// place for the same file, as one that ignores case does.
+fn same_with_stem(file: &Path, name: &str, named: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|name| name.strip_prefix(named)) else { return false };
+    let Ok(other) = std::fs::canonicalize(file.with_file_name(format!(".{stem}{rest}"))) else { return false };
+    std::fs::canonicalize(file).is_ok_and(|file| file == other)
+}
+
 fn folder_of(target: &Path) -> &Path {
     target.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// The files in `folder` that saves of a file named `stem` left there. `may_read` is asked before the
-/// folder, and then each file, is looked at.
+/// The files in `folder` that saves of a file named `stem` left there. The name can differ in case where
+/// the file system ignores case. `may_read` is asked before the folder, and then each file, is looked at.
 fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<Left> {
     if !may_read(folder) {
         return Vec::new();
@@ -89,8 +104,9 @@ fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<L
     let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
     let left = entries.take(MAX_ENTRIES).flatten().filter_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
-        let (process, ext, disposable, legacy_unmarked) = parts(&name, stem)?;
-        if !may_read(&entry.path()) {
+        let named = stem_in(&name)?;
+        let (process, ext, disposable, legacy_unmarked) = parts(&name, named)?;
+        if !may_read(&entry.path()) || (named != stem && !same_with_stem(&entry.path(), &name, named, stem)) {
             return None;
         }
         let about = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
@@ -120,8 +136,9 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
     left.into_iter().map(|l| l.path).collect()
 }
 
-/// Removes this computer's `.tmp` files beside `path` if the process has ended and no `.old` copy exists.
-/// A candidate must be more than an hour older than the saved file.
+/// Removes this computer's `.tmp` files beside `path` if the process has ended and neither an `.old` copy
+/// nor a `.keep` file, which marks content that an error named, exists. A candidate must be more than an
+/// hour older than the saved file.
 /// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
 /// allows the file itself and the system's temporary folder, where the old content can be, and
 /// `may_write` is asked about each file. Best effort.
@@ -139,12 +156,14 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
     let Some(stem) = temp_stem(target).filter(|_| may_read(target) && may_read(&elsewhere)) else { return };
     let Some(before) = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|saved| saved.checked_sub(MIN_AGE)) else { return };
     let left = left_in(folder_of(target), &stem, may_read);
-    let is_copied_aside = |l: &&Left| {
-        let name = format!("{}.old", l.save);
-        [folder_of(target), elsewhere.as_path()].iter().any(|folder| std::fs::symlink_metadata(folder.join(&name)).is_ok())
+    // Only a name that is not there says that the file can go: one that can't be looked at does not.
+    let is_there = |file: PathBuf| !matches!(std::fs::symlink_metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let is_kept = |l: &&Left| {
+        let names = ["old", KEPT_MARK].map(|ext| format!("{}.{ext}", l.save));
+        [folder_of(target), elsewhere.as_path()].iter().any(|folder| names.iter().any(|name| is_there(folder.join(name))))
     };
     let old = left.iter().filter(|l| l.disposable && l.ext == Ext::Tmp && l.modified.is_some_and(|m| m < before) && !process_runs(l.process));
-    for l in old.filter(|l| !is_copied_aside(l) && may_write(&l.path)) {
+    for l in old.filter(|l| !is_kept(l) && may_write(&l.path)) {
         let _ = std::fs::remove_file(&l.path);
     }
 }
@@ -258,6 +277,53 @@ mod tests {
         std::fs::remove_file(elsewhere).unwrap();
         assert!(!names().contains(&removed), "{:?}", names());
         assert_eq!(names(), kept.into_iter().collect());
+    }
+
+    /// Whole content that an error names under its `.tmp` name stays, whether the mark is beside it or in
+    /// the system's temporary folder. The same file without a mark is removed.
+    #[test]
+    fn a_temporary_file_that_an_error_named_is_not_removed() {
+        let dir = vectorcraft_testkit::TempDir::new("named-unfinished");
+        let path = dir.join("named-unfinished.vectorcraft");
+        std::fs::write(&path, b"saved").unwrap();
+        let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (gone, host) = (ended(), host_hash());
+        let whole = |n: u32| {
+            let tmp = dir.join(format!(".named-unfinished.vectorcraft.{gone}-{n}w{host}.tmp"));
+            std::fs::write(&tmp, b"new").unwrap();
+            std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(saved - MIN_AGE * 2).unwrap();
+            tmp
+        };
+        let (beside, elsewhere) = (whole(1), whole(2));
+        // The name is taken, so the content can be neither renamed nor copied to it.
+        std::fs::write(beside.with_extension("new"), b"another file").unwrap();
+        assert_eq!(crate::atomic::keep_whole(&beside), beside);
+        crate::atomic::mark_kept(&elsewhere, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+        let marks = [beside.with_extension(KEPT_MARK), std::env::temp_dir().join(elsewhere.with_extension(KEPT_MARK).file_name().unwrap())];
+        remove_unfinished_of(&path, &|_| true, &|_| true);
+        let kept = [&beside, &elsewhere].map(|tmp| std::fs::read(tmp).ok());
+        for mark in marks {
+            std::fs::remove_file(mark).unwrap();
+        }
+        assert_eq!(kept, [Some(b"new".to_vec()), Some(b"new".to_vec())]);
+        remove_unfinished_of(&path, &|_| true, &|_| true);
+        assert_eq!([&beside, &elsewhere].map(|tmp| tmp.exists()), [false, false], "without a mark");
+    }
+
+    /// The copies of a document opened by a name in another case are found where the file system takes
+    /// both names for one file, and are another document's elsewhere.
+    #[test]
+    fn copies_are_found_by_the_case_rules_of_the_file_system() {
+        let dir = vectorcraft_testkit::TempDir::new("copies-in-another-case");
+        let copy = dir.join(format!(".cased-\u{e4}pfel.vectorcraft.{}-1w{}.old", std::process::id(), host_hash()));
+        std::fs::write(&copy, b"old").unwrap();
+        let probe = dir.join("cased-\u{e4}pfel.probe");
+        std::fs::write(&probe, b"").unwrap();
+        let found = |name: &str| copies_left_by_a_save(&dir.join(name), |file| file.starts_with(&*dir));
+        assert_eq!(found("cased-\u{e4}pfel.vectorcraft"), [copy.clone()]);
+        let ignores_case = dir.join("CASED-\u{c4}PFEL.PROBE").exists();
+        assert_eq!(found("CASED-\u{c4}PFEL.VECTORCRAFT"), if ignores_case { vec![copy] } else { vec![] });
+        assert_eq!(found("cased-other.vectorcraft"), Vec::<PathBuf>::new());
     }
 
     #[test]

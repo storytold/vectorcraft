@@ -8,8 +8,9 @@
 //! `ReplaceFileW` gave it, and one rename puts it in place. Where the volume or the file takes no
 //! hard link, [`put`] calls `ReplaceFileW` on the file itself, with a backup name.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io;
+use std::os::windows::fs::FileTimesExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -71,6 +72,8 @@ fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
     let attributes = winsafe::GetFileAttributes(&text(target)?).map_err(os_error)?;
     let set_attributes = |file: &Path| winsafe::SetFileAttributes(&text(file)?, attributes).map_err(os_error);
     if !has_access_lists(target) {
+        // The attributes come last: a read-only file can't be opened to set its time.
+        keep_creation_time(target, tmp)?;
         return Ok(set_attributes(tmp)?);
     }
     let other = temp_path(target)?;
@@ -81,6 +84,12 @@ fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
     }
     move_back(&other, tmp)?;
     Ok(set_attributes(tmp)?)
+}
+
+/// Gives `tmp` the creation time of `target`, for a volume where `ReplaceFileW` is not called.
+fn keep_creation_time(target: &Path, tmp: &Path) -> io::Result<()> {
+    let created = std::fs::symlink_metadata(target)?.created()?;
+    OpenOptions::new().write(true).open(tmp)?.set_times(FileTimes::new().set_created(created))
 }
 
 /// Gives `other`, which has the whole new content, the free name `tmp`. When it can't be renamed, the
@@ -191,10 +200,12 @@ fn has_access_lists(target: &Path) -> bool {
 }
 
 /// `path` for a system call that reads names up to `MAX_PATH`: a longer one in its verbatim form. An
-/// error for a name that is not valid Unicode, which these calls can't be given.
+/// error for a name that is not valid Unicode, which these calls can't be given, and for one with a NUL
+/// in it, which they would take to end there.
 fn text(path: &Path) -> io::Result<String> {
     let long = verbatim_if_long(path);
-    long.as_deref().unwrap_or(path).to_str().map(str::to_owned).ok_or_else(|| io::ErrorKind::InvalidInput.into())
+    let name = long.as_deref().unwrap_or(path).to_str().filter(|name| !name.contains('\0'));
+    name.map(str::to_owned).ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
 fn os_error(e: co::ERROR) -> io::Error {
@@ -337,6 +348,37 @@ mod tests {
         assert!(crate::read_only_location(&refused), "{refused:?}");
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"old".to_vec(), own));
         assert_eq!(names(&dir), ["doc.vectorcraft"]);
+    }
+
+    /// A name with a NUL in it is refused, and the file whose name is the part before the NUL stays as it is.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn a_name_with_a_nul_replaces_no_other_file() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-nul");
+        let (victim, tmp) = (dir.join("victim.svg"), dir.join("new.tmp"));
+        std::fs::write(&victim, b"old").unwrap();
+        // A name this long is left out of the temporary file's name.
+        let path = dir.join(format!("victim.svg\0{}", "a".repeat(190)));
+        assert_eq!(write_atomic(&path, b"new").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(names(&dir), ["victim.svg"]);
+        std::fs::write(&tmp, b"new").unwrap();
+        assert_eq!(put(&tmp, &path).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(put_with_backup(&tmp, &path).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!((std::fs::read(&victim).unwrap(), std::fs::read(&tmp).unwrap()), (b"old".to_vec(), b"new".to_vec()));
+    }
+
+    /// The step for a volume without access control lists gives the new file the old one's creation time.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn the_creation_time_is_copied_without_a_replacement() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-creation-time");
+        let (path, tmp) = (dir.join("doc.vectorcraft"), dir.join("new.tmp"));
+        let created = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::create(&path).unwrap().set_times(FileTimes::new().set_created(created)).unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        keep_creation_time(&path, &tmp).unwrap();
+        assert_eq!(std::fs::metadata(&tmp).unwrap().created().unwrap(), created);
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
     }
 
     /// Content that can be neither renamed nor copied back stays in a file, and the error names it.

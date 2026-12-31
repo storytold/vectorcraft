@@ -367,6 +367,10 @@ fn write_checked_in(
                     let whole = Path::new(&tmp_name).with_extension("new");
                     let free = rustix::fs::statat(&dir, &whole, AtFlags::SYMLINK_NOFOLLOW).is_err();
                     let renamed = free && rustix::fs::renameat(&dir, &tmp_name, &dir, &whole).is_ok();
+                    if !renamed {
+                        let owner_only = Mode::RUSR | Mode::WUSR;
+                        mark_kept(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, owner_only)?)));
+                    }
                     now(if renamed { whole.as_os_str() } else { &tmp_name })
                 },
                 create_old: &|| match rustix::fs::openat(&dir, &old_name, new_file, Mode::RUSR | Mode::WUSR) {
@@ -732,28 +736,46 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
 }
 
 /// Renames `tmp`, which holds whole content, to the extension `new` ([`Over::keep_tmp`]), or copies it
-/// where the folder takes a new file and refuses the rename.
+/// where the folder takes a new file and refuses the rename. Content that stays in `tmp` is marked
+/// ([`mark_kept`]).
 pub(crate) fn keep_whole(tmp: &Path) -> PathBuf {
     let whole = tmp.with_extension("new");
-    if std::fs::symlink_metadata(&whole).is_ok() {
-        return tmp.to_path_buf();
+    if std::fs::symlink_metadata(&whole).is_err() {
+        if std::fs::rename(tmp, &whole).is_ok() {
+            return whole;
+        }
+        let copied = std::fs::copy(tmp, &whole).and_then(|_| OpenOptions::new().write(true).open(&whole)).and_then(|file| sync_file(&file));
+        // Best effort: one whole copy is enough, and a partial one is of no use.
+        let _ = std::fs::remove_file(if copied.is_ok() { tmp } else { &whole });
+        if copied.is_ok() {
+            return whole;
+        }
     }
-    if std::fs::rename(tmp, &whole).is_ok() {
-        return whole;
-    }
-    let copied = std::fs::copy(tmp, &whole).and_then(|_| OpenOptions::new().write(true).open(&whole)).and_then(|file| sync_file(&file));
-    // Best effort: one whole copy is enough, and a partial one is of no use.
-    let (kept, extra) = if copied.is_ok() { (whole.as_path(), tmp) } else { (tmp, whole.as_path()) };
-    let _ = std::fs::remove_file(extra);
-    kept.to_path_buf()
+    mark_kept(tmp, create_private);
+    tmp.to_path_buf()
 }
+
+/// Makes an empty file with the name of `tmp` and the extension [`KEPT_MARK`], which tells later saves,
+/// also those of other processes, that `tmp` holds whole content and is not theirs to remove. `beside`
+/// makes it in the folder of `tmp`. Where that folder takes no new file, it goes to the system's
+/// temporary folder. Best effort.
+pub(crate) fn mark_kept(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<File>) {
+    let mark = tmp.with_extension(KEPT_MARK);
+    let refused = beside(&mark).is_err_and(|e| e.kind() != io::ErrorKind::AlreadyExists);
+    if let Some(name) = mark.file_name().filter(|_| refused) {
+        let _ = create_private(&std::env::temp_dir().join(name));
+    }
+}
+
+/// The extension of the file that [`mark_kept`] makes.
+pub(crate) const KEPT_MARK: &str = "keep";
 
 /// How [`write_over_in`] reaches its files: by their paths, or through a folder opened once
 /// ([`write_atomic_checked`]).
 struct Over<'a> {
     /// Called once, when the temporary file stays for an error message to name: gives it the extension
-    /// `new`, so that no later save takes it for an unfinished one, and returns where it is (its
-    /// folder may have moved).
+    /// `new`, or marks it ([`mark_kept`]), so that no later save takes it for an unfinished one, and
+    /// returns where it is (its folder may have moved).
     keep_tmp: &'a dyn Fn() -> PathBuf,
     /// A new file, for its owner only and never replacing one, that the file as it was is copied to.
     create_old: &'a dyn Fn() -> io::Result<File>,
@@ -1529,7 +1551,7 @@ mod tests {
         let prefix = format!(".doc.vectorcraft.{}-", std::process::id());
         let suffix = format!("w{}.tmp", host_hash());
         let counter = name.strip_prefix(&prefix).unwrap().strip_suffix(&suffix).unwrap();
-        assert!(!counter.is_empty() && counter.bytes().all(|b| b.is_ascii_digit()), "{name}");
+        assert!(counter.parse::<u64>().is_ok(), "{name}");
     }
 
     #[test]
@@ -1972,6 +1994,38 @@ mod tests {
         let e = opened_folder_path(&opened, &outside).unwrap_err();
         assert!(e.to_string().contains("the folder changed while it was opened"), "{e}");
         assert!(!read_only_location(&e), "{e:?}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The new content that a checked write can't rename to `.new` stays under its first name, which the
+    /// error gives, and has a mark beside it that tells later saves to keep it.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_marks_the_kept_file_it_cannot_rename() {
+        let (d, root, _) = checked_folders("checked-marked");
+        let inside = root.join("inside");
+        std::fs::write(inside.join("doc.txt"), b"original").unwrap();
+        let mut tmp = PathBuf::new();
+        let r = write_atomic_checked(
+            &inside.join("doc.txt"),
+            |f| {
+                let files = std::fs::read_dir(&inside)?.map(|e| e.unwrap().path());
+                tmp = files.into_iter().find(|p| p.extension().is_some_and(|x| x == "tmp")).unwrap();
+                std::fs::write(tmp.with_extension("new"), b"another file")?;
+                RENAME_REFUSED.with(|c| c.set(true));
+                // The temporary file's flush and the copy of the old content work, the next doesn't.
+                FLUSHES_LEFT.with(|c| c.set(Some(2)));
+                f.write_all(b"new")
+            },
+            under(&root),
+        );
+        RENAME_REFUSED.with(|c| c.set(false));
+        FLUSHES_LEFT.with(|c| c.set(None));
+        let message = r.unwrap_err().to_string();
+        assert!(message.contains(tmp.file_name().unwrap().to_str().unwrap()), "{message}");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
+        assert_eq!(std::fs::read(tmp.with_extension("new")).unwrap(), b"another file");
+        assert_eq!(std::fs::read(tmp.with_extension(KEPT_MARK)).unwrap(), b"");
         let _ = std::fs::remove_dir_all(d);
     }
 
