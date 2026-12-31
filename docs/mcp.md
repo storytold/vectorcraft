@@ -122,6 +122,9 @@ and replace any file that the person can, in the open window and in a session wi
 - When the setting is turned off while a dialog, Preferences or a typed field from a session without folders is still
   open, what automation left in it can use no file until it closes. Requests of agents with folders and AppleScript
   commands still run in the agent folders meanwhile, but a dialog that they answer is refused its files too.
+- An app started with `--control` does not follow the two rules above. An open dialog does not hold back the calls of a
+  session without folders. After the setting is turned off, the next request of another client gives an open dialog the
+  access of the app's launch options again: its folders, or any file when the app was started without folders.
 
 ### Command catalogue (headless vs remote)
 
@@ -1798,8 +1801,8 @@ the suite) keep the agent to the folders you give it:
 
 The flags, when given, confine every session that runs without a window. The open window has its own agent folders (see
 [Agents in the open window](#agents-in-the-open-window)). An app reached with `--connect` needs both root flags, except as
-[Files outside the agent folders](#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to
-`mcp`, or be that folder (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
+[Files outside the agent folders](#files-outside-the-agent-folders) says. When `mcp` was started with folders, every folder the app has must lie inside
+a folder of the same kind given to `mcp`, or be that folder (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
 server then writes nothing itself: `screenshot {path}` asks the app to write the file.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another program
