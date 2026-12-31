@@ -119,7 +119,7 @@ impl Agents {
             connect_agents: false,
             save,
             reload: None,
-            default_folder: craft::control::agents::default_folder(APP_NAME),
+            default_folder: default_folder(),
             setup: None,
             setup_folders: None,
         }
@@ -279,6 +279,12 @@ impl Agents {
         self.connect_agents = connect_agents;
         Ok(())
     }
+}
+
+/// The agent folder of an empty setting (`Documents/ArtCraft/Agents/VectorCraft`), `None` without a home folder. It is not
+/// created here.
+pub fn default_folder() -> Option<PathBuf> {
+    craft::control::agents::default_folder(APP_NAME)
 }
 
 /// What agent requests may open and save with `settings`: the agent folders (`default` for an empty

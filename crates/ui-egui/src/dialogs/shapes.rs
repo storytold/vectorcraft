@@ -109,7 +109,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
             values.insert("constrain".into(), json!(app.object_dialogs.shape_link));
         }
         let Some((document, reverts)) = app.session.active().map(|doc| (doc.uid, doc.reverts)) else {
-            app.status(tl!("Open a document before drawing a shape").to_string());
+            app.status("Open a document before drawing a shape");
             return;
         };
         values.insert("x".into(), json!(click.at.x));

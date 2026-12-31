@@ -344,8 +344,8 @@ pub struct VectorcraftApp {
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
     /// The font catalog's watch for fonts installed or removed while the app runs.
     pub(crate) font_watch: Option<craft::font_catalog::Watch>,
-    /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
-    /// again for them.
+    /// Set by [`Self::font_watch`] when it found fonts installed or removed, and by [`Self::note_document_fonts_changed`],
+    /// until the documents' fonts are scanned again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
     pub(crate) session_fonts_seen: u64,

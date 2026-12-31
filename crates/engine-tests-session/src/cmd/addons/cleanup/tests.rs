@@ -4,7 +4,7 @@
 use craft_geom::{FillRule, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, LayerColor, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Effect, LayerColor, Node, NodeId, NodeKind};
 
 use crate::Session;
 
@@ -317,6 +317,69 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
         assert_eq!(found(&mut s, kind, "document"), 0, "{kind} still found after Fix");
         assert_eq!(s.execute("addon.cleanup.check", &json!({})).unwrap()["total"], 0, "{kind} left other issues");
         assert_eq!(node(&s, r).unwrap(), before, "{kind} changed the clean rectangle");
+    }
+}
+
+/// A file may hold a mapped surface's number as `1.0`, which the 3D effect does not read, so that copy
+/// draws without its mapped art. Opened from a file, the mapped rectangle and its unmapped copy are
+/// different objects: not equal, not what Select > Same > Appearance selects and not a duplicate to
+/// remove. Two copies stored alike are.
+#[test]
+fn a_copy_whose_mapped_surface_is_stored_as_a_float_is_no_duplicate() {
+    let mut s = session();
+    let mark = rect(&mut s, 300.0, 200.0, 10.0, 10.0);
+    select(&mut s, &[mark]);
+    s.execute("symbol.new", &json!({"name": "Logo"})).unwrap();
+    let a = rect(&mut s, 20.0, 20.0, 80.0, 60.0);
+    select(&mut s, &[a]);
+    let maps = json!([{"surface": 1, "symbol": "Logo"}]);
+    s.execute("effect.apply", &json!({"effect": "threeD.classicExtrude", "params": {"mapArt": maps}})).unwrap();
+    let b = s
+        .edit("t", |d, _| {
+            let mut copy = d.node(a).unwrap().clone();
+            copy.id = d.alloc_id();
+            let (parent, i, _) = d.position(a).unwrap();
+            let id = copy.id;
+            d.insert(parent, i + 1, copy)?;
+            Ok(id)
+        })
+        .unwrap();
+    // The file, with the copy's surface written as a float.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let (as_int, as_float) = (r#""surface":1,"#, r#""surface":1.0,"#);
+    assert_eq!(file.matches(as_int).count(), 2, "both copies store the integer");
+    let at = file.rfind(as_int).unwrap();
+    let edited = format!("{}{as_float}{}", &file[..at], &file[at + as_int.len()..]);
+    for (file, alike) in [(file, true), (edited, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "maps.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(file.as_bytes())})).unwrap();
+        let (na, nb) = (node(&s, a).unwrap(), node(&s, b).unwrap());
+        let drawn = |n: &Node| vectorcraft_render::effects::surface_maps(&n.appearance.effects[0].params).len();
+        assert_eq!(drawn(&na) == drawn(&nb), alike, "the maps each copy draws");
+        assert_eq!(na.appearance == nb.appearance, alike);
+        select(&mut s, &[a]);
+        s.execute("select.same.appearance", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects.contains(&b), alike, "Select > Same > Appearance");
+        select(&mut s, &[]);
+        assert_eq!(found(&mut s, "duplicateObjects", "document") > 0, alike, "Clean Up's Duplicate Objects");
+    }
+}
+
+/// Two stacked rectangles moved by the same Transform effect, its distance stored as `100` and as
+/// `100.0`, are duplicates. With Random on, each object draws at its own place, so neither is one,
+/// unless the effect has nothing to move.
+#[test]
+fn doubled_paths_that_a_random_transform_moves_apart_are_no_duplicates() {
+    for (random, distances, duplicates) in
+        [(false, [json!(100), json!(100.0)], 1), (true, [json!(100), json!(100.0)], 0), (true, [json!(0), json!(0.0)], 1)]
+    {
+        let mut s = session();
+        for distance in &distances {
+            let r = rect(&mut s, 20.0, 20.0, 80.0, 60.0);
+            select(&mut s, &[r]);
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": distance, "random": random}})).unwrap();
+        }
+        assert_eq!(found(&mut s, "duplicateObjects", "document"), duplicates, "random {random}, {distances:?}");
     }
 }
 
@@ -858,6 +921,26 @@ fn doubled_type_within_a_point_is_a_duplicate() {
     assert!(node(&s, doubled).is_none());
     for id in [base, other, far] {
         assert!(node(&s, id).is_some(), "{id:?} stays");
+    }
+}
+
+/// Type set twice whose path has a fill moved by a Transform effect is a duplicate, unless Random
+/// moves the fill of each copy to its own place.
+#[test]
+fn doubled_type_whose_path_paint_moves_at_random_is_no_duplicate() {
+    for (random, duplicates) in [(false, 1), (true, 0)] {
+        let mut s = session();
+        for _ in 0..2 {
+            let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 100, "text": "Total", "area": {"width": 160, "height": 60}})).unwrap());
+            change(&mut s, id, |n| {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+                let mut paint = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0);
+                *paint.items[0].effects_mut() =
+                    vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 100, "random": random}), visible: true }];
+                t.type_path_paint = Some(Box::new(paint));
+            });
+        }
+        assert_eq!(found(&mut s, "duplicateObjects", "document"), duplicates, "random {random}");
     }
 }
 

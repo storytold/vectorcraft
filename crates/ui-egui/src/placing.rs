@@ -2019,6 +2019,12 @@ pub fn can_cancel(app: &VectorcraftApp) -> bool {
     !app.placing.idle()
 }
 
+/// Whether a pending Place waits for the installed font scan.
+#[doc(hidden)]
+pub fn waiting_for_fonts(app: &VectorcraftApp) -> bool {
+    app.placing.pending.iter().any(|p| !p.paste && p.fonts.load(Ordering::Acquire))
+}
+
 /// Is a placed file being read that the progress window shows?
 pub fn any_shown(app: &VectorcraftApp) -> bool {
     app.placing.pending.iter().any(|p| !p.paste && !p.hidden)

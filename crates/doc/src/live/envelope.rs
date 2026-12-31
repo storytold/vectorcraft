@@ -1301,11 +1301,25 @@ pub(super) fn expand_envelope(
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default();
     };
-    let src = map.src();
-    let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
     let f = |p: Point| map.map(p);
-    let w = Warper {
-        f: &f,
+    let mut w = content_warper(&f, map.src(), fidelity, options, hooks);
+    // Envelopes nest, so what is on the stack here counts for each: one boxed warper for all members, and a
+    // loop rather than an iterator's functions.
+    let mut mapped = vec![];
+    for c in members {
+        w.hidden = hooks.skips(c);
+        let Some(member) = map_node(c, &w) else { return vec![] };
+        mapped.push(member);
+    }
+    mapped
+}
+
+/// The warper that bends the contents of an envelope by `f`. `src` is the box they bend from.
+#[inline(never)]
+fn content_warper<'a>(f: &'a dyn Fn(Point) -> Point, src: Rect, fidelity: f64, options: EnvelopeOptions, hooks: Hooks<'a>) -> Box<Warper<'a>> {
+    let fid = if fidelity.is_finite() { fidelity.clamp(0.0, 100.0) / 100.0 } else { 0.5 };
+    Box::new(Warper {
+        f,
         piece: src.width().hypot(src.height()).max(1e-6) / (8.0 + fid * 56.0),
         eps: (src.width().max(src.height()) * 0.05).max(0.5),
         cells: (4.0 + fid * 12.0).round() as usize,
@@ -1324,8 +1338,7 @@ pub(super) fn expand_envelope(
         member_mask_plane: None,
         baked: false,
         stands_for_instance: false,
-    };
-    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
+    })
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

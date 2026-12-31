@@ -71,16 +71,73 @@ fn unpack(packed: &[u8], len: usize) -> Result<String, String> {
 /// The embedded catalogs as `I18n::from_sources` takes them: (code, the language's name in itself,
 /// a source that unpacks the catalog). Each catalog is unpacked when its language is first looked
 /// up in, so an interface shown in English unpacks none. A catalog that can't be unpacked leaves its
-/// language in English, and `I18n::check_all` reports it.
+/// language in English, and `I18n::check_all` reports it. The text has the message rows of
+/// [`STATUS_ROWS`] ([`with_status_rows`]).
 /// `unpack` is [`unpack`] outside tests.
 fn sources(
     list: &'static [CatalogEntry],
     unpack: fn(&[u8], usize) -> Result<String, String>,
 ) -> impl Iterator<Item = (String, Option<String>, CatalogSource)> {
     list.iter().map(move |&(code, packed, len, name)| {
-        let source: CatalogSource = Box::new(move || unpack(packed, len));
+        let source: CatalogSource = Box::new(move || unpack(packed, len).map(with_status_rows));
         (code.to_string(), Some(name.to_string()), source)
     })
+}
+
+/// Status messages that catalogs have as a plain row. The status bar looks for a `@msg` row, so
+/// [`with_status_rows`] adds one with the plain row's translation. A text can leave this list when
+/// each catalog with its plain row also has its `@msg` row.
+const STATUS_ROWS: &[&str] = &[
+    "A linked color swatch can only be applied in its own document.",
+    "Copied finding",
+    "Finish the active edit first.",
+    "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
+    "Invalid panel layout; restored the default dock",
+    "Material added to the drawing and User Library.",
+    "Material added to the drawing. Use Add to Library to keep it for other drawings.",
+    "No unused symbols",
+    "No window to show the dialog in.",
+    "Open a document before drawing a shape",
+    "Open a drawing to convert its images",
+    "Plug-ins loaded on retry: {loaded} of {count}",
+    "Return to the original drawing to edit its brush",
+    "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
+    "The active document changed while the screen color sampler was open",
+    "The drawing changed while downloading the material. Please add it again to the current drawing.",
+    "The swatch could not be kept because another swatch has its name and color.",
+    "There is no window to show New Document in.",
+    "There is no window to show Proof Setup in.",
+    "There is no window to show the dialog in",
+    "This artboard was removed.",
+    "This dialog was opened in a different document.",
+    "no data set to edit",
+    "no data set to rename",
+    "no variable to rename",
+    "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).",
+];
+
+/// `text`, a catalog, with a `@msg` row for each text of [`STATUS_ROWS`] that has only a plain row.
+fn with_status_rows(mut text: String) -> String {
+    let (mut plain, mut own) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let mut columns = line.split('\t');
+        let (Some(context @ ("" | "@msg")), Some(source)) = (columns.next(), columns.next()) else { continue };
+        if !STATUS_ROWS.contains(&source) {
+            continue;
+        }
+        if context.is_empty() {
+            plain.push((source, line));
+        } else {
+            own.push(source);
+        }
+    }
+    let mut added = String::new();
+    for (_, line) in plain.into_iter().filter(|(source, _)| !own.contains(source)) {
+        added.push_str("\n@msg");
+        added.push_str(line);
+    }
+    text.push_str(&added);
+    text
 }
 
 /// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
@@ -148,9 +205,9 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 }
 
 /// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
-/// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
-/// whose file failed to load ([`note_served_face`]).
+/// faces the interface font stack serves (`SERVED_FONTS`; the `startup`, `demand`, and
+/// `background+interface` lines of `crates/text/web-fonts.txt`) when its text needs their scripts,
+/// except those whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
     configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
 }
@@ -688,7 +745,8 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
         "e" | "error" | "why" => script_file_message(lang, value),
-        "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "file" | "folder" | "font" | "fonts" | "glyph" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "text_font" | "title"
+        | "workspace" => Some(value.to_string()),
         "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),

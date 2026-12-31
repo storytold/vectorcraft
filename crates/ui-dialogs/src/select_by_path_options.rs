@@ -37,9 +37,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         host::open_held(app, dialog, ok)
     });
     if opened.is_none() {
-        let message = tl!("No window to show the dialog in.").to_string();
-        app.status(message.clone());
-        return Err(message);
+        app.status("No window to show the dialog in.");
+        return Err(tl!("No window to show the dialog in.").to_string());
     }
     Ok(json!({ "dialog": KIND }))
 }

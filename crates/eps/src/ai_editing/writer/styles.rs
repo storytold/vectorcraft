@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
+    RepeatKind, RepeatSpec, StrokeAlign, StrokeLayer, SymbolBoxes, TextKind, TextObject,
 };
 
 use super::blends::LiveBlend;
@@ -47,7 +47,7 @@ pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, ob
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp that shows and bends is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const MASK_COMPARISONS: &str = "objects in opacity masks whose effects or dashes are compared with artboards when the file is opened are written as their drawn look, without live effects, in the editing data for other apps past the 2,048 comparisons with artboards that they share with envelopes, images, paths and type, and once the effects compared with drawn looks have made 8 million points or 32 million lines";
@@ -964,7 +964,7 @@ fn outline_compared(n: &Node) -> bool {
 /// its fills and strokes live ([`crate::import::read_parsed_style`]'s `path_warp`) where it draws as
 /// its drawn look: a Warp on the object or effects on fills or strokes that paint, [`MAX_PATH_WARPS`]
 /// of them at most, those on fills and strokes of the kinds the reader takes there
-/// ([`crate::import::path_row_takes`]), and each Warp drawn with the map the reader gives every Warp;
+/// ([`crate::import::path_row_takes`]), and no Warp that the reader's map draws otherwise ([`warp_map_changes`]);
 /// solid colors but for one gradient fill at most, shown, neither repeated nor reflected, and one the
 /// data holds as a gradient ([`writable_gradient`]: not a freeform or contour one); no brushes, dashes
 /// aligned to corners and path ends, or arrowheads; and on the object no effect the drawn look is
@@ -972,7 +972,6 @@ fn outline_compared(n: &Node) -> bool {
 fn warped_path(n: &Node) -> bool {
     let ap = &n.appearance;
     let rows = || ap.items.iter().filter(|i| !i.paint().is_none());
-    let same_map = |e: &Effect| !is_warp(e) || vectorcraft_effects::map_version(&e.params) == vectorcraft_effects::WARP_NET;
     let held = |i: &AppearanceItem| match i {
         AppearanceItem::Fill(f) => match &f.paint {
             Paint::Gradient(g) => f.visible && !g.gradient.is_spread() && writable_gradient(&g.gradient),
@@ -994,7 +993,7 @@ fn warped_path(n: &Node) -> bool {
         && rows().next().is_some()
         && rows().all(|i| held(i) && i.effects().iter().all(taken))
         && rows().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count() <= 1
-        && ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).all(same_map)
+        && !ap.effects.iter().chain(rows().flat_map(AppearanceItem::effects)).any(warp_map_changes)
         && !ap
             .effects
             .iter()
@@ -1453,7 +1452,8 @@ fn group_members(children: &[Arc<Node>], clip: bool, bent: bool, nesting: bool) 
 /// May `n` be a member of a group written with an art style, written as it is and read back as it is: a
 /// path, a compound path, a symbol instance, or (unless the group's effects change its members'
 /// outlines, `bent`) type, an image that isn't distorted, a gradient mesh, a blend or an envelope
-/// ([`live_art_reads`]), or a group of these? Whether type is written as type and live art live is
+/// ([`live_art_reads`]), a repeat of plain art, which is written as a group of its copies
+/// ([`plain_copies`]), or a group of these? Whether type is written as type and live art live is
 /// known once it is ([`Writer::at_group`]). Unless the group is `bent`, a member may have live effects
 /// of its own that its own art style holds ([`styled_member`]). Not a graph: on `%_` lines it would be
 /// its art, without its data.
@@ -1473,8 +1473,22 @@ fn group_member(n: &Node, bent: bool, nesting: bool) -> bool {
             NodeKind::Mesh(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => !bent && live_art_reads(n),
             NodeKind::Text(_) => !bent,
             NodeKind::Image(_) => !bent && !n.is_distorted_image(),
+            NodeKind::Repeat(r) => !bent && plain_copies(r),
             _ => false,
         }
+}
+
+/// Is repeat `r`, a radial, grid or mirror one, of paths, compound paths and groups of them alone
+/// ([`plain_member`]), without opacity masks and without an art style of their own ([`needs_style`])?
+/// In a group written with an art style its copies are then the same art in the group's drawn look and
+/// in the group itself.
+fn plain_copies(r: &RepeatSpec) -> bool {
+    let masked = |n: &Node| {
+        let mut found = false;
+        n.walk(&mut |m| found |= m.extras().mask.is_some());
+        found
+    };
+    !matches!(r.kind, RepeatKind::Repeater(_)) && r.source.iter().all(|s| plain_member(s) && !needs_style(s) && !masked(s))
 }
 
 /// May `n`, a member of a group written with an art style, be written with an art style of its own for
@@ -3441,18 +3455,17 @@ impl Writer<'_> {
     }
 
     /// Does the reader give type `n` an art style of its appearance, as far as its fills, strokes and
-    /// effects go: without a Warp, on the object or on a fill or stroke that paints, drawn with another
-    /// map than the one the reader gives every Warp or beside dashes aligned to corners and path ends, or
-    /// a brush on a stroke that paints, unless it is one written live
+    /// effects go: without a Warp, on the object or on a fill or stroke that paints, that the map the
+    /// reader gives every Warp draws otherwise ([`warp_map_changes`]) or that is beside dashes aligned to
+    /// corners and path ends, or a brush on a stroke that paints, unless it is one written live
     /// ([`Self::live_brush`]), and an Art brush only where the reader compares it with the look
     /// ([`crate::import::art_strokes`], [`Self::art_reads`])? Not type in perspective: its text object
     /// is flat. [`Self::warp_reads`] says whether type under a Warp stays type, and
     /// [`Self::dashes_read`] whether type with dashes aligned to corners does.
     fn type_style_reads(&mut self, n: &Node) -> bool {
         let ap = &n.appearance;
-        let other_map = |e: &Effect| e.id.starts_with("warp.") && vectorcraft_effects::map_version(&e.params) != vectorcraft_effects::WARP_NET;
         let rows = ap.items.iter().filter(|i| !i.paint().is_none()).flat_map(AppearanceItem::effects);
-        if n.projection().is_some() || ap.effects.iter().chain(rows).any(other_map) {
+        if n.projection().is_some() || ap.effects.iter().chain(rows).any(warp_map_changes) {
             return false;
         }
         if brushed(n) {
@@ -6691,6 +6704,33 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
+    /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which
+    /// changes the outlines of its members.
+    #[test]
+    fn a_group_takes_an_art_style_around_a_repeat_of_plain_art() {
+        use craft_geom::shapes;
+        let square = |size: f64, fills: usize| {
+            let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+            let look = Appearance { items: vec![fill; fills], ..Appearance::default() };
+            Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+        };
+        let grid = |fills: usize| RepeatSpec::grid(vec![square(5.0, fills)], 8.0, 12.0);
+        let shadow = ("stylize.dropShadow", serde_json::json!({}));
+        let offset = ("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let cases = [
+            ("a grid", grid(1), &shadow, true),
+            ("a grid of a square with two fills", grid(2), &shadow, false),
+            ("a Repeater", RepeatSpec::repeater(vec![square(5.0, 1)], square(50.0, 1)), &shadow, false),
+            ("a grid, with an Offset Path", grid(1), &offset, false),
+        ];
+        for (what, repeat, (effect, params), styled) in cases {
+            let mut n = Node::group(NodeId(2), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeat)))]);
+            n.appearance.effects = vec![vectorcraft_effects::new_effect(effect, params).unwrap()];
+            assert_eq!(styled_group(&n, true), styled, "{what}");
+        }
+    }
 
     /// A radial or diamond gradient with a negative aspect ratio is at the same place as one with the
     /// ratio's size, which is what a Transform effect makes of it. A conic one sweeps the other way.

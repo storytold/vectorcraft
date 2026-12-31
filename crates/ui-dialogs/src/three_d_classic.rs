@@ -534,7 +534,8 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
             let at = egui::Rect::from_two_pos(view.to_screen(quad[0]), view.to_screen(quad[2]));
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
-            Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
+            let picture = Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
+            crate::graphics::note_drawing(ui.ctx(), picture.id);
         }
         let rules = BoxRules::default().with_scale(ScaleRule::Free).with_aspect_linked(false).with_allow(BoxAllow::new(true, false, false));
         let output = TransformBox::new(tl!("Art box"), Bind::bound(&mut state), rect, 0.0)

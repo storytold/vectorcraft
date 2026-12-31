@@ -258,21 +258,31 @@ impl Node {
         self.visible && self.shows_drawn_art()
     }
 
+    /// [`Node::shows_art`] in an export, which leaves template layers out: the art in them does not count.
+    pub fn shows_exported_art(&self) -> bool {
+        self.visible && self.shows_art_with(false)
+    }
+
     /// [`Node::shows_art`] for an object its container draws, whatever its own visibility.
     pub(crate) fn shows_drawn_art(&self) -> bool {
-        if self.is_guide() {
+        self.shows_art_with(true)
+    }
+
+    /// [`Node::shows_drawn_art`], in which the art of template layers counts only with `templates`.
+    fn shows_art_with(&self, templates: bool) -> bool {
+        if self.is_guide() || (!templates && self.is_template()) {
             return false;
         }
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
                 let paints_members = self.appearance.paints_members();
-                self.drawn_children().any(|child| child.shows_drawn_art() || (paints_members && child.has_member_shape()))
+                self.drawn_children().any(|child| child.shows_art_with(templates) || (paints_members && child.has_member_shape()))
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
                 // Crop Marks go around the frame whatever it holds.
                 let marked = self.appearance.has_crop_marks() || clip.clip_crop_marks().is_some_and(|marks| marks.visible);
-                if marked || members.any(|child| child.shows_art()) || self.appearance.paints_members() {
+                if marked || members.any(|child| child.visible && child.shows_art_with(templates)) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();

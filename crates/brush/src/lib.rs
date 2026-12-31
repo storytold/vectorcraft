@@ -17,11 +17,16 @@ mod defaults;
 mod reach;
 pub mod stored_art;
 pub mod track;
+mod type_boxes;
 mod warp;
 pub use reach::{
     Room, draws_with_brush, edge_reach, instance_edge_reach, instance_reach, largest_copy, reach, reach_inside, reach_within, room, room_along,
 };
-pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width, strokes_bend};
+pub use type_boxes::{is_sized_by_type, with_laid_out_type};
+pub use warp::{
+    art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width, scatter_art_width_in,
+    strokes_bend,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
 pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -1430,11 +1435,7 @@ impl BrushLookup {
         art_box: impl FnOnce(&Node) -> Option<Rect>,
     ) -> Option<f64> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
-        let measured = |art: &Node| {
-            warp::Room::Size(&mut *left).charge(art, || warp::anchors_of(art));
-            if *left == 0 { None } else { art_box(art) }
-        };
-        random_reach(&brush, path, &stroke, measured)
+        random_reach_measured(&brush, path, &stroke, Some(doc), Some(left), art_box)
     }
 
     /// The pieces that the stroke's brush draws along `path`: [`Self::pieces_along`], or for a brush
@@ -2391,8 +2392,30 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
 /// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
 /// when the brush draws nothing along `bp`.
 pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    random_reach_measured(brush, bp, stroke, None, None, art_box)
+}
+
+/// [`random_reach`] with inline graphics in brush art sized by `doc`.
+pub fn random_reach_in(
+    doc: &Document,
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    art_box: impl FnOnce(&Node) -> Option<Rect>,
+) -> Option<f64> {
+    random_reach_measured(brush, bp, stroke, Some(doc), None, art_box)
+}
+
+fn random_reach_measured(
+    brush: &Brush,
+    bp: &BezPath,
+    stroke: &StrokeLayer,
+    doc: Option<&Document>,
+    left: Option<&mut usize>,
+    art_box: impl FnOnce(&Node) -> Option<Rect>,
+) -> Option<f64> {
     if let Some((stroke, placed)) = file_stroke(stroke) {
-        let reach = random_reach(brush, &(placed.inverse() * bp), &stroke, art_box)?;
+        let reach = random_reach_measured(brush, &(placed.inverse() * bp), &stroke, doc, left, art_box)?;
         return Some(reach * vectorcraft_doc::image_quad::max_stretch(placed));
     }
     let brush = with_stroke_settings(brush, stroke);
@@ -2401,7 +2424,7 @@ pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: 
     match &brush.kind {
         BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
         BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
-        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
+        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, doc, left, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
     }
 }
@@ -2496,11 +2519,13 @@ fn pieces_along(
     (origin, source_path, values): (craft_geom::Vec2, Option<&BezPath>, Option<&mut ContourValues>),
     (budget, room): (&mut BrushSymbolBudget<'_>, &mut warp::Room<'_>),
 ) -> (Vec<Node>, BlendMode) {
-    let brush = with_stroke_settings(brush, stroke);
-    let brush = brush.as_ref();
     let w = stroke_weight(stroke);
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key));
     let owner = owner.as_deref().unwrap_or(doc);
+    let brush = with_stroke_settings(brush, stroke);
+    // No layout for a brush whose art there is no room for.
+    let brush = if room.takes_none(&brush.art()) { brush } else { with_laid_out_type(doc, brush) };
+    let brush = brush.as_ref();
     let name = brush.name.as_str();
     let salt = seed_name(owner, name);
     let mut own = ContourValues::default();
@@ -2605,9 +2630,10 @@ fn pieces_along(
         } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
             // separated, a color with no ink on this plate also looks like paper white.
-            if out.iter().any(|piece| brush_has_knockout(piece, plate)) {
+            let discards_white = |paint: &Paint| plate.discards_white(paint);
+            if out.iter().any(|piece| brush_has_knockout(piece, &discards_white)) {
                 for piece in &mut out {
-                    darken_brush_paints(piece, plate);
+                    darken_brush_paints(piece, &discards_white);
                 }
             } else {
                 blend = BlendMode::Darken;
@@ -2743,58 +2769,75 @@ pub fn mark_own_overprints(n: &mut Node) {
     }
 }
 
-/// Whether the brush draws any paper-white paint that must knock out.
-fn brush_has_knockout(n: &Node, plate: &vectorcraft_doc::BrushPlate) -> bool {
-    if !n.visible || n.opacity <= 0.0 {
+/// Whether the brush draws any paper-white paint that must knock out, those in objects with a blend mode
+/// of their own included.
+fn brush_has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+    has_knockout(n, discards_white, true, false)
+}
+
+/// In preview, the piece root draws regardless of visibility, and whites in blended objects do not knock out.
+fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, on_plate: bool, forced: bool) -> bool {
+    if !(forced || n.visible) || n.opacity <= 0.0 || !on_plate && n.blend != BlendMode::Normal {
         return false;
     }
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             return vectorcraft_doc::split_clipping_path(children).is_some_and(|(clip, rest)| {
                 let paint = clip.clip_paint();
-                paint.background.iter().chain(&paint.fill).chain(&paint.stroke).chain(rest.map(Arc::as_ref)).any(|n| brush_has_knockout(n, plate))
+                paint
+                    .background
+                    .iter()
+                    .chain(&paint.fill)
+                    .chain(&paint.stroke)
+                    .chain(rest.map(Arc::as_ref))
+                    .any(|n| has_knockout(n, discards_white, on_plate, false))
             });
         }
         NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
-            return children.iter().any(|c| brush_has_knockout(c, plate));
+            return children.iter().any(|c| has_knockout(c, discards_white, on_plate, false));
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
         _ => return false,
     }
-    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| {
-        item.visible()
-            && item.opacity() > 0.0
-            && item.blend() == BlendMode::Normal
-            && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
-            && plate.discards_white(item.paint())
-    }) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
-        r.inline.is_none() && (plate.discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && plate.discards_white(&r.style.stroke))
-    }))
+    n.appearance.items.iter().chain(frame_paint_items(n)).any(|item| item_knocks_out(item, discards_white))
+        || matches!(&n.kind, NodeKind::Text(t) if text_knocks_out(t, discards_white, on_plate))
 }
 
-/// Where a brush has a knockout, composite its other paints individually in drawing order.
-fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
-    if !n.visible || n.opacity <= 0.0 {
-        return;
-    }
-    match &mut n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {}
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for child in children {
-                darken_brush_paints(Arc::make_mut(child), plate);
-            }
-            return;
-        }
-        // Artwork painted as an object (such as a scatter image) overprints as a whole.
-        _ => {
-            if n.blend == BlendMode::Normal {
-                n.blend = BlendMode::Darken;
-            }
-            return;
-        }
-    }
+/// In preview, white space and zero-width format controls knock out only where they draw a decoration.
+fn text_knocks_out(t: &vectorcraft_doc::TextObject, discards_white: &dyn Fn(&Paint) -> bool, on_plate: bool) -> bool {
+    // A soft hyphen shows where a line breaks after it.
+    let blank = |c: char| c.is_whitespace() || c != '\u{AD}' && vectorcraft_text::is_format_control(c);
+    let mut bars = None;
+    t.runs.iter().enumerate().any(|(i, r)| {
+        r.inline.is_none()
+            && (r.style.fill_opacity > 0.0 && discards_white(&r.style.fill)
+                || r.style.stroke_width > 0.0 && r.style.stroke_opacity > 0.0 && discards_white(&r.style.stroke))
+            && (on_plate
+                || !r.text.chars().all(blank)
+                || (r.style.underline || r.style.strikethrough)
+                    && bars
+                        .get_or_insert_with(|| {
+                            let db = vectorcraft_text::FontDb::global();
+                            vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t)
+                        })
+                        .iter()
+                        .any(|(run, _)| *run == i))
+    })
+}
+
+/// Whether `item` paints in the Normal blend mode with a white that must knock out.
+fn item_knocks_out(item: &AppearanceItem, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+    item.visible()
+        && item.opacity() > 0.0
+        && item.blend() == BlendMode::Normal
+        && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0)
+        && discards_white(item.paint())
+}
+
+/// Give the fills and strokes of `n` in the Normal blend mode Darken, but for a white that must knock out.
+fn darken_items(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
     for item in brush_paint_items(n) {
-        if item.paint().is_none() || plate.discards_white(item.paint()) || item.blend() != BlendMode::Normal {
+        if item.paint().is_none() || discards_white(item.paint()) || item.blend() != BlendMode::Normal {
             continue;
         }
         match item {
@@ -2802,12 +2845,108 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
             AppearanceItem::Stroke(s) => s.blend = BlendMode::Darken,
         }
     }
+}
+
+/// Where a brush has a knockout, composite its other paints individually in drawing order.
+fn darken_brush_paints(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    if !n.visible || n.opacity <= 0.0 {
+        return;
+    }
+    match &mut n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for child in children {
+                darken_brush_paints(Arc::make_mut(child), discards_white);
+            }
+        }
+        _ => darken_brush_leaf(n, discards_white),
+    }
+}
+
+/// Darken the paints of a brush leaf, or the whole object when it paints as one.
+fn darken_brush_leaf(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) {
+        if n.blend == BlendMode::Normal {
+            n.blend = BlendMode::Darken;
+        }
+        return;
+    }
+    darken_items(n, discards_white);
     if let NodeKind::Text(t) = &mut n.kind {
         for run in &mut t.runs {
-            run.style.overprint_fill = !run.style.fill.is_none() && !plate.discards_white(&run.style.fill);
-            run.style.overprint_stroke = run.style.has_stroke() && !plate.discards_white(&run.style.stroke);
+            run.style.overprint_fill = !run.style.fill.is_none() && !discards_white(&run.style.fill);
+            run.style.overprint_stroke = run.style.has_stroke() && !discards_white(&run.style.stroke);
         }
     }
+}
+
+/// Give the paints of `pieces`, the art of a brush on an overprinting stroke, the Darken blend mode that shows
+/// them overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
+/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. In a
+/// brush without such a white, an isolated or knockout group darkens as one picture. With one anywhere in the brush,
+/// also in an object with a blend mode of its own or on white space, only the paints in the group darken, as in the
+/// separations to PDF: in an isolated group they don't reach the art below, which the group covers. An object whose
+/// effects make pixels or a solid of it (`remakes`), which are drawn over nothing, darkens as one picture unless it
+/// holds such a white, and so does type, with its inline graphics and color glyphs: groups around it see the mode of
+/// an object, not the overprint of its characters. An object with a blend mode of its own blends as one picture in
+/// that mode. The root of a piece draws regardless of visibility.
+pub fn darken_overprinting_art(pieces: &mut [Node], discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool) {
+    let whole_groups = !pieces.iter().any(|piece| brush_has_knockout(piece, discards_white));
+    for piece in pieces {
+        darken_art(piece, discards_white, remakes, whole_groups);
+    }
+}
+
+/// [`darken_overprinting_art`] for `n`. With `whole_groups`, an isolated or knockout group darkens as one picture.
+fn darken_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool, whole_groups: bool) {
+    if n.opacity <= 0.0 || n.blend != BlendMode::Normal {
+        return;
+    }
+    let one_picture = whole_groups && (n.isolate || n.knocks_out(false)) || remakes(&n.appearance.effects) || matches!(n.kind, NodeKind::Text(_));
+    if one_picture && !art_knocks_out(n, discards_white) {
+        n.blend = BlendMode::Darken;
+        return;
+    }
+    match &mut n.kind {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            for child in children {
+                if child.visible {
+                    darken_art(Arc::make_mut(child), discards_white, remakes, whole_groups);
+                }
+            }
+            // The group's own fills and strokes.
+            darken_items(n, discards_white);
+        }
+        _ => {
+            darken_brush_leaf(n, discards_white);
+            // An effect that changes shapes, or a perspective, draws the outlines of the characters. With one that
+            // makes pixels or a solid of them too, the object covers what is below.
+            let covers = remakes(&n.appearance.effects);
+            if let NodeKind::Text(t) = &mut n.kind
+                && !covers
+            {
+                t.runs.iter_mut().for_each(|run| run.style.outlines_darken = true);
+            }
+        }
+    }
+}
+
+/// Whether a white that Discard White Overprint knocks out (`discards_white`) in `n`, art of a brush on an
+/// overprinting stroke, covers what is below: one of its objects', or of a group's own fills and strokes. An
+/// object with a blend mode of its own blends as one picture in that mode, so no white in it does.
+pub fn art_knocks_out(n: &Node, discards_white: &dyn Fn(&Paint) -> bool) -> bool {
+    fn group_paints(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, forced: bool) -> bool {
+        (forced || n.visible)
+            && n.opacity > 0.0
+            && n.blend == BlendMode::Normal
+            && match &n.kind {
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    n.appearance.items.iter().any(|item| item_knocks_out(item, discards_white))
+                        || children.iter().any(|c| group_paints(c, discards_white, false))
+                }
+                _ => false,
+            }
+    }
+    has_knockout(n, discards_white, false, true) || group_paints(n, discards_white, true)
 }
 
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.

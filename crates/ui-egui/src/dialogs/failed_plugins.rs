@@ -85,7 +85,7 @@ fn report_retry(app: &mut VectorcraftApp, retried: Result<Value, String>) {
             let retried = r.get("retried").and_then(Value::as_array).cloned().unwrap_or_default();
             let loaded = retried.iter().filter(|row| row.get("loaded") == Some(&Value::Bool(true))).count().to_string();
             let count = retried.len().to_string();
-            app.status(crate::i18n::fmt(tl!("Plug-ins loaded on retry: {loaded} of {count}"), &[("loaded", &loaded), ("count", &count)]));
+            app.status(crate::i18n::fmt(tl_later!("Plug-ins loaded on retry: {loaded} of {count}"), &[("loaded", &loaded), ("count", &count)]));
         }
         Err(e) => app.status(e),
     }
