@@ -996,7 +996,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks the file destination again before the worker opens the connection.
+/// Checks the file destination again before the worker opens the connection. A folder that does not answer within the
+/// time limit of a write fails the send.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_send_connection(
     connection: &vectorcraft_cut::device::Connection,
@@ -1005,7 +1006,8 @@ fn open_send_connection(
 ) -> std::io::Result<Box<dyn vectorcraft_cut::send::Port + Send>> {
     if let (vectorcraft_cut::device::Connection::File { path }, Some(source)) = (connection, source) {
         let source = source.writing(Some(language.id()));
-        io::save::check_source_overwrite(Some(&source), &path.to_string_lossy()).map_err(std::io::Error::other)?;
+        let path = path.to_string_lossy().into_owned();
+        vectorcraft_cut::device::within_write_timeout(move || io::save::check_source_overwrite(Some(&source), &path).map_err(std::io::Error::other))?;
     }
     connection.open()
 }
