@@ -1069,6 +1069,7 @@ pub(crate) fn clock_date(s: &mut Session, key: &str, given: Option<Option<i64>>)
 /// The Transparency panel's state ([`Session::transparency_info`]).
 pub use opacitymask::TransparencyInfo;
 
+pub(crate) use xform::repeats_artboards;
 /// Eyedropper Options (`Prefs::eyedropper`).
 pub use xform::{AppearanceAttrs, EyedropperAttrs, EyedropperOptions, FillAttrs, StrokeAttrs};
 

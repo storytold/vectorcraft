@@ -19038,6 +19038,17 @@ Group Selection drag that moved direct-selected anchors (`path.moveAnchors`), it
 objects selected whole by the same distance. Its journal entry records the `strokes`, `corners` and `patterns` it
 used, as a transform's does.
 
+After `artboard.move`, `artboard.duplicate` or a move or Alt-drag copy with the Artboard tool,
+`object.transformAgain` moves the same artboards again by the same distance, or copies the copies, so repeated copies
+make an evenly spaced row. It needs no selection, finds the artboards after they are reordered, and uses the
+`moveArt`, `patterns` and `lockedAndHidden` values of the move. With `moveArt`, it takes the art that is on those
+artboards by then, as `artboard.move` does, and the `matchedArt` that the move took while it still touches one of them.
+`copy`, `patterns` and `lockedAndHidden` in its own
+params take precedence. It replies as `artboard.move` does. When all of those artboards have been deleted, it fails and
+changes nothing. A move by 0 without `copy` keeps the transform before it. `artboards: false` repeats the transform of
+objects before the artboard move instead, on the selection. The journal records `artboards: true`, which fails when
+the last transform was not an artboard move, and a saved step without it transforms objects.
+
 Character strokes in a symbol's art already scale with the instance's transform. Other strokes, including type path
 strokes, keep their weight by default. With the preference `scaleSymbolArtStrokes` on (General › Scale Strokes in
 Symbol Instances, off by default) and strokes on, a scale by k also multiplies the instance's own art stroke scale
@@ -20999,7 +21010,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   that instance only (see [Scale Strokes & Effects](#scale-strokes--effects)). Off, those strokes keep their weight.
   Character strokes already scale with the instance's transform.
 - `transformAgainFollowsHistory` (General › Transform Again Follows Undo History, off by default): on, `edit.undo` and
-  `edit.redo` also put back what `object.transformAgain` repeats (a transformation or a perspective move) as it was on
+  `edit.redo` also put back what `object.transformAgain` repeats (a transformation, a perspective move or an artboard move) as it was on
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
   past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
