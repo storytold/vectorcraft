@@ -224,7 +224,7 @@ fn same_extras(have: &NodeExtras, wanted: &NodeExtras) -> bool {
 
 /// Replace the art of each opacity mask in tree `n` through `replace`, each object before its children. The art
 /// is not searched for masks of its own. Only the nodes on the way to a mask are copied.
-fn replace_mask_art(n: &mut Arc<Node>, replace: &mut dyn FnMut(Arc<Node>) -> Arc<Node>) {
+pub(crate) fn replace_mask_art(n: &mut Arc<Node>, replace: &mut dyn FnMut(Arc<Node>) -> Arc<Node>) {
     if n.extras().mask.is_some()
         && let Some(mask) = Arc::make_mut(n).extras_if_any().and_then(|e| e.mask.as_deref_mut())
     {

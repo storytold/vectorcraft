@@ -578,7 +578,8 @@ impl Exporter<'_> {
                 if self.paint_may_mix(&first.style.fill, true, Some(Affine::IDENTITY)) {
                     return None;
                 }
-                let alike = |s: &vectorcraft_doc::CharStyle| s.fill == first.style.fill && s.overprint_fill == first.style.overprint_fill;
+                let fill = |s: &vectorcraft_doc::CharStyle| (s.fill.clone(), s.fill_opacity, s.overprint_fill);
+                let alike = |s: &vectorcraft_doc::CharStyle| fill(s) == fill(&first.style);
                 if t.runs.iter().any(|r| r.inline.is_some() || r.style.has_stroke() || !alike(&r.style)) {
                     return None;
                 }
@@ -588,7 +589,10 @@ impl Exporter<'_> {
                 {
                     return None;
                 }
-                let Some(area) = self.painted_box(n).filter(|_| !first.style.fill.is_none()) else { return Some(()) };
+                // Like a row, a fill at zero opacity is written and can knock out paint below it.
+                let Some(area) = self.painted_box(n).filter(|_| !first.style.fill.is_none()) else {
+                    return Some(());
+                };
                 let overprint = self.overprints(first.style.overprint_fill, &first.style.fill);
                 found.add(Painted { area, overprint, opaque: None, unknown: false })
             }

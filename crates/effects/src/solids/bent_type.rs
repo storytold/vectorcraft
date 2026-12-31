@@ -100,19 +100,21 @@ fn is_left_out(c: &Node) -> bool {
     c.extras().inline_art || c.extras().warp_piece
 }
 
-/// The subpaths of `c`, one of the outlines of bent type. A clip group, the tiles of a pattern fill,
-/// gives the path that clips it, which is the outline the tiles fill. Art that [`is_left_out`] gives
-/// none.
+/// The subpaths of `c`, one of the outlines of bent type, after the geometry effects on it. A clip group,
+/// the tiles of a pattern fill, gives the path that clips it, which is the outline the tiles fill. Art
+/// that [`is_left_out`] gives none.
 fn outline_of(c: &Node) -> Vec<SubPath> {
     fn add(c: &Node, out: &mut Vec<SubPath>) {
         if is_left_out(c) {
             return;
         }
-        if let Some(path) = c.path_data() {
-            // The fills and strokes of one outline, taken apart, repeat it.
-            if !out.ends_with(&path.subpaths) {
-                out.extend(path.subpaths.iter().cloned());
-            }
+        if c.path_data().is_some() {
+            super::walk_type_shapes(c, &mut |_, path| {
+                // The fills and strokes of one outline, taken apart, repeat it.
+                if !out.ends_with(&path.subpaths) {
+                    out.extend(path.subpaths.iter().cloned());
+                }
+            });
             return;
         }
         let clip = c.clipping_path().map(std::slice::from_ref);
@@ -133,7 +135,11 @@ fn first_paints(outlines: &[Arc<Node>]) -> Option<Vec<AppearanceItem>> {
             return false;
         }
         if first.is_empty() && c.path_data().is_some() {
-            *first = c.appearance.items.iter().filter(|i| crate::paints(i)).cloned().collect();
+            super::walk_type_shapes(c, &mut |c, path| {
+                if first.is_empty() && !path.is_empty() {
+                    *first = c.appearance.items.iter().filter(|i| crate::paints(i)).cloned().collect();
+                }
+            });
         }
         c.children().into_iter().flatten().fold(c.clips(), |tiles, c| look(c, first) || tiles)
     }
