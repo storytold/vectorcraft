@@ -343,13 +343,11 @@ fn events_use_any_file_only_while_the_person_allows_it() {
         assert!(w.folder.path().join("outside/d.svg").is_file(), "{folders:?}");
         let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script.clone())], Desc::Missing);
         assert_eq!(finish(&mut w, &answer), Ok(Some(text("ran"))), "{folders:?}");
-        // The error of a script names its file as the event may see it.
-        let failing = w.folder.path().join("outside/fails.js");
-        let full = failing.to_string_lossy().into_owned();
-        std::fs::write(&failing, format!("throw new Error({})", json!(full))).unwrap();
-        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, Desc::File(failing))], Desc::Missing);
+        // The error names the included file in full, as the event may see it.
+        let failing = failing_script(&w, "outside");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, failing)], Desc::Missing);
         let error = finish(&mut w, &answer).unwrap_err();
-        assert!(error.message.contains(&full), "{folders:?}: {error:?}");
+        assert!(names_the_folder(&w, &error), "{folders:?}: {error:?}");
 
         crate::agents::set_files_outside_folders(&mut w.app, false).unwrap();
         assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(Desc::Missing)), "{folders:?}");
@@ -990,6 +988,36 @@ fn a_script_that_fails_or_cannot_be_read_gives_its_error() {
     assert_eq!(number(w.ask(DO_SCRIPT, vec![(codes::DIRECT, outside)])), -10000);
     assert_eq!(number(w.ask(DO_SCRIPT, vec![(codes::DIRECT, Desc::Int(1))])), -1700);
     assert_eq!(number(w.ask(DO_SCRIPT, vec![])), -1715);
+}
+
+/// A script in `folder` of the window's folder that includes a file whose error holds that file's path.
+fn failing_script(w: &Window, folder: &str) -> Desc {
+    let folder = w.folder.path().join(folder);
+    std::fs::write(folder.join("fails.jsxinc"), "throw new Error($.fileName);").unwrap();
+    std::fs::write(folder.join("fails.js"), "#include \"fails.jsxinc\"").unwrap();
+    Desc::File(folder.join("fails.js"))
+}
+
+/// Whether `error` holds the full path of a file in the window's folder.
+fn names_the_folder(w: &Window, error: &EventError) -> bool {
+    error.message.contains(w.folder.path().file_name().unwrap().to_str().unwrap())
+}
+
+/// The error of a script names its files in full only while they are still in a read folder when the script ends.
+#[test]
+fn a_script_error_follows_a_change_of_the_folders() {
+    for narrowed in [false, true] {
+        let mut w = Window::new();
+        let script = failing_script(&w, "in");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script)], Desc::Missing);
+        poll(&mut w.app, &w.ctx);
+        if narrowed {
+            let out = w.folder.path().join("out");
+            w.app.set_automation_roots(AutomationRoots::new(&[&out], &[&out]).unwrap());
+        }
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(error.message.contains("fails.jsxinc") && names_the_folder(&w, &error) != narrowed, "{error:?}");
+    }
 }
 
 #[test]

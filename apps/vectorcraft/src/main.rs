@@ -416,7 +416,7 @@ Options:
                                  --automation-read-root and --automation-write-root,
                                  or neither while Preferences › AI Integrations lets
                                  agents use files outside their folders
-  --control-token<token>        The token control connections send first
+  --control-token <token>        The token control connections send first
                                  (or VECTORCRAFT_CONTROL_TOKEN)
   --control-token-file <file>    Read that token from <file>
                                  (or VECTORCRAFT_CONTROL_TOKEN_FILE)

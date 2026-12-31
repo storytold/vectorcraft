@@ -127,7 +127,7 @@ The setting has the same effect on `vectorcraft --control` started with neither 
   commands still run in the agent folders meanwhile, but a dialog that they answer is refused its files too.
 - An app started with `--control` does not follow the two rules above. An open dialog does not hold back the calls of a
   session without folders. After the setting is turned off, the next request of another client gives an open dialog the
-  access of the app's launch options again: its folders, or any file when the app was started without folders.
+  access of the app's launch options again: its folders, or no file when the app was started without folders.
 
 ### Command catalogue (headless vs remote)
 

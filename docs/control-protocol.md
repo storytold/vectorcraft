@@ -99,7 +99,7 @@ fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not sho
 Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
 Allow Agent Control saved as off still refuses them then. The commands read and write only inside the window's folders: those given with `--control`
 ([Confining file access](#confining-file-access)), otherwise the ones saved in Preferences › AI Integrations
-(`Documents/ArtCraft/Agents/VectorCraft` when none is set). A command on a file outside them fails, and the error says where
+(`Documents/ArtCraft/Agents/VectorCraft` when none is set). A command that names a file outside them fails, and the error says where
 the folders are set. Commands that use no file, such as `count` or `get name`, work without folders. While *Let agents use
 files outside their folders* is on in Preferences › AI Integrations, the commands can use any file, except in a window that
 was started with `--control` and folders. A document's `file`

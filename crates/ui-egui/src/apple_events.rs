@@ -336,8 +336,13 @@ fn finish_script(app: &mut VectorcraftApp) {
     let report = if let Access::Refused(e) = access {
         Err(e)
     } else if same_run {
-        // The report names files as the event that started the script may see them, whatever a request since may use.
-        let report = file_access::confine(wait.roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| app.session.shown_script_report()));
+        // The report names files as both the event that started the script and an event now may see them: the folders can
+        // have changed since.
+        let roots = match (&wait.roots, app.event_roots()) {
+            (Some(started), Some(now)) => Some(started.intersect(&now)),
+            (started, now) => started.clone().or(now),
+        };
+        let report = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| app.session.shown_script_report()));
         report.unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
     } else {
         Err(no_report())
