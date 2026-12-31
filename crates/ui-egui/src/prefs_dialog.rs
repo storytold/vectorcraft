@@ -30,6 +30,8 @@ use vectorcraft_ui_dialogs::prefs_dialog::controls;
 use vectorcraft_ui_dialogs::prefs_dialog::descriptions;
 mod model;
 pub(crate) mod moved;
+#[cfg(not(target_arch = "wasm32"))]
+mod outside_folders;
 use vectorcraft_ui_dialogs::prefs_dialog::placement;
 mod runtime;
 use vectorcraft_ui_dialogs::prefs_dialog::script_access;
@@ -128,7 +130,7 @@ pub(crate) fn switch_name(app: &VectorcraftApp, lang: crate::i18n::Lang, key: &s
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
-/// framework's Agents page draws all but the first of the window's own two.
+/// framework's Agents page draws all but Let AI agents use this window and [`outside_folders`].
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> Vec<(&'static str, String, String)> {
     let Some(launcher) = launcher_decides(app) else { return Vec::new() };
@@ -148,7 +150,8 @@ fn agent_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> Vec<(&'static s
     };
     let named = |template: &str| crate::i18n::fmt(template, &[("app", crate::os_window::name())]);
     let names = |&(id, english): &(&str, &str)| (crate::agents::PAGE_TITLE, named(english), named(crate::i18n::tr_id(lang, id, english)));
-    words.iter().map(names).collect()
+    let outside = ("", tl_later!("Let agents use files outside their folders"));
+    words.iter().chain([&outside]).map(names).collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -242,6 +245,9 @@ pub struct PrefsWindow {
     /// What the last press of a copy button on AI Integrations did, shown under the buttons.
     #[cfg(not(target_arch = "wasm32"))]
     agent_setup_copied: Option<agent_setup::Copied>,
+    /// AI Integrations › Let agents use files outside their folders: its question, and why the last press did nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    outside_folders: outside_folders::Asked,
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
@@ -549,6 +555,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         script_access,
         #[cfg(not(target_arch = "wasm32"))]
         agent_setup_copied: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        outside_folders: Default::default(),
         automated: false,
         given_folders: Default::default(),
         folders_before_pass: None,

@@ -5073,8 +5073,8 @@ fn replacing_a_placed_document_in_an_envelope_keeps_its_look() {
     }
 }
 
-/// Break Link on a placed document in an envelope that is in the art of a symbol, a pattern or an opacity mask
-/// leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
+/// Embed on a placed document in an envelope that is in the art of a symbol, a graph design, a pattern or an opacity
+/// mask leaves the box that the envelope maps from: the frame of a file placed at the bounds of its art, which
 /// has the stroke of that art in it.
 #[test]
 fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelope() {
@@ -5087,7 +5087,7 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
     d.raise_next_id(1000);
     let src = dir.file("bar.vectorcraft");
     write(&src, &vectorcraft_format::save_file(&d));
-    for stored in ["symbol", "pattern", "opacity mask"] {
+    for stored in ["symbol", "graph design", "pattern", "opacity mask"] {
         let mut s = session();
         let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
         let id = NodeId(r["ids"][0].as_u64().unwrap());
@@ -5100,6 +5100,7 @@ fn embedding_a_placed_document_in_a_stored_envelope_keeps_the_box_of_the_envelop
         d.remove(envelope).unwrap();
         match stored {
             "symbol" => d.symbols.push(vectorcraft_doc::Symbol { name: "Stored".into(), art: Arc::new(art), dynamic: false }),
+            "graph design" => d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Stored".into(), art: Arc::new(art) }),
             "pattern" => d.patterns.push(vectorcraft_doc::PatternDef::new("Stored", vec![Arc::new(art)])),
             _ => {
                 let mut owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
@@ -10474,6 +10475,97 @@ fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
         assert_eq!(effects, 0, "no effects are left, shadow {shadow}");
         assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file, shadow {shadow}");
         assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document, shadow {shadow}");
+    }
+}
+
+/// Expand Appearance of a Transform effect on a placed document, or on a group that holds one, brings the
+/// pattern that the file's art is painted with into the document, also when the document has another
+/// pattern of that name. So does a group's Transform whose copies each carry a shadow. The art looks as
+/// before, and the command is one undo step.
+#[test]
+fn expanding_a_moved_placed_document_keeps_the_patterns_of_its_file() {
+    let dir = Folder::new("placed-moved-patterns");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    brushed_tile(&mut d, "Tile", 10.0, None);
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for (grouped, shadow) in [(false, false), (true, false), (true, true)] {
+        let case = format!("grouped: {grouped}, shadow: {shadow}");
+        let mut s = session();
+        let placed = place(&mut s, &src);
+        brushed_tile(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), "Tile", 4.0, None);
+        let id = if grouped { NodeId(s.execute("object.group", &json!({"ids": [placed.0]})).unwrap()["id"].as_u64().unwrap()) } else { placed };
+        if shadow {
+            let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
+        }
+        let params = json!({"moveV": 60, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+        let before = picture(&s);
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+
+        let d = &s.doc().unwrap().doc;
+        let mut tiles = vec![];
+        d.node(id).unwrap().walk(&mut |n| {
+            tiles.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(d.pattern(pattern).map(|p| p.tile.width())),
+                _ => None,
+            }));
+        });
+        assert_eq!(tiles, [Some(10.0); 2], "{case}: the original and its copy have the tile of the file");
+        assert_eq!(d.pattern("Tile").unwrap().tile.width(), 4.0, "{case}: the document keeps its own pattern");
+        let share = changed(&before, &picture(&s));
+        assert!(share < 0.005, "{case}: {share} of the picture changed");
+    }
+}
+
+/// Expand Appearance and Expand of a Transform effect on a placed document warn when a blend in the pattern
+/// that joins the document stays live because of its color adjustment, so that the random Transform effects
+/// of its keys take new values. A blend without an adjustment becomes a group with the values it has.
+#[test]
+fn expanding_a_placed_document_tells_that_a_blend_in_its_pattern_takes_new_random_values() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let dir = Folder::new("placed-random-blend-tile");
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for adjusted in [true, false] {
+        let src = dir.file(&format!("card-{adjusted}.vectorcraft"));
+        let key = |id: u64, x: f64| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 2.0, x + 2.0, 4.0)), look(RED));
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 3, "random": true})));
+            Arc::new(n)
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(922), NodeKind::Blend { children: vec![key(920, 1.0), key(921, 9.0)], spec: Box::new(spec) });
+        if adjusted {
+            blend.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        }
+        let mut d = Document::new(100.0, 50.0);
+        brushed_tile(&mut d, "Tile", 20.0, None);
+        d.patterns[0].art.push(Arc::new(blend));
+        d.raise_next_id(923);
+        tiled_card(&mut d, "Tile");
+        write(&src, &vectorcraft_format::save_file(&d));
+
+        for command in ["effect.expandAppearance", "object.expand"] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let params = json!({"moveV": 60, "copies": 1});
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            let params = if command == "object.expand" { json!({"object": true, "fill": false, "stroke": false}) } else { json!({"ids": [id.0]}) };
+            let reply = s.execute(command, &params).unwrap();
+            let given = reply["warningDetails"].as_array().into_iter().flatten();
+            let given = given.filter(|w| *w == vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED).count();
+            assert_eq!(given, usize::from(adjusted), "{command}, adjusted {adjusted}: {reply}");
+            let blends = s.doc().unwrap().doc.pattern("Tile").unwrap().art.iter().filter(|n| matches!(n.kind, NodeKind::Blend { .. })).count();
+            assert_eq!(blends, usize::from(adjusted), "{command}, adjusted {adjusted}: the blend in the tile");
+        }
     }
 }
 

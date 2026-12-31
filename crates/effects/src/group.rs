@@ -56,8 +56,9 @@ pub(crate) use three_d::{
     with_three_d_members_drawn,
 };
 pub use three_d::{
-    counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around,
-    keeps_members_three_d, measuring_three_d_members, reshapes_three_d_members,
+    counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, draws_member_solids, evaluate_container_unprojected,
+    has_paths_only_effects_around, holds_or_clips_members, keeps_members_three_d, measuring_three_d_members, only_holds_members,
+    reshapes_three_d_members,
 };
 
 /// Effect ids of the Pathfinder submenu with their operation, in Illustrator's menu order.
@@ -2713,6 +2714,12 @@ impl Drop for SolidShapes {
     }
 }
 
+/// What `make` makes as the shapes of a solid ([`SolidShapes`]).
+pub(crate) fn in_solid_shapes<R>(make: impl FnOnce() -> R) -> R {
+    let _shapes = SolidShapes::enter();
+    make()
+}
+
 /// Is the art being made what a 3D effect around it builds from ([`SolidShapes`])?
 pub(crate) fn makes_solid_shapes() -> bool {
     SOLID_SHAPES.get()
@@ -5328,6 +5335,19 @@ pub(crate) fn evaluate_container_carrying(
 pub(crate) fn evaluate_live_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let _refused = RefusedScope::enter_drawing(doc);
     evaluated_container(doc, n, None, draws, false, false).map(|(art, _)| art)
+}
+
+/// How the geometry effects of `n`, a group or layer, or a plain group that stands for a live object with
+/// `live`, moved its members when they are evaluated as the canvas draws them ([`evaluate_container`],
+/// [`evaluate_live_container`]). `None` when `n` has no such effects.
+pub(crate) fn container_carry(doc: Option<&Document>, n: &Node, live: bool) -> Option<crate::Carry> {
+    let evaluated = if live {
+        let _refused = RefusedScope::enter_drawing(doc);
+        evaluated_container(doc, n, None, |_| false, false, false)
+    } else {
+        evaluate_container_carrying(doc, n, None, |_| false, false, false)
+    };
+    evaluated.map(|(_, carry)| carry)
 }
 
 /// How many of `shapes` the fill or stroke `i` paints. A fill with [`CLOSED_PARTS`] paints `closed` of
