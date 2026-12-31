@@ -24,7 +24,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SymbolBoxes,
 };
 
-use super::{item_effects, makes_copies};
+use super::{ClipLimit, item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
 
 thread_local! {
@@ -497,31 +497,32 @@ fn with_clips_dropped(d: &Document, layers: &[Arc<Node>], dropped: Dropped) -> D
     out
 }
 
-/// The resources that placed files use if their clipping paths exceed the copy limit.
+/// Counts copies in placed files' clipping paths and returns their resources if they exceed the limit.
 /// `masks`: whether an export that places no symbols writes opacity masks.
 /// `enter_layer` is called for each top-level layer before it is looked into.
-pub(super) fn file_clips_over_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> Option<FileClipResources> {
+pub(super) fn file_clip_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> (ClipLimit, Option<FileClipResources>) {
     let mut tiles = FileTiles::default();
     let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
     copies.counted = Counted::Files;
-    (copies.written(enter_layer) > super::made::limit()).then(|| FileClipResources {
+    let limit = ClipLimit::from_count(copies.written(enter_layer));
+    let resources = limit.passed.then(|| FileClipResources {
         symbols: copies.file_symbols.into_iter().map(str::to_owned).collect(),
         patterns: copies.patterns.into_iter().filter(|(_, own, _)| *own).map(|(name, ..)| name.to_owned()).collect(),
-    })
+    });
+    (limit, resources)
 }
 
-/// Whether the Repeats in the clipping paths of document `d`, without those in its placed files, make more
-/// instances than the limit on generated objects, those of a symbol counted wherever the export draws it. A
-/// writer makes them again for each clip group. `masks` and `enter_layer` are as in [`file_clips_over_limit`].
-pub(super) fn repeats_pass_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> bool {
+/// Counts Repeat instances in local clipping paths each time the export draws them.
+/// `masks` and `enter_layer` are as in [`file_clip_limit`].
+pub(super) fn repeat_clip_limit(d: &Document, masks: bool, enter_layer: &dyn Fn(&Node)) -> ClipLimit {
     // Counting lays out the Repeats around the clip groups, which most documents can do without.
     if !d.any_node(|n| n.clipping_path().is_some_and(|clip| holds(clip, &repeats))) {
-        return false;
+        return ClipLimit::default();
     }
     let mut tiles = FileTiles::default();
     let mut copies = ClipCopies::new(d, &mut tiles, Some(masks), 0, 0);
     copies.counted = Counted::Repeats;
-    copies.written(enter_layer) > super::made::limit()
+    ClipLimit::from_count(copies.written(enter_layer))
 }
 
 /// The names of the symbols and patterns that the art of placed files draws. The document can have others.

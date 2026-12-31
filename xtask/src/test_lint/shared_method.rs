@@ -709,7 +709,7 @@ const OVERLAP_KEEPS: &[Keep] = &[
 const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
     Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
-    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "put_dashes", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
     Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
@@ -1624,7 +1624,7 @@ mod tests {
         assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
         let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
-        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let dashes = "fn put_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
     }
 

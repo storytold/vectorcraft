@@ -2261,6 +2261,55 @@ fn a_spread_gradient_expands_into_whole_bands_for_each_run() {
     }
 }
 
+/// Outline Stroke with `onArt` paints the area of a gradient stroke as a gradient fill, which
+/// `object.expand.info` reports and Expand with only Fill on expands. Without `onArt` the outline takes
+/// the solid fill of the object, and neither has a gradient.
+#[test]
+fn expand_info_reports_the_gradient_of_a_stroke_outlined_on_the_art() {
+    for on_art in [true, false] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 100, "height": 100}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"gradient": white_black()}));
+        run(&mut s, "stroke.set", json!({"weight": 10}));
+        run(&mut s, "effect.apply", json!({"effect": "path.outlineStroke", "item": null, "params": {"onArt": on_art}}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["fill"], &info["gradient"]), (&json!(on_art), &json!(on_art)), "onArt {on_art}");
+        let only_fill = s.execute("object.expand", &json!({"object": false, "stroke": false}));
+        assert_eq!(only_fill.is_ok(), on_art, "onArt {on_art}: {only_fill:?}");
+    }
+}
+
+/// The stroke of a line without length has no area under a butt cap, so Outline Stroke with `onArt`
+/// makes a piece without an outline of it. `object.expand.info` reports no gradient for that piece, and
+/// Expand has nothing to expand.
+#[test]
+fn expand_info_leaves_out_the_gradient_of_a_piece_without_an_outline() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M50 50 L90 50"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "paint.setStroke", json!({"gradient": white_black()}));
+    run(&mut s, "stroke.set", json!({"weight": 10, "cap": "butt"}));
+    run(&mut s, "effect.apply", json!({"effect": "path.outlineStroke", "item": null, "params": {"onArt": true}}));
+    let reported = |s: &mut Session| {
+        let info = run(s, "object.expand.info", json!({}));
+        [info["fill"].clone(), info["gradient"].clone()]
+    };
+    assert_eq!(reported(&mut s), [json!(true), json!(true)], "the line with a length");
+    s.edit("Set up", |d, _| {
+        if let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind {
+            let at = craft_geom::Point::new(50.0, 50.0);
+            *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[at, at], false));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reported(&mut s), [json!(false), json!(false)], "the line without length");
+    let only_fill = s.execute("object.expand", &json!({"object": false, "stroke": false}));
+    assert!(only_fill.is_err(), "{only_fill:?}");
+}
+
 /// A gradient that repeats across a box in more runs than are written (700 runs of 0.2 pt) is not
 /// expanded into its first runs and a flat last color: the fill stays a gradient, and the rest of
 /// the object (its stroke) still expands. `object.expand.info` reports no gradient or fill to

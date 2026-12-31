@@ -25,7 +25,7 @@ use super::name_scopes::{Closure, binders};
 use super::os_paths::is_group;
 use super::{
     File, Hit, Rule, annotation_start, block_close, block_like_close, contains, enclosing_open, is_assignment, is_ident, matching, norm, skip_ws,
-    split_args, statement_end, statement_start, words,
+    split_args, statement_end, statement_start, unparenthesized, words,
 };
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -148,11 +148,7 @@ fn asks_for_any_mask(m: &[u8], at: usize) -> bool {
 
 /// Whether the condition tells that an object has a mask. A `let any =` or a `|_|` can be in front of it.
 fn is_mask_test(text: &str) -> bool {
-    let mut text = text.rsplit(['=', '|']).next().unwrap_or(text);
-    while let Some(inner) = text.strip_prefix('(').and_then(|text| text.strip_suffix(')')) {
-        text = inner;
-    }
-    let object = text.strip_suffix(".extras().mask.is_some()");
+    let object = unparenthesized(text.rsplit(['=', '|']).next().unwrap_or(text)).strip_suffix(".extras().mask.is_some()");
     object.is_some_and(|object| object.bytes().all(|c| is_ident(c) || b".()[]".contains(&c)))
 }
 
@@ -237,6 +233,7 @@ mod tests {
             "whole.extras().mask.clone()",
             "(masked, whole.extras().mask.clone())",
             "if masked || whole.extras().mask.is_some() {\n        return None;\n    }\n    None",
+            "if masked || (whole).extras().mask.is_some() {\n        return None;\n    }\n    None",
             "if n.locked || whole.extras().mask.is_some() || masked {\n        return None;\n    }\n    None",
             "if (masked || whole.extras().mask.is_some()) && ready {\n        return None;\n    }\n    None",
             "let any = (whole.extras().mask.is_some()) || (masked);\n    any.then(OpacityMask::new)",

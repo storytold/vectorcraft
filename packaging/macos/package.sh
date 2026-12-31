@@ -255,10 +255,13 @@ if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
 HOST_ARCH="$(uname -m)"
 if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$HOST_ARCH" = arm64 ) || ( "$ARCH" = x86_64 && "$HOST_ARCH" = x86_64 ) ]]; then
   "$WORK/bin/vectorcraft-cli" --version
+  python3 "$ROOT/packaging/start-check.py" "$APP/Contents/MacOS/VectorCraft"
 elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
   arch -x86_64 "$WORK/bin/vectorcraft-cli" --version
+  # Rosetta runs an app that has only Intel code without arch(1).
+  python3 "$ROOT/packaging/start-check.py" "$APP/Contents/MacOS/VectorCraft"
 else
-  warn "macOS: skipped vectorcraft-cli --version (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta)"
+  warn "macOS: skipped vectorcraft-cli --version and the start check (cannot execute $ARCH binary on $HOST_ARCH host without Rosetta)"
 fi
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"
