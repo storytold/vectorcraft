@@ -231,8 +231,14 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
 }
 
 /// The UI commands that are no result of their own ([`drafts`] tells why).
-const UI_SKIPPED: [&str; 5] =
-    ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE, crate::shortcuts::switches::TOGGLE, crate::shortcuts::switches::WHILE_HELD];
+const UI_SKIPPED: [&str; 6] = [
+    "plugin.dialog",
+    crate::scripts_menu::COMMAND,
+    PALETTE_TOGGLE,
+    crate::shortcuts::switches::TOGGLE,
+    crate::shortcuts::switches::WHILE_HELD,
+    crate::panels::libraries::THUMBNAILS,
+];
 
 /// The palette's results before their names are made distinct: every listed engine command and
 /// plug-in command, UI command, tool, panel and Effect menu item.
@@ -249,7 +255,7 @@ fn drafts() -> Vec<Draft> {
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
     // A UI command that only answers when it runs with no params is no result either, nor are the two that only a row of
-    // Keyboard Shortcuts gives their params.
+    // Keyboard Shortcuts gives their params. The size of the Libraries panel's thumbnails is picked in its panel menu.
     for c in menus::UI_COMMANDS.iter().filter(|c| !UI_SKIPPED.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
