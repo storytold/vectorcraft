@@ -5,10 +5,147 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, image, place, png, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, image, place, png, session, settle, write};
 use crate::*;
 
 include!("../../../engine/src/tests/support/linkwatch.rs");
+
+/// `bytes` with another last byte.
+fn same_size_as(bytes: &[u8]) -> Vec<u8> {
+    let mut other = bytes.to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    other
+}
+
+/// The status of the only linked file, object `id`, in the Links panel and in its Link Info.
+fn panel_statuses(s: &mut Session, id: NodeId) -> [String; 2] {
+    let list = s.links_view_list(&json!({})).unwrap();
+    let info = s.links_view_info(&json!({"id": id.0})).unwrap();
+    [&list["links"][0]["status"], &info["status"]].map(|status| status.as_str().unwrap().to_string())
+}
+
+/// The Links panel and Link Info tell a change of the same size from what the look read. The look reads a
+/// file again that was replaced by one of the same size and time.
+#[test]
+fn the_links_panel_shows_a_change_of_the_same_size_once_the_look_read_the_file() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let dir = Folder::new("watch-panel-contents");
+    let page = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f")], None);
+    for (name, bytes) in [("art.png", png(40, 40, RED)), ("page.pdf", page)] {
+        let path = dir.file(name);
+        let other = same_size_as(&bytes);
+        write(&path, &bytes);
+        settle(&path);
+        let mut s = session();
+        s.prefs.update_links = "manually".into();
+        let id = place(&mut s, &path);
+        assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"], "{name}");
+
+        save(&path, &other);
+        assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"], "{name}: the panel does not read the file");
+        assert_eq!(s.execute("links.check", &json!({})).unwrap()["modified"], 1, "{name}: the command reads it");
+        look(&mut s);
+        assert_eq!(panel_statuses(&mut s, id), ["modified", "modified"], "{name}");
+
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let next = dir.file("next");
+        write(&next, &bytes);
+        std::fs::File::options().write(true).open(&next).unwrap().set_modified(time).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        assert_eq!(panel_statuses(&mut s, id), ["modified", "modified"], "{name}: the panel keeps what the look found");
+        look(&mut s);
+        assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"], "{name}: replaced with the same size and time");
+
+        // The size of a file and its absence tell without a look.
+        save(&path, &[other.as_slice(), &b" "[..]].concat());
+        assert_eq!(panel_statuses(&mut s, id), ["modified", "modified"], "{name}: another size");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(panel_statuses(&mut s, id), ["missing", "missing"], "{name}");
+    }
+}
+
+/// The Links panel shows a changed file outside the folders that the caller which opened the document may
+/// read: the look compares it with the access of the panel.
+#[test]
+fn the_look_compares_a_file_outside_the_folders_of_the_opener_for_the_links_panel() {
+    let dir = Folder::new("watch-panel-opener");
+    let other = Folder::new("watch-panel-opener-roots");
+    let path = dir.file("art.png");
+    let bytes = png(40, 40, RED);
+    write(&path, &bytes);
+    settle(&path);
+    let mut s = session();
+    s.prefs.update_links = "manually".into();
+    place(&mut s, &path);
+    s.active_mut().unwrap().opened_by = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap();
+    save(&path, &same_size_as(&bytes));
+    let status = |s: &mut Session| s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone();
+    assert_eq!(status(&mut s), "ok", "not compared yet");
+    look(&mut s);
+    assert_eq!(status(&mut s), "modified");
+}
+
+/// The status of the Preflight panel's links check and how many links it left unchecked, for Screen and Print.
+fn preflight_links(s: &mut Session) -> [String; 2] {
+    ["screen", "print"].map(|output| {
+        let report = s.preflight_panel_report(&json!({"output": output})).unwrap();
+        let check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+        format!("{} {}", check["status"].as_str().unwrap(), check["notChecked"])
+    })
+}
+
+/// Preflight counts a changed file as not checked until the look has read it. A file found changed stays
+/// changed until the next look.
+#[test]
+fn the_preflight_panel_leaves_a_changed_file_unchecked_until_the_look_read_it() {
+    let dir = Folder::new("watch-preflight-contents");
+    let path = dir.file("art.png");
+    let bytes = png(40, 40, RED);
+    write(&path, &bytes);
+    settle(&path);
+    let mut s = session();
+    s.prefs.update_links = "manually".into();
+    place(&mut s, &path);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"]);
+    save(&path, &same_size_as(&bytes));
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
+    look(&mut s);
+    assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"]);
+
+    save(&path, &bytes);
+    assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"], "found changed, and not compared since");
+    look(&mut s);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"]);
+    // A file found unchanged that changes again after the look is unchecked again.
+    save(&path, &same_size_as(&bytes));
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
+}
+
+/// A link that keeps no hash of its file is compared by the image that the file decodes to, also by the look.
+/// Another document in front meanwhile does not lose the answer.
+#[test]
+fn the_look_compares_the_file_of_a_link_without_a_hash() {
+    let dir = Folder::new("watch-panel-no-hash");
+    let path = dir.file("art.png");
+    write(&path, &png(40, 40, RED));
+    settle(&path);
+    let mut s = session();
+    s.prefs.update_links = "manually".into();
+    let id = place(&mut s, &path);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| (link.hash, link.modified) = (None, None));
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
+    look(&mut s);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"], "compared by the look");
+    assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"]);
+    save(&path, &png(40, 40, BLUE));
+    assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"], "the panel does not read the file");
+    look(&mut s);
+    assert_eq!(panel_statuses(&mut s, id), ["modified", "modified"]);
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(panel_statuses(&mut s, id), ["modified", "modified"], "back in front");
+}
 
 #[test]
 fn update_changed_reads_changed_files_again_once() {
