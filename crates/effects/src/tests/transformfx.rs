@@ -748,9 +748,10 @@ fn arrow_with_own_effects(closed: bool, fx: Vec<Effect>) -> Node {
     n
 }
 
-/// How many arrowheads each path in `art` has.
+/// How many arrowheads each path and compound path in `art` has.
 fn heads_of(art: &Node) -> Vec<usize> {
-    let heads = |c: &Node| c.appearance.stroke().map(|s| stroke_pieces(&c.path_data().unwrap().to_bezpath(), s).heads.len());
+    let line = |c: &Node| crate::reshape::leaf_geometry(c).unwrap().0.to_bezpath();
+    let heads = |c: &Node| c.appearance.stroke().map(|s| stroke_pieces(&line(c), s).heads.len());
     leaves(art).into_iter().filter_map(heads).collect()
 }
 
