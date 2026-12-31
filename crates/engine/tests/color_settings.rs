@@ -4458,6 +4458,11 @@ fn an_rgb_image_without_a_profile_takes_the_documents() {
     check(&s, "read ahead");
 }
 
+/// The files that the SVG in the reply `r` shows, in order.
+fn hrefs(r: &serde_json::Value) -> Vec<&str> {
+    r["text"].as_str().unwrap().split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
+}
+
 /// An SVG with linked images holds the pixels of an image whose colors the document makes otherwise
 /// than its file, and links to the file of one that shows the file's own colors.
 #[test]
@@ -4470,8 +4475,8 @@ fn an_svg_links_only_to_files_that_show_the_colors_of_the_document() {
     let path = dir.join("green.png");
     let links_to_file = |s: &mut Session| {
         let r = exec(s, "document.serialize", json!({"format": "svg", "images": "link", "preserveEditing": false}));
-        let hrefs = r["text"].as_str().unwrap().split("href=\"").skip(1).filter_map(|rest| rest.split('"').next());
-        (hrefs.map(|href| href.ends_with("green.png")).collect::<Vec<_>>(), r["warnings"].as_array().map_or(0, Vec::len))
+        let links = hrefs(&r).iter().map(|href| href.ends_with("green.png")).collect::<Vec<_>>();
+        (links, r["warnings"].as_array().map_or(0, Vec::len))
     };
     // Under Off, an sRGB file shows its own colors in an sRGB document.
     for (policy, profile, links) in [("preserveEmbedded", cms::WIDE_GAMUT_RGB, true), ("off", cms::WIDE_GAMUT_RGB, false), ("off", cms::SRGB, true)] {
@@ -4595,13 +4600,12 @@ fn svg_embeds_a_color_policy_link_when_the_source_changes() {
     exec(&mut s, "file.place", json!({"path": path}));
     let svg = |s: &mut Session| exec(s, "document.serialize", json!({"format": "svg", "images": "link", "preserveEditing": false}));
     let unchanged = svg(&mut s);
-    assert!(unchanged["text"].as_str().unwrap().contains("green.png\""), "an unchanged file supplies the same colors");
+    let links: Vec<_> = hrefs(&unchanged).iter().map(|href| href.ends_with("green.png")).collect();
+    assert_eq!(links, [true], "an unchanged file supplies the same colors");
     std::fs::write(&path, green(cms::WIDE_GAMUT_RGB, 320)).unwrap();
     let changed = svg(&mut s);
     let sidecar = changed["linked"][0]["name"].as_str().unwrap();
-    let markup = changed["text"].as_str().unwrap();
-    assert!(markup.contains(sidecar), "the SVG uses the exported pixels");
-    assert!(!markup.contains("green.png\""), "the changed file supplies different colors");
+    assert_eq!(hrefs(&changed), [sidecar], "the changed file supplies different colors, so the SVG uses the exported pixels");
 }
 
 /// Under Off, a linked image whose file has the document's profile keeps showing its numbers when the

@@ -49,7 +49,8 @@ pub(crate) fn keep_policy_note(note: &str, warnings: &[String]) -> bool {
     !note.starts_with(UNUSABLE_CMYK_NOTE_PREFIX) || !warnings.iter().any(|warning| warning.contains(psdread::CMYK_PROFILE_NOTE_PREFIX))
 }
 
-fn unusable(space: &str, why: &str) -> String {
+/// The note for an image that keeps its colors because the `space` profile it embeds can't be used, and `why`.
+fn unusable_note(space: &str, why: &str) -> String {
     if space == "CMYK" {
         format!("{UNUSABLE_CMYK_NOTE_PREFIX}{why}), so its colors were not converted")
     } else {
@@ -585,13 +586,13 @@ impl ImagePolicies {
                 let note = self.spot_profile_note(&img.blob).or_else(|| self.left_out_note(img.icc_left_out, img.blob.is_cmyk()));
                 return Ok((img, note));
             }
-            Plan::Unusable(space, why) => return Ok((img, Some(unusable(space, &why)))),
+            Plan::Unusable(space, why) => return Ok((img, Some(unusable_note(space, &why)))),
             Plan::AssignRgb(why) => {
                 let made = self.with_rgb_numbers(&img);
                 cancel::check()?;
                 let left_out = self.left_out_note(img.icc_left_out, false);
                 return Ok(match made {
-                    Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, why.map(|why| unusable("RGB", &why)).or(left_out)),
+                    Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, why.map(|why| unusable_note("RGB", &why)).or(left_out)),
                     Err(why) if self.assigns_rgb() => (img, Some(format!("the image was not given the assigned profile: {why}"))),
                     Err(why) => (img, Some(format!("the image was not given the document's RGB profile: {why}"))),
                 });
@@ -892,7 +893,14 @@ impl ImagePolicies {
 }
 
 /// The note for a linked image whose recorded intent and black-point compensation could not be used.
-const OTHER_INTENT: &str = "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: its own could not be used";
+fn other_intent_note() -> String {
+    "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: its own could not be used".into()
+}
+
+/// The note for a linked image that keeps its file's colors because those of its link could not be made, and `why`.
+fn file_colors_note(why: &str) -> String {
+    format!("the linked image keeps its file's colors: {why}")
+}
 
 /// `cms` with the rendering intent `intent` and black-point compensation `bpc`. `cms` itself when it
 /// has them already, or when its profiles can't be loaded again.
@@ -906,7 +914,7 @@ fn converting(cms: Arc<Cms>, intent: Intent, bpc: bool) -> Arc<Cms> {
 
 /// The note for `img`, a linked image that has a profile or lacks the one its numbers need, when `cms`
 /// has the working space in the place of the profile that `pixels` names, which is not loaded.
-fn unloaded_profile(cms: &Cms, pixels: &LinkedPixels, img: &RasterImage) -> Option<String> {
+fn unloaded_profile_note(cms: &Cms, pixels: &LinkedPixels, img: &RasterImage) -> Option<String> {
     let (space, used) = match pixels {
         LinkedPixels::Converted { .. } => ("CMYK", &cms.settings().cmyk),
         _ => ("RGB", &cms.settings().rgb),
@@ -936,7 +944,7 @@ pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(
         LinkedPixels::Converted { cmyk: to, intent, bpc } if cmyk => converting(cms::for_document(None, Some(to)), *intent, *bpc),
         _ => return Ok((as_file(img), None)),
     };
-    let unloaded = unloaded_profile(&cms, pixels, &img);
+    let unloaded = unloaded_profile_note(&cms, pixels, &img);
     let used = (cms.settings().intent, cms.settings().bpc);
     let other_intent = matches!(pixels, LinkedPixels::Converted { intent, bpc, .. } if used != (*intent, *bpc));
     let policies = ImagePolicies { rgb: Policy::Off, cmyk: Policy::Convert, ..ImagePolicies::with(cms) };
@@ -944,17 +952,17 @@ pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(
     let made = match policies.plan_of(&img) {
         Plan::RgbNumbers | Plan::AssignRgb(_) => policies.with_rgb_numbers(&img),
         Plan::ConvertCmyk(own, icc) => policies.converted_cmyk(&img, &own, &icc, &mut bpc_skipped),
-        Plan::Unusable("CMYK", why) => return Ok((as_file(img), Some(unusable("CMYK", &why)))),
+        Plan::Unusable("CMYK", why) => return Ok((as_file(img), Some(unusable_note("CMYK", &why)))),
         _ => return Ok((as_file(img), unloaded)),
     };
     cancel::check()?;
     Ok(match made {
         Ok(made) => {
             let made = RasterImage { note: img.note, gray: img.gray, embedded_profile: img.embedded_profile, ..made };
-            let note = unloaded.or_else(|| other_intent.then(|| OTHER_INTENT.to_owned()));
+            let note = unloaded.or_else(|| other_intent.then(other_intent_note));
             (made, note.or_else(|| bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())))
         }
-        Err(why) => (as_file(img), Some(format!("the linked image keeps its file's colors: {why}"))),
+        Err(why) => (as_file(img), Some(file_colors_note(why))),
     })
 }
 
