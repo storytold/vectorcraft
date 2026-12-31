@@ -60,6 +60,9 @@ fn overlong_family_names_are_left_out() {
     for name in [long.clone(), format!("'{long}'"), format!("\"{long}\"")] {
         assert_eq!(family(&name), None);
         assert_eq!(family(&format!("{name}, Inter")).as_deref(), Some("Inter"));
+        // Only four names of a list are read.
+        assert_eq!(family(&format!("{name}, {name}, {name}, Inter")).as_deref(), Some("Inter"));
+        assert_eq!(family(&format!("{name}, {name}, {name}, {name}, Inter")), None);
         assert_eq!(family(&format!("Inter, {name}")).as_deref(), Some("Inter"));
     }
     assert_eq!(family(&format!("'{longest}'")).as_deref(), Some(longest));

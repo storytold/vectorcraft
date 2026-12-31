@@ -1090,7 +1090,12 @@ impl Writer<'_> {
         let refused = self.whole_font_refused(face);
         let embedded = if refused { face.embed_subset(chars) } else { face.embed(chars) };
         let Some(font) = embedded else {
-            self.warn(&format!("the licence of the font {name} doesn't allow embedding: viewers show its type in their own fonts"));
+            let why = if face.embedding() == vectorcraft_text::embed::Embedding::Forbidden {
+                format!("the license of the font {name} doesn't allow embedding")
+            } else {
+                format!("the font {name} can't be written into the file")
+            };
+            self.warn(&format!("{why}: viewers show its type in their own fonts"));
             return None;
         };
         let thai = face.places_thai_marks(chars);

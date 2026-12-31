@@ -920,6 +920,26 @@ pub fn thai_mark_font() -> Option<Vec<u8>> {
     thai_font_with(THAI_MARK_FAMILY, true, &[('\u{0E49}', '\u{0301}')])
 }
 
+/// The family of [`thai_variable_font`].
+pub const THAI_VARIABLE_FAMILY: &str = "Thaivaritest Sans";
+
+/// [`variable_font`] as family [`THAI_VARIABLE_FAMILY`] with the characters of [`thai_mark_font`]. With
+/// `varies`, its `GDEF` table is of version 1.3 and has nothing but an empty variation store of one
+/// axis, at byte 18, as a font does whose mark positions change along the axis. `None` when it can't be
+/// built.
+pub fn thai_variable_font(varies: bool) -> Option<Vec<u8>> {
+    // The same glyph ids: both are Source Sans 3 Regular.
+    let thai = thai_mark_font()?;
+    let cmap = skrifa::FontRef::new(&thai).ok()?.table_data(Tag::new(b"cmap"))?.as_bytes().to_vec();
+    let mut changes: Vec<(&[u8; 4], Option<Vec<u8>>)> = vec![(b"cmap", Some(cmap))];
+    if varies {
+        let mut gdef = vec![0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18];
+        gdef.extend([0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0]);
+        changes.push((b"GDEF", Some(gdef)));
+    }
+    with_tables(&variable_font_with(THAI_VARIABLE_FAMILY, *b"wght")?, &changes)
+}
+
 /// [`thai_font`], with the first character of each of `more` mapped to the glyph of the second.
 fn thai_font_with(family: &str, claimed: bool, more: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;

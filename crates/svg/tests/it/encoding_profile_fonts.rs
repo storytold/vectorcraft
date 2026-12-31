@@ -640,7 +640,8 @@ fn a_font_that_places_thai_marks_is_embedded_whole() {
             let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
             let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
             let fonts = embedded(&o.svg);
-            assert!(o.svg.contains("<text") && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
+            // The mark is written together with its consonant, for the reader to place.
+            assert!(o.svg.contains(&format!(">{chars}<")) && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
             let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
             assert!(chars.chars().all(|c| font.cmap().unwrap().map_codepoint(c).is_some()), "{chars}, {allowed}");
             assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
@@ -648,6 +649,22 @@ fn a_font_that_places_thai_marks_is_embedded_whole() {
             let counts = (says(&o.setting_notes), says(&o.warnings));
             assert_eq!(counts, (usize::from(marks && allowed), usize::from(marks && !allowed)), "{chars}, {allowed}: {:?}", o.warnings);
         }
+    }
+}
+
+/// A style of a variable font whose mark positions change along its axis is embedded with those of the
+/// default style, and a warning says so. The default style and type without marks have no warning.
+#[test]
+fn thai_marks_of_a_variable_style_are_embedded_with_a_warning() {
+    use vectorcraft_text::test_fonts::{THAI_VARIABLE_FAMILY, thai_variable_font};
+    vectorcraft_text::FontDb::global().add_font(thai_variable_font(true).unwrap());
+    for (chars, font_style, warned) in [("ก\u{0E49}", "Bold", true), ("ก\u{0E49}", "Regular", false), ("กก", "Bold", false)] {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_VARIABLE_FAMILY, font_style))]));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(embedded(&o.svg).len(), 1, "{chars}, {font_style}: {}", o.svg);
+        let says = o.warnings.iter().filter(|w| w.contains(THAI_VARIABLE_FAMILY) && w.contains("Thai marks")).count();
+        assert_eq!(says, usize::from(warned), "{chars}, {font_style}: {:?}", o.warnings);
     }
 }
 

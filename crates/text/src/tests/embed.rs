@@ -6,7 +6,7 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
-use crate::test_fonts::{THAI_MARK_FAMILY, VARIABLE_FAMILY, thai_mark_font, variable_font};
+use crate::test_fonts::{THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, thai_mark_font, thai_variable_font, variable_font};
 use crate::*;
 
 #[test]
@@ -408,15 +408,10 @@ fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
 /// the glyph ids they name, without the data for axes that the static font doesn't have.
 #[test]
 fn a_named_instance_embedded_for_thai_keeps_its_layout_features() {
-    // Version 1.3 with no tables but an empty variation store of one axis, 18 bytes in.
-    let store = [0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0];
-    let mut gdef = vec![0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18];
-    gdef.extend(store);
-    let cmap = table_of(&thai_mark_font().unwrap(), b"cmap");
-    let font = with_tables(&variable_font().unwrap(), &[(b"cmap", Some(cmap)), (b"GDEF", Some(gdef.clone()))]);
+    let font = thai_variable_font(true).unwrap();
     let db = FontDb::with_font_dirs(vec![]);
     assert_eq!(db.add_font(font.clone()), 3);
-    let bold = db.face(VARIABLE_FAMILY, "Bold").unwrap();
+    let bold = db.face(THAI_VARIABLE_FAMILY, "Bold").unwrap();
     let e = bold.embed(&['ก', '\u{0e49}']).unwrap();
     assert!(!e.subset);
     let copy = skrifa::FontRef::new(&e.data).unwrap();
@@ -427,15 +422,16 @@ fn a_named_instance_embedded_for_thai_keeps_its_layout_features() {
         let gid = copy.charmap().map(c);
         assert!(gid.is_some() && gid == source.charmap().map(c), "{c}: {gid:?}");
     }
+    let mut gdef = table_of(&font, b"GDEF");
     gdef[14..18].fill(0);
     assert_eq!(table_of(&e.data, b"GDEF"), gdef);
     assert!(bold.embed(&['l']).unwrap().subset, "still a subset without Thai marks");
     // The default instance places its marks as the tables say, and so does a font whose layout
     // tables don't change along its axes.
-    assert!(bold.marks_vary() && !db.face(VARIABLE_FAMILY, "Regular").unwrap().marks_vary());
+    assert!(bold.marks_vary() && !db.face(THAI_VARIABLE_FAMILY, "Regular").unwrap().marks_vary());
     let fixed = FontDb::with_font_dirs(vec![]);
-    assert_eq!(fixed.add_font(variable_font().unwrap()), 3);
-    assert!(!fixed.face(VARIABLE_FAMILY, "Bold").unwrap().marks_vary());
+    assert_eq!(fixed.add_font(thai_variable_font(false).unwrap()), 3);
+    assert!(!fixed.face(THAI_VARIABLE_FAMILY, "Bold").unwrap().marks_vary());
 }
 
 /// The offset to a layout table's variation data is cleared where the table's version has one.

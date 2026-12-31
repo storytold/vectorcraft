@@ -192,24 +192,26 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 /// PostScript name gives. Names longer than [`MAX_FAMILY_BYTES`] are left out of the list. `None` when
 /// the first of the others is empty or there is none.
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
-    let mut families = Vec::new();
+    let mut families: Vec<String> = Vec::new();
     let mut rest = v;
+    // The first four names, those left out as too long among them: every element that inherits the
+    // list reads it again.
     for _ in 0..4 {
         if let Some((name, tail)) = quoted_family(rest.trim_start()) {
             let tail = tail.trim_start();
             if tail.is_empty() || tail.starts_with(',') {
-                families.push(name);
+                families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES));
                 let Some(next) = tail.strip_prefix(',') else { break };
                 rest = next;
                 continue;
             }
         }
         let (name, next) = rest.split_once(',').map_or((rest, None), |(name, next)| (name, Some(next)));
-        families.push(name.trim().trim_matches(['\'', '"']).to_string());
+        let name = name.trim().trim_matches(['\'', '"']);
+        families.extend(Some(name).filter(|name| name.len() <= MAX_FAMILY_BYTES).map(str::to_string));
         let Some(next) = next else { break };
         rest = next;
     }
-    families.retain(|name| name.len() <= MAX_FAMILY_BYTES);
     let first = families.first().filter(|f| !f.is_empty())?;
     let db = FontDb::global();
     let missing = !db.has_family(first);
