@@ -1107,8 +1107,8 @@ pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], ke
 /// An open preview's command and params.
 type PreviewCommand = (String, Value);
 
-/// The open preview that an edit of a stop runs after: one that shows a stop, or one of only stop edits of the active
-/// proxy that name no target.
+/// The open preview that an edit of a stop runs after: one that shows a stop, or one that only edits or reverses the
+/// stops of the active proxy and names no target.
 fn joined_preview(app: &VectorcraftApp) -> Option<PreviewCommand> {
     let preview = app.session.active()?.interaction.as_ref()?.preview.clone()?;
     (app.session.previews_stop() || ramp_preview(&preview.0, &preview.1, !app.session.fill_active)).then_some(preview)
@@ -1255,9 +1255,7 @@ fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[Gra
     let offset = offset.clamp(0.0, 1.0);
     let params = json!({"stop": {"index": index, "offset": offset, "skipFreeform": true}, "keepModel": true, "stroke": stroke});
     let (mut batch, mut steps) = joined;
-    // Previews of the default paint start from what the last one left, except those of a batch, and a move names the
-    // stop's index before every earlier move.
-    let result = if steps.is_empty() && batch == json!({}) && (phase == Live::Released || app.session.gradient_edit_has_objects(stroke)) {
+    let result = if steps.is_empty() && batch == json!({}) {
         super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
     } else {
         steps.push(json!({"command": "paint.editGradient", "params": params}));
@@ -1279,6 +1277,8 @@ fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[Gra
 /// The params that aim a gradient edit at something other than what the panel edits.
 const PREVIEW_TARGET_KEYS: [&str; 5] = ["id", "ids", "item", "target", "defaultsOnly"];
 
+/// Whether a preview only edits or reverses the stops of the active proxy, the stroke with `stroke`. The engine
+/// adds the proxy a preview edited to params that name none.
 fn ramp_preview(command: &str, params: &Value, stroke: bool) -> bool {
     if command == "command.batch" {
         return params["commands"].as_array().is_some_and(|commands| {
@@ -1287,7 +1287,7 @@ fn ramp_preview(command: &str, params: &Value, stroke: bool) -> bool {
     }
     command == "paint.editGradient"
         && params["stroke"].as_bool().unwrap_or(false) == stroke
-        && (params.get("stops").is_some() || params.get("stop").is_some())
+        && (params.get("stops").is_some() || params.get("stop").is_some() || params["reverse"] == true)
         && params.get("typePath").is_none()
         && PREVIEW_TARGET_KEYS.iter().all(|key| params.get(*key).is_none())
 }

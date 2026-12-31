@@ -286,7 +286,11 @@ impl Interaction {
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
-            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p))
+            || self
+                .preview
+                .iter()
+                .chain(&self.preview_commands)
+                .any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p) || crate::cmd::gradient::reorders_stops(id, p))
             || self.color_mode_paints.is_some()
             || self.inherited_preview_paint.is_some()
             || self.inherited_preview_paint_used

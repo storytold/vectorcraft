@@ -2318,6 +2318,30 @@ impl Session {
         r
     }
 
+    /// Puts back the new-art paints the next preview starts from, and returns the paints from before the previews that
+    /// build on each other. A preview that starts from `start`, the interaction's paints or the inherited ones, begins a
+    /// new run of them. `last` holds the paints before the run so far and those its last preview left: a field that no
+    /// longer holds what that preview left was changed outside the previews. With `reorders_stops`, this preview or the
+    /// last one gives a gradient's stops another order ([`cmd::gradient::reorders_stops`]), so this one starts from the
+    /// paints before the run.
+    fn start_preview_paint(
+        &mut self,
+        start: Option<&vectorcraft_tools::PaintDefaults>,
+        last: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+        reorders_stops: bool,
+    ) -> vectorcraft_tools::PaintDefaults {
+        if let Some(start) = start {
+            self.paint.clone_from(start);
+        } else if let Some((mut base, left)) = last {
+            take_changed_paints(&mut base, &left, &self.paint);
+            if reorders_stops {
+                self.paint.clone_from(&base);
+            }
+            return base;
+        }
+        self.paint.clone()
+    }
+
     fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         let copies = previews_copy(cmd, params);
         let (feeds_samples, by_tool) = (self.feeds_samples, self.in_tool_actions);
@@ -2340,7 +2364,7 @@ impl Session {
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
         self.take_back_new_art_weight();
-        let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
+        let (paint, restore_paint, reorders_stops, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -2370,6 +2394,7 @@ impl Session {
                     && (it.preview.is_some() || !it.preview_commands.is_empty())
                     && cmd.starts_with("paint."));
             let paint = it.paint.clone();
+            let reorders_stops = cmd::gradient::reorders_stops(cmd, params) || it.preview.iter().any(|(id, p)| cmd::gradient::reorders_stops(id, p));
             let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
             // A preview that took the new-art paints from the art it drew puts back the paints it
             // started from, which an earlier paint preview may have set.
@@ -2397,29 +2422,13 @@ impl Session {
             st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
-            (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
+            (paint, restore_paint, reorders_stops, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
         self.restore_interaction_mesh_picks(discarded_uid);
         if let Some((uid, edits)) = discarded_swatches {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
-        // The paints before the previews that build on each other: a preview that starts from the
-        // interaction's paints (or from the inherited ones) starts a new run of them. A field that
-        // no longer holds what the last preview left was changed outside the previews.
-        let base = if restore_paint || inherited.is_some() {
-            None
-        } else {
-            last_preview_paint.map(|(mut base, left)| {
-                take_changed_paints(&mut base, &left, &self.paint);
-                base
-            })
-        };
-        if restore_paint {
-            self.paint = paint.clone();
-        } else if let Some(before) = &inherited {
-            self.paint.clone_from(before);
-        }
-        let base = base.unwrap_or_else(|| self.paint.clone());
+        let base = self.start_preview_paint(restore_paint.then_some(&paint).or(inherited.as_ref()), last_preview_paint, reorders_stops);
         self.pending_paint = None;
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();

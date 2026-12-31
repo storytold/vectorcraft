@@ -1418,6 +1418,57 @@ fn undo_and_redo_of_an_annotator_stop_drag_select_the_stops_selected_before() {
     assert_eq!(selected_stop(&s, id), stop("#404040", 60.0), "redo selects the 60 % stop, as before the undo");
 }
 
+/// The stops of `gradient` as (hex, percent) pairs.
+fn stop_list(gradient: &GradientPaint) -> Vec<(String, f64)> {
+    gradient.gradient.stops.iter().map(|stop| (stop.color.to_hex(), (f64::from(stop.offset) * 100.0).round())).collect()
+}
+
+/// The stops of the default fill for new art, as [`stop_list`] gives them.
+fn default_stops(s: &Session) -> Vec<(String, f64)> {
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("expected a gradient default fill") };
+    stop_list(g)
+}
+
+/// A stop dragged past its neighbor in several steps leaves the default fill with the stops of the art, and so does one
+/// dragged past it and back.
+#[test]
+fn a_stop_drag_past_its_neighbor_gives_new_art_the_dragged_gradient() {
+    let moved = [("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 80.0), ("#000000", 100.0)];
+    let unmoved = [("#ffffff", 0.0), ("#808080", 40.0), ("#404040", 60.0), ("#000000", 100.0)];
+    for (end, expected) in [(180.0, moved), (140.0, unmoved)] {
+        let (mut s, id) = annotated_four_stops(0);
+        gesture(
+            &mut s,
+            &[(PointerKind::Down, 140.0, 160.0), (PointerKind::Drag, 170.0, 160.0), (PointerKind::Drag, end, 160.0), (PointerKind::Up, end, 160.0)],
+        );
+        let expected = expected.map(|(hex, percent)| (hex.to_owned(), percent));
+        assert_eq!(stop_list(&fill_gradient(&s, id)), expected, "the art after a drag to {end}");
+        assert_eq!(default_stops(&s), expected, "the default after a drag to {end}");
+    }
+}
+
+/// Previews that move a stop or reverse the stops start from the default fill the first one found, as they do from the
+/// art, and a cancel puts that default back.
+#[test]
+fn previews_that_reorder_stops_edit_the_default_once() {
+    let (mut s, id) = annotated_four_stops(0);
+    let before = default_stops(&s);
+    s.begin_interaction("Gradient").unwrap();
+    for (params, order) in [
+        (json!({"stroke": false, "stop": {"index": 1, "offset": 0.7}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "stop": {"index": 0, "color": "#ff0000"}}), ["#ff0000", "#808080", "#404040", "#000000"]),
+        (json!({"stroke": false, "stop": {"index": 2, "offset": 0.2}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+    ] {
+        s.preview("paint.editGradient", &params).unwrap();
+        assert_eq!(default_stops(&s).into_iter().map(|(hex, _)| hex).collect::<Vec<_>>(), order, "{params}");
+        assert_eq!(default_stops(&s), stop_list(&fill_gradient(&s, id)), "the default is the art's gradient after {params}");
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!(default_stops(&s), before, "the cancel restores the default");
+}
+
 /// Undo of a stop added on the annotator selects the stop selected before the click, not the stop that takes the
 /// added stop's index; Redo selects the added stop again.
 #[test]
