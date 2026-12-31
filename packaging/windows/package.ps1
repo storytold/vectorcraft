@@ -192,14 +192,12 @@ foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Docs }
 }
-# The fonts' licenses: the assets/fonts ones at the paths that NOTICE names.
+# The license files that NOTICE names, at the same paths, and the craft-fonts fonts' licenses.
 . (Join-Path $PSScriptRoot 'font-licenses.ps1')
+Copy-NoticeLicenses $Root $Docs
 New-Item -ItemType Directory -Force -Path (Join-Path $Docs 'assets\fonts') | Out-Null
 Copy-BundledFontLicenses $Root (Join-Path $Docs 'assets\fonts\OFL-')
 if ($env:CRAFT_FONTS_DIR) { Copy-CraftFontLicenses (Join-Path $env:CRAFT_FONTS_DIR 'fonts') $Docs }
-if (Test-Path (Join-Path $Root 'licenses')) {
-  Copy-Item -Recurse (Join-Path $Root 'licenses') $Docs
-}
 
 # ---- MSI ---------------------------------------------------------------------------------------
 # The setup wizard's art, drawn here from the app icon so the MSI shows VectorCraft rather than
