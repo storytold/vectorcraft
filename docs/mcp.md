@@ -13086,8 +13086,9 @@ too, and a paper white in it knocks out while `discardWhiteOverprint` is on. Wit
 itself paper white knocks out. The art of a see-through stroke with such a white covers the ink below it as a whole
 where many blending groups are nested around it. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
-a white also any other type with its inline graphics, isolated or knockout group, and object with a 3D effect or an effect
-that makes pixels, such as Gaussian Blur or Rasterize. The faces
+a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
+that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
+without such a white; with one anywhere in the brush, an isolated group covers the ink below it. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape

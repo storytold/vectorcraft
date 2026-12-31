@@ -4953,13 +4953,13 @@ fn preview_overprints_include_a_hidden_brush_root() {
     let mut group = Node::group(NodeId(2), vec![Arc::new(piece.clone())]);
     group.isolate = true;
     assert!(!art_knocks_out(&group, &discards));
-    darken_overprinting_art(&mut group, &discards, &|_| false);
+    darken_overprinting_art(std::slice::from_mut(&mut group), &discards, &|_| false);
     assert_eq!(group.blend, BlendMode::Darken);
     assert_eq!(group.children().unwrap()[0].appearance, piece.appearance);
 
     assert!(!brush_has_knockout(&piece, &discards));
     assert!(art_knocks_out(&piece, &discards));
-    darken_overprinting_art(&mut piece, &discards, &|_| false);
+    darken_overprinting_art(std::slice::from_mut(&mut piece), &discards, &|_| false);
     assert_eq!(piece.appearance.items[0].blend(), BlendMode::Darken);
     assert_eq!(piece.appearance.items[1].blend(), BlendMode::Normal);
 }
@@ -4981,6 +4981,24 @@ fn preview_white_spaces_knock_out_only_with_a_drawn_bar() {
         let art = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
         assert_eq!(art_knocks_out(&art, &discards), knocks_out, "underline {underline}, vertical {vertical}");
         assert!(brush_has_knockout(&art, &discards));
+    }
+}
+
+/// White characters that draw nothing don't knock out in preview. A soft hyphen can draw a hyphen.
+#[test]
+fn preview_white_format_controls_do_not_knock_out() {
+    let white = Paint::solid(Color::WHITE);
+    let discards = |paint: &Paint| paint == &white;
+    let style = CharStyle { font_family: "Source Sans 3".into(), fill: white.clone(), ..Default::default() };
+    for (text, knocks_out) in [("\u{200B}", false), (" \u{200B}", false), ("\u{FEFF}", false), ("\u{200B}i", true), ("\u{AD}", true)] {
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, text, style.clone()))));
+        assert_eq!(art_knocks_out(&art, &discards), knocks_out, "{text:?}");
+        // The plates count every white run where they decide how the groups of the brush blend, so the preview does.
+        let mut group = Node::group(NodeId(2), vec![]);
+        group.isolate = true;
+        let mut pieces = [group, art];
+        darken_overprinting_art(&mut pieces, &discards, &|_| false);
+        assert_eq!(pieces[0].blend, BlendMode::Normal, "the group beside {text:?}");
     }
 }
 

@@ -2767,14 +2767,16 @@ fn has_knockout(n: &Node, discards_white: &dyn Fn(&Paint) -> bool, on_plate: boo
         || matches!(&n.kind, NodeKind::Text(t) if text_knocks_out(t, discards_white, on_plate))
 }
 
-/// In preview, white space knocks out only where it draws a decoration.
+/// In preview, white space and zero-width format controls knock out only where they draw a decoration.
 fn text_knocks_out(t: &vectorcraft_doc::TextObject, discards_white: &dyn Fn(&Paint) -> bool, on_plate: bool) -> bool {
+    // A soft hyphen shows where a line breaks after it.
+    let blank = |c: char| c.is_whitespace() || c != '\u{AD}' && vectorcraft_text::is_format_control(c);
     let mut bars = None;
     t.runs.iter().enumerate().any(|(i, r)| {
         r.inline.is_none()
             && (discards_white(&r.style.fill) || r.style.stroke_width > 0.0 && discards_white(&r.style.stroke))
             && (on_plate
-                || !r.text.chars().all(char::is_whitespace)
+                || !r.text.chars().all(blank)
                 || (r.style.underline || r.style.strikethrough)
                     && bars
                         .get_or_insert_with(|| {
@@ -2840,19 +2842,29 @@ fn darken_brush_leaf(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool) {
     }
 }
 
-/// Give the paints of `n`, art of a brush on an overprinting stroke, the Darken blend mode that shows them
-/// overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
-/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. An
-/// isolated or knockout group without such a white darkens as one picture, as in the separations to PDF:
-/// what its members darken is not the art below the group. So does an object whose effects make pixels or a solid
-/// of it (`remakes`), which are drawn over nothing, and so does type, with its inline graphics and color glyphs:
-/// groups around it see the mode of an object, not the overprint of its characters. An object with a blend mode of
-/// its own blends as one picture in that mode. The piece root draws regardless of visibility.
-pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool) {
+/// Give the paints of `pieces`, the art of a brush on an overprinting stroke, the Darken blend mode that shows
+/// them overprinting, each on its own: a paint without an ink leaves the art of the brush below it too. A white
+/// that Discard White Overprint knocks out (`discards_white`) keeps its mode and covers what is below. In a
+/// brush without such a white, an isolated or knockout group darkens as one picture. With one anywhere in the brush,
+/// also in an object with a blend mode of its own or on white space, only the paints in the group darken, as in the
+/// separations to PDF: in an isolated group they don't reach the art below, which the group covers. An object whose
+/// effects make pixels or a solid of it (`remakes`), which are drawn over nothing, darkens as one picture unless it
+/// holds such a white, and so does type, with its inline graphics and color glyphs: groups around it see the mode of
+/// an object, not the overprint of its characters. An object with a blend mode of its own blends as one picture in
+/// that mode. The root of a piece draws regardless of visibility.
+pub fn darken_overprinting_art(pieces: &mut [Node], discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool) {
+    let whole_groups = !pieces.iter().any(|piece| brush_has_knockout(piece, discards_white));
+    for piece in pieces {
+        darken_art(piece, discards_white, remakes, whole_groups);
+    }
+}
+
+/// [`darken_overprinting_art`] for `n`. With `whole_groups`, an isolated or knockout group darkens as one picture.
+fn darken_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> bool, remakes: &dyn Fn(&[Effect]) -> bool, whole_groups: bool) {
     if n.opacity <= 0.0 || n.blend != BlendMode::Normal {
         return;
     }
-    let one_picture = n.isolate || n.knocks_out(false) || remakes(&n.appearance.effects) || matches!(n.kind, NodeKind::Text(_));
+    let one_picture = whole_groups && (n.isolate || n.knocks_out(false)) || remakes(&n.appearance.effects) || matches!(n.kind, NodeKind::Text(_));
     if one_picture && !art_knocks_out(n, discards_white) {
         n.blend = BlendMode::Darken;
         return;
@@ -2861,7 +2873,7 @@ pub fn darken_overprinting_art(n: &mut Node, discards_white: &dyn Fn(&Paint) -> 
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for child in children {
                 if child.visible {
-                    darken_overprinting_art(Arc::make_mut(child), discards_white, remakes);
+                    darken_art(Arc::make_mut(child), discards_white, remakes, whole_groups);
                 }
             }
             // The group's own fills and strokes.

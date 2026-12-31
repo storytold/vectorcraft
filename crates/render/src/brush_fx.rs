@@ -676,9 +676,7 @@ impl Renderer {
                 fx.iter().any(|e| e.visible && crate::effects::is_three_d(&e.id))
                     || crate::effects::raster_effects(fx).iter().any(crate::effects::changes_pixels)
             };
-            for piece in &mut made {
-                vectorcraft_brush::darken_overprinting_art(piece, &|paint| white.discards(paint), &remakes);
-            }
+            vectorcraft_brush::darken_overprinting_art(&mut made, &|paint| white.discards(paint), &remakes);
         }
         let mut pieces: Vec<Arc<Node>> = made.into_iter().map(Arc::new).collect();
         let definitions = shows_definitions(&brush, st).then(|| definitions.clone());
