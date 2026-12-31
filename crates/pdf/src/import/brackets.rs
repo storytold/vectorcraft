@@ -2,15 +2,20 @@
 //! characters as they are read: set right to left, a typed `(` is drawn as `)`. The ToUnicode map of a file
 //! can name either one for a glyph, so the glyph's outline tells which bracket it draws.
 
-use kurbo::{BezPath, PathEl, Point, Shape};
+use super::closed_subpaths;
+use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
 use vectorcraft_text::mirrored_char;
 
 /// The brackets and signs that point to the left or are closed there. The ones that mirror them do so at
 /// the right.
 const POINTS_LEFT: &str = "(<[{«‹⁽₍∈⊂⊆≤≪⟨⟪\u{2329}\u{3008}《【〔〖";
 
-/// The least [`lean`], either way, that tells which way a glyph points.
-const LEAST_LEAN: f64 = 0.002;
+/// The least lean ([`Balance::lean`]), either way, that tells which way a glyph points. The brackets and signs
+/// of nearly all text fonts have more, and symmetric outlines have none.
+const LEAST_LEAN: f64 = 0.000_5;
+
+/// The least [`tip`], either way, that tells which way a brace points.
+const LEAST_TIP: f64 = 0.05;
 
 /// The character that mirrors `c`, when `c` is one of the brackets and signs that an outline tells apart.
 fn paired(c: char) -> Option<char> {
@@ -23,8 +28,16 @@ pub(super) fn as_drawn(text: String, outline: impl FnOnce() -> Option<BezPath>) 
     let mut chars = text.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return text };
     let Some(mirror) = paired(c) else { return text };
-    let lean = outline().map_or(0.0, |outline| lean(&outline));
-    if lean.abs() >= LEAST_LEAN && (lean > 0.0) != POINTS_LEFT.contains(c) { mirror.to_string() } else { text }
+    let turned = outline().and_then(|outline| points_left(c, &outline)).is_some_and(|left| left != POINTS_LEFT.contains(c));
+    if turned { mirror.to_string() } else { text }
+}
+
+/// Does `outline`, drawn for `c` or its mirror, point to the left? `None`: it doesn't tell.
+fn points_left(c: char, outline: &BezPath) -> Option<bool> {
+    let balance = Balance::of(outline)?;
+    // The heavy ends of a brace can outweigh its middle, so its tip tells.
+    let (score, least) = if matches!(c, '{' | '}') { (tip(&balance.upright), LEAST_TIP) } else { (balance.lean, LEAST_LEAN) };
+    (score.abs() >= least).then_some(score > 0.0)
 }
 
 /// The characters of `text`, in their order, with each bracket that is set right to left as the one that
@@ -39,63 +52,82 @@ pub(crate) fn turned_brackets(text: &str) -> Vec<char> {
     chars
 }
 
-/// How far the ink of `outline` lies to the right where it is far from its middle height, as a share of its
-/// box: above 0 for a shape that points to the left or is closed there, such as `(`, `[` or `<`, and
-/// below 0 for its mirror image. A slant hardly changes it. 0: the outline has no area.
-fn lean(outline: &BezPath) -> f64 {
-    let bounds = outline.bounding_box();
-    let edges = edges(outline, 0.002 * (bounds.width() + bounds.height()));
-    let area = integral(&edges, Point::ORIGIN, |x, _| x);
-    let center = Point::new(integral(&edges, Point::ORIGIN, |x, _| x * x / 2.0) / area, integral(&edges, Point::ORIGIN, |x, y| x * y) / area);
-    let lean = integral(&edges, center, |x, y| x * x / 2.0 * y * y) / area / (bounds.width() * bounds.height() * bounds.height());
-    if lean.is_finite() { lean } else { 0.0 }
+/// How the ink of an outline is spread.
+struct Balance {
+    /// The outline with a horizontal shear that takes the slant of italic type off.
+    upright: BezPath,
+    /// How far its ink then lies to the right where it is far from its middle height, as a share of its box:
+    /// above 0 for a shape that points to the left or is closed there, such as `(`, `[` or `<`, and below 0
+    /// for its mirror image.
+    lean: f64,
 }
 
-/// The straight edges of `outline`, flattened to within `tolerance`, with each of its parts closed.
-fn edges(outline: &BezPath, tolerance: f64) -> Vec<(Point, Point)> {
-    let mut edges = vec![];
-    let (mut start, mut last) = (Point::ORIGIN, Point::ORIGIN);
-    kurbo::flatten(outline, tolerance.max(1e-6), |el| match el {
-        PathEl::MoveTo(p) => {
-            edges.push((last, start));
-            (start, last) = (p, p);
+impl Balance {
+    /// `None` for an outline with no area.
+    fn of(outline: &BezPath) -> Option<Self> {
+        // Integrate the curves directly so unequal subdivision cannot give a symmetric outline a lean.
+        let samples: Vec<_> = closed_subpaths(outline)
+            .segments()
+            .flat_map(|segment| {
+                let curve = segment.to_cubic();
+                let derivative = curve.deriv();
+                GAUSS_LEGENDRE_COEFFS_8.iter().map(move |&(weight, node)| {
+                    let t = (node + 1.0) * 0.5;
+                    (curve.eval(t), weight * 0.5 * derivative.eval(t).y)
+                })
+            })
+            .collect();
+        let area = integral(&samples, Point::ORIGIN, |x, _| x);
+        let across = integral(&samples, Point::ORIGIN, |x, _| x * x / 2.0) / area;
+        let center = Point::new(across, integral(&samples, Point::ORIGIN, |x, y| x * y) / area);
+        let slant = integral(&samples, center, |x, y| x * x / 2.0 * y) / integral(&samples, center, |x, y| x * y * y);
+        if !slant.is_finite() {
+            return None;
         }
-        PathEl::LineTo(p) => {
-            edges.push((last, p));
-            last = p;
+        let upright = Affine::skew(-slant, 0.0) * outline;
+        let bounds = upright.bounding_box();
+        let spread = integral(&samples, center, |x, y| (x * x / 2.0 - slant * y * x) * y * y);
+        let lean = spread / area / (bounds.width() * bounds.height() * bounds.height());
+        lean.is_finite().then_some(Self { upright, lean })
+    }
+}
+
+/// How much nearer to its middle height `outline` reaches its left end than its right one, as a share of its
+/// height: above 0 for `{` and below 0 for `}`.
+fn tip(outline: &BezPath) -> f64 {
+    let bounds = outline.bounding_box();
+    let near = 0.03 * bounds.width();
+    let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
+    kurbo::flatten(outline, 0.001 * (bounds.width() + bounds.height()), |el| {
+        let Some(p) = el.end_point() else { return };
+        let off = (p.y - bounds.center().y).abs();
+        if p.x <= bounds.x0 + near {
+            left = left.min(off);
         }
-        _ => {
-            edges.push((last, start));
-            last = start;
+        if p.x >= bounds.x1 - near {
+            right = right.min(off);
         }
     });
-    edges.push((last, start));
-    edges
+    let tip = (right - left) / bounds.height();
+    if tip.is_finite() { tip } else { 0.0 }
 }
 
-/// The integral of `along`(x, y) dy round `edges`, with x and y measured from `origin`. By Green's theorem
-/// it is the integral over the area inside of what `along` is the antiderivative of in x. It is exact for
-/// polynomials of up to the fifth degree.
-fn integral(edges: &[(Point, Point)], origin: Point, along: impl Fn(f64, f64) -> f64) -> f64 {
-    // Gauss-Legendre points on 0..1, with their weights.
-    const POINTS: [(f64, f64); 3] = [(0.112_701_665_379_258_3, 5.0 / 18.0), (0.5, 8.0 / 18.0), (0.887_298_334_620_741_7, 5.0 / 18.0)];
-    let edge = |&(from, to): &(Point, Point)| {
-        let mean: f64 = POINTS
-            .iter()
-            .map(|&(t, weight)| {
-                let at = from.lerp(to, t) - origin;
-                weight * along(at.x, at.y)
-            })
-            .sum();
-        mean * (to.y - from.y)
-    };
-    edges.iter().map(edge).sum()
+/// The integral of `along`(x, y) dy around the outline, with coordinates measured from `origin`.
+/// By Green's theorem this integrates the x derivative of `along` over the area inside.
+/// Along a cubic, the fourth-degree integrand times dy/dt has degree at most 14, so eight points suffice.
+fn integral(samples: &[(Point, f64)], origin: Point, along: impl Fn(f64, f64) -> f64) -> f64 {
+    samples
+        .iter()
+        .map(|&(point, weighted_dy)| {
+            let at = point - origin;
+            weighted_dy * along(at.x, at.y)
+        })
+        .sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kurbo::Affine;
 
     /// The glyph of `c` in Source Serif 4, y up.
     fn glyph(c: char) -> BezPath {
@@ -111,7 +143,7 @@ mod tests {
     #[test]
     fn a_bracket_is_the_one_its_outline_draws() {
         for (left, right) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'), ('«', '»'), ('‹', '›'), ('≤', '≥')] {
-            for slant in [0.0, 0.3] {
+            for slant in [0.0, 0.5] {
                 for (drawn, other) in [(left, right), (right, left)] {
                     let outline = Affine::skew(slant, 0.0) * glyph(drawn);
                     for named in [drawn, other] {
@@ -128,6 +160,59 @@ mod tests {
     }
 
     #[test]
+    fn a_weakly_leaning_inequality_is_the_one_its_outline_draws() {
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 4.0));
+        for point in [(10.0, 2.0), (10.0, 4.0), (3.0, 5.0), (10.0, 6.0), (10.0, 8.0), (0.0, 6.0)] {
+            outline.line_to(point);
+        }
+        outline.close_path();
+        outline.move_to((0.0, 0.0));
+        for point in [(6.0, 0.0), (6.0, 1.0), (0.0, 1.0)] {
+            outline.line_to(point);
+        }
+        outline.close_path();
+
+        let outline = Affine::skew(-1.0, 0.0) * outline;
+        assert_eq!(as_drawn("≥".into(), || Some(outline)), "≤");
+    }
+
+    /// A brace whose heavy ends lie left of its thin stem, as in some display faces, is told by its tip.
+    #[test]
+    fn a_brace_with_heavy_ends_is_told_by_its_tip() {
+        let mut brace = BezPath::new();
+        brace.move_to((0.0, 50.0));
+        for point in
+            [(5.0, 48.0), (5.0, 10.0), (2.0, 10.0), (2.0, 0.0), (8.0, 0.0), (8.0, 100.0), (2.0, 100.0), (2.0, 90.0), (5.0, 90.0), (5.0, 52.0)]
+        {
+            brace.line_to(point);
+        }
+        brace.close_path();
+        assert!(Balance::of(&brace).unwrap().lean < -LEAST_LEAN, "its ink leans the other way");
+        for named in ["{", "}"] {
+            assert_eq!(as_drawn(named.into(), || Some(brace.clone())), "{");
+        }
+    }
+
+    #[test]
+    fn a_slanted_symmetric_outline_is_inconclusive() {
+        let mut outline = BezPath::new();
+        outline.move_to((0.0, 1.0));
+        // Split one quadrant in half, so flattening need not preserve the oval's symmetry.
+        outline.quad_to((-0.0025, 1.0), (-0.00375, 0.75));
+        outline.quad_to((-0.005, 0.5), (-0.005, 0.0));
+        outline.quad_to((-0.005, -1.0), (0.0, -1.0));
+        outline.quad_to((0.005, -1.0), (0.005, 0.0));
+        outline.quad_to((0.005, 1.0), (0.0, 1.0));
+        outline.close_path();
+
+        let outline = Affine::skew(0.9, 0.0) * outline;
+        for named in ["(", ")"] {
+            assert_eq!(as_drawn(named.into(), || Some(outline.clone())), named);
+        }
+    }
+
+    #[test]
     fn only_brackets_set_right_to_left_are_typed_mirrored() {
         let typed = |visual: &str| turned_brackets(visual).into_iter().collect::<String>();
         assert_eq!(typed("(םולש) [א]"), ")םולש( ]א[");
@@ -135,5 +220,13 @@ mod tests {
         assert_eq!(typed("(plain)"), "(plain)");
         // Its outline doesn't tell which one a map names, so it stays as the file has it.
         assert_eq!(typed("√א"), "√א");
+    }
+
+    /// A file names the characters of a ligature as they are typed; in the line they stand as drawn.
+    #[test]
+    fn a_ligature_with_a_bracket_joins_its_line_as_drawn() {
+        for (named, drawn) in [("א)", "(א"), ("(א)", "(א)"), ("a)", "a)"), (")", ")")] {
+            assert_eq!(crate::import::builder::visual_glyph_text(named.into()), drawn);
+        }
     }
 }

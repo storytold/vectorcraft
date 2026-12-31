@@ -4702,7 +4702,7 @@ pub(super) fn glyph_run(
 /// in logical order (lam then alef for لا), while a horizontal line of type is gathered glyph by
 /// glyph in visual order and only then put back in logical order. Right-to-left characters are
 /// turned round here, and their brackets mirrored, so that putting the line back restores them.
-fn visual_glyph_text(text: String) -> String {
+pub(super) fn visual_glyph_text(text: String) -> String {
     if text.chars().nth(1).is_none() {
         return text;
     }

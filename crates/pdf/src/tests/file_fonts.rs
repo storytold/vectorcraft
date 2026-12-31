@@ -664,6 +664,13 @@ fn right_to_left_brackets_are_typed_as_they_read_and_drawn_as_in_the_file() {
     }
 }
 
+/// Vertical type isn't mirrored, and its brackets can be drawn turned: they keep the characters of the map.
+#[test]
+fn vertical_brackets_keep_the_characters_of_the_file() {
+    let report = import(&vertical_file_pdf(&[("A", "A"), ("(", ")")], &[0], 0, None));
+    assert_eq!(texts(&report.document).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["A)"]);
+}
+
 /// The fi ligature of a font the file carries stays in the type, which stays live: drawn as the
 /// same file whose font is installed draws it (one glyph for `fi`, where the file put it), also
 /// where the file drew `f` only in the ligature.
