@@ -9,10 +9,10 @@ use std::mem::discriminant;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FontName, WrittenType};
 
-use super::{HiddenArtwork, PrintAreas, Printed, UsedFont, export_font_warnings_of, paint_patterns, type_fonts};
+use super::{HiddenArtwork, PrintAreas, Printed, UsedFont, export_font_warnings_of, laid_out_runs, paint_patterns};
 
 /// The type of a file that keeps type as text, where only the fonts of type it holds as outlines or
 /// pixels count. Live text names its font, which a reader draws when it has it.
@@ -77,10 +77,22 @@ impl TypeCount {
     }
 }
 
+/// The fonts that the type `t` is drawn in. Those of characters that don't fit its frame are left out.
+fn drawn_type_fonts(t: &TextObject) -> BTreeSet<FontName> {
+    let ruby = vectorcraft_text::FontDb::global().has_composite_ruby(t);
+    laid_out_runs(t, ruby).fonts(t).into_iter().map(|(family, style, _)| (family, style)).collect()
+}
+
+/// Whether the members of `n` are drawn where they lie: those of a group or layer without effects.
+fn members_stay(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.effects.is_empty()
+}
+
 /// Counts the type objects that use each font, those of a symbol or pattern once for each object that
-/// shows it.
+/// shows it. Type outside the clipping paths around it draws nothing, so it doesn't count.
 struct TypeCounter<'a> {
-    d: &'a Document,
+    /// Measures the objects of the document.
+    walk: Printed<'a>,
     /// Whether hidden objects count.
     hidden: bool,
     /// Whether the outlines of type that clips count. They are never type in a written document.
@@ -90,11 +102,19 @@ struct TypeCounter<'a> {
     shared: HashMap<(bool, bool, String), TypeCount>,
 }
 
-impl TypeCounter<'_> {
+impl<'a> TypeCounter<'a> {
+    /// Counts the type of `d`, of which the output writes the objects that `hidden` names. `clips` is as in
+    /// [`Self::clips`].
+    fn new(d: &'a Document, hidden: HiddenArtwork, clips: bool) -> Self {
+        let mut walk = Printed::new(d);
+        walk.hidden = hidden;
+        Self { walk, hidden: matches!(hidden, HiddenArtwork::Included), clips, shared: HashMap::new() }
+    }
+
     /// The type in `n`, which counts also when it is hidden.
     fn count(&mut self, n: &Node) -> TypeCount {
         let mut count = TypeCount::default();
-        self.add(n, true, false, &mut count);
+        self.add(n, Place { shown: true, ..Place::default() }, &mut count);
         count
     }
 
@@ -105,7 +125,7 @@ impl TypeCounter<'_> {
             return;
         }
         if let NodeKind::Text(t) = &n.kind {
-            fonts.extend(type_fonts(t).into_iter().map(|(family, style, _)| (family, style)));
+            fonts.extend(drawn_type_fonts(t));
         }
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -116,37 +136,43 @@ impl TypeCounter<'_> {
         }
     }
 
-    /// Adds the type in `n` to `count`. `shown`: whether `n` counts also when it is hidden. `outlines`:
-    /// whether `n` is in a clipping path whose own type doesn't count. The type that its opacity masks and
-    /// patterns draw clips nothing, so it counts there too.
-    fn add(&mut self, n: &Node, shown: bool, outlines: bool, count: &mut TypeCount) {
-        if !(n.visible || self.hidden || shown) || n.is_template() {
+    /// Adds the type in `n`, which is at `place`, to `count`. The type of a clipping path doesn't count
+    /// without [`Self::clips`]. The type that its opacity masks and patterns draw clips nothing, so it
+    /// counts there too.
+    fn add(&mut self, n: &Node, place: Place<'_>, count: &mut TypeCount) {
+        if self.leaves_out(n, place) {
             return;
         }
+        let outlines = place.clips && !self.clips;
         match &n.kind {
             NodeKind::Text(_) if outlines => {}
-            NodeKind::Text(t) => {
-                let fonts: BTreeSet<FontName> = type_fonts(t).into_iter().map(|(family, style, _)| (family, style)).collect();
-                fonts.into_iter().for_each(|font| count.add_font(font, 1));
-            }
+            NodeKind::Text(t) => drawn_type_fonts(t).into_iter().for_each(|font| count.add_font(font, 1)),
             NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, outlines, symbol)),
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.add(&mask.art, false, false, count);
+            self.add(&mask.art, place.of_mask(), count);
         }
         for name in paint_patterns(n) {
             count.add(self.shared_count(false, false, name));
         }
+        let areas = place.areas.filter(|_| members_stay(n));
+        let clipped = self.walk.clip_areas(n, areas);
+        let inside = Place { areas: clipped.as_ref().or(areas), ..place };
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            let clips = clip == Some(i);
-            self.add(c, clips, outlines || clips && !self.clips, count);
+            self.add(c, inside.of_member(clip == Some(i)), count);
         }
     }
 
+    /// Whether `n`, which is at `place`, draws nothing there: it is hidden, on a template layer or outside
+    /// the clipping paths around it.
+    fn leaves_out(&self, n: &Node, place: Place<'_>) -> bool {
+        !(n.visible || self.hidden || place.shown) || n.is_template() || place.areas.is_some_and(|areas| !self.walk.meets(n, areas))
+    }
+
     /// The type in the art of the symbol, or else the pattern, called `name`. One inside itself has none.
-    /// `outlines` is as in [`Self::add`].
+    /// `outlines`: whether it is in a clipping path whose type doesn't count.
     fn shared_count(&mut self, symbol: bool, outlines: bool, name: &str) -> TypeCount {
         let key = (symbol, outlines, name.to_string());
         if let Some(count) = self.shared.get(&key) {
@@ -154,14 +180,15 @@ impl TypeCounter<'_> {
         }
         self.shared.insert(key.clone(), TypeCount::default());
         let mut count = TypeCount::default();
-        let d = self.d;
+        let d = self.walk.d;
+        let place = Place { shown: symbol, clips: outlines, ..Place::default() };
         if symbol {
             if let Some(s) = d.symbol(name) {
-                self.add(&s.art, true, outlines, &mut count);
+                self.add(&s.art, place, &mut count);
             }
         } else {
             for n in d.pattern(name).into_iter().flat_map(|p| &p.art) {
-                self.add(n, false, outlines, &mut count);
+                self.add(n, place, &mut count);
             }
         }
         self.shared.insert(key, count.clone());
@@ -215,21 +242,37 @@ struct SymbolType<'c, 'a, 'w> {
     sources: &'w HashMap<NodeId, Vec<NodeId>>,
 }
 
-/// Where [`SymbolType::find`] is in the document.
+/// Where [`TypeCounter::add`] or [`SymbolType::find`] is in the document.
 #[derive(Clone, Copy, Default)]
-struct Place {
+struct Place<'p> {
     /// Whether the object counts also when it is hidden.
     shown: bool,
     /// Whether it is in the art of a symbol.
     in_symbol: bool,
     /// Whether it clips, which makes outlines of its type.
     clips: bool,
+    /// What the clipping paths around the object show, where they are measured.
+    areas: Option<&'p PrintAreas<'p>>,
+}
+
+impl Place<'_> {
+    /// The place of the opacity mask of an object here. The mask of a clipping path clips nothing, so its
+    /// type can stay type.
+    fn of_mask(self) -> Self {
+        Self { shown: false, clips: false, ..self }
+    }
+
+    /// The place of a member here. `clips`: whether it is the clipping path, which also clips when it is
+    /// hidden, so it isn't measured.
+    fn of_member(self, clips: bool) -> Self {
+        Self { shown: clips, clips: self.clips || clips, areas: self.areas.filter(|_| !clips), ..self }
+    }
 }
 
 impl SymbolType<'_, '_, '_> {
     /// Looks for the type of `n`, which is at `place`, in `written`.
-    fn find(&mut self, n: &Node, place: Place, written: &ById<'_>) {
-        if !(n.visible || self.source.hidden || place.shown) || n.is_template() {
+    fn find(&mut self, n: &Node, place: Place<'_>, written: &ById<'_>) {
+        if self.source.leaves_out(n, place) {
             return;
         }
         let found = written.get(&n.id).map_or(&[][..], Vec::as_slice);
@@ -241,25 +284,25 @@ impl SymbolType<'_, '_, '_> {
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            // The mask of a clipping path clips nothing, so its type can stay type.
-            self.find(&mask.art, Place { shown: false, clips: false, ..place }, written);
+            self.find(&mask.art, place.of_mask(), written);
         }
+        let areas = place.areas.filter(|_| members_stay(n));
+        let clipped = self.source.walk.clip_areas(n, areas);
+        let inside = Place { areas: clipped.as_ref().or(areas), ..place };
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            let clips = clip == Some(i);
-            self.find(c, Place { shown: clips, clips: place.clips || clips, ..place }, written);
+            self.find(c, inside.of_member(clip == Some(i)), written);
         }
     }
 
     /// Looks for the type of `t` in its written objects. Type in the art of their opacity masks and patterns
     /// is not the type of `t`.
-    fn find_text(&mut self, t: &vectorcraft_doc::TextObject, clips: bool, written: &[&Node]) {
+    fn find_text(&mut self, t: &TextObject, clips: bool, written: &[&Node]) {
         let mut kept = BTreeSet::new();
         if !clips {
             written.iter().for_each(|w| self.written.add_own_fonts(w, true, &mut kept));
         }
-        let fonts = type_fonts(t).into_iter().map(|(family, style, _)| (family, style));
-        self.lost.extend(fonts.filter(|font| !kept.contains(font)));
+        self.lost.extend(drawn_type_fonts(t).into_iter().filter(|font| !kept.contains(font)));
     }
 
     /// Looks for the type that `instance` of `symbol` draws in each of `written`, the objects written in its
@@ -268,10 +311,10 @@ impl SymbolType<'_, '_, '_> {
         if written.is_empty() || self.source.shared_count(true, false, symbol).fonts.is_empty() {
             return;
         }
-        let Some(s) = self.source.d.symbol(symbol) else { return };
+        let Some(s) = self.source.walk.d.symbol(symbol) else { return };
         let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, instance);
         for w in written {
-            self.find(&art, Place { shown: true, in_symbol: true, clips }, &members_by_id(w, self.sources, instance.id));
+            self.find(&art, Place { shown: true, in_symbol: true, clips, areas: None }, &members_by_id(w, self.sources, instance.id));
         }
     }
 }
@@ -376,8 +419,8 @@ impl<'a> Printed<'a> {
         let mut lost = LostType {
             images: image_counts(self.d, &art, &nodes, hidden),
             nodes,
-            source: TypeCounter { d: self.d, hidden, clips: true, shared: HashMap::new() },
-            written: TypeCounter { d: &art, hidden, clips: false, shared: HashMap::new() },
+            source: TypeCounter::new(self.d, self.hidden, true),
+            written: TypeCounter::new(&art, self.hidden, false),
             counts: HashMap::new(),
             sources: kept.sources,
             drawn: HashMap::new(),
@@ -391,6 +434,13 @@ impl<'a> Printed<'a> {
             kept.written.outlined_fonts.contains(&face) || !kept.written.live_fonts.contains(&face) || self.fonts.contains(font)
         });
         fonts
+    }
+
+    /// `areas` cut to what the clipping path of `n` shows. Type outside it draws nothing. `None` when `n`
+    /// has no clipping path, or its members aren't drawn where they lie ([`members_stay`]).
+    fn clip_areas<'b>(&self, n: &Node, areas: Option<&'b PrintAreas<'b>>) -> Option<PrintAreas<'b>> {
+        let bounds = if n.clips() && members_stay(n) { self.written_bounds(n) } else { None };
+        bounds.map(|bounds| PrintAreas::Clip(bounds, areas))
     }
 
     /// The names of the symbols that the walk showed.
@@ -466,13 +516,9 @@ impl<'a> Printed<'a> {
                 // The writer reports the type it had, as text or as outlines.
                 NodeKind::Text(_) if same => {}
                 NodeKind::Text(_) => self.replaced(n, areas, pair, lost),
-                NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
-                    // Effects can move the members.
-                    let still = n.appearance.effects.is_empty();
-                    let areas = areas.filter(|_| still);
-                    // Type outside the clipping path draws nothing.
-                    let bounds = if *clip && still { self.written_bounds(n) } else { None };
-                    let clipped = bounds.map(|bounds| PrintAreas::Clip(bounds, areas));
+                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                    let areas = areas.filter(|_| members_stay(n));
+                    let clipped = self.clip_areas(n, areas);
                     self.lost_type_in(children, clipped.as_ref().or(areas), pair, lost);
                 }
                 NodeKind::SymbolInstance { .. } if !same && pair.is_some() => self.replaced(n, areas, pair, lost),
@@ -547,7 +593,7 @@ impl<'a> Printed<'a> {
 mod tests {
     use craft_geom::{Point, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, CharStyle, OpacityMask, PatternDef, Symbol, TextObject};
+    use vectorcraft_doc::{Appearance, CharStyle, OpacityMask, PatternDef, Symbol};
 
     use super::super::svg_font_warnings;
     use super::*;

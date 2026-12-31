@@ -250,6 +250,52 @@ fn an_svg_names_no_missing_font_of_live_type_in_the_mask_of_a_clipping_path() {
     }
 }
 
+/// In the art of a symbol, warped type names its missing font only when it draws: not outside the
+/// clipping path around it, and not for characters that don't fit their frame. The live type beside it,
+/// with and without copies, uses the same font.
+#[test]
+fn an_svg_names_no_missing_font_of_warped_type_that_a_symbol_does_not_draw() {
+    const FONT: &str = "No Such Svg Undrawn Symbol Family";
+    const MIX: &str = "Svg Undrawn Symbol Mix";
+    for (clipped, drawn) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (copied, nested) in [(true, false), (false, false), (true, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let font = json!({"name": MIX, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FONT}}});
+            s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+            let mut create = |p: Value| s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+            let live = create(json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT}));
+            let warped = if clipped {
+                create(json!({"x": 40, "y": 160, "text": "Ab", "size": 40, "font": FONT}))
+            } else {
+                let area = json!({"width": if drawn { 300 } else { 50 }, "height": 60});
+                create(json!({"x": 40, "y": 160, "text": "漢字Ab", "size": 40, "font": MIX, "area": area}))
+            };
+            if copied {
+                let copies = json!({"moveH": 60, "copies": 2});
+                s.execute("effect.apply", &json!({"id": live, "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+            }
+            s.execute("effect.apply", &json!({"id": warped, "effect": "warp.arc", "item": null})).unwrap();
+            let other = if clipped {
+                let clip = json!({"x": 30, "y": if drawn { 140 } else { 300 }, "width": 80, "height": 40});
+                let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+                s.execute("object.clippingMask.make", &json!({"ids": [warped, clip]})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                warped
+            };
+            let inner = s.execute("symbol.new", &json!({"name": "Sign", "ids": [live, other]})).unwrap()["id"].as_u64().unwrap();
+            if nested {
+                s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
+            }
+            let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+            let live = String::from_utf8(svg).unwrap().matches("<text").count();
+            assert!(live >= if copied { 3 } else { 1 }, "CONTROL: the plain type stays live, {live}");
+            let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+            assert_eq!(named, usize::from(drawn), "clipped {clipped}, drawn {drawn}, copied {copied}, nested {nested}: {warnings:?}");
+        }
+    }
+}
+
 /// Warped type outside the clipping path around it draws nothing, so the live type in the same missing
 /// font is all that uses it. Inside the clipping path the warped type names the font.
 #[test]
