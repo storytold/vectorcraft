@@ -25,9 +25,6 @@ fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
         || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
 }
 
-/// The most faces [`FontDb::postscript_faces`] gives, and the most families it loads.
-const MAX_POSTSCRIPT_FACES: usize = 16;
-
 /// Keeps `other`'s variable flag in `traits`, and its likeness when it is nearer an upright
 /// Regular.
 fn merge_traits(traits: &mut FontTraits, other: &FontTraits) {
@@ -312,30 +309,7 @@ impl FontDb {
     /// only in case. Each family that has one is loaded from the system fonts whole, as
     /// [`versions`](Self::versions) loads one. Empty when no face has the name.
     pub fn postscript_faces(&self, name: &str) -> Vec<Arc<FontFace>> {
-        let key = norm(name);
-        if key.is_empty() {
-            return vec![];
-        }
-        let first = self.find_postscript(name).filter(|f| !self.is_document_face(f.id));
-        let mut families: Vec<String> = first.iter().map(|f| f.family.clone()).collect();
-        let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        for f in self.lookup_catalog().faces().iter().filter(named) {
-            if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
-                families.push(f.family.clone());
-            }
-        }
-        for family in &families {
-            self.load_family_files(family);
-        }
-        let named = |f: &Arc<FontFace>| f.keys.postscript.contains(&key);
-        let faces = self.read_faces();
-        let others = faces.iter().filter(|f| first.as_ref().is_none_or(|first| f.id != first.id)).cloned();
-        let mut out: Vec<_> = first.iter().cloned().chain(others.filter(named)).take(MAX_POSTSCRIPT_FACES).collect();
-        drop(faces);
-        if out.len() < MAX_POSTSCRIPT_FACES {
-            out.extend(self.document_faces().into_iter().filter(named).take(MAX_POSTSCRIPT_FACES - out.len()));
-        }
-        out
+        self.postscript_candidates(name).faces().to_vec()
     }
 
     /// The (family, style) of the installed face whose PostScript name is `name` (ignoring ASCII
@@ -504,7 +478,7 @@ impl FontDb {
 
     /// Load the installed files of `family` once (other versions of faces already loaded from
     /// elsewhere); a no-op on wasm, where no fonts are installed.
-    fn load_family_files(&self, family: &str) {
+    pub(super) fn load_family_files(&self, family: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The family's files are not known yet: a later lookup loads them.

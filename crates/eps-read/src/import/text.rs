@@ -235,27 +235,38 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 }
 
 /// The installed face for PostScript name `name` (without a subset prefix). The initial lookup's
-/// face wins if its primary PostScript name matches exactly and it matches the supplied `version`
-/// or, when no version is supplied, the supplied page `widths`. With neither, the name suffices.
-/// Otherwise, among [`FontDb::postscript_faces`], prefer faces with any exact PostScript name
+/// face wins if its primary PostScript name matches exactly and it matches what is supplied of
+/// `version` and the page's `widths`. With neither, the name suffices. Otherwise, among [`FontDb::postscript_faces`], prefer faces with any exact PostScript name
 /// match, then faces with any match ignoring ASCII case. If neither group exists, a name that
 /// differs in punctuation is another font (`Machine-Bold` isn't the face named `MachineBold`):
 /// admit only faces that match `version` or match nonempty page `widths` ([`sets_page_widths`],
-/// which compares up to 512 characters). In the selected group, take the first face in `version` if available, or the
-/// first matching `widths` when no version is supplied. Otherwise, take the first face in the group.
+/// which compares up to 512 characters). In the selected group, take the first face in `version`
+/// if available. A later face of that version can replace it if it alone matches `widths` and the
+/// candidate search is complete and its family, style, and version resolve to that face
+/// ([`only_on_page`]). When no version is supplied, take the first face matching `widths`.
+/// If neither rule picks a face, take the first face in the group.
 /// Returns `None` if no face qualifies.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
 pub fn postscript_face(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> Option<Arc<vectorcraft_text::FontFace>> {
-    let db = vectorcraft_text::FontDb::global();
+    postscript_face_in(vectorcraft_text::FontDb::global(), name, version, widths)
+}
+
+/// [`postscript_face`] among the fonts of `db`.
+pub(super) fn postscript_face_in(
+    db: &vectorcraft_text::FontDb,
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
     let found = db.find_postscript(name)?;
     let page = widths.filter(|w| !w.is_empty());
-    let widths = widths.filter(|_| version.is_none());
-    let on_page = |f: &vectorcraft_text::FontFace| widths.is_none_or(|w| sets_page_widths(f, w));
+    let on_page = |f: &vectorcraft_text::FontFace| page.is_none_or(|w| sets_page_widths(f, w));
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let faces = db.postscript_faces(name);
+    let candidates = db.postscript_candidates(name);
+    let faces = candidates.faces();
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
     let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
     let pool = if !named.is_empty() {
@@ -264,15 +275,39 @@ pub fn postscript_face(name: &str, version: Option<&str>, widths: Option<&vector
         in_case
     } else {
         let same_font = |f: &vectorcraft_text::FontFace| version.is_some_and(|v| v == f.version) || page.is_some_and(|w| sets_page_widths(f, w));
-        let confirmed: Vec<_> = faces.into_iter().filter(|f| same_font(f)).collect();
+        let confirmed: Vec<_> = faces.iter().filter(|f| same_font(f)).cloned().collect();
         if confirmed.is_empty() {
             return None;
         }
         confirmed
     };
-    let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
-    let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
-    in_version.or_else(by_widths).or_else(|| pool.into_iter().next())
+    let chosen = match version {
+        Some(version) => {
+            let in_version: Vec<_> = pool.iter().filter(|f| f.version == version).collect();
+            page.and_then(|w| only_on_page(db, &in_version, w, || candidates.is_complete(db))).or_else(|| in_version.first().copied().cloned())
+        }
+        None => pool.iter().find(|f| on_page(f)).cloned(),
+    };
+    chosen.or_else(|| pool.into_iter().next())
+}
+
+/// The only one of `faces` that sets the characters at the page's `widths` ([`sets_page_widths`]).
+/// Returns a later face only when its family, style, and version resolve to that face in `db`
+/// and the search is `complete` ([`vectorcraft_text::PostscriptCandidates::is_complete`]).
+fn only_on_page(
+    db: &vectorcraft_text::FontDb,
+    faces: &[&Arc<vectorcraft_text::FontFace>],
+    widths: &vectorcraft_pdf::FontWidths,
+    complete: impl FnOnce() -> bool,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
+    let (first, others) = faces.split_first()?;
+    let mut fitting = others.iter().filter(|f| sets_page_widths(f, widths));
+    let only = fitting.next()?;
+    if fitting.next().is_some() || sets_page_widths(first, widths) {
+        return None;
+    }
+    let resolved = db.face_version(&only.family, &only.style, Some(&only.version))?;
+    (resolved.id() == only.id() && complete()).then(|| Arc::clone(only))
 }
 
 /// A font's family and style from its PostScript name, without a subset prefix (`ABCDEF+`) or the
