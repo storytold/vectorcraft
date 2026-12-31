@@ -461,8 +461,8 @@ pub struct VectorcraftApp {
     pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
-    /// The Print dialogs' records.
-    pub(crate) print_dialog: dialogs::print::PrintDialogs,
+    /// The Print dialogs' records. Boxed: they are large.
+    pub(crate) print_dialog: Box<dialogs::print::PrintDialogs>,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
