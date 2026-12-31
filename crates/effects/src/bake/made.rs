@@ -79,10 +79,53 @@ thread_local! {
     static IN_OBJECT: Cell<bool> = const { Cell::new(false) };
     /// Whether what the instance or object being baked holds did not fit ([`in_instance`], [`in_object`]).
     static REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The address of the object being baked ([`MaskScan`]), and what [`reshapes_repeater_masks`] tells of
+    /// it, once asked.
+    static MASK_SCAN: Cell<Option<(*const Node, Option<bool>)>> = const { Cell::new(None) };
+}
+
+/// While held, the opacity masks of the object being baked are looked through once for all the kinds of
+/// art that its effects can make. Holds what was known of the object around it.
+#[must_use]
+pub(super) struct MaskScan<'a> {
+    outer: Option<(*const Node, Option<bool>)>,
+    /// The object stays where it is for as long as its address tells it from others.
+    _object: std::marker::PhantomData<&'a Node>,
+}
+
+impl<'a> MaskScan<'a> {
+    pub(super) fn enter(n: &'a Node) -> Self {
+        Self { outer: MASK_SCAN.replace(Some((std::ptr::from_ref(n), None))), _object: std::marker::PhantomData }
+    }
+}
+
+impl Drop for MaskScan<'_> {
+    fn drop(&mut self) {
+        MASK_SCAN.set(self.outer);
+    }
+}
+
+/// [`reshapes_repeater_masks`], asked once for the object being baked. `instance`: as in
+/// [`within_mask_work`].
+fn moves_repeater_masks(d: &Document, n: &Node, instance: bool) -> bool {
+    let object = std::ptr::from_ref(n);
+    let baking = !instance && MASK_SCAN.get().is_some_and(|(baked, _)| std::ptr::eq(baked, object));
+    if baking && let Some((_, Some(known))) = MASK_SCAN.get() {
+        return known;
+    }
+    #[cfg(test)]
+    MASK_SCANS.with_borrow_mut(|scans| scans.push(n.id));
+    let moves = reshapes_repeater_masks(d, n, instance);
+    if baking {
+        MASK_SCAN.set(Some((object, Some(moves))));
+    }
+    moves
 }
 
 #[cfg(test)]
 thread_local! {
+    /// The objects whose masks were looked through ([`moves_repeater_masks`]).
+    pub(super) static MASK_SCANS: std::cell::RefCell<Vec<vectorcraft_doc::NodeId>> = const { std::cell::RefCell::new(vec![]) };
     /// A lower limit for tests in place of [`MAX_GENERATED`].
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
@@ -211,7 +254,7 @@ pub(super) fn made(d: &Document, n: &Node, make: impl FnOnce() -> Option<Node>) 
 /// object being baked is refused. A group whose members alone have effects ([`only_holds_members`]) leaves
 /// the limit to each of them. In a Repeater or live object they are charged there.
 pub(super) fn within_mask_work<T>(d: &Document, n: &Node, instance: bool, make: impl FnOnce() -> T) -> Option<T> {
-    if IN_REPEATER.get() || !(instance || limited() && !only_holds_members(n)) || !reshapes_repeater_masks(d, n, instance) {
+    if IN_REPEATER.get() || !(instance || limited() && !only_holds_members(n)) || !moves_repeater_masks(d, n, instance) {
         return Some(make());
     }
     let instances = instance || INSTANCE_DEPTH.get() > 0;

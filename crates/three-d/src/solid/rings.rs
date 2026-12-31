@@ -1,6 +1,7 @@
 use super::{FillRule, MAX_SOLID_FACES, ParamCurve, PathData, Point, Rect};
 use crate::work::{POINT, charge, charge_union, spend_geometry_work};
-use craft_geom::SubPath;
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveArea};
+use craft_geom::{Affine, SubPath};
 
 /// Outline points Extrude & Bevel and Inflate sample at most, and contours they take at most.
 pub(super) const MAX_SOLID_POINTS: usize = 65536;
@@ -270,20 +271,56 @@ fn segments_meet(a: Point, b: Point, c: Point, d: Point, touch: f64) -> bool {
 }
 
 /// Where one edge of a sampled ring lies on the curve it follows: the piece of `curve` from `t0`
-/// to `t1` (`t1` below `t0` on a ring that runs against its curve).
+/// to `t1` (`t1` below `t0` on a ring that runs against its curve). `upright` on an upright
+/// [`Ring`], whose curves stay in place at every inset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Span {
     pub(super) curve: craft_geom::CubicBez,
     pub(super) t0: f64,
     pub(super) t1: f64,
+    pub(super) upright: bool,
 }
 
 /// A sampled ring with, for each edge (point `i` to point `i + 1`, the last back to the first),
-/// the piece of curve it follows, or `None` for a straight edge.
+/// the piece of curve it follows, or `None` for a straight edge. An `upright` ring is not beveled:
+/// its walls run straight through the solid.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Ring {
     pub(super) points: Vec<Point>,
     pub(super) spans: Vec<Option<Span>>,
+    pub(super) upright: bool,
+}
+
+impl Ring {
+    /// Keep the ring in place at every inset.
+    pub(super) fn stand(&mut self) {
+        self.upright = true;
+        self.spans.iter_mut().flatten().for_each(|s| s.upright = true);
+    }
+
+    /// The ring's points at inset `w` ([`inset`]), or as they are on an upright ring.
+    pub(super) fn at_inset(&self, w: f64) -> Vec<Point> {
+        inset(&self.points, if self.upright { 0.0 } else { w })
+    }
+
+    /// Checks whether the ring is a hole narrower than `width`.
+    /// Its width is twice its area divided by perimeter, measured along the original curves.
+    pub(super) fn is_hole_under(&self, width: f64) -> bool {
+        let Some(&origin) = self.points.first() else { return false };
+        if craft_geom::polygon_area(&self.points) >= 0.0 {
+            return false;
+        }
+        let local = Affine::translate(-origin.to_vec2());
+        let next = self.points.iter().cycle().skip(1);
+        let (area, length) = self.points.iter().zip(next).zip(&self.spans).fold((0.0, 0.0), |(area, length), ((&a, &b), span)| match span {
+            Some(s) => {
+                let piece = (local * s.curve).subsegment(s.t0..s.t1);
+                (area + piece.signed_area(), length + piece.arclen(1e-4))
+            }
+            None => (area + (a - origin).cross(b - origin) / 2.0, length + a.distance(b)),
+        });
+        2.0 * area.abs() < width * length
+    }
 }
 
 /// A ring that [`orient`] and [`wound`] can turn around.
@@ -380,7 +417,7 @@ fn sample_traced(path: &PathData, size: f64, limit: usize, most: u32) -> Result<
             charge((samples as usize).saturating_mul(POINT))?;
             for k in 1..=samples {
                 let (t0, t1) = (f64::from(k - 1) / f64::from(samples), f64::from(k) / f64::from(samples));
-                ring.push((curve.eval(t1), (!line).then_some(Span { curve, t0, t1 })));
+                ring.push((curve.eval(t1), (!line).then_some(Span { curve, t0, t1, upright: false })));
             }
         }
         if ring.iter().any(|(p, _)| !p.x.is_finite() || !p.y.is_finite() || p.x.abs() > 1e8 || p.y.abs() > 1e8) {
@@ -402,7 +439,7 @@ fn sample_traced(path: &PathData, size: f64, limit: usize, most: u32) -> Result<
         if points.len() >= 3 && !flat(&points) {
             let n = points.len();
             let spans = (0..n).map(|i| ring.get((i + 1) % n).and_then(|(_, s)| *s)).collect();
-            out.push(Ring { points, spans });
+            out.push(Ring { points, spans, upright: false });
         }
     }
     Ok(out)
@@ -579,10 +616,10 @@ pub(super) fn inset(ring: &[Point], w: f64) -> Vec<Point> {
 /// before the corner, keep one point.
 pub(super) fn square_corners(ring: &Ring, side: f64) -> Ring {
     let n = ring.points.len();
-    if side == 0.0 || n < 3 || ring.spans.len() != n {
+    if side == 0.0 || n < 3 || ring.spans.len() != n || ring.upright {
         return ring.clone();
     }
-    let mut out = Ring { points: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
+    let mut out = Ring { points: Vec::with_capacity(n), spans: Vec::with_capacity(n), upright: false };
     for (i, (&p, span)) in ring.points.iter().zip(&ring.spans).enumerate() {
         let prev = ring.points[(i + n - 1) % n];
         let next = ring.points[(i + 1) % n];
