@@ -9998,7 +9998,7 @@ fn legacy_type_keeps_its_writing_direction() {
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
     // So does a control character.
-    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\003", false);
+    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\004", false);
     assert!(!control.vertical);
     // Type with no character that shows opens in the direction of its first one.
     let spaces = legacy_texts(&point_type("1 Tv\n( ) Tx\n0 Tv", " "));
@@ -10248,7 +10248,7 @@ fn legacy_discretionary_hyphens_set_no_writing_direction() {
 #[test]
 fn legacy_control_characters_end_no_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
-    for (code, c) in [("\\003", '\u{3}'), ("\\013", '\u{b}')] {
+    for (code, c) in [("\\004", '\u{4}'), ("\\013", '\u{b}')] {
         for tv in ["0 Tv", "1 Tv"] {
             // The digits on both sides are one block, nine half-width characters with the control.
             let (long, runs) = mixed_directions(&format!("0 Tv\n(1234) Tx\n{tv}\n({code}) Tx\n0 Tv\n(5678) Tx\n1 Tv"), "A", true);
@@ -10316,11 +10316,14 @@ fn legacy_forced_line_breaks_end_a_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     // U+2028 in UTF-8.
     let (font, brk) = ("/_HeiseiMin-W3-UniJIS-UTF8-H 12 Tf", "\\342\\200\\250");
-    for tv in ["0 Tv", "1 Tv"] {
-        let attrs = format!("{font}\n1 Tv\n(A) Tx\n0 Tv\n(1234) Tx\n{tv}\n({brk}) Tx\n0 Tv\n(5678) Tx\n1 Tv");
-        let (column, runs) = mixed_directions(&attrs, "B", false);
-        assert!(column.vertical, "{tv}");
-        assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{tv}");
+    // And byte 0x03, which no encoding names.
+    for (face, code) in [(font, brk), ("", "\\003")] {
+        for tv in ["0 Tv", "1 Tv"] {
+            let attrs = format!("{face}\n1 Tv\n(A) Tx\n0 Tv\n(1234) Tx\n{tv}\n({code}) Tx\n0 Tv\n(5678) Tx\n1 Tv");
+            let (column, runs) = mixed_directions(&attrs, "B", false);
+            assert!(column.vertical, "{code} {tv}");
+            assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{code} {tv}");
+        }
     }
     // A break marked as part of a Kumi block ends that block as well.
     let attrs = format!("{font}\n1 Tv\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 Tv\n(56789) Tx\n1 Tv");

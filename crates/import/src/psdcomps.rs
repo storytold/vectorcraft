@@ -110,14 +110,15 @@ pub fn comps<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<LayerComp>, Strin
     }
 }
 
-/// The comp that item `comp` of the comp list is; `None` for one that isn't an object or has no id.
+/// The comp that item `comp` of the comp list is; `None` for one that isn't an object, has no id or doesn't say what
+/// it records.
 fn listed_comp(comp: &Value) -> Option<LayerComp> {
     let Value::Object(c) = comp else { return None };
     let text = |k: &str| match field(c, k) {
         Some(Value::Text(t)) => t.clone(),
         _ => String::new(),
     };
-    let captured = number(field(c, "capturedInfo")).unwrap_or(0);
+    let captured = number(field(c, "capturedInfo"))?;
     Some(LayerComp {
         id: number(field(c, "compID"))?,
         name: text("Nm  "),

@@ -53,9 +53,9 @@ pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;
 pub(super) use optical_center::brush_pieces_can_draw;
 pub(crate) use pixelgrid::{
-    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
-    keep_compound_aligned_drawn, keep_pixel_aligned, keep_pixel_aligned_with, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned,
-    resnap, snap_if_aligned, snap_if_aligned_with, snap_symbol_art, snaps_after_edit,
+    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, in_aligned_compound, keep_aligned_in, keep_aligned_in_with,
+    keep_compound_aligned, keep_compound_aligned_drawn, keep_pixel_aligned, keep_pixel_aligned_with, keep_symbol_instances_aligned,
+    refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_if_aligned_with, snap_symbol_art, snaps_after_edit,
 };
 pub(crate) use props::check_props;
 pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};

@@ -1294,10 +1294,24 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let index = super::recorded_index(p, "index", C)?.unwrap_or(usize::MAX);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
+    if stays_in_place(&s.doc()?.doc, id, parent, plan.index)? {
+        return Ok(Value::Null);
+    }
     let ((), wrap_dropped) = with_dropped(|| s.edit(plan.label(), |d, sel| plan.apply(d, sel)))?;
     let mut reply = Value::Null;
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
+}
+
+/// Whether moving `id` to `index` of `parent` leaves it where it is, as an index past the top or one
+/// that the ruler guides or a container's fixed members push back can.
+fn stays_in_place(d: &Document, id: NodeId, parent: Option<NodeId>, index: usize) -> Result<bool> {
+    if d.parent_of(id) != parent {
+        return Ok(false);
+    }
+    let mut moved = d.clone();
+    moved.move_node(id, parent, index)?;
+    Ok(moved.position(id) == d.position(id))
 }
 
 /// The move of one object to a place in the tree, as `node.move` makes it: planned on the document

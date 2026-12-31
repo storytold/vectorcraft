@@ -211,17 +211,30 @@ fn member_bounds_in(doc: &Document, parent: &Node, clipped: bool, mut bounds: Ve
         return parent_bounds(bounds);
     }
     let translations: Option<Vec<_>> = parent.appearance.effects.iter().filter(|e| changes_reach(e)).map(effects::transform_translation).collect();
-    let Some(translations) = translations else {
-        return parent_bounds(bounds);
-    };
-    if clipped && let Some(clip) = parent.clipping_path() {
-        let Some((path, _)) = effects::clip_outline(clip) else { return vec![] };
+    let cut_to_clip = |bounds: &mut Vec<Rect>| {
+        let Some(clip) = parent.clipping_path().filter(|_| clipped) else { return };
+        let Some((path, _)) = effects::clip_outline(clip) else {
+            bounds.clear();
+            return;
+        };
         let clip = path.bounding_box();
         bounds.retain_mut(|b| {
             *b = b.intersect(clip);
             b.area() > 0.0
         });
-    }
+    };
+    let Some(translations) = translations else {
+        // Image effects draw from what the clipping path leaves, so art that it hides reaches nothing.
+        let on_clipped = |e: &Effect| effects::is_raster(&e.id) || effects::transform_translation(e).is_some();
+        if parent.appearance.effects.iter().filter(|e| changes_reach(e)).all(on_clipped) {
+            cut_to_clip(&mut bounds);
+            if bounds.is_empty() {
+                return bounds;
+            }
+        }
+        return parent_bounds(bounds);
+    };
+    cut_to_clip(&mut bounds);
     for (delta, copies) in translations {
         translate_outline_bounds(&mut bounds, delta, copies);
     }
@@ -4185,6 +4198,26 @@ pub(super) fn flatten_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blurred_clip_group_shows_nothing_of_a_member_its_clip_hides() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut clip = black_square(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+        clip.set_clipping_path(true);
+        let shown = black_square(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0));
+        let hidden = Rect::new(100.0, 100.0, 120.0, 120.0);
+        let member = black_square(&mut d, hidden);
+        let child = member.id;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(shown), Arc::new(member)]);
+        group.set_clips(true);
+        let measured = |group: &Node, bounds| outline_bounds_in(&d, group, child, vec![bounds], true);
+        assert_eq!(measured(&group, hidden), []);
+        group.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 4}), visible: true });
+        assert_eq!(measured(&group, hidden), [], "the blur acts on the clipped art");
+        let part = measured(&group, Rect::new(10.0, 10.0, 120.0, 120.0));
+        assert_eq!(part.len(), 1);
+        assert!(part[0].contains_rect(Rect::new(0.0, 0.0, 20.0, 20.0)), "art in the clip can reach all of the blurred group: {part:?}");
+    }
 
     fn costly_wrap_outline(d: &mut Document) -> Node {
         let square = Arc::new(black_square(d, Rect::new(0.0, 0.0, 4.0, 4.0)));
