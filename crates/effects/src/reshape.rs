@@ -9146,10 +9146,12 @@ pub fn type_path_draws(frame: &Node) -> bool {
 }
 
 /// Does a Rasterize effect of `n` make one image of copies that each carry the raster effects listed
-/// before their Transform effect ([`copied_raster_at`])? The Transform effects after it then move that
-/// image ([`crate::rasterize_stage`]).
+/// before their Transform effect ([`copied_raster_at`], and [`copied_container_raster_at`] for a group or
+/// layer)? The Transform effects after it then move that image ([`crate::rasterize_stage`]).
 pub fn images_copies(n: &Node) -> bool {
-    copied_raster_at(n).is_some_and(|t| n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && e.id == crate::RASTERIZE))
+    copied_raster_at(n)
+        .or_else(|| copied_container_raster_at(n))
+        .is_some_and(|t| n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && e.id == crate::RASTERIZE))
 }
 
 /// Is `stage`, a path or compound path without the Transform effects that place its Rasterize image
@@ -9188,11 +9190,40 @@ pub(crate) fn places_no_image(n: &Node) -> bool {
         || (copied_raster_at(n).is_some() && !images_copies(n))
 }
 
-/// Is `n` type, an image, a symbol instance or a group of the reshaped art of one
-/// ([`is_placed_art`]), whose Rasterize image is made of its art ([`crate::rasterize_stage`]) instead
-/// of a path?
+/// Is `n` type, an image, a symbol instance, a group of the reshaped art of one ([`is_placed_art`]) or a
+/// group, layer or live object with a Rasterize effect ([`images_as_whole`]), whose Rasterize image is made
+/// of its art ([`crate::rasterize_stage`]) instead of a path?
 pub fn places_art_images(n: &Node) -> bool {
+    places_member_images(n) || images_as_whole(n)
+}
+
+/// [`places_art_images`] for the objects whose images stay images among the members of a group that moves or
+/// reshapes them ([`crate::member_images`]). The effects around a group, a layer or a live object reshape the
+/// art that its own effects make of it.
+pub(crate) fn places_member_images(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) || is_placed_art(n)
+}
+
+/// Is `n` a group, a layer or a live object with a visible Rasterize effect of its own, which makes one image
+/// of all it draws? Not a template layer, a Shaper group, or a group of a clipping path's pieces that is
+/// measured as another one ([`vectorcraft_doc::NodeExtras::measured_as`]).
+pub(crate) fn images_as_whole(n: &Node) -> bool {
+    let holds_art = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { template: false, .. }) || vectorcraft_doc::live::is_live(n);
+    holds_art
+        && n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
+        && n.extras().shaper.is_none()
+        && n.extras().measured_as.is_none()
+}
+
+/// Leave the Transform effects of `group`, which takes the place of an object that places no image of its own
+/// ([`places_no_image`]), to move the art that its Rasterize effect makes its image of, as they do on that
+/// object. Every index is marked, so that effects taken out of the list leave none unmarked.
+pub(crate) fn keep_moving_art(group: &mut Node) {
+    if !images_as_whole(group) {
+        return;
+    }
+    let count = group.appearance.effects.len();
+    group.extras_mut().image_marks.get_or_insert_default().moves_art = (0..count).collect();
 }
 
 /// Is `n` a group of art that Transform effects place the image of
@@ -9233,7 +9264,7 @@ struct MeasuredPaths<'a, 'd> {
 }
 
 impl MeasuredPaths<'_, '_> {
-    /// The paths of `art`, the art of type, of an image or of a symbol instance in `doc`.
+    /// The paths of `art`, the art of an object in `doc` that [`places_art_images`] finds.
     fn of(doc: Option<&Document>, art: &Node) -> PathData {
         let symbols = doc.and_then(|doc| doc.symbol_boxes_for(art));
         let (room, anchors) = (MEASURED_SYMBOL_OBJECTS, MEASURED_SYMBOL_ANCHORS);
@@ -9242,16 +9273,19 @@ impl MeasuredPaths<'_, '_> {
         paths.out
     }
 
-    /// Add those of `n`: its paths, the clipping path of a clip group, the paths of the art that a
-    /// nested symbol instance shows, and the frame or the box of any other object.
+    /// Add those of `n`: its paths, the clipping path of a clip group or clipping layer, the paths of the
+    /// art that a nested symbol instance shows, and the frame or the box of any other object. The hidden
+    /// members of a layer do not count, as in its box ([`Node::geometric_bounds`]).
     fn push(&mut self, n: &Node) {
+        let clip = || n.clipping_path().and_then(|c| leaf_geometry(c));
         let paths = match &n.kind {
-            NodeKind::Group { clip: false, .. } if n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() => {
-                return n.editing_children().iter().for_each(|c| self.push(c));
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }
+                if !n.extras().measured_by_last && n.clip_paint_bounds().is_none() && painted_clip_inner(n).is_none() =>
+            {
+                let layer = matches!(n.kind, NodeKind::Layer { .. });
+                return n.editing_children().iter().filter(|c| c.visible || !layer).for_each(|c| self.push(c));
             }
-            NodeKind::Group { clip: true, .. } if n.clipping_path().is_some_and(|c| leaf_geometry(c).is_some()) => {
-                n.clipping_path().and_then(|c| leaf_geometry(c)).map(|(path, _)| path)
-            }
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if clip().is_some() => clip().map(|(path, _)| path),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => leaf_geometry(n).map(|(path, _)| path),
             NodeKind::Image(_) => n.image_frame().map(|frame| PathData::from_bezpath(&frame)),
             NodeKind::SymbolInstance { .. } => {
@@ -9295,15 +9329,21 @@ impl MeasuredPaths<'_, '_> {
     }
 }
 
-/// What the effects `fx` make of the art of `n`, type, an image or a symbol instance, as one path with
+/// What the effects `fx` make of the art of `n`, an object that [`places_art_images`] finds, as one path with
 /// the box that the next effect takes its reference point from ([`reshape_leaves_checked`]): type by its
 /// letters and its painted frame, without its inline graphics when it has either, an image by its frame,
-/// and an instance by `symbol_art`, its symbol's art as it shows it, where it places it, with the
-/// symbol instances in it measured by their own art in `doc` ([`MeasuredPaths`]). The effects of
-/// the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of that pass.
+/// an instance by `symbol_art`, its symbol's art as it shows it, where it places it, with the
+/// symbol instances in it measured by their own art in `doc` ([`MeasuredPaths`]), a group or layer by its
+/// members after their own effects ([`crate::group::members_to_measure`]), and a live object by the art it
+/// draws. The effects of the fills and strokes of `n` leave that box as it is. With the [`crate::Carry`] of
+/// that pass.
 fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
     one.appearance.effects = fx.to_vec();
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        let (art, carry) = crate::group::members_to_measure(doc, one);
+        return (MeasuredPaths::of(doc, &art), carry);
+    }
     // Without geometry effects in `fx`, the art of an instance is not evaluated: the members of the
     // symbol's art still take their own, before the effects of the instance's fill and stroke.
     let undrawn = matches!(n.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&one).is_empty();
@@ -9321,6 +9361,10 @@ fn measured_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>, fx:
     if undrawn {
         let _pending = PendingRowEffects::enter(n);
         crate::group::instance_members_as_drawn(doc, n, &mut art);
+    }
+    if vectorcraft_doc::live::is_live(n) && geometry_effects(&one).is_empty() {
+        // The next effect takes what the objects in it draw with their own effects.
+        live_members_as_drawn(doc, doc, &SymbolNodes::default(), &mut art);
     }
     let paths = |art: &Node| MeasuredPaths::of(doc, art);
     let letters = if matches!(n.kind, NodeKind::Text(_)) { letters_of(&art) } else { None };
@@ -9362,11 +9406,16 @@ pub(crate) fn art_stage_maps_within(
         }
         _ => None,
     };
-    crate::raster::stage_maps_within_reporting(n, at, &|fx| measured_art(doc, stage, shown.as_ref(), fx), most, omitted)
+    let measured = |fx: &[Effect]| measured_art(doc, stage, shown.as_ref(), fx);
+    if images_as_whole(stage) {
+        // The art is made to be measured, and again to be drawn.
+        return crate::raster::stage_maps_within_reporting(n, at, &|fx| crate::group::probing_art(|| measured(fx)), most, omitted);
+    }
+    crate::raster::stage_maps_within_reporting(n, at, &measured, most, omitted)
 }
 
-/// The group that draws `n`, a path, compound path, type, image or symbol instance, with images that
-/// Transform effects place: a group with `n`'s id, name, transparency and opacity mask, whose effects
+/// The group that draws `n`, a path, a compound path or an object that [`places_art_images`] finds, with
+/// images that Transform effects place: a group, or for a layer a layer, with `n`'s id, name, transparency and opacity mask, whose effects
 /// are raster effects that paint around its members. Each image keeps its pixel grid in each place the Transform effects
 /// put it ([`crate::rasterize_stage`]). There are three:
 ///
@@ -9737,7 +9786,7 @@ fn inlines_place_images(doc: Option<&Document>, n: &Node) -> bool {
         let mut places = false;
         if let Some(symbol) = symbols.symbol(&name) {
             symbol.art.walk(&mut |c| {
-                let object = places_art_images(c) || matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+                let object = places_member_images(c) || matches!(c.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
                 places = places || (object && places_own_image(c));
                 match &c.kind {
                     NodeKind::SymbolInstance { symbol, .. } => left.push(symbol.clone()),
@@ -9790,8 +9839,8 @@ pub(crate) fn copies_in_image_end(n: &Node) -> Option<usize> {
     (copied && !has_copied_row_raster(n) && !has_item_image(n) && !places()).then_some(end)
 }
 
-/// The group of [`placed_image_group`] for `n`, a path, compound path, type, image or symbol instance,
-/// whose own effects list a Rasterize effect, Transform effects that move its image and then raster
+/// The group of [`placed_image_group`] for `n`, a path, a compound path or an object that
+/// [`places_art_images`] finds, whose own effects list a Rasterize effect, Transform effects that move its image and then raster
 /// effects only ([`crate::raster::placed_image_end`]): its effects are those last raster effects, and its
 /// one member is `n` with the effects before them. A path in a placed image that is drawn through copies
 /// of its art has one too ([`copies_in_image_end`]), whose member places no image.
@@ -9815,6 +9864,13 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
     marks.moves_art.retain(|i| *i < end);
     let blend = std::mem::take(&mut marks.blend);
     let mut group = one_piece(n);
+    if matches!(n.kind, NodeKind::Layer { .. }) {
+        // A layer stays a layer, with one that holds its members in it.
+        let pieces = std::mem::take(group.children_mut()?);
+        group.kind = n.kind.clone();
+        group.set_clips(false);
+        *group.children_mut()? = pieces;
+    }
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);
         // The effects of the object are still to be applied: its fills find their subpaths after them.

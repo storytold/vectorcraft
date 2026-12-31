@@ -1911,6 +1911,39 @@ fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
     }
 }
 
+/// Expand Appearance and an export with raster effects as images turn the image that Rasterize makes of a
+/// group when a Transform effect is listed after it, as they turn that of the one object in the group.
+#[test]
+fn a_transform_after_rasterize_turns_the_image_of_a_group_in_files_and_expand() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let object = |grouped: bool| {
+        let mut s = session();
+        let mut r = red_rectangle(&mut s);
+        if grouped {
+            r = id(&s.execute("object.group", &json!({})).unwrap());
+        }
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30}, "ids": [r.0]})).unwrap();
+        (s, r)
+    };
+    let image = |d: &Document| {
+        let (w, h, xf, ..) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+        (w, h, xf)
+    };
+    let exported = |grouped: bool| image(&crate::flatten_raster_effects(&object(grouped).0.doc().unwrap().doc).unwrap());
+    let expanded = |grouped: bool| {
+        let (mut s, r) = object(grouped);
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        image(&s.doc().unwrap().doc)
+    };
+    for (what, group, alone) in [("a file", exported(true), exported(false)), ("Expand Appearance", expanded(true), expanded(false))] {
+        assert_eq!((group.0, group.1), (alone.0, alone.1), "{what}");
+        let near = group.2.as_coeffs().iter().zip(alone.2.as_coeffs()).filter(|(a, b)| (*a - *b).abs() < 1e-6).count();
+        assert_eq!(near, 6, "{what}: {:?} {:?}", group.2, alone.2);
+        assert!(group.2.as_coeffs()[1].abs() > 0.1, "{what}: the image is turned, {:?}", group.2);
+    }
+}
+
 /// Object › Rasterize and Expand Appearance make the image the canvas draws: for an object with a
 /// Drop Shadow after the Transform effect that places its Rasterize image, the image they make of a
 /// group with that Drop Shadow around the object without it.

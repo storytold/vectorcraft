@@ -28,7 +28,7 @@ use crate::geometry::Budget;
 use crate::reshape::{
     ReshapedInstances, applied_own_effects, art_cost, art_stage_maps_within, as_art, copied_container_raster_at, flag_pieces, has_own_effects_art,
     has_painted_type_frame, has_transform_art, image_alone, images_copies, keep_outlined_stroke, later_effects_of, leaf_geometry, only_path,
-    own_image_group, places_art_images, places_no_image, places_own_image, reshape_path_alone, with_attributes,
+    own_image_group, places_art_images, places_member_images, places_no_image, places_own_image, reshape_path_alone, with_attributes,
 };
 
 /// The hidden effect that holds a path's image map and the index of its image in [`Placement`]. No pass
@@ -533,7 +533,7 @@ fn put_source_in_place(art: &mut Node, source: &Node, map: Affine) -> bool {
 /// object in perspective or with an opacity mask, past [`MAX_IMAGES`], and when a map flattens an image.
 /// `None` too without `room` for the art of `n`, asked before that art is made to measure it.
 pub(crate) fn own_images(doc: Option<&Document>, n: &Node, room: impl FnOnce() -> bool) -> Option<usize> {
-    if !keeps_places() || ReshapedInstances::on() || !places_art_images(n) || n.extras().mask.is_some() {
+    if !keeps_places() || ReshapedInstances::on() || !places_member_images(n) || n.extras().mask.is_some() {
         return None;
     }
     let at = crate::rasterize_stage(n).filter(|_| room())?;
@@ -546,7 +546,7 @@ pub(crate) fn own_images(doc: Option<&Document>, n: &Node, room: impl FnOnce() -
 /// that places the image: `n` with the effects before them. `None` when `n` has no such raster effects, and
 /// where [`own_images`] places none for it.
 pub(crate) fn group_around_image(n: &Node) -> Option<(Node, Arc<Node>)> {
-    if !keeps_places() || ReshapedInstances::on() || !places_art_images(n) || n.extras().mask.is_some() {
+    if !keeps_places() || ReshapedInstances::on() || !places_member_images(n) || n.extras().mask.is_some() {
         return None;
     }
     let group = own_image_group(n)?;
@@ -595,7 +595,7 @@ impl Spread {
 /// image. Found from the effects alone. When they ask for more copies than fit, those that `n` keeps within
 /// reach are counted as [`own_images`] counts them, with the art in `doc`.
 pub(crate) fn may_place_own_images(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
-    if !places_art_images(n) || n.extras().mask.is_some() || n.projection().is_some() {
+    if !places_member_images(n) || n.extras().mask.is_some() || n.projection().is_some() {
         return false;
     }
     let Some(at) = crate::rasterize_stage(n) else { return false };
@@ -673,7 +673,7 @@ pub(crate) struct MemberArt<'a> {
 /// when the effects around `n` only move its images ([`own_images`]), for an object in perspective or with
 /// an opacity mask, past [`MAX_IMAGES`], and when the art cannot be placed ([`whole_art`]).
 pub(crate) fn reshaped_images_art(doc: Option<&Document>, n: &Node, member: &MemberArt<'_>) -> Option<Node> {
-    if !ReshapedInstances::on() || !places_art_images(n) || n.extras().mask.is_some() {
+    if !ReshapedInstances::on() || !places_member_images(n) || n.extras().mask.is_some() {
         return None;
     }
     counted_images(n, |left| {

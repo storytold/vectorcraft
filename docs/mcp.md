@@ -23253,17 +23253,20 @@ in the object's own list with it, or its own grid exceeds the size limits, Expan
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
-When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image or a
-symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image, a
+symbol instance, a group, a layer or a live object such as a blend, they move the image that Rasterize makes of the art
+before them. When they make copies, with Random
 on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
 listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
 that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
-type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+type, images, symbol instances, groups, layers and live objects in perspective, for a template layer, for a Shaper
+group, for a group, layer or live object inside a group or layer whose own geometry effects reshape it, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
+frame, without its inline graphics, and a group or layer about the box of its members after their own geometry
+effects, without its ruler guides and, for a layer, without its hidden members, as a Transform effect without Rasterize does. Where the image is moved as described here, what a raster effect of the object's
 fills and strokes paints, such as a Drop Shadow, is part of the image and moves with its pixel grid, on the canvas and
 in PDF export, SVG export and Expand Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the

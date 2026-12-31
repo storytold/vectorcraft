@@ -1592,6 +1592,176 @@ fn the_image_of_a_symbol_instance_moves_about_the_center_of_its_art() {
     assert_eq!((&placed.kind, &placed.appearance.effects[..]), (&n.kind, &effects[..2]));
 }
 
+/// A group, a layer and a blend without steps, each named, with `effects` and two squares in it: one over
+/// (0, 0) to (50, 50), and the same one moved 50 pt to the right by a Transform effect of its own.
+fn holders(effects: &[Effect]) -> [(&'static str, Node); 3] {
+    let members = || vec![Arc::new(square(2, vec![])), Arc::new(square(3, vec![transform(json!({"moveH": 50}))]))];
+    let group = Node::group(NodeId(1), members());
+    let mut layer = Node::layer(NodeId(1), "Layer 2", vectorcraft_doc::LayerColor::Preset(0));
+    *layer.children_mut().unwrap() = members();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(0), ..Default::default() });
+    let blend = Node::new(NodeId(1), NodeKind::Blend { children: members(), spec });
+    [("a group", group), ("a layer", layer), ("a blend", blend)].map(|(what, mut n)| {
+        n.appearance.effects = effects.to_vec();
+        (what, n)
+    })
+}
+
+#[test]
+fn staged_holder_members_share_the_outer_image_budget() {
+    let copied = |copies: u32| [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+    for (what, mut holder) in holders(&copied(1000)) {
+        let at = crate::rasterize_stage(&holder).expect(what);
+        let children = holder.children_mut().unwrap();
+        for (child, copies) in children.iter_mut().zip([3, 4]) {
+            Arc::make_mut(child).appearance.effects = copied(copies).to_vec();
+        }
+        let unstaged = crate::staged(&holder, &[]);
+        let places: Vec<_> = unstaged.children().unwrap().iter().map(|c| crate::rasterize_stage(c)).collect();
+        assert_eq!(places, [Some(vec![1]), Some(vec![1])], "{what}: members of a holder that places no image");
+
+        let stage = crate::staged(&holder, &at);
+        let children = stage.children().unwrap();
+        // Four places fit in 1001 outer placements. Five exceed the budget.
+        assert_eq!(crate::rasterize_stage(&children[0]), Some(vec![1]), "{what}");
+        assert_eq!(crate::rasterize_stage(&children[1]), None, "{what}");
+    }
+}
+
+/// The places that the Transform effects of `n`, with no symbols, put its Rasterize image in.
+fn holder_places(n: &Node) -> Option<Vec<Affine>> {
+    let at = crate::rasterize_stage(n)?;
+    crate::art_stage_maps(Some(&Document::new(100.0, 100.0)), &crate::staged(n, &at), n, &at)
+}
+
+/// The Transform effects after a Rasterize effect of a group, layer or live object place its image, one
+/// place for each copy, about the center of what its members draw with their own effects. Raster effects
+/// after them paint around an object of the same kind that holds the image, and a Transform effect
+/// before Rasterize moves the art, which the later ones turn about its new center.
+#[test]
+fn the_image_of_a_group_layer_or_blend_moves_about_the_center_of_its_members() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turned = || transform(json!({"rotate": 30, "copies": 2}));
+    let turn = |x: f64, deg: f64| Affine::translate((x, 25.0)) * Affine::rotate(-deg.to_radians()) * Affine::translate((-x, -25.0));
+    // The members cover (0, 0) to (100, 50).
+    for (what, n) in holders(&[rasterize(), turned()]) {
+        let maps = holder_places(&n);
+        assert!(maps.as_ref().is_some_and(|maps| same_maps(maps, &[turn(50.0, 60.0), turn(50.0, 30.0), Affine::IDENTITY])), "{what}: {maps:?}");
+    }
+    for (what, n) in holders(&[transform(json!({"moveH": 20})), rasterize(), turned()]) {
+        let maps = holder_places(&n);
+        assert!(maps.as_ref().is_some_and(|maps| same_maps(maps, &[turn(70.0, 60.0), turn(70.0, 30.0), Affine::IDENTITY])), "{what}: {maps:?}");
+    }
+    let effects = [rasterize(), turned(), shadow(5.0, 5.0, 2.0)];
+    for (what, n) in holders(&effects) {
+        let around = crate::placed_image_group(&n).unwrap_or_else(|| panic!("{what}: the shadow is around the images"));
+        assert_eq!((around.id, &around.appearance.effects[..]), (n.id, &effects[2..]), "{what}");
+        assert_eq!(matches!(around.kind, NodeKind::Layer { .. }), matches!(n.kind, NodeKind::Layer { .. }), "{what}");
+        let [placed] = &around.children().unwrap()[..] else { panic!("{what}: one member") };
+        assert_eq!((&placed.kind, &placed.appearance.effects[..]), (&n.kind, &effects[..2]), "{what}");
+    }
+}
+
+/// The hidden members and the ruler guides of a layer do not move the center that its image turns about.
+#[test]
+fn hidden_members_and_guides_leave_the_center_of_a_rasterized_layer() {
+    let [_, (_, layer), _] = holders(&[fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]);
+    let mut hidden = square(4, vec![]);
+    hidden.transform(Affine::translate((400.0, 400.0)), false);
+    hidden.visible = false;
+    let guide = Node::new(NodeId(5), NodeKind::RulerGuide { vertical: true, pos: 400.0, angle: 0.0, artboard: None });
+    let want = holder_places(&layer).expect("the layer places its image");
+    for (what, more) in [("a hidden square", hidden), ("a guide", guide)] {
+        let mut layer = layer.clone();
+        layer.children_mut().unwrap().push(Arc::new(more));
+        let maps = holder_places(&layer);
+        assert!(maps.as_ref().is_some_and(|maps| same_maps(maps, &want)), "{what}: {maps:?}, not {want:?}");
+    }
+}
+
+#[test]
+fn hidden_layer_members_leave_the_center_of_rasterized_copies() {
+    let [(_, mut group), (_, layer), _] = holders(&[
+        shadow(5.0, 5.0, 2.0),
+        transform(json!({"moveH": 30, "copies": 1})),
+        fx(crate::RASTERIZE, json!({})),
+        transform(json!({"rotate": 30})),
+    ]);
+    let mut hidden = square(4, vec![]);
+    hidden.transform(Affine::translate((400.0, 400.0)), false);
+    hidden.visible = false;
+    let hidden = Arc::new(hidden);
+
+    let want = holder_places(&layer).expect("the layer places its image");
+    let mut direct = layer.clone();
+    direct.children_mut().unwrap().push(hidden.clone());
+    let mut nested = layer;
+    let mut sublayer = Node::layer(NodeId(5), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+    let children = nested.children_mut().unwrap();
+    *sublayer.children_mut().unwrap() = std::mem::take(children);
+    sublayer.children_mut().unwrap().push(hidden.clone());
+    children.push(Arc::new(sublayer));
+    for layer in [direct, nested] {
+        let maps = holder_places(&layer).expect("the copies place their image");
+        assert!(same_maps(&maps, &want), "{maps:?}, expected {want:?}");
+    }
+
+    let want = holder_places(&group).expect("the group places its image");
+    group.children_mut().unwrap().push(hidden);
+    let maps = holder_places(&group).expect("the copies place their image");
+    assert!(!same_maps(&maps, &want), "the hidden group member changes the center");
+}
+
+/// A group in perspective, one with a color adjustment, one with a 3D effect and a template layer place no
+/// image.
+#[test]
+fn groups_drawn_through_other_art_place_no_image() {
+    let [(_, group), (_, layer), _] = holders(&[fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]);
+    assert_eq!([&group, &layer].map(|n| holder_places(n).map(|maps| maps.len())), [Some(1), Some(1)]);
+    let with_first = |e: Effect| {
+        let mut n = group.clone();
+        n.appearance.effects.insert(0, e);
+        n
+    };
+    let mut traced = layer;
+    if let NodeKind::Layer { template, .. } = &mut traced.kind {
+        *template = true;
+    }
+    let cases = [
+        ("in perspective", in_perspective(group.clone())),
+        ("an adjustment", with_first(fx("adjust.hueSaturation", json!({"hue": 90})))),
+        ("a 3D effect", with_first(fx("threeD.extrude", json!({"depth": 20})))),
+        ("a template layer", traced),
+    ];
+    for (what, n) in cases {
+        assert_eq!(holder_places(&n), None, "{what}");
+    }
+}
+
+/// The group that a file or Expand Appearance takes apart area type into keeps the order that the type is
+/// drawn in: its Transform effects move the art in the image when the type's do, and the image when they
+/// move that of the type.
+#[test]
+fn type_taken_apart_from_its_frame_keeps_what_its_transform_moves() {
+    let style = vectorcraft_doc::CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "R", style);
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 30.0)) };
+    let d = Document::new(100.0, 100.0);
+    for fills in 1..=2 {
+        let mut frame = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        frame.items.extend(vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)))); fills - 1]);
+        text.type_path_paint = Some(Box::new(frame));
+        let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+        n.appearance.effects = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+        let group = crate::separate_type_path(&d, &n).expect("the frame and the characters");
+        let places = |n: &Node| {
+            let at = crate::rasterize_stage(n)?;
+            crate::art_stage_maps(Some(&d), &crate::staged(n, &at), n, &at).map(|maps| maps.len())
+        };
+        assert_eq!((places(&n), places(&group)), if fills == 1 { (Some(1), Some(1)) } else { (None, None) }, "fills: {fills}");
+    }
+}
+
 /// A document with the symbols "Mark", with the art `inner`, "Outer", which shows an instance of "Mark"
 /// 4 pt to the right, and "Flat", with the paths of "Outer" in place of that instance.
 fn nested_symbols(inner: PathData) -> Document {

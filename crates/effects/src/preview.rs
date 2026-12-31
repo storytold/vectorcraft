@@ -3250,8 +3250,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let white = |n: &Node| {
             // The copies in an image are measured with the raster effects they carry, and the effects of
             // their art paint around all of them.
+            let copied = || match n.kind {
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => drawn_container(Some(self.symbols.document()), n),
+                _ => reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()),
+            };
             if images_copies(n)
-                && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()))
+                && let Some(art) = self.art_once(n, |p| &p.copied, copied)
             {
                 let outline = crate::white_image_outline(&art.appearance.effects, self.image_extent(&art), ppi, n.id.0);
                 return outline.map(|outline| (outline, vec![Affine::IDENTITY]));
@@ -3981,7 +3985,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// symbol instances, also `None` when the art shows symbols with 9-slice guides, and when a place
     /// changes the layout of a Repeat in it or the live corners in a symbol that it shows.
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
-        if !can_paint_stroke(n) || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE) || has_solid(n) || has_revolve(n) {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
+            || !(path || places_art_images(n))
+            || !can_paint_stroke(n)
+            || has_solid(n)
+            || has_revolve(n)
+        {
             return None;
         }
         let group;
@@ -4000,7 +4010,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let at = rasterize_stage(placing)?;
         let by_effects = strokes_enlarged_by(at.iter().filter_map(|&i| placing.appearance.effects.get(i)), stage.maps.len());
-        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let mut art = self.art_in_image(&stage.node)?;
         if !path {
             // The image scales as pixels, so live corners scale with their paths.
@@ -4046,6 +4055,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 let art = self.shown_symbol_art(n)?;
                 Node::group(n.id, vec![Arc::new(self.symbols.document().place_symbol_art(symbol, &art, *xf)?)])
             }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => own().or_else(|| self.container_art(n)).unwrap_or_else(|| n.clone()),
+            _ if vectorcraft_doc::live::is_live(n) => own().unwrap_or_else(|| expanded_live_group(doc, n)),
             _ => own()?,
         };
         Some(self.drawn_art(&art).unwrap_or(art))
@@ -4121,8 +4132,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 }
 
-/// Whether `n` is a path, compound path, type or an image that paints a stroke, on its characters, their
-/// inline graphics or its frame included, or a symbol instance, whose art can have strokes.
+/// Whether the object or its art can paint a stroke.
 fn can_paint_stroke(n: &Node) -> bool {
     let strokes = |ap: &Appearance| ap.items.iter().any(|i| !i.is_fill() && paints(i));
     match &n.kind {
@@ -4132,7 +4142,13 @@ fn can_paint_stroke(n: &Node) -> bool {
                 || t.runs.iter().any(|r| r.inline.is_some() || r.style.has_stroke())
                 || t.type_path_appearance().is_some_and(strokes)
         }
-        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Group { .. }
+        | NodeKind::Layer { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_)
+        | NodeKind::Intertwine { .. } => strokes(&n.appearance) || n.drawn_children().any(|c| can_paint_stroke(c)),
         _ => false,
     }
 }
