@@ -345,6 +345,29 @@ fn a_font_that_arrives_during_a_wheel_run_waits_for_its_end() {
 }
 
 #[test]
+fn a_wheel_run_with_a_replaced_preview_does_not_hold_arriving_fonts() {
+    use std::sync::atomic::Ordering;
+
+    if !crate::testing::in_own_process("tests::font_menu::a_wheel_run_with_a_replaced_preview_does_not_hold_arriving_fonts") {
+        return;
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let wheel = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    assert!(crate::font_menu::wheel_previews(&app));
+    app.session.preview("text.setStyle", &json!({"ids": [id], "font": "Source Sans 3"})).unwrap();
+    assert_eq!(font_of(&app, id), "Source Sans 3");
+    assert!(app.session.in_interaction());
+
+    app.note_document_fonts_changed();
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
+#[test]
 fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
     for event in ["leave row", "remove picker", "hover another row"] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());

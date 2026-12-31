@@ -532,11 +532,12 @@ pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
     askable(app).into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
-/// Whether Missing Fonts is the top dialog and downloaded fonts or a document font read are waiting to be applied.
+/// Whether Missing Fonts is the top dialog and an ended download with fonts or a completed document
+/// font read is waiting to be applied.
 /// Plug-in results can then be applied while the dialog is open ([`crate::plugin_runs::poll`]). The dialog
 /// refreshes its rows after the fonts are applied so it reflects changes from those results.
 pub(crate) fn fonts_wait_for_runs(app: &VectorcraftApp) -> bool {
-    if download::ended(app) != Some(true) && app.document_fonts.is_empty() {
+    if download::ended(app) != Some(true) && !app.document_fonts.iter().any(|reading| reading.found.is_some()) {
         return false;
     }
     app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.openings().last().is_some_and(|dialog| dialog.id == dialog_id(KIND))))

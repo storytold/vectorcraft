@@ -1109,7 +1109,8 @@ the fonts and versions the document now needs to look for.
 `ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
 open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that
 was closed or reverted meanwhile are not used. While a folder search or download runs, the button is dimmed and
-confirmation returns an error naming the operation in progress.
+confirmation returns an error naming the operation in progress. Confirming `useForDocument` also returns an error
+if `canUseForDocument` has become false.
 `ui.dialog.set {field: "discard", value: true}` then `ui.dialog.confirm` is Find Fonts: the dialog closes and Type ›
 Find Font opens (dialog `findFont`) with the first missing font selected. `ui.dialog.set {field: "searchFolder",
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
@@ -1140,8 +1141,12 @@ style name takes `style: ""`. Setting `download` to `true` with no downloadable 
 `downloadable` returns an error.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
-returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open
-documents again with no undo step. The dialog lists the fonts still missing or closes when there are none.
+returns an error. A completed download that installed a font and a completed read of the document's `Fonts` folder
+are applied once no script, plug-in filter or font preview is running. If the download was not stopped,
+`downloadState` stays `downloading` until then. Applying a download runs `text.rescanFonts` to lay out open documents
+again with no undo step.
+The fields of an open Missing Fonts dialog are refreshed when the fonts are applied. The dialog closes when no
+fonts are missing.
 
 Only the person using a Craft app can turn font downloads on, by clicking Download or Turn On Font and Language Pack
 Downloads. The same setting allows language pack downloads.

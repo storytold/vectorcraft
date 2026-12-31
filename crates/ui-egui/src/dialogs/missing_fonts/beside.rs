@@ -85,6 +85,8 @@ pub(crate) struct Reading {
     search: Arc<Search>,
     scope: ScopeHandle,
     done: Receiver<Result<Found, String>>,
+    /// What the read gave, once it ended: kept while the fonts wait.
+    pub(super) found: Option<Result<Found, String>>,
 }
 
 /// Check that the document's Fonts folder can be read in the current scope.
@@ -123,13 +125,22 @@ fn read(app: &mut VectorcraftApp, uid: u64, reverts: u64, search: Search, scope:
         }),
     );
     app.status(READING);
-    app.document_fonts.push(Reading { uid, reverts, status_sets: app.ui.status_sets, search, scope, done });
+    app.document_fonts.push(Reading { uid, reverts, status_sets: app.ui.status_sets, search, scope, done, found: None });
 }
 
 /// Apply completed font reads and return the UIDs of the open documents whose reads finished.
 /// The caller uses them to refresh the open dialog and queue documents that may still need one.
-/// Reads are held while [`VectorcraftApp::fonts_held`] is true.
+/// Keep results that arrive while [`VectorcraftApp::fonts_held`] is true.
 pub(super) fn finish(app: &mut VectorcraftApp) -> Vec<u64> {
+    for reading in &mut app.document_fonts {
+        if reading.found.is_none() {
+            reading.found = match reading.done.try_recv() {
+                Ok(found) => Some(found),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the document's fonts couldn't be read".into())),
+            };
+        }
+    }
     let mut finished = vec![];
     if app.fonts_held() {
         if let Some(ctx) = app.ui_ctx.as_ref().filter(|_| !app.document_fonts.is_empty()) {
@@ -138,13 +149,9 @@ pub(super) fn finish(app: &mut VectorcraftApp) -> Vec<u64> {
         return finished;
     }
     for reading in std::mem::take(&mut app.document_fonts) {
-        let found = match reading.done.try_recv() {
-            Err(TryRecvError::Empty) => {
-                app.document_fonts.push(reading);
-                continue;
-            }
-            Ok(found) => found,
-            Err(TryRecvError::Disconnected) => Err("the document's fonts couldn't be read".into()),
+        let Some(found) = reading.found else {
+            app.document_fonts.push(reading);
+            continue;
         };
         let st = match app.session.documents().iter().find(|d| d.uid == reading.uid) {
             Some(st) if st.reverts == reading.reverts => st,

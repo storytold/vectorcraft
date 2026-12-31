@@ -201,7 +201,7 @@ fn a_font_change_restarts_the_pending_read() {
     assert_eq!(missing(&mut app), json!(0));
 }
 
-/// The fonts read for a document wait for a filter that runs on it, and the open dialog does not hold the filter then.
+/// The open dialog holds the filter until the font read finishes. The fonts then wait for the filter's result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn fonts_read_during_a_filter_wait_for_its_result() {
@@ -212,9 +212,17 @@ fn fonts_read_during_a_filter_wait_for_its_result() {
     let (_root, mut app, _) = opened("filter", &["Besidefilt AA"], &["Besidefilt AA"], false);
     let uid = app.session.active().unwrap().uid;
     let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    let held = Arc::new(Held::default());
+    with_jobs(&mut app, held.clone());
     start(&mut app, uid).unwrap();
     assert!(fields(&app).is_some(), "the dialog is open");
     jobs.run_all();
+    assert!(finish(&mut app).is_empty());
+    crate::plugin_runs::poll(&mut app);
+    assert!(crate::plugin_runs::any_running(&app), "the filter waits for the read");
+    assert!(app.session.active().unwrap().history.undo.is_empty(), "the filter has not applied its result");
+
+    held.run_one();
     assert!(finish(&mut app).is_empty());
     assert_eq!((app.document_fonts.len(), missing(&mut app)), (1, json!(1)), "the fonts wait");
 
@@ -225,6 +233,50 @@ fn fonts_read_during_a_filter_wait_for_its_result() {
     assert!(app.document_fonts.is_empty());
     assert_eq!(missing(&mut app), json!(0));
     assert!(fields(&app).is_none(), "the dialog closes: no font is missing");
+}
+
+#[test]
+fn a_completed_folder_read_waits_for_a_font_wheel_run_to_be_canceled() {
+    use std::time::Duration;
+
+    use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed};
+
+    if !crate::testing::in_own_process("dialogs::missing_fonts::beside::tests::a_completed_folder_read_waits_for_a_font_wheel_run_to_be_canceled") {
+        return;
+    }
+
+    let family = "Besidewheel A";
+    let (_root, mut app, _) = opened("wheel", &[family], &[family], false);
+    let uid = app.session.active().unwrap().uid;
+    let text = app.session.execute("text.create", &json!({"x": 10, "y": 80, "text": "Type", "font": "Inter"})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
+    let held = Arc::new(Held::default());
+    with_jobs(&mut app, held.clone());
+    ask(&app, json!(true)).unwrap();
+    confirm(&mut app);
+    let wheel = GestureId::new(1);
+    crate::font_menu::apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+    crate::font_menu::apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    assert!(crate::font_menu::wheel_previews(&app));
+    held.run_one();
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    for _ in 0..8 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the window settles");
+    let mut frame = ctx.run_ui(Default::default(), |_| assert!(finish(&mut app).is_empty()));
+    frame.textures_delta.clear();
+    let delay = frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(delay <= Duration::from_millis(100), "a frame looks for the end of the run");
+    assert!(!FontDb::global().has_family(family), "the font waits for the run");
+
+    crate::font_menu::apply_family(&mut app, EditEvent::cancel(wheel, CancelReason::Escape, None), None);
+    assert_eq!(finish(&mut app), [uid]);
+    assert_eq!(missing(&mut app), json!(0));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
