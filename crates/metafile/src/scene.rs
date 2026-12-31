@@ -780,7 +780,7 @@ impl<'a> Scene<'a> {
                 }
                 // Tiles that can't overlap one another (grid and brick tilings whose art stays in
                 // its tile) may be merged: see `merge_tiles`.
-                let per_tile = tiles_apart(def).then(|| shown_art(def).count());
+                let per_tile = (tiles_apart(def) && self.brush_art_in_tile(def)).then(|| shown_art(def).count());
                 let (first, outer, painted) = (self.ops.len(), self.opacity, self.painted);
                 self.opacity *= opacity.clamp(0.0, 1.0);
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
@@ -865,6 +865,19 @@ impl<'a> Scene<'a> {
             Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         self.tile_work.reserve(doc, def, count, writer, &mut art)
+    }
+
+    /// Does the brush art of the objects in a tile of `def`, with the live effects in it, stay in the tile?
+    /// Art that can't be measured counts as leaving it.
+    fn brush_art_in_tile(&self, def: &PatternDef) -> bool {
+        let tile = def.tile.inflate(INSIDE_TOL, INSIDE_TOL);
+        let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+        let mut brush =
+            |path: &BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
+        let mut inside = |art: &Node| {
+            vectorcraft_effects::brush_art_box(self.doc, art, &mut left, &mut brush).is_some_and(|b| b.is_none_or(|b| tile.contains_rect(b)))
+        };
+        shown_art(def).all(|art| vectorcraft_brush::reach_within(&self.brushed_symbols, art) <= 0.0 || inside(art))
     }
 
     /// Try whole tiles first. If they cannot merge, replay the visible parts with the
@@ -1218,6 +1231,7 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 
 /// Do the instances of `def` stay apart? A grid or brick tiling places its tiles side by side, so
 /// art that stays in its tile never overlaps another instance's; hex tilings overlap their tiles.
+/// Brush art isn't measured ([`Scene::brush_art_in_tile`]).
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });

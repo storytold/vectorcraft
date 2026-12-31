@@ -2583,6 +2583,31 @@ fn clips(ops: &[crate::scene::Op]) -> usize {
     ops.iter().filter(|op| matches!(op, crate::scene::Op::Clip { .. })).count()
 }
 
+/// Brush art that leaves its tile, by its live effects or by its size, lies on the tiles written before it, so
+/// those tiles aren't merged. Brush art that stays in its tile is one shape for each part.
+#[test]
+fn pattern_tiles_with_brush_art_past_them_are_not_merged() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (size, moved, merged) in [(1.0, 0, true), (1.0, -10, false), (14.0, 0, false)] {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, size, size)), red(), Paint::None, 0.0);
+        if moved != 0 {
+            let params = format!(r#"{{"moveH": {moved}}}"#).parse().unwrap();
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        }
+        let mut line = path(shapes::line(Point::new(3.0, 5.0), Point::new(6.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let over = path(shapes::rectangle(Rect::new(4.0, 4.0, 6.0, 6.0)), blue(), Paint::None, 0.0);
+        let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let mut d = doc_with(40.0, 40.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line), Arc::new(over)]) });
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let blues = fills(&ops).iter().filter(|(_, rgb)| *rgb == [0, 0, 255]).count();
+        assert_eq!(blues == 1, merged, "{size} pt stamps moved by {moved}: {blues} blue shapes, {warnings:?}");
+        assert!(fills(&ops).iter().any(|(_, rgb)| *rgb == [255, 0, 0]), "the stamps are drawn");
+    }
+}
+
 /// #3911: a pattern whose tiles stay apart is written as one shape for each part of its tile,
 /// clipped once to what it fills, instead of every tile's parts in a clip of their own.
 #[test]
