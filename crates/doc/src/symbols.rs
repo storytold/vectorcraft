@@ -944,6 +944,64 @@ impl<'a> KeptBoxes<'a> {
     }
 }
 
+/// The boxes to measure the objects of a document by, made by [`Document::node_boxes`]: ones that
+/// keep the measurements of symbols once an object shows a symbol instance, plain ones before that.
+pub struct NodeBoxes<'a> {
+    /// For objects measured before the kept boxes are opened.
+    plain: SymbolBoxes<'a>,
+    /// Opened for the first object that shows a symbol instance and reused for later objects.
+    kept: OnceCell<KeptBoxes<'a>>,
+}
+
+impl<'a> NodeBoxes<'a> {
+    /// Returns the kept boxes if they are open or the bounds search finds a symbol instance.
+    /// Otherwise, returns plain boxes, which measure any missed instances without keeping those
+    /// measurements. The search skips opacity masks.
+    pub fn of(&self, n: &Node) -> &SymbolBoxes<'a> {
+        self.for_measurement(|| bounds_show_symbol_instance(n))
+    }
+
+    /// [`Self::of`] for an operation that measures the clipped members of a clipping group too: all of
+    /// `n` is searched.
+    pub fn of_subtree(&self, n: &Node) -> &SymbolBoxes<'a> {
+        self.for_measurement(|| shows_symbol_instance(n))
+    }
+
+    fn for_measurement(&self, has_instance: impl FnOnce() -> bool) -> &SymbolBoxes<'a> {
+        if let Some(kept) = self.kept.get() {
+            kept
+        } else if has_instance() {
+            self.kept.get_or_init(|| self.plain.document().kept_symbol_boxes())
+        } else {
+            &self.plain
+        }
+    }
+}
+
+/// Searches `node` for symbol instances that can affect its bounds. For a clipping group or layer,
+/// searches only the clipping path. For an envelope, searches the content only for a warp.
+fn bounds_show_symbol_instance(node: &Node) -> bool {
+    if node.clips() {
+        return node.clipping_path().is_some_and(|clip| bounds_show_symbol_instance(clip));
+    }
+    if let NodeKind::Envelope { kind, .. } = &node.kind
+        && matches!(&**kind, crate::EnvelopeKind::Mesh { .. } | crate::EnvelopeKind::TopObject { .. })
+    {
+        return false;
+    }
+    matches!(node.kind, NodeKind::SymbolInstance { .. })
+        || node.children().is_some_and(|children| children.iter().any(|child| bounds_show_symbol_instance(child)))
+}
+
+/// Whether `node` is or holds a symbol instance, its opacity masks left out.
+fn shows_symbol_instance(node: &Node) -> bool {
+    node.try_walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 impl Drop for KeptBoxes<'_> {
     /// Keeps the measurements, adding them to those kept for the same symbols by other boxes alive
     /// at the same time. Art boxes of symbols whose art holds instances of symbols with 9-slice
@@ -1108,6 +1166,13 @@ impl Document {
         self.kept_boxes(false)
     }
 
+    /// The boxes to measure objects of this document by when they are measured again and again, such
+    /// as for each pointer move. The art of the symbols they show is measured once on a thread, and
+    /// again when the symbols, or what their art is measured by, change.
+    pub fn node_boxes(&self) -> NodeBoxes<'_> {
+        NodeBoxes { plain: self.symbol_boxes(), kept: OnceCell::new() }
+    }
+
     /// Do this document and `other` measure the instances of a symbol by the same art? Compares what
     /// the measurements of [`Self::kept_symbol_boxes`] depend on, the art by identity, and measures
     /// nothing.
@@ -1121,11 +1186,7 @@ impl Document {
     /// thread for the same symbols kept, and keep theirs when dropped. Past [`MAX_ART_WORK`], turned
     /// and slanted instances are measured by their art's box as placed, which can be larger than the art.
     pub fn symbol_boxes_for<'a>(&'a self, art: &Node) -> Option<impl Deref<Target = SymbolBoxes<'a>> + use<'a>> {
-        let instance = art.try_walk(&mut |n| match n.kind {
-            NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        });
-        instance.is_break().then(|| {
+        shows_symbol_instance(art).then(|| {
             let kept = self.kept_symbol_boxes();
             kept.geometric_work.set(Some(MAX_ART_WORK));
             kept
@@ -6356,6 +6417,45 @@ mod tests {
         d.symbols[1].art = Arc::new(layer);
         assert!(d.kept_symbol_boxes().outlines_a_layer("S 1"), "the changed art is walked again");
         assert!(!d.kept_symbol_boxes().outlines_a_layer("S 2"));
+    }
+
+    /// [`Document::node_boxes`] opens the kept boxes when it finds a symbol instance and reuses
+    /// its art measurement across calls. A path and a group containing only that path use plain boxes first.
+    #[test]
+    fn node_boxes_open_kept_boxes_only_when_they_find_a_symbol_instance() {
+        let mut d = ten_symbols();
+        let path = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 20.0), 0.0);
+        let group = Node::group(d.alloc_id(), vec![Arc::new(path.clone())]);
+        let at = instance(&mut d, "S 3", Affine::translate((140.0, 20.0)));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(path.clone()), Arc::new(at.clone())], clip: true });
+        let surface = Rect::new(40.0, 50.0, 70.0, 80.0);
+        let kind = crate::EnvelopeKind::Mesh { rows: 1, cols: 1, points: crate::live::grid_points(surface, 1, 1), handles: vec![] };
+        let envelope = Node::new(
+            d.alloc_id(),
+            NodeKind::Envelope {
+                content: vec![Arc::new(at.clone())],
+                kind: Box::new(kind),
+                frame: Box::new(Affine::IDENTITY),
+                options: Default::default(),
+                fidelity: 50.0,
+                editing: false,
+            },
+        );
+        let boxes = d.node_boxes();
+        assert_eq!(path.geometric_bounds_with(boxes.of(&path)), Some(Rect::new(0.0, 0.0, 30.0, 20.0)));
+        assert!(boxes.kept.get().is_none(), "a path uses the plain boxes");
+        assert_eq!(group.geometric_bounds_with(boxes.of(&group)), path.geometric_bounds_with(boxes.of(&path)));
+        assert!(boxes.kept.get().is_none(), "a group without symbol instances uses the plain boxes");
+        assert_eq!(clipped.geometric_bounds_with(boxes.of(&clipped)), path.geometric_bounds_with(boxes.of(&path)));
+        assert!(boxes.kept.get().is_none(), "the clipped symbol instance does not open the kept boxes");
+        let b = envelope.geometric_bounds_with(boxes.of(&envelope)).unwrap();
+        let off = [b.x0 - surface.x0, b.y0 - surface.y0, b.x1 - surface.x1, b.y1 - surface.y1].map(f64::abs);
+        assert!(off.into_iter().fold(0.0, f64::max) < 1e-9, "{b:?} is the box of the mesh {surface:?}");
+        assert!(boxes.kept.get().is_none(), "the symbol instance inside the mesh envelope does not open the kept boxes");
+        drop(boxes);
+        let measure = || assert_eq!(at.geometric_bounds_with(d.node_boxes().of(&at)), Some(Rect::new(135.0, 15.0, 145.0, 25.0)));
+        assert_eq!(art_boxes_measured(measure), 1);
+        assert_eq!(art_boxes_measured(measure), 0, "the next boxes use the measurements of the last");
     }
 
     #[test]
