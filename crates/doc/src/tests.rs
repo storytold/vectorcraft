@@ -1387,6 +1387,25 @@ fn carry_set_densities_follows_an_opacity_mask() {
     assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.0.to_string()), Some(&serde_json::json!(7.0)));
 }
 
+/// The copy of a symbol set in an object's opacity mask takes the density of the set and keeps the paragraph
+/// that goes on from another frame.
+#[test]
+fn a_copied_opacity_mask_keeps_densities_and_continued_paragraphs() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "Rest", CharStyle::default());
+    frame.first_para_continues = true;
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let set = d.alloc_id();
+    d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![Arc::new(frame)]), true)));
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 7.0 }));
+    let masked = d.node(a).cloned().unwrap();
+    let copy = d.reid(&masked);
+    let art = &copy.extras().mask.as_ref().unwrap().art;
+    assert_ne!(art.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.id.0.to_string()), Some(&serde_json::json!(7.0)));
+    assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::Text(t) if t.first_para_continues));
+}
+
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
 /// recorded none, whatever [`Document::reid`] found for an identical node in the document.
 #[test]

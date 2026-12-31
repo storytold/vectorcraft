@@ -2553,6 +2553,41 @@ mod linked_swatch_tests {
         assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0, "930": 6.0}));
     }
 
+    /// The symbol and the pattern that come in keep a paragraph that goes on from another frame, a graph design
+    /// starts it, and the symbol sets of all three keep their densities. Placing the file again adds none.
+    #[test]
+    fn placed_definitions_keep_continued_paragraphs_and_densities() {
+        let set = |id: u64| {
+            let mut frame = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Rest", vectorcraft_doc::CharStyle::default());
+            frame.first_para_continues = true;
+            let mut set = Node::group(NodeId(id), vec![Arc::new(Node::new(NodeId(id + 1), NodeKind::Text(Box::new(frame))))]);
+            set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+            set
+        };
+        let mut file = holding(&[]);
+        file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(set(900)) });
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(set(910))]));
+        file.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(set(920)) });
+        file.raise_next_id(1000);
+        file.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0}));
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut graph = Node::group(NodeId(3), vec![]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Bar".into())], ..Default::default() }));
+        let art = Node::group(NodeId(4), [instance, filled(2, pattern_paint("Tile")), graph].map(Arc::new).to_vec());
+        let mut d = holding(&[]);
+        for _ in 0..2 {
+            adopt(&mut d, &file, &mut [art.clone()], "file.place").unwrap();
+            assert_eq!((d.symbols.len(), d.patterns.len(), d.graph_designs.len()), (1, 1, 1));
+        }
+        let state = |art: &Node| {
+            let NodeKind::Text(t) = &art.children().unwrap()[0].kind else { panic!("type") };
+            (t.first_para_continues, d.set_densities_in([art]).get(&art.id).and_then(serde_json::Value::as_f64))
+        };
+        let states = [&d.symbols[0].art, &d.patterns[0].art[0], &d.graph_designs[0].art].map(|art| state(art));
+        assert_eq!(states, [(true, Some(2.0)), (true, Some(3.0)), (false, Some(4.0))]);
+    }
+
     /// A symbol, pattern, graph design and brush of the document that have the art of the file's but sets of
     /// another density are not used for them. The file's come in beside them, once.
     #[test]
