@@ -4,9 +4,13 @@
 //! The dialog opens on the values the Paragraph panel shows, with no preset picked and a field
 //! blank where the paragraphs differ. Each change shows on the type while the dialog is open. OK
 //! runs `text.setFormat` with the values that changed, and with the indents it shows when a preset
-//! puts the paragraphs in a list, as one undo step; Cancel puts the type back as it was. A preset
-//! picked for paragraphs that are in no list and have no indents fills in the 18 pt and -18 pt
-//! indents `text.setFormat` gives them, and None takes them out again.
+//! puts the paragraphs in a list, as one undo step; Cancel puts the type back as it was.
+//!
+//! A preset picked for paragraphs that are in no list and have no indents fills in the 18 pt and
+//! -18 pt indents `text.setFormat` gives them. None shows the indents the paragraphs have without
+//! their list, and a list picked after it shows the earlier indents again. An indent set in the
+//! dialog stays through both, and with None OK sends only the indents set in the dialog. The
+//! control channel's `list` field does the same as a preset.
 //!
 //! Fields: `tab` (`bullets` or `numbers`), `list` (`none`, `bullet` or `number`: the kind of the
 //! preset picked), `bullet` (`dot`, `dash`, `circle` or `square`), `number` (`arabic`,
@@ -140,8 +144,14 @@ pub(crate) struct BulletsDialog {
     initial: Map<String, Value>,
     /// The `ids`, `start` and `end` the dialog's `text.setFormat` acts on.
     targets: Value,
-    /// Set while the indent fields hold the hanging indent a preset filled in ([`pick`]).
-    hanging: bool,
+    /// The indents the paragraphs have once they are in no list ([`indents_without_list`]).
+    none_indents: Indents,
+    /// The indents shown before None was picked ([`set_list`]).
+    before_none: Option<Indents>,
+    /// Whether Left Indent was set in the dialog, by its field or the control channel.
+    left_indent_set: bool,
+    /// Whether First Line Indent was set in the dialog, by its field or the control channel.
+    first_line_indent_set: bool,
     /// The General unit the indent fields show; the pump keeps it current.
     lengths: LengthUnits,
     active_document: bool,
@@ -279,13 +289,17 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
     }
     let tab = tab.unwrap_or(if list == Some("number") { ListTab::Numbers } else { ListTab::Bullets });
+    let none_indents = (shared_para_field(app, |p| indents_without_list(p).0), shared_para_field(app, |p| indents_without_list(p).1));
     let host = app.dialogs().ok_or("no window")?;
     let dialog = BulletsDialog {
         tab,
         fields: values.clone(),
+        none_indents,
+        before_none: None,
+        left_indent_set: false,
+        first_line_indent_set: false,
         initial: values,
         targets,
-        hanging: false,
         lengths: crate::canvas::general_lengths(app),
         active_document: true,
         held: HeldAnswer::default(),
@@ -428,6 +442,18 @@ impl BulletsDialog {
         let value = self.fields.get(key).and_then(Value::as_f64);
         let edit = NumberField::length(label, Bind::given(value), self.lengths).range(INDENTS).show(ui);
         self.land(key, &edit.edit.events);
+        if edit.edit.events.committed().is_some() {
+            self.mark_indent_set(key);
+        }
+    }
+
+    /// Records that the indent field `key` was set in the dialog; other keys are passed over.
+    fn mark_indent_set(&mut self, key: &str) {
+        match key {
+            "leftIndent" => self.left_indent_set = true,
+            "firstLineIndent" => self.first_line_indent_set = true,
+            _ => {}
+        }
     }
 }
 
@@ -456,36 +482,82 @@ fn preset_row(ui: &mut Ui, label: &'static str, presets: &[Preset], current: Opt
 }
 
 /// Pick a preset of kind `list` (`none`, `bullet` or `number`) with key `key` (for `bullet` or
-/// `number`). For paragraphs that were in no list and had no indents, the indent fields take the
-/// hanging indent `text.setFormat` gives a paragraph that joins a list; None puts them back while
-/// they still hold it.
+/// `number`).
 fn pick(d: &mut BulletsDialog, list: &str, key: Option<&str>) {
-    d.fields.insert("list".into(), json!(list));
+    set_list(d, list);
     if let Some(key) = key {
         d.fields.insert(list.into(), json!(key));
     }
-    let initial = d.initial.clone();
-    let was = |k: &str| initial.get(k).and_then(Value::as_f64);
-    let now = |d: &BulletsDialog| (d.fields.get("leftIndent").and_then(Value::as_f64), d.fields.get("firstLineIndent").and_then(Value::as_f64));
-    let hanging = (Some(LIST_HANGING_INDENT), Some(-LIST_HANGING_INDENT));
-    if list != "none" {
-        let unlisted = initial.get("list").and_then(Value::as_str) == Some("none");
-        if unlisted && (was("leftIndent"), was("firstLineIndent")) == (Some(0.0), Some(0.0)) && now(d) == (Some(0.0), Some(0.0)) {
-            d.fields.insert("leftIndent".into(), json!(LIST_HANGING_INDENT));
-            d.fields.insert("firstLineIndent".into(), json!(-LIST_HANGING_INDENT));
-            d.hanging = true;
+}
+
+/// Set the list kind to `list` (`none`, `bullet` or `number`) and the indent fields that were not
+/// set in the dialog with it. None shows the indents `text.setFormat` leaves the paragraphs with,
+/// and a list after it puts back the ones shown before. For paragraphs that were in no list, with
+/// both fields at 0 and not set, a list shows the hanging indent `text.setFormat` gives them.
+fn set_list(d: &mut BulletsDialog, list: &str) {
+    let before = d.fields.insert("list".into(), json!(list));
+    let from_none = before.as_ref().and_then(Value::as_str) == Some("none");
+    if from_none == (list == "none") {
+        return;
+    }
+    let shown = indent_fields(&d.fields);
+    let indents = if list == "none" {
+        d.before_none = Some(shown);
+        Some(d.none_indents)
+    } else {
+        let before_none = d.before_none.take();
+        if d.initial.get("list").and_then(Value::as_str) == Some("none")
+            && shown == (Some(0.0), Some(0.0))
+            && !d.left_indent_set
+            && !d.first_line_indent_set
+        {
+            Some(HANGING)
+        } else {
+            before_none
         }
-    } else if std::mem::take(&mut d.hanging) && now(d) == hanging {
-        d.fields.insert("leftIndent".into(), json!(0.0));
-        d.fields.insert("firstLineIndent".into(), json!(0.0));
+    };
+    if let Some(indents) = indents {
+        set_unedited_indents(d, indents);
     }
 }
 
+/// A left and a first-line indent (pt), each `None` where the paragraphs differ.
+type Indents = (Option<f64>, Option<f64>);
+
+/// The indents a paragraph without any gets when it joins a list.
+const HANGING: Indents = (Some(LIST_HANGING_INDENT), Some(-LIST_HANGING_INDENT));
+
+/// The indents `fields` holds.
+fn indent_fields(fields: &Map<String, Value>) -> Indents {
+    let indent = |key: &str| fields.get(key).and_then(Value::as_f64);
+    (indent("leftIndent"), indent("firstLineIndent"))
+}
+
+/// Shows `indents` in the indent fields that were not set in the dialog, blank for `None`.
+fn set_unedited_indents(d: &mut BulletsDialog, indents: Indents) {
+    for (key, indent, set) in [("leftIndent", indents.0, d.left_indent_set), ("firstLineIndent", indents.1, d.first_line_indent_set)] {
+        if set {
+            continue;
+        }
+        match indent {
+            Some(v) => d.fields.insert(key.into(), json!(v)),
+            None => d.fields.remove(key),
+        };
+    }
+}
+
+/// The left and first-line indents `para` has once `text.setFormat {list: "none"}` ran on it.
+fn indents_without_list(para: &vectorcraft_doc::ParaStyle) -> (f64, f64) {
+    let mut para = para.clone();
+    if para.list.take().is_some() {
+        para.remove_list_indent();
+    }
+    (para.left_indent, para.first_line_indent)
+}
+
 /// `text.setFormat` parameters: the fields that differ from the values the dialog opened with,
-/// on the dialog's type and range. With a preset that puts the paragraphs in a list, the indents
-/// the dialog shows go too, so that the hanging indent `text.setFormat` gives a paragraph joining a
-/// list does not replace them. Alignment and Level go only when the paragraphs are in a list or
-/// the preset puts them in one.
+/// on the dialog's type and range, with the indents of [`add_indent_params`]. Alignment and Level
+/// go only when the paragraphs are in a list or the preset puts them in one.
 fn params(d: &BulletsDialog) -> Map<String, Value> {
     let initial = &d.initial;
     let was = |key: &str| initial.get(key).and_then(Value::as_str);
@@ -535,26 +607,53 @@ fn params(d: &BulletsDialog) -> Map<String, Value> {
             p.insert("restartNumbering".into(), json!(false));
         }
     }
-    // For paragraphs in a list and paragraphs in none, an indent left as it was is not sent:
-    // `text.setFormat` then gives each paragraph that joins the list its hanging indent.
-    let mixed = !initial.contains_key("list");
-    for key in ["leftIndent", "firstLineIndent"] {
-        if !d.fields.contains_key(key) {
-            continue;
-        }
+    add_indent_params(d, &mut p, listing);
+    p
+}
+
+/// Adds the indents to `p`: the ones that changed. With a preset that puts the paragraphs in a
+/// list (`listing`), the indents the dialog shows go too, so that the hanging indent
+/// `text.setFormat` gives a paragraph joining a list does not replace them. For paragraphs in a
+/// list and paragraphs in none, an indent left as it was is not sent, and `text.setFormat` gives
+/// each paragraph that joins the list its hanging indent. With `list: "none"`, only the indents
+/// set in the dialog go, one still being typed included, and `text.setFormat` changes the others.
+/// When assigning a list, an explicitly set indent is sent even if it matches its opening value.
+fn add_indent_params(d: &BulletsDialog, p: &mut Map<String, Value>, listing: bool) {
+    let uniform = d.initial.contains_key("list");
+    let leaving = p.get("list").and_then(Value::as_str) == Some("none");
+    for (key, set, none_indent) in
+        [("leftIndent", d.left_indent_set, d.none_indents.0), ("firstLineIndent", d.first_line_indent_set, d.none_indents.1)]
+    {
+        let Some(value) = d.fields.get(key) else { continue };
         // A length typed with its unit ("6 mm") is sent in points.
-        let v = d.fields.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-        let changed = initial.get(key).and_then(Value::as_f64) != Some(v);
-        if changed || (listing && !mixed) {
+        let v = value.as_f64().unwrap_or(0.0);
+        let changed = d.initial.get(key).and_then(Value::as_f64) != Some(v);
+        let sent = if leaving { set || none_indent != Some(v) } else { changed || (listing && (uniform || set)) };
+        if sent {
             p.insert(key.into(), json!(v));
         }
     }
-    p
 }
 
 /// Does `p` change anything (more than the targets)?
 fn changes(p: &Map<String, Value>) -> bool {
     p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end" | TYPE_SELECTION))
+}
+
+/// Whether the field `field` (one of [`INPUTS`]) takes `value`.
+fn accepts_input(field: &str, value: &Value) -> bool {
+    let whole = |max: f64| value.as_f64().is_some_and(|v| v.fract() == 0.0 && (1.0..=max).contains(&v));
+    match field {
+        "list" => matches!(value.as_str(), Some("none" | "bullet" | "number")),
+        "bullet" => value.is_string() && serde_json::from_value::<vectorcraft_doc::text::Bullet>(value.clone()).is_ok(),
+        "number" => value.is_string() && serde_json::from_value::<NumberStyle>(value.clone()).is_ok(),
+        "listAlign" => value.as_str().is_some_and(|a| ALIGNS.contains(&a)),
+        "listLevel" => whole(LIST_LEVELS as f64),
+        "leftIndent" | "firstLineIndent" => value.as_f64().is_some_and(|v| INDENTS.contains(&v)),
+        "startAt" => value.is_boolean(),
+        "startNumber" => whole(f64::from(MAX_LIST_START)),
+        _ => false,
+    }
 }
 
 impl StackDialog for BulletsDialog {
@@ -620,17 +719,22 @@ impl StackDialog for BulletsDialog {
         Some(Value::Object(fields))
     }
 
-    super::batch::sets_all_or_none!(tab, fields);
+    super::batch::sets_all_or_none!(tab, fields, before_none, left_indent_set, first_line_indent_set);
 
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         if field == "tab" {
             self.tab = value.as_str().and_then(ListTab::of).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
         } else if !INPUTS.contains(&field) {
             return Err(FieldRefusal::Unknown.message(field));
-        } else if value.is_null() {
+        } else if !accepts_input(field, &value) {
             return Err(FieldRefusal::Rejects(&value).message(field));
+        } else if field == "list"
+            && let Some(list) = value.as_str()
+        {
+            set_list(self, list);
         } else {
             self.fields.insert(field.into(), value);
+            self.mark_indent_set(field);
         }
         Ok(())
     }
@@ -1061,9 +1165,8 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "Cancel leaves no undo step");
     }
 
-    /// A preset picked for paragraphs in no list and without indents fills in the 18 pt and
-    /// -18 pt hanging indent, and None takes it out again; indents that are set stay, and so do
-    /// indents set back to 0 with the preset.
+    /// A preset fills in the hanging indent for unlisted paragraphs with zero indents.
+    /// None removes the automatic indents. The dialog preserves explicitly set indents.
     #[test]
     fn a_preset_fills_in_the_hanging_indent_a_new_list_gets() {
         let (mut app, id) = app();
@@ -1093,6 +1196,221 @@ mod tests {
         assert_eq!(first(&app, id), (Some(ParaList::numbered(NumberStyle::Arabic)), 0.0, 0.0), "previewed as shown");
         ok(&mut app);
         assert_eq!(first(&app, id), (Some(ParaList::numbered(NumberStyle::Arabic)), 0.0, 0.0));
+    }
+
+    /// None shows zero for both hanging indents in bulleted and numbered paragraphs. Choosing a
+    /// list again restores the previous indents. OK resets only the exact hanging indent.
+    #[test]
+    fn none_takes_the_hanging_indent_from_an_existing_list() {
+        for second in [json!({"bullet": "dot"}), json!({"number": "arabic"})] {
+            let (mut app, id) = app();
+            app.run("text.setFormat", json!({"bullet": "dot"})).unwrap();
+            let mut format = second.clone();
+            format["ids"] = json!([id]);
+            format["start"] = json!(4);
+            format["end"] = json!(4);
+            app.run("text.setFormat", format).unwrap();
+            app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+            pick_preset(&mut app, "none", None);
+            assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (Some(0.0), Some(0.0)), "{second}");
+            pick_preset(&mut app, "bullet", Some("dash"));
+            assert_eq!(indent_fields(fields(&app).as_object().unwrap()), HANGING, "{second}");
+            pick_preset(&mut app, "none", None);
+            let p = sent(&app);
+            assert_eq!((p.get("list"), p.get("leftIndent"), p.get("firstLineIndent")), (Some(&json!("none")), None, None), "{second}");
+            ok(&mut app);
+            let (one, two) = paras(&app, id);
+            assert_eq!((one.list, one.left_indent, one.first_line_indent), (None, 0.0, 0.0), "{second}");
+            assert_eq!((two.list, two.left_indent, two.first_line_indent), (None, 0.0, 0.0), "{second}");
+        }
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"bullet": "dot", "leftIndent": 30, "firstLineIndent": -18})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        pick_preset(&mut app, "none", None);
+        ok(&mut app);
+        assert_eq!(first(&app, id), (None, 30.0, -18.0));
+    }
+
+    /// Explicitly setting both fields after None preserves the specified hanging indent.
+    #[test]
+    fn a_hanging_indent_typed_after_none_stays() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"number": "arabic"})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        pick_preset(&mut app, "none", None);
+        set(&mut app, "leftIndent", json!(18));
+        set(&mut app, "firstLineIndent", json!(-18));
+        ok(&mut app);
+        assert_eq!(first(&app, id), (None, 18.0, -18.0));
+    }
+
+    /// Setting None twice through the control channel still preserves the indents for the next list.
+    #[test]
+    fn control_channel_none_shows_the_reset_indents() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"number": "arabic"})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let before = fields(&app);
+        crate::dialogs::batch::refused_in::<BulletsDialog>(
+            &app,
+            &[("list", json!("none")), ("leftIndent", json!(18)), ("firstLineIndent", json!(-18)), ("tab", json!("nowhere"))],
+        );
+        assert_eq!(fields(&app), before);
+        assert!(with_dialog(&app, |d| d.before_none.is_none()));
+        set(&mut app, "list", json!("none"));
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (Some(0.0), Some(0.0)));
+        set(&mut app, "list", json!("none"));
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (Some(0.0), Some(0.0)));
+        set(&mut app, "list", json!("bullet"));
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), HANGING);
+        set(&mut app, "list", json!("none"));
+        ok(&mut app);
+        assert_eq!(first(&app, id), (None, 0.0, 0.0));
+    }
+
+    /// A rejected control channel value leaves every field unchanged.
+    #[test]
+    fn the_control_channel_rejects_invalid_values_in_a_batch() {
+        let (mut app, _) = app();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let before = fields(&app);
+        for (field, value) in [
+            ("list", json!("numbered")),
+            ("list", json!(1)),
+            ("bullet", json!("none")),
+            ("bullet", json!(true)),
+            ("number", json!("none")),
+            ("number", json!(1)),
+            ("number", json!({"upperRoman": null})),
+            ("listAlign", json!("center")),
+            ("listLevel", json!(10)),
+            ("listLevel", json!(1.5)),
+            ("startAt", json!(1)),
+            ("startNumber", json!("six")),
+            ("startNumber", json!(0)),
+            ("leftIndent", json!("12")),
+            ("leftIndent", json!(1296.01)),
+            ("firstLineIndent", Value::Null),
+            ("firstLineIndent", json!(-1296.01)),
+        ] {
+            let expected = FieldRefusal::Rejects(&value).message(field);
+            let refusal = crate::dialogs::batch::refused_in::<BulletsDialog>(&app, &[("listAlign", json!("right")), (field, value)]);
+            assert_eq!(refusal, expected);
+            assert_eq!(fields(&app), before, "{field}");
+        }
+    }
+
+    /// An indent set in the dialog stays through None and a list picked after it.
+    #[test]
+    fn choosing_a_list_again_preserves_an_explicit_indent() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"number": "arabic"})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        set(&mut app, "leftIndent", json!(0));
+        pick_preset(&mut app, "none", None);
+        pick_preset(&mut app, "bullet", Some("dot"));
+        ok(&mut app);
+        assert_eq!(first(&app, id), (Some(ParaList::bulleted(Bullet::Dot)), 0.0, -18.0));
+    }
+
+    /// Left Indent set after None goes to both paragraphs, and each first-line indent is the one
+    /// None left.
+    #[test]
+    fn left_indent_set_after_none_preserves_each_paragraphs_first_line_indent() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"list": "bullet"})).unwrap();
+        app.run("text.setFormat", json!({"ids": [id], "leftIndent": 30, "start": 4, "end": 4})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        pick_preset(&mut app, "none", None);
+        set(&mut app, "leftIndent", json!(5));
+        ok(&mut app);
+        let (one, two) = paras(&app, id);
+        assert_eq!((one.list, one.left_indent, one.first_line_indent), (None, 5.0, 0.0));
+        assert_eq!((two.list, two.left_indent, two.first_line_indent), (None, 5.0, -18.0));
+    }
+
+    /// With None, OK sends the indent typed in its field, and `text.setFormat` resets the other.
+    #[test]
+    fn an_indent_typed_before_none_is_the_only_one_sent() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (label, key, other, left, first_line) in
+            [("Left Indent:", "leftIndent", "firstLineIndent", 5.0, 0.0), ("First Line Indent:", "firstLineIndent", "leftIndent", 0.0, 5.0)]
+        {
+            let (mut app, id) = app();
+            app.run("text.setFormat", json!({"list": "bullet"})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1800.0));
+            panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("5 pt");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            let mut app = panel.app();
+            pick_preset(&mut app, "none", None);
+            let p = sent(&app);
+            assert_eq!(p.get("list"), Some(&json!("none")), "{label}");
+            assert_eq!(p.get(key).and_then(Value::as_f64), Some(5.0), "{label}");
+            assert!(!p.contains_key(other), "{label}");
+            ok(&mut app);
+            assert_eq!(first(&app, id), (None, left, first_line), "{label}");
+        }
+    }
+
+    /// After None, an indent goes to the preview while it is typed.
+    #[test]
+    fn an_indent_being_typed_after_none_is_previewed() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (label, key, other) in [("Left Indent:", "leftIndent", "firstLineIndent"), ("First Line Indent:", "firstLineIndent", "leftIndent")] {
+            let (mut app, _) = app();
+            app.run("text.setFormat", json!({"list": "bullet"})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1800.0));
+            panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+            pick_preset(&mut panel.app(), "none", None);
+            panel.frame();
+            panel.frame();
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("5 pt");
+            let typed = sent(&panel.app());
+            assert_eq!(typed.get(key).and_then(Value::as_f64), Some(5.0), "{label}");
+            assert_eq!(typed.get("list"), Some(&json!("none")), "{label}");
+            assert!(!typed.contains_key(other), "{label}");
+        }
+    }
+
+    /// None leaves the fields blank when only the list paragraph loses its hanging indent.
+    /// Choosing a list again restores the previously displayed indents.
+    #[test]
+    fn none_for_listed_and_unlisted_paragraphs_blanks_the_indents() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"leftIndent": 18, "firstLineIndent": -18})).unwrap();
+        app.run("text.setFormat", json!({"ids": [id], "bullet": "circle", "start": 0, "end": 0})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        pick_preset(&mut app, "none", None);
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (None, None));
+        pick_preset(&mut app, "bullet", Some("dot"));
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), HANGING);
+        pick_preset(&mut app, "none", None);
+        ok(&mut app);
+        let (one, two) = paras(&app, id);
+        assert_eq!((one.list, one.left_indent, one.first_line_indent), (None, 0.0, 0.0));
+        assert_eq!((two.list, two.left_indent, two.first_line_indent), (None, 18.0, -18.0));
+        // Two list paragraphs that share only the left indent: one keeps it, so its field is blank.
+        let (mut app, id) = self::app();
+        app.run("text.setFormat", json!({"list": "bullet"})).unwrap();
+        app.run("text.setFormat", json!({"ids": [id], "firstLineIndent": -6, "start": 4, "end": 4})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (Some(18.0), None));
+        pick_preset(&mut app, "none", None);
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), (None, None));
     }
 
     /// Paragraphs that differ leave the preset unpicked and the fields blank, and OK sends only
@@ -1134,6 +1452,19 @@ mod tests {
         assert_eq!((two.list, two.left_indent, two.first_line_indent), (dot, 18.0, -18.0));
     }
 
+    /// Setting the left indent to zero keeps both indents at zero for the paragraph joining the list.
+    #[test]
+    fn an_explicit_opening_indent_is_kept_for_the_paragraph_joining_the_list() {
+        let (mut app, id) = app();
+        app.run("text.setFormat", json!({"ids": [id], "bullet": "circle", "leftIndent": 0, "firstLineIndent": 0, "start": 0, "end": 0})).unwrap();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        set(&mut app, "leftIndent", json!(0));
+        pick_preset(&mut app, "bullet", Some("dot"));
+        ok(&mut app);
+        let two = paras(&app, id).1;
+        assert_eq!((two.list, two.left_indent, two.first_line_indent), (Some(ParaList::bulleted(Bullet::Dot)), 0.0, 0.0));
+    }
+
     /// Alignment changed for paragraphs that stay in no list sends nothing: there is no preview,
     /// and OK adds no undo step. A preset picked with it takes the alignment.
     #[test]
@@ -1169,9 +1500,10 @@ mod tests {
             assert!(fields(&app).get(key).is_none(), "{key} is not held");
         }
         set(&mut app, "list", json!("number"));
+        assert_eq!(indent_fields(fields(&app).as_object().unwrap()), HANGING);
         set(&mut app, "number", json!("upperRoman"));
         ok(&mut app);
-        assert_eq!(first(&app, id).0, Some(ParaList::numbered(NumberStyle::UpperRoman)));
+        assert_eq!(first(&app, id), (Some(ParaList::numbered(NumberStyle::UpperRoman)), 18.0, -18.0));
         app.run("text.setFormat", json!({"ids": [id], "bullet": "circle", "leftIndent": 30, "firstLineIndent": -6, "start": 0, "end": 0})).unwrap();
         app.run("text.setFormat", json!({"ids": [id], "listAlign": "right", "listLevel": 2, "start": 0, "end": 0})).unwrap();
         app.run("ui.bulletsAndNumbering", json!({})).unwrap();

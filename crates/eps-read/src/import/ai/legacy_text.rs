@@ -31,6 +31,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::is_format_control;
 
+use super::super::super::glyph_list::letter_named;
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
 use super::super::obj::V;
 use super::art::path_data;
@@ -764,13 +765,13 @@ fn add_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle, totals: &mut
 
 /// Give the last character of `runs` (with the variation selector after it) the manual kerning
 /// `kerning` (None: automatic), in a run of its own unless its run has one character, which joins
-/// the run before it when their styles match. False when there is no character or the last one ends a
-/// paragraph: the kerning is at the start of a line. A new run's style is counted in `totals`, and
+/// the run before it when their styles match. False when there is no character or the last one ends a line (a paragraph return or
+/// U+2028): the kerning is at the start of a line. A new run's style is counted in `totals`, and
 /// that of a run joined to another no longer is: past [`MAX_STYLES`] the character stays as it is,
 /// and `left_out` is set.
 fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>, totals: &mut TypeTotals, left_out: &mut bool) -> bool {
     let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
-    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n') else { return false };
+    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n' && c != '\u{2028}') else { return false };
     if last.style.kerning == kerning {
         return true;
     }
@@ -1013,7 +1014,8 @@ impl TypeState {
                 }
                 own.and_then(|e| e.get(usize::from(b)).copied().flatten())
                     .or_else(|| if te { self.encoding.get(usize::from(b)).copied().flatten() } else { None })
-                    .unwrap_or_else(|| latin::decode(b))
+                    // A 0x03 that no encoding names is a forced line break.
+                    .unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
             .collect()
     }
@@ -1107,16 +1109,20 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
-/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
-fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
+/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`. A name is
+/// read as in Windows-1252, else as [`letter_named`] has it. Names after a number that is no code are
+/// left out. Did they give any code a name?
+fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) -> bool {
     let mut code: Option<usize> = None;
+    let mut paired = false;
     for v in vals {
         match v {
-            V::Num(n) if n.is_finite() && (0.0..256.0).contains(n) => code = Some(*n as usize),
+            V::Num(n) => code = (0.0..256.0).contains(n).then_some(*n as usize),
             V::Name(name) => {
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
-                        *slot = latin::glyph(b, name);
+                        *slot = latin::glyph(b, name).or_else(|| letter_named(b, name));
+                        paired = true;
                     }
                     code = Some(c + 1);
                 }
@@ -1124,6 +1130,7 @@ fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
             _ => {}
         }
     }
+    paired
 }
 
 /// An operator's `N` operands, the last `N` values before it, when each is a finite number.
@@ -1194,8 +1201,7 @@ impl Reader<'_> {
         let pairs = vals.get(..new_at).unwrap_or_default();
         let pairs = pairs.iter().rposition(|v| matches!(v, V::Mark)).map_or(pairs, |m| pairs.get(m + 1..).unwrap_or_default());
         let mut table = vec![None; 256];
-        encoding_pairs(&mut table, pairs);
-        if pairs.iter().any(|v| matches!(v, V::Name(_))) {
+        if encoding_pairs(&mut table, pairs) {
             st.paired_fonts.push(new.to_string());
         }
         st.font_encodings.push((new.into_owned(), table, te));

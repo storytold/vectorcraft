@@ -1309,6 +1309,23 @@ impl Document {
         self.reid_connector_parts(&[Arc::new(node.clone())]).pop().unwrap_or_else(|| self.reid(node))
     }
 
+    /// [`Self::reid_with_connectors`] for art that a symbol or an opacity mask stores, or that is copied
+    /// from one to another. A frame of threaded type stays as it is there: its first paragraph goes on from the
+    /// frame before ([`crate::TextObject::first_para_continues`]), as its list numbers do.
+    pub fn reid_stored(&mut self, node: &Node) -> Node {
+        let mut copy = self.reid_with_connectors(node);
+        keep_continued_paragraphs(node, &mut copy);
+        copy
+    }
+
+    /// [`Self::reid_connector_parts`] for the art of a symbol, a pattern tile or an opacity mask, on its
+    /// way into it or onto the layer where it is edited ([`Self::reid_stored`]).
+    pub fn reid_stored_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies = self.reid_connector_parts(parts);
+        parts.iter().zip(&mut copies).for_each(|(part, copy)| keep_continued_paragraphs(part, copy));
+        copies
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
@@ -1355,15 +1372,15 @@ impl Document {
         if let NodeKind::Text(t) = &mut n.kind
             && t.first_para_continues
         {
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
             t.cached_fit = None;
         }
-        // Opacity-mask art is stored art too: the copy's gets ids of its own.
+        // Opacity-mask art is stored art ([`Self::reid_stored`]): the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid_with_connectors(&art));
+            let art = Arc::new(self.reid_stored(&art));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }
@@ -1409,6 +1426,25 @@ impl Document {
             n.set_trace_made(&crate::TraceMade::of(copies));
         }
         n
+    }
+}
+
+/// Each type object in `copy`, the art `from` with new ids, whose first paragraph goes on from another
+/// frame in `from` does so again, with the layout measured there. [`Document::reid`] makes it a story of
+/// its own, except in the art of opacity masks.
+fn keep_continued_paragraphs(from: &Node, copy: &mut Node) {
+    if let (NodeKind::Text(from), NodeKind::Text(copy)) = (&from.kind, &mut copy.kind)
+        && from.first_para_continues
+    {
+        copy.first_para_continues = true;
+        copy.first_para_lead = from.first_para_lead;
+        copy.cached_bounds = from.cached_bounds;
+        copy.cached_baselines.clone_from(&from.cached_baselines);
+        copy.cached_ink = from.cached_ink;
+        copy.cached_fit = from.cached_fit;
+    }
+    for (from, copy) in from.children().into_iter().flatten().zip(copy.children_mut().into_iter().flatten()) {
+        keep_continued_paragraphs(from, Arc::make_mut(copy));
     }
 }
 

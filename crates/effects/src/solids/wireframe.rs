@@ -12,9 +12,9 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, L
 use vectorcraft_three_d::{Facet, plane_lines, spend_boolean_work};
 
 use super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, builds_revolve, built_label, built_solids, facets, has_solid,
-    is_container, is_plane, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, solid, solid_members,
-    solid_paint_sources, solid_parts, solid_shapes, union_bounds, view_options,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, beveled_parts, builds_revolve, built_label, built_solids,
+    facets, has_solid, is_container, is_plane, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, set_gap_limits,
+    solid, solid_members, solid_paint_sources, solid_parts, solid_shapes, union_bounds, view_options,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -437,10 +437,13 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
         return Ok(out);
     }
     // The bounds stay those of the drawn solids, bands included: they place the center it turns about.
-    let (mut parts, bounds) = solid_parts(shapes, b);
-    if single {
-        trace_strokes(shapes, &mut parts);
-    }
+    let (parts, bounds) = if single {
+        let (mut parts, bounds) = solid_parts(shapes, b);
+        trace_strokes(&fx.id, &p, shapes, &mut parts);
+        (parts, bounds)
+    } else {
+        beveled_parts(&fx.id, &p, shapes, b)
+    };
     // The solids the art draws, each past the limits of the object's solids together as it is.
     for (part, f) in parts.iter().zip(built_solids(&fx.id, &p, &parts, bounds, object_face_limit())) {
         let f = f?;
@@ -461,10 +464,10 @@ fn is_band(item: &AppearanceItem) -> bool {
 /// ([`keeps_edges`]), and keep one stroke for each such shape: its other strokes follow the same
 /// path. The even-odd rule makes every subpath an edge of that area, one inside another that runs
 /// the same way too.
-fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
+fn trace_strokes(id: &str, p: &Value, shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
     // Whether each shape's path is taken, worked out at its first stroke.
     let mut taken: HashMap<usize, bool> = HashMap::new();
-    parts.retain_mut(|(item, _, area, rule, _, member)| {
+    parts.retain_mut(|(item, _, area, rule, _, member, _)| {
         let Some(shape) = shapes.get(*member).filter(|_| is_band(item)) else { return true };
         if let Some(taken) = taken.get(member) {
             return !taken;
@@ -476,6 +479,7 @@ fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
         taken.insert(*member, takes);
         true
     });
+    set_gap_limits(id, p, shapes, parts.iter_mut().filter(|(item, _, _, _, _, member, _)| !(is_band(item) && taken.get(member) == Some(&true))));
 }
 
 /// Does the area inside `path` under the even-odd rule have all of `path` as its edge? Parts of it

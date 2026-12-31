@@ -163,6 +163,41 @@ pub(crate) fn rotate_for_drag_ticked(
     }
 }
 
+/// The point on the page's horizontal or vertical line through `center` in the direction nearest
+/// to `p` from `center`, at the same distance from it: the pointer pulled onto the nearest of the
+/// four axis directions of the page (0°, 90°, 180° and 270° on the page; a rotated view turns the
+/// page's axes). `None` when `p` lies on `center` or a coordinate is not finite.
+pub(crate) fn axis_snap_point(center: Point, p: Point) -> Option<Point> {
+    let d = p - center;
+    let radius = d.hypot();
+    if !radius.is_finite() || radius <= 1e-9 || !d.x.is_finite() || !d.y.is_finite() {
+        return None;
+    }
+    let k = (d.y.atan2(d.x) / std::f64::consts::FRAC_PI_2).round() as i64;
+    let (ux, uy) = match k.rem_euclid(4) {
+        0 => (1.0, 0.0),
+        1 => (0.0, 1.0),
+        2 => (-1.0, 0.0),
+        _ => (0.0, -1.0),
+    };
+    Some(Point::new(center.x + ux * radius, center.y + uy * radius))
+}
+
+/// [`rotate_for_drag`] with the line from `center` to the pointer locked level or upright (Ctrl
+/// while rotating): the pointer is pulled to the nearest horizontal or vertical direction through
+/// `center` ([`axis_snap_point`]), and the selection turns from `from` to there. Returns the
+/// transform, the angle turned in degrees counter-clockwise (as `object.rotate` takes it), and
+/// where the pointer snapped to. When the pointer lies on `center` (no direction) it does not
+/// snap.
+pub(crate) fn rotate_for_drag_axis(center: Point, from: Point, to: Point) -> (Affine, f64, Point) {
+    let Some(p) = axis_snap_point(center, to) else {
+        let (a, deg) = rotate_for_drag(center, from, to, None);
+        return (a, deg, to);
+    };
+    let (a, deg) = rotate_for_drag(center, from, p, None);
+    (a, deg, p)
+}
+
 /// Move constrained to 45° multiples when `shift`, counted from `base` degrees (General ›
 /// Constrain Angle, [`crate::ToolContext::constrain_angle`]): Shift holds a drag to the rotated x
 /// and y axes and their diagonals.
@@ -263,6 +298,35 @@ mod tests {
         assert_eq!(a.transform_rect_bbox(R), Rect::new(0.0, 0.0, 150.0, 50.0));
         let a = scale_for_drag(R, Handle::Right, Point::new(150.0, 25.0), false, true);
         assert_eq!(a.transform_rect_bbox(R), Rect::new(-50.0, 0.0, 150.0, 50.0));
+    }
+
+    #[test]
+    fn ctrl_locks_the_line_to_the_nearest_axis_direction() {
+        let o = Point::new(100.0, 100.0);
+        let from = Point::new(200.0, 100.0);
+        let off = |deg: f64, r: f64| Point::new(o.x + r * deg.to_radians().cos(), o.y + r * deg.to_radians().sin());
+        // 10° below the horizontal: the line snaps level at the same distance, and the selection
+        // does not turn from a pressed direction that was level already.
+        let (m, deg, p) = rotate_for_drag_axis(o, from, off(10.0, 100.0));
+        assert!(p.distance(Point::new(200.0, 100.0)) < 1e-9 && deg.abs() < 1e-9, "{p:?} {deg}");
+        assert!((m * from).distance(p) < 1e-9, "{m:?}");
+        // Down (90°), left (180°) and up (270°): the line lies upright or level each way.
+        for (bearing, want, want_deg) in
+            [(80.0, Point::new(100.0, 200.0), -90.0), (170.0, Point::new(0.0, 100.0), -180.0), (-100.0, Point::new(100.0, 0.0), 90.0)]
+        {
+            let (m, deg, p) = rotate_for_drag_axis(o, from, off(bearing, 100.0));
+            assert!(p.distance(want) < 1e-9 && (deg - want_deg).abs() < 1e-9, "{bearing}: {p:?} {deg}");
+            assert!((m * from).distance(p) < 1e-9, "{bearing}: {m:?}");
+        }
+        // Starting left of the pivot, 170° to -90° is a 100° turn, not 260° the long way round.
+        let left = off(170.0, 100.0);
+        let end = off(-90.0, 100.0);
+        let (m, deg, p) = rotate_for_drag_axis(o, left, end);
+        assert!(p.distance(end) < 1e-9 && (deg + 100.0).abs() < 1e-9, "{p:?} {deg}");
+        assert!((m * left).distance(end) < 1e-9, "{m:?}");
+        // On the pivot there is no direction to lock to: the pointer stays put.
+        let (_, _, p) = rotate_for_drag_axis(o, from, o);
+        assert_eq!(p, o);
     }
 
     #[test]
