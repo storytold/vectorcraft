@@ -55,13 +55,44 @@ copy_docs() {
   for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE COPYRIGHT NOTICE ASSETS.md; do
     if [[ -f "$ROOT/$f" ]]; then cp "$ROOT/$f" "$dest/"; fi
   done
-  if [[ -d "$ROOT/licenses" ]]; then
-    mkdir -p "$dest/licenses"
-    cp -R "$ROOT/licenses/." "$dest/licenses/"
-  fi
   # The paths that NOTICE names.
+  copy_notice_licenses "$dest"
   copy_bundled_font_licences "$dest/assets/fonts/OFL-"
   copy_font_licences "$dest"
+}
+
+# Print the repository paths of the license files that NOTICE names, except the fonts' ones.
+# A missing or empty file is an error. packaging/windows/font-licenses.ps1 has the same list.
+notice_licenses() {
+  local paths path
+  paths="$(cd "$ROOT" && find licenses -type f ! -name '.*')" || { echo "error: could not list $ROOT/licenses" >&2; return 1; }
+  [[ -n "$paths" ]] || { echo "error: $ROOT/licenses has no files" >&2; return 1; }
+  paths="$(LC_ALL=C sort <<<"$paths")" || return 1
+  while IFS= read -r path; do
+    [[ -s "$ROOT/$path" ]] || { echo "error: the license file $path is missing or empty" >&2; return 1; }
+    printf '%s\n' "$path"
+  done <<<"$paths
+assets/icons/LICENSE-lucide.txt
+docs/brand/LICENSE-brand.txt"
+}
+
+# Copy the license files that NOTICE names into package directory $1, at the same paths.
+copy_notice_licenses() {
+  local dest="$1" paths path
+  paths="$(notice_licenses)" || return 1
+  while IFS= read -r path; do
+    mkdir -p "$dest/$(dirname "$path")" || return 1
+    cp "$ROOT/$path" "$dest/$path" || return 1
+  done <<<"$paths"
+}
+
+# Append the license files that NOTICE names to the NOTICE copy $1, each under its path.
+append_notice_licenses() {
+  local notice="$1" paths path
+  paths="$(notice_licenses)" || return 1
+  while IFS= read -r path; do
+    { printf '\n===== %s =====\n\n' "$path" && cat "$ROOT/$path"; } >>"$notice" || return 1
+  done <<<"$paths"
 }
 
 # Copy the license of each assets/fonts family to $1<family>.txt. A face without a license is an error.

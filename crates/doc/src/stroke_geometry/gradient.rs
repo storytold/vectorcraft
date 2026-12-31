@@ -702,6 +702,9 @@ pub struct WrittenSlices {
     pub clip: BezPath,
     /// The slices in paint order, each with its piece of the gradient.
     pub slices: Vec<(BezPath, Paint)>,
+    /// For each slice, where its piece of the gradient ([`Gradient::unrolled`]) starts and ends
+    /// ([`Slice::span`]).
+    pub spans: Vec<(f64, f64)>,
     /// The slices show Smooth midpoints between a swatch and another color Straight
     /// ([`Gradient::straightens`]).
     pub straightened: bool,
@@ -742,14 +745,14 @@ fn painted_slices(
         let (curves, fewer) = unlinked.unrolled_simplified(vectorcraft_color::gradient::RunColors::Shown);
         (unrolled, simplified) = (std::borrow::Cow::Owned(curves.into_owned()), fewer);
     }
-    let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
+    let (slices, spans) = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)
         .into_iter()
         .map(|s| {
             let paint = paint(&s, &unrolled);
-            (s.shape, paint)
+            ((s.shape, paint), s.span)
         })
-        .collect();
-    Some(WrittenSlices { clip, slices, straightened, simplified })
+        .unzip();
+    Some(WrittenSlices { clip, slices, spans, straightened, simplified })
 }
 
 /// [`written_slices`] for a stroke that a writer of inks draws under `placed`: the colors keep their

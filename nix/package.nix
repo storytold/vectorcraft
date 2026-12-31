@@ -187,12 +187,11 @@ rustPlatform.buildRustPackage {
 
     # Licences for everything embedded in the binaries.
     doc=$out/share/doc/vectorcraft
-    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md assets/*/LICENSE-*.txt; do
-      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
+    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md; do
+      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$f"; fi
     done
     # At the paths that NOTICE names.
-    (. packaging/env.sh; copy_bundled_font_licences "$doc/assets/fonts/OFL-")
-    if [ -d licenses ]; then cp -r licenses $doc/; fi
+    (. packaging/env.sh; copy_bundled_font_licences "$doc/assets/fonts/OFL-"; copy_notice_licenses "$doc")
   ''
   + lib.optionalString (craft-fonts != null) ''
     for dir in "${toString craft-fonts}"/fonts/*; do
