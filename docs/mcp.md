@@ -28266,12 +28266,15 @@ limit skips glyphs, unless every stroked outline in this comparison is read as u
 A search of the installed fonts for `type.retypeFonts` compares the stroked outlines without an exact match in the same way, and
 loads a font with a glyph whose outside one of them is, unless a font it lists has that outline as a glyph. It loads such fonts
 after it has read the files, after the fonts that match a glyph, while the list has room. While it reads, it keeps such fonts in
-up to 256 MiB of files, and at most 96 for each outline. A font of this kind past one of these limits counts in `skipped`, unless the search loads it for a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that
-match nothing in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
+up to 256 MiB of files. It stops keeping them for an outline once 96 of those kept have it, but still keeps a font that also
+has another outline with fewer. A font of this kind past one of these limits counts in `skipped`, unless the search loads it
+for a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that match nothing
+in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
 loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
 4,096 attempts. A font that these limits leave incompletely compared counts once in `skipped`, also when all the letters of an
-image are compared with it. Every font that the search finds is then compared, with the shares and limits of the first 96 loaded
-fonts, so among 32 or more fonts at most 4,096 glyphs of each are drawn, and a match past those is not found. Glyphs that are
+image are compared with it. Every font that the search finds is then compared, separately from the first 96 loaded fonts
+and with limits of the same size: the fonts found share 131,072 glyphs among themselves. In each of the two comparisons, 32 or
+more fonts leave each font at most 4,096 glyphs that are drawn, and a match past those is not found. Glyphs that are
 known to have a single contour are not drawn and take nothing from this limit.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
@@ -30172,7 +30175,8 @@ out of it are read whole from the art around it, where the rows of parts that re
 parts, or because the art around the area cannot be traced or is read with the two inks swapped. A letter in the other ink that
 the area cuts is not completed then, and `truncated` is also true when there may be one. On a shape that lies around the
 area on all four sides, a light part that goes on past the traced art counts as such a letter unless it covers a corner
-of that art, as the paper beside a cross does, or is a plain solid shape with no letters on the same shape. The shape such a
+of that art, as the paper beside a cross does, or is a plain solid shape with no letters on the same shape. A solid shape has
+no holes and fills at least 90% of its convex hull, so one with a slight bend is solid too. The shape such a
 part lies on is the one with the smallest bounding box around the middle of the part. A letter made of several parts, such as
 an i, counts also when the side of the area passes between them. Of the parts that a limit leaves unread, at most 4,096
 are put together into letters for this, whole groups at a time. In a group that does not fit, a letter counts only when the side
