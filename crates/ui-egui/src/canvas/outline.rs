@@ -1,6 +1,6 @@
 use craft_geom::{BezPath, Point};
 use egui::Color32;
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{Node, NodeBoxes, NodeKind};
 pub(super) use vectorcraft_tools::marks::ViewHides;
 use vectorcraft_tools::marks::{is_linked, over_limit, overlay_points};
 
@@ -16,10 +16,10 @@ pub(super) fn view_hides(app: &VectorcraftApp) -> ViewHides {
 }
 
 /// Outline of a node for highlighting (paths, compound children, area type frames, image bounds,
-/// the box as drawn of type in perspective and of symbol instances, whose art `symbols` measures
+/// the box as drawn of type in perspective and of symbol instances, whose art `boxes` measures
 /// ([`Node::drawn_corners`]); a clip group's clipping path only, as [`walk_drawn`] visits it,
 /// without the members `hides` leaves out).
-pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) -> BezPath {
+pub(super) fn node_outline(n: &Node, boxes: &NodeBoxes<'_>, hides: ViewHides) -> BezPath {
     let mut bp = BezPath::new();
     walk_drawn(n, hides, &mut |c| match &c.kind {
         NodeKind::Path { path, .. } => bp.extend(path.to_bezpath()),
@@ -35,7 +35,7 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) ->
                         bp.line_to(t.xf * b);
                     }
                 }
-            } else if let Some(q) = c.drawn_corners(symbols) {
+            } else if let Some(q) = c.drawn_corners(boxes.of(c)) {
                 corners(&mut bp, q);
             }
         }
@@ -47,7 +47,7 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) ->
         }
         // A symbol instance shows its art's box, turned, skewed or in perspective with it.
         NodeKind::SymbolInstance { .. } => {
-            if let Some(q) = c.drawn_corners(symbols) {
+            if let Some(q) = c.drawn_corners(boxes.of(c)) {
                 corners(&mut bp, q);
             }
         }
@@ -76,8 +76,8 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) ->
 /// what the Type tools show of the type a click would edit. A baseline with an end the projection
 /// cannot place, such as one past the horizon, is left out, and so are the lines past
 /// [`OVERLAY_MAX_ANCHORS`] points in all.
-pub(super) fn node_outline_with_baselines(n: &Node, symbols: &SymbolBoxes, hides: ViewHides) -> BezPath {
-    let mut bp = node_outline(n, symbols, hides);
+pub(super) fn node_outline_with_baselines(n: &Node, boxes: &NodeBoxes<'_>, hides: ViewHides) -> BezPath {
+    let mut bp = node_outline(n, boxes, hides);
     let NodeKind::Text(t) = &n.kind else { return bp };
     if matches!(t.kind, vectorcraft_doc::TextKind::Point) && n.extras().perspective.is_none() {
         // The outline is the baselines.

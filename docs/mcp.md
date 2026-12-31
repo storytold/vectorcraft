@@ -3918,7 +3918,9 @@ outside the SVG's viewport.
 and an Intertwine group, or a group or symbol instance with effects, that holds one of those, can get more room than
 its brush art takes. It gets more when the object holds a placed file, or an object with Rasterize, an SVG
 filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
-makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
+makes. It also keeps room for the miters of a brushed stroke whose brush the document lacks or that an effect reshapes,
+and in a blend that has a key with a stroke without a brush.
+Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
 Each blend, envelope and repeat counts too. Blends and envelopes on other artboards count as well. A repeat, group or
 symbol instance that lies off the artboard, with the most room its brushes could take, counts only when it holds one of
 the things that [Use Preview Bounds](#use-preview-bounds) lists for Fit to Artwork Bounds. A symbol instance or
@@ -10467,7 +10469,7 @@ When a Shaper Group's own Transform effect makes copies, each copy holds the fac
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
 a visible Rasterize effect also listed before that Transform effect, and one with
-Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own), a
+Vector Halftone, a live-effect plug-in that paints listed after that Transform effect, a
 perspective, or both Crop Marks and a painted fill or stroke with geometry effects of its own. The copies of the
 solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
@@ -11630,7 +11632,8 @@ already walks Image Trace. Short agent entry points:
   command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
   shape with both a linked opacity mask and Crop Marks, a 3D effect, Vector Halftone, a live-effect plug-in that paints
-  (also one on a painted row), a perspective, or both Crop Marks and a painted row with geometry effects of its own.
+  listed after the Transform effect or after the last visible Crop Marks effect before it, a perspective, or both
+  Crop Marks and a painted row with geometry effects of its own.
   The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
   is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them
@@ -15910,12 +15913,18 @@ effects. An export or a print job also
 gives it for a shown group outside the pages it writes, but not for one on a layer that a print job leaves out. A native
 file or template keeps the effects, so exporting or saving one does not give this warning, also when
 the PDF copy in the file lacks them.
-Repeat Options for a Repeater previews edits before applying them in one step. It edits `scaling`, `colorizer`, `rotateByTone`,
-`angle`, `copyRotation`, `scaleMin`, `scaleMax` and `toneRotation`. It closes without a change when another document becomes the
-active one, the Repeater is deleted, or Undo or Redo runs.
-For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
-`fixedTileCount`; `matchShape` also hides the Rotation row), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
-`fixedTileCount`, `verticalFirst`, `resizeChangesCount` (not for a Repeater that has a template) and the four flips.
+Repeat Options for a Repeater previews edits before applying them in one step. It edits `angle`, `copyRotation`, `colorizer`,
+`scaling`, `scaleMin`, `scaleMax`, `rotateByTone` and `toneRotation`, in the order of the Repeater panel. It closes without a
+change when another document becomes the active one, the Repeater is deleted, or Undo or Redo runs.
+For the Grid layout it also edits `extentW`, `extentH`, `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the
+shifts and `fixedTileCount`; `matchShape` also hides the Rotation row), `spaceX`, `spaceY`, `shiftX`, `shiftY` and `content` before
+`angle`, and `fixedTileCount`, `verticalFirst`, `resizeChangesCount` and the four flips after it.
+The rows the panel dims are dimmed here too, and take no value while they are: `scaleMin` and `scaleMax` while `scaling` is `none`,
+`toneRotation` while `rotateByTone` is off, `angle` in Along Path with the Default shape, and `resizeChangesCount` for a
+Repeater that has a template. The shape and the template are those the Repeater had when the dialog opened.
+`ui.dialog.set` sets the fields in the order given and refuses the whole call when a field is dimmed at its turn. To turn a
+setting on, put `scaling` before the scale limits and `rotateByTone` before `toneRotation`. To turn it off, put the limits
+before `scaling` and `toneRotation` before `rotateByTone`.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
@@ -16225,18 +16234,17 @@ On type, a Pathfinder effect combines the letters, with the underlines and strik
 run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
 fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
-type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when Add would unite letters
-that cross each other too often to combine, the letters stay as they are, an export that draws them says so in its `warnings`,
-and `type.createOutlines` returns an error and changes nothing.
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when the letters
+cross each other too often to combine (with every effect but Hard Mix and Soft Mix), the letters stay as they are, an
+export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
 On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. When the
-shapes to unite cross each other too often to combine, which are all the shapes with Add, and the shapes of one member
-with Subtract, Minus Back, Intersect or Exclude, or of the object in front with Crop, the group draws its members without
-the effect, as it does past the limits of a live Pathfinder. An export says so in its `warnings`, as it does for a
-compound shape. In both cases, its members take part with their own shapes instead, which count toward the limits of the
-effect around it.
+shapes cross each other too often to combine, the group draws its members without the effect, as it does past the limits
+of a live Pathfinder. An export says so in its `warnings`, as it does for a compound shape. In both cases, its members
+take part with their own shapes instead, which count toward the limits of the effect around it. Hard Mix and Soft Mix
+draw nothing of shapes that cross too often to combine.
 Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
 Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
 the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as
@@ -17533,8 +17541,9 @@ with the copy; one listed after it is drawn once around all the copies. A copy's
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
 object has a 3D effect on a fill or stroke or listed after the Transform effect,
 or Vector Halftone; when an image, a symbol instance, type with inline graphics or in perspective, or a path,
-compound path or type with Crop Marks has a painted fill or stroke with geometry effects of its own; when a path, group, layer, blend, envelope,
-repeat, gradient mesh, Intertwine group or placed document has a live-effect plug-in that paints; when an effect that
+compound path or type with Crop Marks has a painted fill or stroke with geometry effects of its own; when a blend, envelope,
+repeat, gradient mesh, Intertwine group or placed document has a live-effect plug-in that paints; when a
+path, group or layer has one listed after the Transform effect; when an effect that
 copies do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
 still has its filter, except on a blend, envelope, repeat, gradient mesh, Intertwine group or placed document, where one
 filter runs around the copies); when type or a symbol instance in perspective has Crop Marks listed there; when a blend,
@@ -18938,7 +18947,7 @@ later effects or other marks are placed about, and of the later geometry effects
 raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
 copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
 Registration. An object with a linked opacity mask, Vector Halftone, a live-effect plug-in that paints what
-it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
+it returns listed after its copies or after the last visible Crop Marks effect before them, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
 all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
 draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
@@ -25592,6 +25601,10 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   nothing without one, when they are 8 files deep or, in output that is not drawn in pixels, past the first 256. A
   warning says how many do. Output drawn in pixels counts them among the first 4,096 documents placed inside others, and
   another warning says when it draws one past those.
+- A placed document shows nothing when the document holds neither its file nor a preview of it, as after the file's data
+  was lost. A save or export in a format other than the native ones and a print job warn of the placed documents that they
+  leave empty this way. So does a native file or template with a `version` below 4 or with `includeLinked`. Any other
+  native file or template keeps its placed documents as they are, and the save does not check them or give this warning.
 - A `version` below 4 saves every placed document, those in the art of the stored brushes included, as a group of the
   art it shows. The designs that the art's graphs name for their columns, bars and markers are saved with it. A design
   that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A graph drops
@@ -27514,12 +27527,12 @@ it closes; the jobs printed through the driver on that printer for the rest of t
 there (print quality, media type and the driver's other options), and a `directPdf` job does not. The job's own copies, collation, paper, orientation and
 scaling win over the driver's standard ones, and the standard pages per sheet, binding and poster options are left out;
 a driver that also keeps such an option in its private settings can still apply it. The command answers with the paper
-and orientation the user changed in the driver's dialog: `{width?, height?, landscape?}`, where `width` and `height` are the
-upright paper in points and are given when a paper of another size was chosen, and `landscape` is given when the orientation was
-changed. A paper that the driver gives no size for is left out. It answers null when neither is given, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
+and orientation the user changed in the driver's dialog: `{width?, height?, custom?, landscape?}`, where `width` and `height` are the
+upright paper in points and are given when a paper of another size was chosen, `custom` is true when that paper is a custom
+size, and `landscape` is given when the orientation was changed. A paper that the driver gives no size for is left out. It answers null when neither is given, and for the dialogs of macOS and Linux. The driver's dialog opens on the driver's default paper,
 not on the job's. Setup… in the Print dialog sets Size to the paper chosen (the printer's paper of that size, else a built-in
-one, else Custom with its Width and Height) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
-supplies the paper sizes, Size stays as it is. `file.print` with params does not take them: pass them in its `settings`. A `printer` that is
+one, else Custom with its Width and Height; a custom size takes a paper only when each side is within 0.15 pt) and Orientation to the orientation chosen, with Auto-Rotate off; while a PPD
+supplies the paper sizes, or when Custom can't have the size (a side under 3 or over 14,400 pt), Size stays as it is. `file.print` with params does not take them: pass them in its `settings`. A `printer` that is
 not an installed printer is an error. A driver without such a dialog opens the printer's preferences instead, and once they open the
 settings kept for that printer are dropped. When the printer's preferences do not start and the system's printer settings open
 instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command
@@ -27531,10 +27544,16 @@ In the app, `file.print` with no params opens the Print dialog, and with params 
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 On the desktop, a printer job is composed and sent in the background: the reply is `{background: true, printed: false, printer, status}`,
 the job prints the document as it was when the command ran, and the status line shows its warnings or the error that stopped it.
-Linked files are read while the job is composed, so leave them in place until the status line reports the job.
-Settings that can't print, such as a printer profile or an artboard that isn't there, are the command's error. What takes laying out
-the art, the tiles or the copies per sheet to find, such as a `tileRange` past the last tile or a job with nothing to print, shows in the status line. With `maxPages`, or while an action records,
-the job is composed before the reply, which then has `pages`, `bytes` and `warnings`. A job saved to a file is composed before the reply too.
+On the web, the app composes the print job before replying. A composition error, such as a `tileRange` past the last tile,
+is returned as the command's error. For a job sent to the browser's print dialog, the reply has `printed: false` and
+`dialogPending: true`. Once that job loads, the app asks the browser to open the dialog. The person can pick a printer or cancel there.
+The status line shows an error when the browser reports one. A job saved to a file, as with `toFile`, has `printed: false` without
+`dialogPending`. A job of more than `maxPages` pages is not sent, and its reply is `{pages, format}`. The web app refuses
+a printer name for a job sent to the dialog and ignores it for a job saved to a file.
+The app reads linked files during composition. For a desktop background job, leave them in place until the status line reports the job.
+Invalid settings, such as a missing printer profile or artboard, cause a command error. For desktop background jobs, errors
+found during composition, such as a job with nothing to print, appear in the status line. With `maxPages` or while an action
+records, the app composes the job before replying with `pages`, `bytes` and `warnings`. The app also composes a job saved to a file before replying.
 `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
@@ -27565,11 +27584,10 @@ address named as the server without brackets (`fd00::cafe`) is asked in brackets
 as in CUPS, a last group that starts with a digit (`2001:db8::1`) is read as the port, so such an address needs brackets. A bare `::1` is host `:` on port 1, not the local scheduler.
 Scoped addresses encode the zone separator as `%25`, as in `ipp://[fe80::abcd%25eth0]/printers/<queue>`.
 After a `printer` change, read `media` again once the new printer's sizes have loaded. Until then, the dialog keeps
-the previous printer's paper list. A printer paper the new printer lists by the same name and size stays chosen under
-the new printer's `printer:` id or as the built-in paper when the new list offers it. With the same key, the built-in
-paper can replace it either way up. With a different key, the built-in paper replaces it only when its orientation
-matches; otherwise, it becomes `custom` at its Width and Height. Any other printer paper also becomes `custom` at
-its Width and Height.
+the previous printer's paper list. A printer paper the new printer lists by the same name and size (the nearest size of
+that name within half a point on each side) stays chosen under the new printer's `printer:` id or as the built-in paper
+when the new list offers it. The built-in paper replaces it only when its orientation matches; otherwise, it becomes
+`custom` at its Width and Height. Any other printer paper also becomes `custom` at its Width and Height.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -28384,7 +28402,8 @@ and strikethrough bars, its strokes and its frame do not widen the clip. Letters
 wind in opposite directions, or of one that winds both ways and another, overlap, so spots open in the live type stay open. When such type paints, what it paints becomes
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, and the strokes over it. The frame is a path, grouped with the type's effects when present.
-The fills and strokes of type without glyphs, underline or strikethrough bars add no object.
+The fills and strokes of type without glyphs, underline or strikethrough bars, or inline graphics add no object, and the
+Crop Marks of such type stay where they were.
 `ids` then lists those pieces too. Non-projected clipping type with visible geometry effects of its own becomes
 paths of the letters of its runs, without its bars, that paint nothing and keep
 the type's id and its effects, live. Type in perspective that is not outlined on its plane becomes one path of the
@@ -28533,11 +28552,23 @@ These rules are VectorCraft's own.
 Create Outlines on a stroked letter whose glyph has contours that overlap gives the outside of the glyph. `type.retype` and
 `type.retypeFonts` compare stroked outlines that match no glyph exactly with the outsides of the glyphs of the first 96
 loaded fonts, exactly, at any `tolerance`. If an outside matches exactly, `type.retypeFonts` counts only exact hits for that
-shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it and
-4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
+shape. At most an equal share of 131,072 glyphs, or 4,096 if that is more, is drawn of each font for it, 500,000 in all, and at
+most 4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
 limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
-`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
-Installed fonts that are not loaded are not compared this way.
+`truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still has no exact match.
+A search of the installed fonts for `type.retypeFonts` compares the stroked outlines without an exact match in the same way, and
+loads a font with a glyph whose outside one of them is, unless a font it lists has that outline as a glyph. It loads such fonts
+after it has read the files, after the fonts that match a glyph, while the list has room. While it reads, it keeps such fonts in
+up to 256 MiB of files. It stops keeping them for an outline once 96 of those kept have it, but still keeps a font that also
+has another outline with fewer. A font of this kind past one of these limits counts in `skipped`, unless the search loads it
+because a glyph of it matches another outline or a letter traced from an image. The search for `type.retype` does so only with the stroked outlines that match nothing
+in the loaded fonts: one with a near match within `tolerance`, or that is the outside of a glyph of the first 96
+loaded fonts, is left out. The search draws at most 4,096 glyphs of a font and 500,000 in all for this and makes at most
+4,096 attempts. A font that these limits leave incompletely compared counts once in `skipped`, also when all the letters of an
+image are compared with it. Every font that the search finds is then compared, separately from the first 96 loaded fonts
+and with limits of the same size: the fonts found share 131,072 glyphs among themselves. In each of the two comparisons, 32 or
+more fonts leave each font at most 4,096 glyphs that are drawn, and a match past those is not found. Glyphs that are
+known to have a single contour are not drawn and take nothing from this limit.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
@@ -28646,7 +28677,7 @@ An unmatched letter ends the current run, so one row can produce several objects
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
 An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
 with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
-effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+effects are not read: `imagesNotRead` lists them, also in the replies of `type.retypeFonts`, `type.retypeScan` and `type.retypeSimilar`, and when nothing else is selected the command stops with an error
 that says so. At most 4,096 ink parts of one image are grouped;
 past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff follows nearby stacked parts, punctuation pairs and the lower letters that supply raised-mark
 context. Parts sharing a taller letter's reading row do not use raised-mark context from the row below. Baseline punctuation does not extend a row downward. It can leave out extra rows to keep related parts together.
@@ -30191,16 +30222,23 @@ The Touch Type tool (`touchType`, Shift+T) changes one character at a time. A cl
 (`pointer_gesture` with `touchType`) selects the object and that character and shows a box around the character.
 Dragging the box or its lower-left handle moves the character along its line and up or down. The upper-left handle
 scales it vertically, the lower-right handle scales it horizontally, the upper-right handle scales it proportionally,
-and the handle in the middle of the top edge rotates it about its pen position on the baseline. Escape lets go of the character. Each
-drag is one `text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte
-offset of the character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and
-`end` give its bytes. `dx` (document points, in reading order) changes the kerning of the character before it on
+and the handle in the middle of the top edge rotates it about its pen position on the baseline. The box and its handles
+are where the canvas draws the character, also for type in perspective and for type in a blend key that the blend moves
+or turns, and there a drag and an arrow key are measured on the canvas. The arrow keys move the character left, right,
+up and down on the page, also in vertical type. A character moves along its line, whatever the line's angle on the page, only when
+the character before it in the text is on the same line and has the same reading direction; the first character of a
+line, and one where the reading direction changes, move only up from the line and down. In a blend with a
+stored spine or Align to Path, an edit that changes the size of a key makes the blend place the key again, which can
+move all its characters. Escape lets go of the character. Each drag is one
+`text.touchType {id, start, dx?, dy?, hScale?, vScale?, rotation?}` and one undo step. `start` is the byte offset of the
+character; a ligature (one glyph for several characters) changes as a whole, and the reply's `start` and `end` give its
+bytes. `dx` (document points, in reading order) changes the kerning of the character before it on
 its line and its own kerning, so the character moves by `dx` and the characters after it stay where they are. The first
-character of a line and a right-to-left character take no `dx`, and `dx` is limited to what kerning from -1000 to 10000 (1/1000 em) on the two
+character of a line and one where the reading direction changes take no `dx`, and `dx` is limited to what kerning from -1000 to 10000 (1/1000 em) on the two
 characters can give. `dy` raises it by baseline shift, which moves the character up from its line at any rotation, a quarter
 turn included; a character rotated with a baseline shift turns about its shifted pen position. The tool splits a drag
 into its part along the line (kerning) and its part up from the line (baseline shift), so the character follows the
-pointer at any rotation; the first character of a line and a right-to-left character follow it only up and down. `hScale`, `vScale`
+pointer at any rotation; a character that takes no `dx` follows it only up from the line and down. `hScale`, `vScale`
 and `rotation` set its scales and rotation as `text.setRangeStyle` does. Where the font kerned the character with its
 neighbors, the kerning of the two characters keeps it and the characters after it where they were along the line; a
 wider or narrower character moves the characters after it by the change in its width. Touch Type gives the character
@@ -30268,7 +30306,7 @@ In the open window, `ui.retype` opens **Type › Retype**, also available in the
 
 `type.retypeFonts {count?, installed?, script?}` lists the fonts whose glyphs match the selected outlined text or lettering in readable selected placed images. It compares each selected path
 and compound path, inside groups too, with the glyphs of up to 96 loaded fonts, those of the document's live type
-first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts using the default image tolerance. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
+first, by the matching `type.retype` uses. Exact matches of whole outlines take priority. For outline-only selections, non-plain shapes with no exact match can fall back to near matching against loaded fonts, including those that the search of the installed fonts loaded, using the default image tolerance. These fonts are compared 96 at a time, each time with a new budget of 2 billion point comparisons. Splitting compound outlines into glyphs and near matching across unloaded installed fonts remain outstanding. Selected placed images are traced using the same
 default threshold, letter grouping, eligibility and processing bounds as `type.retype`; their traced letters are
 matched whole at its default image tolerance. Each letter in an image's other ink is compared with all of these fonts
 and with the installed fonts the search found, 96 at a time, also after a font matches it. The original artwork stays unchanged.
@@ -30276,9 +30314,11 @@ When two versions of a font are loaded,
 only the version its family and style name gives is compared, which is the version that choosing the font sets. The
 fonts rank by how many shapes each matches, then by the mean distance left after fitting, then by family and style
 name. `count` is a whole number from 1 to 96 (default 10); any other value is an error. The reply is
-`{fonts: [{family, style, matched}], shapes, more, truncated, installed}`: `matched` is the number of shapes the
-font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`, and
-`truncated` is true when shapes past the limits of `type.retype` were left out or near matching ran out of comparisons. Shapes that `type.retype` would keep as
+`{fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installed}`: `matched` is the number of shapes the
+font matches, `shapes` the number of shapes compared, `more` is true when more fonts match than `count`,
+`imagesNotRead` lists the selected images that cannot be read, for the reasons given under `type.retype`, and
+`truncated` is true when shapes past the limits of `type.retype` were left out (also when a readable image was not traced because
+the shapes before it used all 2,048 places; `imagesNotRead` does not list that image) or near matching ran out of comparisons. Shapes that `type.retype` would keep as
 outlines because of their paint still count. A font whose glyphs match the shapes only as combining marks is not
 listed. The command does not change the document and records no undo step. With no searchable outline or readable placed image selected it
 is an error. `type.retypeFonts` also compares the outlines, exactly, and the traced letters with the installed fonts that are not
@@ -30394,13 +30434,15 @@ and the list stays as it is until then. Choosing another script stops a search F
 background. After a search in Japanese the panel lists no similar fonts to download, as the
 letter shapes they are found by are Latin.
 
-`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, truncated, installedSkipped, script, size, text, similar}`. `similar`
+`retype.list {}` → `{searched, fonts: [{family, style, matched}], shapes, more, imagesNotRead, truncated, installedSkipped, script, size, text, similar}`. `similar`
 is described under [Similar fonts to download](#similar-fonts-to-download). `script` is what the Script menu shows. `searched` is
 false until a search runs and after a reset. `shapes` counts the shapes the fonts were compared with: those of every word in
 the group picked in the [scan mode](#retype-scan-mode), those of the marquee picked, or all of the selection's when no word was found. `truncated` is true when the last search left out shapes past the limits
 of `type.retype` (2,048 shapes, 16 nested groups) or ran out of comparisons; the panel then says that some shapes or fonts were not compared.
 `installedSkipped` counts the installed fonts that the search this list comes from, of the selection or of the marquee, did not
 fully compare, being past its limits (`installed.skipped` of `type.retypeScan`); the panel shows the count when it is not 0.
+`imagesNotRead` lists the selected images that this search could not read, as for `type.retypeFonts`; the panel shows how many there
+are when there are any. A readable image left out by the shape limit is reported by `truncated` instead.
 `size` is `small`, `medium` or `large`, and `text` is the samples' text (empty for a generic sample). The panel menu's Small, Medium and Large items and the sample field run
 `retype.preview {size?, text?}`. `text` holds at most 100 characters; any other value of either key is an error and
 changes nothing. Reset Retype Panel in the panel menu runs `retype.reset {}`, which clears the list and keeps the script, size
@@ -30420,8 +30462,8 @@ make a group. A word is found when one of its shapes matches a letter or a digit
 a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, members, fonts: [{family, style, matched}], more}], shapes,
-truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
-first. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
+imagesNotRead, truncated, installed}`: the areas are in document points, the largest first, and the group with the largest area comes
+first. `imagesNotRead` lists the selected images that cannot be read, as for `type.retypeFonts`, with `area` only those that reach into it. A readable image left out by the shape limit is reported by `truncated` instead. `members` tells which shapes are in the group: each shape has a number, from 0 in paint order, with the letters in an
 image's other ink right after those in its first. With `area`, the outlines and the parts in an image's first ink that reach
 into it from outside come after all the others. Letters of an image
 that touch, and outlined letters united into one contour, count one each in `shapes`, and the shape they make has one number.
@@ -30450,7 +30492,14 @@ the art around the area holds more than is traced, the area is traced alone, and
 out of it are read whole from the art around it, where the rows of parts that reach into the area are read before the others.
 `truncated` is true when a letter in the first ink that the area cuts may stay cut off because such a row alone holds too many
 parts, or because the art around the area cannot be traced or is read with the two inks swapped. A letter in the other ink that
-the area cuts is not completed then, and `truncated` is also true when there may be one.
+the area cuts is not completed then, and `truncated` is also true when there may be one. On a shape that lies around the
+area on all four sides, a light part that goes on past the traced art counts as such a letter unless it covers a corner
+of that art, as the paper beside a cross does, or is a plain solid shape with no letters on the same shape. A solid shape has
+no holes and fills at least 90% of its convex hull, so one with a slight bend is solid too. The shape such a
+part lies on is the one with the smallest bounding box around the middle of the part. A letter made of several parts, such as
+an i, counts also when the side of the area passes between them. Of the parts that a limit leaves unread, at most 4,096
+are put together into letters for this, whole groups at a time. In a group that does not fit, a letter counts only when the side
+cuts one of its parts, and a smaller group after it can still fit.
 Without `area`, an image is read as `type.retype` reads it at the default `threshold`, light lettering included.
 Installed fonts that are not loaded yet are searched for the outlined shapes and the lettering of images, unless
 `installed` is false, as `type.retypeFonts` searches them. These
@@ -30490,7 +30539,7 @@ key is let go.
 ## Similar fonts to download
 
 `type.retypeSimilar {count?}` lists font families that are not here and whose letters look like the selected outlined
-text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], truncated}`, the
+text, or like the lettering in selected readable placed images → `{fonts: [{family, style, source, likeness}], imagesNotRead, truncated}`, the
 closest first, ten unless `count` (1 to 50) says otherwise. The desktop app has a table of the shapes of the Latin letters and
 digits of about 2,800 families from Google Fonts, Noto and Craft Fonts. For each family, the table measures the
 available upright and italic faces nearest Regular and Bold weight. The returned `style` is the face's own name,

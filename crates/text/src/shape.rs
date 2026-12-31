@@ -303,7 +303,7 @@ impl SGlyph {
     /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
     /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
-        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && crate::is_line_space(self.ch)
     }
     /// A line may break after this glyph.
     pub fn break_after(&self) -> bool {
@@ -984,7 +984,9 @@ pub(crate) fn shape_runs(
             let face = if seg.face.id() != primary.id() && takes_unseen(&seg.face, cluster) {
                 // Keep hidden characters with the fallback letters.
                 seg.face.clone()
-            } else if cluster_chars(cluster, st).all(|c| in_face(pmap.as_ref(), c)) || drawn_by_choice(own_runs, i, cluster, &primary) {
+            } else if cluster_chars(cluster, st).all(|c| draws(pmap.as_ref(), c, level.is_rtl() && !feats.unshaped_complex))
+                || drawn_by_choice(own_runs, i, cluster, &primary)
+            {
                 primary.clone()
             } else {
                 let whole = !starts_inside(own_runs, |(r, _)| r.start, &(i..i + cluster.len()));
@@ -1531,7 +1533,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         v_scale,
         rotation,
         fill,
+        fill_opacity,
         stroke,
+        stroke_opacity,
         stroke_width,
         underline,
         strikethrough,
@@ -1600,7 +1604,9 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && v_scale == &b.v_scale
         && rotation == &b.rotation
         && fill == &b.fill
+        && fill_opacity == &b.fill_opacity
         && stroke == &b.stroke
+        && stroke_opacity == &b.stroke_opacity
         && stroke_width == &b.stroke_width
         && underline == &b.underline
         && strikethrough == &b.strikethrough
@@ -1682,7 +1688,9 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         v_scale,
         rotation: _,
         fill: _,
+        fill_opacity: _,
         stroke: _,
+        stroke_opacity: _,
         stroke_width: _,
         underline: _,
         strikethrough: _,
@@ -1911,6 +1919,13 @@ fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str
 /// (`None`); a face with an empty map has none.
 fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
+}
+
+/// Does the face with character map `map` draw `c`, `mirrored` or not? The shaper draws a bracket that is set
+/// right to left with the glyph of the one that mirrors it, so the face needs either of the two. A complex
+/// script that isn't shaped is drawn with the glyphs of its own characters.
+fn draws(map: Option<&CharacterMap<'_>>, c: char, mirrored: bool) -> bool {
+    in_face(map, c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| in_face(map, mirror)))
 }
 
 /// Is the grapheme cluster `cluster` made of hidden characters, which a line break isn't, and does
