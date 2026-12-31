@@ -859,26 +859,41 @@ fn typing_in_progress_around_mask_editing_is_an_edit_to_save() {
 }
 
 /// Previewing entering or leaving mask editing and canceling it changes neither the undo and redo
-/// steps nor what leaving gives back, also after the preview ran again, and after another command
-/// ran while it was on show.
+/// steps nor what leaving gives back, also after the preview ran again. It is the same with a dialog's
+/// preview that another command set aside, whether that command changed the selection or was refused.
 #[test]
 fn canceled_previews_of_entering_and_leaving_a_mask_keep_the_history() {
     let edit = |obj: NodeId| ("transparency.editOpacityMask", json!({"id": obj.0}));
     let stop = || ("transparency.stopEditingOpacityMask", json!({}));
-    let canceled = |s: &mut Session, (cmd, params): (&str, Value), outside: bool| {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outside {
+        Nothing,
+        Refused,
+        Deselect,
+    }
+    let canceled = |s: &mut Session, (cmd, params): (&str, Value), outside: Outside| {
         let (steps_before, in_mask) = (steps(s), doc(s).mask_edit.is_some());
         s.begin_interaction("Mask").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = outside != Outside::Nothing;
         for _ in 0..2 {
             s.preview(cmd, &params).unwrap();
             assert_eq!(doc(s).mask_edit.is_some(), !in_mask, "{cmd} is on show");
         }
-        if outside {
-            s.execute("select.none", &json!({})).unwrap();
+        match outside {
+            Outside::Nothing => {}
+            Outside::Refused => {
+                s.execute("layer.setProps", &json!({"id": u64::MAX, "name": "None"})).unwrap_err();
+                assert_eq!(doc(s).mask_edit.is_some(), !in_mask, "{cmd} is on show again");
+            }
+            Outside::Deselect => {
+                s.execute("select.none", &json!({})).unwrap();
+                assert_eq!(doc(s).mask_edit.is_some(), in_mask, "{cmd} waits for the dialog's next pass");
+            }
         }
         s.cancel_interaction().unwrap();
         assert_eq!((steps(s), doc(s).mask_edit.is_some()), (steps_before, in_mask), "{cmd}");
     };
-    for outside in [false, true] {
+    for outside in [Outside::Nothing, Outside::Refused, Outside::Deselect] {
         let (mut s, obj) = saved_with_a_mask();
         draw(&mut s);
         s.execute("edit.undo", &json!({})).unwrap();
@@ -891,10 +906,72 @@ fn canceled_previews_of_entering_and_leaving_a_mask_keep_the_history() {
         canceled(&mut s, stop(), outside);
         assert!(!dirty(&s));
         leave(&mut s);
-        assert_eq!(steps(&s), before, "outside: {outside}");
+        assert_eq!(steps(&s), before, "outside: {outside:?}");
         s.execute("edit.redo", &json!({})).unwrap();
         assert!(dirty(&s), "the ellipse is back");
     }
+}
+
+/// A command that a dialog's preview was set aside for runs with the return from before the preview:
+/// a save then moves it to the dated document. The preview shown again has its own return again.
+#[test]
+fn a_command_during_a_dialogs_preview_of_a_mask_uses_the_right_return() {
+    let preview = |s: &mut Session, obj: NodeId| {
+        s.begin_interaction("Mask").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (true, true);
+        s.preview("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
+    };
+    // Saved with the entering step in Redo, then entered again by Redo.
+    let (mut s, obj) = saved_with_a_mask();
+    draw(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = steps(&s);
+    enter(&mut s, obj);
+    s.execute("edit.undo", &json!({})).unwrap();
+    preview(&mut s, obj);
+    let was = doc(&s).metadata.modified;
+    let dir = vectorcraft_testkit::TempDir::new("mask-preview-save");
+    let path = dir.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path, "modified": 1_000})).unwrap();
+    // The dialog's next pass.
+    s.preview("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_ne!(doc(&s).metadata.modified, was, "the save dated the document");
+    s.execute("edit.redo", &json!({})).unwrap();
+    leave(&mut s);
+    assert_eq!(steps(&s), before, "saved during the preview");
+    // Confirmed after a refused command.
+    let (mut s, obj) = saved_with_a_mask();
+    let before = steps(&s);
+    preview(&mut s, obj);
+    s.execute("layer.setProps", &json!({"id": u64::MAX, "name": "None"})).unwrap_err();
+    s.commit_interaction().unwrap();
+    assert!(doc(&s).mask_edit.is_some());
+    leave(&mut s);
+    assert_eq!(steps(&s), before, "the preview confirmed");
+}
+
+/// A discarded batch that enters or leaves mask editing changes neither the undo and redo steps nor
+/// what leaving gives back.
+#[test]
+fn discarded_batches_of_entering_and_leaving_a_mask_keep_the_history() {
+    let discard = |s: &mut Session, cmd: &str, params: Value| {
+        let (steps_before, in_mask) = (steps(s), doc(s).mask_edit.is_some());
+        s.execute("command.batch", &json!({"discard": true, "commands": [{"command": cmd, "params": params}]})).unwrap();
+        assert_eq!((steps(s), doc(s).mask_edit.is_some()), (steps_before, in_mask), "{cmd}");
+    };
+    let (mut s, obj) = saved_with_a_mask();
+    draw(&mut s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = steps(&s);
+    discard(&mut s, "transparency.editOpacityMask", json!({"id": obj.0}));
+    enter(&mut s, obj);
+    discard(&mut s, "transparency.stopEditingOpacityMask", json!({}));
+    leave(&mut s);
+    assert_eq!(steps(&s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(dirty(&s), "the ellipse is back");
 }
 
 /// An edit joined to the entering step (in an undo group) stays when mask editing is left, and a
