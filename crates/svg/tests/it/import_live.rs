@@ -2147,6 +2147,26 @@ fn the_first_kept_filter_uses_the_viewport_for_percentages() {
     }
 }
 
+/// A side of a primitive's subregion that has a unit is written as resolved against the viewport of the element,
+/// and the filter's region stays as written.
+#[test]
+fn a_kept_filter_uses_the_viewport_for_percentages_in_a_subregion() {
+    let filter = r#"<filter id="f" color-interpolation-filters="sRGB"><feColorMatrix x="0" y="0%" width="50%" height="100" type="hueRotate" values="120"/></filter>"#;
+    let rect = |at: &str| format!(r#"<rect {at} fill="red" filter="url(#f)"/>"#);
+    let nested = format!(r#"<svg width="200" height="120" viewBox="0 0 100 60">{}</svg>"#, rect(r#"x="30" y="15" width="50" height="30""#));
+    for (shape, width) in [(rect(r#"x="60" y="30" width="100" height="60""#), "100"), (nested, "50")] {
+        let (d, warnings) = open(&format!("<defs>{filter}</defs>{shape}"));
+        assert!(warnings.is_empty(), "{shape}: {warnings:?}");
+        let fx: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).collect();
+        let [e] = fx.as_slice() else { panic!("{shape}: {fx:?}") };
+        let xml = e.params["xml"].as_str().unwrap();
+        assert!(xml.contains(&format!(r#"x="0" y="0" width="{width}" height="100""#)) && !xml.contains("filterUnits"), "{xml}");
+        let canvas = render_artboard(&d);
+        assert!(canvas.over_white(90, 60)[0] < 200, "{shape} keeps paint left of x = 100");
+        assert_eq!(canvas.over_white(110, 60), [255; 3], "{shape} is cut");
+    }
+}
+
 #[test]
 fn a_translucent_inner_glow_keeps_fractional_edge_coverage() {
     for source in ["center", "edge"] {

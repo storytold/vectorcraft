@@ -8,6 +8,8 @@ A list can mix the CSS functions `blur()` and `drop-shadow()` with `<filter>` el
 
 Import writes the resolved regions of later filters in user units so they use the original art's bounds. For the first or only kept filter, import resolves the region against the viewport when `filterUnits="userSpaceOnUse"` and any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. Box-unit primitives, linked files, a namespace prefix, or too little room within the XML limit can prevent rewriting. In a list of only `url()` filters, the filter then keeps its written region. In a list with a CSS function, those limits or use in an alpha mask trigger the fallback.
 
-Not yet: percentages in the subregion of a primitive are not resolved against the viewport. A raw Inner Glow from another program can still differ from the live effect over art that holds a filter, because the live effect follows the outline of a group.
+Import also writes a side of a primitive's subregion that is a percentage or has a unit in user units, as the viewport measures it.
+
+Not yet: a raw Inner Glow from another program can still differ from the live effect over art that holds a filter, because the live effect follows the outline of a group.
 
 Regression tests in `crates/svg/tests/it/import_live.rs` include `effects_inside_a_translucent_fill_draw_as_in_the_file`, `effects_inside_other_art_open_live_where_the_canvas_draws_them`, `an_inner_glow_after_a_blur_opens_live_only_with_the_raw_alpha`, `css_functions_in_a_list_with_a_kept_filter_are_live`, `the_first_kept_filter_uses_the_viewport_for_percentages`, `a_kept_list_rewrites_a_region_only_within_the_xml_limit`, `an_older_exports_inner_glow_filter_reopens_live` and `an_inner_glow_filter_in_box_units_reopens_live_on_each_object`.

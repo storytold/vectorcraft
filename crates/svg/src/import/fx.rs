@@ -183,6 +183,11 @@ pub(crate) struct Source {
     /// Whether its region is in user units and a side of it is not a plain number: a percentage of the
     /// viewport, a length with a unit, or left out.
     viewport_region: bool,
+    /// How many of its primitives have a side of their subregion in a unit, such as a percentage of the
+    /// viewport. Zero when they are in units of the object's box.
+    viewport_subregions: usize,
+    /// Whether a primitive sets a side of its subregion.
+    has_subregions: bool,
     order: usize,
     styled: bool,
     /// The bytes of its XML that are the data URLs of files it links to, or of all its pictures when it is
@@ -273,12 +278,14 @@ fn sources_matching(
             let id = n.attribute("id").filter(|id| keep(n, id))?.to_string();
             // usvg skips the other elements, such as a `<desc>`.
             let (mut names_result, mut has_subregions) = (false, false);
+            let mut in_units = 0;
             let primitives = n
                 .children()
                 .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && p.tag_name().name().starts_with("fe"))
                 .map(|p| {
                     names_result |= p.attribute("result") == Some("result");
                     has_subregions |= REGION_SIDES.iter().any(|&side| p.has_attribute(side));
+                    in_units += usize::from(vectorcraft_effects::svg_filter::measured_sides(p).next().is_some());
                     p.tag_name().name().to_string()
                 })
                 .collect();
@@ -299,6 +306,7 @@ fn sources_matching(
             let box_units = n.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
             let box_region = n.attribute("filterUnits") != Some("userSpaceOnUse");
             let viewport_region = !box_region && REGION_SIDES.iter().any(|&a| n.attribute(a).is_none_or(|v| v.trim().parse::<f64>().is_err()));
+            let viewport_subregions = if box_units { 0 } else { in_units };
             let source = Source {
                 xml,
                 primitives,
@@ -306,6 +314,7 @@ fn sources_matching(
                 box_units,
                 box_region,
                 viewport_region,
+                viewport_subregions,
                 has_subregions,
                 order,
                 held,
@@ -423,8 +432,9 @@ pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>, ob
 /// How a filter of a list is imported when the list isn't all live effects ([`steps_kept`]).
 enum KeptStep<'a> {
     /// A `<filter>` element with its name, as an Effect › SVG Filters effect. With `region`, that
-    /// becomes the filter's region, in its user space.
-    Source { source: &'a Source, name: &'a String, region: Option<Rect> },
+    /// becomes the filter's region, in its user space. `subregions` are those of its primitives there when
+    /// the viewport measures a side of one ([`Source::viewport_subregions`]), and empty otherwise.
+    Source { source: &'a Source, name: &'a String, region: Option<Rect>, subregions: Vec<usvg::NonZeroRect> },
     /// A CSS function, which has no XML to keep, as its live effect.
     Function(Option<Effect>),
 }
@@ -434,22 +444,46 @@ enum KeptStep<'a> {
 /// up to 17 digits after up to 46 zeros, a sign and a point.
 const REGION_XML: usize = 32 + 4 * (10 + 66);
 
+/// The most that the numbers written into the subregion of a primitive add to its XML, in bytes.
+const SUBREGION_XML: usize = 4 * 66;
+
 impl KeptStep<'_> {
-    /// Store the resolved SVG region in user units when the XML can be rewritten.
-    fn resolve_region(&mut self, filter: &Filter) -> bool {
-        let KeptStep::Source { source, region, .. } = self else { return true };
-        let unprefixed = source.xml.strip_prefix("<filter").is_some_and(|s| s.starts_with(char::is_whitespace));
-        let resolved = super::importer::region_rect(filter.rect());
-        if source.box_units
-            || !source.files.is_empty()
-            || !unprefixed
-            || source.xml.len() + REGION_XML > SvgFilter::MAX_XML
-            || ![resolved.x0, resolved.y0, resolved.x1, resolved.y1].into_iter().all(f64::is_finite)
-        {
+    /// Store what the viewport measures in user units, as `filter` was read: the filter's region, which one
+    /// that runs `later` in a list always needs, and the subregions of its primitives. False when the XML
+    /// can't be rewritten so.
+    fn resolve_regions(&mut self, filter: &Filter, later: bool) -> bool {
+        let KeptStep::Source { source, region, subregions, .. } = self else { return true };
+        let needs_region = later || source.viewport_region;
+        if !needs_region && source.viewport_subregions == 0 {
+            return true;
+        }
+        let region_xml = if needs_region { REGION_XML } else { 0 };
+        if !source.files.is_empty() || source.xml.len() + region_xml + source.viewport_subregions * SUBREGION_XML > SvgFilter::MAX_XML {
             return false;
         }
-        *region = Some(resolved);
+        if source.viewport_subregions > 0 {
+            if filter.primitives().len() != source.primitives.len() {
+                return false;
+            }
+            *subregions = filter.primitives().iter().map(usvg::filter::Primitive::rect).collect();
+        }
+        if needs_region {
+            let unprefixed = source.xml.strip_prefix("<filter").is_some_and(|s| s.starts_with(char::is_whitespace));
+            let resolved = super::importer::region_rect(filter.rect());
+            if source.box_units || !unprefixed || ![resolved.x0, resolved.y0, resolved.x1, resolved.y1].into_iter().all(f64::is_finite) {
+                return false;
+            }
+            *region = Some(resolved);
+        }
         true
+    }
+
+    /// What the effect will hold, before its XML is copied. `None` for a CSS function.
+    fn held(&self) -> Option<Held> {
+        let KeptStep::Source { source, region, subregions, .. } = self else { return None };
+        let written = if subregions.is_empty() { 0 } else { source.viewport_subregions * SUBREGION_XML };
+        let xml = source.xml.len() + region.map_or(0, |_| REGION_XML) + written;
+        Some(Held { xml, pictures: source.held, has_files: !source.files.is_empty() })
     }
 }
 
@@ -463,15 +497,16 @@ impl KeptStep<'_> {
 fn kept(filters: Vec<KeptStep>, ts: Affine) -> Option<Steps> {
     let space = vectorcraft_effects::svg_filter::user_space(ts)?;
     let effect = |step: KeptStep| {
-        let (source, name, region) = match step {
-            KeptStep::Source { source, name, region } => (source, name, region),
+        let (source, name, region, subregions) = match step {
+            KeptStep::Source { source, name, region, subregions } => (source, name, region, subregions),
             KeptStep::Function(effect) => return Some(effect),
         };
         #[cfg(test)]
         COPIED.set(COPIED.get() + 1);
-        let xml = match region {
-            Some(region) => vectorcraft_effects::svg_filter::with_user_region(&source.xml, region)?,
-            None => source.xml.clone(),
+        let xml = if region.is_some() || !subregions.is_empty() {
+            vectorcraft_effects::svg_filter::with_user_regions(&source.xml, region, &subregions)?
+        } else {
+            source.xml.clone()
         };
         let mut params = json!({ "name": name, "xml": xml, "scale": space.scale, "origin": space.origin });
         if let Some(axes) = space.axes {
@@ -504,7 +539,7 @@ fn step_kept<'a>(
         return exact_effects(std::slice::from_ref(filter), ts, metadata, art)?.pop().map(KeptStep::Function);
     }
     let source = source_of(filter, sources, object).filter(|s| !s.styled)?;
-    Some(KeptStep::Source { source, name: source.name()?, region: None })
+    Some(KeptStep::Source { source, name: source.name()?, region: None, subregions: vec![] })
 }
 
 /// `filters` as [`kept`] takes them, when it takes them all. `None` when the source of one
@@ -527,15 +562,8 @@ fn steps_kept<'a>(
     if has_function && alpha_mask {
         return None;
     }
-    if let Some((step, filter)) = steps.first_mut().zip(filters.first())
-        && matches!(step, KeptStep::Source { source, .. } if source.viewport_region)
-        && !step.resolve_region(filter)
-        && has_function
-    {
-        return None;
-    }
-    for (step, filter) in steps.iter_mut().zip(filters).skip(1) {
-        if !step.resolve_region(filter) && has_function {
+    for (at, (step, filter)) in steps.iter_mut().zip(filters).enumerate() {
+        if !step.resolve_regions(filter, at > 0) && has_function {
             return None;
         }
     }
@@ -919,13 +947,7 @@ pub(super) fn fallback_effects(
     let Some(steps) = steps_kept(filters, ts, metadata, sources, art, alpha_mask) else {
         return Ok(effects(filters, ts, metadata, art, Blurs::Nearest).map(|fx| (fx, true)));
     };
-    let held = steps.iter().filter_map(|step| match step {
-        KeptStep::Source { source, region, .. } => {
-            Some(Held { xml: source.xml.len() + region.map_or(0, |_| REGION_XML), pictures: source.held, has_files: !source.files.is_empty() })
-        }
-        KeptStep::Function(_) => None,
-    });
-    take(held.fold(Held::default(), Held::and))?;
+    take(steps.iter().filter_map(KeptStep::held).fold(Held::default(), Held::and))?;
     Ok(kept(steps, ts).map(|fx| (fx, false)))
 }
 

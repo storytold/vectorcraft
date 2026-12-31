@@ -1467,14 +1467,31 @@ fn region_attributes(region: Rect) -> Option<Attributes> {
     Some(std::iter::once(units).chain(sides.map(|(k, v)| (k, v.to_string()))).collect())
 }
 
-/// Filter `xml`, whose element is written without a namespace prefix (a rebuilt one, [`rebuilt`], is), with
-/// `region`, in user units, as its region. `None` when `region` isn't finite or `xml` isn't one filter element.
-/// It doesn't check that the filter can be drawn ([`check`]).
-pub fn with_user_region(xml: &str, region: Rect) -> Option<String> {
+/// Filter `xml` with `region` as its region, and each side of its primitives' subregions that has a unit
+/// ([`measured_sides`]) as a number, both in user units. `subregions` holds the subregion of each primitive,
+/// or nothing to leave them all as written. To set a region, the filter element must be written without a
+/// namespace prefix (a rebuilt one, [`rebuilt`], is). `None` when `region` isn't finite, `xml` isn't one filter
+/// element, or `subregions` are not as many as its primitives. It doesn't check that the filter can be
+/// drawn ([`check`]).
+pub fn with_user_regions(xml: &str, region: Option<Rect>, subregions: &[usvg::NonZeroRect]) -> Option<String> {
     let (wrapped, head) = wrap(xml);
     let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
     let mut edits = vec![];
-    set_attributes(filter_element(&doc).ok()?, head, region_attributes(region)?, &mut edits)?;
+    if let Some(region) = region {
+        set_attributes(f, head, region_attributes(region)?, &mut edits)?;
+    }
+    if !subregions.is_empty() {
+        let primitives = primitives_of(f);
+        if primitives.len() != subregions.len() {
+            return None;
+        }
+        for (n, r) in primitives.into_iter().zip(subregions) {
+            let sides = [r.x(), r.y(), r.width(), r.height()];
+            let set = SIDES.into_iter().zip(sides).filter(|(k, _)| measured_sides(n).any(|m| m == *k)).map(|(k, v)| (k, v.to_string())).collect();
+            set_attributes(n, head, set, &mut edits)?;
+        }
+    }
     edited(xml, edits)
 }
 
@@ -2248,7 +2265,7 @@ impl SvgFilterFx {
         if !self.measured {
             return Some(xml.to_string());
         }
-        with_user_region(xml, self.region_in(b))
+        with_user_regions(xml, Some(self.region_in(b)), &[])
     }
 
     /// The filter as SVG output writes it, in its user space ([`Self::to_doc`]), for an object
