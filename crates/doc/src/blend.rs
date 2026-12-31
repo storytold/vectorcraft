@@ -2456,7 +2456,8 @@ fn turns_at(sp: &SubPath, i: usize) -> bool {
 /// Whether `a` and `b` are the same curve shifted by one vector: the anchors and handles match up to
 /// a constant offset. The plain control-point blend is exact there, because the lerped handle moves
 /// with the lerped anchor, while the arc-length Hermite shortens each cubic's own arm to `len/3·T`
-/// and drifts off the curve.
+/// and drifts off the curve. On an open path the first anchor's `h_in` and the last anchor's
+/// `h_out` draw nothing, so they take no part in the comparison or in the scale.
 fn same_curve_shifted(a: &SubPath, b: &SubPath) -> bool {
     if a.anchors.len() != b.anchors.len() {
         return false;
@@ -2465,14 +2466,25 @@ fn same_curve_shifted(a: &SubPath, b: &SubPath) -> bool {
         return true;
     };
     let (da, db) = (x0.p, y0.p);
-    let scale = a.anchors.iter().map(|x| (x.p - da).hypot().max((x.h_in - x.p).hypot()).max((x.h_out - x.p).hypot())).fold(1.0, f64::max);
+    let (open, last) = (!a.closed && !b.closed, a.anchors.len() - 1);
+    let span = |i: usize, x: &Anchor| {
+        let mut span = (x.p - da).hypot();
+        if !(open && i == 0) {
+            span = span.max((x.h_in - x.p).hypot());
+        }
+        if !(open && i == last) {
+            span = span.max((x.h_out - x.p).hypot());
+        }
+        span
+    };
+    let scale = a.anchors.iter().enumerate().map(|(i, x)| span(i, x)).fold(1.0, f64::max);
     let close = |u: Vec2, v: Vec2| (u - v).hypot() <= 1e-6 * scale;
     let (da, db) = (da.to_vec2(), db.to_vec2());
     a.anchors.len() == b.anchors.len()
-        && a.anchors.iter().zip(&b.anchors).all(|(x, y)| {
+        && a.anchors.iter().zip(&b.anchors).enumerate().all(|(i, (x, y))| {
             close(x.p.to_vec2() - da, y.p.to_vec2() - db)
-                && close(x.h_in.to_vec2() - da, y.h_in.to_vec2() - db)
-                && close(x.h_out.to_vec2() - da, y.h_out.to_vec2() - db)
+                && (open && i == 0 || close(x.h_in.to_vec2() - da, y.h_in.to_vec2() - db))
+                && (open && i == last || close(x.h_out.to_vec2() - da, y.h_out.to_vec2() - db))
         })
 }
 
@@ -12370,6 +12382,21 @@ mod tests {
         assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
         assert_eq!(sa.anchors.len(), sb.anchors.len());
         assert_eq!(sa.anchors.len(), 3, "the Corner variant was refined to {} anchors", sa.anchors.len());
+        // The first anchor's `h_in` and the last anchor's `h_out` draw nothing on an open path, so
+        // a copy that differs only there is still the same curve and takes the plain blend.
+        let mut sa = SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false);
+        let mut sb = SubPath::new(
+            vec![
+                anc((0.0, 0.0), (25.0, 0.0), (0.0, 50.0)),
+                anc((50.0, 75.0), (25.0, 75.0), (75.0, 75.0)),
+                anc((100.0, 0.0), (100.0, 50.0), (100.0, -25.0)),
+            ],
+            false,
+        );
+        let paired = pair_open_anchors(&mut sa, &mut sb, 3, [2, 3], false, true, None);
+        assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
+        assert_eq!(sa.anchors.len(), sb.anchors.len());
+        assert_eq!(sa.anchors.len(), 3, "the unused end handles were refined to {} anchors", sa.anchors.len());
     }
 
     /// Refinement drops a new midpoint that would collide with a station already kept, but never one
