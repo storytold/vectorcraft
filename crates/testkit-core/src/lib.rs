@@ -43,6 +43,19 @@ pub use vectorcraft_doc::NodeId;
 /// Re-exports so dependents without direct dependencies (e.g. app test crates) can use them.
 pub use {vectorcraft_doc as doc, vectorcraft_format as format, vectorcraft_render as render, vectorcraft_svg as svg};
 
+/// The folder of the crate whose test runs, for the files a test reads from the checkout:
+/// `crate_dir(env!("CARGO_MANIFEST_DIR"))`. Cargo and nextest name the folder when they start a test. `built`,
+/// the folder the test was compiled in, does not exist where a test archive of another machine runs, so it is
+/// only for a test program that was started by hand.
+pub fn crate_dir(built: &str) -> std::path::PathBuf {
+    running_dir(std::env::var_os("CARGO_MANIFEST_DIR"), built)
+}
+
+/// [`crate_dir`] with the folder that Cargo or nextest named, `None` when neither started the test.
+fn running_dir(named: Option<std::ffi::OsString>, built: &str) -> std::path::PathBuf {
+    named.unwrap_or_else(|| built.into()).into()
+}
+
 /// A per-process temporary directory for test output (created on first use). It is made with
 /// `create_dir` (owner-only on Unix), and a directory that already exists is reused only when it is
 /// a real directory, not a link, with no access for others and owned by this user: one pre-made in
@@ -187,6 +200,15 @@ pub fn catch_quiet<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_test_reads_the_checkout_it_runs_in_and_not_the_one_it_was_built_in() {
+        let built = "/home/builder/checkout/crates/a";
+        assert_eq!(super::running_dir(Some("/other/checkout/crates/a".into()), built), std::path::Path::new("/other/checkout/crates/a"));
+        assert_eq!(super::running_dir(None, built), std::path::Path::new(built));
+        let own = super::crate_dir(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(std::fs::read_to_string(&own).unwrap().contains("vectorcraft-testkit-core"), "{}", own.display());
+    }
+
     #[test]
     fn a_temp_dir_starts_empty_in_a_process_and_stays_for_later_calls() {
         let tag = "fresh-temp-dir";

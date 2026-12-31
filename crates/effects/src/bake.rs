@@ -6019,32 +6019,52 @@ pub fn count_effects_left_incomplete(doc: &Document) {
 
 /// Whether baking the written art leaves an effect incomplete. The art and loss counts are discarded.
 pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
+    discarding_losses(|| {
+        crate::geometry::probe_incomplete_effects(|| {
+            drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
+        })
+    })
+}
+
+/// The names of the patterns whose tiles are left with an effect incomplete when all the written art of `doc` is
+/// baked: its layers take from the same limits before the tiles do. The art and loss counts are discarded.
+pub fn patterns_left_incomplete(doc: &Document, written: WrittenLayers) -> HashSet<String> {
+    let mut patterns = HashSet::new();
+    let every: LayersOf = &|_| written;
+    let placing = Some((true, vectorcraft_doc::MAX_SYMBOL_NODES, every));
+    discarding_losses(|| {
+        let _export = ForExport::enter();
+        drop(crate::stroke::without_lobe_fallback(|| bake_with(doc, placing, Some(written.masks), &[], None, Some(&mut patterns))));
+    });
+    patterns
+}
+
+/// What `bake` gives, with the counts of the losses in the art it makes put back.
+fn discarding_losses<T>(bake: impl FnOnce() -> T) -> T {
     let (group_effects, art, refusals) = raster_staging_losses();
     let kept = GROUP_EFFECTS_KEPT.get();
     let files = crate::live::files_shown_unbaked();
     let _blends = BlendLosses::start();
-    let incomplete = crate::geometry::probe_incomplete_effects(|| {
-        drop(crate::stroke::without_lobe_fallback(|| bake_document_placing_symbols(doc, true, written)));
-    });
+    let out = bake();
     GROUP_EFFECTS_LOST.set(group_effects);
     GROUP_EFFECTS_KEPT.set(kept);
     ART_LOST.set(art);
     LEFT_OUT.set(refusals);
     crate::live::set_files_shown_unbaked(files);
-    incomplete
+    out
 }
 
 /// [`bake_document`] for a caller that takes the art of the placed documents that stay from their files
 /// itself. The distorted Repeaters in those take nothing from what the others may generate.
 pub fn bake_document_leaving_files(doc: &Document) -> Option<Document> {
-    bake_with(doc, None, None, &[], None)
+    bake_with(doc, None, None, &[], None, None)
 }
 
 /// [`bake_document`] for a writer that leaves opacity masks out: the distorted Repeaters in the placed
 /// files that only masks show take what the other art leaves of what they may generate. An effect left
 /// incomplete is counted ([`crate::incomplete_bakes`]).
 pub fn bake_document_without_masks(doc: &Document) -> Option<Document> {
-    crate::counting_incomplete_bakes(|| bake_with(doc, None, Some(false), &[], None))
+    crate::counting_incomplete_bakes(|| bake_with(doc, None, Some(false), &[], None, None))
 }
 
 /// [`bake_document_leaving_files`] for a `doc` whose layers hold objects taken out of the groups and layers around
@@ -6052,7 +6072,7 @@ pub fn bake_document_without_masks(doc: &Document) -> Option<Document> {
 /// it reshape its 3D art and leave images as they are ([`crate::has_paths_only_effects_around`]). Its
 /// 3D effects in Render Settings › Rendered then give their shaded faces instead of their image.
 pub fn bake_isolated_document(doc: &Document, faces: &[bool]) -> Option<Document> {
-    bake_with(doc, None, None, faces, None)
+    bake_with(doc, None, None, faces, None, None)
 }
 
 /// Whether each object in the one layer of `doc`, in order, has a geometry effect that
@@ -6060,7 +6080,7 @@ pub fn bake_isolated_document(doc: &Document, faces: &[bool]) -> Option<Document
 /// whose effects apply in full on its own can count when those before it used them up.
 pub fn incomplete_in_isolated_document(doc: &Document, faces: &[bool]) -> Vec<bool> {
     let mut incomplete = vec![];
-    crate::noting_incomplete_effects(|| bake_with(doc, None, None, faces, Some(&mut incomplete)));
+    crate::noting_incomplete_effects(|| bake_with(doc, None, None, faces, Some(&mut incomplete), None));
     // Nothing is baked in a document without anything to bake.
     incomplete.resize(faces.len(), false);
     incomplete
@@ -6214,7 +6234,7 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
 /// `layers` gives what it writes in each top-level layer. The distorted Repeaters in the art of placed
 /// files stay live, as in [`bake_document_leaving_files`].
 pub fn bake_document_placing_symbols_by_layer(doc: &Document, clip_slices: bool, layers: &dyn Fn(&Node) -> WrittenLayers) -> Option<Document> {
-    crate::counting_incomplete_bakes(|| bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[], None))
+    crate::counting_incomplete_bakes(|| bake_with(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)), None, &[], None, None))
 }
 
 /// Restores what [`bake`] changes in the thread's baking state when it ends.
@@ -6310,9 +6330,9 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
     let _export = ForExport::enter();
-    let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[], None) };
+    let Some((clip_slices, most_nodes, layers)) = placing else { return bake_with(doc, None, Some(true), &[], None, None) };
     let every: &dyn Fn(&Node) -> WrittenLayers = &|_| layers;
-    bake_with(doc, Some((clip_slices, most_nodes, every)), Some(layers.masks), &[], None)
+    bake_with(doc, Some((clip_slices, most_nodes, every)), Some(layers.masks), &[], None, None)
 }
 
 /// The [`Placing::layers`] of each top-level layer.
@@ -6321,8 +6341,9 @@ type LayersOf<'a> = &'a dyn Fn(&Node) -> WrittenLayers;
 /// [`bake`] with the `faces` of [`bake_isolated_document`], and with [`Placing::layers`] by top-level
 /// layer. `files`: whether the export draws opacity masks, when the art of the placed files is baked
 /// too ([`PlacedFiles::of`]), as an export that writes the same in every layer does. `incomplete` gets
-/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]). When a limit
-/// leaves art as it is, its clipping paths lose the effects that make copies
+/// a value for each object that `faces` has one for ([`incomplete_in_isolated_document`]), and
+/// `incomplete_patterns` the names of the patterns with an incomplete tile ([`patterns_left_incomplete`]). When a
+/// limit leaves art as it is, its clipping paths lose the effects that make copies
 /// ([`left_clips::drop_clip_copies`]).
 fn bake_with(
     doc: &Document,
@@ -6330,8 +6351,9 @@ fn bake_with(
     files: Option<bool>,
     faces: &[bool],
     incomplete: Option<&mut Vec<bool>>,
+    incomplete_patterns: Option<&mut HashSet<String>>,
 ) -> Option<Document> {
-    let (baked, left) = left_clips::noting_left(|| bake_all(doc, placing, files, faces, incomplete));
+    let (baked, left) = left_clips::noting_left(|| bake_all(doc, placing, files, faces, incomplete, incomplete_patterns));
     let mut baked = baked?;
     if left {
         left_clips::drop_clip_copies(&mut baked, placing.is_some());
@@ -6346,6 +6368,7 @@ fn bake_all(
     files: Option<bool>,
     faces: &[bool],
     mut incomplete: Option<&mut Vec<bool>>,
+    incomplete_patterns: Option<&mut HashSet<String>>,
 ) -> Option<Document> {
     let mut placed = doc.with_placed_art();
     let written = placing.map(|(_, _, layers)| layers);
@@ -6492,20 +6515,38 @@ fn bake_all(
     };
     let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
     d.layers = layers;
-    // The patterns that the baked layers use: an effect can add or drop a use of one.
-    // The outer ones come first: once baked, they can draw the tiles in them deeper, which counts for
-    // the symbol art placed in those.
+    bake_tiles(&mut d, incomplete_patterns);
+    if let Some(files) = &mut files {
+        files.bake_others(&mut d);
+    }
+    Some(d)
+}
+
+/// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. The
+/// names of those with an effect left incomplete go to `incomplete`.
+/// The outer ones come first: once baked, they can draw the tiles in them deeper, which counts for
+/// the symbol art placed in those.
+fn bake_tiles(d: &mut Document, mut incomplete: Option<&mut HashSet<String>>) {
     let places = PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty()));
-    let mut tiles = tiles_to_bake(&d);
+    let mut tiles = tiles_to_bake(d);
     let mut done = HashSet::new();
     while let Some((i, level)) = tiles.pop() {
         if !done.insert(i) {
             continue;
         }
-        let Some(art) = d.patterns.get(i).map(|p| p.art.clone()) else { continue };
+        let Some((name, art)) = d.patterns.get(i).map(|p| (p.name.clone(), p.art.clone())) else { continue };
         LEVEL.with(|c| c.set(level));
-        let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
-        let baked: Vec<Arc<Node>> = baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect()));
+        let mut bake_tile = |n: &Arc<Node>| bake_node(d, n).map(Arc::new).unwrap_or_else(|| n.clone());
+        let mut bake = || -> Vec<Arc<Node>> { baking_tiles(|| crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect())) };
+        let baked = if let Some(names) = incomplete.as_deref_mut() {
+            let (baked, failed) = crate::noting_incomplete_effects(bake);
+            if failed {
+                names.insert(name);
+            }
+            baked
+        } else {
+            bake()
+        };
         // Only art that draws other tiles can change how deep those draw.
         let again = places
             && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && [old, new].into_iter().any(|n| draws_tiles(n, &mut HashSet::new())));
@@ -6513,13 +6554,9 @@ fn bake_all(
             p.art = baked;
         }
         if again {
-            tiles = tiles_to_bake(&d);
+            tiles = tiles_to_bake(d);
         }
     }
-    if let Some(files) = &mut files {
-        files.bake_others(&mut d);
-    }
-    Some(d)
 }
 
 /// Can the art of `n` draw pattern tiles: with a pattern of its own, or as the art of a symbol? The

@@ -2342,12 +2342,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                         (par, if back { placed.get(&par).copied().unwrap_or(0) } else { usize::MAX })
                     }
                 };
-                *placed.entry(par).or_default() += 1;
                 let compound_par = par.filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
                 if let Some(par_id) = compound_par {
+                    // A compound path draws its hidden members too, so hidden art goes beside it and stays hidden.
                     match c.kind {
-                        NodeKind::Compound { children, .. } => {
-                            let count = children.len();
+                        NodeKind::Compound { children, .. } if c.visible => {
+                            *placed.entry(par).or_default() += children.len();
                             for (offset, child) in children.into_iter().enumerate() {
                                 let mut child_node = Arc::unwrap_or_clone(child);
                                 child_node.appearance = Default::default();
@@ -2360,11 +2360,8 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                                 let insert_idx = if idx == usize::MAX { usize::MAX } else { idx.saturating_add(offset) };
                                 new_ids.push(d.insert(par, insert_idx, child_node)?);
                             }
-                            if count > 1 {
-                                *placed.entry(par).or_default() += count - 1;
-                            }
                         }
-                        NodeKind::Path { .. } => {
+                        NodeKind::Path { .. } if c.visible => {
                             c.appearance = Default::default();
                             if let NodeKind::Path { live, .. } = &mut c.kind {
                                 *live = None;
@@ -2373,14 +2370,21 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                             if c.extras().pixel_aligned {
                                 c.extras_mut().pixel_aligned = false;
                             }
+                            *placed.entry(par).or_default() += 1;
                             new_ids.push(d.insert(par, idx, c)?);
                         }
                         _ => {
                             let outer_par = d.parent_of(par_id);
-                            let beside_idx = d.position(par_id).map(|(_, i, _)| i + 1).unwrap_or(usize::MAX);
-                            let offset = *placed.entry(outer_par).or_default();
-                            *placed.entry(outer_par).or_default() += 1;
-                            let insert_idx = if beside_idx == usize::MAX { usize::MAX } else { beside_idx.saturating_add(offset) };
+                            let above = placed.entry(outer_par).or_default();
+                            let insert_idx = match d.position(par_id) {
+                                // Each object put behind the compound path moves it up by one.
+                                Some((_, i, _)) if back => i,
+                                Some((_, i, _)) => {
+                                    *above += 1;
+                                    i.saturating_add(*above)
+                                }
+                                None => usize::MAX,
+                            };
                             super::object::keep_pixel_aligned(&mut c, sc);
                             new_ids.push(d.insert(outer_par, insert_idx, c)?);
                         }
@@ -2388,6 +2392,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 } else {
                     super::object::keep_pixel_aligned(&mut c, sc);
                     super::buildcmds::clear_part_name(d, par, &mut c);
+                    *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
                 }
             }

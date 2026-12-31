@@ -688,6 +688,33 @@ fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
     }
 }
 
+/// One member of a group, or a group in it, has a color adjustment and the group has only a Vector Bevel. One
+/// Expand Appearance recolors the facets of that member once and leaves no adjustment.
+#[test]
+fn members_with_an_adjustment_in_a_beveled_group_are_recolored_when_expanded() {
+    for nested in [false, true] {
+        let what = format!("the adjustment on a group in the group: {nested}");
+        let mut s = session();
+        let [adjusted, plain] = [30, 110].map(|x| {
+            let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#c04010"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            id
+        });
+        let adjusted = if nested { run(&mut s, "object.group", json!({"ids": [adjusted]}))["id"].as_u64().unwrap() } else { adjusted };
+        run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [adjusted], "item": null}));
+        let group = run(&mut s, "object.group", json!({"ids": [adjusted, plain]}))["id"].as_u64().unwrap();
+        run(&mut s, "effect.apply", json!({"effect": "stylize.vectorBevel", "params": {}, "ids": [group], "item": null}));
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let diff = differing(&before, &render(&s), 8);
+        assert!(diff < 200, "{what}: {diff} pixels differ");
+        let mut left: Vec<String> = vec![];
+        node(&s, NodeId(group)).walk(&mut |n| left.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(left, Vec::<String>::new(), "{what}");
+    }
+}
+
 /// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
 /// turns its Rasterize image and stays an instance on the canvas. The second one (100..120 across) has Offset
 /// Path. Both become cyan, and Expand Appearance keeps that color, also when the Transform effect makes

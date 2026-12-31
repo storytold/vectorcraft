@@ -2131,10 +2131,18 @@ fn releasing_a_nested_group_keeps_the_wrap_of_type_in_a_clipping_path() {
 
 /// In a sublayer that is a clipping path, Release to Layers of a group with text wrap options above area type
 /// gives each member the options. That is refused with Invert Wrap and with a negative offset, where separate
-/// shapes leave the type other room than the shape of the whole group.
+/// shapes leave the type other room than the shape of the whole group, and for a group whose members have too
+/// many anchors to join, so that the type keeps out of the box around them.
 #[test]
 fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() {
-    for (offset, invert, taken) in [(0.0, false, true), (3.0, false, true), (0.0, true, false), (-3.0, false, false)] {
+    for (offset, invert, anchors, taken) in [
+        (0.0, false, 4, true),
+        (3.0, false, 4, true),
+        (0.0, true, 4, false),
+        (-3.0, false, 4, false),
+        (3.0, false, 100, true),
+        (3.0, false, 600, false),
+    ] {
         let mut s = session();
         let layer = s.doc().unwrap().doc.layers[0].id;
         let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
@@ -2143,6 +2151,14 @@ fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() 
         let group = grouped(&mut s, &members, false);
         s.edit("t", |d, _| {
             d.node_mut(group).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset, invert });
+            for (member, x) in members.into_iter().zip([20.0, 60.0]) {
+                let corner = |i: u32| {
+                    let (sin, cos) = (f64::from(i) / f64::from(anchors) * std::f64::consts::TAU).sin_cos();
+                    craft_geom::Point::new(x + 10.0 * cos, 40.0 + 10.0 * sin)
+                };
+                let outline = craft_geom::SubPath::polyline(&(0..anchors).map(corner).collect::<Vec<_>>(), true);
+                *d.node_mut(member).unwrap().path_data_mut().unwrap() = craft_geom::PathData::new(vec![outline]);
+            }
             Ok(())
         })
         .unwrap();
@@ -2150,7 +2166,7 @@ fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() 
         rect(&mut s, 5.0);
         clip_layer(&mut s, layer, sub);
         assert_eq!(children(&s, sub), [mask, group]);
-        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert}"));
+        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert} anchors {anchors}"));
     }
 }
 

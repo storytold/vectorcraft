@@ -326,10 +326,14 @@ impl<'a> Printed<'a> {
                 // The writer reports the type it had, as text or as outlines.
                 NodeKind::Text(_) if same => {}
                 NodeKind::Text(_) => self.replaced(n, areas, pair, lost),
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
                     // Effects can move the members.
-                    let areas = areas.filter(|_| n.appearance.effects.is_empty());
-                    self.lost_type_in(children, areas, pair, lost);
+                    let still = n.appearance.effects.is_empty();
+                    let areas = areas.filter(|_| still);
+                    // Type outside the clipping path draws nothing.
+                    let bounds = if *clip && still { self.written_bounds(n) } else { None };
+                    let clipped = bounds.map(|bounds| PrintAreas::Clip(bounds, areas));
+                    self.lost_type_in(children, clipped.as_ref().or(areas), pair, lost);
                 }
                 NodeKind::SymbolInstance { .. } if !same && pair.is_some() => self.replaced(n, areas, pair, lost),
                 NodeKind::SymbolInstance { symbol, .. } => {

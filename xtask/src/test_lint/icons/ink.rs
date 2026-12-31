@@ -42,6 +42,19 @@ pub(super) const SMALL: &[Small] = &[
         names: &["dc-stroke-center", "dc-stroke-inside"],
     },
     Small { why: "the fill inside the lines of dc-shared-points", names: &["dc-shared-points-fill"] },
+    Small {
+        why: "Auriga's drawing, kept at the size the artist gave it",
+        names: &[
+            "dc-pathtools-remove-keep-shape",
+            "dc-quick-pen-arc-larger",
+            "dc-rotate-tool",
+            "dc-rotate-view-reset",
+            "dc-select-by-path",
+            "dc-simplify-anchors",
+            "dc-switch-units",
+            "dc-variable-bind",
+        ],
+    },
 ];
 
 /// The one drawing without ink, for an empty place in a row of icons.

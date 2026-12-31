@@ -166,6 +166,29 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_type_in_one_symbol()
     }
 }
 
+/// Warped type outside the clipping path around it draws nothing, so the live type in the same missing
+/// font is all that uses it. Inside the clipping path the warped type names the font.
+#[test]
+fn an_svg_names_no_missing_font_of_warped_type_outside_its_clipping_path() {
+    const FONT: &str = "No Such Svg Clipped Family";
+    for (clip_y, named) in [(140, 1), (300, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut create = |y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let (_live, warped) = (create(60), create(160));
+        s.execute("effect.apply", &json!({"id": warped, "effect": "warp.arc", "params": {}, "item": null})).unwrap();
+        let clip = json!({"x": 30, "y": clip_y, "width": 80, "height": 40});
+        let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.clippingMask.make", &json!({"ids": [warped, clip]})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
+        assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), named, "clip at {clip_y}: {warnings:?}");
+    }
+}
+
 /// The parts of a composite font count where the file draws them: a Ruby reading can be the only
 /// type in its part, and characters that don't fit their frame draw nothing.
 #[test]

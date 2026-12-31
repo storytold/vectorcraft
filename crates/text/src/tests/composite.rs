@@ -427,6 +427,8 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     let pair = |family: &str| (family.to_string(), "Regular".to_string());
     assert_eq!(fonts("A1"), [pair("JetBrains Mono"), pair("Inter")]);
     assert_eq!(fonts(""), [pair("Source Sans 3")]);
+    assert_eq!(fonts("\n"), [], "a line break alone draws no glyph");
+    assert_eq!(fonts("\nA\t"), [pair("JetBrains Mono")]);
     assert!(db.composite_fonts_for("Inter", "A").is_none());
     let exact = db.composite_coverage("Parts", &["A1"]).unwrap();
     assert_eq!((exact.status, exact.lacking.len()), (FontMatch::Exact, 0));
@@ -577,6 +579,23 @@ fn drawn_fonts_are_those_of_the_characters_ruby_and_markers_with_glyphs() {
     assert_eq!(drawn_families(&db, &listed), [["Source Sans 3"]]);
 }
 
+/// The hyphen of a line that breaks at a soft hyphen counts with the letters before it, not with the
+/// numerals after it that don't fit the frame.
+#[test]
+fn drawn_fonts_leave_out_the_character_after_a_line_end_hyphen() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Hyphened"));
+    // The class of the soft hyphen itself is that of the Kanji part, which is also in the first line.
+    let mut t = TextObject::point(Point::ZERO, "漢ab\u{AD}123456", style("Hyphened", 20.0));
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 30.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    let lay = layout(&db, &t);
+    let numerals = "漢ab\u{AD}".len();
+    assert!(lay.glyphs.iter().any(|g| g.len == 0 && g.byte == numerals), "CONTROL: the line ends in a hyphen");
+    assert!(lay.glyphs.iter().all(|g| g.len == 0 || g.byte < numerals), "CONTROL: the numerals don't fit");
+    assert_eq!(drawn_families(&db, &t), [["JetBrains Mono", "Source Sans 3"]]);
+}
+
 /// Line breaks draw no glyph, so the part they fall in doesn't count, and they keep the characters
 /// around them apart.
 #[test]
@@ -591,6 +610,40 @@ fn drawn_fonts_leave_out_line_breaks() {
     let accent = TextObject::point(Point::ZERO, "漢\n\u{301}", style("Breaks", 20.0));
     assert!(layout(&db, &accent).glyphs.iter().any(|g| g.byte == 4), "CONTROL: the accent has a glyph");
     assert_eq!(drawn_families(&db, &accent), [["JetBrains Mono", "Source Sans 3"]]);
+}
+
+/// A list marker and a tab leader draw glyphs at a tab, so the part that the tab falls in counts for
+/// them, in outlined and in live type. A tab without either still counts for nothing.
+#[test]
+fn fonts_of_markers_and_tab_leaders_count_in_type_of_tabs_alone() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList, TabAlign, TabStop};
+
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Tabs"));
+    let plain = TextObject::point(Point::ZERO, "\t", style("Tabs", 20.0));
+    let mut listed = plain.clone();
+    listed.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+    let mut led = plain.clone();
+    led.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+
+    let lay = layout(&db, &listed);
+    let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
+    assert_eq!(marker, face_id(&db, "JetBrains Mono"), "CONTROL: the marker takes the part of the tab");
+    let lay = layout(&db, &led);
+    let tab = lay.glyphs.first().expect("the tab");
+    assert!(!tab.outline.elements().is_empty(), "CONTROL: the leader is drawn");
+    assert_eq!(tab.font_id, face_id(&db, "JetBrains Mono"), "CONTROL: the leader takes the part of the tab");
+
+    let roman = BTreeSet::from([("JetBrains Mono".to_string(), "Regular".to_string())]);
+    for (what, t, expected) in [("plain", &plain, BTreeSet::new()), ("listed", &listed, roman.clone()), ("led", &led, roman)] {
+        assert_eq!(db.drawn_fonts(t, &layout(&db, t)), std::slice::from_ref(&expected), "{what}");
+        let mut written = WrittenType::default();
+        written.note_live(&db, t, &|_| false);
+        assert_eq!(written.live_fonts, expected, "{what}");
+        let mut carried = WrittenType::default();
+        carried.note_live(&db, t, &|_| true);
+        assert_eq!(carried.live_fonts, BTreeSet::new(), "{what}: the document carries the font");
+    }
 }
 
 /// Type of a placed file counts the parts of that file's composite font, also when the document has

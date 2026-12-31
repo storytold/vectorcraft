@@ -632,7 +632,7 @@ shown_when = [
     "With Use Precise Cursors on, the crosshair shows instead.",
 ]
 hotspot = "The drop the paint pours onto."
-look = "An empty paint bucket tipped toward the hotspot, a small drop on it. LivePaintBucketFace is the same bucket filled."
+look = "A paint bucket with its handle, tipped toward the drop beside it. The bottom of the drop is on the hotspot."
 
 [[cursor]]
 id = "LivePaintBucketFace"
@@ -643,7 +643,7 @@ shown_when = [
     "With Use Precise Cursors on, the crosshair shows instead.",
 ]
 hotspot = "The drop the paint pours onto."
-look = "LivePaintBucket filled, with a larger drop on the hotspot."
+look = "A diamond-shaped bucket without a handle, with a drop beside it. The bottom of the drop is on the hotspot."
 
 [[cursor]]
 id = "LivePaintBucketEdge"

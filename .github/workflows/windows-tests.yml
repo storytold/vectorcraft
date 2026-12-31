@@ -8,8 +8,8 @@ on:
   push:
     branches: [release]
   # The other scheduled workflows start between 02:52 and 06:30 UTC and end by about 09:30. CI starts
-  # the fewest runs between 18:00 and 21:00 UTC. A run needs one Windows runner for each of the two
-  # library jobs in turn, then six at a time for the builds and seven for the tests.
+  # the fewest runs between 18:00 and 21:00 UTC. A run needs one Linux runner for each of the two
+  # library jobs in turn, then six at a time for the builds, and seven Windows runners for the tests.
   schedule:
     - cron: "11 18 * * *"
   workflow_dispatch:
@@ -23,12 +23,12 @@ concurrency:
   group: windows-tests-${{ github.event_name == 'schedule' && 'daily' || github.run_id }}
   cancel-in-progress: false
 
-# The tests that ci.yml runs, on windows-latest, in the shards of xtask/src/shards.rs. One job that
-# built every shard took 134 to 219 minutes, so several jobs share the build:
+# This workflow runs the same tests as ci.yml on windows-latest, using the shards in
+# xtask/src/shards.rs. Several jobs share the workspace build for x86_64-pc-windows-msvc on Linux.
 #
-#   libraries, more-libraries  build the dependencies and the libraries that every shard needs
-#   build                      a job for each archive: builds a shard's tests on top of those libraries
-#   test                       a job for each shard: runs its archive
+#   libraries, more-libraries  These jobs build the dependencies and libraries that every shard needs.
+#   build                      Each job builds a shard's tests on top of those libraries.
+#   test                       Each job runs its archive on Windows and does not build the workspace.
 #
 # `cargo xtask shards` compares the `build` and `test` jobs with the shards. Formatting, clippy, the
 # doctests and the other checks run in ci.yml on Linux.
@@ -39,12 +39,11 @@ jobs:
   # Each of the two library jobs starts compiles for 35 minutes, lets the running ones end, and hands
   # its build to the next job. The build jobs compile whatever is still missing.
   libraries:
-    name: libraries (windows-latest)
+    name: libraries (for Windows)
     # A fork that has Actions and its schedules turned on does not repeat the daily run.
     if: github.event_name != 'schedule' || github.repository == 'storytold/vectorcraft'
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # The dependency cache's key includes the CARGO_ variables, so they are the shared gate's.
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
@@ -60,9 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # Restores the Windows cache entry that print.yml saves on main, which holds nearly every
-      # dependency. This workflow saves no entry: print.yml runs on each change of Cargo.lock on main,
-      # and an entry of this workflow would have the same key.
+      # No cache: the entries of the other workflows hold builds for Linux, or builds made on Windows.
       - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
         with:
@@ -72,18 +69,16 @@ jobs:
           # line tables. A panic still names its file and line.
           dev-strip: "true"
           dev-debug: "0"
-          # No wasm32 target: ci.yml checks the wasm build.
+          # The next step adds the Windows target.
           targets: ""
           tools: cargo-nextest@0.9.150
           cache-job: gate
-      # The script raises the Windows commit limit for the build. If it fails, Cargo runs two compiles
-      # at a time. After the cache restore, because rust-cache keys on every CARGO_* variable.
-      - name: Raise the commit limit
-        shell: bash
-        run: |
-          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
-            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
-          fi
+          rust-cache: "false"
+      # The Windows SDK and C runtime, and the compiler and linker for the target.
+      - name: Set up the build for Windows
+        uses: storytold/craft-common-actions/actions/windows-cross-build@main
+      - name: Add swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
       # Starts a compile only while the memory it needs is free (xtask/src/rustc_lock.rs).
       - name: Build
         uses: storytold/craft-common-actions/actions/gate-run@main
@@ -114,9 +109,9 @@ jobs:
           retention-days: 1
 
   more-libraries:
-    name: more libraries (windows-latest)
+    name: more libraries (for Windows)
     needs: libraries
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
@@ -133,7 +128,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      # No cache: the build of the job before holds everything the cache entry has.
       - name: Setup
         uses: storytold/craft-common-actions/actions/gate-setup@main
         with:
@@ -144,12 +138,8 @@ jobs:
           tools: cargo-nextest@0.9.150
           cache-job: gate
           rust-cache: "false"
-      - name: Raise the commit limit
-        shell: bash
-        run: |
-          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
-            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
-          fi
+      - name: Set up the build for Windows
+        uses: storytold/craft-common-actions/actions/windows-cross-build@main
       # v8.0.2
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -164,13 +154,29 @@ jobs:
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: restore
+      # After the build is unpacked: the swap file takes part of the space that is left.
+      - name: Add swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
       - name: Build
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: cargo xtask ci libraries 35
+      # The test jobs run this program, so that they do not compile xtask.
+      - name: Build xtask for Windows
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo build --locked -p xtask --target x86_64-pc-windows-msvc
       - name: Lockfile unchanged
         shell: bash
         run: git diff --exit-code -- Cargo.lock
+      - name: Upload xtask
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xtask
+          path: target/x86_64-pc-windows-msvc/debug/xtask.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
       - name: Record the commit
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
@@ -189,9 +195,9 @@ jobs:
           retention-days: 1
 
   build:
-    name: build ${{ matrix.shard }}/7 (windows-latest)
+    name: build ${{ matrix.shard }}/7 (for Windows)
     needs: more-libraries
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -225,12 +231,8 @@ jobs:
           tools: cargo-nextest@0.9.150
           cache-job: gate
           rust-cache: "false"
-      - name: Raise the commit limit
-        shell: bash
-        run: |
-          if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
-            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
-          fi
+      - name: Set up the build for Windows
+        uses: storytold/craft-common-actions/actions/windows-cross-build@main
       - name: Download the build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -243,6 +245,8 @@ jobs:
         uses: storytold/craft-common-actions/actions/restore-mtimes@main
         with:
           mode: restore
+      - name: Add swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
       - name: Archive path
         shell: bash
         env:
@@ -296,6 +300,11 @@ jobs:
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: audit
+      # Some tests compare a file of the checkout with its text compiled in on Linux. By default Git
+      # writes CRLF line endings on Windows.
+      - name: Keep LF line endings
+        shell: bash
+        run: git config --global core.autocrlf false
       # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -310,16 +319,22 @@ jobs:
           tools: cargo-nextest@0.9.150
           cache-job: gate
           rust-cache: "false"
+      # The script raises the Windows commit limit, the memory that the tests can reserve together.
       - name: Raise the commit limit
         shell: bash
         run: |
           if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
-            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+            echo "::warning::The commit limit is unchanged, so the tests have less memory."
           fi
       - name: Download the archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: tests-${{ matrix.archive }}
+          path: ${{ runner.temp }}
+      - name: Download xtask
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xtask
           path: ${{ runner.temp }}
       - name: Archive path
         shell: bash
@@ -327,10 +342,14 @@ jobs:
           FILE: ${{ runner.temp }}/nextest-archive.tar.zst
         run: echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
       # A shard runs all of its tests and lists every failure (the profile in .config/nextest.toml).
+      # `cargo xtask` would set CARGO_MANIFEST_DIR, where xtask finds the checkout. The folder that was
+      # compiled into it is on the Linux runner.
       - name: Tests
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
-          command: NEXTEST_PROFILE=all-failures cargo xtask ci shard
+          command: >-
+            CARGO_MANIFEST_DIR="$(cygpath -w "$PWD/xtask")" NEXTEST_PROFILE=all-failures
+            "$RUNNER_TEMP/xtask.exe" ci shard
       - name: Lockfile unchanged
         shell: bash
         run: git diff --exit-code -- Cargo.lock

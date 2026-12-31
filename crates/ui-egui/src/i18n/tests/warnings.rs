@@ -85,7 +85,7 @@ pub(super) fn warning_literals() -> BTreeSet<String> {
 
 /// The warnings of [`warning_literals`] in the crates `names` alone.
 fn warning_literals_in(names: &[&str]) -> BTreeSet<String> {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let sources: Vec<(usize, String)> = names
         .iter()
         .enumerate()
@@ -131,7 +131,7 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
 /// The messages that the desktop and the browser app show: the statuses they set ([`statuses_of`]), and the errors in the
 /// files of [`SHOWN_ERRORS`].
 pub(super) fn app_messages() -> BTreeSet<String> {
-    let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+    let apps = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../apps");
     let mut sources = Vec::new();
     let mut messages = BTreeSet::new();
     for (krate, app) in APPS.iter().enumerate() {
