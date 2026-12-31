@@ -4,10 +4,11 @@
 //! (E0252) or two declarations (E0428) of one name. A merge can write such a pair without a conflict, and
 //! `rustfmt` accepts it.
 //!
-//! The rule reads the items of a file, of each `mod name { … }` in it, and of each `impl` and `trait` there. It
-//! does not read the bodies of functions or the arguments of macros, and a `*` import brings no name. Types and
-//! modules have names of their own beside functions and constants, so `struct Size {}` and `fn Size` do not
-//! clash. `struct Size;` and `struct Size(u8);` have the name in both.
+//! The rule reads the items of a file, of each `mod name { … }` in it, and of each `impl` and `trait` there. The
+//! items of an `extern "C" { … }` block are names of the module around it. The rule does not read the bodies of
+//! functions or the arguments of macros, and a `*` import brings no name. Types and modules have names of their
+//! own beside functions and constants, so `struct Size {}` and `fn Size` do not clash. `struct Size;` and
+//! `struct Size(u8);` have the name in both.
 //!
 //! Two imports of the same path always clash. Otherwise the text of an import does not say what it brings, so the
 //! rule goes by how the name is written and used:
@@ -56,11 +57,21 @@ struct Cfgs {
     places: Vec<usize>,
 }
 
+impl Cfgs {
+    /// Adds the attribute `text` at `start..=end` when it is a `cfg`.
+    fn add(&mut self, text: &str, start: usize, end: usize) {
+        if text.starts_with("#[cfg(") {
+            self.texts.insert(text.to_owned());
+            self.places.extend([start, end]);
+        }
+    }
+}
+
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let mut hits = vec![];
     let mut pending = vec![(0, file.m.len())];
     while let Some(span) = pending.pop() {
-        let names = names(file, span, &mut pending);
+        let names = names(file, span, Cfgs::default(), &mut pending);
         let mut earlier: HashMap<&str, Vec<&Name>> = HashMap::new();
         for name in &names {
             let same = earlier.entry(name.text.as_str()).or_default();
@@ -73,19 +84,23 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     hits
 }
 
-/// The names that the items in `from..to` give to their module, in their order. Adds the bodies of its modules,
-/// `impl`s and traits to `pending`.
-fn names(file: &File, (from, to): (usize, usize), pending: &mut Vec<(usize, usize)>) -> Vec<Name> {
+/// The names that the items in `from..to` give to their module, in their order. `outer` are the `cfg` attributes
+/// of the `extern` block that `from..to` is the body of. Adds the bodies of its modules, `impl`s and traits to
+/// `pending`.
+fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut Vec<(usize, usize)>) -> Vec<Name> {
     let m = file.m.as_slice();
-    let mut names = vec![];
+    let mut found = vec![];
     let mut at = skip_ws(m, from);
     while at < to {
-        let mut cfgs = Cfgs::default();
+        let mut cfgs = outer.clone();
         while let Some(end) = attribute_end(m, at) {
             let text = file.src_norm((at, end + 1));
-            if text.starts_with("#[cfg(") {
-                cfgs.texts.insert(text);
-                cfgs.places.extend([at, end]);
+            // `#![cfg(…)]` is one of every item in `from..to`.
+            if let Some(inner) = text.strip_prefix("#!") {
+                outer.add(&format!("#{inner}"), at, end);
+                cfgs.add(&format!("#{inner}"), at, end);
+            } else {
+                cfgs.add(&text, at, end);
             }
             at = skip_ws(m, end + 1);
         }
@@ -99,13 +114,15 @@ fn names(file: &File, (from, to): (usize, usize), pending: &mut Vec<(usize, usiz
         }
         let next = skip_ws(m, item.end + 1);
         if item.kind == "use" {
-            names.extend(imported(m, (at, item.end), &cfgs));
+            found.extend(imported(m, (at, item.end), &cfgs));
+        } else if let ("extern", Some((open, close))) = (item.kind, item.body) {
+            found.extend(names(file, (open + 1, close), cfgs, pending));
         } else if let Some(spaces) = spaces_of(&item) {
-            names.push(Name { text: item.name, places: vec![at], source: Source::Item { spaces, module: item.kind == "mod" }, cfgs });
+            found.push(Name { text: item.name, places: vec![at], source: Source::Item { spaces, module: item.kind == "mod" }, cfgs });
         }
         at = next;
     }
-    names
+    found
 }
 
 /// What the name of `item` stands for, `None` when it has no name in its module.
@@ -140,9 +157,14 @@ fn imported(m: &[u8], (from, to): (usize, usize), cfgs: &Cfgs) -> Vec<Name> {
     names
 }
 
+/// `std::fmt` of `std::fmt` and of `std::fmt::self`.
+fn without_self(path: &str) -> &str {
+    path.strip_suffix("::self").unwrap_or(path)
+}
+
 /// The name that `path` brings: `fmt` of `std::fmt` and of `std::fmt::self`.
 fn last_name(path: &str) -> &str {
-    let path = path.strip_suffix("::self").unwrap_or(path);
+    let path = without_self(path);
     path.rsplit("::").next().unwrap_or(path)
 }
 
@@ -151,7 +173,7 @@ fn clash(m: &[u8], a: &Name, b: &Name) -> bool {
         return false;
     }
     if let (Source::Import { path: of_a, .. }, Source::Import { path: of_b, .. }) = (&a.source, &b.source)
-        && of_a == of_b
+        && without_self(of_a) == without_self(of_b)
     {
         return true;
     }
@@ -247,21 +269,39 @@ mod tests {
 
     #[test]
     fn a_name_that_is_imported_and_declared_is_reported() {
-        for item in
-            ["struct Beside;", "pub(crate) enum Beside {\n    Left,\n}", "trait Beside {}", "type Beside = u8;", "union Beside {\n    a: u8,\n}"]
-        {
-            assert_eq!(found(&format!("use super::pathops::Beside;\n\n{item}\n")), one(3, "Beside", "imported and declared", 1), "{item}");
-        }
+        let beside = "use super::pathops::Beside;";
         for (import, item, name) in [
+            (beside, "struct Beside;", "Beside"),
+            (beside, "pub(crate) enum Beside {\n    Left,\n}", "Beside"),
+            (beside, "trait Beside {}", "Beside"),
+            (beside, "type Beside = u8;", "Beside"),
+            (beside, "union Beside {\n    a: u8,\n}", "Beside"),
             ("use super::pathops::{self, Side as Beside};", "struct Beside(u8);", "Beside"),
             ("use super::limits::MAX_SIZE;", "const MAX_SIZE: usize = 4;", "MAX_SIZE"),
+            ("use super::limits::MAX_SIZE;", "static MAX_SIZE: usize = 4;", "MAX_SIZE"),
             ("use super::limits::sized;", "fn sized() -> u8 {\n    sized()\n}", "sized"),
             ("use super::limits::{self};", "mod limits {}", "limits"),
         ] {
-            assert_eq!(found(&format!("{import}\n{item}\n")), one(2, name, "imported and declared", 1), "{import}");
+            assert_eq!(found(&format!("{import}\n{item}\n")), one(2, name, "imported and declared", 1), "{import} {item}");
+            let below = item.lines().count() + 1;
+            assert_eq!(found(&format!("{item}\n{import}\n")), one(below, name, "imported and declared", 1), "{item} {import}");
         }
-        // The import can come after the item.
-        assert_eq!(found("struct Beside;\nuse super::pathops::Beside;\n"), one(2, "Beside", "imported and declared", 1));
+    }
+
+    #[test]
+    fn a_name_in_an_extern_block_is_one_of_the_module_around_it() {
+        let block = "extern \"C\" {\n    fn sized();\n}\n";
+        assert_eq!(found("unsafe extern \"C\" {\n    fn sized();\n    safe fn sized();\n}\n"), one(3, "sized", "declared twice", 2));
+        assert_eq!(found(&format!("{block}{block}")), one(5, "sized", "declared twice", 2));
+        assert_eq!(found(&format!("{block}fn sized() {{}}\n")), one(4, "sized", "declared twice", 2));
+        assert_eq!(found(&format!("use a::sized;\n{block}fn f() {{\n    sized();\n}}\n")), one(3, "sized", "imported and declared", 1));
+        assert_eq!(found(&format!("{block}mod tests {{\n    fn sized() {{}}\n}}\n")), []);
+        // The `cfg` of the block is one of each item in it.
+        assert_eq!(found(&format!("#[cfg(unix)]\n{block}#[cfg(windows)]\nfn sized() {{}}\n")), []);
+        assert_eq!(found(&format!("#[cfg(unix)]\n{block}fn sized() {{}}\n")), one(5, "sized", "declared twice", 3));
+        let gated = |cfg: &str| format!("extern \"C\" {{\n    #![cfg({cfg})]\n    fn first();\n    fn sized();\n}}\n");
+        assert_eq!(found(&(gated("unix") + &gated("windows"))), []);
+        assert_eq!(found(&(gated("unix") + "#[cfg(unix)]\nfn sized() {}\n")), one(7, "sized", "declared twice", 4));
     }
 
     #[test]
@@ -271,6 +311,7 @@ mod tests {
         assert_eq!(found("use a::sized;\nuse b::sized;\nfn f() {\n    sized(1);\n}\n"), one(2, "sized", "imported twice", 1));
         // The same path brings the same names, whatever they are.
         assert_eq!(found("use a::sized;\nuse a::sized;\n"), one(2, "sized", "imported twice", 1));
+        assert_eq!(found("use a::fmt;\nuse a::fmt::{self};\n"), one(2, "fmt", "imported twice", 1));
         assert_eq!(found("use a::Spec;\nuse a::Spec;\n#[derive(Spec)]\nstruct S;\n"), one(2, "Spec", "imported twice", 1));
         assert_eq!(found("fn sized() {}\n\n#[inline]\nfn sized() {}\n"), one(4, "sized", "declared twice", 1));
         assert_eq!(found("struct Size(u8);\nfn Size() {}\n"), one(2, "Size", "declared twice", 1));
