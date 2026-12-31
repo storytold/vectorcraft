@@ -97,12 +97,12 @@ copy_font_licences() {
 }
 
 # Require a nonempty .txt file beside each font under $1 whose name starts with
-# OFL, LICENSE, LICENCE or COPYING, in any letter case.
+# OFL, UFL, LICENSE, LICENCE or COPYING, in any letter case.
 check_font_licences() {
   local font
   find -L "$1" -type f \( -name '*.[ot]t[fc]' -o -name '*.woff' -o -name '*.woff2' \) | while IFS= read -r font; do
     if [[ -z "$(find "$(dirname "$font")" -maxdepth 1 -type f -size +0 \
-      \( -iname 'OFL*.txt' -o -iname 'LICENSE*.txt' -o -iname 'LICENCE*.txt' -o -iname 'COPYING*.txt' \))" ]]; then
+      \( -iname 'OFL*.txt' -o -iname 'UFL*.txt' -o -iname 'LICENSE*.txt' -o -iname 'LICENCE*.txt' -o -iname 'COPYING*.txt' \))" ]]; then
       echo "error: $font has no license beside it" >&2
       return 1
     fi

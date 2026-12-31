@@ -107,6 +107,32 @@ class FontLicenses(unittest.TestCase):
         self.assert_refused("Face-Regular.ttf has no license")
         self.write(family / "README.txt", "about the font")
         self.assert_refused("Face-Regular.ttf has no license")
+        self.write(family / "UFL.txt", "license")
+        done = self.web_package()
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_the_nix_and_flatpak_packages_stop_without_a_built_in_license(self):
+        flatpak = (ROOT / "packaging/linux/flatpak/ai.storyteller.vectorcraft.yml").read_text(encoding="utf-8")
+        nix = (ROOT / "nix/package.nix").read_text(encoding="utf-8")
+        steps = {
+            "flatpak": re.search(r"^ +- (.*copy_bundled_font_licences.*)$", flatpak, re.M)[1].replace("/app/", "$1/"),
+            "nix": 'doc="$1"/share/doc/vectorcraft; ' + re.search(r"^ +(.*copy_bundled_font_licences.*)$", nix, re.M)[1],
+        }
+        # The Flatpak step is in single quotes, so its own shell gets the folder from the environment.
+        steps["flatpak"] = 'export OUT="$1"; ' + steps["flatpak"].replace("$1/", '"$OUT"/')
+        license = self.repo / "assets/fonts/OFL-Inter.txt"
+        whole = license.read_bytes()
+        for name, step in steps.items():
+            with self.subTest(package=name):
+                out = self.base / name
+                license.write_bytes(whole)
+                done = self.run_bash("-ec", step, "bash", str(out))
+                self.assertEqual(done.returncode, 0, done.stdout)
+                self.assertEqual((out / "share/doc/vectorcraft/assets/fonts/OFL-Inter.txt").read_bytes(), whole)
+                license.write_bytes(b"")
+                done = self.run_bash("-ec", step, "bash", str(out))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertRegex(done.stdout, r"Inter-\w+\.ttf has no license")
 
     def test_nightly_notices_hold_the_licenses_under_names_of_their_own(self):
         stage = self.base / "stage"

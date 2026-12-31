@@ -191,7 +191,7 @@ rustPlatform.buildRustPackage {
       if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
     done
     # At the paths that NOTICE names.
-    for f in assets/fonts/OFL-*.txt; do install -Dm644 "$f" "$doc/$f"; done
+    (. packaging/env.sh; copy_bundled_font_licences "$doc/assets/fonts/OFL-")
     if [ -d licenses ]; then cp -r licenses $doc/; fi
   ''
   + lib.optionalString (craft-fonts != null) ''
