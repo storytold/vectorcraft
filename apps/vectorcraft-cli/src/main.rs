@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! vectorcraft-cli --safe-mode SUBCOMMAND ...
-//! vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]...
+//! vectorcraft-cli mcp --automation-read-root DIR... --automation-write-root DIR... [--headless] [--when-closed launch|headless|error]
 //! vectorcraft-cli run [--in FILE] [--cmd id [--params '{json}'] | --commands FILE|-]... [--export out.svg]... [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent]
 //! vectorcraft-cli commands
 //! vectorcraft-cli convert IN OUT [--scale 2] [--ppi 300] [--width 1920] [--height 1080] [--background transparent] [--artboard 0 | --range 1-3,5] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 16|15|14|7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
@@ -18,6 +18,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 /// `println!` / `print!` that end the program quietly when stdout is closed
 /// (`vectorcraft-cli commands | head`) instead of panicking with "failed printing to stdout:
@@ -60,6 +61,7 @@ mod linux_malloc;
 #[cfg(target_os = "macos")]
 #[path = "../../vectorcraft/src/mac_fonts.rs"]
 mod mac_fonts;
+mod mcp_args;
 mod perf;
 /// The desktop app's settings folder, shared: exports and MCP read the same Fonts folder.
 #[path = "../../vectorcraft/src/prefs_dir.rs"]
@@ -74,6 +76,7 @@ mod system_fonts;
 mod windows_cores;
 
 use craft::automation::agents::WhenAppClosed;
+use mcp_args::{McpArgs, Mode};
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_mcp::agents::{LiveBackend, LiveConfig};
@@ -98,35 +101,30 @@ USAGE:
       Safe Mode is on. Plug-ins stay installed. `--safe-mode mcp` serves a headless session and
       does not take --connect.
 
-  vectorcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--automation-read-root DIR]... [--automation-write-root DIR]... [--allow-plugin-grants]
-      Run the MCP server on stdio. Every tool call goes to the open VectorCraft window while AI
+  vectorcraft-cli mcp --automation-read-root DIR... --automation-write-root DIR... [--headless] [--when-closed launch|headless|error]
+      Run the MCP server on stdio. It starts only with a folder that agents may open files from
+      (--automation-read-root) and one that they may save files to (--automation-write-root). Both
+      must exist, and may be the same. Preferences › AI Integrations › Connect an AI App shows this
+      command with the agent folders set there, ready to copy. Every tool call goes to the open VectorCraft window while AI
       agents may use it (Preferences › AI Integrations: \"Let AI agents use this window\" and Allow Agent Control on;
       with the suite's AI-MCP flag, ArtCraft Launcher › Settings › AI agents), found
       through the connection file the window publishes in the settings folder: no port or token to
       configure in the MCP client, and an app opened after the session started is found too. Otherwise the call runs in a session without
       a window. While agents may use VectorCraft but it is closed, the saved closed-app choice
-      applies (open VectorCraft, the default; a session without a window in the agent folders; or
-      an error); --when-closed overrides it. Files of the open window's agent requests stay in the
+      applies (open VectorCraft, the default; a session without a window; or an error);
+      --when-closed overrides it. A session without a window uses the command's folders. Files of the open window's agent requests stay in the
       saved agent folders (Documents/ArtCraft/Agents/VectorCraft when none is set); the
       agent_folders tool names them. With the suite's AI-MCP flag, Preferences › AI Integrations
       shows both; without it, they keep their saved values. --headless always runs without a window.
       --connect ADDR (deprecated, removed in a later release) drives an app started with
-      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN.
+      vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN. That app must be started with
+      --automation-read-root and --automation-write-root folders inside those given here.
       --automation-read-root / --automation-write-root confine the files the agent's commands read
       (open, place, relink, library loads…) and write (save, export, package, library saves…) to
       DIR, links followed; each may be given more than once, a path inside any of its folders being
-      allowed, and a kind left out grants none of its access. They imply --headless: a running app
-      enforces its own (vectorcraft --control PORT --automation-read-root DIR …).
-      --allow-plugin-grants lets plugin.install's grant and allowHeavy take effect in this session,
-      so whoever sends the commands can give a plug-in the permissions it lists, and a heavy budget,
-      with nobody approving them. Without it they are refused, and a plug-in that lists permissions
-      installs only when its hash is already recorded in grants.json, by a person's approval in the
-      desktop app or by a grant accepted under this flag. A grant accepted under this flag stays
-      recorded and counts as approved in later sessions. It implies --headless. It can't be used
-      with --automation-read-root or --automation-write-root: a server confined to folders has no
-      plug-in store, so it reads no grants.json, and a plug-in that lists permissions or asks for a
-      heavy budget does not install there. With VECTORCRAFT_NO_PREFS set there is no store either,
-      and a grant accepted under this flag lasts for that session only.
+      allowed. A session without a window has no plug-in store, so it reads no grants.json, and a
+      plug-in that lists permissions or asks for a heavy budget does not install there: install it
+      in VectorCraft.
 
   vectorcraft-cli run [--in FILE] [--cmd ID [--params JSON] | --commands FILE|-]... [--export FILE]... [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--allow-plugin-grants]
       Headless batch: open FILE (any readable format) or start a new document, run commands in
@@ -142,8 +140,13 @@ USAGE:
       --cmd and --export steps: a JSON array of {\"command\": ID, \"params\": {...}} (or \"id\" for
       \"command\"), or one such object per line (JSON Lines), at most 64 MiB and 100000 steps.
       Errors name the step, counting from 0 as \"$N\" references do.
-      --allow-plugin-grants lets plugin.install's grant and allowHeavy take effect in this run, as
-      for mcp.
+      --allow-plugin-grants lets plugin.install's grant and allowHeavy take effect in this run,
+      so whoever writes the commands can give a plug-in the permissions it lists, and a heavy budget,
+      with nobody approving them. Without it they are refused, and a plug-in that lists permissions
+      installs only when its hash is already recorded in grants.json, by a person's approval in the
+      desktop app or by a grant accepted under this flag. A grant accepted under this flag stays
+      recorded and counts as approved in later sessions. With VECTORCRAFT_NO_PREFS set there is no
+      store, and a grant accepted under this flag lasts for that run only. mcp doesn't take it.
 
   vectorcraft-cli commands
       Print the command catalogue as JSON.
@@ -354,7 +357,7 @@ fn in_system_region(mut h: Headless) -> Headless {
 }
 
 /// A headless session with a new document, confined to the agent folders `roots`: none of the user's stores.
-fn confined(roots: std::sync::Arc<AutomationRoots>) -> Headless {
+fn confined(roots: Arc<AutomationRoots>) -> Headless {
     in_system_region(Headless::with_document()).with_automation_roots(Some(roots))
 }
 
@@ -366,19 +369,17 @@ fn launch_variables(channel: Option<&str>) -> &'static [&'static str] {
 }
 
 /// Plain `mcp`'s window lookup: the agent settings in `dir`, the closed-app choice (`--when-closed`
-/// overrides the saved one), the desktop app beside this CLI to start, and headless sessions with
-/// the user's stores, or confined to the agent folders without them.
-fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> LiveConfig {
+/// overrides the saved one), the desktop app beside this CLI to start, and headless sessions confined
+/// to the command's folders `roots`.
+fn live_config(dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>, roots: Arc<AutomationRoots>) -> LiveConfig {
     let mut cfg = LiveConfig::new(dir, |dir| agent_settings::read_agents(dir).0);
     cfg.read_agents = Some(agent_settings::read_agents);
     cfg.when_closed = when_closed;
+    cfg.roots = Some(roots);
     let passed = launch_variables(option_env!("VECTORCRAFT_BUILD_CHANNEL"));
     cfg.launch =
         std::env::current_exe().ok().and_then(|cli| craft::automation::agents::launcher_with_env(&cli, vectorcraft_mcp::agents::APP_EXE, passed));
-    cfg.headless = Box::new(|roots| match roots {
-        Some(roots) => confined(roots),
-        None => with_stores(Headless::with_document()),
-    });
+    cfg.headless = Box::new(confined);
     cfg
 }
 
@@ -393,90 +394,51 @@ fn accepting_grants(mut h: Headless, allow: bool) -> Headless {
 /// The stderr line `mcp --connect` prints: the flag works for one more release.
 const CONNECT_DEPRECATED: &str = "vectorcraft-cli: --connect is deprecated and will be removed in a later release; plain `vectorcraft-cli mcp` finds the open VectorCraft window while agents may use it (Preferences › AI Integrations)";
 
+/// The command line that starts this install's `mcp` with the default agent folder to read and to write,
+/// for the error when a folder is missing.
+fn mcp_example() -> String {
+    let folder = vectorcraft_mcp::agents::default_folder().unwrap_or_else(|| "agent-files".into());
+    let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft-cli".into());
+    mcp_args::example(&exe, |key| std::env::var_os(key), &folder, &folder)
+}
+
 /// `mcp`: the open VectorCraft window while the person lets agents use it (its own “Let AI agents use this window”, or
 /// the ArtCraft Launcher's switch with the `AI-MCP` flag), found through its connection file on every tool call, otherwise a headless session
-/// (`vectorcraft_mcp::agents`). `--headless`, the automation roots, `--allow-plugin-grants` and
-/// `--safe-mode` (`safe_mode`: a running app loads its own plug-ins) always run headless.
-/// `--connect ADDR` drives an app started with `vectorcraft --control PORT` (deprecated).
+/// (`vectorcraft_mcp::agents`). `--headless` and `--safe-mode` (`safe_mode`: a running app loads its own
+/// plug-ins) always run headless. `--connect ADDR` drives an app started with `vectorcraft --control PORT`
+/// (deprecated). Every mode needs an automation root of both kinds, checked before anything else
+/// ([`mcp_args`]): a headless session may use only those, and the open window its agent folders.
 fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
-    if help_requested(args, &["--connect", "--when-closed", "--automation-read-root", "--automation-write-root"]) {
+    if help_requested(args, &mcp_args::VALUED) {
         return help();
     }
-    let mut connect: Option<String> = None;
-    let mut headless = false;
-    let mut when_closed: Option<String> = None;
-    let mut allow_grants = false;
-    let (mut read_roots, mut write_roots): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        // The roots also come as `--flag=DIR`, as the other Craft apps take them.
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) if f.starts_with("--automation-") || f == "--when-closed" => (f, Some(v.to_string())),
-            _ => (a.as_str(), None),
-        };
-        match flag {
-            "--connect" => connect = Some(it.next().cloned().ok_or("--connect needs an address")?),
-            "--headless" => headless = true,
-            "--when-closed" => when_closed = Some(inline.or_else(|| it.next().cloned()).ok_or("--when-closed needs launch, headless or error")?),
-            "--allow-plugin-grants" => allow_grants = true,
-            "--automation-read-root" | "--automation-write-root" => {
-                let dir = inline.or_else(|| it.next().cloned()).ok_or_else(|| format!("{flag} needs a folder"))?;
-                if flag == "--automation-read-root" { read_roots.push(dir) } else { write_roots.push(dir) }
-            }
-            other => return Err(format!("unknown mcp option `{other}`")),
+    let McpArgs { mode, roots } = mcp_args::parse(args, safe_mode, mcp_example)?;
+    // Every thread of this process, not only the server's: nothing reaches past the roots.
+    file_access::confine_process(Arc::clone(&roots));
+    errln!("vectorcraft-cli: files confined: {}", roots.describe());
+    let backend: Box<dyn Backend> = match mode {
+        Mode::Headless => Box::new(confined(roots)),
+        Mode::Connect(addr) => {
+            errln!("{CONNECT_DEPRECATED}");
+            // Explicit address: fail loudly if the app isn't there, or uses other folders.
+            let token = vectorcraft_mcp::control_token()?;
+            let app = Remote::connect(&addr, &token).map_err(|e| e.to_string()).and_then(|app| app.within(roots));
+            Box::new(app.map_err(|e| format!("cannot connect to {addr}: {e}"))?)
         }
-    }
-    if headless && connect.is_some() {
-        return Err("use either --connect or --headless".into());
-    }
-    if allow_grants && connect.is_some() {
-        return Err("--allow-plugin-grants applies to the headless server; in a running app a person approves each plug-in".into());
-    }
-    if allow_grants && !(read_roots.is_empty() && write_roots.is_empty()) {
-        return Err("--allow-plugin-grants can't be used with --automation-read-root or --automation-write-root: a server confined to folders has no plug-in store to record a grant in".into());
-    }
-    if safe_mode && connect.is_some() {
-        return Err("--safe-mode runs a headless session without plug-ins; a running app loads its own: start it with `vectorcraft --safe-mode --control <port>`".into());
-    }
-    let when_closed = match when_closed.as_deref() {
-        None => None,
-        Some(choice) => {
-            let parsed = WhenAppClosed::parse(choice).ok_or_else(|| format!("--when-closed must be launch, headless or error, not `{choice}`"))?;
-            if connect.is_some() || headless || safe_mode || allow_grants || !(read_roots.is_empty() && write_roots.is_empty()) {
-                return Err("--when-closed is for the open window of plain `mcp`; --connect, --headless, --safe-mode, --allow-plugin-grants and the automation roots never use it".into());
+        Mode::Live(when_closed) => match prefs_dir::prefs_dir() {
+            Some(dir) => {
+                errln!(
+                    "vectorcraft-cli: calls that run in the open VectorCraft window use the agent folders set in its Preferences › AI Integrations instead"
+                );
+                Box::new(LiveBackend::new(live_config(dir, when_closed, roots)))
             }
-            Some(parsed)
-        }
-    };
-    let read: Vec<&Path> = read_roots.iter().map(Path::new).collect();
-    let write: Vec<&Path> = write_roots.iter().map(Path::new).collect();
-    let roots = AutomationRoots::new(&read, &write)?;
-    if roots.is_some() && connect.is_some() {
-        return Err("--automation-read-root and --automation-write-root confine the headless server; a running app enforces its own roots: start it with `vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>`"
-            .into());
-    }
-    let backend: Box<dyn Backend> = if let Some(roots) = roots {
-        // Every thread of this process, not only the server's: nothing reaches past the roots.
-        file_access::confine_process(roots.clone());
-        errln!("vectorcraft-cli: files confined: {}", roots.describe());
-        Box::new(accepting_grants(confined(roots), allow_grants))
-    } else if headless || safe_mode || allow_grants {
-        Box::new(accepting_grants(with_stores(Headless::with_document()), allow_grants))
-    } else if let Some(addr) = connect {
-        errln!("{CONNECT_DEPRECATED}");
-        // Explicit address: fail loudly if the app isn't there.
-        let token = vectorcraft_mcp::control_token()?;
-        Box::new(Remote::connect(&addr, &token).map_err(|e| format!("cannot connect to {addr}: {e}"))?)
-    } else {
-        match prefs_dir::prefs_dir() {
-            Some(dir) => Box::new(LiveBackend::new(live_config(dir, when_closed))),
             // No settings folder (no home folder): no window can be found either, so `--when-closed error`
             // refuses rather than answering from a session the agent didn't ask for.
             None if when_closed == Some(WhenAppClosed::Error) => {
                 return Err("VectorCraft's settings folder can't be found (no home folder), so its window can't be either: open VectorCraft, or run `mcp` without `--when-closed error`".into());
             }
-            None => Box::new(with_stores(Headless::with_document())),
-        }
+            None => Box::new(confined(roots)),
+        },
     };
     errln!("vectorcraft-cli: MCP server on stdio ({})", backend.describe());
     // The binary owns the logger, not the library: installing one here keeps an embedder that
@@ -1120,7 +1082,7 @@ mod live_config_tests {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let saved = r#"{"connectAgents": true, "whenAppClosed": "error"}"#;
         std::fs::write(dir.path().join(agent_settings::SETTINGS_FILE), saved).unwrap_or_else(|e| panic!("{e}"));
-        let mut cfg = live_config(dir.path().to_path_buf(), None);
+        let mut cfg = live_config(dir.path().to_path_buf(), None, AutomationRoots::none());
         cfg.allowed = |connect_agents| craft::automation::agents::agents_allowed(false, false, connect_agents);
         let e = LiveBackend::new(cfg).call("document.inspect", json!({})).unwrap_err();
         assert!(e.contains("isn't running"), "{e}");

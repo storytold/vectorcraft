@@ -8,12 +8,17 @@
 (newline-delimited JSON-RPC 2.0; see [Protocol](#protocol) for version negotiation). Agents use it to
 draw, inspect and look at VectorCraft documents.
 
+`vectorcraft-cli mcp` starts only with a folder that agents may open files from (`--automation-read-root`) and one that they may save
+files to (`--automation-write-root`). Both must exist, and they may be the same folder. Without them it ends with an
+error that shows a complete command line for this computer. *Edit › Preferences › AI Integrations* has the command
+ready to copy (see [The open window](#the-open-window)). The commands in this section leave the two flags out.
+
 It has three ways to run:
 
 | Mode | How | What works |
 |---|---|---|
-| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
-| **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
+| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)) | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
+| **Headless** | `vectorcraft-cli mcp --headless`, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 | **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with an [explicit loopback connection](#explicit-loopback-connection-deprecated) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
 Logs go to stderr; stdout carries only protocol messages.
@@ -26,8 +31,7 @@ and Retype, which stay in Window › Type. `ui.menu.list` gives the paths in use
 
 The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
 window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off keeps
-agents out of the window, and plain `mcp` then runs headless, confined only by the automation roots on its command line: without them,
-its file commands open and save wherever the user can, so give the roots when the agent should be confined). **Control Port** is the port the window listens on (0, the default, picks a free one).
+agents out of the window, and plain `mcp` then runs headless in the folders on its command line). **Control Port** is the port the window listens on (0, the default, picks a free one).
 Settings saved before `connectAgents` existed read it as off. The window follows a change at once, without a
 restart, also one saved from another VectorCraft window. Only the person
 changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
@@ -55,15 +59,16 @@ dialog and start again. Text the agent typed counts as the agent's while its fie
 leaves the field: move the focus away first, then enter another path. In Preferences, a folder row is the
 person's once they type another folder in it or choose one with Browse…, also the one the agent gave.
 The [Control protocol](control-protocol.md) lists the other cases in which an answer is confined, and those that only
-dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use.
+dismissing the dialog lifts. The `agent_folders` tool tells the agent which folders it may use. When they are not the
+folders on the command line of `mcp`, its answer has a `note` that says so.
 
 While agents may use VectorCraft but it is closed, Preferences › AI Integrations chooses what plain `mcp`
-does: open VectorCraft and wait for it (the default), run the call in a session without a window confined to
-the agent folders, or answer with an error that asks to open VectorCraft. `--when-closed
+does: open VectorCraft and wait for it (the default), run the call in a session without a window, or answer with an
+error that asks to open VectorCraft. `--when-closed
 launch|headless|error` overrides the choice for one server. A session that went headless stays headless, so
-documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless with
-only the folders given on its command line, as before. If no agent folder is set and the default folder cannot
-be created, a headless agent session has no file access. Its `agent_folders` response lists no folders.
+documents don't move under the agent. While agents may not use VectorCraft, plain `mcp` runs headless.
+A session without a window opens and saves files only in the folders on the command line, also when the window was
+closed, or the person stopped letting agents in, after `mcp` started.
 
 A UI-only tool returns the window-required message when the session is headless. This includes when the
 closed-app policy selects headless mode, such as `--when-closed headless` with a stale connection file
@@ -1258,7 +1263,11 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    through `flatpak run`, and an AppImage through the `.AppImage` file with `--cli`. The command registers the server
    for every folder (`--scope user`). When the window was started with `VECTORCRAFT_CONFIG_DIR`, both pass it on;
    a Nightly build refuses that variable, so its command names none.
-   A Flatpak can't reach the agent folders until you grant them: run the `flatpak override` command in
+   Both also hold the agent folders set in Preferences, as the `--automation-read-root` and `--automation-write-root`
+   that `mcp` needs to start. After you change an agent folder, copy the setup again: the one the client has still
+   names the old folder.
+   In a Flatpak the command lets the tool see those folders (`--filesystem=…`). The window can't reach them until you
+   grant them: run the `flatpak override` command in
    [From an installed release](#from-an-installed-release) for each one, then close VectorCraft and open it again.
    If the AI app is already running the server, start a new session in it too.
    After VectorCraft moves, or an update gives the AppImage file a new name, close VectorCraft and open it from its
@@ -1270,21 +1279,23 @@ command, with the arguments below. Nothing else needs to run first. There are tw
    For a client set up from the JSON configuration, press **Copy JSON Configuration** again and replace the
    `vectorcraft` entry under `mcpServers` in that client's file.
    The page has no command to copy while the saved settings keep agents out, in a window started with `--control`,
-   or while the app runs from a disk image; it says what to do instead.
+   while the app runs from a disk image, or while an agent folder can't be opened; it says what to do instead.
 
-To register plain `mcp` by hand, give it no folders and no `--headless`:
+To register plain `mcp` by hand, give it both folders, as absolute paths of folders that exist, and no `--headless`:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
 ```
 
 ```json
-{"mcpServers": {"vectorcraft": {"command": "/absolute/path/to/vectorcraft-cli", "args": ["mcp"]}}}
+{"mcpServers": {"vectorcraft": {"command": "/absolute/path/to/vectorcraft-cli",
+  "args": ["mcp", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
 ```
 
 Every tool call then goes to the open window, found through `agent-connection.json` in VectorCraft's settings
-folder: no port or token goes into the client's configuration. The agent's files stay in the agent folders,
-`Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them. While VectorCraft is
+folder: no port or token goes into the client's configuration. In the window, the agent's files stay in the agent
+folders of Preferences, `Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them, with a
+`note` when they are not the command's folders. A call that runs without the window uses the command's folders. While VectorCraft is
 closed, plain `mcp` opens it and waits for it; `--when-closed headless` or `--when-closed error` changes that
 for one server. In the release Flatpak the tool asks the host to run the same installed copy of VectorCraft,
 which needs the package's `--talk-name=org.freedesktop.Flatpak` and `--share=network` permissions. If the host
@@ -1299,17 +1310,16 @@ client's own package. See [Agents in the open window](#agents-in-the-open-window
 
 ### Without a window
 
-Give both automation roots, each an absolute path to a folder that exists. The server then runs headless,
-never reaches the window, and refuses every file outside those folders (see [Confining file
-access](#confining-file-access)):
+Add `--headless`. The server then never reaches the window, and refuses every file outside the two folders (see
+[Confining file access](#confining-file-access)):
 
 ```sh
-claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --headless --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
 ```
 
 ```json
 {"mcpServers": {"vectorcraft-headless": {"command": "/absolute/path/to/vectorcraft-cli",
-  "args": ["mcp", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
+  "args": ["mcp", "--headless", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
 ```
 
 ### From a checkout
@@ -1355,27 +1365,30 @@ The release packages ship `vectorcraft-cli` alongside the desktop app, so no bui
 | Linux (Flatpak) | `/app/bin/vectorcraft-cli` inside the sandbox, run with `flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft` |
 | macOS | `VectorCraft.app/Contents/MacOS/vectorcraft-cli`, beside the app, where the ArtCraft Launcher finds it (`/Applications/VectorCraft.app` by default), or the separate `vectorcraft-cli-<version>-macos-<arch>.zip` release asset |
 
+Replace the two folders with your own, which must exist:
+
 ```sh
 # Windows (PowerShell), default install folder
-claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe" mcp
+claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe" mcp --automation-read-root C:\work\project --automation-write-root C:\work\project\out
 # macOS, VectorCraft in /Applications (the default; put your own path to VectorCraft.app otherwise)
-claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp
+claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (deb, rpm)
-claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp
+claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (Flatpak)
-claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft mcp
+claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=vectorcraft-cli ai.storyteller.vectorcraft mcp --automation-read-root /work/project --automation-write-root /work/project/out
 # Linux (Flatpak, Nightly)
-claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft.nightly mcp
+claude mcp add vectorcraft -- flatpak run --filesystem=/work/project --command=vectorcraft-cli ai.storyteller.vectorcraft.nightly mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 For any other install, give the absolute path of its `vectorcraft-cli`.
 
 The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
-Grant each folder you give as an automation root, and the agent folders (also the default one in Documents),
-before agents use them, for example `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
+`--filesystem` in the commands above grants a folder to the tool. Grant the agent folders (also the default one in
+Documents) to the window before agents use them, for example with
+`flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
 (with the Nightly's id for the Nightly).
 
-These register the open window; add the two automation roots for a server without a window. Open VectorCraft
+These register the open window; add `--headless` for a server without a window. Open VectorCraft
 as usual (Dock, Start menu, desktop launcher) with agents allowed as in [The open window](#the-open-window).
 The server finds the window whenever it opens, unless the session already went headless (a call made while
 VectorCraft was closed, with the headless closed-app choice); such a session needs a new MCP session to use
@@ -1388,10 +1401,13 @@ private token file. VectorCraft creates the file if it is missing and rejects an
 other users can access.
 
 ```sh
-vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token" --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-Pass `--control-token-file` to the desktop app. Run `vectorcraft-cli mcp --connect 127.0.0.1:7979`
+Pass `--control-token-file` to the desktop app. Run
+`vectorcraft-cli mcp --connect 127.0.0.1:7979 --automation-read-root /work/project --automation-write-root /work/project/out`.
+The app's folders must be the folders given to `mcp` or lie inside them: `mcp` asks the app for them on each
+connection, and ends or answers with an error when the app was started without folders or uses others. Start `mcp`
 with `VECTORCRAFT_CONTROL_TOKEN_FILE` set to the same absolute path in the MCP server's environment.
 Leave `VECTORCRAFT_CONTROL_TOKEN` unset in both processes when using a file. If the CLI reports
 `no control token`, check that the MCP client passed the environment variable and that the file
@@ -1681,9 +1697,10 @@ the suite) keep the agent to the folders you give it:
   of the write roots written, so one session can read a project folder and a shared assets folder, or write to an
   output folder and a scratch folder, without widening a root to their common parent. A folder given twice
   counts once.
-- Read and write access are separate. Give the same folder to both flags for both; a kind left out grants none
+- Read and write access are separate. Give the same folder to both flags for both. `mcp` does not start without a
+  folder of each kind. In the desktop app, a kind left out grants none
   of its access (with only `--automation-read-root`, nothing can be written to disk, though `export` and
-  the save commands without a path still return the bytes). Without either flag nothing changes.
+  the save commands without a path still return the bytes).
 - A path is made absolute against the server's working directory, then its links are followed: a file
   (or folder) link that leads out of a root is outside it. For a file that doesn't exist yet, its nearest
   existing folder's links are followed and the rest must be plain names, so `..` below a folder that
@@ -1735,10 +1752,10 @@ the suite) keep the agent to the folders you give it:
 - The roots must be existing folders; a missing one stops the server with an error. Each flag takes one
   folder per use (`--flag <dir>` or `--flag=<dir>`) and may be used again for more.
 
-The flags confine the headless server and imply `--headless`; `--connect` with them is an error, since
-the server would otherwise talk to an app that isn't confined. A running app confines itself: start it
-with the same flags, `vectorcraft --control 7979 --automation-read-root <dir> --automation-write-root
-<dir>`, and connect as usual (see [Control protocol](control-protocol.md#confining-file-access)). The
+The flags confine every session that runs without a window. The open window has its own agent folders (see [Agents in
+the open window](#agents-in-the-open-window)). An app reached with `--connect` confines itself: start it
+with folders inside those given to `mcp`, `vectorcraft --control 7979 --automation-read-root <dir> --automation-write-root
+<dir>` (see [Control protocol](control-protocol.md#confining-file-access)). With a window or `--connect`, the
 server then writes nothing itself: `screenshot {path}` asks the app to write the file.
 
 The checks hold for every thread of the server process. A path is checked, then opened: another program
@@ -1808,7 +1825,7 @@ arguments filled in. A missing required argument is `-32602`.
 
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"poster","arguments":{"brief":"a jazz festival"}}}' \
-  | vectorcraft-cli mcp --headless
+  | vectorcraft-cli mcp --headless --automation-read-root . --automation-write-root .
 ```
 
 ### Resource templates
@@ -2454,7 +2471,7 @@ cannot be captured, the press acts at once.
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. `width` and `height` must each be at least 1. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
 | `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects or the objects have no area for text to wrap around. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. A save records no undo step in the saved document, also as a `command.batch` step, in a played action or in a script. Other open documents that place the saved file may refresh and record an Update Links step; a script includes that refresh in its Run Script step. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted `index` uses the current state. The current row uses the confirmed art while a dialog previews, whether the caller gives its index or omits it. An `index` that names no state fails with `no history state N`, one that is not a whole number (null included) with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. `run_command` with `history.addBookmark` and `{index?, name?, note?}` puts a bookmark on a state of the History panel and returns `{id, index, name, note}`; the panel's row for that state then shows the bookmark's name, its note and a picture of the document at that state. `index` is a row as for `edit.newDocumentFromState`, and an omitted `index` uses the current state. `name` defaults to the trimmed name of the row's step cut to 256 characters, `Bookmark` if the step name is blank after trimming, or `Open` for row 0. A supplied name must be 1 to 256 characters after trimming, and `note` is preserved as entered, with a limit of 4,096 characters including whitespace. A state holds one bookmark. A bookmark is not an undo step, does not change the document and is not saved with it: `undo` and `redo` keep it, a change recorded without an undo step keeps the current state's bookmark on it, and a bookmark is removed when its state leaves the history (the History States limit, the memory budget, `edit.clearHistory`, or a new edit that clears the steps to redo). A bookmark on a redo state that entering symbol editing set aside is kept while the step that entered symbol editing is still in the history, unless the memory budget, or the limit of 32 symbol editing entries kept at once, removes that redo state after the entering step is undone, and is listed again when leaving symbol editing without a change brings that redo state back. A bookmark on a redo state that an open undo group sets aside stays in the history while the group is open. It is absent from the list while set aside. Canceling the group restores its redo state and lists it again. Each bookmark counts its name, its note and a picture of at most 128 by 128 pixels against the history's memory budget. `history.editBookmark` with `{id, name?, note?}` renames a bookmark or changes its note (an empty note removes it) and returns `{id, name, note, changed}`; `history.removeBookmark` with `{id}` removes it and returns `{removed}`; `history.bookmarks` returns `{current, bookmarks: [{id, index, name, note}]}`, with `current` the current state's row. During an interaction preview that row refers to the committed state. Bookmark changes are excluded from actions and the journal. `history.addBookmark`, `history.editBookmark`, and `history.removeBookmark` are refused as `command.batch` steps. Before running `history.addBookmark`, keep or cancel any typing, drag, dialog preview, or pending tool edit. Adding or changing a bookmark while a script is running or an undo group is open in any document returns an error and leaves every history unchanged. Adding or editing a bookmark can trim the oldest steps in open documents to meet the shared history memory budget. The add result's `index` is the row after trimming. If trimming would remove the added or edited bookmark's state, the command returns an error and leaves every history unchanged. The History panel's `ui.history.addBookmark` keeps pending tool edits and typing first. If keeping a pending edit fails or trims the requested state, adding the bookmark returns an error. An `index` that names no state, a state that already has a bookmark, an unknown `id`, an empty name, or a name or note that is not a string or is too long are errors that change nothing. To go to a bookmarked state, run `undo` or `redo` until `current` equals its `index`. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. While any dialog previews, `undo`, `redo`, `edit.clearHistory`, `command.batch` and the other commands that keep a drag first cancel the dialog's preview instead of keeping it: only the dialog's OK records its values, so `undo` takes back the step before the dialog and `redo` never brings the preview back. The journal keeps a copy made on the preview so a later Paste replays with the copied art. A save (`document.save`, `file.saveAs`, `file.saveCopy`, `file.saveAsTemplate`) writes the document without the preview as a step of its own in the journal. An engine save during an unmarked dialog preview leaves the preview and edits made inside it on show. For either kind of dialog preview, the journal replays earlier buffered print, export, package, and metadata template writes before the save, including when the preview is later canceled or kept. Replaying those writes restores the clipboard and remembered settings before the next journal entry. Committing an unmarked preview keeps the full export and its destination in a recorded action. An unconfirmed Export for Screens replacement request inside a preview leaves export settings alone and is omitted from replay. Cancel takes the tentative edits back and keeps the saved document and its written dates. A dialog that runs outside commands as steps of their own previews again after an engine save. A save through the File menu or the frontend's `document.save` validates the confirmed document, cancels the preview, then applies any pending SVG Source draft. The journal keeps copies made on the preview. A validation error leaves the preview in place. After a save takes the preview off, the dialog previews again on its next frame. If a background save finishes during a later preview, Cancel keeps the written File Info dates. A preview that leaves the drawing unchanged keeps the document clean when the write finishes. A confirmed edit made during the write stays unsaved. A press on the canvas, or a tool's edit that begins during the preview (a drag or typing with the Type tool), cancels the preview first and acts on the confirmed document. The tool uses the shown selection restricted to the confirmed document and loads its inherited paints. The dialog waits to preview again or accept confirmation until the gesture and any edit it starts finish, including a cut that runs on release. A failed preview is canceled the same way. Typing at the caret such a click placed also waits. After a click that starts no edit, choosing another tool lets a later dialog keep typing in progress before it previews. Canvas Place and other edits that run directly on release get their own undo steps. Outside edits during that drag get their own undo steps as described above. Apart from the commands above that cancel or set aside a dialog's preview, a command run while a dialog's or a panel's preview is open runs inside that preview, except during the Color Picker's preview or an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it, except that a save during a dialog live preview writes the confirmed drawing. Save As, Save a Copy and Save as Template during a panel field gesture write the drawing on show. When a command from outside the dialog then changes the document, the journal records those commands with the preview they read, before that command, as a `command.batch` that a replay runs on the preview and then takes off the document again; the copy or the written file stays. A later OK or Cancel does not record them again, and an action recorded from the journal leaves that batch out. When that command cancels an undo group holding earlier edits to the dialog's document, or a later cancel takes back the undo group the batch joined, the journal leaves the batch out, and a replay skips the copy and file writes from that batch. An undo group canceled in another document leaves the batch in the journal. The journal records a command run inside a panel's preview with that preview: OK records them together in one `command.batch`, and when Cancel or the next preview drops the command, the journal records a `command.batch` with `discard: true`, the command as its step and the preview as `preview`. A print, export, package or metadata template that the journal already wrote before a save is left out of that entry. A replay of that entry runs the step on the preview and then cancels both, so the document is put back and what the step changed outside it, such as the clipboard, stays, as in the live session. Such a batch refuses a `shape.drawTrail` or `plugin.panelEvent` step, and a preview or step that ends the preview it runs in. An action recording leaves that entry out. Canceling an undo group that has an edit drops the entry with the group's other commands, as it drops a Copy run in the group. An `edit.undoGroup.*` command run inside a panel's preview is journaled where it runs, not with the preview. A preview, or a step of a `command.batch` preview, cannot begin or end an undo group. A `discard: true` batch checks its `preview` (only `command` and `params`, and the keys its command takes) before it ends a preview that is open. The keys of a few commands, such as `flattener.preview`, are not checked, so an unknown key in their params is not refused. The batch also refuses, before it ends the open preview, a command id that no command has, in `preview`, in the steps of a `command.batch` preview or in `commands`, unless a `plugin.*` command runs before it, and a `fileAccess`, `requireSavePath` or `standalonePaints` that is not true or false, on the batch or on a step in `commands` (a `fileAccess` of `null` reads as left out). A batch refused by these checks, for a step it does not accept or for `artboard`, leaves the open preview as it was. A failure when the preview or a step runs comes after the batch has ended the open preview: a preview or a step that fails, ends the preview it runs in (such as `edit.clearHistory`) or switches documents, and an unknown command id after a `plugin.*` command. The batch has then already kept that preview as a step, or canceled it when it was a dialog's live preview or could not be applied again, and the failure does not reopen it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. A `pointer_gesture` held between its `down` and its `up` whose tool edits only on the release (the Blob Brush, the Eraser, the Knife, the Shape Builder) is dropped by a successful `undo` or `redo`, also one inside `command.batch`: its release edits nothing, so the steps to redo stay. This also applies to a Type frame dragged on blank canvas while typing in another text object. Selection-only drags, including Selection, Direct Selection, and Group Selection marquees, and drags that only update a readout or crop box can finish after the history step. A drag that previews its edit is kept as its own step and undone first, as before. Each result also has `name`, the step's English name as History shows it. |
-| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
+| `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a session without a window, the folders on the command line of `mcp` (`read_folders` / `write_folders` list them all when a kind has several). When the open window's folders are not those on the command line, the answer also has a `note` that says so. An app reached with the deprecated `--connect` answers with the folders it was started with. |
 
 For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
 
@@ -5102,7 +5119,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"draw_shape","arguments":{"shape":"ellipse","x":10,"y":10,"width":100,"height":80,"fill":"#ff0000"}}}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect_document","arguments":{}}}' \
-  | target/release/vectorcraft-cli mcp --headless
+  | target/release/vectorcraft-cli mcp --headless --automation-read-root . --automation-write-root .
 ```
 
 ## Headless batch CLI
@@ -5152,7 +5169,7 @@ before anything runs, with the step's number and its entry (`entry 3`) or line (
 
 ### What a headless session remembers
 
-`vectorcraft-cli run` and the headless `mcp` server keep these between runs, in folders and files next to the
+`vectorcraft-cli run` keeps these between runs, in folders and files next to the
 preferences (the folder the desktop app uses, so both see the same ones; `VECTORCRAFT_CONFIG_DIR` moves it):
 
 - **Saved PDF presets** (`pdf.preset.save`, `.delete`, `.import`): one `.vcpdfpresets` file per preset in
@@ -5375,8 +5392,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   keep RGB colors in RGB, and a linked placed document or page keeps its file's colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
-`VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
-`--automation-write-root` keeps nothing either (the folders are outside its roots). A file that is damaged, too large
+`VECTORCRAFT_NO_PREFS` is set, and the `mcp` server keeps nothing without a window either (the folders are outside its
+roots). A file that is damaged, too large
 (a profile over 32 MB, a presets file over 1 MB) or not a valid preset or profile is skipped and logged. When the
 desktop app starts, the presets it kept in its preferences file before this folder existed are moved into it; after
 that the folder is the one place they live, so a preset deleted by `vectorcraft-cli` is gone in the app too.
@@ -31242,9 +31259,9 @@ in the focused window for half a second, counted again for every new question an
 back. A question that a request asked, directly or through a file dialog it opened, can't be approved by the person
 either: the reply adds `approval: "personMustStartInstall"`, OK stays disabled, and the person installs the plug-in
 with Object › Plug-ins › Install Plug-in… themselves. A request's `replace: true` doesn't skip the question about
-taking another module's place. A `vectorcraft-cli mcp` started with `--allow-plugin-grants`
-accepts `grant` and `allowHeavy` from any request, in that session only (headless; it can't be combined with
-`--connect`, `--automation-read-root` or `--automation-write-root`). A server confined to folders has no plug-in
+taking another module's place. A `vectorcraft-cli run` started with `--allow-plugin-grants`
+accepts `grant` and `allowHeavy` from any request, in that run only. `mcp` doesn't take the flag: without a window,
+its server has no plug-in
 store, so it reads no `grants.json`, and a module that lists permissions or asks for a heavy budget does not install
 there. Without `--allow-plugin-grants` and without a recorded grant for the module, `plugin.install` returns an error
 naming the permissions needed. With `VECTORCRAFT_NO_PREFS` set there is no store, and a `grant` accepted under the

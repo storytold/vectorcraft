@@ -220,18 +220,18 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
-that page copies this command with your install's path in it:
+(*Let AI agents use this window* and Allow Agent Control on) and register `mcp` with a folder to open files from
+and one to save them to, both existing absolute paths. `mcp` does not start without them. **Copy Setup Command** on
+that page copies this command with your install's path and your agent folders in it:
 
 ```sh
-claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-To run without a window and keep the agent to one project's files, give both folders, as existing absolute
-paths:
+To run without a window, add `--headless`:
 
 ```sh
-claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 The details are in [`docs/mcp.md`](docs/mcp.md) and [`docs/control-protocol.md`](docs/control-protocol.md).

@@ -1,7 +1,7 @@
 //! End-to-end MCP over stdio against the built `vectorcraft-cli mcp --headless` binary.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 use serde_json::{Value, json};
 use vectorcraft_testkit::raster::Image;
@@ -15,8 +15,7 @@ struct Mcp {
 
 impl Mcp {
     fn spawn() -> Self {
-        let mut child = Command::new(crate::bin())
-            .args(["mcp", "--headless"])
+        let mut child = crate::headless_mcp(&vectorcraft_testkit::temp_dir("cli-mcp-e2e"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

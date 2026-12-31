@@ -945,12 +945,12 @@ capability model proposed for PhotoCraft plug-ins
   needs no approval still installs at once from any request. This is VectorCraft's own rule.
 - `plugin.install` refuses the module, naming the permissions it needs, unless this module already has a recorded grant
   (`plugin.inspect`'s `needsApproval` tells it beforehand). A request's `grant` is refused too: `plugin.install` takes
-  it only with the approval the dialog gives. A `vectorcraft-cli mcp` or `run` started with `--allow-plugin-grants`
+  it only with the approval the dialog gives. A `vectorcraft-cli run` started with `--allow-plugin-grants`
   takes `grant` and `allowHeavy` from any request; only the person starting the process can set that flag, and it
-  doesn't apply to a running app. `mcp` refuses the flag together with `--automation-read-root` or
-  `--automation-write-root`: a server confined to folders has no plug-in store, so it reads no `grants.json`, and a
-  module that lists permissions or asks for a heavy budget does not install there. Without the flag, MCP in headless
-  mode and the CLI install a module that lists permissions only when its hash is recorded in the shared `grants.json`.
+  doesn't apply to a running app. `mcp` doesn't take the flag: without a window, its server is confined to folders and
+  has no plug-in store, so it reads no `grants.json`, and a
+  module that lists permissions or asks for a heavy budget does not install there. Without the flag, `run`
+  installs a module that lists permissions only when its hash is recorded in the shared `grants.json`.
   A person's approval in the desktop app records it, and so does a `grant` accepted under `--allow-plugin-grants`. A
   recorded grant counts as approved in later sessions without the flag and in the desktop app. With
   `VECTORCRAFT_NO_PREFS` set there is no store, and a `grant` accepted under the flag lasts for that session only.

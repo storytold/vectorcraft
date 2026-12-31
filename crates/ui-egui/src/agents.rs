@@ -66,6 +66,8 @@ pub struct Agents {
     default_folder: Option<PathBuf>,
     /// How a client starts this install's `vectorcraft-cli mcp`, looked up when Preferences first shows it.
     setup: Option<Result<AgentSetup, SetupProblem>>,
+    /// The folders the setup names, to read and to write, with the settings they were opened for.
+    setup_folders: Option<(AgentSettings, PathBuf, PathBuf)>,
 }
 
 impl Agents {
@@ -83,12 +85,13 @@ impl Agents {
             reload: None,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             setup: None,
+            setup_folders: None,
         }
     }
 
     /// How an MCP client starts this install's `vectorcraft-cli mcp`, or why there is no command for it. None is given
-    /// while the saved settings keep agents out: plain `mcp` then runs without a window, not confined to the agent
-    /// folders. The install is looked up once, since it stays where it is while the app runs.
+    /// while the saved settings keep agents out: plain `mcp` then runs without a window. The setup names the agent
+    /// folders of the saved settings. The install is looked up once, since it stays where it is while the app runs.
     pub fn setup(&mut self) -> Result<AgentSetup, SetupProblem> {
         if self.status().launch_flags {
             return Err(SetupProblem::StartedWithControl);
@@ -99,7 +102,33 @@ impl Agents {
             (true, true, false) => return Err(SetupProblem::ControlOff),
             (false, ..) => return Err(SetupProblem::AgentsOff),
         }
-        self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()
+        let setup = self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()?;
+        if setup.in_flatpak() {
+            // The window may not see a folder that `flatpak run --filesystem` shows to the tool, or makes for it.
+            let folders = self.settings.folders_with(self.default_folder.as_deref());
+            let (Some(read), Some(write)) = (&folders.read, &folders.write) else { return Err(SetupProblem::NoFolders) };
+            return setup.with_folders(read, write);
+        }
+        let (read, write) = self.setup_folders()?;
+        setup.with_folders(read, write)
+    }
+
+    /// [`Self::setup`] for a copy: opens the agent folders again, since one may have been moved or deleted since the page
+    /// first showed them.
+    pub(crate) fn checked_setup(&mut self) -> Result<AgentSetup, SetupProblem> {
+        self.setup_folders = None;
+        self.setup()
+    }
+
+    /// The folder agents may open files from and the one they may save to, by the saved settings. They are opened again
+    /// when the settings change, and on each call while one is missing.
+    fn setup_folders(&mut self) -> Result<(&std::path::Path, &std::path::Path), SetupProblem> {
+        if self.setup_folders.as_ref().is_none_or(|(settings, ..)| *settings != self.settings) {
+            let roots = roots_for(&self.settings, self.default_folder.as_deref()).map_err(|_| SetupProblem::NoFolders)?;
+            let folder = |access| roots.folders(access).next().map(std::path::Path::to_path_buf).ok_or(SetupProblem::NoFolders);
+            self.setup_folders = Some((self.settings.clone(), folder(Access::Read)?, folder(Access::Write)?));
+        }
+        self.setup_folders.as_ref().map(|(_, read, write)| (read.as_path(), write.as_path())).ok_or(SetupProblem::NoFolders)
     }
 
     /// `setup` replaces the one of the running program (tests).
