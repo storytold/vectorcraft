@@ -2436,16 +2436,31 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     assert!(on(&a), "the person's click");
 }
 
+/// The agent folder of the apps [`with_agent_setup`] makes.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_folder() -> std::path::PathBuf {
+    vectorcraft_testkit::temp_dir("prefs-agent-setup")
+}
+
 /// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
-/// space in its name, or where `setup` found no command.
+/// space in its name, or where `setup` found no command. The default agent folder is [`agent_folder`].
 #[cfg(not(target_arch = "wasm32"))]
 fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
-    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    with_agent_setup_settings(services, problem, craft::automation::agents::AgentSettings::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup_settings(
+    services: Services,
+    problem: Option<crate::agents::SetupProblem>,
+    settings: craft::automation::agents::AgentSettings,
+) -> VectorcraftApp {
+    use craft::automation::agents::AgentSwitch;
     let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
     let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
     let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
-    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
-        .with_default_folder(None)
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings, save)
+        .with_default_folder(Some(agent_folder()))
         .with_connect_agents(true)
         .with_setup(setup);
     let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
@@ -2479,11 +2494,35 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
     click_at(&mut a, copy_json);
     let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
-    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    let args: Vec<&str> = json["mcpServers"]["vectorcraft"]["args"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let ["mcp", "--automation-read-root", read, "--automation-write-root", write] = args[..] else { panic!("{args:?}") };
+    for folder in [read, write] {
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), std::fs::canonicalize(agent_folder()).unwrap());
+    }
     assert!(says(&mut a, "JSON configuration copied."));
 
     let w = a.prefs.as_ref().unwrap();
     assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_leave_the_clipboard_when_a_folder_disappears() {
+    use egui::accesskit::Role;
+    for button in ["Copy Setup Command", "Copy JSON Configuration"] {
+        let read = tempfile::tempdir().unwrap();
+        let write = tempfile::tempdir().unwrap();
+        let mut settings = craft::automation::agents::AgentSettings::default();
+        settings.read_root = read.path().to_str().unwrap().to_owned();
+        settings.write_root = write.path().to_str().unwrap().to_owned();
+        let mut a = with_agent_setup_settings(crate::tests_sysclip::fake_clipboard_services(), None, settings);
+        assert!(a.copy_text_now("Older words").unwrap());
+        let (_, copy) = the_control(&mut a, button, Role::Button);
+        write.close().unwrap();
+        click_at(&mut a, copy);
+        assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"), "{button}");
+        assert!(says(&mut a, crate::agents::SetupProblem::NoFolders.text()), "{button}");
+    }
 }
 
 /// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.

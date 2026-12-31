@@ -856,7 +856,7 @@ id = "Scissors"
 group = "Drawing and editing tools"
 shown_when = ["The Scissors tool over a path segment, Alt up: a click splits the path there."]
 hotspot = "The upper left corner of the mark at the blades' points, exact enough to cut where aimed."
-look = "Scissors with a small corner mark between the blades' points."
+look = "Open scissors with oval handles, and a small corner mark ahead of the blades' points."
 
 [[cursor]]
 id = "ScissorsNotAllowed"

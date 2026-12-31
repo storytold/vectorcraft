@@ -248,11 +248,16 @@ pub(crate) struct Shaping {
 }
 
 impl Shaping {
-    /// For face `index` of `bytes` at the settings `variations`; `None` when it can't be read.
+    /// For face `index` of `bytes` at the settings `variations`; `None` when it can't be read, or
+    /// its mark glyph sets are past the limit ([`super::mark_sets`]).
     pub(super) fn of(bytes: &FontBytes, index: u32, variations: &[Variation]) -> Option<Self> {
         let data = bytes.as_slice();
         let sorted_kern = super::kern_order::for_shaping(bytes, &skrifa::FontRef::from_index(data, index).ok()?);
-        let hb = harfrust::FontRef::from_index(sorted_kern.as_ref().map_or(data, |copy| copy.data()), index).ok()?;
+        let shaped = sorted_kern.as_ref().map_or(data, |copy| copy.data());
+        if !super::mark_sets::mark_sets_within_limit(&skrifa::FontRef::from_index(shaped, index).ok()?) {
+            return None;
+        }
+        let hb = harfrust::FontRef::from_index(shaped, index).ok()?;
         let settings = variations.iter().map(|(t, v)| (harfrust::Tag::new(t), *v));
         let instance = (!variations.is_empty()).then(|| harfrust::ShaperInstance::from_variations(&hb, settings));
         Some(Self { shaper: harfrust::ShaperData::new(&hb), instance, sorted_kern })

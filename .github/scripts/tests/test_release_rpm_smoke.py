@@ -29,11 +29,14 @@ class SmokeLifecycleTests(unittest.TestCase):
         self.stream.readline.side_effect = [
             b'{"id":0,"ok":true}\n', self.inspection(1, ["original-smoke.svg"]),
         ]
-        self.runtime = None
+        self.runtime = self.settings = None
 
         def launch(*args, **kwargs):
             self.runtime = Path(kwargs["env"]["XDG_RUNTIME_DIR"])
             self.assertTrue(self.runtime.is_dir())
+            self.settings = Path(kwargs["env"]["VECTORCRAFT_CONFIG_DIR"])
+            self.assertEqual(list(self.settings.iterdir()), [])
+            (self.settings / "config.toml").write_text("")
             return self.app
 
         self.launch = self.start_patch(smoke.subprocess, "Popen", side_effect=launch)
@@ -55,6 +58,14 @@ class SmokeLifecycleTests(unittest.TestCase):
     def assert_cleaned_up(self):
         self.app.terminate.assert_called_once()
         self.assertFalse(self.runtime.exists())
+        self.assertFalse(self.settings.exists())
+
+    def test_the_app_starts_with_an_empty_settings_folder_of_its_own(self):
+        with patch.dict(smoke.os.environ, {"VECTORCRAFT_NO_PREFS": "1", "VECTORCRAFT_CONFIG_DIR": "/home/user/settings"}):
+            smoke.run_smoke(self.results)
+        self.assertNotIn("VECTORCRAFT_NO_PREFS", self.launch.call_args.kwargs["env"])
+        self.assertNotIn(self.settings, (self.runtime, Path("/home/user/settings")))
+        self.assert_cleaned_up()
 
     def test_success_records_inspection_and_removes_private_runtime(self):
         smoke.run_smoke(self.results)

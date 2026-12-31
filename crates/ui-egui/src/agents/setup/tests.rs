@@ -61,6 +61,91 @@ fn a_flatpak_and_an_appimage_run_the_tool_through_the_package() {
     assert_eq!(server(&found), json!({"command": "/home/ann/VectorCraft.AppImage", "args": ["--cli", "mcp"]}));
 }
 
+/// Each kind of install gets the two folders `mcp` needs, after the tool's own arguments, and a Flatpak also the options
+/// that let it see them.
+#[test]
+fn the_setup_names_the_agent_folders() {
+    let words = |setup: AgentSetup, read: &str, write: &str| server(&setup.with_folders(Path::new(read), Path::new(write)).unwrap())["args"].take();
+    let roots = ["--automation-read-root", "/work/my files", "--automation-write-root", "/work/out"];
+    assert_eq!(words(running("/usr/bin/vectorcraft-cli"), roots[1], roots[3]), json!([&["mcp"][..], &roots].concat()));
+    let folder = r"\\?\C:\Documents\project.";
+    assert_eq!(
+        words(running("/usr/bin/vectorcraft-cli"), folder, roots[3]),
+        json!(["mcp", "--automation-read-root", folder, "--automation-write-root", roots[3]])
+    );
+
+    let image = [("APPIMAGE", "/home/ann/VectorCraft.AppImage"), ("APPDIR", "/tmp/.mount_Vector")];
+    let found = setup("/tmp/.mount_Vector/usr/bin/vectorcraft", &image).unwrap();
+    assert_eq!(words(found, roots[1], roots[3]), json!([&["--cli", "mcp"][..], &roots].concat()));
+
+    let flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
+    let tool = ["--command=vectorcraft-cli", "ai.storyteller.vectorcraft", "mcp"];
+    let seen = ["run", "--filesystem=/work/my files:create", "--filesystem=/work/out:create"];
+    assert_eq!(words(flatpak(), roots[1], roots[3]), json!([&seen[..], &tool, &roots].concat()));
+    // One folder for both is named once, and one chosen in a file dialog is there in every run.
+    let same = |folder: &'static str| ["--automation-read-root", folder, "--automation-write-root", folder];
+    assert_eq!(
+        words(flatpak(), "/work/a:b", "/work/a:b"),
+        json!([&["run", r"--filesystem=/work/a\:b:create"][..], &tool, &same("/work/a:b")].concat())
+    );
+    let chosen = "/run/user/1000/doc/1a2b/out";
+    assert_eq!(words(flatpak(), chosen, chosen), json!([&["run"][..], &tool, &same(chosen)].concat()));
+}
+
+/// The setup follows the saved agent folders, and there is none while one can't be opened.
+#[test]
+fn the_setup_follows_the_saved_folders() {
+    use crate::agents::Agents;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let dir = tempfile::tempdir().unwrap();
+    let base = vectorcraft_engine::cmd::findfiles::real_path(dir.path()).unwrap();
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder.to_str().unwrap().to_owned()
+    };
+    let (read, write, other) = (folder("in"), folder("out"), folder("other"));
+    let mut settings = AgentSettings::default();
+    (settings.read_root, settings.write_root) = (read.clone(), write.clone());
+    let mut agents = Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings.clone(), Box::new(|_, _| Ok(())))
+        .with_default_folder(None)
+        .with_connect_agents(true)
+        .with_setup(Ok(running("/usr/bin/vectorcraft-cli")));
+    let named = |read: &str, write: &str| running("/usr/bin/vectorcraft-cli").with_folders(Path::new(read), Path::new(write));
+    assert_eq!(agents.setup(), named(&read, &write));
+    settings.write_root = other.clone();
+    agents.set(settings.clone(), true).unwrap();
+    assert_eq!(agents.setup(), named(&read, &other));
+    // A copy looks at the folders again.
+    std::fs::remove_dir(base.join("other")).unwrap();
+    assert_eq!(agents.checked_setup(), Err(SetupProblem::NoFolders));
+    std::fs::create_dir(base.join("other")).unwrap();
+    assert_eq!(agents.checked_setup(), named(&read, &other));
+    settings.read_root = base.join("missing").to_str().unwrap().to_owned();
+    agents.set(settings.clone(), true).unwrap();
+    assert_eq!(agents.setup(), Err(SetupProblem::NoFolders));
+    // In a Flatpak the command shows the tool a folder that the window can't see.
+    let in_flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
+    let mut agents = agents.with_setup(Ok(in_flatpak()));
+    assert_eq!(agents.setup(), in_flatpak().with_folders(Path::new(&settings.read_root), Path::new(&settings.write_root)));
+}
+
+#[test]
+fn the_flatpak_setup_leaves_default_folder_creation_to_the_tool() {
+    use crate::agents::Agents;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let dir = tempfile::tempdir().unwrap();
+    let default = dir.path().join("agent-files");
+    let flatpak = || setup("/app/bin/vectorcraft", &[("FLATPAK_ID", "ai.storyteller.vectorcraft")]).unwrap();
+    let mut agents =
+        Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), Box::new(|_, _| Ok(())))
+            .with_default_folder(Some(default.clone()))
+            .with_connect_agents(true)
+            .with_setup(Ok(flatpak()));
+    assert_eq!(agents.setup(), flatpak().with_folders(&default, &default));
+    assert!(!default.exists());
+}
+
 /// A program inherits the variables of the Flatpak or AppImage that started it, such as a terminal's.
 #[test]
 fn another_packages_variables_do_not_change_the_tool() {
@@ -118,7 +203,7 @@ fn an_app_on_its_disk_image_has_no_command() {
 fn links_lead_to_the_install() {
     let dir = tempfile::tempdir().unwrap();
     // The temporary folder can itself be behind a link (macOS).
-    let base = dir.path().canonicalize().unwrap();
+    let base = vectorcraft_engine::cmd::findfiles::real_path(dir.path()).unwrap();
     let install = base.join("install");
     std::fs::create_dir(&install).unwrap();
     let (exe, cli) = (install.join("vectorcraft"), install.join("vectorcraft-cli"));
@@ -140,21 +225,23 @@ fn links_lead_to_the_install() {
     assert_eq!(server(&found)["command"], "/home/ann/VectorCraft.AppImage");
 }
 
-/// A client registered while agents can't reach the window would work outside the agent folders, so there is a command
-/// only while they can.
+/// A client registered while agents can't reach the window would work without one, so there is a command only while they
+/// can.
 #[test]
 fn the_command_is_given_only_while_agents_reach_the_window() {
     use crate::agents::Agents;
     use craft::automation::agents::{AgentSettings, AgentSwitch};
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().canonicalize().unwrap();
     let agents = |switch: AgentSwitch, consent: bool, control: bool| {
         let mut settings = AgentSettings::default();
         settings.allow_agent_control = control;
         Agents::new(None, "VectorCraft test".into(), switch, settings, Box::new(|_, _| Ok(())))
-            .with_default_folder(None)
+            .with_default_folder(Some(folder.clone()))
             .with_connect_agents(consent)
             .with_setup(Ok(running("/usr/bin/vectorcraft-cli")))
     };
-    let given = Ok(running("/usr/bin/vectorcraft-cli"));
+    let given = running("/usr/bin/vectorcraft-cli").with_folders(&folder, &folder);
     let own = || AgentSwitch::fixed(false, false);
     assert_eq!(agents(own(), true, true).setup(), given);
     assert_eq!(agents(own(), false, true).setup(), Err(SetupProblem::AgentsOff));

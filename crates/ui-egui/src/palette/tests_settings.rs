@@ -466,10 +466,10 @@ fn the_agent_settings_listed_are_the_ones_the_page_shows() {
         let command = entry(&built.entries, "preferences:AI Integrations").command();
         assert_eq!(entry(&built.entries, "preferences:AI Integrations#Control Port").command(), command);
         let page = |setting: &str| built.by_id.contains_key(&format!("preferences:AI Integrations#{setting}"));
-        ["Control Port", "Allow Agent Control", "Folder agents can save to"].map(page)
+        ["Control Port", "Allow Agent Control", "Folder agents can save to", "Let agents use files outside their folders"].map(page)
     };
-    assert_eq!(of(false), [true, true, false]);
-    assert_eq!(of(true), [true, false, true]);
+    assert_eq!(of(false), [true, true, false, true]);
+    assert_eq!(of(true), [true, false, true, true]);
 }
 
 /// The kept entries follow the preference both ways, without a change to anything else they are built from.
