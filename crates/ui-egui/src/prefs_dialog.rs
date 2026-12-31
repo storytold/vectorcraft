@@ -581,8 +581,12 @@ pub(crate) fn open_command(app: &mut VectorcraftApp, category: Option<&str>, set
             let page = categories(app).find(|page| page.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?;
             match app.prefs.as_deref_mut() {
                 Some(w) => {
-                    w.state.search.clear();
-                    w.state.pick_page(page);
+                    // A page command cancels any queued row navigation.
+                    let mut state = PreferencesState::default();
+                    state.scrolled_to = std::mem::take(&mut w.state.scrolled_to);
+                    state.error = w.state.error.take();
+                    state.pick_page(page);
+                    w.state = state;
                 }
                 None => open(app, Some(page)),
             }

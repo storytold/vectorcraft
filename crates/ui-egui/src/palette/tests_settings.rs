@@ -391,6 +391,19 @@ fn a_button_that_shares_its_row_opens_the_page() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_language_packs_setting_uses_its_page_command() {
+    if !crate::testing::in_own_process("palette::settings::tests::a_language_packs_setting_uses_its_page_command") {
+        return;
+    }
+    vectorcraft_engine::packs::use_font_store();
+    let built = built_for(&listing());
+    let page = entry(&built.entries, "preferences:Language Packs");
+    let setting = entry(&built.entries, "preferences:Language Packs#Refresh List");
+    assert_eq!(setting.command(), page.command());
+}
+
 /// A setting that opens its Preferences page is recorded as a pick of the page.
 #[test]
 fn a_preferences_setting_is_a_recent_pick_of_its_page() {
@@ -450,6 +463,8 @@ fn the_agent_settings_listed_are_the_ones_the_page_shows() {
         let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), switch, AgentSettings::default(), Box::new(|_, _| Ok(())));
         let app = listing().with_agents(agents);
         let built = built_for(&app);
+        let command = entry(&built.entries, "preferences:AI Integrations").command();
+        assert_eq!(entry(&built.entries, "preferences:AI Integrations#Control Port").command(), command);
         let page = |setting: &str| built.by_id.contains_key(&format!("preferences:AI Integrations#{setting}"));
         ["Control Port", "Allow Agent Control", "Folder agents can save to"].map(page)
     };

@@ -375,6 +375,23 @@ fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
     assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
 }
 
+#[test]
+fn a_category_command_cancels_queued_focus_on_a_setting() {
+    use craft::ui::contract::Role;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+    panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
+}
+
 /// A dimmed setting scrolls into view and takes no focus.
 #[test]
 fn the_command_shows_a_dimmed_setting_without_the_focus() {
@@ -398,9 +415,11 @@ fn the_command_refuses_a_setting_it_cannot_show() {
     for params in [
         json!({"setting": "nothing"}),
         json!({"setting": "hostSaveInPlace"}),
+        json!({"setting": 7}),
         json!({"setting": "keyboardIncrement", "category": "General"}),
         json!({"settting": "keyboardIncrement"}),
         json!({"category": "nothing"}),
+        json!({"category": false}),
         json!(["keyboardIncrement"]),
     ] {
         assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");

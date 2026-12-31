@@ -232,7 +232,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "edit.preferences",
         "Preferences…",
         "Cmd+K",
-        "{category?, setting?} open Preferences, on the page `category` or at the row with the key `setting` (a preference's key), whose control takes the focus unless it is dimmed (engine: prefs.get / prefs.set / prefs.list)",
+        "{category?, setting?} open Preferences on the page `category` or at the row with the key `setting` in the window. The row's control takes focus if it can (engine: prefs.get / prefs.set / prefs.list)",
     ),
     (
         "prefs.agents",
