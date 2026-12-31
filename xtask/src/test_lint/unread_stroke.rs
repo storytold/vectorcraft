@@ -11,13 +11,15 @@
 //! same function. One that does not look at the stroke gives them the art of the brush once more, and a test
 //! passes with a stroke that has no brush at all.
 //!
-//! The rule reports a closure with the parameters of `BrushPieces` written with their types when the name of the
+//! The rule reports, in test code, a closure with the parameters of `BrushPieces` written with their types when the name of the
 //! stroke starts with `_`, the body does not read it and the body ends with `Some(…)`. The compiler warns about
 //! an unread name without the `_`. The rule does not report a closure that ends in any other way, such as with
 //! `None`, which stands for art without brushes, or with an `if`. It does not read a closure without the types
 //! or a function.
 
-use super::{File, Hit, Rule, closure_body_end, closure_body_start, closure_params_end, contains, matching, norm, skip_ws, split_args, words};
+use super::{
+    File, Hit, Rule, closure_body_end, closure_body_start, closure_params_end, contains, in_regions, matching, norm, skip_ws, split_args, words,
+};
 
 /// The types that `BrushPieces` gets, without their `&`.
 const TYPES: [&str; 3] = ["PathData", "StrokeLayer", "mutusize"];
@@ -29,17 +31,20 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     }
     let mut hits = vec![];
     for at in words(m, b"StrokeLayer", 0, m.len()) {
+        if !in_regions(&file.regions, at) {
+            continue;
+        }
         // The `|` in front of the parameters, which have none in them.
         let Some(open) = m[..at].iter().rposition(|&c| c == b'|') else { continue };
         let Some(end) = closure_params_end(m, open, m.len()).filter(|&end| end > at) else { continue };
-        let params: Vec<(usize, String)> = split_args(m, open + 1, end).into_iter().map(|(from, to)| (from, norm(&m[from..to]))).collect();
-        let types = params.iter().filter(|(_, param)| !param.is_empty()).map(|(_, param)| param.rsplit([':', '&']).next().unwrap_or_default());
-        if !types.eq(TYPES) || !params[1].1.starts_with('_') {
+        let params: Vec<String> = split_args(m, open + 1, end).into_iter().map(|(from, to)| norm(&m[from..to])).collect();
+        let types = params.iter().filter(|param| !param.is_empty()).map(|param| param.rsplit([':', '&']).next().unwrap_or_default());
+        if !types.eq(TYPES) || !params[1].starts_with('_') {
             continue;
         }
         let Some(last) = closure_body_end(m, open, m.len()) else { continue };
         let start = closure_body_start(m, end, m.len());
-        let name = params[1].1.split(':').next().unwrap_or_default();
+        let name = params[1].split(':').next().unwrap_or_default();
         let is_read = name != "_" && !words(m, name.as_bytes(), start, last + 1).is_empty();
         if is_read || !ends_with_some(m, start, last) {
             continue;
@@ -116,6 +121,10 @@ mod tests {
             .replace("    let art", "    // |p: &PathData, _: &StrokeLayer, _: &mut usize| Some(vec![])\n    let art")
             .replace(HEAD, "|path: &PathData, s: &StrokeLayer, _: &mut usize| {");
         assert_eq!(hits(&text), []);
+        // Code that ships.
+        let ships = PLAIN.replace("#[test]\n", "");
+        let found = lint_file("crates/effects/src/marks.rs", &ships, &Ctx::default());
+        assert_eq!(found.iter().filter(|h| h.rule.id() == "unread-stroke").count(), 0);
     }
 
     #[test]

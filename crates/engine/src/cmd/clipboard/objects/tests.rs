@@ -5509,6 +5509,29 @@ fn a_dropped_fallback_on_a_perspective_plane_leaves_no_swatch_in_the_copy() {
     }
 }
 
+#[test]
+fn a_bigtiff_labeled_png_or_jpeg_copies_as_png() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+
+    let mut file = std::io::Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut file).unwrap().new_image::<RGB8>(1, 1).unwrap().write_data(&[20, 40, 60]).unwrap();
+    let bytes = file.into_inner();
+    for mime in ["image/png", "image/jpeg"] {
+        let blob = ImageBlob::new(mime, bytes.clone());
+        let image =
+            ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+        let clip = Clipboard {
+            nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))],
+            images: [("pic".into(), blob)].into(),
+            ..Clipboard::default()
+        };
+        let payload = to_objects(&clip);
+        let (_, asset) = payload.assets.iter().next().expect("the copied image");
+        assert_eq!(asset.mime, "image/png");
+        assert_eq!(image::guess_format(&asset.bytes).unwrap(), image::ImageFormat::Png);
+    }
+}
+
 /// A CMYK TIFF is copied as a PNG with the colors the canvas shows: those a fill of its inks has,
 /// or in an RGB document those of the profile it embeds when the image shows through that one. The
 /// metafile beside it follows the same rule.

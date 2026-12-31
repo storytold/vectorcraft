@@ -753,7 +753,7 @@ The rule does not report an assertion about the name of the entry, a list that t
 
 ### Brushes a test stands in for
 
-`BrushPieces` in `crates/effects/src/addons/halftone/outline.rs` gives the art that a brush paints along a path, and `None` for a stroke without a brush. The strokes in that art are drawn as well, so they come back to the same function. The lint also fails on a hit of `unread-stroke`, which reports a closure such as `|path: &PathData, _: &StrokeLayer, _: &mut usize| Some(vec![…])`. It makes art for every stroke, also for those in the art, and the test passes with a stroke that has no brush. Start the closure with `stroke.brush.as_ref()?;`, and give the stroke of the test a brush.
+`BrushPieces` in `crates/effects/src/addons/halftone/outline.rs` gives the art that a brush paints along a path, and `None` for a stroke without a brush. The strokes in that art are drawn as well, so they come back to the same function. The lint also fails on a hit of `unread-stroke`, which reports a closure in test code such as `|path: &PathData, _: &StrokeLayer, _: &mut usize| Some(vec![…])`. It makes art for every stroke, also for those in the art, and the test passes with a stroke that has no brush. Start the closure with `stroke.brush.as_ref()?;`, and give the stroke of the test a brush.
 
 The rule does not report a closure that reads the stroke or one whose body does not end with `Some(…)`. It does not read a closure without the types of its parameters, or a function. To exempt a closure, write `// test-lint: allow unread-stroke <reason>` on the line above it.
 

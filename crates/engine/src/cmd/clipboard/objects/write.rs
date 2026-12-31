@@ -597,7 +597,10 @@ impl<'a> Writer<'a> {
             (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
             (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
             _ => None,
-        };
+        }
+        .filter(|(mime, bytes)| {
+            matches!((*mime, image::guess_format(bytes)), ("image/png", Ok(image::ImageFormat::Png)) | ("image/jpeg", Ok(image::ImageFormat::Jpeg)))
+        });
         let dimensions = |bytes: &[u8]| vectorcraft_doc::cmyk::image_reader(bytes)?.into_dimensions().ok();
         let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
             let size = dimensions(bytes)?;

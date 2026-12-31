@@ -13,26 +13,69 @@
 //! - `image::load_from_memory_with_format(…)`, `image::load(…)` and `ImageReader::with_format(…)` with
 //!   `ImageFormat::Tiff`, the last two on a `Cursor::new(…)`.
 //!
-//! A function of `image` and the `Decoder` of `tiff` also count when a `use` of the file imports them. A call that
-//! names another format is not reported, as it refuses a TIFF. The rule does not find a cursor or a format that
-//! comes from a local or from another function, or an import under another name.
+//! A function of `image` and the `Decoder` of `tiff` also count when a `use` of the file imports them and no `use`
+//! takes the name from another crate. The rule misses imports under another name or inside a `use {…}`
+//! group without a crate before the braces. It also misses a cursor or format passed in from a local or
+//! another function. It skips explicit non-TIFF formats, including one set on a local reader with
+//! `set_format` later in the same block.
 
-use super::flow::{arguments, is_declared, path_start};
+use super::flow::{arguments, is_declared, path_start, plain_let, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, imports, norm, skip_ws, statement_end, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, imports, matching, norm, skip_ws, statement_end, statement_start, words};
 
 /// What the code has when it can have such a call.
-const NAMES: [&[u8]; 4] = [b"load_from_memory", b"image::load", b"ImageReader", b"Decoder"];
+const NAMES: [&[u8]; 3] = [b"load", b"ImageReader", b"Decoder"];
 
 /// The functions that the rule knows.
 const CALLS: [&str; 5] = ["load_from_memory", "load_from_memory_with_format", "load", "new", "with_format"];
 
-/// Whether a `use` of `m` that starts with the crate `krate` names `name`.
+/// Whether a `use` of `m` names `name`, and each one that does starts with the crate `krate`.
 fn imported(m: &[u8], krate: &[u8], name: &str) -> bool {
-    imports(m).into_iter().any(|at| {
-        let (from, end) = (skip_ws(m, at + "use".len()), statement_end(m, at));
-        words(m, krate, from, end).first() == Some(&from) && !words(m, name.as_bytes(), from, end).is_empty()
-    })
+    let spans = imports(m).into_iter().map(|at| (skip_ws(m, at + "use".len()), statement_end(m, at)));
+    let named: Vec<_> = spans.filter(|&(from, end)| !words(m, name.as_bytes(), from, end).is_empty()).collect();
+    !named.is_empty() && named.into_iter().all(|(from, end)| words(m, krate, from, end).first() == Some(&from))
+}
+
+/// Where the path that ends with the name at `at` starts, also when a line ends after a `::` of it.
+fn whole_path_start(m: &[u8], at: usize) -> usize {
+    let mut start = path_start(m, at);
+    loop {
+        let before = m[..start].trim_ascii_end();
+        if before.len() == start || !before.ends_with(b"::") {
+            return start;
+        }
+        start = path_start(m, before.len());
+    }
+}
+
+/// Whether the `let` whose value is the reader made at `start..at` is followed in its block by a `set_format` with a
+/// format other than TIFF.
+fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
+    let Some(block) = enclosing_open(m, start).filter(|&open| m[open] == b'{') else { return false };
+    let Some(end) = matching(m, block) else { return false };
+    let binding = skip_ws(m, statement_start(m, block + 1, start));
+    if words(m, b"let", binding, start).first() != Some(&binding) {
+        return false;
+    }
+    let Some((reader, (from, to))) = plain_let(m, binding) else { return false };
+    let Some(close) = matching(m, skip_ws(m, at + "new".len())) else { return false };
+    if from != start || close >= to || to >= end || !m[close + 1..to].trim_ascii().is_empty() {
+        return false;
+    }
+    let setter = calls_at(m, to + 1, end).into_iter().find(|&(call, ref name, method)| {
+        if !method || name != "set_format" || enclosing_open(m, call) != Some(block) {
+            return false;
+        }
+        let (from, to) = receiver(m, call);
+        &m[from..to] == reader.as_bytes()
+    });
+    let Some((call, _, _)) = setter else { return false };
+    let args = arguments(m, call);
+    let [(from, to)] = args.as_slice() else { return false };
+    let format = norm(&m[*from..*to]);
+    let mut parts = format.rsplit("::");
+    let variant = parts.next().unwrap_or_default();
+    parts.next() == Some("ImageFormat") && variant != "Tiff" && !variant.is_empty() && variant.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -45,7 +88,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         if method || !CALLS.contains(&name.as_str()) || is_declared(&m, at) {
             continue;
         }
-        let start = path_start(&m, at);
+        let start = whole_path_start(&m, at);
         let path = norm(&m[start..at]);
         let owner = path.trim_end_matches("::").rsplit("::").next().unwrap_or_default();
         let args: Vec<String> = arguments(&m, at).into_iter().map(|(from, to)| norm(&m[from..to])).collect();
@@ -58,7 +101,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             ("load_from_memory_with_format", _) => tiff && of_image(),
             ("load", _) => bytes && tiff && of_image(),
             ("with_format", "ImageReader") => bytes && tiff,
-            ("new", "ImageReader" | "TiffDecoder") => bytes,
+            ("new", "ImageReader") => bytes && !sets_other_format(&m, start, at),
+            ("new", "TiffDecoder") => bytes,
             ("new", "Decoder") => bytes && of_tiff(),
             _ => false,
         };
@@ -106,6 +150,7 @@ mod tests {
             "ImageReader::with_format(Cursor::new(bytes), ImageFormat::Tiff)",
             "image::load(Cursor::new(bytes), ImageFormat::Tiff)",
             "image::ImageReader::new(\n        Cursor::new(bytes),\n    )",
+            "image::ImageReader::\n        new(Cursor::new(bytes))",
         ] {
             assert_eq!(hits_in(FILE, &with(call)).iter().map(|h| h.line).collect::<Vec<_>>(), [2], "{call}");
         }
@@ -116,6 +161,7 @@ mod tests {
         for (import, call) in [
             ("use image::load_from_memory;", "load_from_memory(bytes)"),
             ("use image::{ImageFormat, load_from_memory_with_format};", "load_from_memory_with_format(bytes, ImageFormat::Tiff)"),
+            ("use image::load;", "load(Cursor::new(bytes), format::ImageFormat::Tiff)"),
             ("use tiff::decoder::{Decoder, Limits};", "Decoder::new(Cursor::new(bytes))"),
         ] {
             let src = format!("{import}\n{}", with(call));
@@ -125,6 +171,23 @@ mod tests {
             assert_ne!(other, src);
             assert_eq!(hits_in(FILE, &other), [], "{import}");
         }
+        // Another module of the file has the name from another crate.
+        let png = format!("mod a {{\n    use tiff::decoder::Decoder;\n}}\nuse png::Decoder;\n{}", with("Decoder::new(Cursor::new(bytes))"));
+        assert_eq!(hits_in(FILE, &png), []);
+    }
+
+    #[test]
+    fn a_reader_with_a_format_set_in_the_same_block() {
+        let src = PLAIN.replace("let img = image::load_from_memory(bytes).ok()?;", "let mut img = image::ImageReader::new(Cursor::new(bytes));");
+        assert_eq!(hits_in(FILE, &src).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        let png = src.replace("    Some(", "    img.set_format(image::ImageFormat::Png);\n    Some(");
+        assert_eq!(hits_in(FILE, &png), []);
+        let tiff = png.replace("ImageFormat::Png", "ImageFormat::Tiff");
+        assert_eq!(hits_in(FILE, &tiff).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        let other = png.replace("img.set_format", "other.set_format");
+        assert_eq!(hits_in(FILE, &other).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
+        let outside = format!("{src}\nfn another() {{ img.set_format(ImageFormat::Png); }}");
+        assert_eq!(hits_in(FILE, &outside).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
     }
 
     #[test]
