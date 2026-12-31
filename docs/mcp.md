@@ -23569,7 +23569,9 @@ clipping path, by which the path keeps clipping. `object.expand` turns a blend t
 steps first, so each step is an editable copy placed as the canvas draws it. The objects of those copies count toward
 the generation limit that the blends share (see Expand). A tint or gradient swatch linked to a swatch that the document
 defines differently joins without that link. Art that names a symbol, pattern, brush, image, graph design or swatch
-that the placed file does not have does not take the document's one of that name. Another editable copy of the file uses
+that the placed file does not have does not take the document's one of that name. Two names mean the same in every
+document, and the art uses the document's: an image key made from the bytes of the image, and the built-in Registration
+swatch. Another editable copy of the file uses
 the swatches, images, patterns and brushes that the first one brought.
 
 The strokes, effects, pattern tiles and opacity masks in the art of the file's symbols
