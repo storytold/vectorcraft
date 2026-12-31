@@ -123,6 +123,37 @@ fn edit_original_and_show_in_folder_use_the_file_the_link_was_found_at() {
     assert!(handed.borrow().is_empty(), "nothing is handed over without a file");
 }
 
+/// Show in Folder and Edit Original hand over no file that can't be read, also before its contents
+/// have been compared with the link.
+#[cfg(unix)]
+#[test]
+fn edit_original_and_show_in_folder_refuse_a_file_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Folder::new("unreadable");
+    let (mut app, linked, _) = app(&dir);
+    let handed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let (o, r) = (handed.clone(), handed.clone());
+    app.services.open_file = Some(Box::new(move |p: &str| {
+        o.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    app.services.reveal = Some(Box::new(move |p: &str| {
+        r.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    let path = dir.0.join("linked.png");
+    std::fs::write(&path, png(31, 21)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        return; // The superuser reads every file.
+    }
+    for command in ["links.reveal", "links.editOriginal"] {
+        let error = app.run(command, json!({"id": linked})).unwrap_err();
+        assert!(error.contains("relink it first"), "{command}: {error}");
+    }
+    assert_eq!(*handed.borrow(), Vec::<String>::new());
+}
+
 /// Edit Original of a placed document opens the file found beside the document in a tab.
 #[test]
 fn edit_original_opens_a_placed_document_where_it_was_found() {

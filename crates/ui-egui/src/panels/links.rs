@@ -878,8 +878,8 @@ pub(crate) fn open_file(app: &mut VectorcraftApp, p: &Value, reveal: bool) -> Re
     if info["status"] == "embedded" {
         return Err(EMBEDDED.into());
     }
-    // A file that is there and can't be read is missing too.
-    let found = info["id"].as_u64().filter(|_| info["status"] != "missing").and_then(|id| app.session.linked_file(id));
+    // A file that is there and can't be read is missing too. The panel's status can be from before that.
+    let found = info["id"].as_u64().filter(|_| info["status"] != "missing").and_then(|id| app.session.readable_linked_file(id));
     let Some(path) = found else {
         // Link Info leaves out a path that the caller may not be shown.
         let name = info["path"].as_str().or_else(|| info["fileName"].as_str()).unwrap_or_default();
