@@ -1248,15 +1248,17 @@ fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
     assert_eq!(imported(&pdf), (vec![false], vec![]), "one unmirrored image");
 }
 
-/// A glyph whose bitmap is larger than the layout takes is drawn as its outline in the text's paint,
-/// and its font's bitmap stays out of the visible and the invisible text.
+/// A glyph whose bitmap is larger than the layout takes, or whose COLR layers don't read, is drawn as
+/// its outline in the text's paint, and stays out of the visible and the invisible text.
 #[test]
-fn a_glyph_with_a_bitmap_past_the_size_cap_exports_as_its_outline() {
-    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, colr_loop_font, solid_png};
     // One pixel more than the longest side the layout takes.
     let png = solid_png(1025, COLOUR_LARGE);
-    for (family, sbix) in [("Pdfoversized Sbix", true), ("Pdfoversized Cbdt", false)] {
-        vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, sbix, &png).unwrap());
+    let (sbix, cbdt, colr) = ("Pdfoversized Sbix", "Pdfoversized Cbdt", "Pdflooped Colr");
+    let fonts = [(sbix, colour_bitmap_font_as(sbix, true, &png)), (cbdt, colour_bitmap_font_as(cbdt, false, &png)), (colr, colr_loop_font(colr))];
+    for (family, font) in fonts {
+        vectorcraft_text::FontDb::global().add_font(font.unwrap());
         for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), 1), (Paint::None, 0)] {
             let mut d = doc(300.0, 100.0);
             let st = CharStyle { font_family: family.into(), size: 24.0, fill: fill.clone(), ..CharStyle::default() };

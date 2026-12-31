@@ -3643,6 +3643,17 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     colr_font_with(family, &colr)
 }
 
+/// [`colr_font`] (v1) as `family`, with a [`COLOUR_CHAR`] whose paint graph paints the glyph
+/// itself, so its layers don't read. `None` when it can't be built.
+pub fn colr_loop_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
+    use write_fonts::types::GlyphId16;
+    let base = GlyphId16::new(source_sans_gid(COLOUR_CHAR)?);
+    let mut colr = Colr::new(0, None, None, 0);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(base, Paint::colr_glyph(base))])).into();
+    colr_font_with(family, &colr)
+}
+
 /// What the color art of [`clear_color_hyphen_font`]'s hyphen is.
 #[derive(Clone, Copy, Debug)]
 pub enum ClearArt {
