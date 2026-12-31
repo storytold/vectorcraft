@@ -1844,7 +1844,7 @@ impl WrittenObjects<'_> {
         false
     }
 
-    /// Adds the art that `n` itself shows.
+    /// Adds the art that `n` itself shows. A brush with art takes the place of its stroke's paint.
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => self.add(Shown::Symbol(symbol.clone()), around),
@@ -1856,16 +1856,20 @@ impl WrittenObjects<'_> {
             }
             _ => {}
         }
-        for pattern in own_patterns(n) {
-            self.add(Shown::Pattern(pattern.to_owned()), around);
-        }
-        for item in own_rows(n) {
-            if let AppearanceItem::Stroke(s) = item
-                && s.opacity > 0.0
-                && let Some(name) = &s.brush
-            {
-                self.add_brush(s, name, around);
+        for row in own_rows(n) {
+            if !self.add_brush(row, around) {
+                self.add_pattern(row.paint(), around);
             }
+        }
+        for paint in other_paints(n) {
+            self.add_pattern(paint, around);
+        }
+    }
+
+    /// Adds the art of the pattern that `paint` is of.
+    fn add_pattern(&mut self, paint: &Paint, around: Around) {
+        if let Paint::Pattern { pattern, .. } = paint {
+            self.add(Shown::Pattern(pattern.clone()), around);
         }
     }
 
@@ -1883,15 +1887,18 @@ impl WrittenObjects<'_> {
         self.left.extend(art.into_iter().map(|art| (art, around, root)));
     }
 
-    /// Adds the art of the brush `name` that stroke `s` is drawn with. A brush draws the root of its art also
-    /// when that is hidden, without the hidden objects in it.
-    fn add_brush(&mut self, s: &StrokeLayer, name: &str, around: Around) {
+    /// Adds the art of the brush that `row` is drawn with. A brush draws the root of its art also when that is
+    /// hidden, without the hidden objects in it. `false` when `row` is drawn with its paint: a fill, or a stroke
+    /// without a brush, with one that has no art, or with one that isn't there.
+    fn add_brush(&mut self, row: &AppearanceItem, around: Around) -> bool {
+        let AppearanceItem::Stroke(s) = row else { return false };
+        let Some(name) = &s.brush else { return false };
+        let Some((brush, _)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
         let around = Around { with_hidden: false, ..around };
-        if self.strokes.insert((s.brush_placement.clone(), name.to_owned(), around))
-            && let Some((brush, _)) = self.brushes.resolved_stroke(self.doc, s)
-        {
+        if s.opacity > 0.0 && self.strokes.insert((s.brush_placement.clone(), name.clone(), around)) {
             self.left.extend(brush.art().into_iter().map(|art| (Arc::new(art.clone()), around, true)));
         }
+        true
     }
 }
 
@@ -1912,15 +1919,12 @@ fn own_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     rows.filter(|item| vectorcraft_effects::paints(item))
 }
 
-/// The names of the patterns that `n` itself paints with: its fills and strokes, those of its characters
-/// and its type path, and those that an instance gives its symbol's art.
-fn own_patterns(n: &Node) -> Vec<&str> {
+/// The paints of the characters of `n`, and those that an instance gives its symbol's art.
+fn other_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
-    let own = own_rows(n).map(AppearanceItem::paint);
     let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
-    let paints = own.chain(characters).chain(vectorcraft_doc::swatches::override_paints(n));
-    paints.filter_map(|paint| if let Paint::Pattern { pattern, .. } = paint { Some(pattern.as_str()) } else { None }).collect()
+    characters.chain(vectorcraft_doc::swatches::override_paints(n))
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box
