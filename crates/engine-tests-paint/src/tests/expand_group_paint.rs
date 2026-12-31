@@ -9,9 +9,7 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
-use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Effect, FillLayer, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject,
-};
+use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
@@ -751,7 +749,7 @@ fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
     };
     let own = |below: usize| {
         let mut n = type_of_two_runs(100, blue);
-        n.appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
         n.appearance.set_contents_at(below);
         n
     };
