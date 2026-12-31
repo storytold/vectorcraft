@@ -583,7 +583,7 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 /// of a CMYK document in the inks of their color.
 fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
     // A run's glyphs, laid out, with its ruby's and its underline and strikethrough bars, as one
-    // path with the run's fill (the renderer draws no type), over its colour bitmap glyphs as
+    // path with the run's fill and stroke (the renderer draws no type), over its colour bitmap glyphs as
     // images (their pixels added to `images`) and its COLR glyphs as their layers.
     fn outlined(t: &vectorcraft_doc::TextObject, images: &mut std::collections::BTreeMap<String, ImageBlob>) -> Node {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -616,7 +616,12 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
                 bp.extend(bar.iter());
             }
             let path = PathData::from_bezpath(&bp).transformed(t.xf);
-            nodes.push(Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, Appearance::basic(run.style.fill.clone(), Paint::None, 0.0))));
+            // The run's fill and stroke with their opacity, which `plain` then makes full unless it is 0.
+            let mut ap = run.style.appearance();
+            if let Some(stroke) = ap.stroke_mut() {
+                stroke.width *= t.xf.determinant().abs().sqrt();
+            }
+            nodes.push(Arc::new(Node::path(vectorcraft_doc::NodeId(0), path, ap)));
         }
         Node::group(vectorcraft_doc::NodeId(0), nodes)
     }
@@ -3506,6 +3511,49 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
     let text = String::from_utf8(out.bytes).unwrap();
     assert!(!text.contains(" To\n") && !text.contains("%%DocumentFonts"), "{text}");
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+}
+
+/// The format has no opacity for characters or outlines, and a warning names what is lost.
+#[test]
+fn character_opacity_warns_for_live_and_outlined_legacy_type() {
+    for stroke in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("text") };
+        let style = &mut t.runs[0].style;
+        if stroke {
+            style.stroke = red();
+            style.stroke_width = 2.0;
+            style.stroke_opacity = 0.5;
+        } else {
+            style.fill_opacity = 0.5;
+        }
+        let live = write(&doc);
+        assert!(live.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), "{:?}", live.warnings);
+        let outline = write_with(&doc, LegacyAiOptions { outline_text: true, ..Default::default() });
+        assert!(outline.warnings.iter().any(|w| w == TRANSPARENCY), "{:?}", outline.warnings);
+    }
+}
+
+/// A zero-opacity character fill or stroke must not be painted by the legacy text object's
+/// rendering mode, even when it has a color.
+#[test]
+fn zero_opacity_characters_are_not_painted_by_legacy_type() {
+    for (fill_opacity, stroke_opacity, mode) in [(0.0, 1.0, 1), (1.0, 0.0, 0), (0.0, 0.0, 3)] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("text") };
+        let st = &mut t.runs[0].style;
+        st.fill_opacity = fill_opacity;
+        st.stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        st.stroke_width = 2.0;
+        st.stroke_opacity = stroke_opacity;
+        let live = write(&doc);
+        let text = String::from_utf8_lossy(&live.bytes);
+        let run = text.split_once("0 To\n").unwrap().1;
+        let first_mode = run.lines().find(|line| line.ends_with(" Tr"));
+        assert_eq!(first_mode, Some(format!("{mode} Tr").as_str()));
+    }
 }
 
 /// A document with point type `t` in font family `family`.
@@ -7250,9 +7298,53 @@ fn oversized_sliced_symbol_reports_the_omitted_instance() {
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
     doc.insert(doc.default_layer(), usize::MAX, instance).unwrap();
     let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == OMITTED_SYMBOL));
+    assert!(out.warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT));
     assert!(!out.warnings.iter().any(|w| w == DEEP_ART));
     assert_eq!(String::from_utf8(out.bytes).unwrap().matches("\nf\n").count(), 0);
+}
+
+/// Symbols in symbols are written until the file's symbol instances hold the most objects they may.
+/// Each instance past that is left out, with one warning. One that does not fit takes nothing from what
+/// a later, smaller one has left, which keeps the color a Repeater sampled for it.
+#[test]
+fn symbols_in_symbols_past_the_object_limit_are_left_out_with_a_warning() {
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, Symbol};
+
+    let mut doc = Document::new(200.0, 100.0);
+    let instance =
+        |doc: &mut Document, symbol: &str| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    doc.symbols.push(Symbol { dynamic: false, name: "S0".into(), art: Arc::new(square) });
+    for (name, below) in [("S1", "S0"), ("S2", "S1")] {
+        let children = (0..10).map(|_| Arc::new(instance(&mut doc, below))).collect();
+        let art = Node::group(doc.alloc_id(), children);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let fan = instance(&mut doc, "S2");
+    let mut recolored = instance(&mut doc, "S0");
+    recolored.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+    for n in [fan, recolored] {
+        doc.insert(doc.default_layer(), usize::MAX, n).unwrap();
+    }
+    let run = |used: u64| {
+        let mut w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+        w.symbol_nodes = used;
+        assert!(doc.layers.iter().any(|l| w.layer(l)));
+        let fills = w.body.lines().filter(|l| *l == "f").count();
+        (fills, w.warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT), w.body)
+    };
+    // The groups of `S2` and its ten `S1` hold 11 objects each, and each square is one.
+    let all = 11 + 10 * 11 + 10 * 10 + 1;
+    let whole = run(0);
+    assert_eq!((whole.0, whole.1), (101, false), "{}", whole.2);
+    assert_eq!(run(MAX_SYMBOL_NODES - all), whole);
+    // One object short, the recolored square is left out. With 30, the first `S1` and eight of its
+    // squares fit. With 20, no `S1` fits, and the recolored square does.
+    for (left, squares) in [(all - 1, 100), (30, 8), (20, 1)] {
+        let (fills, warned, body) = run(MAX_SYMBOL_NODES - left);
+        assert_eq!((fills, warned), (squares, true), "room for {left}: {body}");
+        assert_eq!(body.contains("0 1 0 Xa"), left == 20, "room for {left}: {body}");
+    }
 }
 
 /// A CMYK image has the colors a fill of its inks has.

@@ -14,7 +14,9 @@ use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, only_holds_members, reshapes_repeater_masks, subtree_makes_copies};
+use super::{
+    IN_REPEATER, IN_UNWRITTEN_MASK, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, only_holds_members, reshapes_repeater_masks, subtree_makes_copies,
+};
 
 /// How many objects baking has added to written art and to omitted art, in that order.
 type Added = (usize, usize);
@@ -146,10 +148,10 @@ fn count_of(instances: bool) -> usize {
     if in_omitted() { omitted } else { written }
 }
 
-/// Is baking in art that the export omits, or in a hidden object of a bake that does not know whether its
-/// caller writes it ([`charges_hidden`])?
+/// Is baking in art that the export omits, that of an opacity mask included ([`super::UnwrittenMask`]), or in
+/// a hidden object of a bake that does not know whether its caller writes it ([`charges_hidden`])?
 fn in_omitted() -> bool {
-    UNWRITTEN.get() || charges_hidden()
+    UNWRITTEN.get() || IN_UNWRITTEN_MASK.get() || charges_hidden()
 }
 
 /// Adds `more` to [`count_of`]. Does it fit? What does not fit counts too, so nothing more is made after

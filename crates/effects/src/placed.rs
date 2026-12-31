@@ -546,7 +546,7 @@ impl<'a> LiveInstances<'a> {
             if grid_source {
                 // The grid arranges the square that stands for the instance, even when its art
                 // reaches farther than that square or the nine-slice guides cut it.
-                art.extras_mut().layout_box = n.geometric_bounds();
+                art.extras_mut().laid_out_as = Some(Arc::new(Node::clone(n)));
             }
             *n = art;
         } else if self.grid_sources
@@ -1763,7 +1763,7 @@ mod mask_tests {
         let NodeKind::Repeat(spec) = &grid.kind else { panic!("a grid") };
         let art = &spec.repeated()[0];
         assert!(!holds_instance(art));
-        assert_eq!(art.extras().layout_box, square);
+        assert_eq!(art.extras().laid_out_as.as_ref().and_then(|laid_out| laid_out.geometric_bounds()), square);
         assert_eq!(spec.transforms(Some(&doc)), transforms);
         let mut shadow = false;
         art.walk(&mut |n| shadow |= n.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"));

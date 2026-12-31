@@ -846,6 +846,40 @@ fn nib_lines(d: &mut Document) -> Vec<Arc<Node>> {
     vec![Arc::new(line), Arc::new(second)]
 }
 
+/// The bounds of a live object, and of a symbol instance, end with brush art that is narrower than the 5 pt
+/// a 1 pt stroke may reach with a miter limit of 10. A line whose brush the document lacks draws as a plain
+/// stroke, so the room for its miters stays.
+#[test]
+fn bounds_of_live_objects_leave_no_miter_room_around_brush_art() {
+    type Make = fn(&mut Document) -> Node;
+    let repeat: Make = |d| {
+        let lines = nib_lines(d);
+        nib_grid(d, lines, 1)
+    };
+    let unknown: Make = |d| {
+        let mut lines = nib_lines(d);
+        Arc::make_mut(&mut lines[0]).appearance.stroke_mut().unwrap().brush = Some("Not in the library".into());
+        nib_grid(d, lines, 1)
+    };
+    // The 3 pt nib paints the lines at x 50 and 60 from 48.5 to 61.5.
+    let drawn = Rect::new(48.5, 38.5, 61.5, 61.5);
+    for (what, make, want) in [
+        ("a blend", nib_blend as Make, drawn),
+        ("a repeat", repeat, drawn),
+        ("an envelope", nib_envelope, drawn),
+        ("a symbol instance", nib_lines_instance, drawn),
+        ("a repeat with a brush that is not in the library", unknown, Rect::new(45.0, 35.0, 65.0, 65.0)),
+    ] {
+        let mut d = Document::new(200.0, 100.0);
+        let n = make(&mut d);
+        let d = holding(d, n.clone());
+        for (measure, b) in [("the object", crate::drawn_bounds_with_brush_art(&d, &n)), ("the page", output_bounds(&d))] {
+            let b = b.unwrap();
+            assert!(is_box(b, want), "{what}, {measure}: {b:?}");
+        }
+    }
+}
+
 /// A blend of [`nib_lines`].
 fn nib_blend(d: &mut Document) -> Node {
     let children = nib_lines(d);
@@ -1026,7 +1060,7 @@ fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
     });
     let symbols = d.symbol_boxes();
     let measure = |order: &[usize], r: &mut crate::Renderer| -> Vec<f64> {
-        let left = |i: &usize| drawn_bounds_with(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r)).unwrap().x0;
+        let left = |i: &usize| drawn_bounds_as(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r), true, false).unwrap().x0;
         fx::sharing_live_brushes(|| order.iter().map(left).collect())
     };
     for order in [[0, 1], [1, 0]] {
@@ -1530,8 +1564,10 @@ fn output_bounds_hold_the_brush_art_of_hidden_blend_keys_after_the_placement_bud
     let d = holding(d, group);
     let (b, plain) = (output_bounds(&d).unwrap(), art_bounds(&d).unwrap());
     assert!(b.y0 <= -9.5, "the step's 100 pt nib paints 50 pt above y 40: {b:?}");
-    // The plain bounds hold the room that culling leaves for the brushes of the keys, hidden ones too.
-    assert!(b.y0 < plain.y0 - 1.0, "the step's reach is counted: {b:?}, {plain:?}");
+    // Both bounds hold the step's brush art as it is made. The measure of brush art alone does not make it
+    // past the budget: it estimates the step's reach, with more room than the art takes.
+    let estimate = fx::brush_art_bounds(&d.symbol_boxes(), &d.layers[0]).unwrap();
+    assert!(estimate.y0 < plain.y0 - 1.0, "the step's reach is counted: {estimate:?}, {plain:?}");
 }
 
 /// Past the first 4,096 placements, a blend counts the brush art of the step nearer a key at 0%
