@@ -35463,8 +35463,8 @@ lowering the alpha of their own pixels. The work runs in the app, and no service
 - With `background: "corners"`, the background is the average color of the image's four corner pixels. A clear corner
   is left out of the average, and when all four are clear, nothing is cleared.
 - With `background: "colors"`, the background is the colors in `colors`. `colors` lists 1 to 16 colors, as an array or
-  as one string split by commas or spaces. Each is written as other color params take a hex color (`#rrggbb` or `#rgb`,
-  with or without the `#`) or named black, white, red, green or blue.
+  as one string split by commas, spaces, tabs or line breaks; blank lines are ignored. Each is written as other color
+  params take a hex color (`#rrggbb` or `#rgb`, with or without the `#`) or named black, white, red, green or blue.
 - With `contiguous: true` (the default), the background is cleared only where it reaches in from an edge, so the same
   color inside the subject stays. With `contiguous: false`, it is cleared wherever it is.
 - `tolerance` (0 to 100, default 10) is how near a pixel's color must be to a background color to be cleared, as a
