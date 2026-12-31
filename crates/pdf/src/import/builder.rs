@@ -4210,19 +4210,22 @@ impl<'p> Builder<'p> {
         c
     }
 
-    /// The installed face that draws glyph `o` of font `key`, whose name is that of `face`, for `text`
+    /// The installed face that draws the PDF glyph for `c` in font `key`, whose name is that of `face`
     /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. After
     /// [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
     fn match_face(
         &mut self,
         key: u128,
         face: &Arc<vectorcraft_text::FontFace>,
-        text: &str,
-        o: &craft::pdf::interpret::font::OutlineGlyph,
-        upright: bool,
+        c: char,
+        outline: &BezPath,
     ) -> Option<Arc<vectorcraft_text::FontFace>> {
-        let matched = match matching_face(face, text, o, upright) {
+        let matched = match matching_face(face, c, outline) {
             FaceMatch::Face(face) => Some(face),
+            FaceMatch::Blank => {
+                self.undecided.entry(key).or_default();
+                return Some(face.clone());
+            }
             FaceMatch::Unlike => None,
             FaceMatch::Unsure(off, near) => {
                 let (compared, nearest) = self.undecided.entry(key).or_default();
@@ -4524,11 +4527,13 @@ impl<'p> Builder<'p> {
                 // A glyph that can't be compared (several characters, a vertical form) or that
                 // shows nothing (invisible text) decides nothing: it takes the face of its name
                 // until one that can be compared does.
-                None if paint.is_none() || comparable(&text, upright).is_none() => {
-                    self.undecided.entry(key).or_default();
-                    Some(face.clone())
-                }
-                None => self.match_face(key, face, &text, o, upright),
+                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
+                    Some(c) => self.match_face(key, face, c, &o.outline()),
+                    None => {
+                        self.undecided.entry(key).or_default();
+                        Some(face.clone())
+                    }
+                },
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.
             let Some(f) = decided.or_else(|| paint.is_none().then(|| face.clone())) else {
@@ -5266,6 +5271,29 @@ mod tests {
             nearer_face(best, (deviation, glyph))
         });
         assert_eq!(nearest.map(|(_, glyph)| glyph), Some(1));
+    }
+
+    #[test]
+    fn blank_glyphs_do_not_settle_the_face_or_use_its_comparison_budget() {
+        let db = vectorcraft_text::FontDb::global();
+        let face = db.face(vectorcraft_text::FALLBACK_FAMILY, "Regular").unwrap();
+        let space = face.glyph_for(' ');
+        assert_ne!(space, 0);
+        assert!(db.outline(&face, space).elements().is_empty());
+        with_builder(16, usize::MAX, |b| {
+            let blank = BezPath::new();
+            for _ in 0..MAX_UNSURE_GLYPHS {
+                let used = b.match_face(1, &face, ' ', &blank).expect("the named face stays in use");
+                assert_eq!(used.id(), face.id());
+                assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
+                assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
+            }
+            let scale = 1000.0 / face.units_per_em();
+            let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
+            assert!(!ink.elements().is_empty());
+            b.match_face(1, &face, 'H', &ink).expect("the letter matches");
+            assert_eq!(b.matched.get(&1).and_then(Option::as_ref).map(|f| f.id()), Some(face.id()));
+        });
     }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`

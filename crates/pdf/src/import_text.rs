@@ -350,8 +350,10 @@ pub(crate) struct TextLine {
     last_dir: Vec2,
     /// The last glyph's size (points).
     last_size: f64,
-    /// Each glyph's baseline origin, then where the last one ends.
+    /// Each glyph's origin, indexed by its slot or pen.
     baseline: Vec<Point>,
+    /// Indices of attached marks, whose origins are off the baseline.
+    baseline_marks: Vec<usize>,
     /// Runs of glyphs drawn alike: their look, how far the file raised them off the line's
     /// baseline (points, up; text rise, `Ts`), their text.
     runs: Vec<(Look, f64, String)>,
@@ -1175,6 +1177,7 @@ impl TextLine {
             last_dir: at.dir,
             last_size: at.size,
             baseline: vec![],
+            baseline_marks: vec![],
             runs: vec![],
             last_start: 0,
             text_bytes: 0,
@@ -1434,6 +1437,7 @@ impl TextLine {
             self.opacity = opacity;
             self.runs.clear();
             self.baseline.clear();
+            self.baseline_marks.clear();
             self.slots.clear();
             self.pens.clear();
             self.column = false;
@@ -1557,6 +1561,7 @@ impl TextLine {
             self.last_dir = at.dir;
             self.last_size = at.size;
             self.baseline.clear();
+            self.baseline_marks.clear();
             self.runs.clear();
             self.pens.clear();
         }
@@ -1693,6 +1698,7 @@ impl TextLine {
         self.sets_visible = false;
         self.last_at = at;
         self.last_closed = false;
+        self.baseline_marks.push(self.baseline.len());
         self.baseline.push(at.origin);
         true
     }
@@ -2423,10 +2429,17 @@ impl TextLine {
         self.last_dir.dot(self.at.dir) < 0.9986
     }
 
+    /// Which glyph origins belong to the baseline path.
+    fn on_baseline(glyphs: usize, marks: &[usize]) -> impl Iterator<Item = bool> + '_ {
+        let mut marks = marks.iter().copied().peekable();
+        (0..glyphs).map(move |glyph| marks.next_if_eq(&glyph).is_none())
+    }
+
     /// A smooth path through the glyphs' baseline origins and the end of the last glyph, an em
     /// further (Catmull-Rom through the points, as cubic Béziers).
     fn baseline_path(&self) -> Option<BezPath> {
-        let mut pts = self.baseline.clone();
+        let on_baseline = Self::on_baseline(self.baseline.len(), &self.baseline_marks);
+        let mut pts: Vec<_> = self.baseline.iter().copied().zip(on_baseline).filter_map(|(point, on)| on.then_some(point)).collect();
         // On past the end of the last glyph by an em, so rounding in the spacing doesn't push it
         // off the end of the path (where type on a path stops).
         pts.push(self.next);
@@ -2838,25 +2851,33 @@ impl TextLine {
         let origin = self.at.origin + self.at.dir * after_spaces.unwrap_or(actual_advance);
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
         t.xf = Affine::translate(origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
-        // How far along the line the file put each glyph: along the path through them (one curve
-        // each), or along the baseline from the line's origin.
-        let along: Vec<f64> = match &path {
-            Some(bp) => std::iter::once(0.0)
-                .chain(bp.segments().scan(0.0, |d, seg| {
-                    *d += kurbo::ParamCurveArclen::arclen(&seg, 1e-3);
-                    Some(*d)
-                }))
-                .take(self.baseline.len())
-                .collect(),
+        // Keep one distance per glyph for its slot or pen. On a path, an attached mark shares
+        // the distance of its letter and uses no curve segment.
+        let (along, path_length): (Vec<f64>, _) = match &path {
+            Some(bp) => {
+                use kurbo::ParamCurveArclen;
+                let lengths = bp.segments().scan(0.0, |distance, seg| {
+                    *distance += seg.arclen(1e-3);
+                    Some(*distance)
+                });
+                let mut positions = std::iter::once(0.0).chain(lengths);
+                let mut distance = 0.0;
+                let along = Self::on_baseline(self.baseline.len(), &self.baseline_marks)
+                    .map(|on| {
+                        if on {
+                            distance = positions.next().unwrap_or(distance);
+                        }
+                        distance
+                    })
+                    .collect();
+                // The next segment ends at the end of the last glyph.
+                (along, positions.next())
+            }
             None => {
                 let direction = if self.upright.is_some() { -self.at.up() } else { self.at.dir };
-                self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect()
+                (self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect(), None)
             }
         };
-        // Evenly spaced type on a path keeps its length along the path: the path runs through the
-        // glyphs' origins, one curve each, to the end of the last glyph.
-        let path_length =
-            path.as_ref().map(|path| path.segments().take(self.baseline.len()).map(|seg| kurbo::ParamCurveArclen::arclen(&seg, 1e-3)).sum());
         let start = match self.upright {
             // Vertical point type (a column, or a single upright glyph) is anchored at the top
             // centre of its first em box.
@@ -3096,10 +3117,13 @@ impl Spacing {
 /// glyphs draw `end` characters of it and `visible` of them before a horizontal line's length ends:
 /// a column, and type on a path, is measured to the end of its last glyph. Whitespace the file's
 /// mappings give at the end was dropped, so only that of an ActualText is left, or a stroked space its
-/// font draws ([`TextLine::drawn_to`]).
+/// font draws ([`TextLine::drawn_to`]). A right-to-left line ends at the left, where its length takes in a
+/// no-break space.
 fn undrawn_end(t: &TextObject, end: usize, visible: usize) -> usize {
     let measured = if t.vertical || matches!(t.kind, TextKind::OnPath { .. }) { end } else { visible };
-    t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count().saturating_sub(measured)
+    let right_to_left = t.para.direction == Some(ParaDirection::RightToLeft);
+    let left_out = |c: char| if right_to_left { vectorcraft_text::is_line_space(c) } else { c.is_whitespace() };
+    t.plain_text().chars().rev().take_while(|&c| left_out(c)).count().saturating_sub(measured)
 }
 
 /// Space `t` (whose runs are `s`'s, unspaced) as the file did ([`Spacing`]): each glyph where the
@@ -4418,6 +4442,47 @@ mod tests {
         };
         let (cap, join) = (LineCap::Butt, LineJoin::Miter);
         (look, TypeStroke { paint: black, width: 1.0, cap, join, miter_limit: 10.0, dash: None, round_pen: true, opacity: None })
+    }
+
+    #[test]
+    fn a_no_break_space_at_the_left_of_rtl_text_counts_toward_its_length() {
+        let (look, _) = filled_and_stroke();
+        let at = |x| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let mut line = TextLine::new(at(20.0), 1.0);
+        line.file_font = true;
+        assert!(line.push(&look, at(20.0), 1.0, 5.0, "\u{a0}"));
+        assert!(line.push(&look, at(25.0), 1.0, 10.0, "ם"));
+        assert!(line.push_content(&look, at(35.0), 1.0, 10.0, TextContent::Actual("ש")));
+        line.note_spaces(None);
+        let (text, _, facts) = line.finish().unwrap();
+        assert_eq!(text.plain_text(), "שם\u{a0}");
+        assert_eq!(text.para.direction, Some(ParaDirection::RightToLeft));
+        let spacing = facts.respace.unwrap();
+        assert_eq!(spacing.undrawn, 0);
+    }
+
+    #[test]
+    fn a_mark_does_not_bend_the_baseline_path_of_later_type() {
+        let (look, _) = filled_and_stroke();
+        let at = |x, y| Placement { origin: Point::new(x, y), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let letter = at(20.0, 100.0);
+        let mark = at(26.0, 87.0);
+        let turned = Placement { dir: Vec2::from_angle(0.1), ..at(30.0, 100.0) };
+        let finish = |with_mark| {
+            let mut line = TextLine::new(letter, 1.0);
+            line.file_font = true;
+            assert!(line.push_content(&look, letter, 1.0, 10.0, TextContent::Actual("a")));
+            if with_mark {
+                assert!(line.push_mark(&look, mark, 1.0));
+            }
+            assert!(line.push(&look, turned, 1.0, 10.0, "b"));
+            let (text, _, facts) = line.finish().unwrap();
+            let TextKind::OnPath { path, .. } = text.kind else { panic!("expected type on a path") };
+            let spacing = facts.respace.unwrap();
+            let slot = spacing.slots[1].unwrap();
+            (path.to_bezpath(), spacing.along.unwrap()[slot.glyph], spacing.length)
+        };
+        assert_eq!(finish(true), finish(false));
     }
 
     /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none.

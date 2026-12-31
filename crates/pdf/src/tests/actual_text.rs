@@ -879,6 +879,21 @@ fn a_clip_between_a_mark_and_its_letter_keeps_them_apart() {
     assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0))]);
 }
 
+#[test]
+fn a_blank_before_a_mark_and_its_letter_keeps_the_letters_baseline() {
+    let map = stream("", to_unicode(&[("20", "0020"), ("21", "05BC"), ("22", "05D1")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 34 /Widths [250 0 500] \
+                 /Encoding << /Type /Encoding /Differences [32 /space /m /n] >> /ToUnicode 6 0 R >>";
+    let open = |mark| {
+        let content = format!("/Span << /ActualText {} >> BDC 1 0 0 1 20 700 Tm ( ) Tj {mark} 1 0 0 1 25 700 Tm <22> Tj EMC", utf16("ב"));
+        import_with_report(&custom_pdf(&content, font, "", std::slice::from_ref(&map)), &ImportOptions::default()).unwrap()
+    };
+    let marked = open("1 0 0 1 29 714 Tm (!) Tj");
+    assert_eq!(page_art(&marked), ["ב"]);
+    let (got, want) = (character_origin(&marked, 'ב'), character_origin(&open(""), 'ב'));
+    assert!((got - want).hypot() < 0.01, "the letter moved from {want:?} to {got:?}");
+}
+
 /// A wrapped line of right-to-left type has its last space at the left. Its letters stay where the file draws
 /// them.
 #[test]

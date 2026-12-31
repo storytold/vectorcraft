@@ -100,15 +100,13 @@ pub(crate) fn font_chars(data: &[u8]) -> Option<HashMap<u32, char>> {
 /// tables of some PDFs map 龍 to the radical ⿓, which looks the same but isn't the character.
 const KANGXI: &str = "一丨丶丿乙亅二亠人儿入八冂冖冫几凵刀力勹匕匚匸十卜卩厂厶又口囗土士夂夊夕大女子宀寸小尢尸屮山巛工己巾干幺广廴廾弋弓彐彡彳心戈戶手支攴文斗斤方无日曰月木欠止歹殳毋比毛氏气水火爪父爻爿片牙牛犬玄玉瓜瓦甘生用田疋疒癶白皮皿目矛矢石示禸禾穴立竹米糸缶网羊羽老而耒耳聿肉臣自至臼舌舛舟艮色艸虍虫血行衣襾見角言谷豆豕豸貝赤走足身車辛辰辵邑酉釆里金長門阜隶隹雨靑非面革韋韭音頁風飛食首香馬骨高髟鬥鬯鬲鬼魚鳥鹵鹿麥麻黃黍黑黹黽鼎鼓鼠鼻齊齒龍龜龠";
 
-/// How far glyph `o` (the PDF's, for `text`) is from the installed `face`'s glyph for it: the
+/// How far the PDF's glyph for `c` is from the installed `face`'s glyph for it: the
 /// largest difference between their boxes, in thousandths of an em. A letter that joins others is
 /// compared in each of its forms, and the closest counts. `None` when they are clearly
-/// different glyphs (or the face lacks the character); `Some(0)` when there is nothing to compare
-/// (several characters, a vertical form, no ink in either).
-fn glyph_deviation(face: &vectorcraft_text::FontFace, text: &str, o: &craft::pdf::interpret::font::OutlineGlyph, vertical: bool) -> Option<f64> {
-    let Some(c) = comparable(text, vertical) else { return Some(0.0) };
-    let embedded = o.outline();
-    vectorcraft_text::letter_forms(face, c).into_iter().filter_map(|gid| form_deviation(face, gid, &embedded)).min_by(f64::total_cmp)
+/// different glyphs (or the face lacks the character). Two blank glyphs match, but give no evidence
+/// of the style.
+fn glyph_deviation(face: &vectorcraft_text::FontFace, c: char, embedded: &BezPath) -> Option<f64> {
+    vectorcraft_text::letter_forms(face, c).into_iter().filter_map(|gid| form_deviation(face, gid, embedded)).min_by(f64::total_cmp)
 }
 
 /// [`glyph_deviation`] of the outline `embedded` from glyph `gid` of `face`.
@@ -166,6 +164,8 @@ pub(super) type Undecided = (usize, Option<(f64, Arc<vectorcraft_text::FontFace>
 pub(super) enum FaceMatch {
     /// It is this one.
     Face(Arc<vectorcraft_text::FontFace>),
+    /// The glyph matches a blank form, which gives no evidence of the style.
+    Blank,
     /// The glyph is a form of a joining letter that no style draws just so, such as one the font has for a
     /// pair of letters. The next glyph may tell. The nearest face, and [how far](glyph_deviation) it is.
     Unsure(f64, Arc<vectorcraft_text::FontFace>),
@@ -173,18 +173,14 @@ pub(super) enum FaceMatch {
     Unlike,
 }
 
-/// The face of `face`'s family that draws glyph `o` (for `text`): `face` itself (or another version
+/// The face of `face`'s family that draws the PDF glyph for `c`: `face` itself (or another version
 /// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
 /// whose PostScript names don't tell its styles apart, draw a character differently in each style).
-pub(super) fn matching_face(
-    face: &Arc<vectorcraft_text::FontFace>,
-    text: &str,
-    o: &craft::pdf::interpret::font::OutlineGlyph,
-    vertical: bool,
-) -> FaceMatch {
-    let own = glyph_deviation(face, text, o, vertical);
+pub(super) fn matching_face(face: &Arc<vectorcraft_text::FontFace>, c: char, embedded: &BezPath) -> FaceMatch {
+    let matched = |face| if embedded.elements().is_empty() { FaceMatch::Blank } else { FaceMatch::Face(face) };
+    let own = glyph_deviation(face, c, embedded);
     if own == Some(0.0) {
-        return FaceMatch::Face(face.clone());
+        return matched(face.clone());
     }
     let db = vectorcraft_text::FontDb::global();
     // Other installed versions of its family and style (a font library keeps old ones), then the
@@ -196,15 +192,13 @@ pub(super) fn matching_face(
         if db.is_document_face(f.id()) {
             return None;
         }
-        glyph_deviation(&f, text, o, vertical).map(|d| (d, f))
+        glyph_deviation(&f, c, embedded).map(|d| (d, f))
     };
     let told = |(off, face)| (off, (off, face));
     let own = own.map(|off| told((off, face.clone())));
     match closest_face(own, versions.filter_map(measured).map(told), styles.filter_map(measured).map(told)) {
-        Some((off, face)) if off > OWN_STYLE_TOLERANCE && comparable(text, vertical).is_some_and(vectorcraft_text::joins_letters) => {
-            FaceMatch::Unsure(off, face)
-        }
-        Some((_, face)) => FaceMatch::Face(face),
+        Some((off, face)) if off > OWN_STYLE_TOLERANCE && vectorcraft_text::joins_letters(c) => FaceMatch::Unsure(off, face),
+        Some((_, face)) => matched(face),
         None => FaceMatch::Unlike,
     }
 }

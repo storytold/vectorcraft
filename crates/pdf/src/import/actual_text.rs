@@ -1116,14 +1116,16 @@ fn count_left(changes: &mut [(usize, Change)], kept: impl Iterator<Item = bool>)
 
 /// Puts the letter that the first marks of a span belong to ([`SpanGlyph::mark`]) before them, with the
 /// strokes over it, where none of the `changes` is among them. Right-to-left text is drawn from its end,
-/// each mark before its letter. The first glyph of the span places its text, and a mark is not on the
-/// baseline of the text.
+/// each mark before its letter. The first glyph with ink places the text, so skip leading blanks
+/// and put the letter's baseline first.
 fn letter_before_marks(waiting: &mut [SpanGlyph], changes: &[(usize, Change)]) {
+    let first = waiting.iter().take_while(|g| g.blank()).count();
+    let Some(waiting) = waiting.get_mut(first..) else { return };
     let marks = waiting.iter().take_while(|g| g.mark()).count();
     let Some(letter) = waiting.get(marks).filter(|g| marks > 0 && g.top.is_none() && !g.over && !g.blank()) else { return };
     let place = letter.place();
     let end = marks + waiting.iter().skip(marks).take_while(|g| g.place() == place).count();
-    if changes.iter().any(|(before, _)| (1..end).contains(before)) {
+    if changes.iter().any(|(before, _)| (first + 1..first + end).contains(before)) {
         return;
     }
     // Glyphs in one paint look the same in any order, as do those clear of each other.
@@ -1146,7 +1148,9 @@ fn note_marks(waiting: &mut [SpanGlyph]) {
     for i in 0..waiting.len() {
         let Some(g) = waiting.get(i) else { return };
         if !g.mark() {
-            letter = (!g.blank()).then_some(i);
+            if !g.blank() {
+                letter = Some(i);
+            }
             continue;
         }
         let of_letter =
