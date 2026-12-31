@@ -29072,7 +29072,7 @@ nothing changes, no undo step is recorded. An empty `find` is an error in all th
 For multi-condition searches across text and vector art (backing the Advanced Search & Replace panel), use
 `edit.search {query}`, `edit.searchSelect {query, index?}` (no undo step; it selects all matches, or the one at
 `index % matched`, and returns `ids` for the matches and `selectedIds` for those it selected, which leaves out locked and
-hidden art), or the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
+hidden art; new art takes the paints of the objects it selects, as after `select.set`), or the structured form `edit.findReplace {query, replace?}` (returning `{matched, updated, skipped}`; no undo step is
 recorded when `replace` is omitted, set to `{"kind": "none"}`, or when nothing changes; otherwise all changes commit in
 one undo step; `query` cannot be combined with the legacy parameters above). `query` is
 `{scope?: {kind: "document"|"selection"} | {kind: "artboard", index}, conditions: [{field, op, value}], joiners?: ["and"|"or"], includeLockedHidden?: bool, roots?: [id]}`
@@ -29092,7 +29092,8 @@ A path range with `min` above `max` is an error. Length bounds must be finite an
 `{kind: "none"}` or an action
 `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}`, where
 `fillColor` and `strokeColor` also accept `value: {swatch, tint?}`, with `tint` a number from 0 to 100, to keep a global
-or spot swatch link. A `text` action replaces the text that the conditions match: the hits of the text conditions, the
+or spot swatch link. An unknown key in `query` or `replace`, or in the scope, a condition, a value, a color or a path
+filter inside them, is an error. A `text` action replaces the text that the conditions match: the hits of the text conditions, the
 runs that meet the style conditions, or the whole text for an object that other conditions match. A query with only
 text conditions applies a style replacement to the whole text object. An `and` group that has both text and style
 conditions applies a style replacement only to the runs its accepted text hits touch. `shape`

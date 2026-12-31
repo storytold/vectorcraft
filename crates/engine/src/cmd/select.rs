@@ -729,7 +729,7 @@ pub(crate) const CLEAR_MISSING_SELECTION: &str = "clearMissingSelection";
 /// Whether a selection command loads paint proxies. A replay step that prepares the selection
 /// for a specialized target leaves the proxies for the target command that follows.
 pub(crate) fn loads_paints(command: &str, params: &Value) -> bool {
-    let selects = command.starts_with("select.") || command.starts_with("addon.select.") || command == "layer.target";
+    let selects = command.starts_with("select.") || command.starts_with("addon.select.") || matches!(command, "layer.target" | "edit.searchSelect");
     selects && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
 }
 

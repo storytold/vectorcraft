@@ -36,12 +36,12 @@ use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
 use egui::{Pos2, Stroke, Ui, pos2};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::cmd::find_replace_art::stroke_width_shown;
 use vectorcraft_engine::cmd::search_replace::{
     ConditionField, ConditionOp, ConditionValue, LogicOp, MAX_CONDITIONS, ObjectKind, PathFilter, PathSubFilter, ReplaceAction, SearchCondition,
-    SearchQuery, SearchScope, evaluate_query, validate_text_regex,
+    SearchQuery, SearchScope, evaluate_query, supports_paint, validate_text_regex,
 };
 
 use crate::VectorcraftApp;
@@ -647,7 +647,8 @@ impl SearchReplaceUi {
 
     /// Populates up to 3 core traits (`Type`, `Fill Color`, and `Stroke Color` / `Stroke Weight` / `Font`)
     /// from the primary selected node, linked with `AND`. Stores exact `Color` values so CMYK, Gray,
-    /// Spot, and RGB colors match identically without lossy hex conversion.
+    /// Spot, and RGB colors match identically without lossy hex conversion. A group, an image and other art that paint
+    /// conditions never match gives none of them.
     pub fn populate_from_node(&mut self, node: &Node) {
         let mut rows = Vec::new();
         let mut alloc = |field: ConditionField| {
@@ -662,7 +663,7 @@ impl SearchReplaceUi {
             rows.push(r);
         }
 
-        let (fill, stroke_paint) = crate::color_fields::paints(node);
+        let (fill, stroke_paint) = if supports_paint(node) { crate::color_fields::paints(node) } else { (Paint::None, Paint::None) };
         let stroke_width = stroke_width_shown(node);
         if let Some(c) = fill.color()
             && rows.len() < MAX_CONDITIONS
@@ -2437,6 +2438,29 @@ mod tests {
         let [row] = ui.conditions.as_slice() else { panic!("one condition: {:?}", ui.conditions) };
         assert_eq!((row.field, row.number), (ConditionField::Opacity, Some(f64::from(node.opacity) * 100.0)));
         assert_eq!(evaluate_query(&s, &ui.build_query(0, color_tolerance_max(s.doc().unwrap().doc.color_mode)).unwrap()).unwrap(), vec![id]);
+    }
+
+    /// Paint conditions match no group and no symbol instance, so a fill or stroke of its own gives no condition.
+    #[test]
+    fn from_selection_gives_no_paint_condition_for_art_they_never_match() {
+        for (command, field) in [("object.group", ConditionField::Type), ("symbol.new", ConditionField::Opacity)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+            let made = s.execute(command, &json!({"ids": [shape["id"]]})).unwrap();
+            let id = NodeId(made["id"].as_u64().unwrap());
+            s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+            s.execute("appearance.addStroke", &json!({"ids": [id.0]})).unwrap();
+            let node = s.doc().unwrap().doc.node(id).unwrap();
+            let (fill, stroke) = crate::color_fields::paints(node);
+            assert_eq!((fill.color().is_some(), stroke.color().is_some()), (true, true), "{command}: the art has its own paints");
+
+            let mut ui = SearchReplaceUi::default();
+            ui.populate_from_node(node);
+            assert_eq!(ui.conditions.iter().map(|row| row.field).collect::<Vec<_>>(), [field], "{command}");
+            let query = ui.build_query(0, color_tolerance_max(s.doc().unwrap().doc.color_mode)).unwrap();
+            assert_eq!(evaluate_query(&s, &query).unwrap(), [id], "{command}");
+        }
     }
 
     #[test]

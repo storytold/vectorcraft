@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Search Art and Text",
             [],
             None,
-            "{query: {scope?: {kind: \"document\"|\"selection\"}|{kind: \"artboard\", index}, conditions: [{field, op, value}], joiners?: [\"and\"|\"or\"], includeLockedHidden?: bool, roots?: [id]}} (1 to 5 conditions, joiners.len() == conditions.len()-1; value is {kind: \"text\", pattern, matchCase?, wholeWord?} | {kind: \"color\", color: color|null, tolerance?} | {kind: \"number\"|\"font\"|\"name\"|\"objectType\"|\"path\", value}) → {matched, ids}",
+            "{query: {scope?: {kind: \"document\"|\"selection\"}|{kind: \"artboard\", index}, conditions: [{field, op, value}], joiners?: [\"and\"|\"or\"], includeLockedHidden?: bool, roots?: [id]}} (1 to 5 conditions, joiners.len() == conditions.len()-1; value is {kind: \"text\", pattern, matchCase?, wholeWord?} | {kind: \"color\", color: color|null, tolerance?} | {kind: \"number\"|\"font\"|\"name\"|\"objectType\"|\"path\", value}; an unknown key at any level is an error) → {matched, ids}",
             has_doc,
             cmd_search
         ),
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Search Matches",
             [],
             None,
-            "{query: SearchQuery, index?: number} selects all matches (or the match at index % matched) with no undo entry → {matched, ids (all matches), selectedIds (actually selected after protection), selectedId?, bounds?}",
+            "{query: SearchQuery, index?: number} selects all matches (or the match at index % matched) with no undo entry; new art takes their paints, as after select.set → {matched, ids (all matches), selectedIds (actually selected after protection), selectedId?, bounds?}",
             has_doc,
             cmd_search_select
         ),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Which subset of the document to search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "index", rename_all = "camelCase")]
+#[serde(tag = "kind", content = "index", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SearchScope {
     #[default]
     /// Searches the active document.
@@ -255,7 +255,7 @@ impl PathFilter {
 
 /// Typed path sub-filter payload used when `ConditionField::Type` targets `ObjectKind::Path`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "mode", rename_all = "camelCase", from = "PathSubFilterSerde")]
 pub enum PathSubFilter {
     #[default]
     /// Matches paths without checking their properties.
@@ -284,6 +284,30 @@ pub enum PathSubFilter {
         /// Sets the optional upper bound.
         max: Option<f64>,
     },
+}
+
+/// A [`PathSubFilter`] as it is read. serde ignores the other keys of a tagged variant without fields, so `All` has
+/// braces here to refuse them.
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+enum PathSubFilterSerde {
+    All {},
+    OpenClosed { closed: bool },
+    Compound { compound: bool },
+    PointCount { min: Option<usize>, max: Option<usize> },
+    Length { min: Option<f64>, max: Option<f64> },
+}
+
+impl From<PathSubFilterSerde> for PathSubFilter {
+    fn from(read: PathSubFilterSerde) -> Self {
+        match read {
+            PathSubFilterSerde::All {} => Self::All,
+            PathSubFilterSerde::OpenClosed { closed } => Self::OpenClosed { closed },
+            PathSubFilterSerde::Compound { compound } => Self::Compound { compound },
+            PathSubFilterSerde::PointCount { min, max } => Self::PointCount { min, max },
+            PathSubFilterSerde::Length { min, max } => Self::Length { min, max },
+        }
+    }
 }
 
 impl PathSubFilter {
@@ -316,7 +340,24 @@ mod opt_color_serde {
         if v.is_null() {
             return Ok(None);
         }
-        stored_color_value(&v).filter(color_is_finite).map(Some).ok_or_else(|| serde::de::Error::custom(format!("invalid color value: {v}")))
+        let color = stored_color_value(&v).filter(color_is_finite).ok_or_else(|| serde::de::Error::custom(format!("invalid color value: {v}")))?;
+        match unknown_key(&v, &color) {
+            Some(key) => Err(serde::de::Error::custom(format!("unknown color key `{key}`"))),
+            None => Ok(Some(color)),
+        }
+    }
+
+    /// The first key of the color object `v`, read as `color`, that is neither its `model` nor one of its components.
+    fn unknown_key<'a>(v: &'a Value, color: &Color) -> Option<&'a str> {
+        let object = v.as_object()?;
+        let components: &[&str] = match color {
+            Color::Rgb { .. } => &["r", "g", "b"],
+            Color::Cmyk { .. } => &["c", "m", "y", "k"],
+            Color::Gray { .. } if object.contains_key("model") => &["k"],
+            Color::Gray { .. } => &["gray"],
+            Color::Lab { .. } => &["l", "a", "b"],
+        };
+        object.keys().map(String::as_str).find(|key| *key != "model" && !components.contains(key))
     }
 }
 
@@ -325,7 +366,7 @@ mod opt_color_serde {
 /// Uses struct variants for primitive/newtype payloads so JSON serialization works cleanly with
 /// internal tagging (`"kind": ...`) while keeping `Text` and `Color` flat.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ConditionValue {
     /// Supplies a pattern and text matching options.
     Text {
@@ -467,6 +508,7 @@ impl ConditionOp {
 
 /// One condition row in a [`SearchQuery`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchCondition {
     /// Selects the attribute to search.
     pub field: ConditionField,
@@ -543,6 +585,7 @@ impl SearchCondition {
 
 /// Complete multi-condition search query (1 to [`MAX_CONDITIONS`] conditions, `AND` binds tighter than `OR`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchQuery {
     #[serde(default)]
     /// Selects the portion of the document to search.
@@ -635,7 +678,7 @@ pub enum ReplaceAction {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase", deny_unknown_fields)]
 enum ReplaceActionSerde {
     None,
     Text(String),
@@ -651,24 +694,19 @@ enum ReplaceActionSerde {
     Shape(u64),
 }
 
-/// A swatch given in place of a color, with a tint from 0 to 100 other than its own.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SwatchValue {
-    swatch: String,
-    #[serde(default)]
-    tint: Option<f64>,
-}
-
 impl<'de> Deserialize<'de> for ReplaceAction {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        if let Some(kind) = value.get("kind").and_then(Value::as_str)
-            && matches!(kind, "fillColor" | "strokeColor")
-            && let Some(given) = value.get("value").filter(|v| v.get("swatch").is_some())
+        let mut value = Value::deserialize(deserializer)?;
+        // A color action whose value names a swatch is the swatch action, read by the same rules.
+        let linked = match value.get("kind").and_then(Value::as_str) {
+            Some("fillColor") => Some("fillSwatch"),
+            Some("strokeColor") => Some("strokeSwatch"),
+            _ => None,
+        };
+        if let Some(linked) = linked
+            && value.get("value").is_some_and(|v| v.get("swatch").is_some())
         {
-            let SwatchValue { swatch, tint } = SwatchValue::deserialize(given).map_err(serde::de::Error::custom)?;
-            return Ok(if kind == "fillColor" { Self::FillSwatch { swatch, tint } } else { Self::StrokeSwatch { swatch, tint } });
+            value["kind"] = linked.into();
         }
         let parsed: ReplaceActionSerde = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(match parsed {
@@ -841,7 +879,8 @@ fn compare_num(actual: f64, op: ConditionOp, target: f64, eps: f64) -> bool {
     }
 }
 
-fn supports_paint(n: &Node) -> bool {
+/// Checks whether fill color, stroke color and stroke weight conditions look at the node. They match no other kind.
+pub fn supports_paint(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
 }
 
@@ -1493,6 +1532,16 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
+/// Checks whether no single run of the text holds all of the bytes `a..b`.
+fn spans_runs(t: &TextObject, a: usize, b: usize) -> bool {
+    let mut end = 0;
+    !t.runs.iter().any(|run| {
+        let start = end;
+        end += run.text.len();
+        start <= a && b <= end
+    })
+}
+
 fn replace_text_node(t: &mut TextObject, rep: &str, text_ranges: Option<Vec<(usize, usize)>>, styles: &TypeStyles) -> bool {
     let plain = t.plain_text();
     // Empty text has no run that holds a range.
@@ -1511,24 +1560,20 @@ fn replace_text_node(t: &mut TextObject, rep: &str, text_ranges: Option<Vec<(usi
     if hits.is_empty() {
         return false;
     }
-    let spans_runs = |a: usize, b: usize| -> bool {
-        let mut base = 0;
-        for r in &t.runs {
-            let end = base + r.text.len();
-            if a >= base && b <= end {
-                return false;
-            }
-            base = end;
-        }
-        true
-    };
-    let multi_run = hits.iter().any(|(a, b)| spans_runs(*a, *b));
-    if multi_run || hits.iter().any(|(a, b)| plain.get(*a..*b).is_some_and(|s| s.contains('\n'))) && !rep.contains('\n') {
+    let spans = hits.iter().any(|&(a, b)| spans_runs(t, a, b));
+    let joins = hits.iter().any(|&(a, b)| plain.get(a..b).is_some_and(|s| s.contains('\n')));
+    if (spans || joins) && !rep.contains('\n') {
         let edits: Vec<_> = hits.into_iter().map(|(a, b)| (a, b, rep)).collect();
         vectorcraft_text::edit::replace_plain_each(t, &edits, styles);
     } else {
+        // Last match first: a paragraph after a break put in then takes the attributes of the one before it, not of the
+        // first one, wherever the runs end. An edit can restyle the text before it, so the runs are read for each.
         for (a, b) in hits.into_iter().rev() {
-            replace_match(t, a, b, rep, styles);
+            if spans || spans_runs(t, a, b) {
+                vectorcraft_text::edit::replace_plain(t, a, b, rep, styles);
+            } else {
+                replace_match(t, a, b, rep, styles);
+            }
         }
     }
     if t.plain_text() == plain {
@@ -2056,8 +2101,15 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
 }
 
 fn parse_query_param(p: &Value, cmd: &str) -> Result<SearchQuery> {
-    let raw = p.get("query").unwrap_or(p);
-    let query: SearchQuery = serde_json::from_value(raw.clone()).map_err(|e| bad(cmd, format!("invalid `query`: {e}")))?;
+    let raw = p.get("query").cloned().unwrap_or_else(|| {
+        // Without `query`, its keys stand beside the `index` of `edit.searchSelect`.
+        let mut keys = p.clone();
+        if let Some(keys) = keys.as_object_mut() {
+            keys.remove("index");
+        }
+        keys
+    });
+    let query: SearchQuery = serde_json::from_value(raw).map_err(|e| bad(cmd, format!("invalid `query`: {e}")))?;
     query.validate(cmd)?;
     Ok(query)
 }
@@ -2156,7 +2208,7 @@ pub(crate) fn run_structured_find_replace(s: &mut Session, p: &Value) -> Result<
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use vectorcraft_doc::ClipPaintBounds;
+    use vectorcraft_doc::{ClipPaintBounds, ParaStyle};
 
     use super::*;
 
@@ -3357,6 +3409,57 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_key_of_a_replacement_is_an_error_that_names_it() {
+        for (key, replace) in [
+            ("tnt", json!({"kind": "fillSwatch", "value": {"swatch": "Ink", "tnt": 50}})),
+            ("tnt", json!({"kind": "strokeSwatch", "value": {"swatch": "Ink", "tnt": 50}})),
+            ("tnt", json!({"kind": "fillColor", "value": {"swatch": "Ink", "tnt": 50}})),
+            ("tnt", json!({"kind": "strokeColor", "value": {"swatch": "Ink", "tnt": 50}})),
+            ("tint", json!({"kind": "fillColor", "value": {"swatch": "Ink"}, "tint": 50})),
+            ("unit", json!({"kind": "strokeWeight", "value": 2, "unit": "mm"})),
+            ("alpha", json!({"kind": "fillColor", "value": {"model": "rgb", "r": 1, "g": 0, "b": 0, "alpha": 0}})),
+        ] {
+            let error = serde_json::from_value::<ReplaceAction>(replace.clone()).unwrap_err().to_string();
+            assert!(error.contains(key), "{replace}: {error}");
+        }
+        let ink = |tint| ReplaceAction::StrokeSwatch { swatch: "Ink".into(), tint };
+        for kind in ["strokeSwatch", "strokeColor"] {
+            let read = |value: Value| serde_json::from_value::<ReplaceAction>(json!({"kind": kind, "value": value})).unwrap();
+            assert_eq!(read(json!({"swatch": "Ink"})), ink(None), "{kind}");
+            assert_eq!(read(json!({"swatch": "Ink", "tint": 50})), ink(Some(50.0)), "{kind}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_of_a_query_is_an_error_that_names_it() {
+        let (mut s, target, _, _, _) = setup_doc();
+        let name = json!({"field": "name", "op": "equals", "value": {"kind": "name", "value": "Hero Rect"}});
+        let valued = |field: &str, op: &str, value: Value| json!({"conditions": [{"field": field, "op": op, "value": value}]});
+        for (key, query) in [
+            ("includeLocked", json!({"conditions": [name], "includeLocked": true})),
+            ("ids", json!({"conditions": [name], "scope": {"kind": "selection", "ids": [target.0]}})),
+            ("matchCase", json!({"conditions": [{"field": "name", "op": "equals", "value": name["value"], "matchCase": true}]})),
+            ("matchcase", valued("text", "contains", json!({"kind": "text", "pattern": "hello", "matchcase": true}))),
+            ("tolerence", valued("fillColor", "near", json!({"kind": "color", "color": "#e53935", "tolerence": 1}))),
+            ("k", valued("fillColor", "is", json!({"kind": "color", "color": {"gray": 0.5, "k": 1}}))),
+            ("unit", valued("strokeWeight", "eq", json!({"kind": "number", "value": 3, "unit": "mm"}))),
+            ("closed", valued("type", "is", json!({"kind": "path", "value": {"mode": "all", "closed": true}}))),
+        ] {
+            let error = s.execute("edit.search", &json!({"query": query})).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")) || error.contains(&format!("\"{key}\"")), "{query}: {error}");
+        }
+        let all = valued("type", "is", json!({"kind": "path", "value": {"mode": "all"}}));
+        assert_eq!(s.execute("edit.search", &json!({"query": all})).unwrap()["matched"], 2);
+        for color in [json!({"model": "gray", "k": 0.5}), json!({"model": "lab", "l": 50, "a": 10, "b": -20})] {
+            let near = valued("fillColor", "near", json!({"kind": "color", "color": color, "tolerance": 0}));
+            assert_eq!(s.execute("edit.search", &json!({"query": near})).unwrap()["matched"], 0, "{color}");
+        }
+        // The keys of the query can stand beside `index`.
+        let found = s.execute("edit.searchSelect", &json!({"conditions": [name], "index": 0})).unwrap();
+        assert_eq!(found["selectedId"], target.0);
+    }
+
+    #[test]
     fn replacement_references_are_checked_even_when_nothing_matches() {
         let (mut s, _, _, _, _) = setup_doc();
         let query = joined(vec![named("No object by this name")], LogicOp::And);
@@ -3463,6 +3566,31 @@ mod tests {
         let (mut s, id) = text_of_runs(&[("He", RED, 12.0), ("llo", RED, 20.0), (" there", BLUE, 12.0)]);
         execute_search_replace(&mut s, &joined(vec![filled(RED)], LogicOp::And), &ReplaceAction::Text("Bye".into())).unwrap();
         assert_eq!(plain_text(&s, id), "Bye there");
+    }
+
+    #[test]
+    fn paragraph_breaks_put_in_keep_the_same_attributes_wherever_the_runs_end() {
+        let one_run = [("a\nb\nc", RED, 12.0)];
+        let run_per_paragraph = [("a\n", RED, 12.0), ("b\n", BLUE, 12.0), ("c", RED, 12.0)];
+        for runs in [&one_run[..], &run_per_paragraph[..]] {
+            let (mut s, id) = text_of_runs(runs);
+            s.edit("Set Indents", |d, _| {
+                let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("expected text") };
+                let base = t.para.clone();
+                t.set_paragraph_styles([1.0, 2.0, 3.0].map(|left_indent| ParaStyle { left_indent, ..base.clone() }).to_vec());
+                Ok(())
+            })
+            .unwrap();
+            let value = ConditionValue::Text { pattern: "\\n.".into(), match_case: false, whole_word: false };
+            let query = joined(vec![SearchCondition { field: ConditionField::Text, op: ConditionOp::Regex, value }], LogicOp::And);
+
+            let result = execute_search_replace(&mut s, &query, &ReplaceAction::Text("\nX\n".into())).unwrap();
+            assert_eq!(result, SearchReplaceResult { matched: 1, updated: 1, skipped: 0 });
+            assert_eq!(plain_text(&s, id), "a\nX\n\nX\n");
+            let NodeKind::Text(t) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected text") };
+            let indents: Vec<f64> = t.paragraph_styles().iter().map(|p| p.left_indent).collect();
+            assert_eq!(indents, [1.0, 1.0, 1.0, 2.0, 2.0], "{} runs", runs.len());
+        }
     }
 
     #[test]
@@ -3581,6 +3709,23 @@ mod tests {
         assert_eq!(keys, blend(&target).0);
         assert_eq!(matches.iter().map(|pair| pair.keys).collect::<Vec<_>>(), [keys]);
         assert_eq!(matches[0].contours, blend(&source).1[0].contours);
+    }
+
+    /// New art takes the paints of the matches selected, as it does after `select.set`.
+    #[test]
+    fn selecting_matches_loads_their_paints_for_new_art() {
+        let (mut s, red, _, _, _) = setup_doc();
+        let blue = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [blue.0], "color": BLUE})).unwrap();
+        s.execute("object.setProps", &json!({"ids": [blue.0], "name": "Blue Box"})).unwrap();
+        let query = joined(vec![named("Blue Box")], LogicOp::And);
+        for index in [json!(0), Value::Null] {
+            s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+            assert_eq!(s.paint.fill.color().map(|c| c.to_hex()).as_deref(), Some("#e53935"));
+            s.execute("edit.searchSelect", &json!({"query": query, "index": index})).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, [blue]);
+            assert_eq!(s.paint.fill.color().map(|c| c.to_hex()).as_deref(), Some(BLUE), "index {index}");
+        }
     }
 
     #[test]
