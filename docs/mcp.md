@@ -11406,7 +11406,8 @@ already walks Image Trace. Short agent entry points:
   pass its id. Redefining the symbol (`symbol.update`) reshapes every instance and keeps each change whose path the
   new art still has, less a fill or stroke the object now at that path does not draw (a change left empty is dropped);
   `symbol.breakLink` bakes the changes into the expanded art; `symbol.edit` edits the symbol's own art, and each edit
-  there keeps the changes the same way; making the symbol static drops them, and
+  there keeps the changes the same way; making the symbol static drops them, also those of instances in opacity masks and
+  in the art of other symbols, graph designs, pattern tiles and brushes, and
   so does `symbol.replace` of the whole instance with a different symbol (a replace with the instance's own symbol keeps them).
 
 ```json

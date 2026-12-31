@@ -189,12 +189,11 @@ pub(crate) fn normalize(mut art: Node) -> Result<(Node, (f64, f64), Point)> {
     Ok((art, (w, h), c))
 }
 
-fn instances_of(d: &Document, name: Option<&str>) -> Vec<NodeId> {
+/// The symbol instances on the layers.
+fn all_instances(d: &Document) -> Vec<NodeId> {
     let mut v = vec![];
     d.walk(|n| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && name.is_none_or(|x| x == symbol)
-        {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             v.push(n.id);
         }
     });
@@ -609,7 +608,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
             // A static symbol's instances drop their own appearance changes and replaced nested symbols.
             sym.dynamic = dynamic;
             super::variants::derive_variants(d, &mut wrap)?;
-            fit_overrides(d, &instances_of(d, Some(&final_name)));
+            fit_all_overrides(d, &final_name)?;
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
         // (`object::refresh_pixel_aligned`).
@@ -1014,7 +1013,10 @@ fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut Wrap
                 *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &Arc::new(art.clone()), wrap)?);
             }
         }
-        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        let edited = json!(b);
+        if edited != base {
+            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, edited);
+        }
     }
     Ok(())
 }
@@ -2135,8 +2137,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     let style_fill = if tool == "style" { chosen_style_fill(&st.doc, p, method == Method::Average && !shift, C)? } else { None };
     let candidates: Vec<NodeId> = {
         let d = &st.doc;
-        let mut v =
-            if st.selection.is_empty() { instances_of(d, None) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
+        let mut v = if st.selection.is_empty() { all_instances(d) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
         let editable = st.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
