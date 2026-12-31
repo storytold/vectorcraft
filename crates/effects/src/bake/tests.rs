@@ -8466,6 +8466,18 @@ fn a_symbol_added_in_place_of_a_dropped_one_is_looked_through() {
     assert_eq!((before, reaches_repeater(&d, &shows("Copies"), false)), ([false, false], true));
 }
 
+/// A symbol that gets another name and keeps its art is found by the new name and not by the old one.
+#[test]
+fn a_symbol_with_a_new_name_and_the_same_art_is_looked_through() {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Before", distorted_repeater(900)));
+    let _reached = ReachedBefore::enter();
+    let found = |d: &Document| ["Before", "After"].map(|name| reaches_repeater(d, &shows(name), false));
+    let before = found(&d);
+    d.symbols[0].name = "After".into();
+    assert_eq!([before, found(&d)], [[true, false], [false, true]]);
+}
+
 /// An instance whose only effect is a shadow on its fill stays an instance with that effect, and counts for
 /// the warning, when the distorted Repeater in its symbol's art does not fit: art with the Repeater live in
 /// it could not have the shadow.
