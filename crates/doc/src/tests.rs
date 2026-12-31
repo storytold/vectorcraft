@@ -2905,6 +2905,53 @@ fn mask_edit_naming_art_leaves_it() {
     assert_eq!(d.mask_edit, None);
 }
 
+/// A copy whose nodes were written again with the values they had is unchanged. Changes to art, document state,
+/// allocated IDs, link identities and replacement art for placed files count.
+#[test]
+fn a_document_is_unchanged_while_every_value_is_the_same() {
+    let (before, a, _) = doc_with_rects();
+    let mut d = before.clone();
+    d.node_mut(a).unwrap().locked = false;
+    assert!(!Arc::ptr_eq(&d.layers[0], &before.layers[0]) && d.unchanged_since(&before));
+
+    let mut moved = d.clone();
+    moved.node_mut(a).unwrap().locked = true;
+    assert!(!moved.unchanged_since(&before));
+    let mut retitled = d.clone();
+    retitled.title = "Other".into();
+    assert!(!retitled.unchanged_since(&before));
+    let mut unresolved = d.clone();
+    unresolved.unresolved_fonts.insert(("Gone".into(), "Regular".into()));
+    assert!(!unresolved.unchanged_since(&before));
+    let mut numbered = d.clone();
+    numbered.alloc_id();
+    assert!(!numbered.unchanged_since(&before));
+    d.link_given.set(a, links::LinkGiven::new());
+    assert!(!d.unchanged_since(&before));
+
+    let mut host = before;
+    let placement = PlacedDocument {
+        link: LinkInfo::new("placed-unchanged-test.vectorcraft"),
+        key: "placed-unchanged-test".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 40.0,
+        height: 40.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"placed-unchanged-test".to_vec());
+    let art = Node::group(NodeId(0), vec![Arc::new(host.node(a).unwrap().clone())]);
+    placed_document::prime(&placement, blob.bytes.clone(), (Document::new(40.0, 40.0), art, Rect::new(0.0, 0.0, 40.0, 40.0)));
+    host.images.insert(placement.key.clone(), blob);
+    let id = host.alloc_id();
+    host.insert(Some(host.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placement.clone())))).unwrap();
+    let before = host.with_placed_art().into_owned();
+    let mut replaced = before.clone();
+    replaced.set_placed_art(&placement.key, Arc::new(Node::group(NodeId(0), vec![])));
+    assert!(!replaced.unchanged_since(&before));
+}
+
 /// The debug text of a document leaves out the counts of font and plug-in changes it was last
 /// evaluated at, and still shows a change of its content.
 #[test]
