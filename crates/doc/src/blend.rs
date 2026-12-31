@@ -12435,6 +12435,18 @@ mod tests {
         assert_eq!((paired.stations.map(|s| s.len()), refined), (Some(5), 0), "two keys that are one curve use the limit");
     }
 
+    /// A round of splits keeps every station it starts from, or adds nothing when it would pass the
+    /// contour's limit.
+    #[test]
+    fn a_round_of_splits_past_the_contour_limit_adds_nothing() {
+        let (stations, poor, good) = ([0.0, 0.5, 1.0], [1.0, 1.0], [0.0, 0.0]);
+        assert_eq!(split_station_intervals(&stations, &poor, &good, 5), Some(vec![0.0, 0.25, 0.5, 0.75, 1.0]));
+        assert_eq!(split_station_intervals(&stations, &good, &poor, 4), None);
+        assert_eq!(split_station_intervals(&stations, &good, &good, 5), None, "there is nothing to split");
+    }
+
+    /// A curve whose start handle is far shorter than any piece of it cannot be followed closely, so
+    /// the pair takes the plain blend and leaves the shared limit to other contours.
     #[test]
     fn poor_refinement_falls_back_without_spending_the_limit() {
         let (start, end) = (Point::ZERO, Point::new(1000.0, 0.0));
