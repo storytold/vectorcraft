@@ -13,6 +13,17 @@ fn settings(background: Background) -> Settings {
 }
 
 #[test]
+fn blank_crlf_lines_in_a_color_list_are_ignored() {
+    use serde_json::json;
+
+    for cmd in ["addon.image.colorMask", "addon.image.removeBackground"] {
+        let array = Settings::read(&json!({"background": "colors", "colors": ["#fff", "#000"]}), cmd).unwrap();
+        let lines = Settings::read(&json!({"background": "colors", "colors": "#fff\r\n\r\n#000"}), cmd).unwrap();
+        assert_eq!(lines, array);
+    }
+}
+
+#[test]
 fn tolerance_and_softness_set_how_near_a_color_is_cleared() {
     // White; 1.96 % from white; 21.6 % from white.
     let px = [WHITE, [250, 250, 250, 255], [200, 200, 200, 255]];
