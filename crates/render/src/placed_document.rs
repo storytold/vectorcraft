@@ -2337,7 +2337,7 @@ pub(crate) fn painted_past_crop(doc: &Document, p: &PlacedDocument) -> Option<Re
     }
     let past = match read_in(doc, p) {
         Some(read) => past_bitmap(p, &read),
-        None => lock(&PAST_BITMAPS).get(&p.key).cloned()?,
+        None => remembered_past(p)?,
     };
     Some(p.art_xf(past.frame)?.transform_rect_bbox(past.painted?))
 }
@@ -2362,10 +2362,26 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
     Some(painted.filter(|b| b.is_finite() && !read.frame.inflate(0.01, 0.01).contains_rect(*b)))
 }
 
-/// The [`PastBitmap`] of the files looked at last, by key, up to [`PAST_BITMAPS_KEPT`]: it also tells of a
-/// file whose read was let go ([`ask_for_let_go_file`]).
-static PAST_BITMAPS: LazyLock<Mutex<HashMap<String, PastBitmap>>> = LazyLock::new(Default::default);
+/// The [`PastBitmap`] of the files looked at last, by [`past_key`], up to [`PAST_BITMAPS_KEPT`]: it also
+/// tells of a file whose read was let go ([`ask_for_let_go_file`]).
+static PAST_BITMAPS: LazyLock<Mutex<HashMap<PastKey, PastBitmap>>> = LazyLock::new(Default::default);
 const PAST_BITMAPS_KEPT: usize = 1024;
+
+/// The key of a file, the folder it is in and the number of the caller that reads it.
+type PastKey = (String, String, u64);
+
+/// The [`PastKey`] of `p`'s file here: equal files in two folders, and the reads of two callers, can show
+/// different linked files.
+fn past_key(p: &PlacedDocument) -> PastKey {
+    use vectorcraft_doc::placed_document::{caller_number, link_folder};
+    (p.key.clone(), link_folder(&p.link.path).to_owned(), caller_number())
+}
+
+/// What was found last of `p`'s file ([`past_bitmap`]), also after its read was let go.
+fn remembered_past(p: &PlacedDocument) -> Option<PastBitmap> {
+    let key = past_key(p);
+    lock(&PAST_BITMAPS).get(&key).cloned()
+}
 
 /// Whether the art of `p`'s file, which `n` shows, draws what its bitmap cannot show, so that `n` is
 /// drawn exactly. False while the file is not at hand, and for one of more than [`MOST_EXACT_OBJECTS`]
@@ -2380,7 +2396,8 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
     let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
-    if let Some(known) = lock(&PAST_BITMAPS).get(&p.key).filter(current) {
+    let key = past_key(p);
+    if let Some(known) = lock(&PAST_BITMAPS).get(&key).filter(current) {
         return known.clone();
     }
     let few = few_objects(read);
@@ -2394,10 +2411,14 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
         return found;
     }
     let mut known = lock(&PAST_BITMAPS);
-    if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&p.key) {
-        known.clear();
+    if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&key) {
+        // One goes, whichever comes first, and the others stay known.
+        let other = known.keys().next().cloned();
+        if let Some(other) = other {
+            known.remove(&other);
+        }
     }
-    known.insert(p.key.clone(), found.clone());
+    known.insert(key, found.clone());
     found
 }
 
@@ -2436,7 +2457,7 @@ fn ask_for_let_go_file(f: &Frame, n: &Node, p: &PlacedDocument) {
         let key = bitmap_key(f, p, &vectorcraft_color::cms::active());
         key.is_some_and(|(key, _)| lock(&BITMAPS).map.get(&key).is_some_and(|b| b.inputs.image_places))
     };
-    let past = || lock(&PAST_BITMAPS).get(&p.key).is_some_and(|past| past.shows_in(n));
+    let past = || remembered_past(p).is_some_and(|past| past.shows_in(n));
     if past() || vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
         ask_for_file(f, p.clone(), |p| {
             let times = lock(&FILE_READS).get(&unread_key(p)).map_or(0, |known| known.times);
@@ -3116,6 +3137,35 @@ mod tests {
         frame();
         vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
         assert_eq!([frame(), frame()], [[0, 0, 255, 255], [0, 0, 0, 255]], "the bitmap, then the file");
+    }
+
+    /// Of equal files in two folders, whose linked files differ, one blends with the art below. What was
+    /// found of each is remembered for its own folder, whichever was looked at last.
+    #[test]
+    fn what_a_file_draws_past_its_bitmap_is_remembered_for_its_folder() {
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::placed_document::{prime, read_cached_file};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let blob = ImageBlob::new("application/json", b"past-in-two-folders".to_vec());
+        let reads = [("/art/one/card.vectorcraft", BlendMode::Multiply), ("/art/two/card.vectorcraft", BlendMode::Normal)].map(|(path, blend)| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look);
+            page.blend = blend;
+            let mut file = Document::new(40.0, 20.0);
+            // A file with images can link to them, so its read counts for one folder only.
+            file.images.insert("linked".into(), ImageBlob::new("image/png", path.as_bytes().to_vec()));
+            let p = linked_placement("past-in-two-folders", path);
+            prime(&p, blob.bytes.clone(), (file, Node::group(NodeId(1), vec![Arc::new(page)]), frame));
+            let read = read_cached_file(&p, &blob.bytes).expect("the read");
+            (p, read)
+        });
+        for (p, read) in &reads {
+            past_bitmap(p, read);
+        }
+        assert_eq!(reads.each_ref().map(|(p, _)| remembered_past(p).map(|past| past.blends)), [Some(true), Some(false)]);
     }
 
     /// The art of a file is not measured again while it is being measured, so that a file whose art shows

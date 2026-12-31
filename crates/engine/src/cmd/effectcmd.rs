@@ -3463,15 +3463,12 @@ fn expanded_parts(
         keep_one_element(&mut group, parts_can_knock_out(&n), raster.knocked_out);
         let before = out.len();
         let painted = clip.is_some() && n.clipping_path().is_some_and(|c| effects::clip_paints_kept(c));
-        let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
-        let budget = (raster.images, raster.pixels, raster.blends_lost, raster.random_blend_refused);
+        let discards = painted || has_seeded_frame(&group);
+        let unexpanded = Unexpanded::of(d, discards && effects::shows_placed_document(&d.symbol_boxes(), &n), discards, raster);
         let (left, wrap_dropped) = (raster.left_counts(), raster.wrap_dropped);
         let restore = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
             out.truncate(before);
-            if let Some(keys) = &images {
-                d.images.retain(|key, _| keys.contains(key));
-            }
-            (raster.images, raster.pixels, raster.blends_lost, raster.random_blend_refused) = budget;
+            unexpanded.restore(d, raster);
             raster.wrap_dropped = wrap_dropped;
         };
         let mut reserved = vec![];
@@ -3722,6 +3719,43 @@ fn restore_document(d: &mut Document, before: Document) {
     d.raise_next_id(next);
 }
 
+/// What an expansion that can be discarded adds to and takes from, as it was before.
+struct Unexpanded {
+    /// Kept when resources of placed files can join the document.
+    document: Option<Document>,
+    /// The keys of the document's images, without a document.
+    images: Option<HashSet<String>>,
+    /// The images and pixels that the raster budget had left, and whether a blend mode was lost.
+    budget: (u32, u64, bool),
+    random_blend_refused: bool,
+}
+
+impl Unexpanded {
+    /// `joins`: whether resources of placed files can join `d`. `images`: whether to discard the images
+    /// that the expansion makes.
+    fn of(d: &Document, joins: bool, images: bool, raster: &RasterBudget) -> Self {
+        Self {
+            document: joins.then(|| d.clone()),
+            images: (images && !joins).then(|| d.images.keys().cloned().collect()),
+            budget: (raster.images, raster.pixels, raster.blends_lost),
+            random_blend_refused: raster.random_blend_refused,
+        }
+    }
+
+    /// Discard what the expansion made. [`RasterBudget::random_blend_refused`] goes back only with the
+    /// document: resources that stay in it keep their warning. The ids given out since stay used, since an
+    /// [`AppearanceSkip`] can list them.
+    fn restore(&self, d: &mut Document, raster: &mut RasterBudget) {
+        if let Some(before) = &self.document {
+            restore_document(d, before.clone());
+            raster.random_blend_refused = self.random_blend_refused;
+        } else if let Some(keys) = &self.images {
+            d.images.retain(|key, _| keys.contains(key));
+        }
+        (raster.images, raster.pixels, raster.blends_lost) = self.budget;
+    }
+}
+
 /// Bring the images, patterns, symbols, brushes and swatches that the members of `art`, a group or layer
 /// made in `within` ([`solids_document`]), use into `d`, or those that `art` itself uses when it is another
 /// object. The objects of `d` among them stay on their perspective planes. Sets
@@ -3897,32 +3931,22 @@ fn expanded_effects(
     // Is `n` in `out` yet?
     let mut listed_n = false;
     // If expansion leaves `n` as it is, discard the images made for it and its pieces.
-    let images_before = (effects::has_adjustment(&n)
+    let makes_images = effects::has_adjustment(&n)
         || !rasterfx::raster_fx(&n).is_empty()
         || matches!(n.kind, NodeKind::SymbolInstance { .. })
         || effects::has_crop_marks(&n)
         || carries_copies(&n)
-        || holds_seeded(d, &n))
-    .then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
-    // What the raster budget had left before those expansions: it gets back what they took.
-    let budget_before = (raster.images, raster.pixels, raster.blends_lost, raster.random_blend_refused);
+        || holds_seeded(d, &n);
     let left_before = raster.left_counts();
     let refusals = raster.refusals;
-    // The document before the solids of a placed document in `n` bring resources of its file in.
-    let document_before = joins_resources(d, &n).then(|| d.clone());
+    // The document before the art of a placed document in `n` brings resources of its file in, and what
+    // the raster budget had left.
+    let unexpanded = Unexpanded::of(d, joins_resources(d, &n), makes_images, raster);
     // `n` stays as it is: `out` lists nothing of it, and the document and the raster budget lose
     // what expanding it added and took.
     let leave = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
         out.truncate(listed_before);
-        if let Some(before) = &document_before {
-            // The ids given out since stay used: `skip` can list them.
-            let next = d.peek_next_id();
-            *d = before.clone();
-            d.raise_next_id(next);
-        } else if let Some(keys) = &images_before {
-            d.images.retain(|k, _| keys.contains(k));
-        }
-        (raster.images, raster.pixels, raster.blends_lost, raster.random_blend_refused) = budget_before;
+        unexpanded.restore(d, raster);
         raster.leave_parent(left_before);
         raster.note_refused(id, refusals);
     };
@@ -4048,7 +4072,7 @@ fn expanded_effects(
         return None;
     };
     // The brushes of placed files that the solids of those copies use have joined the library.
-    let copied_brushes = (copied && document_before.is_some()).then(|| vectorcraft_brush::library(d));
+    let copied_brushes = (copied && unexpanded.document.is_some()).then(|| vectorcraft_brush::library(d));
     let brushes = copied_brushes.as_deref().unwrap_or(brushes);
     // A symbol instance with a color adjustment has become its art, and a live object or an object
     // with solids whose copies carry its raster effects the group of those copies.

@@ -1301,11 +1301,19 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     appearance.add_warning(&mut reply);
     undone.add_warnings(&mut reply);
     fill_effects.add_warnings(&mut reply);
-    for note in &passes.warnings {
-        append_warning(&mut reply, note);
-    }
+    add_pass_warnings(&mut reply, &passes.warnings);
     own_paint::report_left(&mut reply, &left_live);
     Ok(reply)
+}
+
+/// Add `warnings`, those of the expansion of placed documents, to Expand's `reply`, but for those that an
+/// earlier step gave there.
+fn add_pass_warnings(reply: &mut Value, warnings: &[String]) {
+    for warning in warnings {
+        if !reply["warningDetails"].as_array().is_some_and(|given| given.iter().any(|detail| detail == warning)) {
+            append_warning(reply, warning);
+        }
+    }
 }
 
 /// Expand the envelopes in the selection, except those in `held`. `e`, what the selection holds, follows, as
@@ -2459,7 +2467,8 @@ mod blend_id_tests {
 #[cfg(test)]
 mod warning_tests {
     use super::{
-        AppearanceExpansion, FACES_LEFT, FILLS_LEFT, FillEffects, NodeId, PatternsKept, TILE_ART_LEFT, TILES_LEFT, WRAPS_DROPPED, json, warn_dropped,
+        AppearanceExpansion, FACES_LEFT, FILLS_LEFT, FillEffects, NodeId, PatternsKept, TILE_ART_LEFT, TILES_LEFT, WRAPS_DROPPED, add_pass_warnings,
+        json, warn_dropped,
     };
     use crate::cmd::patterncmds::report_linked_sampled_symbols;
 
@@ -2491,6 +2500,13 @@ mod warning_tests {
         step(&[WRAPS_DROPPED, RANDOM_BLEND_REFUSED]).add_warning(&mut reply);
         assert_eq!(reply["warning"], json!(format!("{WRAPS_DROPPED}; {RANDOM_BLEND_REFUSED}")));
         assert_eq!(reply["warningDetails"], json!([WRAPS_DROPPED, RANDOM_BLEND_REFUSED]));
+
+        // As Expand adds them: those of Expand Appearance first, then those of the placed documents.
+        let mut reply = json!({});
+        step(&[WRAPS_DROPPED, RANDOM_BLEND_REFUSED]).add_warning(&mut reply);
+        add_pass_warnings(&mut reply, &[RANDOM_BLEND_REFUSED.to_owned(), TILES_LEFT.to_owned()]);
+        assert_eq!(reply["warning"], json!(format!("{WRAPS_DROPPED}; {RANDOM_BLEND_REFUSED}; {TILES_LEFT}")));
+        assert_eq!(reply["warningDetails"], json!([WRAPS_DROPPED, RANDOM_BLEND_REFUSED, TILES_LEFT]));
     }
 
     /// Objects held by Expand Appearance give Expand a 3D faces reason once per reply.
