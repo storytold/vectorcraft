@@ -2261,6 +2261,7 @@ impl Session {
             isolation: st.isolation,
             isolation_changes: st.isolation_changes,
             perspective_again: None,
+            artboards_again: None,
             plane_placed: None,
             caps_lock: None,
             repeater_last: None,
@@ -2392,6 +2393,8 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
+            it.perspective_again = None;
+            it.artboards_again = None;
             it.repeater_last = None;
             // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
@@ -2706,6 +2709,7 @@ impl Session {
             it.swatch_edits.iter().take(it.swatch_edits.len().saturating_sub(it.delivered_swatch_edits.len())).cloned().collect();
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
+        let artboards_again = it.artboards_again.take();
         let plane_placed = it.plane_placed;
         let repeater_last = it.repeater_last.take();
         let plugin_gesture = it.tool && plugin_tool;
@@ -2771,10 +2775,12 @@ impl Session {
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
             Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
+        } else if cmd::repeats_artboards(&preview.0) && changed {
+            artboards_again.map(|again| LastTransform::Artboards(Box::new(again)))
         } else {
             None
         };
-        let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
+        let repeat_preview_transform = (preview.0 == "object.transform" || cmd::repeats_artboards(&preview.0)) && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
             crate::history::TransformAgain::record(st, changed, transform, perspective_again);
         }

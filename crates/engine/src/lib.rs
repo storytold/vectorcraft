@@ -850,8 +850,8 @@ pub use history::{
     BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
     default_history_budget,
 };
+pub use interaction::{ArtboardsAgain, Interaction, LastTransform, UndoGroup, UndoScope};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
-pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{
     CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference,
     UnreadPreference,

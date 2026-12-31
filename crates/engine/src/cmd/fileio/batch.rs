@@ -346,10 +346,10 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             return Err(e);
         }
     };
-    let committed_transform = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true)
-        .then(|| cmds.first().filter(|step| step["command"] == "object.transform"))
-        .flatten()
-        .and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true).then(|| cmds.first()).flatten();
+    let committed_transform =
+        committed.filter(|step| step["command"] == "object.transform").and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed_artboards = committed.and_then(|step| step["command"].as_str()).is_some_and(crate::cmd::repeats_artboards);
     let committed_doc = active.and_then(|index| start.get(index)).map(|st| st.uid);
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
@@ -372,12 +372,14 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 }
                 let changed = !Arc::ptr_eq(&it.doc, &st.doc);
                 let perspective_again = it.perspective_again.take();
+                let artboards = it.artboards_again.take().filter(|_| committed_artboards);
                 st.keep_interaction(it);
+                let artboards = artboards.map(|again| crate::LastTransform::Artboards(Box::new(again)));
                 if Some(st.uid) == committed_doc
                     && changed
-                    && let Some(transform) = &committed_transform
+                    && let Some(transform) = committed_transform.clone().or(artboards)
                 {
-                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
+                    crate::history::TransformAgain::record(st, true, Some(transform), perspective_again);
                 }
             }
         }
