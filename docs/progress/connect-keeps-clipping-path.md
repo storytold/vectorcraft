@@ -1,0 +1,1 @@
+A Pencil stroke or a Join tool scrub that ends on the clipping path of a group or a layer no longer joins that path on to another one, which removed it and left the group without its clipping path. `path.freehand` and `brush.freehand` refuse a `connect` that names one, and `path.joinScrub` passes over it. Headline numbers unchanged.

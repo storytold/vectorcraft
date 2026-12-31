@@ -9,7 +9,9 @@ use craft::behavior::{DisplayOrder, ItemSource};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Politeness, Props as _, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, announce,
+};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::list::{Finding, FindingsList, FindingsWords, ListRow, Severity};
@@ -33,6 +35,8 @@ pub(crate) struct PreflightPanel {
     pub(crate) cache: Cache,
     /// The document and finding for the open row menu. Report positions can change on recheck.
     menu: Option<(u64, Value)>,
+    /// The document whose panel last showed that it was waiting for fonts.
+    loading_fonts_for: Option<u64>,
 }
 
 /// What the user chose to check.
@@ -40,17 +44,19 @@ pub(crate) struct PreflightPanel {
 pub(crate) struct Options {
     output: usize,
     active_only: bool,
+    saved_print_scope: bool,
     min_ppi: f64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { output: 0, active_only: false, min_ppi: 300.0 }
+        Self { output: 0, active_only: false, saved_print_scope: false, min_ppi: 300.0 }
     }
 }
 
-/// Document identity, revision, output, artboard scope, resolution threshold, and stroke trimming for output warnings.
-type ReportKey = (u64, u64, usize, Option<usize>, u64, Option<u64>);
+/// Document identity, revision, output, artboard scope, resolution threshold, stroke trimming for output warnings, and
+/// the paper of a document never set up for the print output.
+type ReportKey = (u64, u64, usize, Option<usize>, bool, u64, Option<u64>, Option<crate::caches::FirstPaper>);
 
 /// The last report and what it was made for.
 #[derive(Clone, Debug, Default)]
@@ -68,10 +74,12 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let o = app.ui.preflight_panel.options.clone();
     let Some(st) = app.session.active() else { return Cache::default() };
     let (uid, revision) = (st.uid, st.revision);
-    let board = o.active_only.then(|| app.view().map_or(0, |v| v.artboard));
+    let saved_print = o.output == 1 && o.saved_print_scope;
+    let board = (o.active_only && !saved_print).then(|| app.view().map_or(0, |v| v.artboard));
     let trim =
         (o.output == 1 || o.output == 0 && st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(vectorcraft_render::effects::stroke::trim_key);
-    let key = Some((uid, revision, o.output, board, o.min_ppi.to_bits(), trim));
+    let paper = if o.output == 1 { crate::caches::first_paper(&app.session, &st.doc) } else { None };
+    let key = Some((uid, revision, o.output, board, saved_print, o.min_ppi.to_bits(), trim, paper));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
     let due = force || c.key != key || now - c.at >= RECHECK;
@@ -79,7 +87,9 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     if due || links_changed {
         let output = ["pdf", "print", "screen"].get(o.output).copied().unwrap_or("pdf");
         let mut params = json!({ "output": output, "minPpi": o.min_ppi });
-        if let Some(i) = board {
+        if saved_print {
+            params["savedPrintScope"] = json!(true);
+        } else if let Some(i) = board {
             params["artboards"] = json!([i]);
         }
         let (report, error) = match app.session.preflight_panel_report(&params) {
@@ -115,7 +125,7 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-fn reason(code: &str) -> &str {
+pub(crate) fn reason(code: &str) -> &str {
     match code {
         "missingFont" => tl!("Missing font; fallback will be used"),
         "substitutedFont" => tl!("Missing font style; closest style will be used"),
@@ -136,7 +146,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
     let selected = match app.run("select.set", json!({ "ids": ids })) {
         Ok(result) => result,
         Err(error) => {
-            app.ui.status = error;
+            app.status(error);
             return;
         }
     };
@@ -146,12 +156,12 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
     if found > 0
         && let Err(error) = app.run(crate::addons::arrange::ZOOM, json!({}))
     {
-        app.ui.status = error;
+        app.status(error);
         return;
     }
     let warning = tl!("Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.");
     if found < ids.len() {
-        app.ui.status = warning.to_string();
+        app.status(warning);
     } else if app.ui.status == warning {
         app.ui.status.clear();
     }
@@ -283,12 +293,12 @@ fn output_names(lang: crate::i18n::Lang) -> [&'static str; 3] {
     [crate::i18n::tr(lang, "PDF"), crate::i18n::tr(lang, "Print"), screen]
 }
 
-/// The Output, Minimum PPI, Active Artboard Only and Recheck controls; true when Recheck was pressed.
+/// The output, threshold, artboard scope and Recheck controls; true when Recheck was pressed.
 fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let current = app.ui.preflight_panel.options.clone();
     let outputs: Vec<Entry<usize>> =
         output_names(crate::i18n::current()).into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
-    let (mut output, mut ppi, mut active_only, mut force) = (None, None, None, false);
+    let (mut output, mut ppi, mut active_only, mut saved_print, mut force) = (None, None, None, None, false);
     FieldGroup::new(tl!("Preflight Options").to_owned()).show(ui, |ui, _| {
         Field::new(tl!("Output:").to_owned()).show(ui, |ui, _| {
             // The output also resets Minimum PPI: keep both until the choice is confirmed.
@@ -308,7 +318,21 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .landed()
                 .and_then(|v| *v);
         });
-        active_only = Checkbox::new(Bind::given(current.active_only)).label(tl!("Active Artboard Only").to_owned()).show(ui).events.landed().copied();
+        if current.output == 1 {
+            saved_print = Checkbox::new(Bind::given(current.saved_print_scope))
+                .label(tl!("Use Print Artboard Settings").to_owned())
+                .show(ui)
+                .events
+                .landed()
+                .copied();
+        }
+        active_only = Checkbox::new(Bind::given(current.active_only))
+            .label(tl!("Active Artboard Only").to_owned())
+            .enabled(!(current.output == 1 && current.saved_print_scope))
+            .show(ui)
+            .events
+            .landed()
+            .copied();
         force = Button::new(tl!("Recheck").to_owned()).show(ui).clicks == 1;
     });
     let options = &mut app.ui.preflight_panel.options;
@@ -322,12 +346,18 @@ fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     if let Some(on) = active_only {
         options.active_only = on;
     }
+    if let Some(on) = saved_print {
+        options.saved_print_scope = on;
+    }
     force
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(document) = app.session.active().map(|st| st.uid) else {
         app.ui.preflight_panel.menu = None;
+        if !ui.is_sizing_pass() {
+            app.ui.preflight_panel.loading_fonts_for = None;
+        }
         Notice::new(Tone::Neutral, tl!("Open a document to check it before delivery.").to_owned())
             .title(tl!("Production Preflight").to_owned())
             .layout(NoticeLayout::Centred)
@@ -336,18 +366,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let force = options(app, ui);
     Divider::horizontal().show(ui);
+    if !ui.is_sizing_pass() && app.ui.preflight_panel.loading_fonts_for != Some(document) {
+        app.ui.preflight_panel.loading_fonts_for = None;
+    }
     if app.session.active().is_some_and(|st| st.interaction.is_some()) || app.session.tool_busy() {
         app.ui.preflight_panel.menu = None;
         Notice::new(Tone::Neutral, tl!("Preflight updates when the edit finishes.").to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
+    // Keep the loading notice until the installed fonts are read and the document has reflowed.
+    let fonts_loading = app.session.awaits_fonts();
+    let needs_reflow = app.ui.preflight_panel.loading_fonts_for == Some(document) && app.session.type_out_of_date();
+    if fonts_loading || needs_reflow {
+        app.ui.preflight_panel.menu = None;
+        if !ui.is_sizing_pass() {
+            app.ui.preflight_panel.loading_fonts_for = Some(document);
+        }
+        Notice::new(Tone::Neutral, tl!("Loading fonts…").to_owned()).layout(NoticeLayout::Centred).show(ui);
+        return;
+    }
     let cache = cached(app, ui, force);
+    let fonts_finished = !ui.is_sizing_pass() && app.ui.preflight_panel.loading_fonts_for.take() == Some(document);
     if let Some(error) = cache.error {
         app.ui.preflight_panel.menu = None;
-        Notice::new(Tone::Bad, crate::i18n::msg(&error)).title(tl!("Preflight could not complete").to_owned()).layout(NoticeLayout::Centred).show(ui);
+        let title = tl!("Preflight could not complete");
+        let detail = crate::i18n::msg(&error);
+        if fonts_finished {
+            announce(ui.ctx(), format!("{title}. {detail}"), Politeness::Polite);
+        }
+        Notice::new(Tone::Bad, detail).title(title.to_owned()).layout(NoticeLayout::Centred).show(ui);
         return;
     }
     results(app, ui, document, &cache.report, &cache.entries);
+    if fonts_finished {
+        announce(ui.ctx(), tl!("Preflight results updated."), Politeness::Polite);
+    }
 }
 
 fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value, entries: &[Entry_]) {
@@ -400,7 +453,12 @@ fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value,
     }
     for (command, params) in pending.into_inner() {
         // A failed command leaves the findings as they were; the next recheck shows the truth.
-        app.run(command, params).ok();
+        if command == "links.update" {
+            let done = super::links::update_from_menu(app, params);
+            super::links::say_failure(app, done);
+        } else {
+            app.run(command, params).ok();
+        }
     }
     for check in rows.checks.iter().filter(|c| c["notChecked"].as_u64().unwrap_or(0) > 0) {
         let _ = check;

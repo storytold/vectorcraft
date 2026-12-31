@@ -1,0 +1,1 @@
+The selection tools pick a clip group by the edge of its clipping path when that path is a guide and guides are shown and unlocked, also when its layer holds other art. They pick an instance of a symbol made of such a group the same way. A press there passed through.

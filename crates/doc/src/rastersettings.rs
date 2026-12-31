@@ -122,6 +122,16 @@ impl RasterEffectsSettings {
         }
         self.color_model.convert_pixels(pixels, white);
     }
+
+    /// [`Self::finish_pixels`] for the coverage of pixels that hold ink amounts, in the document's
+    /// color model: a white background adds no ink, so only the coverage changes.
+    pub fn finish_coverage(&self, alpha: &mut [u8]) {
+        if self.background == Background::White {
+            for a in alpha.iter_mut().filter(|a| !(self.clipping_mask && **a == 0)) {
+                *a = 255;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +158,19 @@ mod tests {
         let bitmap = RasterEffectsSettings { color_model: RasterColorModel::Bitmap, background: Background::White, ..d };
         assert_eq!(finish(bitmap.clone(), [255, 0, 0, 255]), [0, 0, 0, 255]);
         assert_eq!(finish(bitmap, [0, 255, 0, 255]), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_white_background_covers_ink_pixels_as_it_covers_colors() {
+        let coverage = |s: &RasterEffectsSettings| {
+            let mut alpha = [0, 100, 255];
+            s.finish_coverage(&mut alpha);
+            alpha
+        };
+        let white = RasterEffectsSettings { background: Background::White, ..Default::default() };
+        let masked = RasterEffectsSettings { clipping_mask: true, ..white.clone() };
+        let clear = RasterEffectsSettings { clipping_mask: true, ..Default::default() };
+        assert_eq!((coverage(&clear), coverage(&white), coverage(&masked)), ([0, 100, 255], [255; 3], [0, 255, 255]));
     }
 
     /// Bitmap on a transparent background leaves opaque black and clear pixels only.

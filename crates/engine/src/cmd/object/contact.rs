@@ -4,10 +4,11 @@
 //! at every position across the axis, seen from either end. Two objects touch where the far
 //! silhouette of one meets the near silhouette of the other.
 
+use super::{EngineError, Result};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, kurbo::PathEl};
 use std::cell::Cell;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, SymbolBoxes};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, SymbolBoxes, cancel};
+use vectorcraft_render::effects::{self, preview::BrushBoxes};
 
 /// Objects whose spans across the axis overlap by no more than this pass each other: edges that
 /// line up exactly overlap by rounding errors.
@@ -23,6 +24,45 @@ const MAX_SEGMENTS: usize = 1 << 20;
 const EXPANSION: usize = 16;
 /// How deep groups, symbols and live objects are followed. Deeper ones are measured by their box.
 const MAX_DEPTH: usize = 64;
+/// Most work one command does to follow its objects and place them. A step compares two pieces or
+/// looks at one placed object. It is above what the limits for one object add up to.
+const MAX_WORK: usize = 1 << 30;
+/// How many steps one segment or member read for an outline counts as.
+const OUTLINE_STEPS: usize = 16;
+/// How many steps run between two looks at whether the command was canceled.
+const CHECK_EVERY: usize = 1 << 16;
+
+/// The work one command may still do.
+pub(super) struct Work {
+    left: usize,
+    /// The steps since the last look at whether the command was canceled.
+    unchecked: usize,
+    /// The brushes of the document, read once for all of its objects.
+    brushes: BrushBoxes,
+}
+
+impl Work {
+    pub(super) fn new() -> Self {
+        Self::up_to(MAX_WORK)
+    }
+
+    pub(super) fn up_to(left: usize) -> Self {
+        Self { left, unchecked: 0, brushes: BrushBoxes::default() }
+    }
+
+    /// Takes `steps` from what is left. An error when there is not that much. Every [`CHECK_EVERY`]
+    /// steps it looks whether the command was canceled, which is an error too.
+    fn spend(&mut self, steps: usize) -> Result<()> {
+        let left = self.left.checked_sub(steps);
+        self.left = left.ok_or_else(|| EngineError::Other("the selection takes too much work to push together; select fewer objects".into()))?;
+        self.unchecked += steps;
+        if self.unchecked >= CHECK_EVERY {
+            self.unchecked = 0;
+            cancel::check()?;
+        }
+        Ok(())
+    }
+}
 
 /// A straight piece of a silhouette: the part from `lo` to `hi` across the axis of the line through
 /// two points, each given as (position across the axis, position along it).
@@ -108,12 +148,14 @@ fn farther(a: &[Piece], b: &[Piece]) -> Vec<Piece> {
 }
 
 /// The silhouette of `pieces`: the farthest of them at each position across the axis.
-fn silhouette(pieces: &[Piece]) -> Vec<Piece> {
+fn silhouette(pieces: &[Piece], work: &mut Work) -> Result<Vec<Piece>> {
     if pieces.len() < 2 {
-        return pieces.to_vec();
+        return Ok(pieces.to_vec());
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    farther(&silhouette(a), &silhouette(b))
+    let (a, b) = (silhouette(a, work)?, silhouette(b, work)?);
+    work.spend(a.len() + b.len())?;
+    Ok(farther(&a, &b))
 }
 
 /// The outline of one object along the axis: its span across the axis, its far silhouette, and its
@@ -133,9 +175,14 @@ pub(super) struct Outline {
 impl Outline {
     /// The outline of object `n` along x when `horiz`, else along y. With `preview` the geometry
     /// effects and the strokes count. `None` when nothing is drawn or no finite outline or box exists.
-    pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool) -> Option<Self> {
+    /// An error when `work` does not cover it, or when it sees that the command was canceled. The
+    /// limits for one object alone bound how far an outline can go past what is left of `work`.
+    pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool, work: &mut Work) -> Result<Option<Self>> {
         let symbols = doc.symbol_boxes();
-        let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), limited: false, found: vec![] };
+        let brushes = std::mem::take(&mut work.brushes);
+        brushes.renew();
+        let shapes =
+            || Shapes { doc, symbols: &symbols, brushes: &brushes, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
         // In a blend's key, `n` counts where the blend draws it.
         let placed = Some(vectorcraft_doc::hit::drawn_transform(doc, n.id)).filter(|m| *m != Affine::IDENTITY).map(|m| {
@@ -146,22 +193,30 @@ impl Outline {
         let n = placed.as_ref().unwrap_or(n);
         drawn.drawn(n, 0);
         let mut limited = drawn.limited || drawn.left.is_none() || symbols.bounds_work_limit_hit();
-        let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited));
-        let mut outline = match outline {
-            Some(pieces) if !pieces.is_empty() || !limited => Self::new(pieces),
+        let mut flattened = 0;
+        let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited, &mut flattened));
+        let outline = match outline {
+            Some(pieces) if !pieces.is_empty() || !limited => Some(pieces),
             _ => {
                 limited = true;
                 boxed.boxed(n);
-                pieces(&boxed.found, horiz, &mut limited).and_then(Self::new)
+                pieces(&boxed.found, horiz, &mut limited, &mut flattened)
             }
-        }?;
-        outline.limited = limited || symbols.bounds_work_limit_hit();
-        Some(outline)
+        };
+        cancel::check()?;
+        let measured = usize::try_from(symbols.bounds_work_used()).unwrap_or(usize::MAX);
+        let used = [boxed.used(), flattened, measured, brushes.used()].into_iter().fold(drawn.used(), usize::saturating_add);
+        limited |= brushes.spent();
+        work.brushes = brushes;
+        work.spend(used.saturating_mul(OUTLINE_STEPS))?;
+        let outline = Self::new(outline.unwrap_or_default(), work)?;
+        Ok(outline.map(|o| Self { limited: limited || symbols.bounds_work_limit_hit(), ..o }))
     }
 
-    fn new(pieces: Vec<Piece>) -> Option<Self> {
+    /// The outline `pieces` make. `None` without any.
+    fn new(pieces: Vec<Piece>, work: &mut Work) -> Result<Option<Self>> {
         let mut spans = pieces.iter();
-        let first = spans.next()?;
+        let Some(first) = spans.next() else { return Ok(None) };
         let ends = |p: &Piece| [p.line[0].1, p.line[1].1];
         let [a, b] = ends(first);
         let (mut lo, mut hi, mut near_edge, mut far_edge) = (first.lo, first.hi, a.min(b), a.max(b));
@@ -171,9 +226,9 @@ impl Outline {
                 (near_edge, far_edge) = (near_edge.min(u), far_edge.max(u));
             }
         }
-        let far = silhouette(&pieces);
-        let near = silhouette(&pieces.into_iter().map(Piece::flipped).collect::<Vec<_>>());
-        Some(Self { lo, hi, near_edge, far_edge, near, far, limited: false })
+        let far = silhouette(&pieces, work)?;
+        let near = silhouette(&pieces.into_iter().map(Piece::flipped).collect::<Vec<_>>(), work)?;
+        Ok(Some(Self { lo, hi, near_edge, far_edge, near, far, limited: false }))
     }
 
     /// Where the outline starts along the axis.
@@ -183,7 +238,13 @@ impl Outline {
 
     /// How far `next` moves along the axis until its near side touches the far side of this
     /// outline. `None` when the two share no span across the axis, so that they never touch.
-    fn contact(&self, next: &Self) -> Option<f64> {
+    fn contact(&self, next: &Self, work: &mut Work) -> Result<Option<f64>> {
+        let (lo, hi) = (self.lo.max(next.lo), self.hi.min(next.hi));
+        // Only the pieces in the shared span can meet.
+        let shared = |side: &[Piece]| side.partition_point(|p| p.hi <= lo)..side.partition_point(|p| p.lo < hi);
+        let far = self.far.get(shared(&self.far)).unwrap_or_default();
+        let near = next.near.get(shared(&next.near)).unwrap_or_default();
+        work.spend(far.len() + near.len())?;
         let (mut i, mut j) = (0, 0);
         let mut best: Option<f64> = None;
         // A stretch of shared positions without a break: its start, its end and its contact.
@@ -192,7 +253,7 @@ impl Outline {
             Some((lo, hi, u)) if hi - lo > SLIVER => Some(best.map_or(u, |b| b.max(u))),
             _ => best,
         };
-        while let (Some(p), Some(q)) = (self.far.get(i), next.near.get(j)) {
+        while let (Some(p), Some(q)) = (far.get(i), near.get(j)) {
             let (lo, hi) = (p.lo.max(q.lo), p.hi.min(q.hi));
             if lo < hi {
                 let u = (p.at(lo) + q.at(lo)).max(p.at(hi) + q.at(hi));
@@ -207,7 +268,7 @@ impl Outline {
             i += usize::from(p.hi <= q.hi);
             j += usize::from(q.hi <= p.hi);
         }
-        close(best, run)
+        Ok(close(best, run))
     }
 }
 
@@ -215,9 +276,12 @@ impl Outline {
 /// plus `spacing`. The one at `kept` stays where it is. Those after it are placed from the nearest
 /// out, then those before it, each against all those placed already. One that meets none of them
 /// stays where it is too. One whose side reaches over another in its way before they touch stops
-/// with their starts [`LINE`] apart, so that objects in each other's way keep their order.
-pub(super) fn shifts(outlines: &[Outline], kept: usize, spacing: f64) -> Vec<f64> {
-    Placement::new(outlines).shifts(kept, spacing)
+/// with their starts [`LINE`] apart, so that objects in each other's way keep their order. An error
+/// when `work` does not cover it, or when the command was canceled by the time it ends.
+pub(super) fn shifts(outlines: &[Outline], kept: usize, spacing: f64, work: &mut Work) -> Result<Vec<f64>> {
+    let placed = Placement::new(outlines).shifts(kept, spacing, work)?;
+    cancel::check()?;
+    Ok(placed)
 }
 
 /// An index of placed outlines in about sqrt(n) equal rows across the axis. Each entry bounds the
@@ -277,13 +341,15 @@ impl<'a> Placement<'a> {
 
     /// The largest contact plus spacing, or the start clamp for a pair that can touch, whichever
     /// is farther along the placement direction. Negative values are valid; no contact means zero.
-    fn shift(&mut self, k: usize, placed: &[f64], spacing: f64, mirrored: bool) -> f64 {
+    fn shift(&mut self, k: usize, placed: &[f64], spacing: f64, mirrored: bool, work: &mut Work) -> Result<f64> {
         let next = &self.outlines[k];
         let near = if mirrored { -next.far_edge } else { next.near_edge };
         let gap = spacing.max(LINE);
         let mut best: Option<f64> = None;
         for row in std::iter::once(&self.wide).chain(&self.rows[self.row_range(next)]) {
+            work.spend(1)?;
             for &(j, most) in row.iter().rev() {
+                work.spend(1)?;
                 #[cfg(test)]
                 {
                     self.pairs += 1;
@@ -307,27 +373,27 @@ impl<'a> Placement<'a> {
                 if best.is_some_and(|b| (boxes + gap).max(start) <= b) {
                     continue;
                 }
-                if let Some(contact) = before.contact(next) {
+                if let Some(contact) = before.contact(next, work)? {
                     let value = (contact + add + spacing).max(start);
                     best = Some(best.map_or(value, |b| b.max(value)));
                 }
             }
         }
-        best.map_or(0.0, |shift| if mirrored { -shift } else { shift })
+        Ok(best.map_or(0.0, |shift| if mirrored { -shift } else { shift }))
     }
 
-    fn shifts(&mut self, kept: usize, spacing: f64) -> Vec<f64> {
+    fn shifts(&mut self, kept: usize, spacing: f64, work: &mut Work) -> Result<Vec<f64>> {
         let mut placed = vec![0.0; self.outlines.len()];
         if kept >= placed.len() {
-            return placed;
+            return Ok(placed);
         }
         self.insert(kept, 0.0, false);
         for k in kept + 1..placed.len() {
-            placed[k] = self.shift(k, &placed, spacing, false);
+            placed[k] = self.shift(k, &placed, spacing, false, work)?;
             self.insert(k, placed[k], false);
         }
         if kept == 0 {
-            return placed;
+            return Ok(placed);
         }
         // In the opposite direction all outlines at and after the kept one are already placed.
         self.rows.iter_mut().for_each(Vec::clear);
@@ -336,16 +402,17 @@ impl<'a> Placement<'a> {
             self.insert(j, placed[j], true);
         }
         for k in (0..kept).rev() {
-            placed[k] = self.shift(k, &placed, spacing, true);
+            placed[k] = self.shift(k, &placed, spacing, true, work)?;
             self.insert(k, placed[k], true);
         }
-        placed
+        Ok(placed)
     }
 }
 
 /// The outlines of `shapes` as straight pieces with x along the axis when `horiz`, else y. `None`
 /// when a coordinate is not finite or there are more than [`MAX_SEGMENTS`], which sets `limited`.
-fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool) -> Option<Vec<Piece>> {
+/// The straight segments made are added to `flattened`, also when there are too many.
+fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool, flattened: &mut usize) -> Option<Vec<Piece>> {
     if shapes.iter().any(|(path, _)| !path.is_finite()) {
         *limited = true;
         return None;
@@ -389,10 +456,12 @@ fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool) -> Option
         });
         if count.get() > MAX_SEGMENTS {
             *limited = true;
+            *flattened += count.get();
             return None;
         }
         add_line(&mut out, &line, *filled);
     }
+    *flattened += count.get();
     *limited |= !finite;
     finite.then_some(out)
 }
@@ -431,9 +500,14 @@ fn add_line(out: &mut Vec<Piece>, line: &[(f64, f64)], closed: bool) {
 struct Shapes<'a, 'd> {
     doc: &'d Document,
     symbols: &'a SymbolBoxes<'d>,
+    /// The brush art that the boxes of brushed strokes take in, in preview.
+    brushes: &'a BrushBoxes,
     preview: bool,
     /// How much of [`MAX_SEGMENTS`] is left, or `None` once the object needed more.
     left: Option<usize>,
+    /// Members and segments read that do not count toward [`MAX_SEGMENTS`]: for boxes and for the
+    /// areas of compound shapes.
+    uncharged: usize,
     /// Whether a limit or failed evaluation required a bounding box.
     limited: bool,
     /// Each outline in document space, and whether its open subpaths are closed by a fill.
@@ -441,10 +515,16 @@ struct Shapes<'a, 'd> {
 }
 
 impl Shapes<'_, '_> {
-    /// Takes `n` from what is left. False when there is not that much, now or before.
+    /// Takes `n` from what is left. False when there is not that much, now or before, and once the
+    /// command was canceled.
     fn charge(&mut self, n: usize) -> bool {
-        self.left = self.left.and_then(|left| left.checked_sub(n));
+        self.left = self.left.filter(|_| !cancel::is_cancelled()).and_then(|left| left.checked_sub(n));
         self.left.is_some()
+    }
+
+    /// The members and segments read: all of [`MAX_SEGMENTS`] once the object needed more.
+    fn used(&self) -> usize {
+        (MAX_SEGMENTS - self.left.unwrap_or(0)).saturating_add(self.uncharged)
     }
 
     fn add(&mut self, path: BezPath, filled: bool) {
@@ -489,7 +569,8 @@ impl Shapes<'_, '_> {
     /// Whether evaluating `n` turns its members into plain paths, after which a member that counts by
     /// its box can no longer be told apart.
     fn merges_members(&self, n: &Node) -> bool {
-        let reshaped = || effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n) || effects::has_pathfinder(n);
+        let combined = || effects::has_pathfinder(n) || n.combines_letters();
+        let reshaped = || effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n) || combined();
         let in_symbol = || {
             matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.has_effects(symbol))
                 && effects::preview::draws_geometry(self.symbols, n)
@@ -527,9 +608,29 @@ impl Shapes<'_, '_> {
         n.drawn_children().any(|c| self.needs_box(c, true, depth + 1))
     }
 
-    /// The box of `n`, for objects without an outline of their own.
+    /// Counts the members of `n`, itself included, and their path segments as read without taking
+    /// them from what is left. Once they are more than a command may read, or the command was
+    /// canceled, it stops there, returns false and leaves nothing.
+    fn read(&mut self, n: &Node) -> bool {
+        let read = n.try_walk(&mut |c| {
+            self.uncharged = self.uncharged.saturating_add(1 + segments(c));
+            let stop = self.uncharged > MAX_WORK / OUTLINE_STEPS || cancel::is_cancelled();
+            if stop { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        if read.is_break() {
+            self.left = None;
+        }
+        read.is_continue()
+    }
+
+    /// The box of `n`, for objects without an outline of their own. Nothing is measured once the
+    /// object needed more than what was left.
     fn boxed(&mut self, n: &Node) {
-        let b = if self.preview { effects::preview::visual_bounds(self.symbols, n) } else { n.geometric_bounds_with(self.symbols) };
+        if self.left.is_none() || !self.read(n) {
+            return;
+        }
+        let b =
+            if self.preview { effects::preview::shown_visual_bounds(self.symbols, self.brushes, n) } else { n.geometric_bounds_with(self.symbols) };
         if let Some(b) = b {
             self.add(quad(Affine::IDENTITY, b), true);
         }
@@ -544,6 +645,14 @@ impl Shapes<'_, '_> {
                 }
             }
             NodeKind::Group { .. } if n.is_compound_shape() => {
+                // A clip group in it can hold type with inline graphics ([`Self::needs_box`]). The geometry
+                // effects in their art would count in the area.
+                if !self.preview && holds_graphics_with_effects(self.symbols, n) {
+                    return self.boxed(n);
+                }
+                if !self.read(n) {
+                    return;
+                }
                 let doc = self.doc;
                 let preview = self.preview;
                 let hook = |member: &Node| {
@@ -565,7 +674,8 @@ impl Shapes<'_, '_> {
                 let doc = self.doc;
                 match own.then(|| self.bounded(|| effects::evaluate_container(Some(doc), n), Node::count_with_masks)).flatten() {
                     Some(art) if art.children().is_none() => self.drawn(&art, depth + 1),
-                    Some(art) => self.members(&art, depth),
+                    // The crop marks around its copies touch nothing, as those around one object do.
+                    Some(art) => self.members(&effects::without_carried_marks(&art), depth),
                     None if self.left.is_some() => self.members(n, depth),
                     None => {}
                 }
@@ -644,10 +754,9 @@ impl Shapes<'_, '_> {
             }
             return;
         }
-        let Some(clip) = n.children().and_then(|c| c.first()) else { return };
+        let Some(clip) = n.clipping_path() else { return };
         let charged = clip.try_walk(&mut |node| {
-            let segments = node.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.segment_count()).sum());
-            if self.charge(1) && self.charge(segments) { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) }
+            if self.charge(1) && self.charge(segments(node)) { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) }
         });
         if charged.is_break() {
             return;
@@ -701,6 +810,65 @@ impl Shapes<'_, '_> {
     }
 }
 
+/// Does visible type in `n` have an inline graphic whose art, or that of a symbol in it, has effects that can
+/// change its area ([`has_area_effects`])? Type in a clipping path clips by its letters alone, so it does not
+/// count.
+fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Add the symbols of the inline graphics of the visible type in `n` to `out`.
+    fn graphics<'a>(n: &'a Node, out: &mut Vec<&'a str>) {
+        if !n.visible {
+            return;
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.as_str()));
+        }
+        let clip = n.clipping_path().map(std::sync::Arc::as_ptr);
+        n.drawn_children().filter(|c| Some(std::sync::Arc::as_ptr(c)) != clip).for_each(|c| graphics(c, out));
+    }
+    let mut left = vec![];
+    graphics(n, &mut left);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = left.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(symbol) = symbols.symbol(name) else { continue };
+        // The art is drawn even when its outermost object is hidden.
+        if has_area_effects(&symbol.art, &mut left) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does `n` or an object drawn in it have a visible effect that can change its area, its own, one of a fill or
+/// stroke, or one of the frame or path of type? Raster effects, such as a drop shadow, and color adjustments
+/// cannot. Adds the symbols of the instances and inline graphics drawn in `n` to `symbols`.
+fn has_area_effects<'a>(n: &'a Node, symbols: &mut Vec<&'a str>) -> bool {
+    let changes = |e: &vectorcraft_doc::Effect| e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id);
+    let mut type_path = None;
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.push(symbol),
+        NodeKind::Text(t) => {
+            type_path = t.type_path_appearance();
+            symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.as_str()));
+        }
+        _ => {}
+    }
+    let mut looks = std::iter::once(&*n.appearance).chain(type_path);
+    if looks.any(|a| a.effects.iter().chain(a.items.iter().flat_map(|item| item.effects())).any(changes)) {
+        return true;
+    }
+    // A blend and a compound path draw their hidden members too.
+    let all = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    n.children().into_iter().flatten().filter(|c| all || c.visible).any(|c| has_area_effects(c, symbols))
+}
+
+/// The path segments of `n` itself.
+fn segments(n: &Node) -> usize {
+    n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.segment_count()).sum())
+}
+
 /// Art for geometric measurement, with live geometry effects and strokes that would be baked removed.
 fn geometric_art(mut n: Node, mut strip_strokes: bool) -> Node {
     if let NodeKind::Envelope { options, .. } = &mut n.kind {
@@ -733,7 +901,22 @@ fn polygon(corners: &[Point; 4]) -> BezPath {
 
 #[cfg(test)]
 mod tests {
+    use super::super::align::push_together_within;
     use super::*;
+    use crate::{NodeId, Session, cancel::CancelToken};
+    use serde_json::json;
+
+    fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool) -> Option<Vec<Piece>> {
+        super::pieces(shapes, horiz, limited, &mut 0)
+    }
+
+    fn shifts(outlines: &[Outline], kept: usize, spacing: f64) -> Vec<f64> {
+        super::shifts(outlines, kept, spacing, &mut Work::new()).unwrap()
+    }
+
+    fn touching(a: &Outline, b: &Outline) -> Option<f64> {
+        a.contact(b, &mut Work::new()).unwrap()
+    }
 
     /// The outline of a closed polygon whose points are (along, across) the axis.
     fn outline(points: &[(f64, f64)]) -> Outline {
@@ -741,7 +924,11 @@ mod tests {
         path.move_to(points[0]);
         points[1..].iter().for_each(|p| path.line_to(*p));
         path.close_path();
-        Outline::new(pieces(&[(path, true)], true, &mut false).unwrap()).unwrap()
+        made(pieces(&[(path, true)], true, &mut false).unwrap())
+    }
+
+    fn made(pieces: Vec<Piece>) -> Outline {
+        Outline::new(pieces, &mut Work::new()).unwrap().unwrap()
     }
 
     fn square(x: f64, y: f64, size: f64) -> Outline {
@@ -755,7 +942,7 @@ mod tests {
         let triangle = outline(&[(0.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
         let square = square(300.0, 20.0, 30.0);
         // The triangle's slanted side is at x = y, and the square's lowest corner is at y = 50.
-        assert!((triangle.contact(&square).unwrap() + 250.0).abs() < 1e-9);
+        assert!((touching(&triangle, &square).unwrap() + 250.0).abs() < 1e-9);
     }
 
     /// Two V shapes nest: the point of one goes into the notch of the other.
@@ -763,13 +950,13 @@ mod tests {
     fn a_point_goes_into_a_notch() {
         let notched = outline(&[(0.0, 0.0), (100.0, 0.0), (40.0, 50.0), (100.0, 100.0), (0.0, 100.0)]);
         let pointed = outline(&[(200.0, 50.0), (260.0, 0.0), (260.0, 100.0)]);
-        assert!((notched.contact(&pointed).unwrap() + 160.0).abs() < 1e-9);
+        assert!((touching(&notched, &pointed).unwrap() + 160.0).abs() < 1e-9);
     }
 
     #[test]
     fn rows_that_only_share_an_edge_pass_each_other() {
         let (upper, lower) = (square(0.0, 0.0, 10.0), square(50.0, 10.0 - 1e-12, 10.0));
-        assert_eq!(upper.contact(&lower), None);
+        assert_eq!(touching(&upper, &lower), None);
         assert_eq!(shifts(&[upper, lower], 0, 5.0), [0.0, 0.0]);
     }
 
@@ -787,7 +974,7 @@ mod tests {
     fn an_object_slides_through_a_gap_in_an_outline() {
         let upper = quad(Affine::IDENTITY, Rect::new(50.0, -20.0, 60.0, -10.0));
         let lower = quad(Affine::IDENTITY, Rect::new(50.0, 20.0, 60.0, 30.0));
-        let gap = Outline::new(pieces(&[(upper, true), (lower, true)], true, &mut false).unwrap()).unwrap();
+        let gap = made(pieces(&[(upper, true), (lower, true)], true, &mut false).unwrap());
         let row = [square(0.0, 0.0, 10.0), gap, square(100.0, 0.0, 10.0)];
         assert_eq!(shifts(&row, 0, 0.0), [0.0, 0.0, -90.0]);
         assert_eq!(shifts(&row, 2, 0.0), [90.0, 0.0, 0.0]);
@@ -819,7 +1006,7 @@ mod tests {
         for separate in [true, false] {
             let outlines: Vec<_> = (0..n).map(|i| square(i as f64 * 20.0, if separate { i as f64 * 20.0 } else { 0.0 }, 10.0)).collect();
             let mut index = Placement::new(&outlines);
-            let placed = index.shifts(n / 2, 0.0);
+            let placed = index.shifts(n / 2, 0.0, &mut Work::new()).unwrap();
             for (i, shift) in placed.into_iter().enumerate() {
                 let expected = if separate { 0.0 } else { (n as f64 / 2.0 - i as f64) * 10.0 };
                 assert_eq!(shift, expected);
@@ -841,7 +1028,7 @@ mod tests {
         let mut index = Placement::new(&outlines);
         assert!(index.rows.len() > 8);
         assert!(index.row_range(&outlines[1]).count() > 8);
-        let placed = index.shifts(1, 0.0);
+        let placed = index.shifts(1, 0.0, &mut Work::new()).unwrap();
         assert_eq!(placed[..3], [90.0, 0.0, -190.0]);
         assert!(index.wide.iter().any(|&(i, _)| i == 1));
     }
@@ -852,7 +1039,7 @@ mod tests {
         let mut index = Placement::new(&outlines);
         assert!(!index.span.is_finite());
         assert_eq!(index.rows.len(), 1);
-        assert_eq!(index.shifts(0, 0.0), [0.0, 0.0]);
+        assert_eq!(index.shifts(0, 0.0, &mut Work::new()).unwrap(), [0.0, 0.0]);
     }
 
     #[test]
@@ -868,7 +1055,18 @@ mod tests {
     fn hidden_sides_do_not_split_the_silhouette() {
         let hidden = (0..200).filter_map(|i| Piece::new((f64::from(i), 1.0), (f64::from(i) + 1.0, 2.0)));
         let pieces: Vec<Piece> = hidden.chain(Piece::new((0.0, 10.0), (200.0, 20.0))).collect();
-        assert_eq!(silhouette(&pieces).len(), 1);
+        assert_eq!(silhouette(&pieces, &mut Work::new()).unwrap().len(), 1);
+    }
+
+    /// Every merge compares the pieces of both halves, and a canceled command stops between merges.
+    #[test]
+    fn a_silhouette_takes_work_for_its_merges() {
+        let row = |n: i32| (0..n).filter_map(|i| Piece::new((f64::from(i), 0.0), (f64::from(i) + 1.0, f64::from(i % 2 + 1)))).collect::<Vec<_>>();
+        // Eight pieces that all stay take part in three rounds of merges.
+        assert_eq!(work_of(|work| silhouette(&row(8), work)), 8 * 3);
+        let mut work = Work::new();
+        assert!(matches!(canceled(|| silhouette(&row(1 << 15), &mut work)), Err(EngineError::Cancelled)));
+        assert!(MAX_WORK - work.left < 2 * CHECK_EVERY);
     }
 
     #[test]
@@ -901,8 +1099,11 @@ mod tests {
         st.join = LineJoin::Round;
         let n = Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
         let doc = Document::new(100.0, 100.0);
-        let outline = Outline::of(&doc, &n, true, true).unwrap();
+        let mut work = Work::new();
+        let outline = Outline::of(&doc, &n, true, true, &mut work).unwrap().unwrap();
         assert!(outline.limited);
+        // The outline that was given up and the box each take their own work.
+        assert!(MAX_WORK - work.left > 2 * MAX_SEGMENTS * OUTLINE_STEPS);
         let b = effects::preview::visual_bounds(&doc.symbol_boxes(), &n).unwrap();
         assert_eq!((outline.near_edge, outline.far_edge), (b.x0, b.x1));
     }
@@ -928,9 +1129,74 @@ mod tests {
         let content = Node::path(NodeId(4), content_path, Appearance::default_art());
         let n = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(content)], clip: true });
         let doc = Document::new(100.0, 100.0);
-        let outline = Outline::of(&doc, &n, false, true).unwrap();
+        let outline = Outline::of(&doc, &n, false, true, &mut Work::new()).unwrap().unwrap();
         assert!(outline.limited);
         assert_eq!((outline.near_edge, outline.far_edge, outline.lo, outline.hi), (-1.0, 1.0, 0.0, 2.0));
+    }
+
+    /// Without preview bounds, a compound shape that shows an inline graphic with effects that can change its
+    /// area in a clip group is measured by its box, so a Transform effect in the art of the graphic does not
+    /// move its edge. With a graphic without effects or with a drop shadow alone, in hidden type, or with the
+    /// effects on a hidden object in its art, it is measured by its area, which the front square cuts.
+    #[test]
+    fn a_compound_shape_with_inline_graphics_has_a_geometric_edge_without_their_effects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, NodeId, ShapeMode, Symbol, TextKind, TextObject, TextRun};
+
+        let square = |id, x: f64, size: f64| {
+            let r = Rect::new(x, 0.0, x + size, size);
+            Node::path(NodeId(id), PathData::from_bezpath(&quad(Affine::IDENTITY, r)), Appearance::default_art())
+        };
+        // Type with the symbol as its inline graphic, as the art of "Outer" is with the square.
+        let with_graphic = |id, symbol: &str| {
+            let mut text = TextObject::point(Point::new(10.0, 40.0), "", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+            Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+        };
+        // The box also has the front square, which ends at 150.
+        let moved = Some(("distort.transform", json!({"moveH": 500.0})));
+        let shadow = Some(("stylize.dropShadow", json!({})));
+        let cases = [
+            ("Square", moved.clone(), true, 150.0),
+            ("Outer", moved.clone(), true, 150.0),
+            ("Frame", moved.clone(), true, 150.0),
+            ("Square", Some(("pathfinder.subtract", json!({}))), true, 150.0),
+            ("Outer", None, true, 50.0),
+            ("Beside hidden", moved.clone(), true, 50.0),
+            ("Square", moved, false, 50.0),
+            ("Square", shadow.clone(), true, 50.0),
+            ("Outer", shadow, true, 50.0),
+        ];
+        for (symbol, effect, visible, far) in cases {
+            let mut art = square(1, 0.0, 10.0);
+            let what = format!("{symbol}, visible: {visible}, effect: {effect:?}");
+            if let Some((id, params)) = effect {
+                art.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+            }
+            // Area type whose frame, the square, is painted and has the effect.
+            let mut framed = TextObject::point(Point::ZERO, "", CharStyle::default());
+            framed.kind = TextKind::Area { frame: art.path_data().unwrap().clone() };
+            framed.type_path_paint = Some(Box::new((*art.appearance).clone()));
+            let framed = Node::new(NodeId(9), NodeKind::Text(Box::new(framed)));
+            let hidden = [art.clone(), with_graphic(10, "Square")].map(|n| Arc::new(Node { visible: false, ..n }));
+            let [moved_art, moved_graphic] = hidden;
+            let beside_hidden = Node::group(NodeId(11), vec![Arc::new(square(12, 0.0, 10.0)), moved_art, moved_graphic]);
+            let mut doc = Document::new(100.0, 100.0);
+            for (name, art) in [("Square", art), ("Outer", with_graphic(8, "Square")), ("Frame", framed), ("Beside hidden", beside_hidden)] {
+                doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+            }
+            let mut text = with_graphic(2, symbol);
+            text.visible = visible;
+            let children = vec![Arc::new(square(3, 0.0, 20.0)), Arc::new(text)];
+            let clipped = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+            let mut front = square(6, 50.0, 100.0);
+            front.extras_mut().shape_mode = ShapeMode::Subtract;
+            let mut shape = Node::group(NodeId(5), vec![Arc::new(square(7, 0.0, 100.0)), Arc::new(clipped), Arc::new(front)]);
+            shape.extras_mut().compound_shape = true;
+            let outline = Outline::of(&doc, &shape, false, true, &mut Work::new()).unwrap().unwrap();
+            let edges = (outline.near_edge, outline.far_edge);
+            assert!(edges.0.abs() < 0.01 && (edges.1 - far).abs() < 0.01, "{edges:?} for {what}");
+        }
     }
 
     /// Coincident profiled strokes exceed the stroke outline's sweep budget.
@@ -953,8 +1219,221 @@ mod tests {
         assert!(effects::stroke::try_outline_region(&path, FillRule::NonZero, &st).is_err());
         let n = Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
         let doc = Document::new(100.0, 100.0);
-        let outline = Outline::of(&doc, &n, true, true).unwrap();
+        let outline = Outline::of(&doc, &n, true, true, &mut Work::new()).unwrap().unwrap();
         assert!(outline.limited);
         assert_eq!(outline.far_edge, effects::preview::visual_bounds(&doc.symbol_boxes(), &n).unwrap().x1);
+    }
+
+    /// Thin strips that lean so far that no earlier one can be ruled out by its box: each is compared
+    /// with all those placed before it.
+    fn leaning_strips(n: usize) -> Vec<Outline> {
+        (0..n).map(|i| i as f64 * 20.0).map(|x| outline(&[(x, 0.0), (x + 1.0, 0.0), (x + 1e5, 100.0), (x + 1e5 - 1.0, 100.0)])).collect()
+    }
+
+    /// A row of `n` squares in one group.
+    fn squares(n: usize) -> Node {
+        use std::sync::Arc;
+        use vectorcraft_doc::Appearance;
+
+        let square = |i: usize| {
+            let path = PathData::from_bezpath(&quad(Affine::IDENTITY, Rect::new(i as f64 * 20.0, 0.0, i as f64 * 20.0 + 10.0, 10.0)));
+            Arc::new(Node::path(NodeId(i as u64 + 2), path, Appearance::default_art()))
+        };
+        Node::group(NodeId(1), (0..n).map(square).collect())
+    }
+
+    /// The work `f` takes. It runs with just that much, and is an error with one step less.
+    fn work_of<T>(mut f: impl FnMut(&mut Work) -> Result<T>) -> usize {
+        let mut work = Work::new();
+        assert!(f(&mut work).is_ok());
+        let used = MAX_WORK - work.left;
+        assert!(f(&mut Work::up_to(used)).is_ok());
+        let Err(e) = f(&mut Work::up_to(used - 1)) else { panic!("one step less than {used} is enough") };
+        assert!(e.to_string().contains("too much work"), "{e}");
+        used
+    }
+
+    fn canceled<T>(f: impl FnOnce() -> T) -> T {
+        let token = CancelToken::new();
+        token.cancel();
+        cancel::scope(&token, None, f)
+    }
+
+    /// Each pair takes a step for the placed object and one for each of the two sides that can meet.
+    #[test]
+    fn every_pair_placed_takes_work() {
+        let strips = leaning_strips(256);
+        for kept in [0, 255] {
+            let used = work_of(|work| super::shifts(&strips, kept, 0.0, work));
+            assert!(used >= 3 * (256 * 255 / 2), "kept={kept}: {used}");
+        }
+    }
+
+    /// A small object meets only the part of a long outline that is level with it.
+    #[test]
+    fn pieces_out_of_the_shared_span_take_no_work() {
+        let mut teeth = vec![(0.0, 0.0)];
+        teeth.extend((0..1000).map(|i| (10.0 + f64::from(i % 2), f64::from(i))));
+        teeth.push((0.0, 999.0));
+        let (long, small) = (outline(&teeth), square(50.0, 500.25, 0.5));
+        let mut work = Work::new();
+        assert!(long.far.len() > 900);
+        assert!(long.contact(&small, &mut work).unwrap().is_some());
+        // One side of the long outline and one of the small one.
+        assert_eq!(MAX_WORK - work.left, 2);
+    }
+
+    #[test]
+    fn a_canceled_placement_stops_at_the_next_look() {
+        let strips = leaning_strips(512);
+        let mut work = Work::new();
+        let placed = canceled(|| Placement::new(&strips).shifts(0, 0.0, &mut work));
+        assert!(matches!(placed, Err(EngineError::Cancelled)));
+        assert!(MAX_WORK - work.left < 2 * CHECK_EVERY);
+    }
+
+    /// Two squares take less work than lies between two looks.
+    #[test]
+    fn a_short_placement_is_canceled_at_its_end() {
+        let row = [square(0.0, 0.0, 10.0), square(50.0, 0.0, 10.0)];
+        assert!(matches!(canceled(|| super::shifts(&row, 0, 0.0, &mut Work::new())), Err(EngineError::Cancelled)));
+    }
+
+    #[test]
+    fn a_canceled_outline_stops_at_the_next_member() {
+        let (doc, n) = (Document::new(100.0, 100.0), squares(100));
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let mut shapes = Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
+        canceled(|| shapes.drawn(&n, 0));
+        assert!(shapes.found.is_empty());
+        assert!(matches!(canceled(|| Outline::of(&doc, &n, false, true, &mut Work::new())), Err(EngineError::Cancelled)));
+    }
+
+    /// An outline takes work for its members and path elements and again for the straight segments
+    /// made of them.
+    #[test]
+    fn an_outline_takes_work_for_what_it_reads() {
+        let (doc, n) = (Document::new(100.0, 100.0), squares(100));
+        let used = work_of(|work| Outline::of(&doc, &n, false, true, work));
+        // Each square is a member and has at least four path elements, and as many segments.
+        assert!(used >= 100 * (1 + 4 + 4) * OUTLINE_STEPS, "{used}");
+    }
+
+    /// The members of a compound shape are read by path operations, and those of an object measured
+    /// by its box by the box. Neither counts toward the limit of one object.
+    #[test]
+    fn compound_shapes_and_boxes_take_work_for_their_members() {
+        let doc = Document::new(100.0, 100.0);
+        let row = squares(50);
+        let mut compound = squares(50);
+        compound.extras_mut().compound_shape = true;
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let shapes = || Shapes {
+            doc: &doc,
+            symbols: &symbols,
+            brushes: &brushes,
+            preview: false,
+            left: Some(MAX_SEGMENTS),
+            uncharged: 0,
+            limited: false,
+            found: vec![],
+        };
+        let (mut area, mut boxed) = (shapes(), shapes());
+        area.drawn(&compound, 0);
+        boxed.boxed(&row);
+        // The group, and each square with its four sides.
+        assert_eq!((area.uncharged, boxed.uncharged), (1 + 50 * 5, 1 + 50 * 5));
+        assert!(area.used() > area.uncharged && boxed.used() > boxed.uncharged);
+        // Once nothing is left, no box is measured.
+        let mut spent = Shapes { left: None, ..shapes() };
+        spent.boxed(&row);
+        assert_eq!(spent.uncharged, 0);
+        // Reading stops at the first member past what a command may read, and once it is canceled.
+        let full = MAX_WORK / OUTLINE_STEPS;
+        let mut over = Shapes { uncharged: full, ..shapes() };
+        over.boxed(&row);
+        let mut stopped = shapes();
+        canceled(|| stopped.boxed(&row));
+        assert_eq!((over.uncharged, stopped.uncharged), (full + 1, 1));
+        assert!(over.found.is_empty() && over.left.is_none() && stopped.left.is_none());
+    }
+
+    /// A brushed stroke with more brush art than one measurement makes counts by its width, and its outline
+    /// is limited, so that the command warns.
+    #[test]
+    fn a_brushed_outline_past_the_brush_art_limit_is_limited() {
+        use craft_geom::SubPath;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let doc = Document::new(100.0, 100.0);
+        for (count, limited) in [(10, false), (effects::MAX_LOOKED_AT + 1, true)] {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let n = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            let outline = Outline::of(&doc, &n, true, true, &mut Work::new()).unwrap().unwrap();
+            assert_eq!(outline.limited, limited, "{count} anchors");
+        }
+    }
+
+    /// An instance that scales the strokes in its symbol's art is measured by its placed art. This
+    /// one is nested so deep that it counts by its box.
+    #[test]
+    fn measuring_symbol_art_takes_work() {
+        use std::sync::Arc;
+        use vectorcraft_doc::Symbol;
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { dynamic: false, name: "Row".into(), art: Arc::new(squares(500)) });
+        let mut n = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "Row".into(), xf: Affine::IDENTITY });
+        n.scale_art_strokes(3.0);
+        let symbols = doc.symbol_boxes();
+        effects::preview::visual_bounds(&symbols, &n).unwrap();
+        let measured = symbols.bounds_work_used() as usize;
+        assert!(measured >= 500, "{measured}");
+        for i in 0..=MAX_DEPTH as u64 {
+            n = Node::group(NodeId(901 + i), vec![Arc::new(n)]);
+        }
+        let used = work_of(|work| Outline::of(&doc, &n, true, true, work));
+        assert!(used >= measured * OUTLINE_STEPS, "{used}");
+    }
+
+    /// The work of all the objects counts together: enough for each of them alone is not enough.
+    #[test]
+    fn a_selection_that_needs_too_much_work_is_left_alone() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 1000, "height": 1000})).unwrap();
+        let ids: Vec<u64> = (0..20)
+            .map(|i| s.execute("shape.rectangle", &json!({"x": i * 40, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap())
+            .collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let state = |s: &Session| {
+            let st = s.doc().unwrap();
+            let lefts: Vec<f64> = ids.iter().map(|id| st.doc.bounds_of(&[NodeId(*id)], false).unwrap().x0).collect();
+            (lefts, st.revision, st.history.undo.len())
+        };
+        let before = state(&s);
+        let params = json!({"bounds": "geometric"});
+        let d = &s.doc().unwrap().doc;
+        let one = work_of(|work| Outline::of(d, d.node(NodeId(ids[0])).unwrap(), false, true, work));
+        let e = push_together_within(&mut s, &params, &mut Work::up_to(one * 10)).unwrap_err();
+        assert!(e.to_string().contains("too much work"), "{e}");
+        assert_eq!(state(&s), before);
+        // Enough for the outlines, and not for placing them.
+        let e = push_together_within(&mut s, &params, &mut Work::up_to(one * 20 + 1)).unwrap_err();
+        assert!(e.to_string().contains("too much work"), "{e}");
+        assert_eq!(state(&s), before);
+        push_together_within(&mut s, &params, &mut Work::new()).unwrap();
+        assert_ne!(state(&s).0, before.0);
     }
 }

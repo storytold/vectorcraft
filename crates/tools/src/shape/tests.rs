@@ -1626,7 +1626,7 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     }
     // Line Segment draws from a widget, as it always did.
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
@@ -1681,7 +1681,7 @@ fn a_shape_tool_drags_a_polygons_side_widget() {
         assert!(!t.busy(), "{tool}");
     }
     let mut t = ShapeTool::new("lineSegment");
-    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::Crosshair);
+    assert_eq!(t.cursor(&c, w.at, Mods::default()), Cursor::LineSegment);
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, w.at.x, w.at.y));
     let a = t.pointer(&c, &down(25.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
@@ -1996,7 +1996,7 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     // A turn begins with the press, as the Selection tool's does (its drags preview into it).
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 205.0));
-    let (want, _) = rotate_for_drag(centre, outside, Point::new(150.0, 205.0), false);
+    let (want, _) = rotate_for_drag(centre, outside, Point::new(150.0, 205.0), None);
     assert_eq!(a.last(), Some(&Action::Preview("object.transform".into(), json!({"matrix": matrix_json(want), "copy": false}))), "{a:?}");
     assert!(t.transforming());
     // Escape turns it back.
@@ -2012,26 +2012,70 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     assert!(t.drawing_boxed() && !t.moving() && !t.transforming());
 }
 
-/// #12272: with Smart Guides › Angle Ticks While Rotating on, a shape tool's turn from a corner of
-/// the selection's box shows the angle ticks around its center and a turn near one takes its angle;
-/// off, it does neither.
+/// A shape tool shows and snaps to angle ticks at the configured step when angle ticks are on.
 #[test]
 fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
     let (d, s) = unfilled_live_rect();
     let p = paint();
     let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
-    let to = centre + Vec2::from_angle(76f64.to_radians()) * (outside - centre).hypot();
-    for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
-        let c = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+    let to = centre + Vec2::from_angle(72.4_f64.to_radians()) * (outside - centre).hypot();
+    for (ticks_on, step, want, ticks) in [(true, 5.0, 25.0, 72), (true, 30.0, 30.0, 12), (false, 5.0, 27.4, 0)] {
+        let c = ToolContext { rotation_angle_ticks: ticks_on, rotation_tick_step: step, ..cx(&d, &s, &p) };
         let mut t = ShapeTool::new("rectangle");
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
         let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
         let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
         let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}, {step}: {m:?}");
         let shown =
             t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
-        assert_eq!(shown, ticks, "{ticks_on}");
+        assert_eq!(shown, ticks, "{ticks_on}, {step}");
+    }
+}
+
+/// #973: a shape tool's turn from a corner of the selection's box with Shift held goes in the steps of Smart Guides ›
+/// Shift Step While Rotating.
+#[test]
+fn a_shape_tools_shift_turn_goes_in_the_steps_of_the_preference() {
+    let (d, s) = unfilled_live_rect();
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(76f64.to_radians()) * (outside - centre).hypot();
+    for (step, want) in [(45.0, 45.0), (10.0, 30.0)] {
+        let c = ToolContext { rotation_shift_step: step, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let shift = Mods { shift: true, ..Default::default() };
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(shift));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{step}: {m:?}");
+    }
+}
+
+/// #13044: with Smart Guides › Level Guides While Rotating on, a shape tool's turn from a corner of
+/// the selection's box that comes near putting a side of the selected triangle level takes that
+/// turn and shows a line through the side; off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(28f64.to_radians()) * (outside - centre).hypot();
+    let level = -(30f64.atan2(100.0).to_degrees());
+    for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+        let c = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, lines, "{on}");
     }
 }
 

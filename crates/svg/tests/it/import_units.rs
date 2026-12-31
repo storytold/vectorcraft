@@ -327,7 +327,7 @@ fn export_physical_units_writes_unit_suffixes() {
         for opts in [ExportOptions::default(), ExportOptions { units: Some(SizeUnit::Px), ..Default::default() }] {
             let s = export(&d, &opts);
             let num = |name: &str| -> f64 { root_attr(&s, name).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{name}: {s}")) };
-            let view: Vec<f64> = root_attr(&s, "viewBox").unwrap_or_default().split(' ').filter_map(|v| v.parse().ok()).collect();
+            let view: Vec<f64> = root_attr(&s, "viewBox").unwrap_or_default().split(' ').map(|v| v.parse().unwrap()).collect();
             for (got, want) in [(num("width"), w), (num("height"), h), (view[2], w), (view[3], h)] {
                 assert!((got - want).abs() <= want * 1e-3, "{got} for {want}: {s}");
             }

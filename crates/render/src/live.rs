@@ -22,13 +22,18 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
-use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
+use crate::blobs::{plain_image, shape_masked_image, white_shape_mask};
+use crate::effects::Sides;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
+use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d};
+use crate::proof::Separation;
 use crate::{Frame, Renderer};
 
 type Expanded = Arc<Vec<Arc<Node>>>;
@@ -43,6 +48,150 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// what the walk of [`resources_key`] found in it, and the frame's [`DocInputs`] the walk read
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
+/// Art in its own colors, that art on the visible plates, and what they depend on.
+/// The [`DocInputs`] are those whose symbols and patterns told which objects in the art are drawn
+/// through 3D art, when it shows any ([`HeldThreeD::reads_definitions`]).
+type Separated = (Arc<Node>, Arc<Node>, Arc<Separation>, Option<Arc<DocInputs>>);
+/// A piece of a mesh-warped image, a scale step, and the sides it stops at
+/// ([`Renderer::widened_piece`]).
+type WidenedKey = (usize, usize, Option<Sides>);
+/// The images of a knockout group, held weakly (the reference keeps their allocation, so no other
+/// images get its address, but their pieces and outlines are freed when [`LiveCache::warp_images`]
+/// drops them), and the sides each of their pieces stops at.
+type WarpEdges = (Weak<WarpImages>, Arc<Vec<Sides>>);
+
+/// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
+pub(crate) struct WarpImages {
+    pieces: Vec<Arc<Node>>,
+    /// The image each piece is cut from ([`crate::effects::warp_piece_images`]).
+    pub(crate) image_of: Vec<Option<usize>>,
+    /// The area that the pieces of each image show together ([`crate::effects::warp_pieces_outline`]).
+    pub(crate) outlines: Vec<BezPath>,
+    /// The area that the pieces of each image knock out together, their whole triangles, where that is
+    /// more than they show: the frame of the image cuts one of them.
+    shapes: Vec<Option<BezPath>>,
+}
+
+impl WarpImages {
+    pub(crate) fn new(pieces: Vec<Arc<Node>>) -> Self {
+        let image_of = crate::effects::warp_piece_images(&pieces);
+        let mut images: Vec<Vec<&Arc<Node>>> = vec![vec![]; image_of.iter().flatten().max().map_or(0, |last| last + 1)];
+        for (c, image) in pieces.iter().zip(&image_of) {
+            if let Some(image) = image.and_then(|i| images.get_mut(i)) {
+                image.push(c);
+            }
+        }
+        let (outlines, shapes) = images
+            .into_iter()
+            .map(|image| {
+                let shown: Vec<(&Node, bool)> = image.into_iter().map(|c| (&**c, fills_triangle(c))).collect();
+                let cut = shown.iter().any(|(_, whole)| !whole);
+                let shape = cut.then(|| crate::effects::warp_pieces_outline(shown.iter().map(|(c, _)| (*c, true))));
+                (crate::effects::warp_pieces_outline(shown), shape)
+            })
+            .unzip();
+        Self { pieces, image_of, outlines, shapes }
+    }
+
+    /// The area that the pieces of image `image` knock out together.
+    pub(crate) fn shape(&self, image: usize) -> Option<&BezPath> {
+        self.shapes.get(image)?.as_ref().or_else(|| self.outlines.get(image))
+    }
+
+    fn bytes(&self) -> usize {
+        self.outlines.iter().chain(self.shapes.iter().flatten()).map(lru::path_bytes).sum::<usize>()
+            + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
+    }
+}
+
+/// How many device pixels a piece of a mesh-warped image is spread past its triangle: a pixel's
+/// diagonal, so a piece that touches a pixel fills it however the view is turned.
+const SPREAD: f64 = std::f64::consts::SQRT_2;
+
+/// The scale step of `f`'s view for the pieces of mesh-warped images, a quarter of a doubling each,
+/// and the points that at least one device pixel covers at it. `None` for a view that shows nothing.
+fn pixel_step(f: &Frame) -> Option<(usize, f64)> {
+    let scale = f.view.determinant().abs() / vectorcraft_doc::image_quad::max_stretch(f.view);
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let step = (scale.log2() * 4.0).floor().clamp(-256.0, 256.0);
+    Some(((step + 256.0) as usize, (-step / 4.0).exp2()))
+}
+
+/// The furthest that [`Renderer::widened_piece`] makes a piece of a mesh-warped image reach past its
+/// triangle in frame `f`, in points.
+pub(crate) fn warp_run_spread(f: &Frame) -> f64 {
+    pixel_step(f).map_or(0.0, |(_, pixel)| SPREAD * pixel)
+}
+
+/// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
+/// group or by a white opacity mask, at full opacity in Normal mode?
+pub(crate) fn painted_straight(c: &Node) -> bool {
+    let Some(image) = c.warp_piece_image() else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    match (c.extras().mask.as_deref(), c.children().map(Vec::as_slice)) {
+        (Some(m), None) => white_shape_mask(m) && shape_masked_image(c, im, None),
+        (None, Some([_, _])) => {
+            let plain = c.visible && c.has_default_transparency() && c.appearance.items.is_empty() && c.appearance.effects.is_empty();
+            plain && plain_image(image, im, None)
+        }
+        _ => false,
+    }
+}
+
+/// Is the image of piece `c` of a mesh-warped image ([`painted_straight`]) painted into its whole
+/// triangle where that reaches past the image's frame? It is drawn alone as [`plain_image`] and
+/// [`shape_masked_image`] say: otherwise the frame cuts it.
+fn fills_triangle(c: &Node) -> bool {
+    let (Some(image), Some(triangle)) = (c.warp_piece_image(), c.knockout_outline().and_then(|o| o.path_data())) else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    let triangle = triangle.to_bezpath();
+    if c.extras().mask.is_some() { shape_masked_image(c, im, Some(&triangle)) } else { plain_image(image, im, Some(&triangle)) }
+}
+
+/// Pieces of mesh-warped images as a file holds them so that they draw as on the canvas: those of
+/// one image that follow each other in a group that `outlines` of that image clips.
+pub struct JoinedPieces {
+    /// For each piece, its image (an index into [`Self::outlines`]) and the piece reaching past its
+    /// triangle. `None` for a piece drawn on its own.
+    pub pieces: Vec<Option<(usize, Node)>>,
+    /// The area that the pieces of each image show together.
+    pub outlines: Vec<BezPath>,
+}
+
+/// The pieces of mesh-warped images `pieces`, a group's members in paint order, each reaching
+/// `reach` points past its triangle ([`crate::effects::spread_warp_piece`]). An image is joined only
+/// when each of its pieces, clipped by its shape alone, paints that shape whole: pieces that opacity
+/// masks cut and those of an image whose pixels are small beside `reach` stop at the image's frame,
+/// and an outline over them would draw the image's outer edge too light. A piece the warp squeezed
+/// to a line stays with the pieces around it, unless other art was added to it, which the outline
+/// would cut. A hidden piece is no part of the outline.
+pub fn joined_warp_pieces(pieces: &[Arc<Node>], reach: f64) -> JoinedPieces {
+    let WarpImages { pieces: shown, image_of, outlines, .. } = WarpImages::new(pieces.iter().filter(|c| c.visible).cloned().collect());
+    let within = crate::effects::warp_pieces_edge_over(&shown, &image_of, reach);
+    let mut whole = vec![true; outlines.len()];
+    let mut before = None;
+    let mut joined: Vec<Option<(usize, Node)>> = Vec::with_capacity(shown.len());
+    for ((c, image), within) in shown.iter().zip(&image_of).zip(within) {
+        if painted_straight(c) && crate::effects::collapsed_warp_piece(c) {
+            joined.push(before.map(|image| (image, Node::clone(c))));
+            continue;
+        }
+        let wide = image.filter(|_| painted_straight(c)).zip(crate::effects::spread_warp_piece(c, reach, within));
+        if let Some((image, wide)) = &wide
+            && !fills_triangle(wide)
+            && let Some(whole) = whole.get_mut(*image)
+        {
+            *whole = false;
+        }
+        before = wide.as_ref().map(|(image, _)| *image);
+        joined.push(wide);
+    }
+    let mut joined = joined.into_iter().map(|piece| piece.filter(|(image, _)| whole.get(*image).is_some_and(|whole| *whole)));
+    let pieces = pieces.iter().map(|c| if c.visible { joined.next().flatten() } else { None }).collect();
+    JoinedPieces { pieces, outlines }
+}
 
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
@@ -55,6 +204,22 @@ pub(crate) struct LiveCache {
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
+    /// The 3D effects held in the objects [`Renderer::separates_art`] looked into.
+    three_d: FrameCache<usize, (Weak<Node>, Arc<HeldThreeD>)>,
+    /// Art in its own colors, and that art on the visible plates ([`Renderer::separated_arts`]).
+    separated: FrameCache<usize, Separated>,
+    /// The frame (`stamp`) and document (address) that [`Renderer::separation`] last read the images
+    /// of, and their hash.
+    pub(crate) images: Option<((u64, usize), u64)>,
+    /// The wider piece drawn for each piece of a mesh-warped image, by node, scale step and the
+    /// sides it stops at ([`Renderer::widened_piece`]).
+    pub(crate) widened: FrameCache<WidenedKey, (Arc<Node>, Arc<Node>)>,
+    /// The mesh-warped images of knockout groups, by the first piece in each group
+    /// ([`Renderer::warp_images`]).
+    pub(crate) warp_images: FrameCache<usize, Arc<WarpImages>>,
+    /// The sides those images' pieces stop at, by the first piece in the group and scale step
+    /// ([`Renderer::warp_edges`]).
+    pub(crate) warp_edges: FrameCache<(usize, usize), WarpEdges>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -67,10 +232,16 @@ pub(crate) struct LiveCache {
 impl Default for LiveCache {
     fn default() -> Self {
         Self {
-            expanded: FrameCache::new(lru::LIVE_BUDGET, 256),
+            expanded: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
-            distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            distorted: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
+            three_d: FrameCache::new(lru::WALK_BUDGET, 256),
+            separated: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
+            images: None,
+            widened: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
+            warp_images: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
+            warp_edges: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -86,14 +257,24 @@ impl LiveCache {
         self.meshes.clear();
         self.walks.clear();
         self.distorted.clear();
+        self.three_d.clear();
+        self.separated.clear();
+        self.widened.clear();
+        self.warp_images.clear();
+        self.warp_edges.clear();
     }
 
-    /// End of frame `stamp` (see [`FrameCache::sweep`]).
+    /// End of frame `stamp` (see [`FrameCache::sweep`] and [`FrameCache::sweep_late`]).
     pub(crate) fn sweep(&mut self, stamp: u64) {
-        self.expanded.sweep(stamp);
+        self.expanded.sweep_late(stamp);
         self.meshes.sweep(stamp);
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
+        self.three_d.sweep(stamp);
+        self.separated.sweep(stamp);
+        self.widened.sweep(stamp);
+        self.warp_images.sweep(stamp);
+        self.warp_edges.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -128,7 +309,7 @@ pub fn expand_live(n: &Node) -> Vec<Node> {
 fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u64, Vec<Weak<ReadDocument>>, Option<Walked>) {
     let mut h = DefaultHasher::new();
     let mut shown = Shown::default();
-    hash_resources(symbols, n, &mut shown, &mut h);
+    hash_resources(symbols, [n], &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
     (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
@@ -184,30 +365,35 @@ struct Shown {
     reads: Vec<Weak<ReadDocument>>,
 }
 
-/// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
-/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
-/// objects and of type's characters, the address of each symbol instance's art, and the address of
-/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
-/// the file is read), its brush scope, and whether that art is the crossed box
+/// Hash into `h` what the evaluation of `art` reads from the document and from placed files: the
+/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
+/// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
+/// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
+/// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
+/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), what
+/// the names of its resources start with, the mounted reads of its nested files, whether one of its
+/// files could not be read ([`crate::placed_document::holds_unreadable`]), its brush scope, and
+/// whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
-/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
-/// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
-/// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
-/// such images and plug-in effects found, counting a placed file as one that can hold plug-in
-/// effects. Symbols are found by name in `symbols`.
-fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
+/// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). The work list starts
+/// with the nodes in `art` and grows with the opacity-mask, pattern and symbol art they show. Each
+/// pattern and each shared symbol art is walked once ([`first_seen`]). Placement metadata is hashed
+/// for each symbol reference. `shown` records the type, placed files, reads, such images and plug-in
+/// effects found, counting a placed file as one that can hold plug-in effects. Symbols are found by
+/// name in `symbols`. Placed files are read again when the active color settings require it, then
+/// their resources are mounted together ([`hash_placed_files`]).
+fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
-    let mut todo = vec![];
-    let mut next = Some(n);
-    while let Some(art) = next {
-        art.walk(&mut |c| {
+    let mut todo: Vec<_> = art.into_iter().collect();
+    let mut files = vec![];
+    while let Some(node) = todo.pop() {
+        node.walk(&mut |c| {
             shown.plugins |= crate::effects::has_plugin_effect(c);
             let runs = match &c.kind {
                 NodeKind::Text(t) => t.runs.as_slice(),
                 _ => &[],
             };
-            let paints = c.appearance.items.iter().map(|i| i.paint()).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]));
-            for paint in paints {
+            for paint in node_paints(c).chain(override_paints(c)) {
                 if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
                     && let Some(def) = doc.pattern(pattern)
                     && first_seen(&mut shown.seen, std::ptr::from_ref(def) as usize)
@@ -216,26 +402,29 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     todo.extend(def.art.iter().map(|a| &**a));
                 }
             }
-            match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => {
-                    if let Some(s) = symbols.symbol(symbol) {
-                        (Arc::as_ptr(&s.art) as usize).hash(h);
-                        if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
-                            todo.push(&s.art);
-                        }
+            let instance = match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+                _ => None,
+            };
+            let mapped = mapped_symbols(c);
+            let inline = runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()));
+            for symbol in instance.into_iter().chain(inline).chain(mapped.iter().map(String::as_str)) {
+                let found = symbols.symbol(symbol);
+                // Two names that share one art, of which one or the other has a symbol, show it in
+                // different places.
+                found.is_some().hash(h);
+                if let Some(s) = found {
+                    (Arc::as_ptr(&s.art) as usize).hash(h);
+                    // Names that share the same art can place it differently.
+                    doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
+                    doc.symbol_natural_xf(symbol).as_coeffs().map(f64::to_bits).hash(h);
+                    if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
+                        todo.push(&s.art);
                     }
                 }
-                NodeKind::PlacedDocument(p) => {
-                    let (read, scoped_brushes) = p.art_read(Some(doc));
-                    read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
-                    // The art is the crossed box instead in some Outline frames.
-                    vectorcraft_doc::placed_document::crossed().hash(h);
-                    shown.reads.extend(read.as_ref().map(Arc::downgrade));
-                    // Its art, which is not walked, can hold type and plug-in effects.
-                    shown.text = true;
-                    shown.plugins = true;
-                    shown.placed = true;
-                }
+            }
+            match &c.kind {
+                NodeKind::PlacedDocument(p) => files.push(&**p),
                 NodeKind::Text(_) => shown.text = true,
                 // The address of the pixels the document holds for the image, which Update Link
                 // replaces under the same key ([`DocInputs`] holds them weakly).
@@ -249,8 +438,76 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 todo.push(&m.art);
             }
         });
-        next = todo.pop();
     }
+    hash_placed_files(symbols, &files, shown, h);
+}
+
+/// Hash the reads of the placed `files` for [`hash_resources`]. All of them are read again where the
+/// color settings need it before their resources are mounted, so that they are mounted once.
+fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDocument], shown: &mut Shown, h: &mut DefaultHasher) {
+    if files.is_empty() {
+        return;
+    }
+    let doc = symbols.document();
+    for p in files {
+        // A prepared document draws the reads it holds.
+        if !doc.prepared_placement(&p.key) {
+            vectorcraft_doc::placed_document::read_in_active_colors(p, doc.images.get(&p.key));
+        }
+    }
+    // The art is the crossed box instead in some Outline frames.
+    vectorcraft_doc::placed_document::crossed().hash(h);
+    let mounted = symbols.placed_resources();
+    let effective = mounted.as_deref().unwrap_or(doc);
+    for p in files {
+        let (read, scoped_brushes) = p.art_read(Some(doc));
+        read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
+        // Any file that its art holds, however deep, shows once it can be read.
+        crate::placed_document::holds_unreadable(p).hash(h);
+        shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        read.as_ref().map(|r| effective.placed_prefix_of(&p.key, r)).hash(h);
+        for (key, read) in effective.nested_resource_reads(&p.key) {
+            key.hash(h);
+            read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+            shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        }
+    }
+    // Their art, which is not walked, can hold type and plug-in effects.
+    shown.text = true;
+    shown.plugins = true;
+    shown.placed = true;
+}
+
+/// Mount the resources for art that shows a placed document, refreshing placed-file reads for the
+/// active color settings when requested.
+pub(crate) fn placed_resources_for_art(symbols: &SymbolBoxes, a: &Node, refresh: bool) -> Option<Arc<vectorcraft_doc::Document>> {
+    if crate::effects::shows_placed_document(symbols, a) {
+        if refresh {
+            refresh_placed_files(symbols, [a]);
+        }
+        symbols.placed_resources()
+    } else {
+        None
+    }
+}
+
+/// Refresh the placed files shown by `art` for the active color settings before mounting their
+/// resources once.
+pub(crate) fn refresh_placed_files<'a>(symbols: &SymbolBoxes<'a>, art: impl IntoIterator<Item = &'a Node>) {
+    if !vectorcraft_doc::placed_document::crossed() {
+        hash_resources(symbols, art, &mut Shown::default(), &mut DefaultHasher::new());
+    }
+}
+
+/// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
+fn mapped_symbols(n: &Node) -> Vec<String> {
+    let mut names = crate::effects::graphic_symbols(n);
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(paint) = t.type_path_paint.as_deref()
+    {
+        names.extend(crate::effects::appearance_graphic_symbols(paint));
+    }
+    names
 }
 
 /// Is `address` not in `seen` yet? It is added when it isn't.
@@ -286,8 +543,8 @@ const MESH_OUTLINE_MAX_EXTENT: f64 = (1u32 << 24) as f64;
 /// background through each shared, antialiased edge. Drawing every quad as a path of its own costs a
 /// path's setup per quad: a page of thousands of meshes made millions of them at print size (minutes), where this
 /// costs about one write per covered pixel. → false (nothing drawn) when the box is too large for
-/// one buffer, so the caller draws the quads.
-fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
+/// one buffer, so the caller draws the quads. An image drawn is counted in the context of `r`.
+fn draw_mesh_raster(r: &mut Renderer, ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads: &[MeshQuad], alpha: f32) -> bool {
     let outline = m.outline().to_bezpath();
     let dev = f.view.transform_rect_bbox(craft_geom::Shape::bounding_box(&outline));
     // The outline is flattened whole in device pixels ([`grown_outline`]): one far past any
@@ -326,8 +583,12 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
     spread_to_edges(&mut px, filled, w, h);
     let pm = Arc::new(vello_cpu::Pixmap::from_parts(px, w as u16, h as u16));
     ctx.set_transform(Affine::translate((x0, y0)));
+    // The last paint set can leave one: that of a pattern, or of a gradient drawn as pixels.
+    ctx.reset_paint_transform();
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler: peniko::ImageSampler::default() });
-    ctx.fill_path(&grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5));
+    let grown = grown_outline(&(Affine::translate((-x0, -y0)) * f.view * outline), 0.5);
+    ctx.fill_path(&grown);
+    r.count_image(ctx, Affine::translate((x0, y0)), &grown);
     ctx.set_transform(Affine::IDENTITY);
     true
 }
@@ -337,52 +598,10 @@ fn draw_mesh_raster(ctx: &mut RenderContext, f: &Frame, m: &GradientMesh, quads:
 /// around it once: filling the outline and stroking it as well would paint a translucent mesh's
 /// edge twice, a darker line.
 fn grown_outline(path: &BezPath, grow: f64) -> BezPath {
-    let mut rings: Vec<Vec<Point>> = Vec::new();
-    craft_geom::kurbo::flatten(path, 0.1, |el| match el {
-        craft_geom::PathEl::MoveTo(p) => rings.push(vec![p]),
-        craft_geom::PathEl::LineTo(p) => {
-            if let Some(r) = rings.last_mut()
-                && r.last().is_none_or(|q| (*q - p).hypot() > 1e-9)
-            {
-                r.push(p);
-            }
-        }
-        _ => {}
-    });
     let mut out = BezPath::new();
-    for mut r in rings {
-        if r.len() > 1 && r.first().zip(r.last()).is_some_and(|(a, b)| (*a - *b).hypot() <= 1e-9) {
-            r.pop();
-        }
-        let n = r.len();
-        if n < 3 {
-            continue;
-        }
-        // (d.y, -d.x) points out of a ring with a positive shoelace sum (clockwise on a y-down screen).
-        let area: f64 = (0..n).map(|i| r[i].to_vec2().cross(r[(i + 1) % n].to_vec2())).sum();
-        let side = if area > 0.0 { 1.0 } else { -1.0 };
-        let normal = |a: Point, b: Point| {
-            let d = b - a;
-            let l = d.hypot();
-            if l > 1e-12 { Vec2::new(d.y, -d.x) * (side / l) } else { Vec2::ZERO }
-        };
-        for i in 0..n {
-            let (prev, p, next) = (r[(i + n - 1) % n], r[i], r[(i + 1) % n]);
-            let (a, b) = (normal(prev, p), normal(p, next));
-            let sum = a + b;
-            let k = 1.0 + a.dot(b);
-            let mut d = if k > 1e-6 { sum * (grow / k) } else { a * grow };
-            if d.hypot() > 2.0 * grow {
-                d = d * (2.0 * grow / d.hypot());
-            }
-            let q = p + d;
-            if i == 0 {
-                out.move_to(q);
-            } else {
-                out.line_to(q);
-            }
-        }
-        out.close_path();
+    for r in crate::thin::polygons(path.iter(), 0.1) {
+        let (area, _) = crate::thin::measured(&r);
+        crate::thin::push_grown(&mut out, &r, if area > 0.0 { 1.0 } else { -1.0 }, grow);
     }
     out
 }
@@ -519,7 +738,6 @@ impl Renderer {
     /// Pathfinder result, else its evaluation, kept with `cache` while `a` and what it reads from
     /// outside it stay the same.
     pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
-        let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
         let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
@@ -539,16 +757,136 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
+        let placed = placed_resources_for_art(symbols, a, resources.is_none());
+        let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
             None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
-        });
+        };
+        let ((v, fallback), solids) = crate::effects::counting_three_d_members(|| with_lobe_fallback(expand));
+        self.stats.three_d_built += solids;
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
             self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
         }
         v
+    }
+
+    /// What [`Self::live_expanded`] last made of `a`, when it is still kept. Nothing is evaluated.
+    pub(crate) fn kept_copies(&mut self, a: &Arc<Node>) -> Option<Expanded> {
+        let (node, copies, ..) = self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp)?;
+        Arc::ptr_eq(node, a).then(|| copies.clone())
+    }
+
+    /// Whether frame `f` of Separations Preview draws `a` in its own colors and separates the art
+    /// made from it: `a` has a 3D effect, or is drawn through art that holds one, in it, in the
+    /// symbols it shows or in the pattern tiles that an envelope makes part of that art.
+    /// [`crate::proof::prepare`] keeps the colors of the same objects. What a walk of `a` found is
+    /// kept with `cache`.
+    pub(crate) fn separates_art(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
+        if f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none()) {
+            return false;
+        }
+        if has_three_d(a) {
+            return true;
+        }
+        if !drawn_through_art(a) {
+            return false;
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let kept = self.live.three_d.get(&key, self.stamp).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a))).map(|e| e.1.clone());
+        let held = kept.unwrap_or_else(|| {
+            let held = Arc::new(HeldThreeD::of(a));
+            if cache {
+                // The weak reference keeps the node's allocation.
+                self.live.three_d.insert(key, (Arc::downgrade(a), held.clone()), held.bytes() + size_of::<Node>(), self.stamp);
+            }
+            held
+        });
+        held.alone().unwrap_or_else(|| self.doc_inputs(f.doc).three_d(f.doc).held_by(&held))
+    }
+
+    /// What the plates of art made in the inks of `doc` depend on in frame `f` ([`Separation::of`]).
+    /// The images of the frame's own document are read once a frame.
+    pub(crate) fn separation(&mut self, f: &Frame, doc: &Document) -> Option<Separation> {
+        Separation::of(doc, f.opts, || {
+            let state = || crate::proof::images_state(&doc.images);
+            if !std::ptr::eq(doc, f.doc) {
+                // Another document may be dropped, and its address used again, before the frame ends.
+                return state();
+            }
+            let at = (self.stamp, std::ptr::from_ref(doc) as usize);
+            match self.live.images {
+                Some((seen, images)) if seen == at => images,
+                _ => self.live.images.insert((at, state())).1,
+            }
+        })
+    }
+
+    /// `arts`, made from an object in its own colors ([`Self::separates_art`]), on the visible plates
+    /// of frame `f`, with the inks of `doc` ([`crate::proof::generated_three_d`]), and whether each
+    /// was kept, with `cache`, for the next frames.
+    pub(crate) fn separated_arts(&mut self, f: &Frame, doc: &Document, arts: &[Arc<Node>], cache: bool) -> (Vec<Arc<Node>>, bool) {
+        let Some(separation) = self.separation(f, doc).map(Arc::new) else { return (arts.to_vec(), cache) };
+        let mut all = cache;
+        let mut other_definitions = None;
+        let mut discard_white = None;
+        let made = arts
+            .iter()
+            .map(|art| {
+                let key = Arc::as_ptr(art) as usize;
+                if let Some(made) = self.kept_separated_art(f, art, &separation, cache) {
+                    return made;
+                }
+                let reads_definitions = HeldThreeD::of(art).reads_definitions();
+                let same_doc = std::ptr::eq(doc, f.doc);
+                let read = (reads_definitions && (same_doc || cache)).then(|| {
+                    let inputs = self.doc_inputs(f.doc);
+                    inputs.three_d(f.doc);
+                    inputs
+                });
+                let definitions = if !reads_definitions {
+                    None
+                } else if same_doc {
+                    read.as_ref().map(|inputs| inputs.three_d(f.doc))
+                } else {
+                    Some(&*other_definitions.get_or_insert_with(|| ThreeDDefinitions::of(doc)))
+                };
+                let discard_white = discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc));
+                let made = crate::proof::generated_three_d(doc, discard_white, f.opts, art, false, definitions);
+                if cache {
+                    let bytes = lru::node_bytes(art) + lru::node_bytes(&made);
+                    all &= self.live.separated.insert(key, (art.clone(), made.clone(), separation.clone(), read), bytes, self.stamp);
+                }
+                made
+            })
+            .collect();
+        (made, all)
+    }
+
+    /// Get the separated art if its source, plates and definitions still agree.
+    fn kept_separated_art(&mut self, f: &Frame, art: &Arc<Node>, separation: &Separation, cache: bool) -> Option<Arc<Node>> {
+        let key = Arc::as_ptr(art) as usize;
+        if !cache {
+            return None;
+        }
+        let (source, made, by, read) = self.live.separated.get(&key, self.stamp)?;
+        if !Arc::ptr_eq(source, art) || **by != *separation {
+            return None;
+        }
+        let made = made.clone();
+        let Some(read) = read.clone() else { return Some(made) };
+        let inputs = self.doc_inputs(f.doc);
+        if !read.same_three_d(&inputs, f.doc) {
+            return None;
+        }
+        if !Arc::ptr_eq(&read, &inputs)
+            && let Some((_, _, _, snapshot)) = self.live.separated.peek_mut(&key)
+        {
+            *snapshot = Some(inputs);
+        }
+        Some(made)
     }
 
     /// Distorted image `a`'s art for drawing through `view`
@@ -571,6 +909,74 @@ impl Renderer {
             self.live.distorted.insert(key, (a.clone(), art.clone()), lru::node_bytes(&art), self.stamp);
         }
         Some(art)
+    }
+
+    /// Piece `c` of a mesh-warped image as it is drawn in frame `f`, kept while the node stays the
+    /// same. `None` for an object drawn as it is. The view's smallest stretch is rounded down to a
+    /// quarter of an octave.
+    ///
+    /// The piece reaches at least a device pixel past its triangle, inside the image's own frame
+    /// ([`crate::effects::widened_warp_piece`]). With `within`, for [`Self::draw_warp_pieces`], it
+    /// reaches at least a device pixel's diagonal and past the sides of the frame that `within` does
+    /// not name ([`crate::effects::spread_warp_piece`]), so a piece that touches a pixel fills it
+    /// however the view is turned.
+    pub(crate) fn widened_piece(&mut self, f: &Frame, c: &Arc<Node>, within: Option<Sides>) -> Option<Arc<Node>> {
+        if f.opts.outline || !c.extras().warp_piece {
+            return None;
+        }
+        let (step, pixel) = pixel_step(f)?;
+        let key = (Arc::as_ptr(c) as usize, step, within);
+        if let Some(e) = self.live.widened.get(&key, self.stamp)
+            && Arc::ptr_eq(&e.0, c)
+        {
+            return Some(e.1.clone());
+        }
+        let piece = match within {
+            Some(sides) => crate::effects::spread_warp_piece(c, SPREAD * pixel, sides)?,
+            None => crate::effects::widened_warp_piece(c, pixel)?,
+        };
+        let piece = Arc::new(piece);
+        self.live.widened.insert(key, (c.clone(), piece.clone()), lru::node_bytes(&piece), self.stamp);
+        Some(piece)
+    }
+
+    /// How far [`Self::widened_piece`] makes the piece being drawn in frame `f` reach past its
+    /// triangle, in points.
+    pub(crate) fn piece_spread(&self, f: &Frame) -> f64 {
+        let pixels = if self.in_warp_run { SPREAD } else { 1.0 };
+        pixel_step(f).map_or(0.0, |(_, pixel)| pixels * pixel)
+    }
+
+    /// What `pieces`, the warp pieces of a knockout group in paint order, show together, kept while
+    /// they stay the same. `None` without a piece.
+    pub(crate) fn warp_images(&mut self, pieces: Vec<Arc<Node>>) -> Option<Arc<WarpImages>> {
+        let key = Arc::as_ptr(pieces.first()?) as usize;
+        if let Some(kept) = self.live.warp_images.get(&key, self.stamp)
+            && kept.pieces.len() == pieces.len()
+            && kept.pieces.iter().zip(&pieces).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Some(kept.clone());
+        }
+        let images = Arc::new(WarpImages::new(pieces));
+        self.live.warp_images.insert(key, images.clone(), images.bytes(), self.stamp);
+        Some(images)
+    }
+
+    /// The sides of its image that each of the pieces of `images` stops at in frame `f`
+    /// ([`crate::effects::warp_pieces_edge_over`]), kept for each scale step.
+    pub(crate) fn warp_edges(&mut self, f: &Frame, images: &Arc<WarpImages>) -> Option<Arc<Vec<Sides>>> {
+        let (step, pixel) = pixel_step(f)?;
+        let key = (Arc::as_ptr(images.pieces.first()?) as usize, step);
+        if let Some(kept) = self.live.warp_edges.get(&key, self.stamp)
+            && std::ptr::eq(kept.0.as_ptr(), Arc::as_ptr(images))
+        {
+            return Some(kept.1.clone());
+        }
+        let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
+        // The weak reference keeps the allocation of the images, without their pieces and outlines.
+        let bytes = size_of::<WarpEdges>() + size_of::<WarpImages>() + sides.len() * size_of::<Sides>();
+        self.live.warp_edges.insert(key, (Arc::downgrade(images), sides.clone()), bytes, self.stamp);
+        Some(sides)
     }
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
@@ -601,15 +1007,16 @@ impl Renderer {
     pub(crate) fn draw_live(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let (opacity, blend) = self.object_composite(f, a);
         // A knockout blend's steps knock each other out, as in the exports (opaque ones can't show it).
-        let knockout = !f.opts.outline
-            && matches!(a.kind, NodeKind::Blend { .. })
-            && a.knockout.resolve(self.knockout)
-            && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
+        let knockout = !f.opts.outline && matches!(a.kind, NodeKind::Blend { .. }) && a.knockout.resolve(self.knockout) && {
+            let symbols = if self.separates_art(f, a, true) { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+            vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(symbols, a, true))
+        };
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
-            let blends = self.blends_through(a);
-            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
-            let comp = crate::group::Composite { blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
+            let blends = self.object_blends(f.symbols, a);
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
+            let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
+            let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_live_body(c, fr, a, true));
         } else {
             self.draw_live_body(ctx, f, a, true);
@@ -618,10 +1025,25 @@ impl Renderer {
         self.stats.drawn += 1;
     }
 
+    /// Evaluate live art and separate it after evaluation when it needs its source colors.
+    fn live_art_for_plates(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> (Expanded, bool) {
+        let separated = !f.opts.outline && self.separates_art(f, a, cache);
+        let symbols = if separated { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        let mut items = self.live_expanded(symbols, a, cache);
+        // An evaluation the cache did not keep is made again in the next frame.
+        let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+        if separated {
+            let placed = crate::placed_document::shown_resources(symbols, a);
+            let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
+            (items, kept) = (Arc::new(made), all);
+        }
+        (items, kept)
+    }
+
     /// Draw the evaluated content of a live node (no transparency group).
     pub(crate) fn draw_live_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
         match &a.kind {
-            NodeKind::PlacedDocument(p) => self.draw_placed(ctx, f, p),
+            NodeKind::PlacedDocument(p) => self.draw_placed(ctx, f, a, p),
             NodeKind::Mesh(m) => self.draw_mesh(ctx, f, a, m, cache),
             // Outline mode draws a distorted image's frame through its corners, not the pieces it
             // is drawn with.
@@ -646,20 +1068,29 @@ impl Renderer {
                 // evaluated, again each frame.
                 let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
                 let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
-                let items = self.live_expanded(f.symbols, a, cache);
-                // An evaluation the cache did not keep is made again in the next frame.
-                let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+                let (items, kept) = self.live_art_for_plates(f, a, cache);
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
-                // The flag holds while this blend is drawn (see `draw_live`).
-                if self.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                    self.draw_knockout(ctx, f, &items);
-                } else {
-                    for c in items.iter() {
-                        self.draw_arc(ctx, f, c);
-                    }
-                }
+                self.with_placed_resources(f, a, |r, f| {
+                    r.drawing_made_art(|r| {
+                        // The flag holds while this blend is drawn (see `draw_live`).
+                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                            r.draw_knockout(ctx, f, &items);
+                            if !kept {
+                                items.iter().for_each(|c| r.forget_made(c));
+                            }
+                        } else {
+                            for c in items.iter() {
+                                r.draw_arc(ctx, f, c);
+                                if !kept {
+                                    r.forget_made(c);
+                                }
+                            }
+                        }
+                    });
+                });
                 self.made_again = outer;
+                self.ask_for_placed_files(f, a, &items);
                 self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
@@ -688,9 +1119,10 @@ impl Renderer {
         });
         let m = normalized.as_ref().unwrap_or(m);
         let quads = self.mesh_quads(f, a, m, level, cache);
+        self.count_drawn(quads.len() as u64);
         ctx.set_fill_rule(peniko::Fill::NonZero);
         let alpha = self.alpha;
-        if draw_mesh_raster(ctx, f, m, &quads, alpha) {
+        if draw_mesh_raster(self, ctx, f, m, &quads, alpha) {
             ctx.set_transform(f.view);
             return;
         }
@@ -786,6 +1218,90 @@ mod tests {
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
         assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    /// Kept art names a placed file's resources, so it is made again when the document gets or loses
+    /// a symbol of its own under those names, which gives the file's a number.
+    #[test]
+    fn a_symbol_of_the_document_under_a_placed_files_names_changes_the_live_cache_key() {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placement = PlacedDocument {
+            link: LinkInfo::new("own-names.vectorcraft"),
+            key: "live-cache-own-names".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut file = Document::new(20.0, 20.0);
+        file.symbols.push(Symbol { name: "Star".into(), art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false });
+        let art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Star".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", b"live-cache-own-names".to_vec());
+        prime(&placement, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(placement.key.clone(), blob);
+        let mut taken = doc.clone();
+        let own = Symbol { name: "placed:live-cache-own-names/Star".into(), art: Arc::new(Node::group(NodeId(4), vec![])), dynamic: false };
+        taken.symbols.push(own);
+        let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
+        let key = |doc: &Document| resources_key(&doc.symbol_boxes(), 0, 0, &n).0;
+        assert_eq!(key(&doc), key(&doc.clone()));
+        assert_ne!(key(&doc), key(&taken));
+    }
+
+    /// A mesh is drawn whole above art whose paint has a transform of its own, which the drawing context
+    /// keeps after that art.
+    #[test]
+    fn a_mesh_is_whole_above_a_pattern_and_gradients_drawn_as_pixels() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+        use vectorcraft_doc::{Appearance, NodeId, PatternDef};
+
+        let square = |r: Rect, paint: Paint| Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+        let gradient = |kind: GradientKind, dither: bool| {
+            let stops = vec![GradientStop::new(0.0, Color::rgb(0.0, 0.0, 1.0)), GradientStop::new(1.0, Color::rgb(0.0, 1.0, 0.0))];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient { dither, ..Gradient::new(kind, stops) })))
+        };
+        let below = [
+            ("a pattern", Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }),
+            ("a diamond gradient", gradient(GradientKind::Diamond, false)),
+            ("a conic gradient", gradient(GradientKind::Conic, false)),
+            ("a dithered gradient", gradient(GradientKind::Linear, true)),
+        ];
+        let mut wrong = vec![];
+        for (what, paint) in below {
+            for opacity in [1.0, 0.5] {
+                let mut d = Document::new(100.0, 100.0);
+                let tile = square(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+                let mut mesh =
+                    GradientMesh::from_surface(2, 2, &|u, v| Point::new(50.0 + 40.0 * u, 50.0 + 40.0 * v), &|_, _| Color::rgb(1.0, 0.0, 0.0));
+                mesh.points.iter_mut().for_each(|p| p.opacity = opacity);
+                let mesh = Node::new(NodeId(0), NodeKind::Mesh(mesh));
+                for (i, mut n) in [square(Rect::new(5.0, 5.0, 45.0, 45.0), paint.clone()), mesh].into_iter().enumerate() {
+                    n.id = d.alloc_id();
+                    d.insert(d.default_layer(), i, n).unwrap();
+                }
+                for scale in [1.0, 4.0] {
+                    let drawn = Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 100.0, 100.0), scale, true);
+                    let pixel = |x: f64, y: f64| {
+                        let at = ((y * scale) as usize * drawn.width as usize + (x * scale) as usize) * 4;
+                        [drawn.pixels[at], drawn.pixels[at + 1], drawn.pixels[at + 2]]
+                    };
+                    let other = (255.0 * (1.0 - opacity)).round() as i32;
+                    for (x, y) in [(52.5, 52.5), (70.5, 70.5), (87.5, 52.5), (52.5, 87.5), (87.5, 87.5)] {
+                        let [r, g, b] = pixel(x, y).map(i32::from);
+                        if r < 253 || (g - other).abs() > 2 || (b - other).abs() > 2 {
+                            wrong.push(format!("above {what}, opacity {opacity}, scale {scale}: {:?} at ({x}, {y})", [r, g, b]));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

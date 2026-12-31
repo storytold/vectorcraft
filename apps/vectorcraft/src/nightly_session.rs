@@ -82,13 +82,12 @@ fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Best effort: the temporary file is all there is to clean up.
         let _ = std::fs::remove_file(&temporary);
     }
+    // The rename is durable once its folder is. A folder that does not answer does not hold the launch.
+    #[cfg(unix)]
     if written.is_ok()
-        && let Ok(handle) = File::open(dir)
+        && let Err(e) = vectorcraft_format::sync_parent(path)
     {
-        // The rename is durable once its folder is.
-        if let Err(e) = handle.sync_all() {
-            log::warn!("nightly session: couldn't sync the folder: {:?}", e.kind());
-        }
+        log::warn!("nightly session: couldn't sync the folder: {:?}", e.kind());
     }
     written
 }
@@ -158,6 +157,18 @@ pub fn begin(root: Option<&Path>, version: &str, commit: Option<&str>) -> Result
     Ok(previous_unclean)
 }
 
+/// Shows the interruption notice in the status bar, unless a graphics, plug-in or hang message is up
+/// already. That message stays, and the next launch shows the notice.
+pub fn show_notice(app: &mut vectorcraft_ui_egui::VectorcraftApp) -> bool {
+    if !app.ui.status.is_empty() {
+        return false;
+    }
+    app.status(
+        "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
+    );
+    true
+}
+
 /// A window showed the interruption notice: a controlled return now clears the record.
 pub fn mark_notice_shown() {
     NOTICE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -213,6 +224,17 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn the_notice_waits_for_a_launch_without_another_message() {
+        let mut app = vectorcraft_ui_egui::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("A plug-in was turned off");
+        assert!(!show_notice(&mut app), "a notice that did not show is not marked as shown");
+        assert_eq!(app.ui.status, "A plug-in was turned off");
+        app.ui.status.clear();
+        assert!(show_notice(&mut app));
+        assert_ne!(app.ui.status, "");
     }
 
     #[test]
@@ -293,10 +315,11 @@ mod tests {
         let first_copy = first._lease.0.try_clone().unwrap();
         first.complete().unwrap();
         let second = Session::begin(Some(&fixture.0), "second", None).unwrap();
-        assert!(second.is_some(), "a completed session frees the lease");
+        assert!(second.as_ref().is_some_and(|session| !session.previous_unclean()), "a completed session frees the lease and its record");
         let second_copy = second.as_ref().map(|session| session._lease.0.try_clone().unwrap());
         drop(second);
-        assert!(Session::begin(Some(&fixture.0), "third", None).unwrap().is_some(), "a dropped session frees the lease");
+        let third = Session::begin(Some(&fixture.0), "third", None).unwrap();
+        assert!(third.is_some_and(|session| session.previous_unclean()), "a dropped session frees the lease and leaves its record");
         drop((first_copy, second_copy));
     }
 

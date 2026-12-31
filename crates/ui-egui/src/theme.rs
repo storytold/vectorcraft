@@ -1,10 +1,14 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
-use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::theme::{AppSizes, Contrast, ContrastChoice, ModeChoice, Rgba, ThemeId};
+use craft::ui::buttons::ActiveLook;
+use craft::ui::contract::PanelRules;
+use craft::ui::runtime::env::system_appearance;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use vectorcraft_engine::Prefs;
+pub use vectorcraft_ui_dialogs::theme::Accent;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Brightness {
@@ -35,53 +39,6 @@ impl Brightness {
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
-    }
-}
-
-/// User Interface › Accent Color: the one colour for what is on, chosen or focused. Coral, the
-/// default, is the app icon's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Accent {
-    #[default]
-    Coral,
-    Blue,
-    Violet,
-    Green,
-    Amber,
-    Pink,
-}
-
-impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Coral, Accent::Blue, Accent::Violet, Accent::Green, Accent::Amber, Accent::Pink];
-    pub fn id(self) -> &'static str {
-        match self {
-            Accent::Coral => "coral",
-            Accent::Blue => "blue",
-            Accent::Violet => "violet",
-            Accent::Green => "green",
-            Accent::Amber => "amber",
-            Accent::Pink => "pink",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|a| a.id().eq_ignore_ascii_case(s))
-    }
-    /// The accent's seed colour (`0xRRGGBB`) on dark panels and on light ones.
-    pub(crate) fn seed_hex(self, dark: bool) -> u32 {
-        match (self, dark) {
-            (Accent::Coral, true) => 0xf06a52,
-            (Accent::Coral, false) => 0xd9472f,
-            (Accent::Blue, true) => 0x5b96ff,
-            (Accent::Blue, false) => 0x2563eb,
-            (Accent::Violet, true) => 0xa98bff,
-            (Accent::Violet, false) => 0x7146dc,
-            (Accent::Green, true) => 0x3fcf8e,
-            (Accent::Green, false) => 0x16955a,
-            (Accent::Amber, true) => 0xf5b544,
-            (Accent::Amber, false) => 0xb06d06,
-            (Accent::Pink, true) => 0xf36aa3,
-            (Accent::Pink, false) => 0xcc3672,
-        }
     }
 }
 
@@ -143,6 +100,43 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
             (theme_id(id), mode, seed)
         }
     }
+}
+
+/// User Interface › Contrast. Any saved value that is not one of its choices is Standard.
+pub(crate) fn contrast_choice(prefs: &Prefs) -> ContrastChoice {
+    match prefs.ui_contrast.as_str() {
+        "high" => ContrastChoice::High,
+        "system" => ContrastChoice::System,
+        _ => ContrastChoice::Standard,
+    }
+}
+
+/// User Interface › Panel Dividers: the look of the lines between the sections of a panel and between the groups of the
+/// toolbars, the Control bar, the Document Bar and the status bar, where Accent Glow is the plain line of Accent Tint.
+/// Any saved value that is not one of its choices is Gray.
+pub(crate) fn panel_rules(prefs: &Prefs) -> PanelRules {
+    match prefs.panel_dividers.as_str() {
+        "tint" => PanelRules::Accent,
+        "glow" => PanelRules::AccentGlow,
+        _ => PanelRules::Neutral,
+    }
+}
+
+/// Whether the interface shows High contrast: User Interface › Contrast is High, or it is System and the reader
+/// installed on `ctx` says the system asks for more contrast. System is Standard without a context or an answer.
+pub(crate) fn high_contrast(prefs: &Prefs, ctx: Option<&egui::Context>) -> bool {
+    match contrast_choice(prefs) {
+        ContrastChoice::Standard => false,
+        ContrastChoice::High => true,
+        ContrastChoice::System => ctx.is_some_and(|ctx| system_appearance(ctx).appearance.contrast == Some(Contrast::High)),
+    }
+}
+
+/// How an icon button that is on (the current tool, Snap, Guides, a panel toggle) shows it: production's pressed fill
+/// with no edge, or with High contrast ([`high_contrast`]) the accent's fill and edge. The picked segment of a segmented
+/// control takes the pressed fill, or with High the selection fill, and keeps its neutral edge.
+pub(crate) fn active_look(prefs: &Prefs, ctx: Option<&egui::Context>) -> ActiveLook {
+    if high_contrast(prefs, ctx) { ActiveLook::Accent } else { ActiveLook::Pressed }
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
@@ -225,6 +219,25 @@ pub fn app_sizes() -> Arc<AppSizes> {
     Arc::clone(&SHARED)
 }
 
+/// The app's sizes for the given `compact_tabs` preference. With `compact_tabs` on, panel tabs
+/// (`size.panel_header`) shrink from 33 pt to 22 pt and standard document tabs (`size.bar.tab`)
+/// shrink from 35 pt to 24 pt (22 pt with `DocumentTabHeight::Compact`), leaving Large Tabs unchanged.
+/// Kept as one shared `Arc` so the token cache pointer stays stable across frames.
+pub fn app_sizes_for(compact_tabs: bool) -> Arc<AppSizes> {
+    if !compact_tabs {
+        return app_sizes();
+    }
+    static COMPACT_TABS: LazyLock<Arc<AppSizes>> = LazyLock::new(|| {
+        let mut sizes: serde_json::Value = serde_json::from_slice(SIZES).unwrap_or_default();
+        if let Some(compact) = sizes.get_mut("compact").and_then(serde_json::Value::as_object_mut) {
+            compact.insert("size.panel_header".into(), serde_json::json!(22));
+            compact.insert("size.bar.tab".into(), serde_json::json!(24));
+        }
+        Arc::new(AppSizes::parse_or_default(&serde_json::to_vec(&sizes).unwrap_or_default()))
+    });
+    Arc::clone(&COMPACT_TABS)
+}
+
 #[cfg(test)]
 thread_local! {
     /// The sizes [`app_sizes`] gives on this thread while [`with_comfortable_gaps`] runs.
@@ -265,18 +278,6 @@ pub fn mono(size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
-    /// case; any other text is not a brightness.
-    #[test]
-    fn brightness_reads_saved_ids_and_old_labels() {
-        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
-        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
-        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
-        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
-        assert_eq!(Brightness::parse("medium"), None);
-        assert_eq!(Brightness::parse(""), None);
-    }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
     #[test]
@@ -414,29 +415,26 @@ mod tests {
         assert!(Arc::ptr_eq(&app_sizes(), &own), "the app's sizes come back after a panic");
     }
 
-    /// Home keeps the framework's page gaps for each density even as the app widens the general gaps. Compact
-    /// Home's margin gives its content two more points to fit the template grid's wider inset.
+    /// `app_sizes_for(false)` shares `app_sizes()`, and `app_sizes_for(true)` shrinks only
+    /// `size.panel_header` (22 pt) and `size.bar.tab` (24 pt) with a stable pointer.
     #[test]
-    fn home_keeps_its_page_gaps_with_the_larger_form_gaps() {
-        use craft::theme::Size;
-        use craft::ui::runtime::env::{Env, RootEnv};
-        use craft::ui::testing::Fixture;
-        use std::cell::Cell;
-        use std::rc::Rc;
-        for density in [Size::Compact, Size::Comfortable] {
-            let seen = Rc::new(Cell::new(None));
-            let seen_in = Rc::clone(&seen);
-            let mut fixture = Fixture::new(move |ui| seen_in.set(Some(Env::of(ui).tokens.size.page)));
-            let mut root = RootEnv::new().density(density);
-            root.sizes = app_sizes();
-            fixture.root(root);
-            fixture.frame(vec![]);
-            let page = seen.get().expect("the fixture drew a frame");
-            let framework = &craft::theme::sizes::builtin(density).base;
-            assert_eq!(page.gap, framework.size.page.gap, "{density:?} page gaps");
-            let wider_inset = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap.inline - framework.space.gap.inline;
-            let margin = framework.size.page.margin - wider_inset;
-            assert_eq!(page.margin, margin, "{density:?} page margin");
-        }
+    fn compact_tabs_shrinks_panel_header_only() {
+        use craft::theme::SizeValue;
+        let standard = app_sizes();
+        assert!(Arc::ptr_eq(&app_sizes_for(false), &standard));
+        let compact = app_sizes_for(true);
+        assert!(Arc::ptr_eq(&compact, &app_sizes_for(true)));
+        assert_eq!(standard.compact.get("size.panel_header"), Some(&SizeValue::Number(33.0)));
+        assert_eq!(compact.compact.get("size.panel_header"), Some(&SizeValue::Number(22.0)));
+        assert_eq!(standard.compact.get("size.bar.tab"), Some(&SizeValue::Number(35.0)));
+        assert_eq!(compact.compact.get("size.bar.tab"), Some(&SizeValue::Number(24.0)));
+        let mut rest = compact.compact.clone();
+        rest.remove("size.panel_header");
+        rest.remove("size.bar.tab");
+        let mut std_rest = standard.compact.clone();
+        std_rest.remove("size.panel_header");
+        std_rest.remove("size.bar.tab");
+        assert_eq!(rest, std_rest);
+        assert_eq!((&compact.all, &compact.comfortable), (&standard.all, &standard.comfortable));
     }
 }

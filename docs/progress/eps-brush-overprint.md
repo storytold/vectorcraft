@@ -1,0 +1,1 @@
+EPS export and composite PostScript printing honor Overprint Stroke on brush strokes when Preserve Overprints is selected. The brush art can keep the inks below it, as a plain overprinting stroke does. Headline numbers unchanged.

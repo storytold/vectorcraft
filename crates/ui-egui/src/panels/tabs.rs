@@ -17,7 +17,7 @@ use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SmartGuides, SmartLine};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
@@ -29,6 +29,7 @@ use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, Selection, TabAlign, TabStop, TextKind, TextObject};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::Live;
 use crate::VectorcraftApp;
@@ -82,7 +83,7 @@ const COMMANDS: [&str; 3] = [CLEAR_ALL, DELETE_TAB, REPEAT_TAB];
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabsPanel {
     /// The picked stop, clamped to the paragraph's last stop where it is read ([`Self::stop_for`]).
-    stop: usize,
+    pub(crate) stop: usize,
     /// The committed X pick recovered for one paragraph.
     recovered_pick: Option<PositionPick>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
@@ -226,18 +227,35 @@ fn append_story_targets(doc: &Document, story: &[NodeId], targets: &mut Vec<Inde
 /// selects the whole story, its locked and hidden frames included. Each paragraph of a threaded
 /// story is listed once, in story order ([`append_story_targets`]).
 fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let editing = super::character::text_editing_shown(app).map(|(_, a, b)| (node, a, b));
+    indent_targets_in(app, &st.doc, &st.selection, editing)
+}
+
+/// [`indent_targets`] in the document a command changes ([`super::character::command_text_doc`]), with `editing`, the
+/// Type tool's frame and range in that document.
+fn command_indent_targets(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) -> Vec<IndentTarget> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let doc = super::character::command_text_doc(st);
+    let editing = editing.and_then(|(id, a, b)| Some((doc.node(id)?, a, b)));
+    indent_targets_in(app, doc, &st.selection, editing)
+}
+
+/// [`indent_targets`] in `doc`, for the Type tool's text object and range `editing`, else for the objects of
+/// `selection`.
+fn indent_targets_in(app: &VectorcraftApp, doc: &Document, selection: &Selection, editing: Option<(&Node, usize, usize)>) -> Vec<IndentTarget> {
     let mut targets = Vec::new();
-    if let Some((_, a, b)) = super::character::text_editing_shown(app) {
-        if let (Some(story), Some(st)) = (super::character::text_story(app), app.session.active()) {
-            append_story_targets(&st.doc, &story, &mut targets);
+    if let Some((node, a, b)) = editing {
+        if let Some(story) = super::character::text_story(app) {
+            append_story_targets(doc, &story, &mut targets);
         } else if let NodeKind::Text(text) = &node.kind {
             append_indent_targets(node, text.paragraphs_in(a, b), &mut targets);
         }
-    } else if let Some(st) = app.session.active() {
+    } else {
         // The selected text objects and the text in selected groups, each once.
         let mut frames = Vec::new();
         let mut taken = HashSet::new();
-        for selected in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        for selected in selection.objects.iter().filter_map(|id| doc.node(*id)) {
             selected.walk(&mut |child| {
                 if matches!(child.kind, NodeKind::Text(_)) && taken.insert(child.id) {
                     frames.push(child.id);
@@ -249,9 +267,9 @@ fn indent_targets(app: &VectorcraftApp, node: &Node) -> Vec<IndentTarget> {
             if done.contains(&id) {
                 continue;
             }
-            let story = st.doc.story_of(id);
+            let story = doc.story_of(id);
             done.extend(story.iter().copied());
-            append_story_targets(&st.doc, &story, &mut targets);
+            append_story_targets(doc, &story, &mut targets);
         }
     }
     targets
@@ -348,6 +366,7 @@ fn aim_at_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], params: &m
     if super::character::text_editing(app).is_none() {
         let mut seen = HashSet::new();
         params["ids"] = json!(targets.iter().map(|p| p.id).filter(|id| seen.insert(*id)).collect::<Vec<_>>());
+        params[TYPE_SELECTION] = json!(true);
     }
     super::paragraph::target_paragraphs(app, params)
 }
@@ -390,9 +409,6 @@ fn indent_entries(changes: Vec<IndentChange<'_>>, all: bool) -> Vec<Value> {
 fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentChange<'_>>) {
     let entries = indent_entries(changes, false);
     if entries.is_empty() {
-        return;
-    }
-    if super::character::text_editing_kept(app).is_err() {
         return;
     }
     let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
@@ -587,8 +603,8 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
-            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>()}),
-            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b}),
+            Some(story) => json!({"stops": stops_json(stops), "ids": story.iter().map(|f| f.0).collect::<Vec<_>>(), TYPE_SELECTION: true}),
+            None => json!({"stops": stops_json(stops), "ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true}),
         }
     } else {
         let mut p = json!({"stops": stops_json(stops)});
@@ -851,7 +867,8 @@ pub(crate) fn apply_ruler_edit(
     if before.stops != after.stops {
         apply_ruler_stops(app, node, para, &after.stops, move_all);
     }
-    let targets = indent_targets(app, node);
+    let Ok(editing) = super::character::text_editing_kept(app) else { return };
+    let targets = command_indent_targets(app, editing);
     if after.left_indent == before.left_indent && after.first_line_indent != before.first_line_indent {
         let target = para.left_indent + f64::from(after.first_line_indent);
         set_marker(app, IndentMarker::Upper, target, para, span, &targets, false);
@@ -959,8 +976,10 @@ impl PositionPick {
         (owner.index == 0 || owner.index < text.paragraph_count()) && text.para_at(owner.index).tabs == self.stops
     }
 
+    /// Pick the moved stop for as long as its paragraph keeps the stop list it was moved in.
     pub(crate) fn apply(self, app: &mut VectorcraftApp) {
         app.ui.tabs_panel.select_stop(self.target, self.at);
+        app.ui.tabs_panel.recovered_pick = Some(self);
     }
 
     /// A canvas press can select a different text or move the Type insertion point.
@@ -973,20 +992,196 @@ impl PositionPick {
 
 /// Retire a recovered pick as soon as a committed edit changes its list, even while another
 /// paragraph is selected or the panel is closed. A preview can temporarily show other stops.
+/// The pick of an X edit that waits for the panel's next frame after a command kept its preview is
+/// retired in the same way.
 pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
     if app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(|pick| !pick.is_committed(app)) {
         app.ui.tabs_panel.recovered_pick = None;
     }
+    if pending_pick(app).is_some_and(|pick| !pick.is_committed(app))
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// The picks whose stops a batch clears ([`picks_batch_clears`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearedPicks {
+    recovered: bool,
+    pending: bool,
+}
+
+/// An open document while the steps of a batch are followed ([`BatchDocuments`]).
+struct BatchDocument {
+    /// Its [`vectorcraft_engine::DocState::uid`]; `None` for one that a step opened.
+    uid: Option<u64>,
+    front: bool,
+}
+
+/// The open documents as the steps of a batch leave them.
+struct BatchDocuments {
+    /// In tab order. `None` once a step moved or closed one while `more` is set: their order is not known then.
+    open: Option<Vec<BatchDocument>>,
+    /// Whether a step may have opened documents that `open` does not list, in tabs after those it does.
+    more: bool,
+}
+
+impl BatchDocuments {
+    /// The documents `uids`, in tab order, with the one in tab `front` in front.
+    fn new(uids: impl IntoIterator<Item = u64>, front: Option<usize>) -> Self {
+        let open = uids.into_iter().enumerate().map(|(i, uid)| BatchDocument { uid: Some(uid), front: Some(i) == front });
+        Self { open: Some(open.collect()), more: false }
+    }
+
+    /// Whether the document `uid` is in front, or can be when the one in front is not known.
+    fn may_be_front(&self, uid: u64) -> bool {
+        let Some(open) = &self.open else { return true };
+        open.iter().find(|doc| doc.front).map_or(self.more, |doc| doc.uid == Some(uid))
+    }
+
+    /// Follows `step`. Returns whether it is a command that opens, closes, moves or shows a document, which leaves the
+    /// selection of the others as it is.
+    fn follow(&mut self, step: &Value) -> bool {
+        /// Puts the document in tab `index` in front, or with `None` one that is not in `open`.
+        fn bring_front(open: &mut Vec<BatchDocument>, index: Option<usize>) {
+            for (i, doc) in open.iter_mut().enumerate() {
+                doc.front = Some(i) == index;
+            }
+            if index.is_none_or(|index| index >= open.len()) {
+                open.push(BatchDocument { uid: None, front: true });
+            }
+        }
+
+        let index = |key: &str| step["params"][key].as_u64().map(|i| usize::try_from(i).unwrap_or(usize::MAX));
+        // While the order is not known, the steps change an empty list that is dropped.
+        let mut unknown = Vec::new();
+        let open = self.open.as_mut().unwrap_or(&mut unknown);
+        let given_or_front =
+            |open: &[BatchDocument], key: &str| index(key).or_else(|| open.iter().position(|doc| doc.front)).filter(|i| *i < open.len());
+        match step["command"].as_str().unwrap_or_default() {
+            "document.activate" => {
+                if let Some(index) = index("index") {
+                    bring_front(open, Some(index));
+                }
+            }
+            "document.move" | "file.close" if self.more => self.open = None,
+            "document.move" => {
+                if let (Some(from), Some(to)) = (given_or_front(open, "from"), index("to")) {
+                    let doc = open.remove(from);
+                    open.insert(to.min(open.len()), doc);
+                }
+            }
+            "file.close" => {
+                if let Some(at) = given_or_front(open, "index")
+                    && open.remove(at).front
+                    && let Some(last) = open.len().checked_sub(1)
+                {
+                    bring_front(open, Some(at.min(last)));
+                }
+            }
+            "file.closeAll" => *self = Self::new([], None),
+            "file.new"
+            | "document.open"
+            | "file.newFromTemplate"
+            | "file.newProfiles.edit"
+            | "edit.newDocumentFromState"
+            | "document.importFontOutlines" => bring_front(open, None),
+            // These show the document when it is open already, or open each one that was recovered.
+            "library.editGraphic" | "library.editText" | "stroke.arrowheads.edit" | "threeD.bevels.edit" | "file.recovery.restore" => {
+                for doc in open {
+                    doc.front = false;
+                }
+                self.more = true;
+            }
+            // It brings the document that was in front back.
+            "addon.document.batchTraceFolder" => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The picks of the Tabs panel, the recovered and the pending one, whose text loses all its stops in the
+/// `command.batch` with `params`. A later step can make the same list again, so the list after the batch can
+/// equal the one before it.
+pub(crate) fn picks_batch_clears(app: &VectorcraftApp, params: &Value) -> ClearedPicks {
+    let steps = params["commands"].as_array().filter(|_| params["discard"] != true).map_or(&[][..], Vec::as_slice);
+    let clears = |pick: &PositionPick| steps_clear_pick(app, steps, pick);
+    ClearedPicks { recovered: app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(clears), pending: pending_pick(app).as_ref().is_some_and(clears) }
+}
+
+/// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, in its own document:
+/// another document can have an object with the same id. A step that names no object clears the stops of the
+/// selection, so it counts only while the steps before it in that document are tab commands, which leave the
+/// selection as it is. A step for a range of the text, or for a group that holds it, does not count.
+fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) -> bool {
+    let owner = pick.target.paragraph.node;
+    let Some((uid, _)) = pick.target.paragraph.document else { return false };
+    let mut documents = BatchDocuments::new(app.session.documents().iter().map(|st| st.uid), app.session.active_index());
+    let mut selected = app.session.documents().iter().any(|st| st.uid == uid && st.selection.objects.contains(&owner));
+    steps.iter().any(|step| {
+        if documents.follow(step) || !documents.may_be_front(uid) {
+            return false;
+        }
+        let given = &step["params"];
+        let clears = step["command"] == "text.tabs.clear" && ["start", "end", "typeSelection"].iter().all(|key| given[key].is_null());
+        selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
+        let names = |id: &Value| id.as_u64() == Some(owner.0);
+        clears
+            && match (&given["ids"], &given["id"]) {
+                (Value::Null, Value::Null) => selected,
+                (Value::Null, id) => names(id),
+                (ids, _) => ids.as_array().is_some_and(|ids| ids.iter().any(names)),
+            }
+    })
+}
+
+/// Drop those of the recovered pick and the pick of an X edit whose preview is kept that `cleared` names.
+pub(crate) fn retire_picks(app: &mut VectorcraftApp, cleared: ClearedPicks) {
+    if cleared.recovered {
+        app.ui.tabs_panel.recovered_pick = None;
+    }
+    if cleared.pending
+        && pending_pick(app).is_some()
+        && let Some(edit) = &mut app.ui.tabs_panel.edit
+    {
+        edit.at = None;
+    }
+}
+
+/// The stop that an X edit moved, once the edit's preview is kept and until the panel ends the edit.
+fn pending_pick(app: &VectorcraftApp) -> Option<PositionPick> {
+    let edit = app.ui.tabs_panel.edit.as_ref()?;
+    let open = app.edit_previews.get(&edit.id).filter(|open| !crate::edits::is_open(open, app))?;
+    if app.session.active().is_none_or(|st| open.was_canceled(st)) {
+        return None;
+    }
+    Some(PositionPick { at: edit.at?, target: edit.shown_target, stops: edit.shown.tabs.clone() })
 }
 
 /// What the X field's next value moves, with the Type tool's typing kept first. `None` with no text,
 /// or when the typing cannot be kept or the text is absent from the preview's original document.
+/// The field's live run takes a dialog's live preview over and previews on the document without it
+/// ([`super::character::preview_base`]), so the Type tool's range and the paragraphs are read in that
+/// document, as a Character field's gesture reads them.
 fn position_start(app: &mut VectorcraftApp) -> Option<PositionStart> {
     super::character::text_editing_kept(app).ok()?;
+    app.text_preview = true;
+    let start = position_start_in_preview(app);
+    app.text_preview = false;
+    start
+}
+
+/// [`position_start`] after the typing is kept, while `app.text_preview` is set.
+fn position_start_in_preview(app: &mut VectorcraftApp) -> Option<PositionStart> {
+    let editing = super::character::text_editing_kept(app).ok()?;
     let (node, para, span) = current_para(app)?;
+    let (doc, selection) = super::character::preview_base_with_selection(app.session.active()?);
     // A text created only by another interaction's preview cannot be edited from that interaction's base.
-    super::character::preview_base(app)?.node(node.id)?;
-    let targets = indent_targets(app, &node);
+    doc.node(node.id)?;
+    let editing = editing.and_then(|(id, a, b)| Some((doc.node(id)?, a, b)));
+    let targets = indent_targets_in(app, doc, selection, editing);
     let panel = &app.ui.tabs_panel;
     let (stop, marker, align) = (panel.stop_for(shown_stop_target(app, &node), &para.tabs), panel.marker, panel.align);
     let mut aim = json!({});
@@ -1127,10 +1322,15 @@ fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &
         return None;
     }
     let (doc, selection) = super::character::preview_base_with_selection(state);
-    let (node, text, paragraph) = stop_paragraph_in(doc, selection, super::character::editing_in(app, doc))?;
+    let editing = super::character::editing_in(app, doc);
+    if editing.is_none() && super::character::text_editing_shown(app).is_some() {
+        return None;
+    }
+    let (node, text, paragraph) = stop_paragraph_in(doc, selection, editing)?;
     let stops = &text.para_at(paragraph).tabs;
     let target = stop_target(app, node.id, paragraph);
-    let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;
+    // [`retire_replaced_pick`] took the index out where a command replaced the committed stops, an Undo among them.
+    let same_paragraph = target.paragraph == edit.shown_target.paragraph;
     (same_paragraph && *stops == edit.shown.tabs && at < stops.len()).then(|| PositionPick { at, target, stops: stops.clone() })
 }
 
@@ -1223,7 +1423,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut stops = para.tabs.clone();
 
     let shown_align = if marker.is_some() { align } else { stops.get(stop).map_or(align, |s| s.align) };
-    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).show(ui, |ui, _| {
+    let row = Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         let buttons = Row::new().show(ui, |ui, _| {
             ALIGNS.iter().fold(None, |hit, (a, glyph)| {
                 let name = align_name(*a, vertical);
@@ -1255,38 +1455,41 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         (None, Some(item)) => picked_position(item, &para, span),
         (None, None) => stops.get(stop).map(|s| s.position),
     };
-    let field = Field::new(label)
-        .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
-        .inner;
-    if let Some(out) = field {
-        apply_position(app, &out.edit.events);
-    }
+    // The three fields share one label column.
+    FieldGroup::new(tl!("Tab Stops")).show(ui, |ui, _| {
+        let field = Field::new(label)
+            .show(ui, |ui, _| NumberField::length(label, Bind::given(position), lengths).range(0.0..=MAX_STOP).edit_target(position_target).show(ui))
+            .inner;
+        if let Some(out) = field {
+            apply_position(app, &out.edit.events);
+        }
 
-    let on_stop = marker.is_none() && stop < stops.len();
-    let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
-    let typed = Field::new(tl!("Leader:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().cloned());
-    if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.leader = leader;
-        apply(app, &stops);
-    }
+        let on_stop = marker.is_none() && stop < stops.len();
+        let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
+        let typed = Field::new(tl!("Leader:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().cloned());
+        if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.leader = leader;
+            apply(app, &stops);
+        }
 
-    let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
-    let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
-    let typed = Field::new(tl!("Align On:"))
-        .show(ui, |ui, _| {
-            TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
-        })
-        .inner
-        .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
-    if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
-        s.align_on = c;
-        apply(app, &stops);
-    }
+        let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
+        let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
+        let typed = Field::new(tl!("Align On:"))
+            .show(ui, |ui, _| {
+                TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
+            })
+            .inner
+            .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
+        if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {
+            s.align_on = c;
+            apply(app, &stops);
+        }
+    });
 
     let values = ruler_values(&para, &para.tabs);
     let indent_keys = || targets.iter().map(|p| (p.id, p.start));

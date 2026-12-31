@@ -38,7 +38,10 @@
 //! subpath. With the preference off the triangle is not drawn and takes no clicks or drags, except
 //! that a drag under way finishes, and a start set before still applies.
 //!
-//! A stroke drawn with a brush is left alone, as a width profile does not change it: a press or a
+//! A stroke drawn with an Art, Pattern or Calligraphic brush is edited like a plain one, and an edit
+//! makes the brush follow the width points. The handles and drags measure from the stroke's weight, and
+//! the brush's art widens by the same factor from its own size. A stroke drawn with a Scatter or Bristle brush is left
+//! alone, as a width profile does not change it: a press or a
 //! double-click on it sends no command and shows why in the status bar ([`KEEPS_SIZE`]). Without
 //! Shift, the press or double-click deselects the width points, and the cursor over it offers no
 //! edit. Its width points selected before it took the brush show no handles, and Delete,
@@ -196,11 +199,16 @@ impl Drag {
 
     /// Alt, pressed or released at any time during a center drag that switches with it
     /// ([`Self::live_alt`]), makes the drag a copy or a move again, as Alt does for a move with
-    /// the Selection tool.
-    fn follow_alt(&mut self, alt: bool) {
+    /// the Selection tool ([`ToolContext::drag_copies`]).
+    fn follow_alt(&mut self, cx: &ToolContext, alt: bool) {
         if self.live_alt {
-            self.mode = if alt { Mode::Copy } else { Mode::Move };
+            self.mode = if self.copies(cx, alt) { Mode::Copy } else { Mode::Move };
         }
+    }
+
+    /// Whether a center drag that switches with Alt copies with Alt down or up (`alt`).
+    fn copies(&self, cx: &ToolContext, alt: bool) -> bool {
+        cx.drag_copies(alt, self.moved && self.mode == Mode::Copy)
     }
 
     fn apply_width(&mut self, p: Point, side: Option<bool>) {
@@ -820,9 +828,9 @@ pub fn sides_at(st: &StrokeLayer, t: f64) -> (f64, f64) {
 }
 
 impl WidthTool {
-    /// Does `owner`'s stroke draw with a brush ([`vectorcraft_brush::keeps_brush_size`])? A width
-    /// profile does not change it, so the tool adds and edits no width points on it. The library is
-    /// parsed once per document revision.
+    /// Does `owner`'s stroke draw with a brush that takes no width profile
+    /// ([`vectorcraft_brush::keeps_brush_size`])? The tool adds and edits no width points on it. The
+    /// library is parsed once per document revision.
     fn keeps_size(&self, cx: &ToolContext, owner: NodeId) -> bool {
         let Some(st) = stroke_of(cx.doc, owner).filter(|s| s.brush.is_some()) else { return false };
         let lib = self
@@ -948,6 +956,7 @@ impl WidthTool {
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
         let Some(sp) = path.subpaths.get(sub) else { return vec![] };
+        let mut measured = None;
         pr.points
             .iter()
             .enumerate()
@@ -957,7 +966,12 @@ impl WidthTool {
                     Some(s) if sp.closed => StrokeLayer::shift_path_t(*t, s),
                     _ => st.path_t(*t, sp.closed),
                 };
-                let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
+                let (lengths, total) = measured.get_or_insert_with(|| {
+                    let lengths = seg_lengths(sp);
+                    let total = lengths.iter().sum();
+                    (lengths, total)
+                });
+                let (p, tan) = super::pathutil::eval_fraction_side_measured(sp, path_t, endpoint_side(sp.closed, *t), lengths, *total)?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
@@ -997,10 +1011,15 @@ impl WidthTool {
             }
             let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
             for (sub, sp) in path.subpaths.iter().enumerate() {
-                if !sp.closed || sp.segment_count() == 0 || seg_lengths(sp).into_iter().sum::<f64>() <= 1e-12 {
+                if !sp.closed || sp.segment_count() == 0 {
                     continue;
                 }
-                if let Some((p, tan)) = eval_fraction(sp, start) {
+                let lengths = seg_lengths(sp);
+                let total: f64 = lengths.iter().sum();
+                if total <= 1e-12 {
+                    continue;
+                }
+                if let Some((p, tan)) = super::pathutil::eval_fraction_side_measured(sp, start, None, &lengths, total) {
                     let u = unit_vec(tan);
                     let n = left_normal(u);
                     let left = start_left_reach(st, sp, start, p, n, shape.as_ref(), &mut scratch);
@@ -1335,9 +1354,9 @@ impl WidthTool {
 
     /// [`Self::release`], after one more drag sample at the release when Alt was pressed or let
     /// go after the last sample of a center drag that switches with Alt, so the release decides
-    /// between a copy and a move, and where it lands.
+    /// between a copy and a move ([`ToolContext::drag_copies`]), and where it lands.
     fn release_after_alt(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        if self.drag.as_ref().is_some_and(|d| d.live_alt && d.moved && (d.mode == Mode::Copy) != ev.mods.alt) {
+        if self.drag.as_ref().is_some_and(|d| d.live_alt && d.moved && (d.mode == Mode::Copy) != d.copies(cx, ev.mods.alt)) {
             let mut acts = self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, ..*ev });
             acts.extend(self.release(cx, ev));
             return acts;
@@ -1629,8 +1648,8 @@ impl Tool for WidthTool {
                 if d.add_on_click && !d.moved && p.distance(d.press) < cx.tol(2.0) {
                     return vec![];
                 }
+                d.follow_alt(cx, ev.mods.alt);
                 d.moved = true;
-                d.follow_alt(ev.mods.alt);
                 match d.mode {
                     Mode::Width(side) => d.apply_width(p, side),
                     Mode::Move if d.fixed => return vec![],
@@ -1666,6 +1685,8 @@ impl Tool for WidthTool {
                         Self::stop_slide(cx, d, sp, (next_t, nq, nn));
                     }
                 }
+                // An indexed edit keeps its target even when its destination moves to an endpoint.
+                d.t = d.t.clamp(0.0, 1.0);
                 vec![Self::preview(d, cx.select_width_edited_paths)]
             }
             PointerKind::Up => {
@@ -2250,13 +2271,13 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 220.0)), vec![Action::Commit]);
     }
 
-    /// A stroke drawn with a brush of the library (the 3 pt. Round calligraphic brush) is left
-    /// alone: a press or a double-click sends no command and says why. A brush name the library
-    /// lacks draws a plain stroke, which the tool edits as usual.
+    /// A stroke drawn with the library's Bristle Round brush is left alone: a press or a double-click
+    /// sends no command and says why. A brush name the library lacks draws a plain stroke, which the
+    /// tool edits as usual, as it does a stroke with the 3 pt. Round Calligraphic brush.
     #[test]
     fn brushed_stroke_is_left_alone_with_a_reason() {
         let (mut d, id) = doc_line();
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Bristle Round".into());
         let (s, p) = (Selection::default(), paint());
         let mut t = WidthTool::default();
         let c = cx(&d, &s, &p);
@@ -2266,9 +2287,11 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 220.0)), vec![]);
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 150.0, 201.0)), refused);
 
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("No Such Brush".into());
-        let c = cx(&d, &s, &p);
-        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
+        for brush in ["No Such Brush", "3 pt. Round"] {
+            d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            let (mut t, c) = (WidthTool::default(), cx(&d, &s, &p));
+            assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())], "{brush}");
+        }
     }
 
     /// A selected brushed stroke lying on a plain one does not hide the plain one: a press there
@@ -2281,7 +2304,7 @@ mod tests {
         let mut ap = Appearance::default_art();
         let st = ap.stroke_mut().unwrap();
         st.width = 10.0;
-        st.brush = Some("3 pt. Round".into());
+        st.brush = Some("Bristle Round".into());
         let path = PathData::single(SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(300.0, 200.0)], false));
         d.insert(Some(l), 0, Node::path(brushed, path, ap)).unwrap();
         let (s, p) = (Selection { objects: vec![brushed], ..Default::default() }, paint());
@@ -2318,14 +2341,14 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
         assert!(!t.overlays(&c).is_empty());
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Bristle Round".into());
         let c = ToolContext { revision: (0, 1), ..cx(&d, &s, &p) };
         assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::Width);
         assert!(t.overlays(&c).is_empty());
     }
 
-    /// The brush library is read once per document revision: a brush added to the library under a
-    /// new revision is seen, so a stroke naming it is then left alone.
+    /// The brush library is read once per document revision: a Bristle brush added to the library
+    /// under a new revision is seen, so a stroke naming it is then left alone.
     #[test]
     fn a_brush_added_to_the_library_is_seen_at_the_next_revision() {
         let (mut d, id) = doc_line();
@@ -2336,7 +2359,7 @@ mod tests {
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
         t.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 201.0));
         let mut lib = vectorcraft_brush::library(&d);
-        let mut added = lib[0].clone();
+        let mut added = vectorcraft_brush::find(&d, "Bristle Round").unwrap();
         added.name = "Added Later".into();
         lib.push(added);
         vectorcraft_brush::store(&mut d, &lib);
@@ -2358,7 +2381,7 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 200.0));
         assert!(t.claims_key(&c, ToolKey::Delete), "a width point is selected");
         assert!(!t.overlays(&c).is_empty(), "the selected point shows its handles");
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some("Bristle Round".into());
         let c = ToolContext { revision: (0, 1), ..cx(&d, &s, &p) };
         assert!(t.overlays(&c).is_empty(), "no handles show on a stroke the tool no longer edits");
         for key in [ToolKey::Delete, ToolKey::Backspace, ToolKey::Escape] {
@@ -2378,7 +2401,7 @@ mod tests {
         let mut ap = Appearance::default_art();
         let st = ap.stroke_mut().unwrap();
         st.width = 10.0;
-        st.brush = Some("3 pt. Round".into());
+        st.brush = Some("Bristle Round".into());
         let path = PathData::single(SubPath::polyline(&[Point::new(100.0, 400.0), Point::new(300.0, 400.0)], false));
         d.insert(Some(l), 0, Node::path(other, path, ap)).unwrap();
         let (s, p) = (Selection::default(), paint());
@@ -2408,7 +2431,7 @@ mod tests {
         let mut ap = Appearance::default_art();
         let st = ap.stroke_mut().unwrap();
         st.width = 10.0;
-        st.brush = Some("3 pt. Round".into());
+        st.brush = Some("Bristle Round".into());
         let path = PathData::single(SubPath::polyline(&[Point::new(100.0, 400.0), Point::new(300.0, 400.0)], false));
         d.insert(Some(l), 0, Node::path(other, path, ap)).unwrap();
         let (s, p) = (Selection::default(), paint());
@@ -2426,6 +2449,36 @@ mod tests {
         assert_eq!(t.cursor(&c, Point::new(200.0, 401.0), Mods::default()), Cursor::Width);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 220.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(220.0, 201.0), Mods::default()), Cursor::WidthAdd, "the plain stroke still offers one");
+    }
+
+    #[test]
+    fn dragging_an_out_of_range_width_point_side_sends_the_endpoint_and_index() {
+        let (mut d, id) = doc_line();
+        let points = vec![(0.0, 1.0, 1.0), (1.1, 2.0, 2.0)];
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        let alt = Mods { alt: true, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 300.0, 190.0, alt));
+        let acts = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 170.0, alt));
+        let (cmd, v) = preview(&acts);
+        assert_eq!(cmd, "stroke.widthPoint.set");
+        assert_eq!(v["id"], json!(id.0));
+        assert_eq!(v["index"], json!(1));
+        assert_eq!(v["t"].as_f64(), Some(1.0));
+        assert!(v["left"].as_f64().unwrap() > 10.0);
+        assert_eq!(v["right"].as_f64(), Some(10.0));
+
+        for (mods, want) in [(Mods::default(), "stroke.widthPoint.set"), (alt, "stroke.widthPoint.copy")] {
+            let mut t = WidthTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 100.0, 200.0, mods));
+            let acts = t.pointer(&c, &ev(PointerKind::Drag, 300.0, 200.0, mods));
+            let (cmd, v) = preview(&acts);
+            assert_eq!(cmd, want);
+            assert_eq!(v["index"], json!(0));
+            assert_eq!(v["t"].as_f64(), Some(1.0));
+        }
     }
 
     #[test]
@@ -2572,6 +2625,26 @@ mod tests {
                 if cmd == "stroke.widthPoint.set" && v["index"] == json!(1) && v["t"].as_f64() == Some(0.5)),
             "{acts:?}"
         );
+    }
+
+    /// With [`ToolContext::alt_drag_keeps_copy`] on, a center drag that has shown a copy goes on
+    /// copying once Alt is let go. An Alt press let go before the drag starts has shown none, so it
+    /// slides the point.
+    #[test]
+    fn with_the_preference_on_a_center_drag_keeps_its_copy() {
+        let (d, _) = doc_three_points();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { alt_drag_keeps_copy: true, ..cx(&d, &s, &p) };
+        let (none, alt) = (Mods::default(), Mods { alt: true, ..Default::default() });
+        let mut t = WidthTool::default();
+        for press in [alt, none] {
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, press));
+            t.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, alt));
+            assert_eq!(preview(&t.pointer(&c, &ev(PointerKind::Drag, 180.0, 200.0, none))).0, "stroke.widthPoint.copy");
+            assert_eq!(t.pointer(&c, &ev(PointerKind::Up, 180.0, 200.0, none)), vec![Action::Commit], "the copy shown is kept");
+        }
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, alt));
+        assert_eq!(preview(&t.pointer(&c, &ev(PointerKind::Drag, 170.0, 200.0, none))).0, "stroke.widthPoint.set");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+With Shift held, dragging a selected grid Repeater's spacing handle adds the same distance to Space X and Space Y. Unequal spacings keep their difference unless one stops at its shortest step. Shift can be pressed or released during the drag. The Help Bar names the gesture while the handles show, except while Cmd, Ctrl or Alt is held. A VectorCraft addition.

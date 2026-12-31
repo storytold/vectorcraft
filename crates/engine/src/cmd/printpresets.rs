@@ -8,7 +8,7 @@ use vectorcraft_pdf::PrintSettings;
 
 use super::fileio::pdf::changed;
 use super::print::settings_over;
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or};
 
 /// The built-in preset's name.
 pub const DEFAULT_PRESET: &str = "[Default]";
@@ -95,7 +95,7 @@ pub fn changes(set: &PrintSettings, base: &PrintSettings) -> Vec<Value> {
 impl Session {
     /// Every print preset: [Default], then the saved ones.
     pub fn print_presets(&self) -> Vec<PrintPreset> {
-        let mut v = vec![PrintPreset { name: DEFAULT_PRESET.into(), settings: PrintSettings::default() }];
+        let mut v = vec![PrintPreset { name: DEFAULT_PRESET.into(), settings: self.default_print_settings() }];
         v.extend(self.prefs.print_presets.iter().cloned());
         v
     }
@@ -103,7 +103,7 @@ impl Session {
     /// The settings of the print preset `name` ([Default] or a saved one, any case).
     pub fn print_preset_settings(&self, name: &str) -> Option<PrintSettings> {
         if is_default(name) {
-            return Some(PrintSettings::default());
+            return Some(self.default_print_settings());
         }
         self.print_saved_index(name).and_then(|i| self.prefs.print_presets.get(i)).map(|p| p.settings.clone())
     }
@@ -124,19 +124,20 @@ impl Session {
     }
 }
 
-fn row(p: PrintPreset, built_in: bool) -> Value {
-    let changed = changes(&p.settings, &PrintSettings::default());
+fn row(p: PrintPreset, built_in: bool, default: &PrintSettings) -> Value {
+    let changed = changes(&p.settings, default);
     json!({ "name": p.name, "builtIn": built_in, "settings": p.settings, "changed": changed })
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let rows: Vec<Value> = s.print_presets().into_iter().enumerate().map(|(i, p)| row(p, i == 0)).collect();
+    let default = s.default_print_settings();
+    let rows: Vec<Value> = s.print_presets().into_iter().enumerate().map(|(i, p)| row(p, i == 0, &default)).collect();
     Ok(json!({ "presets": rows }))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "print.presets.save";
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match super::recorded_text(p, "name", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`name` is empty")),
         Some(n) => n.to_string(),
         None => s.new_print_preset_name(),
@@ -147,13 +148,13 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let at = s.print_saved_index(&name);
     let saved = at.and_then(|i| s.prefs.print_presets.get(i)).cloned();
     // A saved preset changes from its own settings unless `preset` says where to start.
-    let base = match str_param(p, "preset") {
+    let base = match super::recorded_text(p, "preset", C)? {
         Some(b) => s.print_preset_settings(b).ok_or_else(|| bad(C, format!("no print preset named `{b}` (see print.presets.list)")))?,
-        None => saved.as_ref().map(|old| old.settings.clone()).unwrap_or_default(),
+        None => saved.as_ref().map_or_else(|| s.default_print_settings(), |old| old.settings.clone()),
     };
     let base = serde_json::to_value(base).map_err(|e| EngineError::Other(e.to_string()))?;
     let settings = settings_over(C, base, p)?;
-    let name = match str_param(p, "newName").map(str::trim) {
+    let name = match super::recorded_text(p, "newName", C)?.map(str::trim) {
         Some("") => return Err(bad(C, "`newName` is empty")),
         Some(n) if s.print_preset_taken(n, at) => return Err(bad(C, format!("a preset named `{n}` exists"))),
         Some(n) => n.to_string(),
@@ -179,15 +180,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "print.presets.export";
-    let presets = match p.get("names").and_then(Value::as_array) {
+    let presets = match super::texts_param(p, "names", C)? {
         Some(names) => {
-            let find = |n: &Value| {
-                let n = n.as_str().unwrap_or_default();
+            let find = |n: &str| {
                 let settings = s.print_preset_settings(n).ok_or_else(|| bad(C, format!("no print preset named `{n}`")))?;
                 let name = s.print_saved_index(n).and_then(|i| s.prefs.print_presets.get(i)).map_or(DEFAULT_PRESET.to_string(), |q| q.name.clone());
                 Ok(PrintPreset { name, settings })
             };
-            names.iter().map(find).collect::<Result<Vec<_>>>()?
+            names.into_iter().map(find).collect::<Result<Vec<_>>>()?
         }
         None => s.prefs.print_presets.clone(),
     };
@@ -224,7 +224,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     if file.presets.len() > super::MAX_IMPORTED_PRESETS {
         return Err(bad(C, format!("a print presets file with over {} presets", super::MAX_IMPORTED_PRESETS)));
     }
-    let replace = bool_or(p, "replace", false);
+    let replace = switch_or(p, "replace", false, C)?;
     let mut imported = vec![];
     let mut next = std::collections::HashMap::new();
     for mut preset in file.presets {
@@ -240,7 +240,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.print_preset_taken(n, None));
+                preset.name = super::unique_name_from(&base, &mut next, str::to_ascii_lowercase, |n| s.print_preset_taken(n, None));
                 imported.push(preset.name.clone());
                 s.prefs.print_presets.push(preset);
             }

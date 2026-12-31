@@ -8,16 +8,19 @@
 //! <https://web.archive.org/web/20261007185617/https://helpx.adobe.com/illustrator/using/tool-techniques/touch-type-tool.html>
 //! and <https://web.archive.org/web/20260926095922/https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add-text-illustrator-text-tools.html>.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::bez::unit;
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::text::CHAR_SCALE;
+use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, edit};
 
 use crate::distort::perspective::in_quad;
+use crate::text::TypeTool;
 use crate::xform::BLUE;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -158,14 +161,13 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
     // The corners of its glyphs' boxes in the first glyph's font units (y down). A list marker's
     // glyphs (length 0) stand for no character.
     let to_glyph = m.inverse();
-    let corners: Vec<Point> = lay
+    let corners = lay
         .glyphs
         .iter()
         .filter(|h| h.byte == g.byte && h.len > 0 && h.line == g.line && !h.off_path)
         .filter_map(glyph_quad)
         .flatten()
-        .map(|p| to_glyph * p)
-        .collect();
+        .map(|p| to_glyph * p);
     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for p in corners {
         (x0, x1, y0, y1) = (x0.min(p.x), x1.max(p.x), y0.min(p.y), y1.max(p.y));
@@ -180,18 +182,19 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
     // way baseline shift moves the column's sideways glyphs.
     let up = unit(linear(m * g.unturned, Vec2::new(0.0, -1.0)));
     let up = if d.cross(up).abs() > 1e-6 { up } else { Vec2::new(d.y, -d.x) };
-    let style = edit::slice_runs(&t.runs, g.byte, g.byte + g.len).first().map(|r| r.style.clone())?;
+    let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
+    let style = &runs.first()?.style;
     Some(CharBox {
         start: g.byte,
         quad,
         pen,
-        pivot: m * g.pivot,
+        pivot: m * g.turn_center,
         along: if g.rtl { -d } else { d },
         up,
         ex,
         ey,
         kerned: lay.glyphs.iter().any(|h| h.line == g.line && h.len > 0 && h.byte + h.len == g.byte && h.rtl == g.rtl),
-        style: t.effective_char_style(&style)?,
+        style: t.effective_char_style(style)?,
     })
 }
 
@@ -212,21 +215,51 @@ fn hit_box(boxes: impl Iterator<Item = (usize, [Point; 4])>, p: Point) -> Option
     containing.or(nearest.map(|(byte, _)| byte))
 }
 
+/// The byte where the character of `lay` under `p` (text space) starts: the one whose box holds the
+/// point, else the nearest one. None when the text draws no character.
+fn char_under(lay: &TextLayout, p: Point) -> Option<usize> {
+    let inline: HashSet<usize> = lay.inlines.iter().map(|i| i.glyph).collect();
+    let boxes = lay
+        .glyphs
+        .iter()
+        .enumerate()
+        .filter(|(gi, g)| g.len > 0 && !g.off_path && !inline.contains(gi))
+        .filter_map(|(_, g)| Some((g.byte, glyph_quad(g)?)));
+    hit_box(boxes, p)
+}
+
+/// The layout [`char_byte_at`] read last: a tool asks for the same type while the pointer moves over it, each time from
+/// another thread.
+static LAST_LAYOUT: Mutex<Option<CachedLayout>> = Mutex::new(None);
+
+/// The layout of `t`: the one in `cache` while it is of the same text, fonts and hyphenation
+/// exceptions, else a new one, which goes there.
+fn cached_layout(cache: &mut Option<CachedLayout>, t: &TextObject) -> Arc<TextLayout> {
+    let fonts = vectorcraft_text::layout_inputs();
+    if let Some(((g, k), l)) = cache.as_ref()
+        && *g == fonts
+        && k == t
+    {
+        return l.clone();
+    }
+    let l = Arc::new(vectorcraft_text::layout(FontDb::global(), t));
+    *cache = Some(((fonts, t.clone()), l.clone()));
+    l
+}
+
+/// The byte where the character of `t`, the text of `n`, at `p` (in the document that holds `n`)
+/// starts, as [`char_under`] finds it.
+pub(crate) fn char_byte_at(n: &Node, t: &TextObject, p: Point) -> Option<usize> {
+    let local = TypeTool::node_layout_point(n, t, p)?;
+    let lay = cached_layout(&mut LAST_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()), t);
+    char_under(&lay, local)
+}
+
 impl TouchTypeTool {
     /// Layout of `t`, cached by content (overlays run every frame), by the fonts available and by
     /// the hyphenation exceptions.
     fn layout(&self, t: &TextObject) -> Arc<TextLayout> {
-        let fonts = vectorcraft_text::layout_inputs();
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(((g, k), l)) = c.as_ref()
-            && *g == fonts
-            && k == t
-        {
-            return l.clone();
-        }
-        let l = Arc::new(vectorcraft_text::layout(FontDb::global(), t));
-        *c = Some(((fonts, t.clone()), l.clone()));
-        l
+        cached_layout(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()), t)
     }
 
     /// The selected character's type object and box, while that object is selected.
@@ -244,16 +277,10 @@ impl TouchTypeTool {
     /// the nearest one in the object clicked.
     fn char_at(&self, cx: &ToolContext, p: Point) -> Option<(NodeId, usize)> {
         let h = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { type_path_only: false, ..cx.hit_options() })?;
-        let t = text_of(cx, h.leaf)?;
-        let lay = self.layout(t);
-        let local = t.xf.inverse() * p;
-        let boxes = lay
-            .glyphs
-            .iter()
-            .enumerate()
-            .filter(|(gi, g)| g.len > 0 && !g.off_path && !is_inline(&lay, *gi))
-            .filter_map(|(_, g)| Some((g.byte, glyph_quad(g)?)));
-        Some((h.leaf, hit_box(boxes, local)?))
+        let n = cx.doc.node(h.leaf)?;
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let local = TypeTool::node_layout_point(n, t, crate::direct::to_stored(cx, h.leaf) * p)?;
+        Some((h.leaf, char_under(&self.layout(t), local)?))
     }
 
     /// The handle of `b` (of an object drawn through `xf`) under `p`, document space.
@@ -323,27 +350,30 @@ impl TouchTypeTool {
         let moved = linear(inv, p - d.press);
         let st = &b.style;
         let mut out = json!({"id": id.0, "start": b.start});
+        // A drag past the scales the command takes stops at the limit.
+        let scale = |v: f64| json!(v.clamp(*CHAR_SCALE.start(), *CHAR_SCALE.end()));
         match d.part {
             Part::Move => out = Self::move_params(id, t, b, moved),
             Part::HScale => {
                 let w = (b.quad[1] - b.quad[0]).hypot();
-                out["hScale"] = json!(st.h_scale * factor(w + moved.dot(b.ex), w));
+                out["hScale"] = scale(st.h_scale * factor(w + moved.dot(b.ex), w));
             }
             Part::VScale => {
                 let h = (b.quad[0] - b.pen).dot(b.ey);
-                out["vScale"] = json!(st.v_scale * factor(h + moved.dot(b.ey), h));
+                out["vScale"] = scale(st.v_scale * factor(h + moved.dot(b.ey), h));
             }
             Part::Scale => {
                 let v = b.quad[1] - b.pen;
                 let s = factor((v + moved).dot(v), v.hypot2());
-                out["hScale"] = json!(st.h_scale * s);
-                out["vScale"] = json!(st.v_scale * s);
+                out["hScale"] = scale(st.h_scale * s);
+                out["vScale"] = scale(st.v_scale * s);
             }
             Part::Rotate => {
                 let (from, to) = (inv * d.press - b.pivot, inv * p - b.pivot);
                 // Text space has y down, so a growing angle turns clockwise; rotation counts
                 // counter-clockwise.
-                let turned = (to.y.atan2(to.x) - from.y.atan2(from.x)).to_degrees();
+                // The angle between them, within half a turn: a drag can cross where atan2 starts over.
+                let turned = from.cross(to).atan2(from.dot(to)).to_degrees();
                 out["rotation"] = json!(st.rotation - turned);
             }
         }

@@ -11,8 +11,9 @@
 //! by the same rules among the importers that set it ([`placing`]): its objects become one group in
 //! the open document, and it is told so in `_context.mode` ([`Mode::Place`]).
 //!
-//! The host hands the importer the file's bytes as they are, at most [`MAX_INPUT_BYTES`] of them,
-//! and reads back the objects of the new document in the same form filters return them
+//! The host hands the importer the file's bytes as they are, at most [`MAX_INPUT_BYTES`] of them, or,
+//! when its manifest sets `readsParts`, only the file's size: the importer then reads the ranges it
+//! needs with `vc_import_read` ([`crate::host::IMPORTS`], [`run_file`]). The host reads back the objects of the new document in the same form filters return them
 //! ([`crate::objects`]): `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline.
 //! An importer at plug-in API level 4 whose manifest lists `outputKinds` may also return editable type
 //! and embedded images in `objects`, and `layers` and `artboards` ([`decode_with`]).
@@ -25,12 +26,15 @@ use std::sync::Arc;
 use craft_geom::{Affine, ArcPath, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 
+use crate::gradients::GivenGradients;
 use crate::objects::{MAX_COORD, MAX_OBJECTS, OutObject, declined, out_err, printable};
 use crate::{Error, Kind, Limits, OutputKind, Plugin, Result, registry};
 
 /// The largest file an importer is given, in bytes: 128 MiB, a quarter of a plug-in's memory
-/// limit, so the file and the objects made from it fit beside each other.
+/// limit, so the file and the objects made from it fit beside each other. A file on disk that an
+/// importer reads in parts (`readsParts`) may be larger.
 pub const MAX_INPUT_BYTES: usize = 128 << 20;
 
 /// The keys an importer's output may have.
@@ -173,6 +177,8 @@ pub struct OutImage {
     pub height: u32,
     /// Straight RGBA, 8 bits a channel, row by row from the top: `4 × width × height` bytes.
     pub rgba: Vec<u8>,
+    /// Optional image file beside the imported file or in one of its subfolders.
+    pub linked_path: Option<String>,
     /// Maps pixel space (one unit a pixel, y down) into the document.
     pub transform: Affine,
     pub name: Option<String>,
@@ -246,7 +252,9 @@ pub fn limits(plugin: &Plugin) -> Limits {
 }
 
 /// Runs importer `plugin` on `file`, the bytes of the file being opened, with `params` (checked
-/// against its manifest: missing ones take their defaults) for the file `source`.
+/// against its manifest: missing ones take their defaults) for the file `source`. Its `_context`
+/// names the file, the instructions the run gets (`fuel`, [`Limits::run_fuel`]) and its time budget
+/// in milliseconds (`timeMs`), as an export's does.
 pub fn run(plugin: &Plugin, file: &[u8], params: &Value, source: Source) -> Result<Imported> {
     run_as(plugin, file, params, source, Mode::Import)
 }
@@ -254,6 +262,14 @@ pub fn run(plugin: &Plugin, file: &[u8], params: &Value, source: Source) -> Resu
 /// [`run`] for `mode`. [`Mode::Place`] is refused for an importer whose manifest doesn't set `place`
 /// ([`not_placing`]), before it runs.
 pub fn run_as(plugin: &Plugin, file: &[u8], params: &Value, source: Source, mode: Mode) -> Result<Imported> {
+    run_file(plugin, FileSource::Borrowed(file), params, source, mode)
+}
+
+/// [`run_as`] on a file in memory or on disk. An importer whose manifest sets `readsParts` is handed
+/// no bytes: it is told the size of the file (`size` in its `_context`) and reads the ranges it needs,
+/// also of a file on disk past [`MAX_INPUT_BYTES`]. Any other importer is handed the whole file. The
+/// caller ends with [`FileSource::finish`].
+pub fn run_file(plugin: &Plugin, file: FileSource<'_>, params: &Value, source: Source, mode: Mode) -> Result<Imported> {
     let m = plugin.manifest();
     if m.kind != Kind::Importer {
         return Err(not_importer(m));
@@ -261,13 +277,40 @@ pub fn run_as(plugin: &Plugin, file: &[u8], params: &Value, source: Source, mode
     if mode == Mode::Place && !m.place {
         return Err(not_placing(m));
     }
-    if file.len() > MAX_INPUT_BYTES {
+    let stays_on_disk = m.reads_parts && matches!(file, FileSource::File(_));
+    if !stays_on_disk && file.len() > MAX_INPUT_BYTES as u64 {
         return Err(too_large());
     }
     let mut params = Value::Object(m.resolve_params(params)?);
-    params["_context"] = json!({"mode": mode.name(), "extension": source.extension, "name": source.name});
+    let limits = limits(plugin);
+    params["_context"] = json!({
+        "mode": mode.name(), "extension": source.extension, "name": source.name,
+        "fuel": limits.run_fuel(paid_bytes(file)), "timeMs": limits.wall_time_ms,
+    });
+    if m.reads_parts {
+        params["_context"]["size"] = json!(file.len());
+    }
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
-    decode_with(&plugin.run_limited(file, &params, &limits(plugin))?, &m.output_kinds())
+    let output = if m.reads_parts {
+        plugin.run_parts(file, &params, &limits)?
+    } else {
+        plugin.run_limited(file.whole().map_err(read_error)?.head(), &params, &limits)?
+    };
+    decode_with(&output, &m.output_kinds())
+}
+
+/// The bytes of `file` that a run gets instructions for ([`Limits::run_fuel`]): all of them, at most
+/// [`MAX_INPUT_BYTES`].
+pub(crate) fn paid_bytes(file: FileSource<'_>) -> usize {
+    usize::try_from(file.len()).unwrap_or(usize::MAX).min(MAX_INPUT_BYTES)
+}
+
+/// Why an import whose file can't be read any further ends.
+pub(crate) fn read_error(e: SourceError) -> Error {
+    match e {
+        SourceError::Cancelled => Error::Cancelled,
+        e => Error::Io(e.to_string()),
+    }
 }
 
 /// An importer's output: `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline
@@ -349,7 +392,7 @@ fn undeclared(kind: OutputKind) -> Error {
 const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "frame", "onPath", "fill", "transform", "name"];
 
 /// The keys an image object may have.
-const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name"];
+const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name", "linkedPath"];
 
 /// The keys a layer may have.
 const LAYER_KEYS: &[&str] = &["name", "visible", "locked", "objects", "children"];
@@ -506,7 +549,9 @@ fn decode_type(v: &Value, at: &str, anchors: &mut usize) -> Result<OutType> {
     let fill = match o.get("fill") {
         None => None,
         Some(f) => {
-            let paint = crate::objects::decode_paint(f, &format!("{at}.fill"))?;
+            let at_fill = format!("{at}.fill");
+            let mut paint = crate::objects::decode_paint(f, &at_fill)?;
+            GivenGradients::default().admit(&mut paint, &at_fill)?;
             if matches!(paint, Paint::Pattern { .. }) {
                 return Err(out_err(at, "a type fill must be a color or a gradient"));
             }
@@ -570,7 +615,27 @@ fn decode_image(v: &Value, at: &str) -> Result<OutImage> {
         return Err(wrong());
     }
     let rgba = craft_vectorcraft_format::base64::decode(b64).filter(|p| p.len() as u64 == want).ok_or_else(wrong)?;
-    Ok(OutImage { width: w as u32, height: h as u32, rgba, transform: transform(o, "transform", at)?, name: name(o, "name", false, at)? })
+    let linked_path = o.get("linkedPath").map(|value| linked_image_path(value, at)).transpose()?;
+    Ok(OutImage {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+        linked_path,
+        transform: transform(o, "transform", at)?,
+        name: name(o, "name", false, at)?,
+    })
+}
+
+fn linked_image_path(value: &Value, at: &str) -> Result<String> {
+    let invalid = || out_err(at, "`linkedPath` must name a relative image file using forward slashes");
+    let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= 4096).ok_or_else(invalid)?;
+    if path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part.bytes().all(|byte| matches!(byte, b'.' | b' ')))
+    {
+        return Err(invalid());
+    }
+    Ok(path.to_string())
 }
 
 /// Decode the ordered layer forest, sharing the object ownership and layer budget.
@@ -792,6 +857,18 @@ mod tests {
         assert!(rich_with(|v| v["artboards"][0]["rect"] = json!([3_999_999.0, 3_999_999.0, 1.0, 1.0])).is_ok());
     }
 
+    #[test]
+    fn importer_image_link_keeps_its_relative_name_and_preview() {
+        let out = rich_with(|v| v["objects"][1]["linkedPath"] = json!("images/mark.png")).unwrap();
+        let ImportObject::Image(image) = &out.objects[1] else { panic!("expected the importer's image") };
+        assert_eq!(image.linked_path.as_deref(), Some("images/mark.png"));
+        assert_eq!(image.rgba.len(), 8);
+
+        for path in [".../mark.png", ".. /mark.png", "images/ /mark.png", "images//mark.png"] {
+            assert!(rich_with(|v| v["objects"][1]["linkedPath"] = json!(path)).is_err(), "{path}");
+        }
+    }
+
     /// An importer listing every output kind returns type, an embedded image, paths, layers and
     /// artboards, each read as it was given.
     #[test]
@@ -935,6 +1012,13 @@ mod tests {
             (Box::new(|v: &mut Value| v["objects"][0]["kind"] = json!("area")), "unknown field `kind`"),
             (Box::new(|v: &mut Value| v["objects"][0]["text"] = json!("a\u{7}b")), "control characters"),
             (Box::new(|v: &mut Value| v["objects"][0]["fill"] = json!({"type": "pattern", "pattern": "p"})), "objects[0]"),
+            (
+                Box::new(|v: &mut Value| {
+                    let gradient = json!({"kind": "Contour", "stops": [{"offset": 0, "color": {"model": "gray", "k": 0}}]});
+                    v["objects"][0]["fill"] = json!({"type": "gradient", "gradient": gradient, "contour": {"distance": 0, "direction": "inward"}});
+                }),
+                "objects[0].fill.contour.distance",
+            ),
             (Box::new(|v: &mut Value| v["objects"][0]["transform"] = json!([0, 0, 0, 0, 0, 0])), "six finite numbers"),
             (Box::new(|v: &mut Value| v["layers"][0]["name"] = json!("Art\u{202E}txt")), "text direction characters"),
             (Box::new(|v: &mut Value| v["artboards"][0]["name"] = json!("A\u{0}")), "text direction characters"),

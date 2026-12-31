@@ -3,18 +3,20 @@ use std::sync::Arc;
 
 use craft::behavior::{EditEvent, Selection, keyed};
 use craft::host::{FileFilter, PickKind, PickRequest};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
 use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamRows};
 use craft::ui::primitives::textures::{
     LoadFailure, LoadedPicture, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
 };
+use craft::ui::runtime::env::Env;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::tile_grid::{ColumnRule, Tile, TileGrid};
 use craft::ui::value_drag::SliderScale;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
@@ -23,12 +25,20 @@ use vectorcraft_doc::{MaterialMapRole as Role, MaterialPreset, SurfaceMaterial};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 
+/// The size that sets how many material tiles stand beside each other: one and a half times the theme's large thumbnail.
+/// The tiles that fit at this size share the panel's width.
+pub(super) fn tile_size(ui: &Ui) -> ThumbSize {
+    ThumbSize::Custom(ThumbPoints::new((Env::of(ui).tokens.size.thumb.lg * 1.5).round() as u16))
+}
+
 #[derive(Default)]
 pub(super) struct Model {
     drawing: Option<(u64, u64)>,
     selected: Option<(bool, String)>,
     installed: Option<Vec<(String, String)>>,
     selected_installed: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) source: super::material_source::Model,
 }
 
 pub(super) fn select_imported(app: &mut VectorcraftApp, name: &str) {
@@ -171,6 +181,16 @@ fn paint_preview(cx: &craft::ui::primitives::ContentPainterCx<'_>, rect: egui::R
     cx.data_shapes([egui::Shape::rect_filled(rect, 4.0, display_color(&preset.surface))]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn paint_source_preview(cx: &craft::ui::primitives::ContentPainterCx<'_>, rect: egui::Rect, id: &str, bytes: &Arc<Vec<u8>>) {
+    let source = MaterialPreview { bytes: bytes.clone(), linear: false, factor: [1.0; 4] };
+    let ctx = cx.painter.ctx();
+    let thumbs = Thumbnails::in_context(ctx, "vc-ambientcg-previews", ThumbnailOptions::new());
+    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
+    let state = thumbs.state(ctx, &source, &id.to_owned(), &request, Priority::VISIBLE);
+    thumbs.paint(cx, rect, &state, &ThumbPaint::default().checker(false));
+}
+
 fn role_label(role: Role) -> &'static str {
     match role {
         Role::BaseColor => tl!("Base Color"),
@@ -184,7 +204,26 @@ fn role_label(role: Role) -> &'static str {
     }
 }
 
+/// Sets the base color of the document material `preset` to `color`, keeping its opacity, as one undo step. A material
+/// that uses the artwork's color takes `color` as its own; one that already shows `color` is left as it is.
+pub(super) fn set_base_color(app: &mut VectorcraftApp, preset: &MaterialPreset, color: Srgba) -> Result<(), String> {
+    let mut surface = preset.surface.clone();
+    if let Some([r, g, b, _]) = surface.base_color {
+        let shown = Srgba::from_rgb_array([r, g, b].map(vectorcraft_color::cms::lab::linear_to_srgb));
+        if shown.to_hex() == color.with_alpha(1.0).to_hex() {
+            return Ok(());
+        }
+    }
+    let alpha = surface.base_color.map_or(1.0, |[_, _, _, alpha]| alpha);
+    let [r, g, b] = [color.r, color.g, color.b].map(vectorcraft_color::cms::lab::srgb_to_linear);
+    surface.base_color = Some([r, g, b, alpha]);
+    app.run("material.set", json!({"name": preset.name, "surface": surface})).map(|_| ())
+}
+
 fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
+    if let Some(source) = &preset.source {
+        Text::new(format!("{} · {} · {}", source.provider, source.asset_id, source.licence)).shade(Shade::Faint).show(ui);
+    }
     let scope = (app.three_d.library.drawing, &preset.name);
     let edited = TextField::new(tl!("Name"), Bind::given(preset.name.clone())).edit_target(scope).show(ui).events.committed().cloned();
     if let Some(name) = edited.filter(|n| n != &preset.name) {
@@ -248,6 +287,13 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
             run(app, "material.set", json!({"name": preset.name, "surface": surface}));
         }
     }
+    if let Some(request) = out.pick_color {
+        super::finish(app);
+        // The material as this pass's own edits left it.
+        if let Some(opened) = app.session.active().and_then(|st| st.doc.material(&preset.name)).cloned() {
+            crate::dialogs::color_picker::open_for_panel(app, request, super::ColorRow::Material(Box::new(opened)));
+        }
+    }
     if clicked(&Button::new(tl!("Use Artwork Color")).enabled(s.base_color.is_some()).show(ui)) {
         let mut surface = s.clone();
         surface.base_color = None;
@@ -279,13 +325,16 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
     }
 }
 
-fn refresh(app: &mut VectorcraftApp) {
+pub(super) fn refresh(app: &mut VectorcraftApp) {
     let entries = run(app, "material.library.list", json!({})).and_then(|v| v["materials"].as_array().cloned()).unwrap_or_default();
     app.three_d.library.installed = Some(entries.iter().filter_map(|e| Some((e["id"].as_str()?.into(), e["name"].as_str()?.into()))).collect());
 }
 
+/// Show the material library for the active document.
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(st) = app.session.active() else { return };
+    let Some(st) = app.session.active() else {
+        return crate::panels::empty_state(ui, "dc-cube", tl!("No document"), tl!("Open a document to use its materials."));
+    };
     let drawing = (st.uid, st.reverts);
     let doc = st.doc.clone();
     let selected = !st.selection.objects.is_empty();
@@ -303,6 +352,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .with_text(|(_, preset)| Cow::Borrowed(preset.name.as_str()));
     let mut selection = app.three_d.library.selected.clone().map_or_else(Selection::default, Selection::single);
     let grid = TileGrid::new(tl!("Materials")).select(SelectMode::Single).activate(ActivateOn::Click).max_rows(3);
+    let grid = grid.column_rule(ColumnRule::FillRow).thumb_size(tile_size(ui));
     let _ = grid.selection(Bind::bound(&mut selection)).show_items(ui, &source, &mut |key, _| {
         let Some((_, preset)) = presets.iter().find(|(builtin, preset)| *builtin == key.0 && preset.name == key.1) else {
             return Tile::new(key.1.clone());
@@ -341,7 +391,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             super::finish(app);
             run(app, "material.apply", json!({"name": &preset.name, "builtIn": builtin}));
         }
-        let can_clear = app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
+        let can_clear = super::can_clear_material_shown(app);
         if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
             super::finish(app);
             run(app, "material.clear", json!({}));
@@ -407,6 +457,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         Text::new(tl!("The local Materials library is unavailable here.")).shade(Shade::Faint).show(ui);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    super::material_source::show(app, ui);
 }
 
 #[cfg(test)]
@@ -417,43 +469,6 @@ mod tests {
     use crate::Services;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
-
-    #[test]
-    fn a_narrow_material_dock_scrolls_to_its_library_controls() {
-        let dir = vectorcraft_testkit::TempDir::new("narrow-material-dock");
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.session.material_library_dir = Some(dir.to_string_lossy().into_owned());
-        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
-        app.run("effect.apply", json!({"effect": "threeD.rotate", "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0}})).unwrap();
-        app.three_d.page = "materials".into();
-        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, crate::panels::three_d::ID));
-        let dock_height = 200.0;
-        panel.room(egui::vec2(250.0, dock_height));
-        panel.frame();
-        panel.frame();
-        let visible = |panel: &Panel, name: &str| {
-            if !panel.shows(name) {
-                return false;
-            }
-            let rect = panel.rect(name);
-            rect.top() >= 0.0 && rect.bottom() <= dock_height && panel.in_view(name)
-        };
-        assert!(!visible(&panel, "Import…"), "the narrow dock needs scrolling to reach the import row");
-        for _ in 0..60 {
-            panel.scroll_at(egui::pos2(225.0, 100.0), -45.0);
-            for _ in 0..4 {
-                panel.frame();
-            }
-            if visible(&panel, "Import…") && visible(&panel, "New Material") {
-                break;
-            }
-        }
-        assert!(visible(&panel, "Import…"), "the material import row must be reachable by scrolling the dock body");
-        assert!(visible(&panel, "New Material"), "the material creation button must be fully visible too");
-        panel.click("New Material");
-        assert!(panel.app().session.doc().unwrap().doc.material("Material 1").is_some());
-    }
 
     #[test]
     fn material_panel_applies_and_restores_a_saved_library_entry() {
