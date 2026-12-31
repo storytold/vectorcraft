@@ -1507,21 +1507,19 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
 
 fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (boxes, editable) = (cx.doc.node_boxes(), cx.doc.editable());
-    cx.selection.objects.iter().copied().filter_map(move |id| {
-        let node = cx.doc.node(id).filter(|n| n.shows_center())?;
-        shown_center_of(cx, id, boxes.of(node), &editable).map(|c| (id, c))
-    })
+    cx.selection.objects.iter().copied().filter_map(move |id| shown_center_of(cx, id, &boxes, &editable).map(|c| (id, c)))
 }
 
 /// Where object `id`'s center point is drawn, when it shows one (Attributes panel › Show Center)
 /// and a press in the current scope may move it.
-fn shown_center_of(cx: &ToolContext, id: NodeId, symbols: &vectorcraft_doc::SymbolBoxes, editable: &impl Fn(NodeId) -> bool) -> Option<Point> {
+fn shown_center_of(cx: &ToolContext, id: NodeId, boxes: &vectorcraft_doc::NodeBoxes, editable: &impl Fn(NodeId) -> bool) -> Option<Point> {
     cx.doc.node(id).filter(|n| n.shows_center())?;
     // After the center: on a locked artboard it measures the art of the layer object holding `id`.
     if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
         return None;
     }
-    vectorcraft_doc::hit::drawn_object(cx.doc, id)?.center_point_with(symbols)
+    let drawn = vectorcraft_doc::hit::drawn_object(cx.doc, id)?;
+    drawn.center_point_with(boxes.of(&drawn))
 }
 
 /// The unselected object whose center point (Attributes panel › Show Center) is within `tol` of
@@ -1545,7 +1543,7 @@ fn unselected_center_with_fallback(cx: &ToolContext, p: Point, tol: f64, reach: 
     if options.path_only || options.outline {
         return None;
     }
-    let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
+    let (boxes, editable) = (cx.doc.node_boxes(), cx.doc.editable());
     let mut seen = Vec::new();
     let mut fallback = None;
     let pressable = leaves_at(cx.doc, p, options).into_iter().find_map(|hit| {
@@ -1554,7 +1552,7 @@ fn unselected_center_with_fallback(cx: &ToolContext, p: Point, tol: f64, reach: 
             return None;
         }
         seen.push(id);
-        let center = shown_center_of(cx, id, &symbols, &editable)?;
+        let center = shown_center_of(cx, id, &boxes, &editable)?;
         let distance = center.distance(p);
         if distance <= tol {
             return Some((id, center));
@@ -1597,7 +1595,7 @@ fn with_object_bounds<R>(cx: &ToolContext, walk: impl FnOnce(&mut dyn FnMut(Node
 /// ([`vectorcraft_doc::Node::geometric_bounds_with`]), and the keys of blends where the blends draw
 /// them.
 pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId> {
-    let symbols = cx.doc.symbol_boxes();
+    let boxes = cx.doc.node_boxes();
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
     // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
     // that holds them (#8538).
@@ -1614,7 +1612,9 @@ pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId>
             c
         });
         let n = turned.as_ref().unwrap_or(n);
-        placed_within(n).as_ref().unwrap_or(n).bounds_in_frame(&symbols, Affine::IDENTITY, false)
+        let placed = placed_within(n);
+        let n = placed.as_ref().unwrap_or(n);
+        n.bounds_in_frame(boxes.of(n), Affine::IDENTITY, false)
     };
     ids.into_iter().filter(|id| measure(*id).is_some_and(within)).collect()
 }
@@ -2381,7 +2381,7 @@ impl SelectionTool {
                 // Otherwise the middle of the topmost object's bounds, unless that object shows
                 // its center point elsewhere.
                 label_only_center.and_then(|id| {
-                    if shown_center_of(cx, id, &cx.doc.symbol_boxes(), &cx.doc.editable()).is_some() {
+                    if shown_center_of(cx, id, &cx.doc.node_boxes(), &cx.doc.editable()).is_some() {
                         return None;
                     }
                     let center = bounds(id)?.center();
