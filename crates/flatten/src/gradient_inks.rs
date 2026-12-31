@@ -858,7 +858,8 @@ mod tests {
                 assert!(made.shifted, "{name}, {parts:?}");
                 let s = made.layers[0].stop_at(0.5);
                 let Color::Cmyk { c, m, y, k } = s.color else { panic!("{name}, {parts:?}: {s:?}") };
-                assert!(s.swatch.is_none() && [c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{name}, {parts:?}: {s:?}");
+                let off = [c, m, y, k].iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(s.swatch.is_none() && off < 1e-3, "{name}, {parts:?}: {s:?}");
             }
         }
     }
