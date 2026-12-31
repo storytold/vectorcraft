@@ -3,8 +3,8 @@ use super::breaking::{Metrics, optical_hangs, optical_hangs_rtl, optical_share, 
 use super::flow::{list_markers, repeat_mark_glyph};
 use super::region::in_range;
 use super::{
-    Affine, ArcPath, BezPath, Ctx, GlyphBend, Justify, LineInfo, ListMarker, ParamCurve, PathAlign, PathData, PathEffect, PathEl, Point, Range,
-    SGlyph, Shape, TextObject, Vec2, apply_desired, style_metrics,
+    Affine, ArcPath, BendEdges, BezPath, Ctx, GlyphBend, Justify, LineInfo, ListMarker, ParamCurve, PathAlign, PathData, PathEffect, PathEl, Point,
+    Range, SGlyph, Shape, TextObject, Vec2, apply_desired, style_metrics,
 };
 use crate::fontdb::PathAlignHeights;
 use std::collections::HashMap;
@@ -44,12 +44,65 @@ const BEND_MAX_ELEMENTS: usize = 8192;
 /// The equal stretches of the path under a glyph whose turns are measured to bend it.
 const TURN_STRETCHES: usize = 16;
 
+/// How far to each side of a point where the path runs at its center the path is looked at, as a part
+/// of its length, to tell a path that runs straight there from a curve that passes through.
+const CENTER_LOOK: f64 = 0.06;
+
+/// The point of `ap` at `s` along it, held within `stretch`, and the unit vector down the vertical
+/// edges of a bent glyph there ([`BendEdges`]).
+fn bend_edge(ap: &ArcPath, s: f64, edges: BendEdges, stretch: Option<(f64, f64)>) -> (Point, Vec2) {
+    let hold = |at: f64| stretch.map_or(at, |(start, end)| at.max(start).min(end));
+    let (p, dir) = ap.at(hold(s));
+    let across = Vec2::new(-dir.y, dir.x);
+    let center = match edges {
+        BendEdges::Across => return (p, across),
+        BendEdges::Upright => return (p, Vec2::new(0.0, 1.0)),
+        BendEdges::Center(center) => center,
+    };
+    let here = down_from_center(p - center, dir);
+    if let Some((down, sine)) = here
+        && sine >= GRAVITY_MIN_SINE
+    {
+        return (p, down);
+    }
+    let look = CENTER_LOOK * stretch.map_or(ap.len(), |(start, end)| end - start);
+    // At a point off to the side: whether the edges lean back along the path there; `None` where the
+    // path runs at the center there too.
+    let leans_back = |at: f64| {
+        let (p, dir) = ap.at(hold(at));
+        down_from_center(p - center, dir).filter(|&(_, sine)| sine >= GRAVITY_MIN_SINE).map(|(down, _)| down.dot(dir) < 0.0)
+    };
+    let (Some(before), Some(after)) = (leans_back(s - look), leans_back(s + look)) else {
+        // The edges stand up over the upper half of the sines left out, so a letter that runs from a
+        // place with a lean to one without bends smoothly.
+        let stand = |(down, sine): (Vec2, f64)| across.lerp(down, (sine / GRAVITY_MIN_SINE * 2.0 - 1.0).max(0.0)).normalize();
+        return (p, here.map_or(across, stand));
+    };
+    // The edges lie along the path here. Where they lean one way on both sides, they do here too:
+    // this close to the center, rounding can turn the measured lean around.
+    let back = if before == after { before } else { here.map_or(before, |(down, _)| down.dot(dir) < 0.0) };
+    (p, if back { -dir } else { dir })
+}
+
+/// The curvature to cut a bent outline's curves for, where the path and the glyph's vertical edges
+/// turn by `turns` over [`TURN_STRETCHES`] equal parts of a length `under` of the path; `None` where
+/// neither turns. The edges of Gravity can turn all at once close to the center, so its tightest part
+/// counts.
+fn bend_curvature(turns: impl Iterator<Item = f64>, under: f64, edges: BendEdges) -> Option<f64> {
+    let (sum, most) = turns.fold((0.0, 0.0), |(sum, most): (f64, f64), turn| (sum + turn, most.max(turn)));
+    if !(sum.is_finite() && sum > 1e-9) {
+        return None;
+    }
+    let turn = if matches!(edges, BendEdges::Center(_)) { most * TURN_STRETCHES as f64 } else { sum };
+    Some(turn / under)
+}
+
 /// `outline` (text space, placed straight by `pre`, which takes the glyph's pen space there) bent
 /// along `ap` as `bend` says ([`GlyphBend`]), held within `stretch` of it (from, to) when given;
-/// `None` where the path doesn't turn under the glyph (it stays as it is, exactly), or the bent
-/// outline would be too large or not finite.
+/// `None` where neither the path nor the glyph's vertical edges turn under it (it stays as it is,
+/// exactly), or the bent outline would be too large or not finite.
 fn bend_outline(outline: &BezPath, pre: Affine, ap: &ArcPath, bend: &GlyphBend, stretch: Option<(f64, f64)>) -> Option<BezPath> {
-    let GlyphBend { s, step, advance, rise, upright } = *bend;
+    let GlyphBend { s, step, advance, rise, edges } = *bend;
     if outline.elements().is_empty()
         || !(advance.is_finite() && advance > 1e-9 && step.is_finite() && step > 1e-9 && s.is_finite() && rise.is_finite())
     {
@@ -66,27 +119,29 @@ fn bend_outline(outline: &BezPath, pre: Affine, ap: &ArcPath, bend: &GlyphBend, 
     let from = hold(s + ink.x0.min(0.0) * k);
     let to = hold(s + ink.x1.max(advance) * k);
     let under = to - from;
-    // How far the path turns under the glyph; none: it lies straight already. The turns of its
-    // stretches are added up, so a stretch that turns back does not cancel the one before it.
-    let direction = |i: usize| ap.at(hold(from + under * i as f64 / TURN_STRETCHES as f64)).1;
-    let mut prev = direction(0);
-    let turn: f64 = (1..=TURN_STRETCHES)
-        .map(|i| {
-            let b = direction(i);
-            let a = std::mem::replace(&mut prev, b);
-            a.cross(b).atan2(a.dot(b)).abs()
-        })
-        .sum();
-    if !(turn.is_finite() && turn > 1e-9) {
-        return None;
-    }
+    // How far the path, or the glyph's edges where they turn more, turns under the glyph; none: it
+    // lies straight already. The turns of its stretches are added up, so a stretch that turns back
+    // does not cancel the one before it.
+    let directions = |i: usize| {
+        let at = from + under * i as f64 / TURN_STRETCHES as f64;
+        let along = ap.at(hold(at)).1;
+        // Rainbow's edges turn with the path, and Skew's not at all.
+        (along, if matches!(edges, BendEdges::Center(_)) { bend_edge(ap, at, edges, stretch).1 } else { along })
+    };
+    let mut prev = directions(0);
+    let turns = (1..=TURN_STRETCHES).map(|i| {
+        let b = directions(i);
+        let a = std::mem::replace(&mut prev, b);
+        let turn = |a: Vec2, b: Vec2| a.cross(b).atan2(a.dot(b)).abs();
+        turn(a.0, b.0).max(turn(a.1, b.1))
+    });
+    let curvature = bend_curvature(turns, under, edges)?;
     let map = |q: Point| {
-        let (p, d) = ap.at(hold(s + q.x * k));
-        if upright { p + Vec2::new(0.0, q.y + rise) } else { p + Vec2::new(-d.y, d.x) * (q.y + rise) }
+        let (p, down) = bend_edge(ap, s + q.x * k, edges, stretch);
+        p + down * (q.y + rise)
     };
     // Pieces short enough that mapping a piece's control points stays within the tolerance: the
     // error of a piece of length L under curvature c, at height y, is about L² c (1 + |y| c) / 8.
-    let curvature = turn / under;
     let height = ink.y0.abs().max(ink.y1.abs()) + rise.abs();
     let piece = ((8.0 * BEND_TOLERANCE) / (curvature * (1.0 + height * curvature))).sqrt();
     let pieces = |a: Point, b: Point| -> usize {
@@ -160,7 +215,17 @@ fn joins(g: &SGlyph) -> bool {
 
 /// Does `effect` keep joined letters together by bending each one along the path?
 fn bends_joined(effect: PathEffect) -> bool {
-    matches!(effect, PathEffect::Rainbow | PathEffect::Skew)
+    matches!(effect, PathEffect::Rainbow | PathEffect::Skew | PathEffect::Gravity)
+}
+
+/// Where the vertical edges of a joined letter point with an `effect` that bends it along a path whose
+/// center is `center` ([`bends_joined`]).
+fn bend_edges(effect: PathEffect, center: Point) -> BendEdges {
+    match effect {
+        PathEffect::Skew => BendEdges::Upright,
+        PathEffect::Gravity => BendEdges::Center(center),
+        PathEffect::Rainbow | PathEffect::Ribbon3d | PathEffect::StairStep => BendEdges::Across,
+    }
 }
 
 /// Where a glyph of a block of joined glyphs stands: the distance along the path of the point under
@@ -290,9 +355,9 @@ fn joined_blocks(placed: &[(&SGlyph, f64)], s0: f64, joins_in: impl Fn(&SGlyph, 
 /// without joining letters.
 #[derive(Default)]
 struct JoinedLayout {
-    /// With 3D Ribbon, Stair Step and Gravity ([`joined_blocks`]).
+    /// With 3D Ribbon and Stair Step ([`joined_blocks`]).
     blocks: Vec<Option<InBlock>>,
-    /// With Rainbow and Skew ([`bend_metrics`]).
+    /// With Rainbow, Skew and Gravity ([`bend_metrics`]).
     bends: Vec<Option<BendMetrics>>,
 }
 
@@ -327,21 +392,25 @@ fn joined_layout<'a>(
 /// 0.06°). Closer to the path than that the glyph would have no height left to draw.
 const GRAVITY_MIN_SINE: f64 = 1e-3;
 
-/// Gravity's axes for a glyph whose baseline's middle is `away` from the path's center, where the
-/// path runs in direction `dir`: x along the path, vertical edges on the line from the center, on
-/// the glyph's up side. `None` where no such glyph can be drawn: at the center itself, and where
-/// the line from the center runs along the path, as it does everywhere on a straight one.
-fn gravity(away: Vec2, dir: Vec2) -> Option<Affine> {
+/// The unit vector down Gravity's vertical edges `away` from the path's center, where the path runs in
+/// direction `dir`: on the line from the center, with up on the glyph's up side. With it, the sine
+/// (0 to 1) of its angle to the path. `None` at the center itself.
+fn down_from_center(away: Vec2, dir: Vec2) -> Option<(Vec2, f64)> {
     let far = away.hypot();
     if !(far.is_finite() && far > 1e-9) {
         return None;
     }
     let up = away / far;
     let sine = up.dot(Vec2::new(dir.y, -dir.x));
-    if sine.abs() < GRAVITY_MIN_SINE {
-        return None;
-    }
-    let down = -up * sine.signum();
+    Some((-up * sine.signum(), sine.abs()))
+}
+
+/// Gravity's axes for a glyph whose baseline's middle is `away` from the path's center, where the
+/// path runs in direction `dir`: x along the path, vertical edges on the line from the center, on
+/// the glyph's up side. `None` where no such glyph can be drawn: at the center itself, and where
+/// the line from the center runs along the path, as it does everywhere on a straight one.
+fn gravity(away: Vec2, dir: Vec2) -> Option<Affine> {
+    let (down, _) = down_from_center(away, dir).filter(|&(_, sine)| sine >= GRAVITY_MIN_SINE)?;
     Some(Affine::new([dir.x, dir.y, down.x, down.y, 0.0, 0.0]))
 }
 
@@ -802,7 +871,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     // fits as before. A line that ends in a space or whose last character hangs, and vertical and
     // right-to-left lines, keep it.
     let vertical = cx.vertical;
-    // 3D Ribbon, Stair Step and Gravity place glyphs that join as one block, with the middle of its
+    // 3D Ribbon and Stair Step place glyphs that join as one block, with the middle of its
     // baseline on the path, so the letters keep the shape they have on a straight line and their
     // joins stay closed.
     let blocked = !vertical && !bends_joined(t.path_effect);
@@ -1020,6 +1089,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         let origin = p - dir * (advance * 0.5) + Vec2::new(-dir.y, dir.x) * rise;
         (pre, origin, dir, angle)
     };
+    let edges = bend_edges(t.path_effect, centre);
     let mut x = 0.0;
     // A turned cluster shares one path frame.
     let mut shared = None;
@@ -1070,13 +1140,14 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         if !hidden && let Some(mark) = repeat.take_if(|&mut (byte, _)| g.len > 0 && g.byte == byte) {
             cx.out.repeat_marks.push(mark);
         }
-        // A glyph of a script whose letters join is bent along a curved path (Rainbow and Skew), so
+        // A glyph of a script whose letters join is bent along a curved path (Rainbow, Skew and
+        // Gravity), so
         // its joining strokes meet its neighbours' instead of standing off the curve.
         if !hidden
             && let Some(Some(BendMetrics { step, advance, stretch })) = bends.get(i).copied()
             && joins(g)
         {
-            let bend = GlyphBend { s, step, advance, rise, upright: t.path_effect == PathEffect::Skew };
+            let bend = GlyphBend { s, step, advance, rise, edges };
             if let Some(last) = cx.out.glyphs.last_mut()
                 && last.image.is_none()
                 && last.colour.is_none()
@@ -1112,8 +1183,8 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
 #[cfg(test)]
 mod tests {
     use super::{
-        Affine, ArcPath, BEND_MAX_ELEMENTS, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_metrics, bend_outline, gravity,
-        longest_start_tried, subpath_at, subpath_ends,
+        Affine, ArcPath, BEND_MAX_ELEMENTS, BendEdges, BezPath, GlyphBend, PathData, PathEl, Point, Vec2, bend_edge, bend_metrics, bend_outline,
+        gravity, longest_start_tried, subpath_at, subpath_ends,
     };
     use craft_geom::{Rect, shapes};
 
@@ -1152,7 +1223,7 @@ mod tests {
         let side = (kurbo::Vec2::new(-d0.y, d0.x).dot(p0 - center)).signum();
         let at_radius = |p: Point, radius: f64| center + (p - center) * (radius / r);
         for rise in [0.0, 5.0] {
-            let bend = GlyphBend { s, step: w, advance: w, rise, upright: false };
+            let bend = GlyphBend { s, step: w, advance: w, rise, edges: BendEdges::Across };
             let bent = bend_outline(&block(w, h), Affine::IDENTITY, &ap, &bend, None).expect("a turning path bends the outline");
             let points = end_points(&bent);
             assert!(points.len() > 4);
@@ -1179,7 +1250,7 @@ mod tests {
     #[test]
     fn an_outline_on_a_straight_path_is_not_bent() {
         let line = ArcPath::new(&shapes::line(Point::new(0.0, 0.0), Point::new(300.0, 0.0)));
-        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, upright: false };
+        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, edges: BendEdges::Across };
         assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &line, &bend, None).is_none());
         let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
         for bend in [GlyphBend { advance: 0.0, ..bend }, GlyphBend { step: 0.0, ..bend }] {
@@ -1190,7 +1261,7 @@ mod tests {
     #[test]
     fn bending_rejects_nonfinite_metrics_and_oversized_outlines() {
         let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
-        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, upright: false };
+        let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0, edges: BendEdges::Across };
         let outline = block(40.0, 20.0);
         let bent = bend_outline(&outline, Affine::IDENTITY, &circle, &bend, None).expect("a valid rectangle bends");
         assert!(bent.elements().len() > outline.elements().len());
@@ -1211,7 +1282,7 @@ mod tests {
     }
 
     /// An outline over an S-shaped piece of path is bent, though the path runs the same way at both
-    /// of its ends: its baseline follows the path, and with `upright` its other edge lies straight
+    /// of its ends: its baseline follows the path, and with [`BendEdges::Upright`] its other edge lies straight
     /// below it.
     #[test]
     fn an_outline_on_an_s_shaped_path_follows_it() {
@@ -1220,7 +1291,7 @@ mod tests {
         s_shape.curve_to((40.0, -60.0), (60.0, 60.0), (100.0, 0.0));
         let ap = ArcPath::new(&PathData::from_bezpath(&s_shape));
         let (step, h) = (ap.len(), 10.0);
-        let bend = GlyphBend { s: 0.0, step, advance: step, rise: 0.0, upright: true };
+        let bend = GlyphBend { s: 0.0, step, advance: step, rise: 0.0, edges: BendEdges::Upright };
         let bent = bend_outline(&block(step, h), Affine::IDENTITY, &ap, &bend, None).expect("a turning path bends the outline");
         // The points along the two long edges, without the short edges at the ends.
         let points: Vec<Point> = end_points(&bent).into_iter().filter(|p| p.x > 1.0 && p.x < 99.0).collect();
@@ -1239,7 +1310,7 @@ mod tests {
         path.curve_to((11.5, -1.5), (13.5, -1.5), (14.5, 0.0));
         path.line_to((80.0, 0.0));
         let ap = ArcPath::new(&PathData::from_bezpath(&path));
-        let bend = GlyphBend { s: 0.0, step: 64.0, advance: 64.0, rise: 0.0, upright: true };
+        let bend = GlyphBend { s: 0.0, step: 64.0, advance: 64.0, rise: 0.0, edges: BendEdges::Upright };
         let bent = bend_outline(&block(64.0, 10.0), Affine::IDENTITY, &ap, &bend, None).expect("the short curve bends the outline");
         let ink = kurbo::Shape::bounding_box(&bent);
         assert!(ink.y0 < -0.8, "{ink:?}");
@@ -1283,9 +1354,9 @@ mod tests {
         let ink = Affine::translate((15.0, -40.0)) * block(10.0, 4.0);
         let advance = 40.0;
         let mark = Affine::translate((-advance, 0.0)) * ink.clone();
-        for upright in [false, true] {
+        for edges in [BendEdges::Across, BendEdges::Upright, BendEdges::Center(Point::new(60.0, 90.0))] {
             for step in [advance, 58.0] {
-                let letter = GlyphBend { s: 30.0, step, advance, rise: 3.0, upright };
+                let letter = GlyphBend { s: 30.0, step, advance, rise: 3.0, edges };
                 let at_mark = GlyphBend { s: letter.s + step, ..letter };
                 let bend = |outline: &BezPath, placement: &GlyphBend| {
                     end_points(&bend_outline(outline, Affine::IDENTITY, &circle, placement, None).expect("a turning path bends the mark"))
@@ -1339,6 +1410,74 @@ mod tests {
         }
         for away in [Vec2::ZERO, Vec2::new(50.0, 0.0), Vec2::new(-50.0, 0.01), Vec2::new(f64::NAN, 1.0)] {
             assert_eq!(gravity(away, right), None, "{away:?}");
+        }
+    }
+
+    /// The edges of a letter bent under Gravity point away from the center all along a straight side.
+    /// They stand across a path that runs straight through the center, and across the straight middle
+    /// of a Z.
+    #[test]
+    fn bent_edges_point_at_the_center() {
+        let polyline = |points: &[(f64, f64)]| {
+            let mut p = BezPath::new();
+            for (i, &at) in points.iter().enumerate() {
+                if i == 0 { p.move_to(at) } else { p.line_to(at) }
+            }
+            ArcPath::new(&PathData::from_bezpath(&p))
+        };
+        let side = polyline(&[(0.0, 0.0), (200.0, 0.0)]);
+        let center = Point::new(100.0, 60.0);
+        for s in [0.0, 40.0, 100.0, 170.0] {
+            let (p, down) = bend_edge(&side, s, BendEdges::Center(center), None);
+            assert!((down - (center - p).normalize()).hypot() < 1e-9, "{s}: {down:?} at {p:?}");
+        }
+        let slanted = polyline(&[(0.0, 0.0), (400.0, 300.0)]);
+        for s in [0.0, 100.0, 250.0, 400.0, 500.0] {
+            let (_, down) = bend_edge(&slanted, s, BendEdges::Center(Point::new(200.0, 150.0)), None);
+            assert!((down - Vec2::new(-0.6, 0.8)).hypot() < 1e-9, "{s}: {down:?}");
+        }
+        let z = polyline(&[(0.0, 0.0), (200.0, 0.0), (0.0, 150.0), (200.0, 150.0)]);
+        for s in [220.0, 325.0, 430.0] {
+            let (_, down) = bend_edge(&z, s, BendEdges::Center(Point::new(100.0, 75.0)), None);
+            assert!((down - Vec2::new(-0.6, -0.8)).hypot() < 1e-9, "{s}: {down:?}");
+        }
+    }
+
+    /// Along a straight path that misses the center narrowly, the edges of a bent letter lie flatter the
+    /// farther from the center they are. They turn evenly from there to standing across the path.
+    #[test]
+    fn bent_edges_turn_evenly_where_the_lean_ends() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((600.0, 0.0));
+        let ap = ArcPath::new(&PathData::from_bezpath(&line));
+        // The sine of the lean is 0.001 at 100 pt from the middle and half that at 200 pt.
+        let down = |s: f64| bend_edge(&ap, s, BendEdges::Center(Point::new(300.0, 0.1)), None).1;
+        assert!((down(300.0) - Vec2::new(0.0, 1.0)).hypot() < 1e-9 && down(395.0).y < 0.01);
+        assert!((down(550.0) - Vec2::new(0.0, 1.0)).hypot() < 1e-9, "{:?}", down(550.0));
+        for s in 390..510 {
+            let (a, b) = (down(f64::from(s)), down(f64::from(s + 1)));
+            assert!((a - b).hypot() < 0.1, "from {a:?} to {b:?} at {s}");
+        }
+    }
+
+    /// Where an S-shaped path passes through its center, the edges of a bent letter lie along the path
+    /// and lean one way: nothing stands up or turns around in the middle.
+    #[test]
+    fn bent_edges_lie_flat_where_a_curve_passes_through_the_center() {
+        let mut s_shape = BezPath::new();
+        s_shape.move_to((0.0, 100.0));
+        s_shape.curve_to((300.0, -200.0), (600.0, 400.0), (900.0, 100.0));
+        let ap = ArcPath::new(&PathData::from_bezpath(&s_shape));
+        let middle = ap.len() * 0.5;
+        let edges = BendEdges::Center(Point::new(450.0, 100.0));
+        let (_, first) = bend_edge(&ap, middle, edges, None);
+        for i in -60..=60 {
+            let s = middle + f64::from(i);
+            let (_, down) = bend_edge(&ap, s, edges, None);
+            let dir = ap.at(s).1;
+            assert!(down.cross(dir).abs() < 0.05, "{i} pt from the middle: {down:?} along {dir:?}");
+            assert!(down.dot(first) > 0.9, "{i} pt from the middle: {down:?}, in the middle {first:?}");
         }
     }
 

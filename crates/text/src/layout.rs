@@ -13,7 +13,6 @@ use vectorcraft_doc::{
     PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, SourceSpacing, TextKind, TextObject,
 };
 
-use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
 use crate::hyphen::{Language, has_polytonic_letter, points_for};
@@ -23,7 +22,9 @@ use crate::shape::{
     Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
     soft_line_start, style_metrics, upright_spacing_scale,
 };
-use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
+use crate::{
+    BendEdges, FirstBaseline, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign,
+};
 
 mod bidi;
 mod breaking;

@@ -182,9 +182,9 @@ fn word(text: &str, b: usize) -> usize {
     text.get(..b).map_or(0, |t| t.chars().filter(|c| c.is_whitespace()).count())
 }
 
-/// Gravity: the middle of each glyph's baseline lies on the path (of each joined Arabic word's,
-/// which tilts as one, keeping its point-type shape) and its vertical edges point at the path's
-/// centre, for Latin, Arabic and mixed text on an open curve and a circle.
+/// Gravity: the middle of each glyph's baseline lies on the path and its vertical edges point at the
+/// path's centre, for Latin, Arabic and mixed text on an open curve and a circle. For a joined letter
+/// that is the straight glyph it is bent from.
 #[test]
 fn gravity_points_vertical_edges_at_the_path_centre() {
     for path in paths() {
@@ -194,7 +194,8 @@ fn gravity_points_vertical_edges_at_the_path_centre() {
             assert!(!l.overflow, "{text}");
             let bs = blocks(text, &point, &l);
             assert!(!bs.is_empty(), "{text}: nothing drawn");
-            for b in &bs {
+            // A mark without an advance has no baseline.
+            for b in bs.iter().filter(|b| b.1.iter().any(|(g, _)| g.advance > 1e-9)) {
                 let mid = baseline_middle(b);
                 assert!(off_path(&path, mid) < 0.05, "{text}: a baseline middle {} pt off the path", off_path(&path, mid));
                 let [_, _, c, d, ..] = b.0.as_coeffs();
@@ -325,6 +326,62 @@ fn skew_bends_joined_glyphs_so_their_joins_meet() {
     }
 }
 
+/// The farthest that a point at the end of a segment of `a` lies from the curves of `b`.
+fn farthest(a: &kurbo::BezPath, b: &kurbo::BezPath) -> f64 {
+    let off = |p: Point| b.segments().map(|s| s.nearest(p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+    a.elements().iter().filter_map(|el| el.end_point()).map(off).fold(0.0, f64::max)
+}
+
+/// On a circle, whose center every line across it runs through, Gravity draws type as Rainbow does,
+/// joined and unjoined, run either way (<https://helpx.adobe.com/illustrator/using/creating-type-path.html>).
+#[test]
+fn gravity_is_rainbow_on_a_circle() {
+    let db = block_letters();
+    for r in [60.0, 150.0] {
+        let back = craft_geom::PathData::from_bezpath(&circle(r).to_bezpath().reverse_subpaths());
+        for path in [circle(r), back] {
+            let joined = |effect| layout(&db, &blocks_on_path("سلم سلم", &path, 0.1, effect));
+            let mut pairs = vec![("block letters", joined(PathEffect::Gravity), joined(PathEffect::Rainbow))];
+            for (text, style) in texts() {
+                let set = |effect| point_and_on_path(text, style.clone(), &path, effect).1;
+                pairs.push((text, set(PathEffect::Gravity), set(PathEffect::Rainbow)));
+            }
+            for (text, gravity, rainbow) in &pairs {
+                let mut drawn = 0;
+                assert_eq!(gravity.glyphs.len(), rainbow.glyphs.len(), "{text}");
+                for (g, h) in gravity.glyphs.iter().zip(&rainbow.glyphs) {
+                    assert_eq!(g.bend.is_some(), h.bend.is_some(), "{text}: byte {}", g.byte);
+                    assert!(g.origin.distance(h.origin) < 0.05 && (g.angle - h.angle).abs() < 1e-6, "{text}: the caret at byte {}", g.byte);
+                    if g.outline.elements().is_empty() {
+                        continue;
+                    }
+                    let off = farthest(&g.outline, &h.outline).max(farthest(&h.outline, &g.outline));
+                    assert!(off < 0.05, "{text}, radius {r}: the glyph at byte {} is {off} pt off", g.byte);
+                    drawn += 1;
+                }
+                assert!(drawn >= 6, "{text}: {drawn} glyphs drawn");
+            }
+            assert_eq!(pairs[0].1.glyphs.iter().filter(|g| g.bend.is_some()).count(), 6, "each joined letter bends");
+        }
+    }
+}
+
+/// Along a straight side of a rectangle the path does not turn, but the line from the center does:
+/// Gravity bends joined letters there too, and they meet.
+#[test]
+fn gravity_bends_joined_letters_along_a_straight_side() {
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 120.0));
+    let l = layout(&block_letters(), &blocks_on_path("سلمسلم", &path, 0.05, PathEffect::Gravity));
+    assert_eq!(l.glyphs.len(), 6);
+    for g in &l.glyphs {
+        assert_eq!(g.bend.map(|b| b.edges), Some(BendEdges::Center(Point::new(100.0, 60.0))), "byte {}", g.byte);
+    }
+    for w in l.glyphs.windows(2) {
+        let edge = common_edge(&w[0].outline, &w[1].outline);
+        assert!(edge > BLOCK * 0.5 - 0.1, "bytes {} and {} have {edge} pt of an edge in common", w[0].byte, w[1].byte);
+    }
+}
+
 /// Gravity stays finite where the line from the path's centre runs along the path: on a nearly flat
 /// path, an S-curve and a straight line (whose centre lies on it), every glyph's transform is
 /// finite and invertible and every glyph lies within a few type sizes of the path's bounds.
@@ -341,10 +398,14 @@ fn gravity_stays_finite_on_flat_and_s_shaped_paths() {
         ("S-curve", curve(&[(0.0, 100.0), (300.0, -200.0), (600.0, 400.0), (900.0, 100.0)])),
         ("straight", curve(&[(0.0, 0.0), (300.0, 0.0), (600.0, 0.0), (900.0, 0.0)])),
     ];
+    let db = block_letters();
     for (name, path) in &paths {
         let b = path.bounds().unwrap_or_default().inflate(24.0 * 4.0, 24.0 * 4.0);
-        for (text, style) in texts() {
-            let (_, l) = point_and_on_path(text, style, path, PathEffect::Gravity);
+        // Joined letters over the middle of the path, where it passes through its center.
+        let joined = ("سلم سلم", layout(&db, &blocks_on_path("سلم سلم", path, 0.47, PathEffect::Gravity)));
+        assert_eq!(joined.1.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).count(), 6, "{name}");
+        let set = texts().into_iter().map(|(text, style)| (text, point_and_on_path(text, style, path, PathEffect::Gravity).1));
+        for (text, l) in set.chain([joined]) {
             assert!(l.bounds.x0.is_finite() && l.bounds.y1.is_finite(), "{name} {text}: {:?}", l.bounds);
             for g in &l.glyphs {
                 assert!(g.xf.is_finite() && g.xf.determinant().abs() > 0.0, "{name} {text}: {:?}", g.xf);
@@ -417,12 +478,25 @@ fn common_edge(a: &kurbo::BezPath, b: &kurbo::BezPath) -> f64 {
     common.iter().flat_map(|p| common.iter().map(|q| p.distance(*q))).fold(0.0, f64::max)
 }
 
-/// With every effect, on a curve and a circle run either way, a joined letter meets the next one of
-/// its word along the whole height of their edges.
+/// An ellipse, an arc, and a wave that passes near its center under the text of
+/// [`joined_letters_meet_with_every_effect`].
+fn round_paths() -> [craft_geom::PathData; 3] {
+    let mut arc = kurbo::BezPath::new();
+    arc.move_to((0.0, 90.0));
+    arc.curve_to((60.0, 0.0), (200.0, 0.0), (260.0, 90.0));
+    let mut wave = kurbo::BezPath::new();
+    wave.move_to((0.0, 60.0));
+    wave.curve_to((90.0, -60.0), (150.0, 180.0), (260.0, 50.0));
+    let ellipse = kurbo::Ellipse::new((130.0, 90.0), (125.0, 45.0), 0.0).to_path(1e-3);
+    [ellipse, arc, wave].map(|p| craft_geom::PathData::from_bezpath(&p))
+}
+
+/// With every effect, on a curve, a circle, an ellipse, an arc and a wave run either way, a joined
+/// letter meets the next one of its word along the whole height of their edges.
 #[test]
 fn joined_letters_meet_with_every_effect() {
     let (db, text) = (block_letters(), "سلم سلم");
-    for path in paths() {
+    for path in paths().into_iter().chain(round_paths()) {
         let back = craft_geom::PathData::from_bezpath(&path.to_bezpath().reverse_subpaths());
         for path in [path, back] {
             for effect in PathEffect::ALL {
@@ -466,7 +540,7 @@ fn stair_step_splits_joined_words_at_a_zero_width_space() {
 fn the_caret_of_joined_letters_stands_on_their_drawn_baseline() {
     let (db, text) = (block_letters(), "سلم سلم");
     for path in paths() {
-        for effect in [PathEffect::Ribbon3d, PathEffect::StairStep, PathEffect::Gravity] {
+        for effect in [PathEffect::Ribbon3d, PathEffect::StairStep] {
             for align in PathAlign::ALL {
                 let mut t = blocks_on_path(text, &path, 0.25, effect);
                 t.path_align = align;
@@ -480,6 +554,32 @@ fn the_caret_of_joined_letters_stands_on_their_drawn_baseline() {
                     let off = kurbo::Line::new(top, bottom).nearest(drawn, 1e-9).distance_sq.sqrt();
                     assert!(off < 1e-6, "{effect:?} {align:?}: the caret at byte {} is {off} pt off the letter's end", g.byte);
                 }
+            }
+        }
+    }
+}
+
+/// Under Gravity the caret's baseline touches the bent baseline of a joined letter at its middle, with
+/// every Align to Path setting, and the caret before the letter stands at the end of that baseline.
+#[test]
+fn the_caret_under_gravity_stands_on_the_bent_baseline() {
+    let (db, text) = (block_letters(), "سلم سلم");
+    for path in paths() {
+        for align in PathAlign::ALL {
+            let mut t = blocks_on_path(text, &path, 0.35, PathEffect::Gravity);
+            t.path_align = align;
+            let l = layout(&db, &t);
+            let letters: Vec<&PositionedGlyph> = l.glyphs.iter().filter(|g| g.bend.is_some()).collect();
+            assert_eq!(letters.len(), 6);
+            for g in letters {
+                let along = kurbo::Vec2::from_angle(g.angle) * g.advance;
+                let middle = g.origin + along * 0.5;
+                // The baseline is the lower edge of the block.
+                let off = g.outline.segments().map(|s| s.nearest(middle, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
+                assert!(off < 0.05, "{align:?}: the caret's baseline is {off} pt off the letter at byte {}", g.byte);
+                let (top, bottom) = caret_position(&l, g.byte);
+                let off = kurbo::Line::new(top, bottom).nearest(g.origin + along, 1e-9).distance_sq.sqrt();
+                assert!(off < 1e-6, "{align:?}: the caret at byte {} is {off} pt off the end of its baseline", g.byte);
             }
         }
     }
@@ -512,8 +612,8 @@ fn a_paragraph_break_ends_a_joined_word() {
 }
 
 /// Where a word runs from one subpath onto the next, its letters stay on the subpath each is set on:
-/// 3D Ribbon, Stair Step and Gravity place the parts apart, and Rainbow and Skew don't bend the
-/// letter over the gap.
+/// 3D Ribbon and Stair Step place the parts apart, and Rainbow, Skew and Gravity don't bend the letter
+/// over the gap.
 #[test]
 fn a_joined_word_over_two_subpaths_stays_on_them() {
     let db = block_letters();
@@ -550,7 +650,7 @@ fn bent_ink_that_overhangs_a_subpath_stays_on_it() {
     let path = craft_geom::PathData::from_bezpath(&two);
     let start = (first.len() - 1.5 * BLOCK) / craft_geom::ArcPath::new(&path).len();
     let end = first.at(first.len()).0;
-    for effect in [PathEffect::Rainbow, PathEffect::Skew] {
+    for effect in [PathEffect::Rainbow, PathEffect::Skew, PathEffect::Gravity] {
         let mut t = blocks_on_path("س", &path, start, effect);
         t.para.justify = vectorcraft_doc::Justify::Left;
         let l = layout(&db, &t);
@@ -577,7 +677,7 @@ fn a_mark_at_a_seam_stays_with_its_letter() {
     two.quad_to((560.0, 0.0), (560.0, 60.0));
     let path = craft_geom::PathData::from_bezpath(&two);
     let length = craft_geom::ArcPath::new(&path).len();
-    for effect in [PathEffect::Rainbow, PathEffect::Skew] {
+    for effect in [PathEffect::Rainbow, PathEffect::Skew, PathEffect::Gravity] {
         let start = (seam - BLOCK) / length;
         let l = layout(&db, &blocks_on_path("ᠠ\u{0301}", &path, start, effect));
         let [letter, mark] = l.glyphs.as_slice() else { panic!("{effect:?}: expected a letter and a mark") };
@@ -600,9 +700,13 @@ fn a_mark_at_a_seam_stays_with_its_letter() {
 /// removes a nonzero advance from the mark.
 #[test]
 fn a_mark_with_tracking_uses_its_letters_bend_ratio() {
-    for (effect, mark_advance, scaling) in
-        [(PathEffect::Rainbow, 0.0, 100.0), (PathEffect::Skew, 0.0, 100.0), (PathEffect::Rainbow, 250.0, 100.0), (PathEffect::Rainbow, 250.0, 150.0)]
-    {
+    for (effect, mark_advance, scaling) in [
+        (PathEffect::Rainbow, 0.0, 100.0),
+        (PathEffect::Skew, 0.0, 100.0),
+        (PathEffect::Gravity, 0.0, 100.0),
+        (PathEffect::Rainbow, 250.0, 100.0),
+        (PathEffect::Rainbow, 250.0, 150.0),
+    ] {
         let db = block_letters_with(500.0, mark_advance);
         let mut t = blocks_on_path("ᠠ\u{0301}", &circle(60.0), 0.25, effect);
         t.runs[0].style.tracking = 125.0;
@@ -631,7 +735,7 @@ fn letters_over_the_wrap_of_a_closed_compound_path() {
     let ap = craft_geom::ArcPath::new(&path);
     assert!(ap.is_closed());
     let start = (ap.len() - 0.75 * BLOCK) / ap.len();
-    for effect in [PathEffect::Rainbow, PathEffect::Skew] {
+    for effect in [PathEffect::Rainbow, PathEffect::Skew, PathEffect::Gravity] {
         let mut t = blocks_on_path("سلم", &path, start, effect);
         t.para.justify = vectorcraft_doc::Justify::Left;
         let l = layout(&db, &t);
@@ -652,7 +756,7 @@ fn letters_over_the_wrap_of_a_closed_compound_path() {
 #[test]
 fn spacing_keeps_the_width_of_joined_words() {
     let db = block_letters();
-    for effect in [PathEffect::Ribbon3d, PathEffect::StairStep, PathEffect::Gravity] {
+    for effect in [PathEffect::Ribbon3d, PathEffect::StairStep] {
         let room = |spacing: f64| {
             let mut t = blocks_on_path("سلم", &circle(60.0), 0.6, effect);
             t.path_spacing = spacing;
