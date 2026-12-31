@@ -21,4 +21,5 @@ Tests in `crates/eps/src/ai_editing/tests.rs` cover definition strokes, repeated
 - `an_envelope_retries_with_character_strokes_at_the_object_limit`
 - `an_envelope_moves_only_strokes_that_keep_its_source_box`
 - `a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it_would_change`
+- `a_stroke_beside_characters_in_an_envelope_on_a_large_canvas_stays_on_them`
 - `type_with_a_stroke_beside_its_characters_in_an_envelope_keeps_its_text_variable`

@@ -20465,6 +20465,10 @@ fn an_instance_that_changes_a_stroke_beside_characters_is_written_as_its_art() {
         let placed = &back.layers[0].children().unwrap()[0];
         let live = matches!(placed.kind, NodeKind::SymbolInstance { .. });
         assert_eq!(live, what == "fill", "{what}: {placed:#?}");
+        if live {
+            let [kept] = placed.extras().symbol_overrides.as_slice() else { panic!("{what}: one change: {placed:#?}") };
+            assert_eq!(kept.fill.as_ref().and_then(Paint::color), Some(LEAF), "{what}");
+        }
         assert_eq!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), !live, "{what}: {:?}", out.warnings);
         if !live {
             let mut typed = vec![];
@@ -41680,6 +41684,23 @@ fn a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it
     let [back] = top.as_slice() else { panic!("{top:#?} {notes:?}") };
     let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
     assert_eq!(type_in(content), [("Type".to_string(), true)]);
+}
+
+/// On a large canvas, a stroke inside the characters of type in an envelope is written on the characters,
+/// with the warning about type, and the envelope is written live.
+#[test]
+fn a_stroke_beside_characters_in_an_envelope_on_a_large_canvas_stays_on_them() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = Document::new(200.0, 100.0);
+    let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    let NodeKind::Text(t) = &mut Arc::make_mut(content.last_mut().unwrap()).kind else { panic!("type") };
+    let run = &mut t.runs[0].style;
+    (run.stroke, run.stroke_width, run.stroke_align) = (solid(LEAF), 0.1, StrokeAlign::Inside);
+    let out = export_ai_editing(&on_large_canvas(alone(envelope)), &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert_eq!(own_styles_within(&shown(&out.program)), 0);
 }
 
 /// The inside stroke moves even when the outside stroke sets the source box and stays on the type.
