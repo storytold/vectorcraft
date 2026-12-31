@@ -2660,7 +2660,8 @@ for a type path. The Transparency panel and Control bar require an active paint 
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
 frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
 selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
-frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. It refuses
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters, or as part
+of the one path that type with a 3D effect and paint of its own becomes (see `type.createOutlines`). It refuses
 type in perspective with stored frame paint; detach the type from perspective before converting it. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
@@ -5191,6 +5192,9 @@ and count with them for `"$N"`, so a file can refer to the ids an earlier `--cmd
 file's results. `--commands` may be given more than once (standard input once). The text is untrusted input: it
 must be UTF-8 (a byte order mark is skipped), at most 64 MiB and 100,000 steps, and a malformed step stops the run
 before anything runs, with the step's number and its entry (`entry 3`) or line (`line 3`) in the message.
+
+An `--export` file that is the `--in` file under a name with another format's extension (a link to it), or that is
+an `--in` file without an extension, stops the run before anything runs. The drawing is not changed.
 
 ### What a headless session remembers
 
@@ -14361,9 +14365,12 @@ library, for a style whose only brushed strokes are in its pattern tiles too. Li
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
-an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
-`sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 2 pt stroke) under one object effect that
+repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+`sketch.graphicPen`, `brushStrokes.inkOutlines`, `artistic.smudgeStick` and `sketch.graphicPen`, in that order.
+Charcoal Shade and Fine Pen draw black strokes on white, and the others keep the color of their fill on any shape. A file
+or `.vcstyles` library from VectorCraft 0.27 or earlier opens with the current look of Washed Blue, Bristle Ochre, Charcoal
+Shade, Ink Contour, Wet Ink and Damp Paper (Textures) where an appearance is exactly the style's earlier one. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
 
@@ -16671,7 +16678,8 @@ strokes, or a shadow or glow beside that image. When the copies of a live object
 Transform effect that makes them, and use resources held only by a placed file, Expand Appearance turns the object, its
 copies, and their raster effects into one image. Inside that image a shadow's or glow's blend mode does not mix with
 the art behind the object, as when a blur makes the object an image. Such resources alone do not make copies without
-raster effects of their own an image.
+raster effects of their own an image: the images, patterns and symbols that the expanded art uses join the document,
+with a number after the name when the document has another of that name.
 Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
@@ -22481,10 +22489,17 @@ that come in. With either, a clipping layer whose bounds reach the artboard come
 artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
 its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
 left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
-bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
-draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add. Output
+draws what lies past that box too, and so does the canvas once the file is read; of a file of more than 5,000 objects the
+canvas draws only what is inside the box while it draws the file from a bitmap. It draws a file exactly, whatever its
+number of objects, when the bitmap would be longer than 4,096 pixels on a side. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
-effects add. A placed document's art and symbols draw, on the canvas and in
+effects add. Blend modes in a placed file reach the art below the placed document, unless it isolates blending, on the
+canvas too once the file is read; from a bitmap, the canvas draws a file of more than 5,000 objects by itself, without
+that art.
+When the document stores only a preview of a linked file, the canvas draws the preview, cut at the box and without
+those blends, until the zoom needs a finer picture or something else reads the file.
+A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
 fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
 preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
@@ -23750,7 +23765,9 @@ and those on a fill or stroke of a symbol instance keep `random` on, and can giv
 Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
-the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
+the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
+in a pattern, symbol or graph design of a file that joins the document with the expanded art. Expanding an envelope
+around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with
@@ -28258,6 +28275,12 @@ Appearance panel's Characters row, not the characters' formatting) go on paths o
 below the Characters row on one path under the glyph paths, the others on one path over them, in their order and with
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
+When the type object has a visible 3D effect that builds solids and fills or strokes of its own that paint, the group
+has one path with those fills and strokes instead, of all the glyphs, the bars, the character strokes that uneven
+scaling makes filled paths and the painted type path, since the effect draws them as one solid in that paint. Inline
+graphics and color glyphs stay objects of their own, over that path when all of its paint is below the Characters row,
+and under it otherwise. The paths described above stay when the outlines hold an image (a bitmap color glyph, or an
+image in the symbol of an inline graphic), and when all the characters are color glyphs, with or without bars.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
 mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group

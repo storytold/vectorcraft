@@ -6,6 +6,54 @@ use crate::{NodeId, Session};
 
 include!("../../tests/support/cmd/effectcmd/tests.rs");
 
+/// Discarding an expansion takes out the pattern of a placed file that joined, along with the warning about
+/// the blend in it, so that both come back when the art expands again. A pattern that stays keeps the warning.
+#[test]
+fn the_random_blend_warning_goes_with_the_resources_that_joined() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, PatternDef};
+
+    let square = |id: u64, x: f64, paint: Paint| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 2.0, x + 2.0, 4.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let key = |id: u64, x: f64| {
+        let mut n = square(id, x, Paint::solid(Color::BLACK));
+        n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 3, "random": true}), visible: true });
+        Arc::new(n)
+    };
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let mut blend = Node::new(NodeId(22), NodeKind::Blend { children: vec![key(20, 1.0), key(21, 9.0)], spec: Box::new(spec) });
+    // The adjustment keeps the blend live as it joins.
+    blend.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+    let mut file = Document::new(100.0, 100.0);
+    file.patterns.push(PatternDef::new("Tile", vec![Arc::new(blend)]));
+    file.raise_next_id(23);
+
+    // Whether the pattern is in the document, and whether the warning is due.
+    let state = |d: &Document, raster: &super::RasterBudget| (d.pattern("Tile").is_some(), raster.random_blend_refused);
+    let join = |d: &mut Document, raster: &mut super::RasterBudget| {
+        let mut art = Node::group(NodeId(30), vec![Arc::new(square(31, 0.0, vectorcraft_doc::pattern::pattern_paint("Tile")))]);
+        assert!(super::join_file_resources(d, &mut file.clone(), &mut art, raster));
+    };
+    for rolls_back in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut raster = super::RasterBudget::new();
+        let unexpanded = super::Unexpanded::of(&d, rolls_back, true, &raster);
+        join(&mut d, &mut raster);
+        assert_eq!(state(&d, &raster), (true, true), "joined, rolls back: {rolls_back}");
+        // An image made for the art lost a blend mode, which goes with the image.
+        raster.blends_lost = true;
+        unexpanded.restore(&mut d, &mut raster);
+        assert!(!raster.blends_lost, "rolls back: {rolls_back}");
+        assert_eq!(state(&d, &raster), (!rolls_back, !rolls_back), "discarded, rolls back: {rolls_back}");
+        join(&mut d, &mut raster);
+        assert_eq!(state(&d, &raster), (true, true), "joined again, rolls back: {rolls_back}");
+    }
+}
+
 /// Art of a placed file needs the file's images, patterns and material textures, on type paths as
 /// well, until the document holds them.
 #[test]
