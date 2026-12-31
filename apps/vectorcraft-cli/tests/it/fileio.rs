@@ -447,6 +447,14 @@ fn convert_and_run_never_write_another_format_over_the_drawing_they_read() {
     let err = String::from_utf8_lossy(&run.stderr);
     assert!(!run.status.success() && err.contains("same file"), "{err}");
 
+    // A PNG written to a link of its own without an extension stays a PNG.
+    let png = tmp("linked-picture.png");
+    ok(&["convert", &drawing, &png]);
+    let link = tmp("linked-picture");
+    std::fs::hard_link(&png, &link).unwrap();
+    ok(&["convert", &png, &link]);
+    assert!(std::fs::read(&link).unwrap().starts_with(b"\x89PNG"), "written as PNG");
+
     ok(&["convert", &drawing, &drawing, "--compress"]);
     assert!(std::fs::read(&drawing).unwrap().starts_with(&[0x1f, 0x8b]), "saved in place as gzip");
     assert_eq!(info(&drawing)["artboards"].as_array().unwrap().len(), 2);

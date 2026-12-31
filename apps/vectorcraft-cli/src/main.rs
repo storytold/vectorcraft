@@ -756,10 +756,10 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[&str; 2]>::try_from(files).map_err(|_| "thumbnail needs IN and OUT")?;
-    refuse_input_as_thumbnail(input, output)?;
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     limit_thumbnail_time(std::thread::Builder::new())?;
+    refuse_input_as_thumbnail(input, output)?;
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
@@ -808,7 +808,9 @@ fn refuse_input_as_thumbnail(input: &str, output: &str) -> Result<(), String> {
 fn refuse_input_in_another_format(input: &str, output: &str) -> Result<(), String> {
     use vectorcraft_engine::cmd::fileio::{format_for_name, same_file};
     let id = |path: &str| format_for_name(path).map(|f| f.id);
-    let in_its_format = id(input).is_some() && id(input) == id(output);
+    // OUT without an extension is written as PNG.
+    let written = id(output).or_else(|| Path::new(output).extension().is_none().then_some("png"));
+    let in_its_format = id(input).is_some() && id(input) == written;
     if !in_its_format && same_file(input, output) {
         return Err(format!(
             "{input} and {output} are the same file: the export would replace the drawing with another format, so OUT needs another name"
