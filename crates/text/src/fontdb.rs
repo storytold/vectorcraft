@@ -122,6 +122,9 @@ pub const MAX_FILE_FACES: usize = 4096;
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
+    /// Optional craft-font subset for tests that model the web's selected `WEB_FONTS` rows.
+    #[cfg(test)]
+    test_craft_fonts: Option<Vec<crate::craft_fonts::StaticFont>>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// The glyphs Retype has read from the loaded faces.
     pub(crate) kept_glyphs: Mutex<crate::retype::KeptGlyphs>,

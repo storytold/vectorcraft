@@ -482,7 +482,7 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
         return Err("Preview in Browser needs the desktop app (the web downloads files instead)".into());
     }
     app.refuse_automation("file.saveForWeb.browser")?;
-    let stem = app.session.active().map(|st| vectorcraft_engine::cmd::fileio::file_stem(&st.doc.title)).ok_or("no document")?;
+    let stem = app.session.active().map(|st| st.title_file_stem()).ok_or("no document")?;
     let dir = temp_folder()?;
     let path = format!("{dir}/{}.html", preview_folders::preview_name(&stem));
     let mut q = if p.is_object() { p.clone() } else { json!({}) };

@@ -49,6 +49,7 @@ pub mod thread;
 
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
+pub use colr::ColourContent;
 pub use context_alternates::{
     ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
     shaped_features,
@@ -91,12 +92,12 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
-    decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
-    take_source_composer, uses_shaped_frame, wraps_by_box,
+    MirroredBytes, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof,
+    layout_with, scaled, take_source_composer, uses_shaped_frame, wraps_by_box,
 };
 pub use shape::{
     aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
-    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_text,
     upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
@@ -289,18 +290,35 @@ pub struct PositionedGlyph {
 }
 
 /// How a glyph on a path is bent along it: a point of its pen space (x along its advance from its
-/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · N` there,
-/// `P` the path's point at a distance along it and `N` its normal on the glyph's lower side.
+/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · D`.
+/// `P` is the path's point at a distance along it, held within the letter's subpath on a compound path.
+/// `D` is the unit vector down the glyph's vertical edges there ([`Self::edges`]). A mark uses its own
+/// pen position and its letter's step and advance, or 1 for both if it has no letter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphBend {
-    /// Where the glyph's left end is along the path.
+    /// Where the glyph's pen is along the path.
     pub s: f64,
-    /// How far along the path the glyph runs.
+    /// How far along the path the glyph runs, or its letter's step for a mark.
     pub step: f64,
-    /// The glyph's advance.
+    /// The glyph's advance, or its letter's advance for a mark.
     pub advance: f64,
     /// How far down the type moves off the path (Align to Path).
     pub rise: f64,
+    /// Where the glyph's vertical edges point.
+    pub edges: BendEdges,
+}
+
+/// Where the vertical edges of a glyph bent along a path point, at each point of the path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BendEdges {
+    /// Across the path (Rainbow).
+    Across,
+    /// Down the text space's y axis (Skew).
+    Upright,
+    /// Along the line from this point, the path's center, with the glyph on the same side of the path
+    /// as with [`Self::Across`] (Gravity). Across the path where the path runs straight through the
+    /// center or nearly so. Where a curve only passes through it, the edges lie along the path.
+    Center(Point),
 }
 
 impl PositionedGlyph {

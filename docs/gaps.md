@@ -358,8 +358,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of paths in solid fills and strokes along the
   path, and the path has no swatch stroke in Tints. With live effects it opens with both where the brush, drawn along the
-  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow, or a Transform that
-  makes copies, keeps the drawn look. A path that gives its brush settings of its own
+  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow keeps the drawn look.
+  With a Transform that makes copies, a path with a Calligraphic or Art brush opens with both where the drawn look
+  holds every copy. It keeps the drawn look in an opacity mask or with one, as part of a compound path, in a brush's
+  art, with a gradient, a pattern, a stroke whose variable width is one centered array or dashes aligned to corners,
+  beside a stroke with an arrowhead, or when its brushed
+  stroke is hidden. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
   or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
@@ -603,6 +607,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   paths with Create Outlines. Limits: glyphs using sweep gradients, Porter-Duff compositing or radial gradients from a
   circle that isn't the centre are images of the glyph until documents have those paints, and glyphs using repeating
   or reflecting gradients are images until the color font reader maps them to a gradient's spread; estimate unchanged.
+- **Done:** the Glyphs panel and the canvas row of character alternates draw bitmap, COLR and OpenType SVG glyphs in
+  their own colors, and in the interface's text color where a glyph uses the foreground; estimate unchanged.
 - **Done:** OpenType SVG colour fonts: each glyph's SVG document is read by the SVG importer into vector art,
   in the run's colours where it uses `currentColor` (or the legacy `context-fill`/`context-stroke`), then drawn, exported and outlined as COLR
   glyphs are (PDF real text writes them as text that draws nothing, their art drawn where they sit). Images in glyph documents
@@ -1072,9 +1078,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Evidence:** Brazilian Portuguese catalog complete under the tests (menus, literals, messages; one|other plurals; #1914). Vietnamese catalog complete under the tests (menus, literals, messages; one plural form). Czech render-site bypasses reduced in file dialogs, diagnostics, preset names and contributor tooltips; gradient grammar and printer-mark context corrected (see [localization-parity.md](localization-parity.md)). Native review and the remaining missing-language work remain.
 
 - **Missing:** right-to-left interface layout and native review for Arabic; current gaps in other catalogs and native
-  review; Hindi wording/layout review. The web build fetches NanumGothic for Korean, Noto Sans
-  Devanagari for Hindi, Noto Sans Gujarati for Gujarati and Noto Sans Tamil for Tamil when the interface needs them
-  (`crates/text/web-fonts.txt`, `demand`).
+  review; Hindi wording/layout review. The web build fetches NanumGothic in the background for
+  Korean document fallback and also keeps its face in the interface stack, with the same
+  content-addressed URL. Noto Sans Devanagari for Hindi, Noto Sans Gujarati for Gujarati,
+  and Noto Sans Tamil for Tamil remain demand-loaded (`crates/text/web-fonts.txt`).
   Hindi now has a catalog and the pinned egui fork shapes Devanagari. Indonesian already has a
   catalog (see [localization-parity.md](localization-parity.md)); it is not an absent language.
 - **Estimate:** 50–85 h plus human review (Brazilian Portuguese completed 2026-10-14).

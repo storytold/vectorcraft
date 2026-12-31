@@ -41,6 +41,7 @@ use vectorcraft_plugins::worker::{FromWorker, PROTOCOL, ToWorker, unexpected};
 use vectorcraft_plugins::{permissions, registry};
 
 use crate::VectorcraftApp;
+use crate::dialogs::missing_fonts;
 use crate::export_progress;
 
 /// What a run's thread hands back: the run, and its output or why it has none.
@@ -468,7 +469,8 @@ fn now(app: &VectorcraftApp) -> f64 {
 }
 
 /// Applies the runs that are done (each frame). Not while a dialog is open: its OK acts on the
-/// active document, which a run's result changes; the results wait until it is closed. Worker runs
+/// active document, which a run's result changes; the results wait until it is closed, except for the
+/// Missing Fonts dialog while fonts wait for the runs ([`missing_fonts::fonts_wait_for_runs`]). Worker runs
 /// and install checks are read from their inboxes, and their command calls are made; a checked
 /// install waits for the dialog too, since it may ask in one. While a dialog is open, a worker
 /// still gets its request, and Cancel, a passed deadline and a change to its document still end
@@ -481,7 +483,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     poll_checks(app);
     let mut i = 0;
     while let Some(r) = app.plugin_runs.running.get(i) {
-        let dialog = app.asking_dialog_open() || app.session.script_running();
+        let dialog = app.session.script_running() || (app.asking_dialog_open() && !missing_fonts::fonts_wait_for_runs(app));
         let ended = match &r.backend {
             Backend::Thread(..) if dialog => None,
             Backend::Worker(..) if dialog => watch_worker(app, i),

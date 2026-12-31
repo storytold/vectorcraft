@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
             has_doc,
             fonts
         ),
@@ -4063,8 +4063,8 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 .into_iter()
                 .flat_map(|((font, file), clusters)| {
                     let face = file.and_then(|id| db.face_by_id(id)).or_else(|| face_of(&font).map(|(face, _)| face));
-                    clusters.into_iter().flat_map(move |(cluster, whole)| match &face {
-                        Some(face) => face.undrawn_in_cluster(&cluster, whole),
+                    clusters.into_iter().flat_map(move |(cluster, whole, mirrored)| match &face {
+                        Some(face) => face.undrawn_in_cluster(&cluster, whole, mirrored),
                         None => vectorcraft_text::drawn_chars(&cluster, Digits::Default).collect(),
                     })
                 })
@@ -4100,8 +4100,9 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     Ok(json!(list))
 }
 
-/// Grapheme clusters, each with whether it is whole rather than split across runs.
-type DrawnClusters = BTreeSet<(String, bool)>;
+/// Grapheme clusters, each with whether it is whole rather than split across runs, and whether a bracket
+/// there is drawn as the one that mirrors it ([`vectorcraft_text::MirroredBytes`]).
+type DrawnClusters = BTreeSet<(String, bool, bool)>;
 
 /// What Find Font counts for one font.
 #[derive(Default)]
@@ -4122,7 +4123,11 @@ fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut
     let clusters = vectorcraft_text::drawn_clusters(split_runs);
     // The cluster each character is in, with its length and whether it is drawn as capitals.
     let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
+    let mirrored = vectorcraft_text::MirroredBytes::of(t);
+    let mut end = 0;
     for (i, r) in split_runs.iter().enumerate() {
+        let mut at = end;
+        end += r.text.len();
         let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
         let Some(named) = t.runs.get(source) else { continue };
         let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
@@ -4135,7 +4140,8 @@ fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut
         for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
             let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
             let typed: String = cluster.iter().map(|(c, _)| *c).collect();
-            drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
+            drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len, mirrored.holds(at)));
+            at += typed.len();
         }
     }
 }

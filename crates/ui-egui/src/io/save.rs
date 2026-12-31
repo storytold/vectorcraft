@@ -2178,9 +2178,9 @@ fn with_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool) -> Str
 /// The active document's file name with extension `ext`, and its folder.
 pub(super) fn suggested(app: &VectorcraftApp, ext: &str) -> (String, Option<String>) {
     let st = app.session.active();
-    let t = st.map(|d| d.path.clone().unwrap_or_else(|| d.doc.title.clone())).unwrap_or_else(|| "Untitled".into());
+    let stem = st.map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let folder = st.and_then(|d| d.path.as_deref()).and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_string_lossy().to_string());
-    (format!("{}.{ext}", fileio::file_stem(&t)), folder.filter(|f| !f.is_empty()))
+    (format!("{stem}.{ext}"), folder.filter(|f| !f.is_empty()))
 }
 
 /// The save panel's file type, `(label, extensions)`, for the files `write_named` and
@@ -3180,7 +3180,7 @@ impl ReplaceAsk {
         let again: dialogs::confirm::Then = Box::new(move |app| {
             if app.session.active().is_some_and(|st| st.reverts != reverts) {
                 app.saves.replace_files_ok.clear();
-                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                app.status("The document was reverted. Reopen this dialog to continue.");
                 return Ok(Value::Null);
             }
             again(app)
@@ -4038,7 +4038,8 @@ fn write_claimed(
             return Ok(asked);
         }
         // The document may have closed meanwhile: the file is written all the same.
-        done.complete(&mut app.session, uid);
+        let not_updated = asked_scope.clone().run(|| done.complete(&mut app.session, uid));
+        fileio::add_save_warnings(&mut r, not_updated);
         if let Some(note) = draft_note {
             prepend_save_note(&mut r, note);
         }

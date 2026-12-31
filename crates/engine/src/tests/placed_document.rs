@@ -1340,9 +1340,12 @@ fn a_file_that_cannot_be_read_keeps_its_preview_under_a_key_for_each_folder() {
 }
 
 /// A save makes the preview of a placed file again when no read of the file is kept any more, as an
-/// image it links to can have changed, and stores the one made last when that image is gone.
+/// image it links to can have changed, and stores the one made last when that image is gone. A copy of
+/// the file's bytes shows the read that is kept, as on the canvas.
 #[test]
 fn a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped() {
+    use vectorcraft_doc::placed_document::{read, read_cached_same_file};
+
     if !crate::tests::in_own_process("tests::placed_document::a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped") {
         return;
     }
@@ -1354,20 +1357,30 @@ fn a_save_makes_a_preview_again_once_the_read_it_was_made_from_is_dropped() {
     assert!(old != new, "the inks show in other colors");
     let mut d = Document::clone(&s.doc().unwrap().doc);
     let stored = |d: &Document| cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
-    // No read was made from this copy of the bytes.
-    let drop_read = |d: &mut Document| {
-        let blob = d.images.get_mut(&key).unwrap();
-        blob.bytes = std::sync::Arc::new(blob.bytes.to_vec());
+    // Another file read under the key takes the place of the read.
+    let drop_read = |d: &Document| {
+        let mut p = None;
+        d.visit_placed(|_, placed| p = Some(placed.clone()));
+        let (p, bytes) = (p.unwrap(), &d.images[&key].bytes);
+        let other = std::sync::Arc::new(vectorcraft_format::save_file(&Document::new(100.0, 50.0)));
+        vectorcraft_color::cms::with_active(crate::cmd::colormgmt::doc_cms(d), || {
+            assert!(read_cached_same_file(&p, bytes).is_some(), "a read of the file is kept");
+            read(&p, &other).expect("the other file is read");
+            assert!(read_cached_same_file(&p, bytes).is_none(), "no read of the file is kept");
+        });
     };
     let first = stored(&d);
     assert!(first == new, "the image as it was");
     write(&photo, &see_through_inks([255, 0, 0, 0]));
     assert!(stored(&d) == first, "the same read");
-    drop_read(&mut d);
+    let blob = d.images.get_mut(&key).unwrap();
+    blob.bytes = std::sync::Arc::new(blob.bytes.to_vec());
+    assert!(stored(&d) == first, "the same read for a copy of the bytes");
+    drop_read(&d);
     let second = stored(&d);
     assert!(second != first && second != old, "the changed image");
     std::fs::remove_file(&photo).unwrap();
-    drop_read(&mut d);
+    drop_read(&d);
     assert!(stored(&d) == second, "the image is gone");
 }
 

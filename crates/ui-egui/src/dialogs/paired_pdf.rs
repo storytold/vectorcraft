@@ -1,8 +1,6 @@
 //! Object › Cutting › Export Print and Cut PDFs…: the job name, the cut layer, the registration layer
 //! and the two suffixes, then the folder (`cut.exportPdfs`). The layer ids are those of the document
 //! revision the dialog opened on, so a change of the document before the export asks to open it again.
-use std::path::Path;
-
 use craft::host::{PickKind, PickRequest};
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -78,11 +76,8 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         Param::new("printSuffix", tl!("Print suffix"), ParamKind::text("_print")),
         Param::new("cutSuffix", tl!("Cut suffix"), ParamKind::text("_cut")),
     ];
-    // The title of a document without a file has no extension to take off.
-    let title = st.title();
-    let stem = Path::new(&title).file_stem().and_then(|s| s.to_str()).filter(|_| st.path.is_some());
     let values = json!({
-        "name": stem.unwrap_or(&title),
+        "name": st.written_stem(),
         "cut": suggested(&found.suggested_cut(), false),
         "marks": suggested(&found.marks, true),
         "printSuffix": "_print",
@@ -112,7 +107,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             p["folder"] = json!(folder.to_str().ok_or_else(|| tl!("Invalid output path.").to_owned())?);
             let reply = app.run(CMD, p)?;
             if reply["warnings"].as_array().is_none_or(Vec::is_empty) {
-                app.status(tl!("Print and cut PDFs saved.").to_owned());
+                app.status("Print and cut PDFs saved.");
             }
             Ok(reply)
         });
@@ -170,6 +165,16 @@ mod tests {
         assert_eq!(files(true, Some(&folder)), 0, "the document changed");
         assert_eq!(files(false, Some(&folder)), 2, "both files are written");
         assert!(dir.join("Panel_print.pdf").is_file() && dir.join("Panel_cut.pdf").is_file());
+        // The job name starts as the name Save As suggests for the document, made a valid file name.
+        for (title, stem) in [("project.v2", "project.v2"), ("Poster.svg", "Poster"), ("project.v3?", "project.v3-")] {
+            std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+            open(&mut app).unwrap();
+            let id = picks::open_dialogs(&app).last().unwrap().id;
+            picks::answer_dialog(&mut app, id, &[], true);
+            picker.answer(&[&folder]);
+            picks::poll(&mut app, &ctx);
+            assert!(dir.join(format!("{stem}_print.pdf")).is_file(), "{title}");
+        }
     }
 
     #[test]

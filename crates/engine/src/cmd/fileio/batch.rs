@@ -419,18 +419,20 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 // color-mode step.
                 if let Some((_, after)) = it.color_mode_paints.as_mut().filter(|_| restored != Some(st.uid)) {
                     after.clone_from(&s.paint);
-                    s.batch_paint_docs.push(st.uid);
                 }
-                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let batch_replaced_doc = !Arc::ptr_eq(&it.doc, &st.doc);
+                st.settle_unchanged_interaction(&it);
+                let edited = !Arc::ptr_eq(&it.doc, &st.doc);
+                s.batch_paint_docs.extend((edited && it.color_mode_paints.is_some() && restored != Some(st.uid)).then_some(st.uid));
                 let perspective_again = it.perspective_again.take();
                 let artboards = it.artboards_again.take().filter(|_| committed_artboards);
                 st.keep_interaction(it);
                 let artboards = artboards.map(|again| crate::LastTransform::Artboards(Box::new(again)));
                 if Some(st.uid) == committed_doc
-                    && changed
+                    && batch_replaced_doc
                     && let Some(transform) = committed_transform.clone().or(artboards)
                 {
-                    crate::history::TransformAgain::record(st, true, Some(transform), perspective_again);
+                    crate::history::TransformAgain::record(st, edited, Some(transform), perspective_again);
                 }
             }
         }

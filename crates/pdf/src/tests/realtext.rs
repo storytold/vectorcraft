@@ -1180,13 +1180,18 @@ fn japanese_and_arabic_type_is_written_in_the_craft_fonts_faces() {
 
 /// Exact craft-fonts face: a substituted Arabic font would miss Noto's dot decomposition.
 fn mark_text(text: &str) -> Option<TextObject> {
+    mark_text_in("Noto Sans Arabic", text)
+}
+
+/// Type `text` in the Regular face of `family` that craft-fonts holds.
+fn mark_text_in(family: &str, text: &str) -> Option<TextObject> {
     // The craft-fonts build of the face: a system font of the same family (Linux distributions
     // install one) can lack the Latin and digit glyphs these fixtures shape with it.
-    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
-    let face = FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == family && f.style == "Regular");
+    let face = FontDb::global().face(family, "Regular").filter(|f| bundled && f.family == family);
     let Some(face) = face else {
-        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts Noto Sans Arabic");
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "{family} is required");
+        eprintln!("SKIPPED: PDF mark-text regression needs craft-fonts {family}");
         return None;
     };
     Some(TextObject::point(Point::new(30.0, 100.0), text, CharStyle { font_family: face.family.clone(), ..style(32.0) }))
@@ -1409,39 +1414,45 @@ fn mark_text_columns_and_rotations_keep_their_boundaries() {
 }
 
 /// Type `text` with clusters of several glyphs along an arc, its glyphs turned or slanted by `effect`.
-fn mark_text_on_an_arc(text: &str, effect: PathEffect) -> Option<TextObject> {
+fn mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect) -> Option<TextObject> {
     let mut arc = BezPath::new();
     arc.move_to((40.0, 200.0));
     arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));
-    let mut t = mark_text(text)?;
+    let mut t = mark_text_in(family, text)?;
     t.kind = TextKind::OnPath { path: PathData::from_bezpath(&arc), start: 0.0, end: None };
     t.path_effect = effect;
     Some(t)
+}
+
+/// Type `text` on an arc is read once and stands where its outlines do; `bends` tells whether the arc
+/// bends its glyphs.
+fn check_mark_text_on_an_arc(family: &str, text: &str, effect: PathEffect, bends: bool) {
+    let Some(t) = mark_text_on_an_arc(family, text, effect) else { return };
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends, "{family}, {effect:?}");
+    let apart = |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
+    assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter: {family}, {effect:?}");
+    let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
+    let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
+    let d = doc(vec![t]);
+    let r = pdf(&d, false);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let (_, _, mut read) = mark_stream(&r.bytes);
+    want.sort();
+    read.sort();
+    assert_eq!(read, want, "{family}, {effect:?}");
+    mark_placement(&r.bytes, &pdf(&d, true).bytes);
 }
 
 /// The glyphs of a cluster are turned by their own angles on a curved path, so they aren't written in
 /// one line of text; the cluster is still read once.
 #[test]
 fn mark_text_on_a_curved_path_is_read_once() {
-    let text = "مُحَمَّد";
-    // The arc bends the glyphs of joining letters (Rainbow), whose text is written unseen.
-    for (effect, bends) in [(PathEffect::Skew, false), (PathEffect::Rainbow, true)] {
-        let Some(t) = mark_text_on_an_arc(text, effect) else { return };
-        let layout = vectorcraft_text::layout(FontDb::global(), &t);
-        assert_eq!(layout.glyphs.iter().any(|g| g.bend.is_some()), bends);
-        let apart =
-            |w: &[vectorcraft_text::PositionedGlyph]| (w[0].byte, w[0].len) == (w[1].byte, w[1].len) && (w[0].angle - w[1].angle).abs() > 1e-4;
-        assert!(layout.glyphs.windows(2).any(apart), "a mark is turned otherwise than its letter");
-        let clusters: std::collections::BTreeSet<_> = layout.glyphs.iter().map(|g| (g.byte, g.len)).collect();
-        let mut want: Vec<_> = clusters.into_iter().map(|(byte, len)| text[byte..byte + len].to_string()).collect();
-        let d = doc(vec![t]);
-        let r = pdf(&d, false);
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        let (_, _, mut read) = mark_stream(&r.bytes);
-        want.sort();
-        read.sort();
-        assert_eq!(read, want, "{effect:?}");
-        mark_placement(&r.bytes, &pdf(&d, true).bytes);
+    for effect in [PathEffect::Skew, PathEffect::Rainbow] {
+        // The arc bends the glyphs of letters that join, whose text is written unseen.
+        check_mark_text_on_an_arc("Noto Sans Arabic", "مُحَمَّد", effect, true);
+        // It turns or slants the glyphs of other letters.
+        check_mark_text_on_an_arc("Noto Sans Hebrew", "שָׁלוֹם", effect, false);
     }
 }
 

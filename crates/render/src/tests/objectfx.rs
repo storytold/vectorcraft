@@ -2689,6 +2689,44 @@ fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
     }
 }
 
+/// The original shapes of a Shaper group paint nothing, so an effect around the group or around a group that
+/// holds it is measured from the faces: as far as the same faces reach in a plain group.
+#[test]
+fn an_effect_on_a_shaper_group_is_measured_without_its_original_shapes() {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    for (what, effect) in [
+        ("Drop Shadow", fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}))),
+        ("Gaussian Blur", fx("blur.gaussian", json!({"radius": 2}))),
+        ("Rasterize", fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}))),
+    ] {
+        for nested in [false, true] {
+            let mut d = Document::new(1000.0, 100.0);
+            let mut bar = |x0: f64, x1: f64| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x0, 10.0, x1, 30.0)), red.clone()));
+            let (original, face) = (bar(600.0, 900.0), bar(10.0, 30.0));
+            let mut shaper = Node::group(d.alloc_id(), vec![original, face.clone()]);
+            shaper.extras_mut().shaper = Some(Box::default());
+            let plain = Node::group(d.alloc_id(), vec![face]);
+            let [shaper, plain] = [shaper, plain].map(|n| {
+                let mut n = if nested { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n };
+                n.appearance.effects.push(effect.clone());
+                Arc::new(n)
+            });
+            let symbols = d.symbol_boxes();
+            for (measure, got, want) in [
+                ("effect bounds", crate::bounds::effect_bounds(&symbols, &shaper), crate::bounds::effect_bounds(&symbols, &plain)),
+                ("a renderer's effect bounds", Renderer::new().effect_bounds(&symbols, &shaper), Renderer::new().effect_bounds(&symbols, &plain)),
+                ("export bounds", crate::encode::drawn_bounds(&symbols, &shaper), crate::encode::drawn_bounds(&symbols, &plain)),
+            ] {
+                let what = format!("{what}, nested {nested}, {measure}");
+                let (got, want) = (got.unwrap(), want.unwrap());
+                assert!(want.x1 < 200.0, "{what}: the plain group ends near its bar, {want:?}");
+                let apart = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(apart.iter().map(|d| d.abs()).fold(0.0, f64::max) < 1e-6, "{what}: {got:?}, want {want:?}");
+            }
+        }
+    }
+}
+
 /// Each copy of an image's Transform effect draws the drop shadow listed before the effect under
 /// itself, scaled with it: the red image (20..50) has its green shadow 10 pt to its right, and its
 /// copy scaled 50 % about the center of the image with its shadow and moved 40 pt down (30..45

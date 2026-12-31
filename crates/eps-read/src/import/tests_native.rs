@@ -2465,7 +2465,7 @@ fn layers_that_hold_the_pdf_parts_art_note_their_legacy_names_once() {
 
     for mut notes in [warnings.clone(), warnings.iter().filter(|note| !is_name_note(note)).cloned().collect()] {
         let mut retried = page.clone();
-        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &mut notes, 1.0, encoding);
+        crate::put_back_on_layers(|| Some(art.as_bytes().to_vec()), &mut retried, &Default::default(), &mut notes, 1.0, encoding);
         assert_eq!(names(&retried), ["그라", "Spare"], "{notes:?}");
         assert_eq!(notes, warnings);
     }
@@ -9710,11 +9710,18 @@ fn canvas_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 
 /// A story of `text` in `frames`, one paragraph (`para`: its keys) and one style (`style`).
 fn story(text: &str, frames: &[usize], para: &str, style: &str) -> String {
+    story_with_runs(text, frames, para, &[(text.chars().count(), style)])
+}
+
+/// Writes a story with a character count and style for each run.
+fn story_with_runs(text: &str, frames: &[usize], para: &str, runs: &[(usize, &str)]) -> String {
     let n = text.chars().count();
     let frames: String = frames.iter().map(|f| format!("<< /0 {f} >> ")).collect();
+    let runs =
+        runs.iter().map(|(count, style)| format!("<< /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {count} >>")).collect::<Vec<_>>().join(" ");
     format!(
         "<< /0 << /0 ({text}) /5 << /0 [ << /0 << /0 << /0 () /5 << {para} >> /6 0 >> >> /1 {n} >> ] >> \
-         /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {n} >> ] >> >> /1 << /0 [ {frames}] >> >>"
+         /6 << /0 [ {runs} ] >> >> /1 << /0 [ {frames}] >> >>"
     )
 }
 
@@ -17822,11 +17829,16 @@ fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
 /// the layer `Outer`, a group the import can't read on its sublayer `Inner`, whose look isn't the page's,
 /// and a hidden layer `Spare` with a square. The layers read, but the file comes in as its PDF part.
 fn unused_layers() -> String {
+    native(&unused_layer_art())
+}
+
+/// The layers of [`unused_layers`].
+fn unused_layer_art() -> String {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n{}\n%AI10_EndSymbol\n", square(0, 0));
     let instance = "/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 50 10] /Matrix ,\n;";
     let group = format!("0 Ae\nu\n{instance}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW");
     let outer = format!("1 A\n{}\n0 A\n{}", square(10, 10), layer("Inner", true, &group));
-    native(&(symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))))
+    symbol + &layer("Outer", true, &outer) + &layer("Spare", false, &square(80, 80))
 }
 
 /// The page of a file whose PDF part doesn't mark layers: its art is on a layer that the PDF import names.
@@ -17976,7 +17988,7 @@ fn the_pieces_of_an_object_move_with_the_page_that_drew_them() {
     let (doc, notes, read) = crate::layered_ai(&private(&data), page.clone(), vec![], false, false, 1.0).unwrap();
     assert!(!read, "{notes:?}");
     let mut retried = page;
-    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &mut notes.clone(), 1.0, Default::default());
+    crate::put_back_on_layers(|| Some(data.into_bytes()), &mut retried, &Default::default(), &mut notes.clone(), 1.0, Default::default());
     for doc in [doc, retried] {
         assert_eq!(doc.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 350.0), "the second page moved to its artboard");
         let art = doc.layers.iter().find(|l| l.name.as_deref() == Some("Art")).and_then(|l| l.children()).unwrap();
@@ -18003,7 +18015,7 @@ fn a_page_of_several_that_isnt_the_layers_art_keeps_its_own_layer() {
 
     // The PDF part imported once more goes back on them, with the notes of that import.
     let put_back = |mut page: Document, notes: &mut Vec<String>| {
-        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, notes, 1.0, Default::default());
+        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, &Default::default(), notes, 1.0, Default::default());
         page
     };
     let artboards = |doc: &Document| doc.artboards.iter().map(|board| (board.name.clone(), board.rect)).collect::<Vec<_>>();
@@ -18087,10 +18099,76 @@ fn when_no_page_matches_the_pdf_layers_stay() {
         let expected = if data.is_some() { &first } else { &page };
         let mut doc = page.clone();
         let mut notes = partial_notes.clone();
-        crate::put_back_on_layers(|| data, &mut doc, &mut notes, 1.0, Default::default());
+        crate::put_back_on_layers(|| data, &mut doc, &Default::default(), &mut notes, 1.0, Default::default());
         assert_kept_pdf_layers(&doc, &page, &notes);
         assert!(doc.artboards.iter().map(|a| (&a.name, a.rect)).eq(expected.artboards.iter().map(|a| (&a.name, a.rect))), "{notes:?}");
     }
+}
+
+/// #951: an object that reaches over the artboard of the next page moves with the page that drew it. The
+/// PDF part imported once more takes the artboards' names, places and active artboard, and the locks of the
+/// layers, as it did the first time, also when its art was on its own layers.
+#[test]
+fn a_pdf_part_with_its_own_layers_is_placed_by_its_pages_each_time() {
+    let [_, _, big] = UNIT_BOXES;
+    let wide = craft_geom::Rect::new(90.0, 30.0, 200.0, 70.0);
+    let page = page_layers(&[("Cover", true, &[wide]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first_id = |layer: usize| page.layers[layer].children().unwrap()[0].id;
+    let end = vectorcraft_doc::NodeId(first_id(2).0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first_id(0), first_id(2)], end);
+    let named = |data: String| {
+        data.replace("(PositionPoint2) ,\n", "(PositionPoint2) ,\n%_(Side) /UnicodeString (Name) ,\n")
+            .replace("(ArtboardArray) ,\n", "(ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n")
+    };
+    let boards = |doc: &Document| doc.artboards.iter().map(|a| (a.name.clone(), a.rect)).collect::<Vec<_>>();
+    let open = |data: &str| {
+        let layers = crate::AiLayers::decode(&private(data)).with_art_pages(art_pages.clone());
+        let (doc, notes, read) = crate::layered_ai_from(layers, page.clone(), vec![], false, false, 1.0, Default::default()).unwrap();
+        assert!(!read, "{notes:?}");
+        let (mut retried, mut again) = (page.clone(), notes.clone());
+        crate::put_back_on_layers(|| Some(data.as_bytes().to_vec()), &mut retried, &art_pages, &mut again, 1.0, Default::default());
+        assert_eq!(again, notes);
+        assert_eq!((boards(&retried), retried.opened_artboard), (boards(&doc), doc.opened_artboard), "{notes:?}");
+        assert_eq!(retried.layers, doc.layers, "{notes:?}");
+        (doc, notes)
+    };
+
+    let (doc, notes) = open(&named(units_over_two_boards()));
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    let second = craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0);
+    assert_eq!(boards(&doc), [("Side".to_string(), craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), ("Side".to_string(), second)]);
+    assert_eq!(doc.opened_artboard, Some(doc.artboards[1].id));
+    assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 1)], "{notes:?}");
+    let place = |layer: usize| doc.layers[layer].children().unwrap()[0].visual_bounds();
+    assert_eq!(place(0), Some(wide), "the first page stays where it is, with its art");
+    assert_eq!(place(2), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "the second page's art moves with it");
+
+    // Without layers in the editing data, the pages stay in their row and only the active one is taken.
+    let (doc, notes) = open(&named(native(TWO_BOARDS)));
+    assert_eq!((boards(&doc), doc.opened_artboard), (boards(&page), Some(doc.artboards[1].id)), "{notes:?}");
+
+    // Artboards that aren't the pages give them nothing.
+    for data in [units_over_two_boards(), native(TWO_BOARDS)].map(named) {
+        let mut resized = page.clone();
+        resized.artboards[1].rect.x1 += 20.0;
+        let before = boards(&resized);
+        crate::put_back_on_layers(|| Some(data.into_bytes()), &mut resized, &art_pages, &mut vec![], 1.0, Default::default());
+        assert_eq!((boards(&resized), resized.opened_artboard), (before, None));
+    }
+}
+
+/// Art whose page number is past the pages, as from a longer import, moves with the page with most of it.
+#[test]
+fn art_of_a_page_that_isnt_there_moves_with_the_page_it_is_on() {
+    let [_, _, big] = UNIT_BOXES;
+    let page = page_layers(&[("Cover", true, &[]), ("Unit 1", false, &[]), ("Unit 2", true, &[big])]);
+    let first = vectorcraft_doc::NodeId(0);
+    let end = vectorcraft_doc::NodeId(page.layers[2].children().unwrap()[0].id.0 + 1);
+    let art_pages = vectorcraft_pdf::ArtPages::new(vec![first; 3], end);
+    let layers = crate::AiLayers::decode(&private(&units_over_two_boards())).with_art_pages(art_pages);
+    let (doc, notes, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read, "{notes:?}");
+    assert_eq!(doc.layers[2].children().unwrap()[0].visual_bounds(), Some(big + craft_geom::Vec2::new(-120.0, 150.0)), "{notes:?}");
 }
 
 #[test]
@@ -18564,4 +18642,289 @@ fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
 fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
     let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
     assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// Adds point type of `runs` (text, size, Horizontal Scale, leading) in the font of the tests' text
+/// documents to the first layer of `page`, as a PDF part is read: the size is the drawn height.
+pub(super) fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
+    let (font_family, font_style, _) = super::text::document_font("Helvetica", None, None);
+    let mut runs = runs.iter().map(|(text, size, h_scale, leading)| vectorcraft_doc::TextRun {
+        text: (*text).into(),
+        style: vectorcraft_doc::CharStyle {
+            font_family: font_family.clone(),
+            font_style: font_style.clone(),
+            size: *size,
+            h_scale: *h_scale,
+            leading: *leading,
+            ..Default::default()
+        },
+        inline: None,
+    });
+    let first = runs.next().unwrap();
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 50.0), &first.text, first.style);
+    text.runs.extend(runs);
+    let node = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = page.layers[0].id;
+    page.insert(Some(layer), 0, node).unwrap();
+}
+
+/// The text, size, scales and leading of each run of type in `doc`.
+pub(super) fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.size, r.style.h_scale, r.style.v_scale, r.style.leading)));
+        }
+    });
+    out
+}
+
+/// The text document of point type `stories`: the text and the character attributes of each.
+pub(super) fn type_document(stories: &[(&str, &str)]) -> String {
+    let stories: Vec<String> = stories.iter().map(|(text, style)| story(text, &[0], "/0 0", style)).collect();
+    document_of(&[point_frame(20.0, 50.0)], &stories)
+}
+
+/// Type at 40 pt and 125% Vertical Scale draws as 50 pt type at 80% Horizontal Scale does. The PDF part
+/// takes the size of the text document when the editing data has no layers, and when its layers can't
+/// be used.
+#[test]
+fn type_of_the_pdf_part_takes_the_size_of_the_text_document() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let unused = unused_layer_art() + &layer("Type", true, &text_object(0));
+    for layers in [String::new(), unused] {
+        let mut page = pdf_split_square();
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        let (d, notes, read) = crate::layered_ai(&private(&native_with_text(&layers, &doc)), page, vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD)), !layers.is_empty(), "{notes:?}");
+        assert_eq!(set_in(&d), [("Tall".to_string(), 40.0, 100.0, 125.0, None)], "{notes:?}");
+    }
+}
+
+#[test]
+fn type_of_the_pdf_part_can_take_a_later_pages_unit() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = two_pages(None);
+    draw_type(&mut page, &[("Tall", 100.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("point type") };
+    t.xf = craft_geom::Affine::translate((120.0, 0.0)) * t.xf;
+    let layers = crate::AiLayers::decoded(Ok(native_with_text("", &doc).into_bytes())).with_page_units(vec![1.0, 2.0]);
+    let (d, _, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, Default::default()).unwrap();
+    assert!(!read);
+    assert_eq!(set_in(&d), [("Tall".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
+/// `page` with the sizes that the text document `doc` gives its type, its units `unit` points large.
+fn resized(mut page: Document, doc: &str, unit: f64) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", doc).as_bytes(), &[1.0, unit]);
+    set_in(&page)
+}
+
+/// Lines keep the distance the page draws them at: an Auto leading of the drawn size becomes that many
+/// points, and a leading that is the Auto leading of the size the type has becomes Auto.
+#[test]
+fn lines_stay_where_they_are_when_their_type_takes_another_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    for (drawn, leading) in [(None, Some(60.0)), (Some(48.0), None), (Some(55.0), Some(55.0))] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, drawn)]);
+        assert_eq!(resized(page, &doc, 1.0), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, leading)], "{drawn:?}");
+    }
+}
+
+#[test]
+fn one_frame_area_type_recovers_sizes_and_keeps_its_lines() {
+    let story = story("One\\rTwo\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let doc = document_of(&[area_frame(0.0, 0.0, 250.0, 250.0)], &[story]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, None)]);
+    let id = page.layers[0].children().unwrap()[0].id;
+    let NodeKind::Text(t) = &mut page.node_mut(id).unwrap().kind else { panic!("area type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 250.0, 250.0)) };
+    let baselines = |page: &Document| {
+        let texts = text_of(&page.layers[0]);
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), texts[0]).lines.iter().map(|line| (line.x0, line.baseline)).collect::<Vec<_>>()
+    };
+    let before = baselines(&page);
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", &doc).as_bytes(), &[1.0]);
+    assert_eq!(set_in(&page), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, Some(60.0))]);
+    let after = baselines(&page);
+    assert_eq!((before.len(), after.len()), (2, 2));
+    assert!(before.iter().zip(&after).all(|((ax, ay), (bx, by))| (ax - bx).abs() < 0.01 && (ay - by).abs() < 0.01), "{before:?}, {after:?}");
+}
+
+/// A line that the page keeps apart from the rest of its story takes the story's size, runs that differ
+/// in their paint or spacing take theirs one by one, and so does a page in units larger than points.
+#[test]
+fn lines_and_runs_of_a_story_take_its_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("T", 50.0, 80.0, None), (" ", 50.0, 80.0, None), ("wo", 50.0, 80.0, None)]);
+    let run = |text: &str| (text.to_string(), 40.0, 100.0, 125.0, None);
+    assert_eq!(resized(page, &doc, 1.0), [run("T"), run(" "), run("wo")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One", 100.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 2.0), [("One".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
+/// A line the file breaks inside a word is drawn with a hyphen the story doesn't hold.
+#[test]
+fn a_line_that_ends_in_a_hyphen_takes_the_size_of_its_story() {
+    let line = |count: usize, hyphens: usize| format!("<< /99 /L /6 [ << /99 /S /15 << /0 {count} /2 {hyphens} >> >> ] >>");
+    let story = story("Wording so\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let view = format!(" /2 [ << /99 /F /6 [ {} {} ] >> ] >> >>", line(4, 1), line(7, 0));
+    let story = story.strip_suffix(" >> >>").unwrap().to_string() + &view;
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[story]);
+    for text in ["Word-", "Word\u{ad}", "ing so"] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), [(text.to_string(), 40.0, 100.0, 125.0, None)]);
+    }
+}
+
+/// The page's import can join the lines of several stories in one object. Each line takes the size of its
+/// own story, and a run keeps the page's when one of its lines has none or they differ.
+#[test]
+fn joined_lines_take_the_sizes_of_their_own_stories() {
+    let (tall, wide) = ("/0 0 /1 40.0 /7 1.25", "/0 0 /1 25.0 /6 1.6 /7 2.0");
+    let doc = type_document(&[("Top\\r", tall), ("Low\\r", tall), ("Else\\r", wide)]);
+    let joined = |runs: &[(&str, f64, f64, Option<f64>)]| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, runs);
+        resized(page, &doc, 1.0)
+    };
+    let sized = |text: &str, size: f64, h_scale: f64, v_scale: f64| (text.to_string(), size, h_scale, v_scale, Some(60.0));
+    assert_eq!(joined(&[("Top\nLow", 50.0, 80.0, Some(60.0))]), [sized("Top\nLow", 40.0, 100.0, 125.0)]);
+    let two = [("Top\n", 50.0, 80.0, Some(60.0)), ("Else", 50.0, 80.0, Some(60.0))];
+    assert_eq!(joined(&two), [sized("Top\n", 40.0, 100.0, 125.0), sized("Else", 25.0, 160.0, 200.0)]);
+    for kept in ["Top\nElse", "Top\nNone", "None\nTop"] {
+        assert_eq!(joined(&[(kept, 50.0, 80.0, Some(60.0))]), [sized(kept, 50.0, 80.0, 100.0)]);
+    }
+}
+
+#[test]
+fn a_whole_story_match_yields_to_disagreeing_lines() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("Top\nLow", 50.0, 80.0, Some(60.0))]);
+    let whole = ("TopLow", wide);
+    let with_lines = type_document(&[whole, ("Top", tall), ("Low", tall)]);
+    assert_eq!(resized(page.clone(), &with_lines, 1.0), set_in(&page));
+
+    let with_conflicting_line = type_document(&[whole, ("Top", tall), ("Top", wide)]);
+    assert_eq!(resized(page.clone(), &with_conflicting_line, 1.0), set_in(&page));
+
+    let with_one_line = type_document(&[whole, ("Top", wide), ("Low", "/0 0 /1 60.0")]);
+    assert_eq!(resized(page, &with_one_line, 1.0), [("Top\nLow".to_string(), 25.0, 160.0, 200.0, Some(60.0))]);
+}
+
+#[test]
+fn equal_settings_with_different_run_breaks_count_once() {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let count = letters.len();
+    let stories: Vec<_> = (1..count).map(|at| story_with_runs(letters, &[0], "/0 0", &[(at, tall), (count - at, tall)])).collect();
+    let doc = document_of(&[point_frame(20.0, 50.0)], &stories);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[(letters, 50.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 1.0), [(letters.to_string(), 40.0, 100.0, 125.0, None)]);
+}
+
+#[test]
+fn vertical_and_stretched_stories_keep_page_sizes() {
+    let story = story("Tall", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let point = point_frame(20.0, 50.0);
+    let vertical = point.replacen("/2 << /2 [", "/2 << /1 2 /2 [", 1);
+    let (sx, sy) = (1.00002, 0.99998);
+    let stretched = point.replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {sx} 0 0 {sy} "), 1);
+    for (frame, width, height) in [(vertical, 40.0, 50.0), (stretched, 40.0 * sx, 50.0 * sy)] {
+        let doc = document_of(&[frame], std::slice::from_ref(&story));
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", height, width / height * 100.0, None)]);
+        assert_eq!(resized(page.clone(), &doc, 1.0), set_in(&page));
+    }
+}
+
+/// Type keeps the size the page gives it when two stories of its letters are drawn as it is at different
+/// sizes, when its story is drawn in another size or font, and when its letters are another story's.
+#[test]
+fn type_that_no_one_story_sets_keeps_the_size_of_the_page() {
+    let (tall, plain) = ("/0 0 /1 40.0 /6 1.25 /7 1.25", "/0 0 /1 50.0");
+    let drawn = |text: &str, size: f64, font: Option<&str>| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, size, 100.0, None)]);
+        let id = page.layers[0].children().unwrap()[0].id;
+        let Some(NodeKind::Text(t)) = page.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        if let Some(font) = font {
+            t.runs[0].style.font_family = font.into();
+        }
+        page
+    };
+    let kept = |text: &str, size: f64| [(text.to_string(), size, 100.0, 100.0, None)];
+    let one = type_document(&[("Tall\\r", tall)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &one, 1.0), [("Tall".to_string(), 40.0, 125.0, 125.0, None)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &type_document(&[("Tall\\r", tall), ("Tall\\r", plain)]), 1.0), kept("Tall", 50.0));
+    // A story in two frames can be what the page draws, but isn't compared.
+    let threaded = [story("Tall\\r", &[0], "/0 0", tall), story("Tall\\r", &[1, 2], "/0 0", plain)];
+    let frames = [point_frame(20.0, 50.0), area_frame(5.0, 5.0, 45.0, 45.0), area_frame(55.0, 5.0, 95.0, 45.0)];
+    assert_eq!(resized(drawn("Tall", 50.0, None), &document_of(&frames, &threaded), 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Tall", 45.0, None), &one, 1.0), kept("Tall", 45.0));
+    assert_eq!(resized(drawn("Tall", 50.0, Some("Another Family")), &one, 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Taller", 50.0, None), &one, 1.0), kept("Taller", 50.0));
+}
+
+#[test]
+fn mixed_sizes_in_one_pdf_run_make_a_matching_story_ambiguous() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let one = story("Tall", &[0], "/0 0", tall);
+    let kept = [("Tall".to_string(), 50.0, 80.0, 100.0, None)];
+    let recovered = [("Tall".to_string(), 40.0, 100.0, 125.0, None)];
+    for (last, expected) in [(wide, kept), ("/0 0 /1 45.0", recovered)] {
+        let mixed = story_with_runs("Tall", &[0], "/0 0", &[(1, tall), (1, wide), (2, last)]);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[one.clone(), mixed]);
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), expected);
+    }
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_split_same_line_runs() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let plain = "/0 0 /1 50.0 /6 0.8";
+    let drawn = |text| (text, 50.0, 80.0, None);
+    for right in [wide, plain] {
+        let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, right)]);
+        let other = story("Else", &[0], "/0 0", tall);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[pair, other]);
+        for between in [None, Some(""), Some(" ")] {
+            let mut page = pdf_part(60.0, 60.0);
+            let runs: Vec<_> = ["A"].into_iter().chain(between).chain(["V\n", "Else"]).map(drawn).collect();
+            draw_type(&mut page, &runs);
+            let kept = set_in(&page);
+            assert_eq!(resized(page, &doc, 1.0), kept, "right: {right}, between: {between:?}");
+        }
+    }
+
+    let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, wide)]);
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[pair]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[drawn("Other\nA"), drawn("V")]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_merge_same_line_runs() {
+    let doc = type_document(&[("AV", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    // Both runs match the story within PDF rounding, but have a size boundary on the page.
+    draw_type(&mut page, &[("A", 50.0, 80.0, None), ("V", 50.001, 80.0, None)]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
 }
