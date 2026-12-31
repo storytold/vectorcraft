@@ -631,7 +631,6 @@ file-filter	Data sources	Источники данных
 	Distorted	С искажением
 	Dither Amount:	Степень дизеринга:
 	Do you want to reset profiles?	Сбросить профили?
-	Dock	Область панелей
 	Document Bar	Панель документа
 	Document Bar hidden. You can show it again from the Window menu.	Панель документа скрыта. Её можно снова показать из меню «Окно».
 	Document Setup can only change the document where it was opened.	«Параметры документа» могут изменять только тот документ, в котором это окно было открыто.
@@ -640,6 +639,7 @@ file-filter	Data sources	Источники данных
 @msg	DocumentPreset.{key} must be {kind}	DocumentPreset.{key} должен быть {kind}
 @msg	DocumentPreset.{k} is not available yet	DocumentPreset.{k} пока недоступно
 @msg	DocumentPreviewMode.PixelPreview is not available yet	DocumentPreviewMode.PixelPreview пока недоступно
+	Documents	Документы
 	Documents (VectorCraft, PDF, .ai, EPS): on, one locked object updated when the file changes; off, an editable copy of the art.	Документы (VectorCraft, PDF, .ai, EPS): если включено, один заблокированный объект, обновляемый при изменении файла; если выключено, редактируемая копия графики.
 	Don't Fill Open Paths	Не заливать незамкнутые контуры
 	Done Editing Artwork	Закончить правку рисунка
