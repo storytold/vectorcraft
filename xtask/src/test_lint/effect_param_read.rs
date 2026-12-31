@@ -18,8 +18,8 @@
 //!
 //! A local of any name that a `let` gives the result of one of [`MERGES`] holds those of an effect in every crate,
 //! as in `let merged = merged_params(id, params);`. A local with the result of [`DRAWN`] holds the values that the
-//! effect draws with, and a direct read of it is not reported until an assignment gives it another value. Each use
-//! of a name is one of the binding in scope there.
+//! effect draws with, and a direct read of it is not reported. A `let mut` with that result can take other values
+//! later, so it counts as one with the result of [`MERGES`]. Each use of a name is one of the binding in scope there.
 //!
 //! The rule does not follow another local of another name that holds the params, and it does not look into a list
 //! or an object that a parameter holds.
@@ -103,16 +103,16 @@ struct Read {
 fn reads(file: &File, module_cfgs: &[String]) -> Vec<Read> {
     let in_effect_crate = EFFECT_CRATES.iter().any(|dir| file.path.starts_with(dir));
     let names: &[&str] = if in_effect_crate { &["params", "p"] } else { &["params"] };
-    if !names.iter().chain(MERGES).any(|name| contains(&file.m, name.as_bytes())) {
+    if !names.iter().chain(MERGES).chain(DRAWN).any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let (merged, drawn) = (locals_of(m, MERGES), locals_of(m, DRAWN));
+    // A `let mut` can take stored values after the drawn ones, so its reads count as those of merged values.
+    let (changing, drawn): (Vec<_>, Vec<_>) = locals_of(m, DRAWN).into_iter().partition(|local| local.mutable);
+    let merged: Vec<Local> = locals_of(m, MERGES).into_iter().chain(changing).collect();
     let is_field = |at: usize| m[..at].trim_ascii_end().ends_with(b".");
-    let is_drawn = |at: usize, name: &str| {
-        !is_field(at) && drawn.iter().any(|local| local.name == name && local.is_bound_at(m, at) && !local.is_replaced_before(m, at, DRAWN))
-    };
+    let is_drawn = |at: usize, name: &str| !is_field(at) && drawn.iter().any(|local| local.name == name && local.is_bound_at(m, at));
     let mut uses: Vec<(usize, usize)> = names
         .iter()
         .flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().map(move |at| (at, *name)))
@@ -144,30 +144,14 @@ struct Local {
     at: usize,
     /// The part of its block after the `let`.
     scope: Span,
+    /// Whether it is a `let mut`.
+    mutable: bool,
 }
 
 impl Local {
     /// Whether its name at `at` is this local, and not a later binding of the name.
     fn is_bound_at(&self, m: &[u8], at: usize) -> bool {
         self.scope.0 < at && at < self.scope.1 && shadow_binding(m, &self.name, at) == Some(self.at)
-    }
-
-    /// Whether an assignment before `at` puts another value in this local than the result of one of `functions`.
-    fn is_replaced_before(&self, m: &[u8], at: usize, functions: &[&str]) -> bool {
-        let last_word = |text: &[u8]| {
-            let text = text.trim_ascii_end();
-            String::from_utf8_lossy(&text[text.iter().rposition(|&c| !is_ident(c)).map_or(0, |at| at + 1)..]).into_owned()
-        };
-        words(m, self.name.as_bytes(), self.scope.0, at).into_iter().any(|word| {
-            let equals = skip_ws(m, word + self.name.len());
-            let is_assigned = m.get(equals) == Some(&b'=') && !matches!(m.get(equals + 1), Some(b'=' | b'>'));
-            if !is_assigned || m[..word].trim_ascii_end().ends_with(b".") || matches!(last_word(&m[..word]).as_str(), "let" | "mut") {
-                return false;
-            }
-            let value = &m[equals + 1..];
-            let call = value.iter().position(|&c| matches!(c, b'(' | b';')).map_or(value, |end| &value[..end]);
-            !functions.contains(&last_word(call).as_str()) && self.is_bound_at(m, word)
-        })
     }
 }
 
@@ -188,7 +172,8 @@ fn locals_of(m: &[u8], functions: &[&str]) -> Vec<Local> {
         .filter_map(|at| {
             let (name, value) = plain_let(m, at)?;
             calls(value)?;
-            Some(Local { name, at, scope: (value.1, block_close(m, at)) })
+            let mutable = word_at(m, skip_ws(m, at + "let".len())) == "mut";
+            Some(Local { name, at, scope: (value.1, block_close(m, at)), mutable })
         })
         .collect()
 }
@@ -384,21 +369,20 @@ mod tests {
         }
     }
 
-    /// An assignment of another value ends the exemption of a local with the drawn values. One to a field, to
-    /// another binding or of drawn values does not, and neither does a comparison.
+    /// A mutable local with the drawn values can take stored ones, so a direct read of it is reported under any
+    /// name, also without an assignment. The same local without `mut` is not.
     #[test]
-    fn a_read_after_an_assignment_of_stored_values_is_reported() {
-        for (between, hits) in [
-            ("params = merged_params(id, given);", 1),
-            ("params = given.clone();", 1),
-            ("params = vectorcraft_effects::drawn_params(id, given);", 0),
-            ("other.params = merged_params(id, given);", 0),
-            ("let same = params == other;", 0),
-            ("params[\"radius\"] = json!(3.0);", 0),
-            ("{\n        let mut params = given;\n        params = merged_params(id, given);\n    }", 0),
-        ] {
-            let body = format!("let mut params = drawn_params(id, given);\n    {between}\n    let radius = params[\"radius\"].as_f64();");
-            assert_eq!(count_in("crates/effects", &body), hits, "{between}");
+    fn a_mutable_local_with_drawn_values_is_reported() {
+        for name in ["params", "values"] {
+            let read = format!("{name}[\"radius\"].as_f64();");
+            for (body, hits) in [
+                (format!("let mut {name} = drawn_params(id, given);\n    {name} = merged_params(id, given);\n    {read}"), 1),
+                (format!("let mut {name} = vectorcraft_effects::drawn_params(id, given);\n    {read}"), 1),
+                (format!("let mut {name} = drawn_params(id, given);\n    let {name} = drawn_params(id, &{name});\n    {read}"), 0),
+                (format!("let {name} = drawn_params(id, given);\n    {read}"), 0),
+            ] {
+                assert_eq!(["crates/ui-egui", "crates/effects"].map(|dir| count_in(dir, &body)), [hits; 2], "{body}");
+            }
         }
     }
 
