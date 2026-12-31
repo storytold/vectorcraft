@@ -3,6 +3,7 @@
 //! document as placing the files without Link brings them in ([`super::adopt`]), before the object
 //! is evaluated.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
     }
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
+    let mut lacking_names = OnceCell::new();
     let mut nested = 0;
     let mut remaining = vectorcraft_doc::live::max_generated();
     // Files are read in the order of how deep they are, so a file that is placed at several depths
@@ -67,7 +69,7 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
             let mut art = [(*file.art).clone()];
             let source = previews_by_content(&file.doc, &mut art[0]);
             let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
-            adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, cmd)?;
+            adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, &mut lacking_names, cmd)?;
             for q in placed_documents(&doc, &art) {
                 entry.inner.push(q.key.clone());
                 waiting.push_back((q, depth + 1));

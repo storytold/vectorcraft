@@ -5225,7 +5225,17 @@ impl Document {
     /// [`Self::placed_prefix`] of the art that `read` gives the placed documents of `key`, which this
     /// document need not have mounted: what the names would then start with.
     pub fn placed_prefix_of(&self, key: &str, read: &ReadDocument) -> String {
-        self.known_prefix(key).unwrap_or_else(|| self.free_prefix(key, &read.doc, &self.placed_names()))
+        self.known_prefix(key)
+            .unwrap_or_else(|| if self.has_names_under(key) { self.free_prefix(key, &read.doc, &self.placed_names()) } else { prefix(key) })
+    }
+
+    /// Does the name of a symbol, pattern or image start as those of a file placed under `key` do? When
+    /// none does, [`Self::free_prefix`] is [`prefix`].
+    fn has_names_under(&self, key: &str) -> bool {
+        let start = format!("{RESOURCE_PREFIX}{key}");
+        let mut names = self.symbols.iter().map(|s| &s.name).chain(self.patterns.iter().map(|p| &p.name));
+        let from = (Bound::Included(start.as_str()), Bound::Unbounded);
+        self.images.range::<str, _>(from).next().is_some_and(|(k, _)| k.starts_with(&start)) || names.any(|name| name.starts_with(&start))
     }
 
     /// [`Self::placed_prefix`] of placed documents of `key` that this document or the output document
@@ -5241,15 +5251,11 @@ impl Document {
         if let Some(prefix) = self.known_prefix(key) {
             return prefix;
         }
-        let start = format!("{RESOURCE_PREFIX}{key}");
-        let names = self.placed_names();
-        let from = (Bound::Included(start.as_str()), Bound::Unbounded);
-        let named = names.range::<str, _>(from).next().is_some_and(|name| name.starts_with(&start));
         // Without such names, the read is not needed.
-        if !named && !self.images.range::<str, _>(from).next().is_some_and(|(k, _)| k.starts_with(&start)) {
+        if !self.has_names_under(key) {
             return prefix(key);
         }
-        self.shown_read(key, placement).0.map_or_else(|| prefix(key), |read| self.free_prefix(key, &read.doc, &names))
+        self.shown_read(key, placement).0.map_or_else(|| prefix(key), |read| self.free_prefix(key, &read.doc, &self.placed_names()))
     }
 
     /// The names of the symbols and patterns that start with [`RESOURCE_PREFIX`].

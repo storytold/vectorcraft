@@ -1987,7 +1987,7 @@ pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
 }
 
 /// Make the random variation of `doc`'s brush `name` start from `seed` ([`seed_name`]).
-fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
+pub fn set_seed_name(doc: &mut Document, name: &str, seed: &str) {
     if seed_name(doc, name) == seed {
         return;
     }
