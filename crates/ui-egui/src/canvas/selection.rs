@@ -313,7 +313,9 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
             layer_opts = RenderOptions { outline, ..opts.clone() };
             &layer_opts
         };
-        for child in hides.children(node) {
+        // The object's own view can keep a trace's hidden source among the children while Outline draws the result.
+        let hidden_source = !matches!(node.kind, NodeKind::Compound { .. }) && !opts.trace_view(node).shows_source();
+        for child in hides.children(node).filter(|child| child.visible || !hidden_source) {
             walk(child, color, symbols, hides, opts, clips, out);
         }
         clips.truncate(clip_count);
