@@ -117,9 +117,6 @@ pub(crate) struct Model {
     /// whenever the document closes or reverts, or the 3D effect at the slot is removed or
     /// moved ([`prune_remembered`]).
     remembered: HashMap<RememberedSlot, RememberedEntry>,
-    /// How much of the session's journal [`forget_replaced`] has read, and the journal's
-    /// [`vectorcraft_engine::Journal::rewrites`] then.
-    journal_read: (usize, u64),
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -354,22 +351,22 @@ fn edits_object(doc: &vectorcraft_doc::Document, command: &str, p: &Value, id: u
     edited(NodeId(id)) || (command == "appearance.copyFrom" && inside())
 }
 
-/// Whether a journaled command, or a step of a journaled batch, can make another document the active one.
+/// Whether a journaled command, or a step of a journaled batch, can make another document the active one,
+/// as a run of an action on a folder does with the files it leaves open.
 fn switches_document((command, p): &(String, Value)) -> bool {
+    let switches = |command: &str| changes_document(command) || command == "action.batch";
     let mut steps = p["commands"].as_array().into_iter().flatten().filter_map(|step| step["command"].as_str());
-    changes_document(command) || steps.any(changes_document)
+    switches(command) || steps.any(switches)
 }
 
 /// Drops the remembered settings of 3D effects that a command journaled since the last call can have
 /// replaced: the slot can hold a 3D effect again, as after a batch that removes one and applies another.
 fn forget_replaced(app: &mut VectorcraftApp) {
-    let journal = &app.session.journal;
-    let (read, rewrites) = std::mem::replace(&mut app.three_d.journal_read, (journal.len(), journal.rewrites()));
+    let unread = app.session.journal.mark_read();
     if app.three_d.remembered.is_empty() {
         return;
     }
-    // Entries that were taken out renumber the ones after them, so entries below `read` can be unread.
-    let entries = journal.since(read.min(journal.changed_since(rewrites)));
+    let entries = app.session.journal.since(unread);
     let selected: Vec<NodeId> = subjects(app).map(|n| n.id).collect();
     // The commands of a script are read together: an earlier one can have acted on another selection.
     let selected = (entries.len() == 1).then_some(selected.as_slice());

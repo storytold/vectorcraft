@@ -535,6 +535,28 @@ fn a_3d_effect_replaced_in_one_document_keeps_the_settings_of_another() {
     assert_eq!([other_document, before_a_switch], [json!(70.0), json!(50.0)]);
 }
 
+/// Canceling an undo group in one document does not count the commands that ran in another one before its
+/// settings were remembered.
+#[test]
+fn a_canceled_undo_group_keeps_the_3d_settings_of_another_document() {
+    let mut app = app();
+    let square = json!({"x": 100, "y": 100, "width": 100, "height": 100});
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    app.run("shape.rectangle", square).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undoGroup.begin", json!({"label": "Move"})).unwrap();
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    let depth = depth_after_in(app, |app| {
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    });
+    assert_eq!(depth, json!(70.0));
+}
+
 /// The selected object, and a new square with a 3D Rotate effect.
 fn beside_a_rotated_square(app: &mut VectorcraftApp) -> (u64, u64) {
     let selected = app.session.active().unwrap().selection.objects[0].0;

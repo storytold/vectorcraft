@@ -64,10 +64,8 @@ pub struct Journal {
     trim_deferred: bool,
     /// How many times kept entries were changed, dropped or renumbered ([`Journal::rewrites`]).
     rewrites: u64,
-    /// The value of `rewrites` after a change and the number of the first entry it touched, for
-    /// [`Journal::changed_since`]. Both grow from item to item: a later change that begins at or before
-    /// an earlier one takes its place.
-    changes: Vec<(u64, usize)>,
+    /// The number of the first entry that [`Journal::mark_read`] has not counted as read.
+    unread: usize,
 }
 
 /// Journals with the same entries (by number) are equal, whatever their history.
@@ -109,14 +107,14 @@ impl Journal {
         self.entries.get(i.checked_sub(self.dropped)?)
     }
     pub fn get_mut(&mut self, i: usize) -> Option<&mut JournalEntry> {
-        self.note_change(i);
+        self.rewrites += 1;
         self.entries.get_mut(i.checked_sub(self.dropped)?)
     }
     pub fn last(&self) -> Option<&JournalEntry> {
         self.entries.last()
     }
     pub fn last_mut(&mut self) -> Option<&mut JournalEntry> {
-        self.note_change(self.len().saturating_sub(1));
+        self.rewrites += 1;
         self.entries.last_mut()
     }
     /// A number that grows whenever a kept entry may have changed, gone or been renumbered
@@ -127,19 +125,11 @@ impl Journal {
     pub fn rewrites(&self) -> u64 {
         self.rewrites
     }
-    /// The number of the first entry that may have changed, gone or been renumbered since
-    /// [`Journal::rewrites`] was `rewrites`, or [`Journal::len`] when there is none. The entries before
-    /// it are the ones counted then. `rewrites` is a count noted between commands: the changes that a
-    /// failed batch made and took back are left out.
-    pub fn changed_since(&self, rewrites: u64) -> usize {
-        let later = self.changes.partition_point(|&(at, _)| at <= rewrites);
-        self.changes.get(later).map_or(self.len(), |&(_, first)| first.min(self.len()))
-    }
-    /// Counts a change to the entries from number `first` on.
-    fn note_change(&mut self, first: usize) {
-        self.rewrites += 1;
-        self.changes.truncate(self.changes.partition_point(|&(_, earlier)| earlier < first));
-        self.changes.push((self.rewrites, first));
+    /// Counts every entry as read → the number of the first one that was not, for [`Journal::since`].
+    /// The place moves with the entries that [`Journal::remove`] numbers down.
+    pub fn mark_read(&mut self) -> usize {
+        let end = self.len();
+        std::mem::replace(&mut self.unread, end)
     }
     pub fn push(&mut self, e: JournalEntry) {
         let size = entry_bytes(&e);
@@ -197,11 +187,12 @@ impl Journal {
         let live = self.live.pop().flatten();
         self.art.pop();
         self.bytes -= self.sizes.pop().unwrap_or_default();
+        self.unread = self.unread.min(self.len());
         Some((entry, live))
     }
     /// Drop the entries from number `len` on.
     pub fn truncate(&mut self, len: usize) {
-        self.note_change(len);
+        self.rewrites += 1;
         let keep = len.saturating_sub(self.dropped);
         self.entries.truncate(keep);
         self.live.truncate(keep);
@@ -209,18 +200,17 @@ impl Journal {
         self.sizes.truncate(keep);
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
+        self.unread = self.unread.min(len);
     }
-    /// Go back to `before`, including its hold and whether trimming was deferred. The entries are the ones
-    /// a reader counted before the changes that this takes back.
+    /// Go back to `before`, including its hold and whether trimming was deferred.
     pub(crate) fn put_back(&mut self, before: Journal) {
-        let rewrites = self.rewrites;
+        let rewrites = self.rewrites + 1;
         *self = Journal { rewrites, ..before };
-        self.note_change(self.len());
     }
     /// Drop the entries numbered `numbers` (sorted, a number may repeat; the entries of canceled undo
     /// groups). The entries after them are numbered down to close the gaps.
     pub fn remove(&mut self, numbers: &[usize]) {
-        self.note_change(numbers.first().copied().unwrap_or(self.len()));
+        self.rewrites += 1;
         let dropped = self.dropped;
         let gone = |i: usize| numbers.binary_search(&(dropped + i)).is_ok();
         let mut i = 0;
@@ -250,11 +240,12 @@ impl Journal {
             numbers.iter().take_while(|&&m| m < n).filter(|&&m| last.replace(m) != Some(m)).count()
         };
         self.held = self.held.map(|h| h.saturating_sub(below(h)));
+        self.unread = self.unread.saturating_sub(below(self.unread));
         self.dropped = dropped.saturating_sub(below(dropped));
     }
     /// Put `e` in place of entry number `i`, if kept.
     pub fn replace(&mut self, i: usize, e: JournalEntry) {
-        self.note_change(i);
+        self.rewrites += 1;
         let Some(k) = i.checked_sub(self.dropped) else { return };
         if let (Some(old), Some(size)) = (self.entries.get_mut(k), self.sizes.get_mut(k)) {
             *size = entry_bytes(&e);
@@ -330,9 +321,6 @@ impl Journal {
             self.sizes.drain(..n);
             self.bytes = bytes;
             self.dropped += n;
-            // Changes that begin before the first kept entry all begin there now: the last one stands for them.
-            let gone = self.changes.partition_point(|&(_, first)| first <= self.dropped);
-            self.changes.drain(..gone.saturating_sub(1));
         }
     }
 

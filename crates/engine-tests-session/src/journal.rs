@@ -73,40 +73,25 @@ mod tests {
         }
     }
 
-    /// A reader that noted the count of changes finds the first entry it has to read again.
+    /// The first unread entry keeps its place when entries before and after it are taken out.
     #[test]
-    fn a_reader_finds_the_first_entry_changed_since_it_read() {
-        let entry = |i: usize| ("object.move".to_string(), json!({"dx": i}));
+    fn a_reader_goes_on_at_the_first_entry_it_has_not_read() {
         let mut j = Journal::default();
-        j.hold(Some(0));
-        for i in 0..100 {
-            j.push(entry(i));
-        }
-        assert_eq!(j.changed_since(0), 100);
-        j.replace(40, entry(0));
-        let after_first = j.rewrites();
-        j.remove(&[60, 70]);
-        let after_second = j.rewrites();
-        for i in 0..5 {
-            j.push(entry(i));
-        }
-        assert_eq!([0, after_first, after_second].map(|read| j.changed_since(read)), [40, 60, 103]);
-        // A change before the others takes their place, and one behind the end counts no further than the end.
+        let push = |j: &mut Journal, count: usize| {
+            for i in 0..count {
+                j.push(("object.move".into(), json!({"dx": i})));
+            }
+        };
+        push(&mut j, 100);
+        assert_eq!([j.mark_read(), j.mark_read()], [0, 100]);
+        push(&mut j, 5);
+        // Three entries that were read, one of them given twice, and one that was not.
+        j.remove(&[10, 60, 60, 70, 101]);
+        let unread = j.mark_read();
+        assert_eq!((unread, j.since(unread).len()), (97, 4));
+        assert_eq!(j.since(unread)[1].1["dx"], json!(2));
         j.truncate(20);
-        assert_eq!([0, after_first, after_second].map(|read| j.changed_since(read)), [20; 3]);
-        assert_eq!(j.changed_since(j.rewrites()), 20);
-    }
-
-    #[test]
-    fn changes_to_entries_let_go_start_at_the_oldest_kept_one() {
-        let mut j = Journal::default();
-        for i in 0..200 {
-            j.push(big(i));
-            let _ = j.last_mut();
-        }
-        let first = j.first_kept();
-        assert!(first > 0, "big entries were let go");
-        assert!(j.changed_since(0) <= first);
-        assert_eq!(j.since(j.changed_since(0)).len(), j.iter().count());
+        push(&mut j, 2);
+        assert_eq!((j.mark_read(), j.len()), (20, 22));
     }
 }
