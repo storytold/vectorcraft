@@ -315,7 +315,7 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     // The art of a placed file is distorted before the layers, so a file above the Repeater takes the limit too.
     let dir = crate::tests_links::Folder::new("placed-effect-limit");
     let src = dir.file("repeater.vectorcraft");
-    alone.execute("file.saveCopy",&json!({"path": src})).unwrap();
+    alone.execute("file.saveCopy", &json!({"path": src})).unwrap();
     for clipped in [false, true] {
         let mut below = document(&[10]);
         let file = below.execute("file.place", &json!({"path": src, "at": [400, 10]})).unwrap()["ids"][0].clone();
@@ -330,7 +330,7 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
     let plain = dir.file("plain.vectorcraft");
     let mut source = document(&[]);
     source.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    source.execute("file.saveCopy",&json!({"path": plain})).unwrap();
+    source.execute("file.saveCopy", &json!({"path": plain})).unwrap();
     let mut grouped = document(&[10, 700]);
     let beside = grouped.doc().unwrap().doc.layers[0].children().unwrap()[1].id.0;
     let file = grouped.execute("file.place", &json!({"path": plain, "at": [400, 10]})).unwrap()["ids"][0].clone();
