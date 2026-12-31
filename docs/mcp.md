@@ -3986,7 +3986,8 @@ snapped to pixels) and, for PNG, `interlaced`. `width` or `height` sets the size
 pixels per point, and the file stores the resolution that results, as with `ppi`. `width` wins over `height`, and
 either one wins over `ppi` and `scale`. A value that is not a positive number is refused. When that range keeps a
 file from the requested size, the reply's `warnings` name the requested and the written size; they do the same for a
-`ppi` or `scale` of more than 64 pixels per point, which is written at 64. CLI `run --export` and
+`ppi` or `scale` of more than 64 pixels per point, which is written at 64, and of less than 0.01, which is written at
+0.01. CLI `run --export` and
 `convert` pass `--width N`, `--height N` and `--background V` on as these options for raster outputs. Export for Screens rows keep
 their own size (`scale: "512w"`).
 
@@ -24993,14 +24994,17 @@ format its options. On every platform, `/`, `\`, `:`, `<`, `>`, `"`, `|`, `?`, `
 prefix, a suffix, a name pattern or an item's name become `-` in file and folder names, a folder name ends without
 periods or spaces, and a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `COM¹` to `COM³`, `LPT1` to `LPT9`, `LPT¹` to `LPT³`) that
 is the whole name or comes before its first period gets a `-` after it (`CON-.png`). When a row's file would take a
-name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix),
-the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`; two identical
-rows write one file, and row folders that differ only in case (`Print`, `print`) are one folder, spelled as the first
-row spells it. The document remembers the last params: `document.exportSettings`. As in `document.export`,
-the reply's `warnings` lists the notes of every file exported (an image that couldn't be decoded, type written in the
-fallback font…), each note once, what any of the files loses before the notes on the options; the export still
-writes or returns every file. The note on type written in the fallback font counts only the type a file writes
-(#13143): hidden type and the type on hidden layers are left out unless the file writes them. A PDF with
+name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix, or
+with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
+the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows write
+one file when they have the same format, suffix, options, and size and use the same file name and folder. A scale from
+0.01 to 64 pixels per point and its equivalent resolution count as the same size (`2x` and `144ppi`). A file counter
+in the name pattern (`####` with `counterPer: "file"`) gives each row its own file. Row folders that differ only in case
+(`Print`, `print`) are one folder, spelled as the first row spells it. The document remembers the last params in `document.exportSettings`.
+As in `document.export`, the reply's `warnings` lists the notes of every file exported (an image that couldn't be
+decoded, type written in the fallback font…), each note once, what any of the files loses before the notes on the
+options; the export still writes or returns every file. The note on type written in the fallback font counts only the
+type a file writes (#13143): hidden type and the type on hidden layers are left out unless the file writes them. A PDF with
 `createLayers` writes hidden layers only at PDF 1.5 or later and when the document's page knockout is off. A PDF
 leaves out layers that don't print unless `includeNonPrinting` or `createLayers` keeps them. An SVG with `hiddenLayers`
 counts every hidden object. A PSD with `layers` and `hiddenLayers` counts the hidden layers it writes, and with

@@ -2685,9 +2685,14 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
-    // The pixel size, from the PNG header.
+    let (width, height) = png_dimensions(&bytes);
+    write_or_return(path, &bytes, json!({ "width": width, "height": height, "warnings": warnings }))
+}
+
+/// The pixel dimensions from the header of an encoded PNG.
+pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
     let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
-    write_or_return(path, &bytes, json!({ "width": side(16), "height": side(20), "warnings": warnings }))
+    (side(16), side(20))
 }
 
 #[cfg(test)]
