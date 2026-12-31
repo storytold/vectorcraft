@@ -101,8 +101,10 @@ fonts only when the text of the interface needs them; the largest is Noto Sans C
 
 - Serve `.ttf` as `font/ttf` (the app checks each file's SHA-256, so it skips a rewritten file and
   logs `web font …` in the console).
-- The folder names are the files' SHA-256 prefixes, so `fonts/*` can be cached forever
-  (`Cache-Control: public, max-age=31536000, immutable`); `_headers` and `.htaccess` do this.
+- The folder names are the files' SHA-256 prefixes, so the font files can be cached forever
+  (`Cache-Control: public, max-age=31536000, immutable`). If you add a `fonts/manifest.txt` with fonts
+  of your own, serve it with `Cache-Control: no-cache`, and give a font file a new name when it
+  changes. `_headers` and `.htaccess` set both headers.
 - Without the folder the app still runs, but Arabic, Thai, Georgian and Korean text shows as boxes.
 
 ## Embedding in a page (iframe)

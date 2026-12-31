@@ -11,7 +11,7 @@ AddType text/javascript .js
   <FilesMatch "^vectorcraft-web-.*\.(wasm|js)$|\.ttf$">
     Header set Cache-Control "public, max-age=31536000, immutable"
   </FilesMatch>
-  <FilesMatch "^(index\.html|vectorcraft-plugin-worker.*)$">
+  <FilesMatch "^(index\.html|manifest\.txt|vectorcraft-plugin-worker.*)$">
     Header set Cache-Control "no-cache"
   </FilesMatch>
 </IfModule>

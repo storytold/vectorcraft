@@ -100,7 +100,8 @@ impl VectorcraftApp {
         let _ = (ctx, now);
     }
 
-    /// Schedules a font rescan for the next frame after a background document font registers.
+    /// A font was downloaded and registered for documents: the next frame that nothing holds the fonts in lays the open
+    /// documents out again. It does not ask for that frame; the caller does.
     pub fn note_document_fonts_changed(&self) {
         self.fonts_changed.store(true, std::sync::atomic::Ordering::Release);
     }

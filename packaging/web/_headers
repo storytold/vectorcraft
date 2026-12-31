@@ -17,3 +17,7 @@
 /fonts/*
   Content-Type: font/ttf
   Cache-Control: public, max-age=31536000, immutable
+
+# The list of a site's own fonts keeps its name. The host adds this value to the one of /fonts/*.
+/fonts/manifest.txt
+  Cache-Control: no-cache

@@ -9,13 +9,16 @@ use std::path::Path;
 pub struct Listed<'a> {
     /// `startup` (fetched before the app starts).
     pub startup: bool,
-    /// `demand` (fetched when the interface needs a character of one of the face's scripts).
-    /// Neither this nor `startup`: fetched in the background.
+    /// `demand` (fetched only for the interface, when it needs a character of one of the face's
+    /// scripts, and never for documents). Neither this nor `startup`: fetched in the background.
     pub demand: bool,
-    /// Include in the browser's interface font stack. Background+interface faces are loaded both
-    /// for document fallback and on demand if the interface needs their script.
+    /// In the web interface's font stack: every face but the `background` ones. A
+    /// `background+interface` face is fetched in the background for documents, and by the interface
+    /// when it needs the face's script.
     pub interface: bool,
+    /// The family name of the face's craft-fonts manifest row.
     pub family: &'a str,
+    /// The style name of the face's craft-fonts manifest row.
     pub style: &'a str,
 }
 
@@ -135,6 +138,13 @@ mod tests {
     #[test]
     fn empty_served_projection_does_not_open_a_table() {
         assert_eq!(rewrite_served_urls(Path::new(""), []), Ok(()));
+    }
+
+    #[test]
+    fn a_served_table_that_cannot_be_read_is_an_error() {
+        let sha = "bdb350398b4b530216cadcc79117304e9eacd4d151950d0193277e18a0c0d01c";
+        let e = rewrite_served_urls(Path::new("no-such-folder/served.rs"), [("fonts/a/A.ttf", sha)]).unwrap_err();
+        assert!(e.starts_with("no-such-folder/served.rs: "), "{e}");
     }
 
     #[test]
