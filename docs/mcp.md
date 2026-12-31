@@ -10434,9 +10434,14 @@ Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that pain
 Transform effect, or a visible Rasterize effect or
 color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
 exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
-overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
-and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+overlap areas are found before the group's own effects, so `at` and `area` take places on the objects as they are
+without them. The Intertwine tool, its highlight and its right-click menu work where the canvas draws the areas when the
+effects that reshape the group and the groups and layers around it are Transform effects without copies. With another
+geometry effect, a 3D effect or a Transform effect with copies on one of these objects, with Transform effects that
+flatten the art to a line or a point (such as `scaleH` 0), in Outline view and in a layer whose Preview is off, they
+too take places on the objects as they are without the effects. The areas of strokes scale
+with the Transform effect, also when it leaves the stroke widths as they are. A Transform effect with `random` on moves,
+scales and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
@@ -10458,7 +10463,12 @@ opacity and blend mode as the art in it. An image also needs the same changes to
 same stroke scale, Repeater color and changes to the objects in it (their fill, stroke, opacity and blend mode). The clip
 group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
-group like any other.
+group like any other. Inside such an object the clip group adds its shape once it is moved, reshaped or repainted without
+its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
+it draws like is deleted or moved to another object. This also holds when it is in a group without its member and that
+group is moved, reshaped or duplicated or gets a geometry effect. It stays without a shape when an edit changes only its
+member, both of them together, or only the stacking order, and so does the new one when it is duplicated together with
+another object, also in a group.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
