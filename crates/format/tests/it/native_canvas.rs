@@ -58,7 +58,7 @@ fn a_standard_canvas_writes_no_canvas_key_and_still_drops_far_art() {
 fn a_document_whose_artboards_all_reach_beyond_the_canvas_is_not_saved() {
     let mut d = Document::new(MAX_COORD, 100.0);
     let save_to_end = |d: &Document| save_with(d, &SaveOptions::default());
-    assert!(load_file(&save_to_end(&d).unwrap()).is_ok(), "an artboard that ends at the limit");
+    load_file(&save_to_end(&d).unwrap()).expect("an artboard that ends at the limit");
     d.artboards[0].rect.x1 = MAX_COORD + 1.0;
     assert!(matches!(save_to_end(&d), Err(FormatError::ArtboardsBeyondCanvas(limit)) if limit == MAX_COORD));
     // For a program that takes the JSON itself.
@@ -74,7 +74,7 @@ fn a_document_whose_artboards_all_reach_beyond_the_canvas_is_not_saved() {
 
     d.artboards.truncate(1);
     d.canvas = CanvasKind::Infinite;
-    assert!(load_file(&save_to_end(&d).unwrap()).is_ok(), "an infinite canvas holds it");
+    load_file(&save_to_end(&d).unwrap()).expect("an infinite canvas holds it");
 }
 
 /// Without a version asked for, a standard canvas is written as version 5 and reads back as a
