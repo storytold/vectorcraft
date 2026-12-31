@@ -535,21 +535,22 @@ impl LivePaintMove {
         self.join.is_some()
     }
 
+    /// Keep the sources group ahead of any row that would hide it from a lookup by name.
+    pub(crate) fn keep_sources_first(children: &mut [impl AsRef<Node>], src: NodeId) {
+        if let Some(at) = children.iter().position(|c| c.as_ref().id == src)
+            && children[..at].iter().any(|c| c.as_ref().name.as_deref() == Some(SOURCES_NAME))
+        {
+            children[..=at].rotate_right(1);
+        }
+    }
+
     /// After the rows were moved, now `moved` (in the order [`LivePaintMove::plan`] took them),
     /// make the faces and edges of the groups whose paths changed again, and add the rows that
     /// joined a group to it. → `moved` with the joined rows replaced by their group, once, and
     /// without the faces and edges that were made again.
     pub(crate) fn finish(self, d: &mut Document, sel: &mut Selection, moved: &[NodeId]) -> Result<Vec<NodeId>> {
-        // A moved object named like the sources group may now sit before it, where a lookup by name
-        // finds the object first. The group's own sources group goes back in front.
         if let Some((g, src)) = self.keep_sources {
-            let ch = d.children_mut(Some(g))?;
-            if let Some(at) = ch.iter().position(|c| c.id == src)
-                && ch[..at].iter().any(|c| c.name.as_deref() == Some(SOURCES_NAME))
-            {
-                let s = ch.remove(at);
-                ch.insert(0, s);
-            }
+            Self::keep_sources_first(d.children_mut(Some(g))?, src);
         }
         if self.join.is_none() && self.rebuild.is_empty() {
             return Ok(moved.to_vec());
