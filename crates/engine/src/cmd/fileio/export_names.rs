@@ -126,7 +126,8 @@ fn reply_fits(files: u64, again: u64, memory: Option<u64>) -> Result<()> {
 /// (`files`: every file when there are several; `linked`: the images it links to); with no path
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
-/// check refuses writes none of them. A write that fails after that check leaves the files
+/// check refuses writes none of them, and so does another program's version of the document's own
+/// file among them ([`super::own_file::may_replace`]). A write that fails after that check leaves the files
 /// written before it, and so does the refusal of a path that has come to lead to a file in
 /// `lossy` (as in [`super::access::write_export_file`]).
 pub(super) fn write_encoded(
@@ -152,9 +153,9 @@ pub(super) fn write_encoded(
                 let check = || super::access::may_write_file(p);
                 let checked = if linked { write_image_again(p, bytes, check) } else { check() };
                 checked?;
-                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
-                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
-                }
+                super::access::refuse_read_only(p)?;
+                // A path that leads to that file now is compared as that file until it is written.
+                super::own_file::may_replace(p)?;
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;

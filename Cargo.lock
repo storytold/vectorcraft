@@ -1203,6 +1203,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=e882050fc1f346612bacc4
 dependencies = [
  "craft-agent",
  "craft-artcraft-ui",
+ "craft-atomic",
  "craft-audio",
  "craft-automation",
  "craft-behavior",
@@ -9110,6 +9111,7 @@ dependencies = [
  "vectorcraft-testkit",
  "vectorcraft-text",
  "windows",
+ "winresource",
  "winsafe",
 ]
 
@@ -9685,6 +9687,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-format",
  "vectorcraft-testkit-core",
+ "winsafe",
 ]
 
 [[package]]
@@ -10126,6 +10129,7 @@ dependencies = [
  "png 0.18.1",
  "windows",
  "windows-core",
+ "winresource",
 ]
 
 [[package]]

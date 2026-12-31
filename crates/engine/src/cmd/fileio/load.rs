@@ -2582,6 +2582,8 @@ pub struct ReadFile {
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
+    /// The version of that file that was read, when a save can write back to it.
+    own_file: Option<super::OwnFile>,
     /// The file the document counts as open from when Save doesn't write back to it
     /// ([`crate::DocState::source_file`]).
     source_file: Option<crate::SourceFile>,
@@ -3367,8 +3369,22 @@ pub fn read_stamped_for_open(
     read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_stamped_for_open`] of a file in memory or on disk.
+/// [`read_stamped_for_open`] of a file in memory or on disk. The error of a file that can't be read
+/// names the copies that a save cut short left of it.
 fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let path = from.path.clone();
+    read_opened_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
+}
+
+fn read_opened_source(
     name: &str,
     input: FileSource<'_>,
     from: ReadFrom,
@@ -3397,6 +3413,7 @@ fn read_source_for_open(
     // Cut to size for the built-in readers. Linked pages check the file's size before they keep it
     // ([`FileBytes::kept`] cuts it to size), and a plug-in doesn't hold it.
     let mut compact = None;
+    let given = input;
     let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
@@ -3429,12 +3446,14 @@ fn read_source_for_open(
         format: loaded.format.id.to_owned(),
         stamp,
     });
+    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced, given));
     let mut file = ReadFile {
         loaded,
         as_template: false,
         editable_alternative,
         opts,
         path,
+        own_file,
         source_file,
         links: Resolved::default(),
         policy_changed: false,
@@ -3460,6 +3479,44 @@ fn read_source_for_open(
     }
     file.finish_read()?;
     Ok(file)
+}
+
+/// The version the document keeps when it opens with its own file, whose bytes are `input`.
+fn own_file_for_open(path: &str, format: &str, stamp: Option<crate::SourceStamp>, replaced: bool, input: FileSource<'_>) -> Option<super::OwnFile> {
+    if !SAVE_FORMATS.contains(&format) {
+        return None;
+    }
+    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::given(path, stamp, input) }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn opening_bytes_that_the_file_does_not_hold_keeps_the_file_changed() {
+    let dir = vectorcraft_testkit::TempDir::new("own-file-open");
+    let path = dir.join("art.svg").to_string_lossy().into_owned();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
+    let on_disk = format!("{svg}\n");
+    std::fs::write(&path, &on_disk).unwrap();
+    // An older version of the same size, read before the stamp was taken.
+    let older = on_disk.replace("width=\"20\"", "width=\"30\"");
+    assert_eq!(older.len(), on_disk.len());
+    let stamp = source_stamp(&path);
+    for (bytes, stamp, changed) in [
+        (svg, None, true),
+        (svg, stamp, true),
+        (older.as_str(), None, true),
+        (older.as_str(), stamp, true),
+        (on_disk.as_str(), None, false),
+        (on_disk.as_str(), stamp, false),
+    ] {
+        let from = ReadFrom { path: Some(path.clone()), stamp };
+        let file = read_stamped_for_open("art.svg", FileBytes::Borrowed(bytes.as_bytes()), from, &json!({}), false, false, false).unwrap();
+        let mut session = Session::new();
+        open_read(&mut session, file).unwrap();
+        let own = session.doc().unwrap().own_file().unwrap();
+        assert_eq!(own.path(), path);
+        assert_eq!(own.changed(), changed);
+    }
 }
 
 /// The preferences [`read_for_template`] reads a file with.
@@ -3527,6 +3584,7 @@ fn read_file_for_template(name: &str, input: FileSource<'_>, path: Option<&str>,
         editable_alternative: None,
         opts,
         path: path.map(str::to_string),
+        own_file: None,
         source_file: None,
         links: Resolved::default(),
         policy_changed: false,
@@ -4177,8 +4235,11 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
     let source_file = file.source_file.take().filter(|_| as_file_open);
+    let own_file = file.own_file.take();
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    // A file that changed during the read already has a version that records the change.
+    st.own_file.note_read(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
@@ -4499,7 +4560,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
-        Some(path) => (path, reader::input_to_open(path, p, || super::importer::read_path(path, p))?),
+        Some(path) => {
+            let read = reader::input_to_open(path, p, || super::importer::read_path(path, p));
+            (path, read.map_err(|e| super::naming_kept_copies(Some(path), e))?)
+        }
         None => {
             super::importer::check_data(p)?;
             let src = source(p, "document.open")?;

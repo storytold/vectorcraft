@@ -991,7 +991,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     };
-    let (settings, settings_report) = open_store();
+    let (settings, settings_report, original_settings) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
@@ -1437,7 +1437,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 // After the notices about an earlier session, which show only in an empty status bar.
-                prefs::tell_reset(&mut app, &settings_report);
+                prefs::tell_reset(&mut app, &settings_report, original_settings.as_deref());
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 tell_lost_files(&mut app, handoff_error.as_deref());
                 // The files and the scripts below write their own messages: the notices so far stay
