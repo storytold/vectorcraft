@@ -2,11 +2,15 @@
 //! the extension `tmp` (the new content), `old` (the file as it was, while the new content is copied
 //! into it) or `new` (whole new content that an error message named).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use crate::atomic::{file_there, temp_stem};
+
+/// How much older than the saved file a temporary file is before it is removed.
+const MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The most entries of a folder that are looked at.
 const MAX_ENTRIES: usize = 20_000;
@@ -79,6 +83,34 @@ pub fn copies_left_by_a_save(path: &Path) -> Vec<PathBuf> {
     left.into_iter().map(|l| l.path).collect()
 }
 
+/// Removes the temporary files that saves of the file at `path` left beside it when their process ended:
+/// never one of a process that runs, one whose old content was copied aside (it is whole then), or
+/// whole content that an error message named (its extension is `new`). A process of another computer
+/// can write to a shared folder, so only files that are an hour older than the file itself are removed.
+/// The first call for a file in this process looks at its folder, and `allowed` is asked about each
+/// file. Best effort.
+pub fn remove_unfinished(path: &Path, allowed: impl Fn(&Path) -> bool) {
+    static LOOKED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let Ok(target) = file_there(path) else { return };
+    let first = LOOKED.lock().unwrap_or_else(PoisonError::into_inner).insert(target.clone());
+    if first {
+        remove_unfinished_of(&target, allowed);
+    }
+}
+
+fn remove_unfinished_of(target: &Path, allowed: impl Fn(&Path) -> bool) {
+    let Some(stem) = temp_stem(target) else { return };
+    let Some(before) = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|saved| saved.checked_sub(MIN_AGE)) else { return };
+    let left = left_in(folder_of(target), &stem);
+    let copied: HashSet<_> = left.iter().filter(|l| l.ext == Ext::Old).map(|l| &l.save).collect();
+    let unfinished = left.iter().filter(|l| l.ext == Ext::Tmp && !copied.contains(&l.save) && l.modified.is_some_and(|m| m < before));
+    for l in unfinished {
+        if !process_runs(l.process) && allowed(&l.path) {
+            let _ = std::fs::remove_file(&l.path);
+        }
+    }
+}
+
 /// Whether the process `id` runs, as far as the system says: `true` when it does not say.
 fn process_runs(id: u32) -> bool {
     #[cfg(windows)]
@@ -133,6 +165,37 @@ mod tests {
         ] {
             assert_eq!(of_doc(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn only_old_temporary_files_of_ended_processes_are_removed() {
+        let dir = vectorcraft_testkit::TempDir::new("unfinished-saves");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"saved").unwrap();
+        let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (me, gone) = (std::process::id(), ended());
+        let leave = |name: String, age: Duration| {
+            let file = std::fs::File::create(dir.join(&name)).unwrap();
+            file.set_modified(saved - age).unwrap();
+            name
+        };
+        let old = MIN_AGE * 2;
+        let removed = leave(format!(".doc.vectorcraft.{gone}-1.tmp"), old);
+        let refused = leave(format!(".doc.vectorcraft.{gone}-2.tmp"), old);
+        let mut kept = vec![
+            leave(format!(".doc.vectorcraft.{me}-3.tmp"), old),
+            leave(format!(".doc.vectorcraft.{gone}-4.tmp"), MIN_AGE / 2),
+            leave(format!(".doc.vectorcraft.{gone}-5.tmp"), old),
+            leave(format!(".doc.vectorcraft.{gone}-5.old"), old),
+            leave(format!(".doc.vectorcraft.{gone}-6.new"), old),
+            leave(format!(".other.vectorcraft.{gone}-7.tmp"), old),
+            "doc.vectorcraft".to_owned(),
+        ];
+        kept.push(refused.clone());
+        remove_unfinished(&path, |file| !file.ends_with(&refused));
+        let left: HashSet<_> = std::fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(!left.contains(&removed), "{left:?}");
+        assert_eq!(left, kept.into_iter().collect());
     }
 
     #[test]

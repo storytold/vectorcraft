@@ -357,7 +357,12 @@ fn write_checked_in(
             let old_elsewhere = std::env::temp_dir().join(&old_name);
             let old_in_folder = std::cell::Cell::new(true);
             let over = Over {
-                tmp: &|| now(&tmp_name),
+                keep_tmp: &|| {
+                    let whole = Path::new(&tmp_name).with_extension("new");
+                    let free = rustix::fs::statat(&dir, &whole, AtFlags::SYMLINK_NOFOLLOW).is_err();
+                    let renamed = free && rustix::fs::renameat(&dir, &tmp_name, &dir, &whole).is_ok();
+                    now(if renamed { whole.as_os_str() } else { &tmp_name })
+                },
                 create_old: &|| match rustix::fs::openat(&dir, &old_name, new_file, Mode::RUSR | Mode::WUSR) {
                     Ok(f) => {
                         old_in_folder.set(true);
@@ -418,7 +423,7 @@ fn write_checked_in(
             }
             let old = elsewhere.with_extension("old");
             let over = Over {
-                tmp: &|| elsewhere.clone(),
+                keep_tmp: &|| keep_whole(&elsewhere),
                 create_old: &|| create_private(&old),
                 old: &|| old.clone(),
                 remove_old: &|| {
@@ -688,7 +693,7 @@ fn write_atomic_staged(
 fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
-        tmp: &|| tmp.to_path_buf(),
+        keep_tmp: &|| keep_whole(tmp),
         create_old: &|| create_private(&old),
         old: &|| old.clone(),
         remove_old: &|| {
@@ -716,11 +721,20 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
     write_over_in(&over, refused)
 }
 
+/// Renames `tmp`, which holds whole content, to the extension `new`: [`Over::keep_tmp`].
+fn keep_whole(tmp: &Path) -> PathBuf {
+    let whole = tmp.with_extension("new");
+    let free = std::fs::symlink_metadata(&whole).is_err();
+    if free && std::fs::rename(tmp, &whole).is_ok() { whole } else { tmp.to_path_buf() }
+}
+
 /// How [`write_over_in`] reaches its files: by their paths, or through a folder opened once
 /// ([`write_atomic_checked`]).
 struct Over<'a> {
-    /// Where the temporary file is when an error message names it (its folder may have moved).
-    tmp: &'a dyn Fn() -> PathBuf,
+    /// Called once, when the temporary file stays for an error message to name: gives it the extension
+    /// `new`, so that no later save takes it for an unfinished one, and returns where it is (its
+    /// folder may have moved).
+    keep_tmp: &'a dyn Fn() -> PathBuf,
     /// A new file, for its owner only and never replacing one, that the file as it was is copied to.
     create_old: &'a dyn Fn() -> io::Result<File>,
     /// Where the file `create_old` made is when an error message names it.
@@ -786,7 +800,7 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         }
         let why = format!(
             "{refused}, and the file can't be copied aside before it is overwritten ({e}); the new content is kept in {}",
-            (over.tmp)().display()
+            (over.keep_tmp)().display()
         );
         return Err(io::Error::new(refused.kind(), RecoveryError(why)));
     }
@@ -828,10 +842,11 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         }
         return (over.synced)();
     };
+    let new = (over.keep_tmp)();
     let why = if kept {
-        format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())
+        format!("{e} (the new content is kept in {}, the file as it was in {})", new.display(), (over.old)().display())
     } else {
-        format!("{e} (the new content is kept in {})", (over.tmp)().display())
+        format!("{e} (the new content is kept in {})", new.display())
     };
     Err(if unchanged { io::Error::new(e.kind(), RecoveryError(why)) } else { io::Error::new(e.kind(), OverwriteError(why)) })
 }
@@ -1967,7 +1982,7 @@ mod tests {
             let [kept] = found.as_slice() else { panic!("one .{ext} file: {found:?}") };
             std::fs::canonicalize(kept).unwrap()
         };
-        let (tmp, old) = (kept("tmp"), kept("old"));
+        let (tmp, old) = (kept("new"), kept("old"));
         assert_eq!((std::fs::read(&tmp).unwrap(), std::fs::read(&old).unwrap()), (b"new".to_vec(), b"original".to_vec()));
         for file in [&tmp, &old] {
             let named = root.join("moved").join(file.file_name().unwrap());
@@ -2006,7 +2021,7 @@ mod tests {
         std::fs::write(&tmp, b"new").unwrap();
         let checks = std::cell::Cell::new(0);
         let over = Over {
-            tmp: &|| tmp.clone(),
+            keep_tmp: &|| tmp.clone(),
             create_old: &|| create_private(&old),
             old: &|| old.clone(),
             remove_old: &|| {
@@ -2049,7 +2064,7 @@ mod tests {
         std::fs::write(inside.join("doc.tmp"), b"new").unwrap();
         let checks = std::cell::Cell::new(0);
         let over = Over {
-            tmp: &|| moved.join("doc.tmp"),
+            keep_tmp: &|| moved.join("doc.tmp"),
             create_old: &|| {
                 std::fs::rename(&inside, &moved)?;
                 Err(io::Error::other("backup failed"))
@@ -2088,7 +2103,7 @@ mod tests {
         let checks = std::cell::Cell::new(0);
         let created = std::cell::Cell::new(false);
         let over = Over {
-            tmp: &|| tmp.clone(),
+            keep_tmp: &|| tmp.clone(),
             create_old: &|| create_private(&old),
             old: &|| old.clone(),
             remove_old: &|| {
@@ -2226,7 +2241,7 @@ mod tests {
             std::fs::write(&tmp, b"new").unwrap();
             let checks = std::cell::Cell::new(0);
             let over = Over {
-                tmp: &|| tmp.clone(),
+                keep_tmp: &|| tmp.clone(),
                 create_old: &|| Err(io::Error::other("no backup expected")),
                 old: &|| d.join("doc.old"),
                 remove_old: &|| {},
@@ -2270,7 +2285,7 @@ mod tests {
         std::fs::write(&tmp, b"new").unwrap();
         let old = d.join("doc.old");
         let over = Over {
-            tmp: &|| tmp.clone(),
+            keep_tmp: &|| tmp.clone(),
             create_old: &|| create_private(&old),
             old: &|| old.clone(),
             remove_old: &|| {
@@ -2778,8 +2793,8 @@ mod tests {
         let message = e.to_string();
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
-        let [old, tmp] = left.as_slice() else { panic!("the old content and the new: {left:?}") };
-        assert!(old.ends_with(".old") && tmp.ends_with(".tmp"), "{left:?}");
+        let [tmp, old] = left.as_slice() else { panic!("the new content and the old: {left:?}") };
+        assert!(old.ends_with(".old") && tmp.ends_with(".new"), "{left:?}");
         assert!(message.contains(tmp.as_str()) && message.contains(old.as_str()), "{message}");
         assert_eq!((std::fs::read(d.join(old)).unwrap(), std::fs::read(d.join(tmp)).unwrap()), (b"original".to_vec(), b"new".to_vec()));
         // A new file has nothing to keep, and a save that works leaves neither copy.
@@ -2810,7 +2825,7 @@ mod tests {
             }
             std::fs::write(&tmp, b"new").unwrap();
             let over = Over {
-                tmp: &|| tmp.clone(),
+                keep_tmp: &|| tmp.clone(),
                 create_old: &|| create_private(&old),
                 old: &|| old.clone(),
                 remove_old: &|| {
@@ -2880,7 +2895,7 @@ mod tests {
         let message = r.unwrap_err().to_string();
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
-        let [old, tmp] = left.as_slice() else { panic!("the earlier copy and the new content: {left:?}") };
+        let [tmp, old] = left.as_slice() else { panic!("the new content and the earlier copy: {left:?}") };
         assert!(message.contains(tmp.as_str()), "{message}");
         assert_eq!(std::fs::read(d.join(old)).unwrap(), b"an earlier copy");
         assert_eq!(std::fs::read(d.join(tmp)).unwrap(), b"new");

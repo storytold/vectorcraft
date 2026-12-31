@@ -1098,6 +1098,8 @@ pub(super) fn write_save_file_noted(
         Ok(())
     })
     .map_err(|e| save_write_error(path, e))?;
+    let allowed = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    vectorcraft_format::remove_unfinished(std::path::Path::new(path), allowed);
     Ok(written.map(|w| metadata_of_written(w, path)))
 }
 

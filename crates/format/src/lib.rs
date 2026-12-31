@@ -92,7 +92,7 @@ pub use craft_vectorcraft_format::{
 };
 use stream::{Counted, Out};
 #[cfg(not(target_arch = "wasm32"))]
-pub use unfinished::copies_left_by_a_save;
+pub use unfinished::{copies_left_by_a_save, remove_unfinished};
 use unpack::Limits;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
