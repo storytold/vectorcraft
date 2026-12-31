@@ -517,6 +517,15 @@ mod tests {
                 vec![],
             ),
             (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
+            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedStripes": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (json!({"geometry": "waves"}), json!({"pathOptions": {"fixedSegments": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (
+                json!({"geometry": "waves", "pathOptions": {"fixedSegments": 5}}),
+                json!({"pathOptions": {"fixedSegments": 0}}),
+                vec![("Gap", field)],
+                vec![],
+                vec![],
+            ),
             (
                 json!({"geometry": "alongPath"}),
                 json!({"pathOptions": {"shape": "ellipse"}}),

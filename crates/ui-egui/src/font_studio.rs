@@ -1179,9 +1179,12 @@ impl Studio {
         letters.check_format(ext)?;
         let request = if ext == "png" {
             let name = file_asks::filter_name(crate::i18n::current(), "PNG Image");
-            PickRequest::save("font proof").file_name("font-proof.png").filter(name, &["png"])
+            PickRequest::save("font proof").file_name("font-proof.png").suggested_extension("png").filter(name, &["png"])
         } else if ext == "pdf" {
-            PickRequest::save("font specimen").file_name(format!("{}-specimen.pdf", self.family.trim())).filter("PDF", &["pdf"])
+            PickRequest::save("font specimen")
+                .file_name(format!("{}-specimen.pdf", self.family.trim()))
+                .suggested_extension("pdf")
+                .filter("PDF", &["pdf"])
         } else if ext == "csv" {
             spacing_csv_request()
         } else if ext == "web" {
@@ -1194,7 +1197,7 @@ impl Studio {
         } else {
             let style = self.features.style.label().replace(' ', "");
             let name = file_asks::filter_name(crate::i18n::current(), "Font");
-            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).filter(name, &[ext])
+            PickRequest::save("font").file_name(format!("{}-{style}.{ext}", self.family.trim())).suggested_extension(ext).filter(name, &[ext])
         };
         clear_panel_error(app);
         let command = if ext == "pdf" { SPECIMEN_COMMAND } else { "document.exportFont" };
@@ -3128,6 +3131,21 @@ mod tests {
         studio.perform_action(&mut app, "png");
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert_eq!(picker.requests().len(), 2);
+        Ok(())
+    }
+
+    /// A name typed without an extension gets the one of the chosen export, so each save dialog names it.
+    #[test]
+    fn each_font_export_suggests_its_extension() -> Result<(), String> {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut studio = family_drawing_named(&mut app, "Proof", "regular")?;
+        studio.sample = "A".into();
+        let picker = crate::tests::picks::scripted(&mut app);
+        for (action, extension) in [("png", "png"), ("pdf", "pdf"), ("web", "zip"), ("ttf", "ttf"), ("otf", "otf")] {
+            studio.perform_action(&mut app, action);
+            assert!(studio.error.is_empty(), "{action}: {}", studio.error);
+            assert_eq!(picker.requests().last().and_then(|r| r.suggested_extension.clone()).as_deref(), Some(extension), "{action}");
+        }
         Ok(())
     }
 

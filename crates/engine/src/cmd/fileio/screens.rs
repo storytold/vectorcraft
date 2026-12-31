@@ -28,8 +28,7 @@ use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
-    writable, write_file,
+    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, writable, write_file,
 };
 
 mod covered;
@@ -459,8 +458,8 @@ impl Row {
 pub const SHARED_KEYS: [&str; 7] = ["formats", "preset", "settings", "prefix", "subfolders", "antiAlias", "artboardSize"];
 
 /// The keys `document.exportForScreens` reads: those of [`ScreenParams`], the formats and their
-/// settings, `antiAlias`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
-pub(crate) const PARAM_KEYS: [&str; 27] = [
+/// settings, `antiAlias`, `richBlack`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
+pub(crate) const PARAM_KEYS: [&str; 28] = [
     "artboard",
     "artboards",
     "artboardSize",
@@ -485,6 +484,7 @@ pub(crate) const PARAM_KEYS: [&str; 27] = [
     "formats",
     "settings",
     "antiAlias",
+    "richBlack",
     "exportPreset",
     "acknowledgeLoss",
     "openLocation",
@@ -1982,7 +1982,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             }
         }
     }
-    // Appearance of Black › Printing / Exporting for RGB raster rows.
+    // Appearance of Black › Printing / Exporting for RGB raster rows. A recorded step keeps the choice made now for the
+    // rows without their own.
+    let rich = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
+    s.note_journal("richBlack", json!(rich));
     // Include Artboard Fill off: the encoders leave the background colors out.
     let fill = if o.include_artboard_fill == Some(false) { json!({ "includeArtboardFill": false }) } else { json!({}) };
     let rows = rows
@@ -1991,7 +1994,8 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             if ungrown.is_some() {
                 use_document_bleed(&mut r);
             }
-            let mut options = merge(with_black_output(s, C, &r.options)?, fill.clone());
+            let row_rich = switch_or(&r.options, "richBlack", rich, C)?;
+            let mut options = merge(merge(r.options.clone(), json!({ "richBlack": row_rich })), fill.clone());
             // Only a saved step still has a `flattener` of the wrong type here ([`rows_of`]).
             if is_refused_option(r.format.id, "flattener", &options["flattener"])
                 && let Some(o) = options.as_object_mut()
@@ -2205,6 +2209,7 @@ impl ScreenExportSettings {
         settings.remove("assets");
         settings.remove("layers");
         settings.remove("acknowledgeLoss");
+        settings.remove("richBlack");
         remove_passwords(&mut settings);
         let first_folders = first_folders(&s.prefs);
         let st = s.active_mut()?;

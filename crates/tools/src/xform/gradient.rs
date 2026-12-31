@@ -834,6 +834,13 @@ impl Tool for GradientTool {
         self.gesture.as_ref().is_some_and(|g| g.began) || self.free.as_ref().is_some_and(freeform::Gesture::began)
     }
 
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        if !cx.selection.is_empty() && cx.selection.objects.iter().all(|id| cx.doc.is_graph_design_art(*id)) {
+            return None;
+        }
+        self.snap.hover_object(cx, p)
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if self.gesture.is_none() && self.free.is_none() {
             self.snap.clear();

@@ -500,8 +500,9 @@ fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
     let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("Cutter for This Machine").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
-    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
-    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
+    // `choice_param` translates these.
+    let usb = if vectorcraft_cut::device::USB { tl_later!("USB") } else { tl_later!("USB (unavailable)") };
+    let kinds = [("usb", usb), ("serial", tl_later!("Serial Port")), ("network", tl_later!("Network")), ("file", tl_later!("File or Device"))];
     vec![
         Param::section(tl!("Connection")),
         choice_param(

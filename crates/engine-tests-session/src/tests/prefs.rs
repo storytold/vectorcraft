@@ -2093,6 +2093,24 @@ fn level_guides_while_rotating_reach_the_tools() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Ctrl Locks the Rotation Line to an Axis (off by default) reaches the tools' context,
+/// which the Rotate tool's drag reads. It requires Smart Guides and a value that is not a boolean is
+/// refused.
+#[test]
+fn ctrl_axis_lock_reaches_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("rotate", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationCtrlAxisLock"})).unwrap(), json!(false));
+    let lock = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_ctrl_axis_lock);
+    assert!(!lock(&mut s), "off by default");
+    set_pref(&mut s, "rotationCtrlAxisLock", json!(true));
+    assert!(lock(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationCtrlAxisLock", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationCtrlAxisLock"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still
