@@ -1211,7 +1211,7 @@ fn tiles_with_rows_between_them_are_read_together() {
 /// charged for the rows below them. A read without room for the places keeps none.
 #[test]
 fn a_later_read_of_a_stack_starts_below_the_top_of_its_files() {
-    let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(pattern(mark)), recolor: Vec::new() });
+    let files = [42, 43].map(|mark| paint::StackFile { bytes: Arc::new(with_alpha(&pattern(mark))), recolor: Vec::new() });
     let tint = |rgb| images::Tint { rgb, conversion: None, direct: false, plates: None, paper: None };
     let tints = [tint([255, 0, 0]), tint([0, 0, 255])];
     let read = |room| {
