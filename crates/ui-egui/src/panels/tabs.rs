@@ -1005,17 +1005,125 @@ pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
     }
 }
 
-/// Whether the `command.batch` with `params` clears all the stops of the text that holds the recovered or
-/// the pending pick. A later step can make the same list again, so the list after the batch can equal the
-/// one before it. A step that names no object clears the stops of the selection, so it counts only while
-/// the steps before it are tab commands, which leave the selection as it is. A step for a range of the
-/// text, or for a group that holds it, does not count.
-pub(crate) fn batch_clears_picks(app: &VectorcraftApp, params: &Value) -> bool {
-    let pick = pending_pick(app).or_else(|| app.ui.tabs_panel.recovered_pick.clone());
-    let (Some(pick), Some(steps)) = (pick, params["commands"].as_array().filter(|_| params["discard"] != true)) else { return false };
+/// The picks whose stops a batch clears ([`picks_batch_clears`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearedPicks {
+    recovered: bool,
+    pending: bool,
+}
+
+/// An open document while the steps of a batch are followed ([`BatchDocuments`]).
+struct BatchDocument {
+    /// Its [`vectorcraft_engine::DocState::uid`]; `None` for one that a step opened.
+    uid: Option<u64>,
+    front: bool,
+}
+
+/// The open documents as the steps of a batch leave them.
+struct BatchDocuments {
+    /// In tab order. `None` once a step moved or closed one while `more` is set: their order is not known then.
+    open: Option<Vec<BatchDocument>>,
+    /// Whether a step may have opened documents that `open` does not list, in tabs after those it does.
+    more: bool,
+}
+
+impl BatchDocuments {
+    /// The documents `uids`, in tab order, with the one in tab `front` in front.
+    fn new(uids: impl IntoIterator<Item = u64>, front: Option<usize>) -> Self {
+        let open = uids.into_iter().enumerate().map(|(i, uid)| BatchDocument { uid: Some(uid), front: Some(i) == front });
+        Self { open: Some(open.collect()), more: false }
+    }
+
+    /// Whether the document `uid` is in front, or can be when the one in front is not known.
+    fn may_be_front(&self, uid: u64) -> bool {
+        let Some(open) = &self.open else { return true };
+        open.iter().find(|doc| doc.front).map_or(self.more, |doc| doc.uid == Some(uid))
+    }
+
+    /// Follows `step`. Returns whether it is a command that opens, closes, moves or shows a document, which leaves the
+    /// selection of the others as it is.
+    fn follow(&mut self, step: &Value) -> bool {
+        /// Puts the document in tab `index` in front, or with `None` one that is not in `open`.
+        fn bring_front(open: &mut Vec<BatchDocument>, index: Option<usize>) {
+            for (i, doc) in open.iter_mut().enumerate() {
+                doc.front = Some(i) == index;
+            }
+            if index.is_none_or(|index| index >= open.len()) {
+                open.push(BatchDocument { uid: None, front: true });
+            }
+        }
+
+        let index = |key: &str| step["params"][key].as_u64().map(|i| usize::try_from(i).unwrap_or(usize::MAX));
+        // While the order is not known, the steps change an empty list that is dropped.
+        let mut unknown = Vec::new();
+        let open = self.open.as_mut().unwrap_or(&mut unknown);
+        let given_or_front =
+            |open: &[BatchDocument], key: &str| index(key).or_else(|| open.iter().position(|doc| doc.front)).filter(|i| *i < open.len());
+        match step["command"].as_str().unwrap_or_default() {
+            "document.activate" => {
+                if let Some(index) = index("index") {
+                    bring_front(open, Some(index));
+                }
+            }
+            "document.move" | "file.close" if self.more => self.open = None,
+            "document.move" => {
+                if let (Some(from), Some(to)) = (given_or_front(open, "from"), index("to")) {
+                    let doc = open.remove(from);
+                    open.insert(to.min(open.len()), doc);
+                }
+            }
+            "file.close" => {
+                if let Some(at) = given_or_front(open, "index")
+                    && open.remove(at).front
+                    && let Some(last) = open.len().checked_sub(1)
+                {
+                    bring_front(open, Some(at.min(last)));
+                }
+            }
+            "file.closeAll" => *self = Self::new([], None),
+            "file.new"
+            | "document.open"
+            | "file.newFromTemplate"
+            | "file.newProfiles.edit"
+            | "edit.newDocumentFromState"
+            | "document.importFontOutlines" => bring_front(open, None),
+            // These show the document when it is open already, or open each one that was recovered.
+            "library.editGraphic" | "library.editText" | "stroke.arrowheads.edit" | "threeD.bevels.edit" | "file.recovery.restore" => {
+                for doc in open {
+                    doc.front = false;
+                }
+                self.more = true;
+            }
+            // It brings the document that was in front back.
+            "addon.document.batchTraceFolder" => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The picks of the Tabs panel, the recovered and the pending one, whose text loses all its stops in the
+/// `command.batch` with `params`. A later step can make the same list again, so the list after the batch can
+/// equal the one before it.
+pub(crate) fn picks_batch_clears(app: &VectorcraftApp, params: &Value) -> ClearedPicks {
+    let steps = params["commands"].as_array().filter(|_| params["discard"] != true).map_or(&[][..], Vec::as_slice);
+    let clears = |pick: &PositionPick| steps_clear_pick(app, steps, pick);
+    ClearedPicks { recovered: app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(clears), pending: pending_pick(app).as_ref().is_some_and(clears) }
+}
+
+/// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, in its own document:
+/// another document can have an object with the same id. A step that names no object clears the stops of the
+/// selection, so it counts only while the steps before it in that document are tab commands, which leave the
+/// selection as it is. A step for a range of the text, or for a group that holds it, does not count.
+fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) -> bool {
     let owner = pick.target.paragraph.node;
-    let mut selected = app.session.active().is_some_and(|st| st.selection.objects.contains(&owner));
+    let Some((uid, _)) = pick.target.paragraph.document else { return false };
+    let mut documents = BatchDocuments::new(app.session.documents().iter().map(|st| st.uid), app.session.active_index());
+    let mut selected = app.session.documents().iter().any(|st| st.uid == uid && st.selection.objects.contains(&owner));
     steps.iter().any(|step| {
+        if documents.follow(step) || !documents.may_be_front(uid) {
+            return false;
+        }
         let given = &step["params"];
         let clears = step["command"] == "text.tabs.clear" && ["start", "end", "typeSelection"].iter().all(|key| given[key].is_null());
         selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
@@ -1029,10 +1137,13 @@ pub(crate) fn batch_clears_picks(app: &VectorcraftApp, params: &Value) -> bool {
     })
 }
 
-/// Drop the recovered pick and the pick of an X edit whose preview is kept.
-pub(crate) fn retire_picks(app: &mut VectorcraftApp) {
-    app.ui.tabs_panel.recovered_pick = None;
-    if pending_pick(app).is_some()
+/// Drop those of the recovered pick and the pick of an X edit whose preview is kept that `cleared` names.
+pub(crate) fn retire_picks(app: &mut VectorcraftApp, cleared: ClearedPicks) {
+    if cleared.recovered {
+        app.ui.tabs_panel.recovered_pick = None;
+    }
+    if cleared.pending
+        && pending_pick(app).is_some()
         && let Some(edit) = &mut app.ui.tabs_panel.edit
     {
         edit.at = None;

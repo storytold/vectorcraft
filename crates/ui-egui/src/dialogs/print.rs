@@ -453,9 +453,16 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     for (_, label) in &out {
         *named.entry(label.clone()).or_default() += 1;
     }
+    let shared_key = |id: &str, label: &str| keywords.get(id).filter(|_| named.get(label).is_some_and(|n| *n > 1));
+    let mut taken: std::collections::HashSet<String> =
+        out.iter().filter(|(id, label)| shared_key(id, label).is_none()).map(|(_, label)| label.clone()).collect();
     for (id, label) in &mut out {
-        if let Some(key) = keywords.get(id.as_str()).filter(|_| named.get(label.as_str()).is_some_and(|n| *n > 1)) {
+        if let Some(key) = shared_key(id, label) {
             *label = format!("{label} ({key})");
+            // Another paper can have this very name: the keyword is added until the name is this paper's own.
+            while !taken.insert(label.clone()) {
+                *label = format!("{label} ({key})");
+            }
         }
     }
     out
@@ -2819,6 +2826,19 @@ mod plate_cache_tests {
         let shown: Vec<(&str, &str)> = choices.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect();
         let custom = (Media::Custom.id(), Media::Custom.label());
         assert_eq!(shown, [(Media::Letter.id(), "Plain (Letter)"), (Media::A4.id(), "Plain (A4)"), custom]);
+    }
+
+    /// A name with its keyword can be the name of another paper, listed before or after it: each keeps a label of its own.
+    #[test]
+    fn a_paper_name_with_its_keyword_is_no_other_paper_s_name() {
+        let card = "*PaperDimension Card/Card: \"153 243\"\n*PaperDimension CardR/Card: \"243 153\"\n";
+        let special = "*PaperDimension Special/Card (Card): \"200 300\"\n";
+        let labels = |driver: String| -> Vec<String> {
+            super::media_choices(&crate::print::ppd_papers(&driver), "").into_iter().map(|(_, label)| label).collect()
+        };
+        let custom = Media::Custom.label();
+        assert_eq!(labels(format!("{card}{special}")), ["Card (Card) (Card)", "Card (CardR)", "Card (Card)", custom]);
+        assert_eq!(labels(format!("{special}{card}")), ["Card (Card)", "Card (Card) (Card)", "Card (CardR)", custom]);
     }
 
     #[test]

@@ -187,7 +187,14 @@ impl VectorcraftApp {
                 .collect();
             // Keep arrival order for the print callback's oldest-failure eviction.
             let tracked = tracked.into_iter().filter_map(|(id, index)| positions.get(&index).map(|index| (id, *index))).collect();
+            // The kept startup notes keep the script names and errors that are shown as they are.
+            let mut previous_text = std::mem::take(&mut self.ui.status_startup_note_text);
+            let mut startup_text = vec![None; notes.len()];
+            for (old, index) in positions {
+                startup_text[index] = previous_text.get_mut(old).and_then(Option::take);
+            }
             show_with_notes(self, status, notes);
+            self.ui.status_startup_note_text = startup_text;
             self.ui.script_print_failure_notes = tracked;
         }
     }

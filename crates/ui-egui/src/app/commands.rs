@@ -651,15 +651,15 @@ impl VectorcraftApp {
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
-        let clears_tab_picks = id == "command.batch" && panels::tabs::batch_clears_picks(self, &params);
+        let cleared_picks = (id == "command.batch").then(|| panels::tabs::picks_batch_clears(self, &params));
         let mut ended = Vec::new();
         let result = self.run_now(id, params, for_download, saving_draft, &mut ended);
         // A refused command changed no setting, so the keys that are still down keep inverting theirs.
         crate::shortcuts::switches::after_command(self, &ended, result.is_err());
         self.note_clipboard_import();
         menus::reveal_changed(self, covered);
-        if clears_tab_picks && result.is_ok() {
-            panels::tabs::retire_picks(self);
+        if let Some(cleared) = cleared_picks.filter(|_| result.is_ok()) {
+            panels::tabs::retire_picks(self, cleared);
         }
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);

@@ -310,4 +310,30 @@ mod tests {
         assert_eq!(app.ui.status_notes, Some((warning.clone(), vec![warning, first, second])));
         assert_eq!(app.ui.script_print_failure_notes, [(1, 2)]);
     }
+
+    /// Startup script notes that stay after a font folder warning are translated as before it: the script's name in them
+    /// stays as it is.
+    #[test]
+    fn a_font_folder_warning_keeps_the_script_names_of_the_startup_notes() {
+        use crate::i18n::{Lang, LangExt as _, message};
+
+        let swedish = Lang::from_code("sv").expect("Swedish is bundled");
+        let translated = |app: &VectorcraftApp| -> Vec<String> {
+            let (_, notes) = app.ui.status_notes.as_ref().expect("the status bar has notes");
+            let text = |i: usize| app.ui.status_startup_note_text.get(i).and_then(Option::as_ref);
+            notes.iter().enumerate().map(|(i, note)| text(i).map_or_else(|| message(swedish, note), |text| text.localized(swedish, note))).collect()
+        };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let failed = serde_json::json!({"name": "script file read refused: demo.js", "error": "line 1, column 1: SyntaxError (syntax)"});
+        crate::script_runs::reply_notes(&mut app, &serde_json::json!({"failed": [failed], "truncated": true}));
+        let before = translated(&app);
+        assert_eq!(before.len(), 2);
+        assert_ne!(before[0], message(swedish, &app.ui.status), "the name is not translated");
+
+        let warning = "A font folder warning";
+        app.report_font_folder_warnings(vec![warning.to_owned()]);
+        let kept: Vec<bool> = app.ui.status_startup_note_text.iter().map(Option::is_some).collect();
+        assert_eq!(kept, [false, true, false]);
+        assert_eq!(translated(&app), [vec![message(swedish, warning)], before].concat());
+    }
 }
