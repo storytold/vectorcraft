@@ -231,19 +231,26 @@ pub(crate) fn makes_solid(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
-/// Type `n` with a 3D effect on a fill or stroke of its own and none on the type itself, as the one path
-/// that the effect builds from outside an envelope ([`crate::solids::type_as_path`]), painted by the type's
-/// own fills and strokes, without the paint of its characters and frame. A Pathfinder effect of the type
-/// then combines what all of them draw. `None` for other objects, for type whose 3D effect builds nothing
-/// before the bend, which draws as its outlines, for what clipping type paints, and where something takes
-/// the shapes of the type ([`crate::reshape::PathShapes`]), which builds no faces from them.
+/// Type `n` with a 3D effect on a fill or stroke of its own, as the one path that the effect builds from
+/// outside an envelope ([`crate::solids::type_as_path`]), painted by the type's own fills and strokes. A
+/// Pathfinder effect of the type then combines what all of them draw. `None` for other objects and for type
+/// that draws its characters ([`draws_item_solids`]).
 pub(crate) fn type_with_item_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if draws_item_solids(doc, n) { crate::solids::type_as_path(n) } else { None }
+}
+
+/// Is `n` type with a 3D effect on a fill or stroke of its own and none on the type itself, which its own
+/// fills and strokes alone paint, without the paint of its characters and frame? Not type whose 3D effect
+/// builds nothing before the bend, which draws as its outlines, nor what clipping type paints, nor type
+/// whose shapes something takes ([`crate::reshape::PathShapes`]), which builds no faces from them.
+pub fn draws_item_solids(doc: Option<&Document>, n: &Node) -> bool {
     let three_d = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && crate::is_three_d(&e.id));
     let on_item = matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| crate::paints(i) && three_d(i.effects()));
-    if !on_item || three_d(&n.appearance.effects) || n.extras().clip_type_paint || crate::reshape::PathShapes::on() {
-        return None;
-    }
-    if crate::bake::bends_with_three_d_art(doc, n) { crate::solids::type_as_path(n) } else { None }
+    on_item
+        && !three_d(&n.appearance.effects)
+        && !n.extras().clip_type_paint
+        && !crate::reshape::PathShapes::on()
+        && crate::bake::bends_with_three_d_art(doc, n)
 }
 
 /// `n`, the group that the pieces of one object's fills and strokes make, with the object's own geometry

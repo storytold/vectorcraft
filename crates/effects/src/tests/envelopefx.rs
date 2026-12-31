@@ -2003,6 +2003,49 @@ fn a_gradient_beside_the_faces_of_bent_type_keeps_its_place() {
     assert_eq!(gradients(colors(&crate::solids::type_as_path(&object).expect("outlines"))), page);
 }
 
+/// The mesh of an extruded freeform gradient on bent type shows it as that of the type does outside an
+/// envelope: as a picture, and in one color for type in perspective.
+#[test]
+fn a_freeform_gradient_on_the_mesh_of_bent_type_shows_as_on_the_page() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let doc = Document::new(400.0, 400.0);
+    let in_one_color = |n: &Node| -> Vec<bool> { crate::three_d_meshes(n).expect("meshes").iter().map(|mesh| mesh.averaged).collect() };
+    for in_perspective in [false, true] {
+        let mut gradient = GradientPaint::new(Gradient::default());
+        gradient.gradient.kind = GradientKind::Freeform;
+        let mut fill = FillLayer::new(Paint::Gradient(Box::new(gradient)));
+        fill.effects.push(extrude());
+        let mut object = two_run_type(102);
+        object.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }.into();
+        if in_perspective {
+            let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+            object.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+        }
+        let mut bent = vec![];
+        expand_live_deep(Some(&doc), &squeezed(on_a_page(object.clone()), EnvelopeOptions::default())).walk(&mut |n| {
+            if crate::has_solid(n) {
+                bent.extend(in_one_color(n));
+            }
+        });
+        assert_eq!((in_one_color(&object), bent), (vec![in_perspective], vec![in_perspective]));
+    }
+}
+
+/// Where something takes the shapes of type with a 3D effect on a fill or stroke of its own, as a group with
+/// a Pathfinder effect does, the type gives its outlines and not the one object that builds the faces.
+#[test]
+fn type_with_a_3d_fill_gives_its_outlines_where_its_shapes_are_taken() {
+    let doc = Document::new(400.0, 400.0);
+    for (what, object) in types_with_an_item_solid() {
+        let whole = || crate::live::type_with_item_solid(Some(&doc), &object).map(|n| matches!(n.kind, NodeKind::Path { .. }));
+        let alone = whole();
+        let shapes = crate::reshape::PathShapes::enter();
+        let taken = whole();
+        drop(shapes);
+        assert_eq!((alone, taken, whole()), (Some(true), None, Some(true)), "{what}");
+    }
+}
+
 /// A 3D effect on a group or a symbol instance that holds the type in the envelope builds them once too.
 #[test]
 fn a_3d_effect_around_type_in_an_envelope_builds_its_faces_once() {

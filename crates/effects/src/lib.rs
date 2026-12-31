@@ -145,10 +145,11 @@ pub use group::{
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, expand_knockout_blend_mounted, expand_live, expand_live_counted, expand_live_deep,
-    expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing, expand_painted,
-    expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with,
-    expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
+    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, draws_item_solids, expand_knockout_blend_mounted, expand_live,
+    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing,
+    expand_painted, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
+    expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged,
+    paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,
@@ -192,7 +193,7 @@ pub use reshape::{
     keep_pieces_told, keeps_canvas_type, makes_separate_copies, mark_clip_paint, needs_outline, outer_effects, outline_art,
     outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
     outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece,
-    painted_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
+    painted_row_effects, passes_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
     remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked,
     reshape_with_complete_inlines, run_effects_on_flat_art, separate_clipping_text_paint, separate_type_clip, shares_ids, split_type_rows,
     stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
