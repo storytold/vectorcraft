@@ -898,12 +898,9 @@ fn document_colors_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut U
 pub(crate) fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
     let Some((name, tint)) = &u.link else { return apply(app, tgt, u.color, Live::Released, behind) };
     let applied = match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(u.color, Some((name.clone(), *tint)));
-            }
-            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released))
+        Target::Stop { paint: Paint::Gradient(_), index, .. } if !behind => {
+            let patch = json!({"color": super::color_json(&u.color), "swatch": name, "tint": f64::from(*tint) * 100.0});
+            super::color::recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, patch, true, None, Live::Released))
         }
         Target::Point { .. } if !behind => return apply(app, tgt, u.color, Live::Released, behind),
         _ => {
@@ -2185,15 +2182,12 @@ pub(crate) fn hex_text(color: Option<&Color>, o: Option<f32>) -> String {
 pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
     let alpha = alpha.filter(|_| shown_opacity(app, tgt).1).map(|a| a.clamp(0.0, 1.0));
     let applied = match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(c, None);
-                if let Some(a) = alpha {
-                    s.opacity = a;
-                }
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => {
+            let mut patch = json!({"color": super::color_json(&c)});
+            if let Some(a) = alpha {
+                patch["opacity"] = json!(a);
             }
-            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released))
+            super::color::recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, patch, true, None, Live::Released))
         }
         Target::Point { index, .. } => {
             let mut p = json!({"index": index, "color": super::color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});

@@ -1,11 +1,11 @@
-//! Whether the glyphs of type meet once they are stroked. Exporters that write type filled and
-//! stroked as text ask this first: a reader paints such text glyph by glyph or line by line, where
-//! the canvas paints one fill and one stroke over the whole object.
+//! Whether glyph fills or strokes overlap when exporters write them as text.
+
+use std::borrow::Cow;
 
 use craft_geom::{BezPath, Rect};
 use kurbo::Shape;
 use vectorcraft_doc::{LineJoin, StrokeLayer};
-use vectorcraft_text::TextLayout;
+use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 /// Whether one glyph of `layout`, stroked `width` wide with `st`'s join, meets another's fill.
 /// Filled and stroked text paints glyph by glyph, so a later glyph's fill would cover an earlier
@@ -13,12 +13,7 @@ use vectorcraft_text::TextLayout;
 /// outlines are compared, flattened; past 20 million segment pairs it says they do.
 pub fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool {
     let tolerance = (width / 32.0).max(1e-3);
-    let join = match st.join {
-        LineJoin::Miter => kurbo::Join::Miter,
-        LineJoin::Round => kurbo::Join::Round,
-        LineJoin::Bevel => kurbo::Join::Bevel,
-    };
-    let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(st.miter_limit.max(1.0));
+    let style = kurbo::Stroke::new(width).with_join(kurbo_join(st.join)).with_miter_limit(st.miter_limit.max(1.0));
     let glyphs: Vec<Shapes> = layout
         .glyphs
         .iter()
@@ -53,6 +48,91 @@ pub fn glyphs_overlap(layout: &TextLayout, st: &StrokeLayer, width: f64) -> bool
         }
     }
     false
+}
+
+/// Whether the fills of two glyphs of one run meet, in the runs `counts` holds for. The canvas fills a
+/// run once, while a reader that fills its glyphs one at a time paints a see-through fill twice there.
+pub fn run_fills_overlap(layout: &TextLayout, counts: impl Fn(usize) -> bool) -> bool {
+    run_shapes_meet(layout.glyphs.iter().filter(|g| counts(g.run)).map(|g| (g.run, None, Cow::Borrowed(&g.outline))), 1e-3)
+}
+
+/// Whether two glyphs in one run meet across text groups.
+pub fn split_run_fills_overlap<'g>(glyphs: impl Iterator<Item = (usize, &'g PositionedGlyph)>) -> bool {
+    run_shapes_meet(glyphs.filter(|(_, g)| !g.off_path).map(|(group, g)| (g.run, Some(group), Cow::Borrowed(&g.outline))), 1e-3)
+}
+
+/// Whether the strokes of two glyphs of one run meet, `stroke` giving the stroke of the runs to check:
+/// [`run_fills_overlap`] for strokes.
+pub fn run_strokes_overlap(layout: &TextLayout, stroke: impl Fn(usize) -> Option<StrokeLayer>) -> bool {
+    let stroked = layout.glyphs.iter().filter_map(|g| {
+        let st = stroke(g.run)?;
+        let style = kurbo::Stroke::new(st.width).with_join(kurbo_join(st.join)).with_miter_limit(st.miter_limit.max(1.0));
+        Some((g.run, None, Cow::Owned(kurbo::stroke(g.outline.iter(), &style, &kurbo::StrokeOpts::default(), 1e-2))))
+    });
+    run_shapes_meet(stroked, 1e-2)
+}
+
+/// A run, an optional text group to exclude from its own comparisons, and an outline.
+type RunShape<'a> = (usize, Option<usize>, Cow<'a, BezPath>);
+
+/// Whether two outlines in one run meet, excluding pairs in the same text group. They are flattened
+/// within `tolerance`. Past [`OVERLAP_CHECKS`] segment pairs it says they do.
+fn run_shapes_meet<'a>(shapes: impl Iterator<Item = RunShape<'a>>, tolerance: f64) -> bool {
+    let mut shapes: Vec<_> = shapes.filter(|(_, _, p)| !p.elements().is_empty()).map(|(run, group, p)| (run, group, p.bounding_box(), p)).collect();
+    if let Some(first) = shapes.first()
+        && first.1.is_some()
+        && shapes.iter().all(|shape| (shape.0, shape.1) == (first.0, first.1))
+    {
+        return false;
+    }
+    shapes.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.x0.total_cmp(&b.2.x0)));
+    // Skip whole stretches of a single text group, even when all its glyphs overlap.
+    let mut next_group = Vec::new();
+    if shapes.first().is_some_and(|shape| shape.1.is_some()) {
+        next_group.resize(shapes.len(), shapes.len());
+        for (i, pair) in shapes.windows(2).enumerate().rev() {
+            let (a, b) = (&pair[0], &pair[1]);
+            next_group[i] = if (a.0, a.1) == (b.0, b.1) { next_group[i + 1] } else { i + 1 };
+        }
+    }
+    let mut budget = OVERLAP_CHECKS;
+    for (i, (run, group, ra, a)) in shapes.iter().enumerate() {
+        let mut flat = None;
+        let mut j = i + 1;
+        while let Some((other, other_group, rb, b)) = shapes.get(j) {
+            if other != run || rb.x0 > ra.x1 {
+                break;
+            }
+            if group.is_some() && group == other_group {
+                j = next_group[j];
+                continue;
+            }
+            j += 1;
+            let apart = rb.y0 > ra.y1 || ra.y0 > rb.y1;
+            let cost = if apart {
+                1
+            } else {
+                let flat = flat.get_or_insert_with(|| segments(a, tolerance));
+                let other = segments(b, tolerance);
+                let cost = flat.len().saturating_mul(other.len()).max(1);
+                if cost <= budget && meet((flat, a), (&other, b), tolerance) {
+                    return true;
+                }
+                cost
+            };
+            let Some(left) = budget.checked_sub(cost) else { return true };
+            budget = left;
+        }
+    }
+    false
+}
+
+fn kurbo_join(join: LineJoin) -> kurbo::Join {
+    match join {
+        LineJoin::Miter => kurbo::Join::Miter,
+        LineJoin::Round => kurbo::Join::Round,
+        LineJoin::Bevel => kurbo::Join::Bevel,
+    }
 }
 
 /// A glyph's bounds, its fill outline and its stroke outline, each with its flattened segments.
@@ -109,6 +189,26 @@ pub(crate) fn distance(a: &kurbo::Line, b: &kurbo::Line) -> f64 {
     to(a.p0, b).min(to(a.p1, b)).min(to(b.p0, a)).min(to(b.p1, a))
 }
 
-/// The most segment pairs [`glyphs_overlap`] compares before it gives up (and the type goes out
-/// as outlines): some tens of milliseconds.
+/// The most segment pairs [`glyphs_overlap`] and [`run_shapes_meet`] compare before they give up (and the
+/// type goes out as outlines): some tens of milliseconds.
 const OVERLAP_CHECKS: usize = 20_000_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_shapes_compare_only_across_text_groups_within_a_run() {
+        let a = Rect::new(0.0, 0.0, 4.0, 4.0).to_path(0.1);
+        let b = Rect::new(2.0, 2.0, 6.0, 6.0).to_path(0.1);
+        let c = Rect::new(6.0, 6.0, 8.0, 8.0).to_path(0.1);
+        let meets = |run, group, other| {
+            let shapes = [(0, Some(1), Cow::Borrowed(&a)), (run, Some(group), Cow::Borrowed(other))];
+            run_shapes_meet(shapes.into_iter(), 1e-3)
+        };
+        assert!(!meets(0, 1, &b), "the same text group");
+        assert!(meets(0, 2, &b), "different text groups");
+        assert!(!meets(1, 2, &b), "different runs");
+        assert!(!meets(0, 2, &c), "separate outlines");
+    }
+}

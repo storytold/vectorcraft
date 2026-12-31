@@ -338,7 +338,7 @@ fn forget_unchanged_make(app: &mut VectorcraftApp, make: &CancelUndo) {
             return;
         }
     }
-    app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+    app.status("Cancel did not undo the repeat because an Action has recorded it.");
 }
 
 /// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
@@ -525,22 +525,22 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let requests = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, requests);
     let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
-        app.status(tl!("Cancel did not undo the repeat because another document is active."));
+        app.status("Cancel did not undo the repeat because another document is active.");
         return;
     };
     if st.reverts != reverts {
         return;
     }
     if st.history.step() != step {
-        app.status(tl!("Cancel did not undo the repeat because the history changed after it was made."));
+        app.status("Cancel did not undo the repeat because the history changed after it was made.");
         return;
     }
     if st.undo_group.is_some() || st.interaction.is_some() {
-        app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
+        app.status("Cancel did not undo the repeat because another edit is in progress.");
         return;
     }
     if make.in_action {
-        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+        app.status("Cancel did not undo the repeat because an Action has recorded it.");
         return;
     }
     let undo_at = app.session.journal.len();

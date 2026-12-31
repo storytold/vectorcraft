@@ -27,6 +27,13 @@ pub(crate) enum EditValidation<'a> {
     },
 }
 
+/// The change an edit makes to the document, the selection and the Repeaters whose placed samples
+/// belong to it, returning the unselected objects to check.
+type EditClosure<'a> = Box<dyn FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<BTreeSet<NodeId>> + 'a>;
+
+/// Checks an edit at each [`EditValidation`] stage, and refuses it with an error.
+type EditValidator<'a> = &'a dyn Fn(EditValidation<'_>) -> Result<()>;
+
 /// One callback identifies the unselected objects to check, and the other validates the edit.
 struct EditChecks<U, V> {
     unselected: U,
@@ -100,7 +107,9 @@ fn refresh_inline_layout(
     Ok((resolved, stored_changed))
 }
 
-/// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds.
+/// Refresh sampled artwork before the inline and area-text layouts that depend on its bounds, and what depends on
+/// the size of the symbols it is in ([`refresh_symbol_dependents`]). Returns whether art that followed those
+/// symbols was snapped back to the pixel grid.
 pub(super) fn refresh_repeater_dependents(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
@@ -109,8 +118,9 @@ pub(super) fn refresh_repeater_dependents(
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
     inputs: Option<cmd::repeater::RenderInputs>,
-) -> Result<()> {
+) -> Result<bool> {
     let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
+    let mut snapped = false;
     let mut previous = None;
     // Refreshed symbol and mask art can change other boundaries' paint, and rerouting can change
     // their shape. Settle samples and layouts in the same edit, bounded by the draw-depth limit.
@@ -121,7 +131,7 @@ pub(super) fn refresh_repeater_dependents(
         let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, inputs)? {
             Some(doc) => doc,
             None if previous.is_some() => doc.clone(),
-            None => return Ok(()),
+            None => break,
         };
         let before_inline = doc.clone();
         let editing = same_symbol_editor || doc.mask_edit.is_some();
@@ -133,24 +143,31 @@ pub(super) fn refresh_repeater_dependents(
         // symbol. Refresh its dimension and connector dependents before the one
         // layout pass below, so that pass also sees any changed connector paths.
         cmd::dimension::refresh(&laid_out, Arc::make_mut(doc))?;
-        let route_changed = reroute_connectors_after_art(doc, selection)?.is_some();
-        let doc = Arc::make_mut(doc);
-        cmd::maskedit::discard_invalid_editor(doc);
-        wrap.refresh_layers(&laid_out, doc)?;
-        if !doc.text_threads.is_empty() {
-            cmd::fileio::reflow_edited_threads(&laid_out, doc);
+        let rerouted = reroute_connectors_after_art(doc, selection)?;
+        snapped |= rerouted.as_ref().is_some_and(|(_, snap)| *snap);
+        let route_changed = rerouted.is_some();
+        let current = Arc::make_mut(doc);
+        cmd::maskedit::discard_invalid_editor(current);
+        wrap.refresh_layers(&laid_out, current)?;
+        if !current.text_threads.is_empty() {
+            cmd::fileio::reflow_edited_threads(&laid_out, current);
         }
-        let mask_changed = editing && cmd::maskedit::sync(doc);
+        let mask_changed = editing && cmd::maskedit::sync(current);
+        let layout_doc = doc.clone();
         // Opening the editor can resample the placed copy. Only edits within that session write back.
-        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
+        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, Arc::make_mut(doc), wrap)?;
+        // The samples can change the size of a symbol.
+        cmd::refresh_symbol_variants(&laid_out, doc, wrap)?;
+        let dependents = refresh_symbol_dependents(&laid_out, Some(&layout_doc), doc, selection, inline_resolved, wrap)?;
+        snapped |= dependents.snapped;
         // The next pass samples art painted with the tiles that show a changed symbol.
-        let tile_changed = cmd::tile_fit::follow_edit_in(&laid_out, doc);
-        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !tile_changed {
-            return Ok(());
+        let tile_changed = cmd::tile_fit::follow_edit(&laid_out, doc);
+        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !dependents.changed && !tile_changed {
+            break;
         }
         previous = Some(before_inline);
     }
-    Ok(())
+    Ok(snapped)
 }
 
 #[cfg(test)]
@@ -275,6 +292,112 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     wrap.refresh_layers(&first_route, current)?;
     if !current.text_threads.is_empty() {
         cmd::fileio::reflow_edited_threads(&first_route, current);
+    }
+    Ok(snapped)
+}
+
+/// What [`refresh_symbol_dependents`] did.
+#[derive(Default)]
+struct SymbolDependents {
+    /// Whether it changed stored art or the layers.
+    changed: bool,
+    /// Whether art was snapped back to the pixel grid.
+    snapped: bool,
+}
+
+/// Settle what depends on the size of the symbols that changed since `before`. Refresh stored routes and
+/// layer attachments, then lay out type again if the first pass sees different symbols than `laid_out`,
+/// if stored routes changed, or if another pass is needed. Without `laid_out`, the type is laid out for the
+/// symbols of `doc`. When type changes size, attachments follow it
+/// and the editing layer writes back to the symbol. Repeat if the symbols change after routing.
+fn refresh_symbol_dependents(
+    before: &Document,
+    laid_out: Option<&Document>,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    resolved: &mut Option<cmd::inline::Resolved>,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<SymbolDependents> {
+    let mut done = SymbolDependents::default();
+    let start = doc.clone();
+    // The document with the symbols that the stored connectors are routed for.
+    let mut settled: Option<Arc<Document>> = None;
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let measured = settled.as_deref().unwrap_or(before);
+        let stale_layout = laid_out.filter(|laid_out| settled.is_none() && !cmd::same_symbols(laid_out, doc));
+        if stale_layout.is_none() && cmd::same_symbols(measured, doc) {
+            break;
+        }
+        let before_route = doc.clone();
+        let routed = cmd::connector::refresh_stored(measured, doc, wrap)?;
+        let routed_for = doc.clone();
+        if routed || stale_layout.is_some() || settled.is_some() {
+            done.snapped |= refresh_layer_attachments(measured, doc, selection, wrap)?;
+            let layout_before = stale_layout.unwrap_or(&before_route);
+            let (layout, layout_snap) = refresh_edit_text_layout(doc, resolved.as_ref(), layout_before, wrap)?;
+            if layout.is_some() {
+                *resolved = layout;
+            }
+            done.snapped |= layout_snap;
+            done.snapped |= refresh_attachments_after_layout(&routed_for, doc, selection, wrap)?;
+        } else {
+            // The type is laid out for these symbols already.
+            done.snapped |= refresh_attachments_after_layout(measured, doc, selection, wrap)?;
+        }
+        done.changed |= routed;
+        settled = Some(routed_for);
+    }
+    let same_layers = start.layers.len() == doc.layers.len() && start.layers.iter().zip(&doc.layers).all(|(a, b)| Arc::ptr_eq(a, b));
+    done.changed |= !same_layers || !cmd::same_symbols(&start, doc);
+    Ok(done)
+}
+
+/// Put the objects on paths whose symbols have another size than in `measured` back at their stops, then
+/// reroute the connectors on the layers. Returns whether art that followed was snapped back to the pixel grid.
+fn refresh_layer_attachments(
+    measured: &Document,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<bool> {
+    let before_place = doc.clone();
+    let mut snapped = false;
+    let placed = cmd::objects_on_path::place_resized(measured, doc);
+    if !placed.is_empty() {
+        let current = Arc::make_mut(doc);
+        snapped |= cmd::keep_aligned_in(current, &placed);
+        // Dimensions follow the objects they measure.
+        snapped |= refresh_rebuilt_art(&before_place, current)?.1;
+        wrap.refresh_layers(&before_place, current)?;
+        if !current.text_threads.is_empty() {
+            cmd::fileio::reflow_edited_threads(&before_place, current);
+        }
+    }
+    snapped |= refresh_connectors_after_art(doc, selection, wrap)?;
+    // The objects and the new routes can be in blend keys.
+    refresh_blend_matches(&before_place, doc);
+    Ok(snapped)
+}
+
+/// Refresh layer attachments for bounds and ports that changed since `measured`. Write any changes
+/// on an editing layer back to its symbol or opacity mask.
+fn refresh_attachments_after_layout(
+    measured: &Document,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<bool> {
+    let before_route = doc.clone();
+    let mut snapped = refresh_layer_attachments(measured, doc, selection, wrap)?;
+    if doc.symbol_edit.is_none() && doc.mask_edit.is_none() {
+        return Ok(snapped);
+    }
+    let doc = Arc::make_mut(doc);
+    if doc.symbol_edit.is_some() {
+        snapped |= cmd::symboledit::sync(&before_route, doc, wrap)?;
+    }
+    if doc.mask_edit.is_some() {
+        cmd::maskedit::sync(doc);
     }
     Ok(snapped)
 }
@@ -552,31 +675,30 @@ fn refresh_after_edit(
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
     let mut resolved = None;
-    let synced_art = (|| -> Result<()> {
+    let synced_art = (|| -> Result<Option<Arc<Document>>> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
             // Route internal connectors before measuring and distributing the symbol.
             let before_route = doc.clone();
             snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
             refresh_blend_matches(&before_route, doc);
         }
-        let (laid_out, layout_snap) = refresh_edit_text_layout(doc, inline_resolved, before, &mut wrap)?;
-        resolved = laid_out;
+        // Inline graphics are symbols: without any, no type changes its size with them.
+        let before_layout = (!doc.symbols.is_empty()).then(|| doc.clone());
+        let (layout, layout_snap) = refresh_edit_text_layout(doc, inline_resolved, before, &mut wrap)?;
+        let laid_out = before_layout.is_some().then(|| doc.clone());
+        resolved = layout;
         snapped |= layout_snap;
+        // Type on a path goes back to its place there when its inline graphics made it another size.
+        if let Some(before_layout) = &before_layout
+            && !cmd::objects_on_path::resized_groups(before_layout, doc).is_empty()
+        {
+            snapped |= refresh_attachments_after_layout(before_layout, doc, selection, &mut wrap)?;
+        }
         // Final symbol art, Shaper fills and Dimension lines can move ports.
         if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
-            let before_route = doc.clone();
-            snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
-            // The new routes can be in blend keys.
-            refresh_blend_matches(&before_route, doc);
-            let doc = Arc::make_mut(doc);
-            if doc.symbol_edit.is_some() {
-                snapped |= cmd::symboledit::sync(&before_route, doc, &mut wrap)?;
-            }
-            if doc.mask_edit.is_some() {
-                cmd::maskedit::sync(doc);
-            }
+            snapped |= refresh_attachments_after_layout(before, doc, selection, &mut wrap)?;
         }
-        Ok(())
+        Ok(laid_out)
     })();
     // Asset Export: assets let go of deleted art.
     if !doc.assets.is_empty() {
@@ -586,15 +708,17 @@ fn refresh_after_edit(
     if !doc.variables.bindings.is_empty() {
         Arc::make_mut(doc).prune_variable_bindings();
     }
-    synced_art?;
+    let laid_out = synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+    // Before the tiles are fitted: a new route can change the size of their art.
+    snapped |= refresh_symbol_dependents(before, laid_out.as_deref(), doc, selection, &mut resolved, &mut wrap)?.snapped;
     // Before the Repeaters sample art painted with the patterns.
     cmd::tile_fit::follow_edit(before, doc);
     // A tile that fits a variant made again here can be in the art that a Repeater samples.
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let before_samples = doc.clone();
-        refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
+        snapped |= refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
         if Arc::ptr_eq(&before_samples, doc) {
             break;
         }
@@ -984,6 +1108,36 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
         EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<impl FnOnce(&T) -> I, impl Fn(EditValidation<'_>) -> Result<()>>,
     ) -> Result<(T, Propagation, bool)> {
+        let mut value = None;
+        let (spread, snapped) = self.edit_compiled_once(
+            label,
+            rename,
+            trimmed,
+            mesh_effect,
+            Box::new(|doc, selection, placed| {
+                let made = f(doc, selection, placed)?;
+                let ids = unselected(&made).into_iter().collect();
+                value = Some(made);
+                Ok(ids)
+            }),
+            EditChecks { unselected: (), validate: &validate, keep_peer_profiles },
+        )?;
+        // Set by every edit that is not refused.
+        value.map(|value| (value, spread, snapped)).ok_or(EngineError::Cancelled)
+    }
+
+    /// The part of [`Self::edit_unwatched`] that is the same for every edit. It has no type parameters,
+    /// so the program holds it once and not once for each of the hundreds of closures it is called
+    /// with. `f` returns the unselected objects to check.
+    fn edit_compiled_once(
+        &mut self,
+        label: &str,
+        rename: Option<(&str, &str)>,
+        trimmed: Option<&[NodeId]>,
+        mesh_effect: MeshEffect<'_>,
+        f: EditClosure<'_>,
+        EditChecks { unselected: (), validate, keep_peer_profiles }: EditChecks<(), EditValidator<'_>>,
+    ) -> Result<(Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -1033,7 +1187,7 @@ impl Session {
             held_keys: held_keys.as_ref(),
             keep_peer_profiles,
         };
-        let result = edited.and_then(|v| {
+        let result = edited.and_then(|mut edited| {
             let settled =
                 settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
@@ -1041,7 +1195,6 @@ impl Session {
             (spread, snapped) = (settled.spread, settled.snapped);
             // Each object is measured once, however many of its points the edit names, and `settle`
             // has measured the selected ones.
-            let mut edited: BTreeSet<NodeId> = unselected(&v).into_iter().collect();
             if !edited.is_empty() {
                 for id in &st.selection.objects {
                     edited.remove(id);
@@ -1066,15 +1219,15 @@ impl Session {
                 st.inline_resolved = settled.inline;
                 wrap_warnings = settled.wrap_warnings;
             }
-            Ok(v)
+            Ok(())
         });
         let r = match result {
-            Ok(v) if !commit => {
+            Ok(()) if !commit => {
                 st.doc = before;
                 st.selection = before_sel;
-                Ok(v)
+                Ok(())
             }
-            Ok(v) => {
+            Ok(()) => {
                 // The clips are settled: the next edit starts from none.
                 if st.doc.has_clipping_records() {
                     Arc::make_mut(&mut st.doc).clear_clipping_records();
@@ -1134,7 +1287,7 @@ impl Session {
                     );
                 }
                 st.record_swatch_edits(&swatch_edits);
-                Ok(v)
+                Ok(())
             }
             Err(e) => {
                 st.doc = before;
@@ -1152,7 +1305,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r.map(|value| (value, spread, snapped))
+        r.map(|()| (spread, snapped))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`
@@ -2217,10 +2370,12 @@ impl Session {
             delivered_swatch_edits: vec![],
             effect: None,
             suppress_subject: false,
+            own_centers: Default::default(),
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             mesh_picks_before_drop: [None, None],
             active_appearance_item: None,
+            preview_removed_point: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
             resumed_rollbacks: 0,
@@ -2332,6 +2487,30 @@ impl Session {
         r
     }
 
+    /// Puts back the new-art paints the next preview starts from, and returns the paints from before the previews that
+    /// build on each other. A preview that starts from `start`, the interaction's paints or the inherited ones, begins a
+    /// new run of them. `last` holds the paints before the run so far and those its last preview left: a field that no
+    /// longer holds what that preview left was changed outside the previews. With `reorders_stops`, this preview or the
+    /// last one gives a gradient's stops another order ([`cmd::gradient::reorders_stops`]), so this one starts from the
+    /// paints before the run.
+    fn start_preview_paint(
+        &mut self,
+        start: Option<&vectorcraft_tools::PaintDefaults>,
+        last: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+        reorders_stops: bool,
+    ) -> vectorcraft_tools::PaintDefaults {
+        if let Some(start) = start {
+            self.paint.clone_from(start);
+        } else if let Some((mut base, left)) = last {
+            take_changed_paints(&mut base, &left, &self.paint);
+            if reorders_stops {
+                self.paint.clone_from(&base);
+            }
+            return base;
+        }
+        self.paint.clone()
+    }
+
     fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         let copies = previews_copy(cmd, params);
         let (feeds_samples, by_tool) = (self.feeds_samples, self.in_tool_actions);
@@ -2344,6 +2523,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
+        self.restore_preview_removed_point();
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
@@ -2353,7 +2533,7 @@ impl Session {
         let new_art_basic = self.prefs.new_art_basic;
         let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
         self.take_back_new_art_weight();
-        let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
+        let (paint, restore_paint, reorders_stops, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -2383,6 +2563,7 @@ impl Session {
                     && (it.preview.is_some() || !it.preview_commands.is_empty())
                     && cmd.starts_with("paint."));
             let paint = it.paint.clone();
+            let reorders_stops = cmd::gradient::reorders_stops(cmd, params) || it.preview.iter().any(|(id, p)| cmd::gradient::reorders_stops(id, p));
             let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
             // A preview that took the new-art paints from the art it drew puts back the paints it
             // started from, which an earlier paint preview may have set.
@@ -2410,29 +2591,13 @@ impl Session {
             st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
-            (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
+            (paint, restore_paint, reorders_stops, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
         self.restore_interaction_mesh_picks(discarded_uid);
         if let Some((uid, edits)) = discarded_swatches {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
-        // The paints before the previews that build on each other: a preview that starts from the
-        // interaction's paints (or from the inherited ones) starts a new run of them. A field that
-        // no longer holds what the last preview left was changed outside the previews.
-        let base = if restore_paint || inherited.is_some() {
-            None
-        } else {
-            last_preview_paint.map(|(mut base, left)| {
-                take_changed_paints(&mut base, &left, &self.paint);
-                base
-            })
-        };
-        if restore_paint {
-            self.paint = paint.clone();
-        } else if let Some(before) = &inherited {
-            self.paint.clone_from(before);
-        }
-        let base = base.unwrap_or_else(|| self.paint.clone());
+        let base = self.start_preview_paint(restore_paint.then_some(&paint).or(inherited.as_ref()), last_preview_paint, reorders_stops);
         self.pending_paint = None;
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
@@ -2831,6 +2996,17 @@ impl Session {
         }
     }
 
+    /// Select the freeform point that the preview on show removed again, as that preview is about to be undone. A
+    /// selection made since stays.
+    fn restore_preview_removed_point(&mut self) {
+        let changed = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.preview_removed_point.take());
+        if let Some(changed) = changed
+            && self.freeform_point == changed.after
+        {
+            self.freeform_point = changed.before;
+        }
+    }
+
     /// Journal the commands run directly in the active document's preview that a cancel or the next
     /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
     /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
@@ -2954,6 +3130,7 @@ impl Session {
         }
         self.preview_effect_origins.clear();
         self.restore_preview_appearance_item();
+        self.restore_preview_removed_point();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.pending_paint = None;
@@ -4077,7 +4254,26 @@ fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::Session;
+    use super::{EngineError, Session};
+
+    #[test]
+    fn an_edit_returns_its_value_and_keeps_only_a_change() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        let start = s.doc().unwrap().doc.title.clone();
+        let mut edit = |title: &str, end: fn() -> super::Result<(i32, bool)>| {
+            let value = s.edit_with_placed_backdrops_if_changed("Rename", |doc, _, _| {
+                doc.title = title.to_owned();
+                end()
+            });
+            let st = s.doc().unwrap();
+            (value.ok(), st.doc.title.clone(), st.history.undo.len() - steps)
+        };
+        assert_eq!(edit("Unchanged", || Ok((7, false))), (Some(7), start.clone(), 0));
+        assert_eq!(edit("Refused", || Err(EngineError::Cancelled)), (None, start, 0));
+        assert_eq!(edit("Changed", || Ok((8, true))), (Some(8), "Changed".to_owned(), 1));
+    }
 
     #[test]
     fn reply_warnings_skips_empty_and_non_string_details() {

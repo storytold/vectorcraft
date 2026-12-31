@@ -114,6 +114,7 @@ fn carried(s: &CharStyle) -> bool {
         v_scale: s.v_scale,
         fill: s.fill.clone(),
         stroke: s.stroke.clone(),
+        stroke_opacity: s.stroke_opacity,
         stroke_width: s.stroke_width,
         stroke_cap: s.stroke_cap,
         stroke_join: s.stroke_join,
