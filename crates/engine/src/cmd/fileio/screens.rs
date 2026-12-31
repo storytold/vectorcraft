@@ -190,6 +190,18 @@ pub(crate) fn safe_file_name(s: &str) -> String {
     name_without_device(&file_part(s))
 }
 
+/// The most bytes [`written_stem`] keeps: file systems hold 255 in a name, with the extension and
+/// what a command adds to the stem (a date, a number).
+const MAX_WRITTEN_STEM: usize = 200;
+
+/// The name without an extension that a document's title `stem` gives a file written without asking
+/// for a name: its first [`MAX_WRITTEN_STEM`] bytes through [`safe_file_name`], or `Untitled` when
+/// nothing is left of it. The cut comes first: it can leave a Windows device name.
+pub fn written_stem(stem: &str) -> String {
+    let safe = safe_file_name(&stem[..stem.floor_char_boundary(MAX_WRITTEN_STEM)]);
+    if safe.trim().is_empty() { "Untitled".into() } else { safe }
+}
+
 /// [`safe_file_name`] without [`file_part`]: drops trailing periods and spaces and puts `-` after a
 /// Windows device name, and keeps every other character, so a source file name with `\` or `:` keeps
 /// it where the file system allows it.
@@ -2876,7 +2888,26 @@ pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::access::naming_in_message;
-    use super::{Output, safe_file_name};
+    use super::{Output, safe_file_name, written_stem};
+
+    /// The name of a file written without asking for one is valid on every system and leaves room
+    /// for an extension, also when the cut takes away what followed a device name.
+    #[test]
+    fn a_written_stem_is_a_valid_file_name() {
+        let device = format!("NUL{}x", " ".repeat(200));
+        let (accents, cut) = ("é".repeat(150), "é".repeat(100));
+        let rows = [
+            ("project.v2", "project.v2"),
+            ("project.v2?", "project.v2-"),
+            ("..", "Untitled"),
+            (" ", "Untitled"),
+            (device.as_str(), "NUL-"),
+            (accents.as_str(), cut.as_str()),
+        ];
+        for (stem, name) in rows {
+            assert_eq!(written_stem(stem), name, "{stem}");
+        }
+    }
 
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.

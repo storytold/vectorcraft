@@ -622,6 +622,21 @@ fn preview_in_browser_opens_the_page() {
     assert!(urls.last().is_some_and(|u| u.starts_with("file://") && u.ends_with("project.v2.html")), "{urls:?}");
 }
 
+/// The page and the images of a document whose title is longer than a file name can be are written
+/// under a shorter name, which an unnamed slice's number still follows.
+#[test]
+fn preview_in_browser_shortens_a_long_title() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-browser-long");
+    let (mut app, _) = app(&dir, false);
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = format!("project.{}", "a".repeat(250));
+    let short = format!("project.{}", "a".repeat(192));
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 30, "height": 20})).unwrap();
+    let r = app.run("file.saveForWeb.browser", json!({"format": "jpg"})).unwrap();
+    let page = std::path::Path::new(r["path"].as_str().unwrap());
+    assert_eq!(page.file_name().unwrap().to_string_lossy(), format!("{short}.html"));
+    assert!(page.with_file_name("images").join(format!("{short}_01.jpg")).is_file(), "{r}");
+}
+
 /// Each preview has its own folder: a second one, from another app or the same one, leaves the
 /// first page and its image as they were.
 #[test]

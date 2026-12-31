@@ -79,9 +79,33 @@ fn the_title_of_a_document_loses_the_extension_of_its_file() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 100, "height": 100, "name": title})).unwrap();
         let st = s.doc_mut().unwrap();
-        (st.recovered, st.path) = (recovered, path.map(Into::into));
+        st.path = path.map(Into::into);
+        if recovered {
+            st.mark_recovered();
+        }
         assert_eq!(st.title_file_stem(), stem, "{title} of {path:?}, recovered: {recovered}");
     }
+}
+
+/// A title entered after Data Recovery named the document loses a known extension as any title does,
+/// and an undo brings back the recovered name, whole.
+#[test]
+fn a_new_title_of_a_recovered_document_loses_its_extension() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "name": "logo.svg"})).unwrap();
+    s.doc_mut().unwrap().mark_recovered();
+    let names = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.name_stem(), st.title_file_stem(), st.title())
+    };
+    let recovered = ("logo.svg".to_string(), "logo.svg".to_string(), "logo.svg [Recovered]".to_string());
+    assert_eq!(names(&s), recovered);
+    s.execute("file.info", &json!({"title": "Poster.svg"})).unwrap();
+    assert!(s.doc().unwrap().recovered, "Save still asks where to save it");
+    assert_eq!(names(&s), ("Poster".to_string(), "Poster".to_string(), "Poster [Recovered]".to_string()));
+    assert_eq!(s.execute("document.export", &json!({"format": "png"})).unwrap()["name"], "Poster.png");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(names(&s), recovered);
 }
 
 #[test]

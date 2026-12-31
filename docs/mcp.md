@@ -26334,7 +26334,7 @@ GIF/JPEG comment, and in a JPEG also as an XMP packet, which `copyright` gives t
 `contact` the author too, and `all` also the title (unless it is an `Untitled-N` name), author title, description,
 keywords and rating, but not the created and modified dates (a packet over 65,504 bytes is left out with a warning); `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
 without `path` the document's title without its file extension (`Poster.svg` gives `Poster`; `project.v2`, whose last part is no
-known extension, and the name of a recovered document without a file stay whole), with the characters Windows does not allow in a file name as `-` and a `-` after
+known extension, and the name Data Recovery gave a document without a file stay whole), with the characters Windows does not allow in a file name as `-` and a `-` after
 a Windows device name. With slices (`slice.list`) each image slice becomes `images/<slice name>.<ext>`, with a `-`
 after a Windows device name such as `aux`. `slices` is `all` (default), `user` (the user and object slices, without the
 auto slices that fill the rest), `selected` or `none` (one image). `user` is an error when the document has slices and
@@ -35121,7 +35121,10 @@ time are `time` (Unix seconds; now by default) in UTC. The copy goes in the docu
 which a document never saved needs (the desktop app asks for one with the folder picker); `format` is a save format
 (`vectorcraft`, `pdf`, `svg`, `svgz`, `ai`, `eps`; the document's own by default). It is written as `file.saveCopy`
 writes, inside the automation roots in force: the document keeps its path, title and modified state, and no undo step
-is made. The command is off where there is no clock (the web). → `{path, format, bytes, warnings}`
+is made. For a document never saved, `<name>` is its title without a folder or a known file extension (`Poster.svg` gives
+`Poster`), cut to 200 bytes, with the characters Windows does not allow in a file name as `-` and a `-` after a Windows
+device name. The command is off where there is no clock (the web).
+→ `{path, format, bytes, warnings}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.saveTimestampedCopy","params":{}}}
@@ -35130,7 +35133,8 @@ is made. The command is off where there is no clock (the web). → `{path, forma
 
 `addon.document.exportAllOpen {folder, format?}` writes a copy of every open document, in tab order, to `folder`,
 each named after its document (`<name>.<ext>`, with `-2`, `-3`… added when that name is taken there or by another
-copy, so no file is replaced). `format` is a save format (`pdf` by default; `svg`, `svgz`, `vectorcraft`, `ai`,
+copy, so no file is replaced; the name of a document never saved comes from its title as for
+`addon.document.saveTimestampedCopy`). `format` is a save format (`pdf` by default; `svg`, `svgz`, `vectorcraft`, `ai`,
 `eps`). Each copy is written as `file.saveCopy` writes it, inside the automation roots in force: every document keeps
 its path, title and modified state, no undo step is made, and the active document stays active. A document that
 can't be written is listed in `failed` and the others are still written (#4920). The desktop app's Export All Open

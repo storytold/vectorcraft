@@ -1307,7 +1307,9 @@ fn save_as_suggests_every_part_of_a_name_with_a_dot() {
         let (mut app, picker, _) = saving_app();
         let st = app.session.doc_mut().unwrap();
         Arc::make_mut(&mut st.doc).title = title.into();
-        st.recovered = recovered;
+        if recovered {
+            st.mark_recovered();
+        }
         let _ = app.run("file.saveAs", json!({}));
         assert_eq!(suggested_name(&picker), Some(format!("{name}.vectorcraft")), "{title}, recovered: {recovered}");
     }

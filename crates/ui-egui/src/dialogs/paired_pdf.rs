@@ -77,7 +77,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         Param::new("cutSuffix", tl!("Cut suffix"), ParamKind::text("_cut")),
     ];
     let values = json!({
-        "name": st.save_stem(),
+        "name": st.written_stem(),
         "cut": suggested(&found.suggested_cut(), false),
         "marks": suggested(&found.marks, true),
         "printSuffix": "_print",
@@ -165,8 +165,8 @@ mod tests {
         assert_eq!(files(true, Some(&folder)), 0, "the document changed");
         assert_eq!(files(false, Some(&folder)), 2, "both files are written");
         assert!(dir.join("Panel_print.pdf").is_file() && dir.join("Panel_cut.pdf").is_file());
-        // The job name starts as the name Save As suggests for the document.
-        for (title, stem) in [("project.v2", "project.v2"), ("Poster.svg", "Poster")] {
+        // The job name starts as the name Save As suggests for the document, made a valid file name.
+        for (title, stem) in [("project.v2", "project.v2"), ("Poster.svg", "Poster"), ("project.v3?", "project.v3-")] {
             std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
             open(&mut app).unwrap();
             let id = picks::open_dialogs(&app).last().unwrap().id;

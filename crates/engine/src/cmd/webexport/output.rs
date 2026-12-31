@@ -589,8 +589,10 @@ pub(super) struct Names<'a> {
 }
 
 impl<'a> Names<'a> {
-    /// The names of an export of the document named `document` ([`crate::DocState::title_file_stem`]).
+    /// The names of an export of the document named `document` ([`crate::DocState::title_file_stem`]), cut to
+    /// [`MAX_RENDERED`] bytes so that the number of an unnamed slice still fits.
     pub(super) fn new(document: &str, s: &'a WebSettings, when: [i64; 6]) -> Self {
+        let document = &document[..document.floor_char_boundary(MAX_RENDERED)];
         Self { o: &s.output_settings, document: document.to_string(), ext: s.format.ext(), when, taken: HashSet::new(), next: HashMap::new() }
     }
 

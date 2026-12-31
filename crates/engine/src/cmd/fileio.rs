@@ -189,7 +189,7 @@ pub use screens::{
     builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
     first_file_at as screen_first_file_at, layers_with_art as screen_layers_with_art, naming_time as screen_naming_time,
     preset_list as screen_export_preset_list, preset_rows as screen_preset_rows, readable_settings as readable_screen_settings,
-    validate_naming as validate_screen_naming,
+    validate_naming as validate_screen_naming, written_stem,
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
