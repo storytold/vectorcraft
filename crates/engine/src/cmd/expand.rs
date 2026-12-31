@@ -36,7 +36,7 @@ pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, disca
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
-use vectorcraft_flatten::outline::stand_in;
+use vectorcraft_flatten::outline::{compound_shape_path, stand_in};
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
 use super::brushsym::InstanceClip;
@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Options",
             [],
             None,
-            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; for a path with an effect that paints its pieces, such as some live-effect plug-ins, fill and gradient go by the fills of the pieces, and are false when the effect can't be applied in full; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill of its own that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
+            "{} what each Expand option would change in the selection → {object, fill, stroke, gradient, appearance, symbolArt?: {fill, stroke, gradient}} (true: something to expand; gradient: a gradient fill that Fill expands (in type, on the outline Object makes of a character, or of the whole type for the type object's own fills), which Expand Gradient To applies to; for a path or compound shape with an effect that paints its pieces, such as some live-effect plug-ins, fill and gradient go by the fills of the pieces, and are false when the effect can't be applied in full; appearance: appearance attributes Expand Appearance expands first, for which Object › Expand… is dimmed in the menus, as it is when object, fill and stroke are all false; symbolArt, when the selection holds symbol instances that Object expands, or when a group whose own fills and strokes it turns into paths adds a stroke, a gradient fill or a pattern fill that nothing else in the selection has: true when only their art or that group holds it, which Fill and Stroke reach only with Object on), strokeArt?: {fill, gradient} (present when a compound shape with a stroke has a gradient or pattern fill, of its own or in those pieces, that nothing else in the selection has: Fill expands it only with Stroke on, which makes the shape a path)",
             has_selection,
             |s, _| {
                 let roots = selected_roots(s)?;
@@ -149,7 +149,7 @@ pub fn has_expandable(s: &Session) -> bool {
     let d = super::dimension::without_kept(&st.doc, &roots);
     let e = Expandable::of(&d, &roots);
     // The menus ask often, so live-effect plug-ins run only when nothing else answers.
-    e.object() || e.fill || e.stroke || (e.unmeasured && Expandable::measured(&d, &roots, false).fill)
+    e.object() || e.fill || e.stroke || (e.unmeasured && Expandable::holds_fill(&d, &roots))
 }
 
 /// Every placed document in `roots` of `d` (at any depth) replaced by an editable copy of the art it
@@ -238,6 +238,18 @@ impl GradientTo {
     }
 }
 
+/// Which fills of the pieces that effects paint [`Expandable`] looks for. Finding them can run plug-ins.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PaintedFills {
+    /// None: [`Expandable::unmeasured`] is set instead.
+    #[default]
+    Skipped,
+    /// Any fill that Fill expands. Once one is found, no more effects run.
+    Any,
+    /// Gradient fills too. Once one is found, no more effects run.
+    All,
+}
+
 /// What the selection holds for each Expand option.
 #[derive(Default)]
 struct Expandable {
@@ -270,9 +282,10 @@ struct Expandable {
     fills_of_stroked: bool,
     /// Leave those fills out: what Expand reaches with Stroke off.
     without_stroke: bool,
-    /// Find the fills of the pieces that effects paint ([`painted_fills`]), which can run plug-ins.
-    measures_painted: bool,
-    /// A path has an effect that paints its pieces, and `fill` and `gradient` leave them out.
+    /// The fills to find of the pieces that effects paint ([`painted_fills`], [`compound_painted_fills`]).
+    painted: PaintedFills,
+    /// A path or compound shape has an effect that paints its pieces, and `fill` and `gradient` leave
+    /// them out. Not set for one in the art of a symbol instance, which gives Object something to expand.
     unmeasured: bool,
 }
 
@@ -285,13 +298,18 @@ impl Expandable {
     /// What `roots` hold, the fills of the pieces that effects paint included. With `without_stroke`,
     /// only the fills that Fill expands with Stroke off.
     fn measured(d: &Document, roots: &[NodeId], without_stroke: bool) -> Self {
-        Self { without_stroke, measures_painted: true, ..Self::default() }.reached(d, roots)
+        Self { without_stroke, painted: PaintedFills::All, ..Self::default() }.reached(d, roots)
+    }
+
+    /// Whether `roots` hold a fill that Fill expands, the fills of the pieces that effects paint included.
+    fn holds_fill(d: &Document, roots: &[NodeId]) -> bool {
+        Self { painted: PaintedFills::Any, ..Self::default() }.reached(d, roots).fill
     }
 
     /// Adds what `roots` hold to an empty `self`.
     fn reached(self, d: &Document, roots: &[NodeId]) -> Self {
         let mut e = self;
-        let (without_stroke, measures_painted) = (e.without_stroke, e.measures_painted);
+        let (without_stroke, painted) = (e.without_stroke, e.painted);
         let drawn = super::effectcmd::DrawnFills::of(d);
         for n in roots.iter().filter_map(|r| d.node(*r)) {
             e.add(d, &drawn, n, only_shapes(d, n));
@@ -308,7 +326,7 @@ impl Expandable {
             let NodeKind::SymbolInstance { symbol, .. } = &inst.kind else { continue };
             let Some(sym) = d.symbols.iter().find(|s| &s.name == symbol) else { continue };
             let inside = only_shapes(d, inst);
-            let mut a = Self { without_stroke, measures_painted, ..Self::default() };
+            let mut a = Self { without_stroke, painted, ..Self::default() };
             if !inst.extras().symbol_overrides.is_empty() {
                 a.add(d, &drawn, &vectorcraft_doc::symbol_overrides::dynamic_art(&sym.art, inst), inside);
             } else if seen.insert((symbol, inside)) {
@@ -318,7 +336,6 @@ impl Expandable {
             e.gradient |= a.gradient;
             e.stroke |= a.stroke;
             e.fills_of_stroked |= a.fills_of_stroked;
-            e.unmeasured |= a.unmeasured;
         }
         e.symbol_art = [e.fill && !own[0], e.stroke && !own[1], e.gradient && !own[2]];
         e
@@ -383,11 +400,15 @@ impl Expandable {
             let baked = c.appearance.effects.iter().any(|e| e.visible);
             if c.is_compound_shape() && (baked || (own_stroke && !e.without_stroke)) {
                 e.fills_of_stroked |= !baked;
-                e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
-                e.fill |= own_pattern;
+                if vectorcraft_render::effects::painting_plugin_draws(c) {
+                    e.add_painted(|| compound_painted_fills(d, c, baked));
+                } else {
+                    e.gradient = e.gradient || (own_gradient && compound_gradient_expands(d, c));
+                    e.fill |= own_pattern;
+                }
             }
             if shape && vectorcraft_render::effects::has_painted_effects(&drawn) {
-                e.add_painted(d, &drawn);
+                e.add_painted(|| painted_fills(d, &drawn));
                 return;
             }
             // Once one is found, the next path is not measured.
@@ -410,17 +431,21 @@ impl Expandable {
         });
     }
 
-    /// Adds the fills of the pieces that the effects of path `l` paint. The effects do not run once a
-    /// gradient is found, as nothing is left to add.
-    fn add_painted(&mut self, d: &Document, l: &Node) {
-        if self.gradient {
+    /// Adds the fills that `find` finds of the pieces that the effects of an object paint. `find` runs
+    /// those effects, so it is not called once nothing is left to add.
+    fn add_painted(&mut self, find: impl FnOnce() -> PieceFills) {
+        let whole = match self.painted {
+            PaintedFills::Skipped => {
+                self.unmeasured = true;
+                return;
+            }
+            PaintedFills::Any => self.fill,
+            PaintedFills::All => self.gradient,
+        };
+        if whole {
             return;
         }
-        if !self.measures_painted {
-            self.unmeasured = true;
-            return;
-        }
-        let found = painted_fills(d, l);
+        let found = find();
         self.fill |= found.fill;
         self.gradient |= found.gradient;
     }
@@ -529,6 +554,14 @@ struct PieceFills {
     gradient: bool,
 }
 
+impl PieceFills {
+    /// Adds the fills of `other`.
+    fn add(&mut self, other: Self) {
+        self.fill |= other.fill;
+        self.gradient |= other.gradient;
+    }
+}
+
 /// [`drawn_fills`] of a path whose effects paint its pieces
 /// ([`has_painted_effects`](vectorcraft_render::effects::has_painted_effects)), whatever fills the path
 /// has of its own. When an effect, or the outline of a stroke one makes, can't be made in full, Fill
@@ -541,6 +574,56 @@ fn painted_fills(d: &Document, l: &Node) -> PieceFills {
     }
 }
 
+/// The fills that Fill expands in the art the canvas draws for compound shape `n` with effects that paint
+/// their pieces ([`painting_plugin_draws`](vectorcraft_render::effects::painting_plugin_draws)), its own or
+/// on its fills and strokes: the fills of those pieces, and the shape's own where no such effect takes
+/// them. A shape without effects of its own is measured as the path that Stroke makes of it, and one with
+/// (`baked`) as the art that Object makes. None when an effect, or the outline of a stroke one makes,
+/// can't be made in full, as for [`painted_fills`].
+fn compound_painted_fills(d: &Document, n: &Node, baked: bool) -> PieceFills {
+    use vectorcraft_render::effects::{drawing_three_d_members, evaluate_container, has_painted_effects, try_live_outlines, try_whole_effects};
+    fn add(d: &Document, n: &Node, found: &mut PieceFills) {
+        if n.is_ruler_guide() {
+            return;
+        }
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            // The area with one of the shape's fills or strokes, which keeps the effects of its own. All of
+            // them run, as one that can't be applied in full keeps the whole shape.
+            let pieces = has_painted_effects(n) || draws_pieces(n);
+            found.add(if pieces { drawn_fills(d, n) } else { piece_fills(d, n) });
+            return;
+        }
+        n.children().into_iter().flatten().for_each(|c| add(d, c, found));
+    }
+    if !baked {
+        return match try_whole_effects(|| compound_shape_path(d, n)) {
+            Ok(Ok(path)) => painted_fills(d, &path),
+            _ => PieceFills::default(),
+        };
+    }
+    let find = || {
+        let mut found = PieceFills::default();
+        if let Some(art) = drawing_three_d_members(false, || evaluate_container(Some(d), n)) {
+            add(d, &art, &mut found);
+        }
+        found
+    };
+    match try_live_outlines(|| try_whole_effects(find)) {
+        Ok(Ok(found)) => found,
+        _ => PieceFills::default(),
+    }
+}
+
+/// The fills that Fill expands of path or compound path `n`, which is not drawn through art of separate
+/// objects. None when it has no outline.
+fn piece_fills(d: &Document, n: &Node) -> PieceFills {
+    if node_path(n).is_none_or(|(path, _)| path.bounds().is_none()) {
+        return PieceFills::default();
+    }
+    let gradient = piece_gradient_expands(d, n);
+    PieceFills { fill: gradient || n.appearance.items.iter().any(|i| pattern_fill(d, i).is_some()), gradient }
+}
+
 /// The fills that Fill expands in the art the canvas draws for path `l`: those of each path and compound
 /// path in it that has an outline, as [`expand_drawn`] takes them. The members of a compound path paint
 /// nothing.
@@ -550,10 +633,7 @@ fn drawn_fills(d: &Document, l: &Node) -> PieceFills {
             return;
         }
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-            if node_path(n).is_some_and(|(path, _)| path.bounds().is_some()) {
-                found.gradient = piece_gradient_expands(d, n);
-                found.fill |= found.gradient || n.appearance.items.iter().any(|i| pattern_fill(d, i).is_some());
-            }
+            found.add(piece_fills(d, n));
             return;
         }
         n.children().into_iter().flatten().for_each(|c| add(d, c, found));
