@@ -7750,6 +7750,21 @@ fn crop_marks_keep_one_shadow_around_the_copies_of_the_fills_and_strokes_of_a_cl
     }
 }
 
+/// A stroke of no weight draws nothing, so its geometry effect does not keep one shadow around the copies of the
+/// fill of a clipping path with Crop Marks.
+#[test]
+fn a_stroke_of_no_weight_leaves_the_shadow_to_each_copy_of_a_clipping_paths_fill() {
+    for (width, each) in [(0.0, true), (4.0, false)] {
+        let copying = transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1, "strokes": true}));
+        let mut n = square(505, vec![shadow(10.0, 0.0, 0.0), copying, crop_marks()]);
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), width);
+        n.appearance = Appearance { effects: n.appearance.effects.clone(), ..look }.into();
+        n.appearance.items[1].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+        n.set_clipping_path(true);
+        assert_eq!(crate::copies_carry_raster(&n.clip_paint().fill.unwrap()), each, "a stroke {width} pt wide");
+    }
+}
+
 /// A red fill and a black stroke 4 pt wide.
 fn stroked() -> Appearance {
     Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 4.0)

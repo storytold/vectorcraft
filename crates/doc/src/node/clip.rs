@@ -1002,12 +1002,16 @@ fn remove_visible_crop_marks(n: &mut Node) {
 }
 
 /// Remove the visible Crop Marks of `fills`, the fills of `source`, whose marks go with its strokes. The raster
-/// effects of both then run around the copies alike ([`crate::NodeExtras::copies_together`]).
+/// effects of both then run around the copies alike ([`crate::NodeExtras::copies_together`]). A stroke of no
+/// weight counts only when its effects draw without it.
 fn leave_marks_to_strokes(fills: &mut Node, source: &Node) {
+    use crate::appearance::AppearanceItem;
     let look = &source.appearance;
-    let reshaped = |i: &crate::appearance::AppearanceItem| {
-        (i.visible() || i.measure_for_marks()) && !i.paint().is_none() && i.effects().iter().any(|e| e.visible && reshapes_path(&e.id))
+    let draws = |i: &AppearanceItem| {
+        let weightless = matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+        ((i.visible() || i.measure_for_marks()) && !i.paint().is_none() && !weightless) || i.paints_without_input()
     };
+    let reshaped = |i: &AppearanceItem| draws(i) && i.effects().iter().any(|e| e.visible && reshapes_path(&e.id));
     if look.has_crop_marks() && look.items.iter().any(reshaped) {
         fills.extras_mut().copies_together = true;
     }
