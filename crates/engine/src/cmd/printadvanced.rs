@@ -28,7 +28,7 @@ use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::effects::MarkedFrames;
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
-use vectorcraft_text::{FontDb, decorations, layout};
+use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
@@ -889,7 +889,7 @@ impl<'a> CharacterOutlines<'a> {
         }
         let text = self.inline_bounds.resolve(text);
         let db = FontDb::global();
-        let drawn = layout(db, &text);
+        let drawn = laid_out(&text);
         if own_ink {
             let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
             if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))
@@ -899,7 +899,7 @@ impl<'a> CharacterOutlines<'a> {
             }
         }
         if inline_candidate {
-            for inline in drawn.inlines {
+            for inline in &drawn.inlines {
                 let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
                 if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
                     return Ok(true);

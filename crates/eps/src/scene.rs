@@ -1719,7 +1719,7 @@ impl<'a> Scene<'a> {
         let fonts = self.fonts;
         let mut type_art = |n: &Node, t: &TextObject| {
             let fonts = fonts?.borrow();
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::laid_out(t);
             let mut shown = |run: &TextRun, _, g: &PositionedGlyph| {
                 matches!(run.style.fill, Paint::Solid { .. }) && fits_a_font(g) && fonts.shows(g.font_id, g.gid, g.outline.elements().len())
             };
@@ -2047,7 +2047,7 @@ impl<'a> Scene<'a> {
             self.note_losses(&shape);
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let layout = vectorcraft_text::laid_out(t);
         if layout.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }

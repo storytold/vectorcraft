@@ -2080,7 +2080,7 @@ impl Writer<'_> {
         }
         let db = vectorcraft_text::FontDb::global();
         let resolved = self.doc.inline_resolved(t);
-        let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
+        let lay = vectorcraft_text::laid_out(&db.font_heights_resolved(&resolved));
         let runs = DrawnRuns {
             inlines: lay.inlines.iter().map(|ig| ig.run).collect(),
             characters: lay.glyphs.iter().chain(&lay.ruby).map(|g| g.run).collect(),

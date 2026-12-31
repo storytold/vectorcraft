@@ -30,6 +30,7 @@ mod kern_order;
 mod kerning_before;
 mod ligature_carets;
 mod mac_fonts;
+mod output_layouts;
 mod packed;
 mod path_joins;
 mod recently_added;

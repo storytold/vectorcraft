@@ -969,7 +969,7 @@ impl<'a> Scene<'a> {
             }
             let db = vectorcraft_text::FontDb::global();
             // One by one: the region can lie between two glyphs.
-            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            return vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
         }
         let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
@@ -1711,7 +1711,7 @@ impl<'a> Scene<'a> {
         // that a font the document carries draws is bound to that font, whose face is kept until
         // the heights are written, and takes its em size in it.
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = vectorcraft_text::in_file_fonts(db, t);
         let t = carried.as_ref().map_or(t, |(bound, _)| bound);
         let resolved = db.font_heights_resolved(t);

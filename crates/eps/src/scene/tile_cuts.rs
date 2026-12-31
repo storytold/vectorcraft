@@ -565,7 +565,7 @@ impl Scene<'_> {
         let mut paints = rows.chain(characters.flatten());
         let first = paints.next();
         let tangled = joined || paints.any(|p| Some(p) != first) || {
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::laid_out(t);
             layout.glyphs.iter().any(|g| g.placed_image().is_some() || g.placed_colour(Affine::IDENTITY).is_some())
         };
         let area = n.visual_bounds_with(&self.symbols).map(|area| {
