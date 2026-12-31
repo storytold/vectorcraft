@@ -169,6 +169,7 @@ pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> 
 /// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
 pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
     ("edit.preferences", "category"),
+    ("edit.preferences", "setting"),
     ("print.printerSetup", "printer"),
     ("ui.brushOptions", "name"),
     ("ui.flattenerPresetsDialog", "selected"),
@@ -452,10 +453,8 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => {
-            crate::prefs_dialog::open(app, s("category").as_deref());
-            Ok(Value::Null)
-        }
+        "edit.preferences" => only_params(p, &["category", "setting"])
+            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]
@@ -605,6 +604,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Err("view.fontMetricGuides takes no parameters".into())
         }
         "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
+        "view.objectCenters" => super::selection_options::takes_no_parameters(id, p).and_then(|()| flag(&mut app.ui.view.object_centers)),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -1047,7 +1047,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.switchSelectionTools" => {
             if app.session.prefs.keep_drawing_tool_during_selection_hold
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
-                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods_for(app, ctx), true)
             {
                 app.canvas.hover_cursor = None;
                 return Some(Ok(json!({"tool": tool})));
@@ -1110,7 +1110,7 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
         app.session.finish_plugin_loads();
     }
-    if !known(&cmd) {
+    if !known(&cmd) && !crate::panels::in_panel_menu(app, &cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
     // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their

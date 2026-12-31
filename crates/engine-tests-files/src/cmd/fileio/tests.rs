@@ -620,6 +620,16 @@ fn content_beats_a_wrong_extension() {
     assert!(detect("x.bin", b"nothing").is_none());
 }
 
+/// A file is taken for one this build reads by the format its start shows: a DWG drawing only where the
+/// drawing decoder is built in, so that elsewhere an importer's size limit applies to it.
+#[test]
+fn a_drawing_counts_as_readable_only_with_its_decoder() {
+    let dwg = b"AC1032\0\0\0\0\0";
+    assert_eq!(detect("x.dwg", dwg).map(|f| f.id), Some("dwg"));
+    assert_eq!(detects_readable("x.dwg", dwg), vectorcraft_cad::dwg::DECODES);
+    assert_eq!((detects_readable("x.bin", b"%PDF-1.7"), detects_readable("x.bin", b"nothing")), (true, false));
+}
+
 #[test]
 fn templates_open_untitled() {
     let mut s = session(100.0, 100.0, 1);

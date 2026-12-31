@@ -1110,7 +1110,8 @@ impl<'a> Writer<'a> {
         let (tag, prefix, attrs) = match g.gradient.kind {
             // A diamond's circle runs through its square's corners.
             GradientKind::Radial | GradientKind::Diamond => {
-                let r = self.num((e - s).hypot());
+                let r = (e - s).hypot();
+                let r = fmt_num(r, apart_decimals(Point::ZERO, Point::new(r, 0.0), self.decimals));
                 let attrs = if (geom.aspect - 1.0).abs() < 1e-9 {
                     let f = geom.focal.map(|f| focal(self, f)).unwrap_or_default();
                     format!(" cx=\"{}\" cy=\"{}\" r=\"{r}\"{f}", self.num(s.x), self.num(s.y))
@@ -1122,11 +1123,11 @@ impl<'a> Writer<'a> {
                 };
                 ("radialGradient", "radial-gradient", attrs)
             }
-            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic | GradientKind::Contour => (
-                "linearGradient",
-                "linear-gradient",
-                format!(" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"", self.num(s.x), self.num(s.y), self.num(e.x), self.num(e.y)),
-            ),
+            GradientKind::Linear | GradientKind::Freeform | GradientKind::Conic | GradientKind::Contour => {
+                let decimals = apart_decimals(s, e, self.decimals);
+                let [x1, y1, x2, y2] = [s.x, s.y, e.x, e.y].map(|v| fmt_num(v, decimals));
+                ("linearGradient", "linear-gradient", format!(" x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\""))
+            }
         };
         let attrs = match g.gradient.spread {
             _ if !spread => attrs,
@@ -1794,7 +1795,8 @@ impl<'a> Writer<'a> {
                 let fid = self.fresh_id("filter");
                 // Only a region given against the object's box reads the box.
                 let user_box = if sf.measured() { self.live_filter_box(n, sf) } else { Rect::ZERO };
-                let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
+                let viewer_box = if sf.measured() { self.viewer_box(n, sf) } else { None };
+                let def = sf.written_xml_on(user_box, viewer_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
                     self.open_effect(n, &format!(" filter=\"url(#{fid})\""), fade.take(), mixes);
@@ -1898,6 +1900,14 @@ impl<'a> Writer<'a> {
             opened.push(EffectGroup::isolated());
         }
         (opened, live_filter_written)
+    }
+
+    /// The box of `n` without its strokes in the user space of its live SVG filter `sf`, as an SVG viewer
+    /// measures it.
+    fn viewer_box(&self, n: &Node, sf: &vectorcraft_effects::svg_filter::SvgFilterFx) -> Option<Rect> {
+        let mut shown = without_template_layers(n);
+        shown.transform(sf.to_doc().inverse(), false);
+        shown.geometric_bounds_with(&self.symbol_lookup.unmeasured())
     }
 
     /// The box of `n` in the user space of its live SVG filter `sf`, which a region given against the
@@ -2835,6 +2845,59 @@ mod freeform_pixel_tests {
         let (row, wide_row) = (64 * 4, 67 * 4);
         let inside: Vec<u8> = rgba.chunks(wide_row).skip(1).flat_map(|r| r[2 * 4..2 * 4 + row].to_vec()).collect();
         assert_eq!(inside, own);
+    }
+}
+
+/// The decimals, at least `least` and past it at most 12, that keep the gradient ends `a` and `b` apart: when `least`
+/// decimals round both to one point, where a gradient draws in its last color alone, enough for three digits of their
+/// distance.
+fn apart_decimals(a: Point, b: Point, least: u8) -> u8 {
+    let same = |a: f64, b: f64| fmt_num(a, least) == fmt_num(b, least);
+    if a == b || !same(a.x, b.x) || !same(a.y, b.y) {
+        return least;
+    }
+    let decimals = (2.0 - a.distance(b).log10()).ceil();
+    if decimals.is_finite() { least.max(decimals.min(12.0) as u8) } else { least }
+}
+
+#[cfg(test)]
+mod tiny_gradient_tests {
+    use super::*;
+    use vectorcraft_color::{Gradient, GradientStop};
+    use vectorcraft_doc::{Appearance, Document};
+
+    /// A gradient shorter than the numbers of the file can tell keeps its two ends apart, and one that is long enough
+    /// keeps the chosen decimals.
+    #[test]
+    fn a_tiny_gradient_keeps_its_ends_apart_at_one_decimal() {
+        let svg = |kind: GradientKind, length: f64| {
+            let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+            let mut paint = GradientPaint::new(Gradient::new(kind, stops));
+            paint.geom = Some(vectorcraft_color::GradientGeom {
+                start: Point::new(20.0, 30.0),
+                end: Point::new(20.0 + length, 30.0),
+                aspect: 1.0,
+                focal: None,
+            });
+            let mut doc = Document::new(100.0, 100.0);
+            let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0));
+            let n = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, n).unwrap();
+            crate::export(&doc, &crate::ExportOptions { decimals: 1, ..Default::default() })
+        };
+        for (kind, length, written) in [
+            (GradientKind::Linear, 0.02, r#" x1="20" y1="30" x2="20.02" y2="30""#),
+            (GradientKind::Linear, 40.06, r#" x1="20" y1="30" x2="60.1" y2="30""#),
+            (GradientKind::Radial, 0.02, r#" cx="20" cy="30" r="0.02""#),
+            (GradientKind::Radial, 40.06, r#" cx="20" cy="30" r="40.1""#),
+        ] {
+            let svg = svg(kind, length);
+            assert!(svg.contains(written), "{written}: {svg}");
+        }
+        // More decimals than the most it asks for stay as they are.
+        assert_eq!(apart_decimals(Point::ZERO, Point::new(1e-20, 0.0), 14), 14);
+        assert_eq!(apart_decimals(Point::ZERO, Point::new(1e-20, 0.0), 1), 12);
     }
 }
 

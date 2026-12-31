@@ -1750,7 +1750,11 @@ fn over_raster_margin(cx: &ToolContext, p: Point) -> bool {
 fn over_raster_margin_with(cx: &ToolContext, p: Point, mut measure: impl FnMut(&Node) -> Option<Rect>) -> bool {
     let symbols = cx.doc.symbol_boxes();
     // A Rasterize image that Transform effects place is over the pointer where they put it.
-    let evaluate = |n: &Node| vectorcraft_effects::drawn_container(Some(cx.doc), n).or_else(|| placed_image_areas(&symbols, n));
+    let evaluate = |n: &Node| {
+        let drawn = || vectorcraft_effects::drawn_container(Some(cx.doc), n);
+        let placed = || placed_image_areas(&symbols, n);
+        if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) { placed().or_else(drawn) } else { drawn().or_else(placed) }
+    };
     over_raster_margin_with_evaluator(cx, p, &mut measure, evaluate)
 }
 
@@ -3697,7 +3701,7 @@ impl SelectionTool {
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
             ) && m == Mods::default()
             {
-                return vec![Action::Dialog("repeaterStyle".into(), json!({ "id": top.0 }))];
+                return vec![Action::Dialog("repeaterOptions".into(), json!({ "id": top.0 }))];
             }
             // A symbol instance: its symbol is edited in symbol editing mode, except one inside
             // the art of a symbol already being edited.

@@ -441,6 +441,18 @@ impl Carry {
         self.1.extend(more.1);
     }
 
+    /// The map that all the steps make together, the identity without any. `None` when a step moves
+    /// gradients from box to box, and when the pass left out a Transform effect ([`Self::skipped`]).
+    pub(crate) fn map(&self) -> Option<Affine> {
+        if self.skipped() {
+            return None;
+        }
+        self.0.iter().try_fold(Affine::IDENTITY, |all, step| match step {
+            CarryStep::Affine { m, .. } => Some(*m * all),
+            CarryStep::Boxes { .. } => None,
+        })
+    }
+
     /// Did the pass leave out a Transform effect that moves the art once ([`Self::hide_skipped`])?
     pub fn skipped(&self) -> bool {
         !self.1.is_empty()

@@ -1064,6 +1064,16 @@ impl Tool for CurvatureTool {
     fn busy(&self) -> bool {
         self.drag.is_some()
     }
+    /// The object a new point snaps to, or with Alt the path whose end a press goes on from: a plain press
+    /// on that end selects and moves the point. None during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        let (snapped, tol) = (self.snap.hover_object(cx, p), point_tol(cx));
+        if self.busy() || (snapped.is_none() && !self.snap.may_have_anchor_near(cx, p, tol)) {
+            return None;
+        }
+        let end = || anchor_in(cx, editable_paths(cx), p, tol).map(|(id, ..)| id);
+        crate::pen::placed_or_continued(self.cursor(cx, p, mods), snapped, || if mods.alt { end() } else { None })
+    }
     /// The draft continues from its last anchor. Outside a draft, it continues from the selected end.
     fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
         if let Some(drawing) = self.drawing(cx) {

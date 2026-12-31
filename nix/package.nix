@@ -187,14 +187,21 @@ rustPlatform.buildRustPackage {
 
     # Licences for everything embedded in the binaries.
     doc=$out/share/doc/vectorcraft
-    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md assets/*/OFL*.txt assets/*/LICENSE-*.txt; do
-      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$(basename "$f")"; fi
+    for f in README.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md ASSETS.md; do
+      if [ -f "$f" ]; then install -Dm644 "$f" "$doc/$f"; fi
     done
-    if [ -d licenses ]; then cp -r licenses $doc/; fi
+    # At the paths that NOTICE names.
+    (. packaging/env.sh; copy_bundled_font_licences "$doc/assets/fonts/OFL-"; copy_notice_licenses "$doc")
   ''
   + lib.optionalString (craft-fonts != null) ''
-    for lic in ${toString craft-fonts}/fonts/*/OFL.txt; do
-      install -Dm644 "$lic" "$doc/OFL-$(basename "$(dirname "$lic")").txt"
+    for dir in "${toString craft-fonts}"/fonts/*; do
+      [ -d "$dir" ] || continue
+      if [ -f "$dir/OFL.txt" ] && [ -s "$dir/OFL.txt" ]; then
+        install -Dm644 "$dir/OFL.txt" "$doc/OFL-$(basename "$dir").txt"
+      elif [ -n "$(find -L "$dir" -type f -name '*.[ot]t[fc]')" ]; then
+        echo "error: $dir has no license (OFL.txt)" >&2
+        exit 1
+      fi
     done
   ''
   + lib.optionalString isLinux ''

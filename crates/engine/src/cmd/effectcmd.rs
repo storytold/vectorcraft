@@ -1364,16 +1364,19 @@ fn halftone_hides_every_cmyk_ink(params: &Value) -> bool {
 /// Whether validated parameters leave a Vector Halftone unchanged, including values supplied by its
 /// defaults (an ink's angle and visibility among them).
 fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
-    if effect.id != vectorcraft_render::effects::addons::halftone::HALFTONE {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, INKS, ink_keys};
+    if effect.id != HALFTONE {
         return false;
     }
     let Some(given) = params.as_object() else { return true };
-    // Stored CMYK settings with every ink hidden draw all four inks, and an edit stores the inks it
-    // leaves out as shown, so a value equal to a stored hidden ink is still a change.
-    if !given.is_empty() && halftone_hides_every_cmyk_ink(&effect.params) {
-        return false;
+    let mut current = effects::merged_params(&effect.id, &effect.params);
+    // Stored CMYK settings with every ink hidden draw all four inks, so the edit is compared with all of them
+    // shown: hiding one is a change, and repeating another value is none.
+    if halftone_hides_every_cmyk_ink(&effect.params) {
+        for (ink, ..) in INKS {
+            current[ink_keys(ink).1] = true.into();
+        }
     }
-    let current = effects::merged_params(&effect.id, &effect.params);
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }
 
