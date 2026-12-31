@@ -864,8 +864,8 @@ pub(crate) enum Left {
     Unchanged,
     /// The new content, whole: only the folder could not be flushed afterwards.
     Written,
-    /// A part of the new content. The error names where the whole content is kept, and the file as
-    /// it was.
+    /// A part of the new content or, on Windows, no file where there was one. The error names where the
+    /// whole content is kept, and the file as it was.
     Damaged,
 }
 
@@ -1062,6 +1062,44 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
     EngineError::Other(format!("{path}: {error}"))
 }
 
+/// Whether the limits in force allow `path` to be read ([`crate::file_access::check_read`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn readable(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok())
+}
+
+/// `why` the file at `path` could not be opened, with the copies that a save cut short left of a file of
+/// that name ([`vectorcraft_format::copies_left_by_a_save`]): the file itself can be cut short or
+/// missing then. Nothing is looked at when `path` may not be read, and only copies that may be read are
+/// named.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn naming_copies_left(path: &str, why: String) -> String {
+    const MOST: usize = 4;
+    let path = std::path::Path::new(path);
+    if !readable(path) {
+        return why;
+    }
+    let copies = vectorcraft_format::copies_left_by_a_save(path, readable);
+    let named: Vec<_> = copies.iter().filter_map(|copy| copy.to_str()).take(MOST).collect();
+    if named.is_empty() {
+        return why;
+    }
+    format!("{why}. A save that was cut short left these copies of a file with this name: {}", named.join(", "))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn naming_copies_left(_: &str, why: String) -> String {
+    why
+}
+
+/// [`naming_copies_left`] for `error`. A canceled open and other typed errors stay as they are.
+pub(super) fn naming_kept_copies(path: Option<&str>, error: EngineError) -> EngineError {
+    match (path, error) {
+        (Some(path), EngineError::Other(why)) => EngineError::Other(naming_copies_left(path, why)),
+        (_, error) => error,
+    }
+}
+
 /// [`write_file`] with what `fill` writes into the file (a save streamed into it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
@@ -1118,7 +1156,10 @@ pub(super) fn write_save_file_noted(
     if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
         *metadata = staged.map(|w| metadata_of_written(w, path));
     }
-    written.map_err(|e| save_write_error(path, e))
+    written.map_err(|e| save_write_error(path, e))?;
+    let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    vectorcraft_format::remove_unfinished(std::path::Path::new(path), readable, writable);
+    Ok(())
 }
 
 /// The metadata of the file at `path` when it is the file that had the metadata `written` before it

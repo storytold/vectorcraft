@@ -55,7 +55,11 @@ mod atomic;
 mod folder_flush;
 mod legacy;
 mod stream;
+#[cfg(not(target_arch = "wasm32"))]
+mod unfinished;
 mod unpack;
+#[cfg(windows)]
+mod windows_replace;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -76,8 +80,9 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, sync_file, write_atomic,
-    write_atomic_checked, write_atomic_checked_with, write_atomic_with, write_atomic_with_check, write_new_checked, write_new_with,
+    OverwriteError, keep_permissions, name_taken, names_kept_content, overwrite_cut_short, parent_flushed, put_in_place, read_only_location,
+    sync_file, write_atomic, write_atomic_checked, write_atomic_checked_with, write_atomic_with, write_atomic_with_check, write_new_checked,
+    write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -89,7 +94,11 @@ pub use craft_vectorcraft_format::{
 #[cfg(all(unix, not(target_arch = "wasm32"), feature = "test-access"))]
 pub use folder_flush::fail_next_folder_flush;
 use stream::{Counted, Out};
+#[cfg(not(target_arch = "wasm32"))]
+pub use unfinished::{copies_left_by_a_save, remove_unfinished};
 use unpack::Limits;
+#[cfg(windows)]
+pub use windows_replace::put as replace_keeping_permissions;
 
 /// The newest version VectorCraft writes and opens. The shared envelope crate also accepts version 7,
 /// for live hearts, arrows and gears, which this document model does not hold: such a file is

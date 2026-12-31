@@ -124,6 +124,12 @@ if ($productName -eq 'VectorCraft Nightly') {
 if ($productName -cne 'VectorCraft') {
   throw "the executable has no stable VERSIONINFO (ProductName '$productName'); rebuild with the resource compiler available"
 }
+foreach ($name in 'vectorcraft-cli.exe', 'vectorcraft_thumbnail_handler.dll') {
+  $productName = (Get-Item -LiteralPath (Join-Path $Bin $name)).VersionInfo.ProductName
+  if ($productName -cne 'VectorCraft') {
+    throw "$name has no stable VERSIONINFO (ProductName '$productName'); rebuild with the resource compiler available"
+  }
+}
 
 # Check both binaries' PE headers before packaging. Machine (COFF header) must match -Arch, so an
 # x64 build can never ship labelled arm64. Subsystem (optional header): 2 = Windows GUI, 3 = console.
