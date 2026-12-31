@@ -4,6 +4,8 @@
 
 use super::closed_subpaths;
 use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, ParamCurveExtrema, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
+use std::collections::HashMap;
+use vectorcraft_doc::ParaDirection;
 use vectorcraft_text::mirrored_char;
 
 /// The brackets and signs that point to the left or are closed there. The ones that mirror them do so at
@@ -42,14 +44,77 @@ fn points_left(c: char, outline: &BezPath) -> Option<bool> {
 
 /// The characters of `text`, in their order, with each bracket that is set right to left as the one that
 /// mirrors it: those drawn become those typed, and those typed become those drawn.
-pub(crate) fn turned_brackets(text: &str) -> Vec<char> {
+pub(super) fn turned_brackets(text: &str) -> Vec<char> {
     let mut chars: Vec<char> = text.chars().collect();
-    for (c, right_to_left) in chars.iter_mut().zip(vectorcraft_text::set_right_to_left(text)) {
+    for (c, right_to_left) in chars.iter_mut().zip(vectorcraft_text::set_right_to_left(text, None)) {
         if right_to_left && let Some(mirror) = paired(*c) {
             *c = mirror;
         }
     }
     chars
+}
+
+/// The quotation marks that open a quotation in some languages and close it in others.
+const QUOTES: &str = "«»‹›";
+
+/// Types the brackets of a line that make pairs. `chars` are its characters as the file draws them, each with
+/// a value of the caller's, and `turned` says for each one in which stretch it is set right to left, if it is:
+/// the brackets of a pair in one such stretch change places, so each is typed as the other. A pair set left to
+/// right stays. Characters that are `authored` are typed already, but one can be the partner of a bracket that
+/// isn't. Returns which brackets are left: those without a partner that is set as they are ([`type_unpaired`]).
+pub(crate) fn type_pairs(chars: &mut [(char, usize)], turned: &[Option<usize>], authored: &[bool]) -> Vec<bool> {
+    let mut unpaired = vec![false; chars.len()];
+    // The brackets that wait for the one that closes them, for each kind.
+    let mut open: HashMap<char, Vec<usize>> = HashMap::new();
+    let mut pairs = Vec::new();
+    for (i, &(c, _)) in chars.iter().enumerate() {
+        let Some(mirror) = paired(c) else { continue };
+        if let Some(left) = unpaired.get_mut(i) {
+            *left = authored.get(i) != Some(&true);
+        }
+        let (opens, quote) = (POINTS_LEFT.contains(c), QUOTES.contains(c));
+        let partner = if opens && !quote { None } else { open.get_mut(&mirror).and_then(Vec::pop) };
+        match partner {
+            Some(partner) => pairs.push([partner, i]),
+            None if opens || quote => open.entry(c).or_default().push(i),
+            None => {}
+        }
+    }
+    for pair in pairs {
+        let [first, second] = pair.map(|i| turned.get(i).copied().flatten());
+        if first != second {
+            continue;
+        }
+        for i in pair {
+            if let (Some((c, _)), Some(left)) = (chars.get_mut(i), unpaired.get_mut(i)) {
+                *c = paired(*c).filter(|_| first.is_some()).unwrap_or(*c);
+                *left = false;
+            }
+        }
+    }
+    unpaired
+}
+
+/// Types the brackets of a line that are `unpaired`, which `chars` holds as the file draws them. `order` is the
+/// order in which the line is read, with the paragraph direction `direction`: where the layout then sets such
+/// a bracket right to left, it draws the one that mirrors it, so that one is typed.
+pub(crate) fn type_unpaired(chars: &mut [(char, usize)], order: &[usize], unpaired: &[bool], direction: ParaDirection) {
+    if !unpaired.contains(&true) {
+        return;
+    }
+    let left = |i: usize| unpaired.get(i) == Some(&true);
+    // As the file draws them, these brackets can pair with one another in this order, which would set them
+    // otherwise. A sign that pairs with nothing stands for each.
+    let line: String = order.iter().filter_map(|&i| if left(i) { Some('|') } else { chars.get(i).map(|(c, _)| *c) }).collect();
+    for (&i, right_to_left) in order.iter().zip(vectorcraft_text::set_right_to_left(&line, Some(direction))) {
+        if right_to_left
+            && left(i)
+            && let Some((c, _)) = chars.get_mut(i)
+            && let Some(mirror) = paired(*c)
+        {
+            *c = mirror;
+        }
+    }
 }
 
 /// How the ink of an outline is spread.

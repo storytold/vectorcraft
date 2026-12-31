@@ -311,6 +311,22 @@ fn joined_letters_in_mixed_text_measure_as_they_show() {
     }
     let alone = "(A) stringwidth pop (\\310) stringwidth pop add (\\311) stringwidth pop add (1) stringwidth pop add";
     check(&format!("{setup} {alone} (A\\310\\3111) stringwidth pop sub abs 0.1 gt"));
+    // The outline of the number, the last one, lies where the joined letters end.
+    let right = |text: &str| format!("newpath 10 20 moveto ({text}) true charpath pathbbox pop exch pop exch pop");
+    let (whole, number) = (right("A\\310\\3111"), right("1"));
+    check(&format!("{setup} {whole} {number} sub (A\\310\\311) stringwidth pop sub abs 0.01 lt"));
+}
+
+/// The extra movement of a code of both directions is put after the character drawn at its right end, so its
+/// own characters stay together.
+#[test]
+fn a_code_of_both_directions_is_tracked_after_its_rightmost_character() {
+    let r = helvetica_with("dup 200 /uni004105D00031 put", "10 20 moveto (\\310) [90] xshow");
+    let t = texts(&r);
+    let [t] = t.as_slice() else { panic!("{t:#?}") };
+    assert_eq!(t.plain_text(), "A\u{5D0}1");
+    let tracked: Vec<_> = t.runs.iter().filter(|run| run.style.tracking != 0.0).map(|run| run.text.as_str()).collect();
+    assert_eq!(tracked, ["\u{5D0}"]);
 }
 
 /// Start a stretch at a mark that tracking cannot reach in either writing direction.
