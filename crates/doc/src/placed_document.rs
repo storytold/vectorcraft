@@ -1235,6 +1235,33 @@ pub fn output_reads() -> Option<u64> {
     OUTPUT.with_borrow(|output| output.as_ref().map(|output| output.number))
 }
 
+thread_local! {
+    static KNOWN_FILES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, outside [`OutputReads`], a file on this thread that was read before and is not the one
+/// its placed document shows need not be read again until its size or its modification time changes
+/// ([`skips_known_files`]): for commands that a drag of a setting runs again and again.
+#[must_use]
+pub struct KnownFiles(bool, PhantomData<std::rc::Rc<()>>);
+
+impl KnownFiles {
+    pub fn skip() -> Self {
+        Self(KNOWN_FILES.replace(true), PhantomData)
+    }
+}
+
+impl Drop for KnownFiles {
+    fn drop(&mut self) {
+        KNOWN_FILES.set(self.0);
+    }
+}
+
+/// Whether [`KnownFiles`] is alive on this thread and no output is being made on it.
+pub fn skips_known_files() -> bool {
+    KNOWN_FILES.get() && output_reads().is_none()
+}
+
 /// Whether `p`'s file could not be read again for the output being made on this thread.
 fn failed_for_output(p: &PlacedDocument) -> bool {
     OUTPUT.with_borrow(|output| output.as_ref().is_some_and(|output| !output.failed.is_empty() && output.failed.contains(&file_try(p))))
@@ -4586,13 +4613,20 @@ impl Document {
     /// [`read`] instead, and the art that effects and live objects make of them with
     /// [`crate::SymbolBoxes::placed_resources`].)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS), None, false).0
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, false, None).0
+    }
+
+    /// [`Self::with_placed_art`] for the objects that show the placed documents of `keys`: a file that
+    /// only other objects of the layers place is not read or mounted. The files placed in symbols, graph
+    /// designs, patterns and brushes are.
+    pub fn with_placed_art_of(&self, keys: &HashSet<String>) -> Cow<'_, Document> {
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, false, Some(keys)).0
     }
 
     /// [`Self::with_placed_art`] with the template sublayers that drawing leaves out of the art and
     /// its resources: what [`Self::placed_as_groups`] makes editable groups from.
     pub fn with_editable_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS), None, true).0
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, true, None).0
     }
 
     /// Whether the placed documents of `key` show nothing in this document, whose files are mounted
@@ -4605,7 +4639,7 @@ impl Document {
     /// one, in [`Self::with_placed_art`], or with `editable` in [`Self::with_editable_placed_art`],
     /// because they are [`MAX_DEPTH`] files deep or past the first [`MAX_PLACED_READS`].
     pub fn placed_past_limits(&self, editable: bool) -> usize {
-        let (mounted, _) = self.collect_placed_art(Some(MAX_PLACED_READS), None, editable);
+        let (mounted, _) = self.collect_placed_art(Some(MAX_PLACED_READS), None, editable, None);
         // Mounting notes each of them under the name of its preview.
         let made_here = |key: &str| key.starts_with(RESOURCE_PREFIX) && key.ends_with("/preview") && !self.placed_preview_read_limit.contains(key);
         mounted.placed_preview_read_limit.iter().filter(|key| made_here(key)).count()
@@ -4719,22 +4753,31 @@ impl Document {
     /// inspection reached its cumulative nested placement limit. Bitmap drawing reads directly.
     pub fn with_bitmap_placed_art(&self) -> (Cow<'_, Document>, bool) {
         const MAX_BITMAP_INSPECTION_PLACEMENTS: usize = 4096;
-        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS), false)
+        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS), false, None)
     }
 
+    /// With `keys`, the placed documents in the layers that have another key are left out.
     fn collect_placed_art(
         &self,
         nested_read_limit: Option<usize>,
         nested_inspection_limit: Option<usize>,
         editable: bool,
+        keys: Option<&HashSet<String>>,
     ) -> (Cow<'_, Document>, bool) {
         let mut placements = Vec::new();
         let mut seen = BTreeSet::new();
-        self.visit_placed(|_, p| {
-            if seen.insert(p.key.clone()) {
-                placements.push(p.clone());
-            }
-        });
+        // The layers are the first roots.
+        for (i, root) in roots(self).enumerate() {
+            let wanted = keys.filter(|_| i < self.layers.len());
+            walk_all(root, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind
+                    && wanted.is_none_or(|keys| keys.contains(&p.key))
+                    && seen.insert(p.key.clone())
+                {
+                    placements.push(PlacedDocument::clone(p));
+                }
+            });
+        }
         if let Some(dependencies) = self.placed_reads.dependencies() {
             let art: Vec<_> = roots(self).map(Arc::as_ref).collect();
             placements.extend(dependencies(self, &art).into_iter().filter(|p| seen.insert(p.key.clone())));
@@ -8972,7 +9015,7 @@ pub(crate) mod tests {
         assert_eq!(previews, 1);
         assert_eq!(output.placed_preview_read_limit.len(), 1);
 
-        let (capped, incomplete) = d.collect_placed_art(None, Some(12), false);
+        let (capped, incomplete) = d.collect_placed_art(None, Some(12), false, None);
         assert!(incomplete);
         assert!(capped.placed_preview_read_limit.is_empty());
         assert_eq!(children.iter().filter(|child| capped.images.contains_key(&format!("{}pixel", prefix(&child.key)))).count(), 12);

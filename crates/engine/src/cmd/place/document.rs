@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
@@ -460,6 +460,14 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
         return None;
     }
+    // Taken before the file is read, so that a change during the read makes it out of date.
+    let stamp = p.link.hash.as_ref().and_then(|_| fileio::file_stamp(&path));
+    if let (Some(expected), Some(stamp)) = (&p.link.hash, stamp)
+        && vectorcraft_doc::placed_document::skips_known_files()
+        && is_other_file(&path, stamp, expected)
+    {
+        return None;
+    }
     let bytes = read_linked_file(&path)?;
     let hash = std::cell::OnceCell::new();
     let fingerprint = || hash.get_or_init(|| hash_bytes(&bytes));
@@ -469,7 +477,46 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         vectorcraft_doc::placed_document::note_path_hash_for_output(&path, size, || fingerprint().clone());
         expected == fingerprint()
     });
+    if let Some(stamp) = stamp.filter(|_| !same) {
+        note_other_file(&path, stamp, fingerprint());
+    }
     same.then_some(bytes)
+}
+
+/// A file's size and modification time in milliseconds ([`fileio::file_stamp`]).
+type FileStamp = (u64, Option<u64>);
+
+/// The files that were read and were not the ones their placed documents show, by path, each with its
+/// stamp and its fingerprint then.
+static OTHER_FILES: Mutex<BTreeMap<String, (FileStamp, String)>> = Mutex::new(BTreeMap::new());
+
+/// The most files in [`OTHER_FILES`].
+const MAX_OTHER_FILES: usize = 1024;
+
+/// How long before it is read a file has to be written, in milliseconds, for its stamp to tell a later
+/// change: file systems give two writes close together the same time.
+const SETTLED_AFTER: u64 = 2_000;
+
+/// Whether the file at `path`, which has the stamp `stamp` now, was read before with that stamp and has
+/// another fingerprint than `expected`.
+fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
+    let files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    files.get(path).is_some_and(|(at, hash)| *at == stamp && hash != expected)
+}
+
+/// Note that the file read at `path`, which had the stamp `stamp`, has the fingerprint `hash`.
+fn note_other_file(path: &str, stamp: FileStamp, hash: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let settled = stamp.1.is_some_and(|written| written.saturating_add(SETTLED_AFTER) <= now);
+    let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !settled {
+        files.remove(path);
+        return;
+    }
+    if files.len() >= MAX_OTHER_FILES && !files.contains_key(path) {
+        files.clear();
+    }
+    files.insert(path.to_owned(), (stamp, hash.to_owned()));
 }
 
 /// Whether the file at `path` was read for the output being made on this thread
@@ -2397,7 +2444,7 @@ mod tests {
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::placed_document::{MAX_DEPTH, OutputReads, prime_with_inks, read, unread_links};
+    use vectorcraft_doc::placed_document::{KnownFiles, MAX_DEPTH, OutputReads, prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
         Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
@@ -2637,6 +2684,53 @@ mod tests {
         assert_eq!(search(b"other"), (1, 1));
         drop(output);
         assert_eq!(search(b"first"), (0, 1), "the next output reads it");
+    }
+
+    /// A linked file that was replaced by another one is not read again for a 3D effect's settings while
+    /// its size and its modification time stay. An output reads it, and so does a placed document that shows
+    /// the file that is there now.
+    #[test]
+    fn a_replaced_file_is_read_again_for_settings_once_it_changes() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = Folder::new("replaced-known");
+        let path = dir.file("card.pdf");
+        let replace = |bytes: &[u8], seconds: u64| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
+        let linked = |bytes: &[u8]| PlacedDocument {
+            link: LinkInfo { hash: Some(super::hash_bytes(bytes)), ..LinkInfo::new(path.as_str()) },
+            key: "replaced-known".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        // The bytes that the document gets, and how often the file was opened.
+        let read_again = |p: &PlacedDocument| {
+            LINKED_TRIES.take();
+            let bytes = super::read_file_again(p);
+            (bytes, LINKED_TRIES.take().len())
+        };
+        let shown = linked(b"shown");
+        replace(b"other", 1_000_000_000);
+
+        let known = KnownFiles::skip();
+        assert_eq!(read_again(&shown), (None, 1), "the first setting");
+        assert_eq!(read_again(&shown), (None, 0), "the same file");
+        assert_eq!(read_again(&linked(b"other")), (Some(b"other".to_vec()), 1), "the file that is there");
+        let output = OutputReads::begin();
+        assert_eq!(read_again(&shown), (None, 1), "an output");
+        drop(output);
+        replace(b"shown", 1_000_000_010);
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a later file of the same size");
+        drop(known);
+        replace(b"other", 1_000_000_020);
+        assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 1)], "outside the settings");
     }
 
     /// An image in the art of a stored brush counts as a link of the file, also when nothing is stored
