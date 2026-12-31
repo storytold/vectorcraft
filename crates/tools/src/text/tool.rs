@@ -837,8 +837,8 @@ impl Tool for TypeTool {
             // The empty paragraph after a final return can have no line without setting overflow.
             at > line.end && text.get(line.end..) == Some("\n")
         };
-        let caret_line = |at| {
-            if caret_is_overset(at) {
+        let caret_line = |at, overset: bool| {
+            if overset {
                 return None;
             }
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
@@ -869,17 +869,17 @@ impl Tool for TypeTool {
                 Some(r) if !r.is_empty() => under(&mut o, pe.range.start + r.start..pe.range.start + r.end, 2.5),
                 _ => {
                     let at = pe.range.start + pe.active.as_ref().map_or(pe.range.len(), |r| r.start);
-                    o.extend(caret_line(at.min(len)));
+                    let at = at.min(len);
+                    o.extend(caret_line(at, caret_is_overset(at)));
                 }
             }
         } else if a == b {
             let at = self.caret.min(len);
-            let primary = caret_line(at);
+            let overset = caret_is_overset(at);
+            let primary = caret_line(at, overset);
             let primary_visible = primary.is_some();
             o.extend(primary);
-            if !caret_is_overset(at)
-                && let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at)
-            {
+            if !overset && let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
                 if let Some((a, b)) = line(top, bottom) {
                     o.push(Overlay::TextCaret { a, b, dashed: true, at });
                 }
