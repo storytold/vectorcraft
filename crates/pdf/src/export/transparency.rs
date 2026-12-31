@@ -158,6 +158,13 @@ impl Exporter<'_> {
         !self.pdf13 && (self.darken_overprints || (self.overprint && !self.flattened))
     }
 
+    /// Whether the one paint `found` that a pattern is written as overprints the art below the fill, as its
+    /// art does. The overprint of art that isolates blending stays inside it where the file has a group for
+    /// it ([`Self::groups_overprints`]).
+    pub(super) fn stand_in_overprints(&self, found: &StandIn) -> bool {
+        found.overprint && !(found.isolated && self.groups_overprints())
+    }
+
     /// What the isolated group of `n` keeps from the art below it. Paint that overprints in the group
     /// finds no inks to leave (ISO 32000-1, 11.7.4), so it covers the art below the object, as on the
     /// canvas with Overprint Preview. An image that overprints as a whole does so as an object, with
@@ -1387,9 +1394,9 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Whether the one paint written for a fill of `def` at `opacity`, nested too deep or too dense for
-    /// its tiles, shows what is sought. It overprints as its art does, and blends as its art does only
-    /// where the fill is opaque. The search of its art for that paint is made once, and charged as
-    /// [`Self::charge`] does.
+    /// its tiles, shows what is sought. It overprints as its art does
+    /// ([`Exporter::stand_in_overprints`]), and blends as its art does only where the fill is opaque. The
+    /// search of its art for that paint is made once, and charged as [`Self::charge`] does.
     fn stand_in(&mut self, def: &PatternDef, opacity: f32) -> bool {
         let ex = self.ex;
         let found = match self.stand_ins.entry(std::ptr::from_ref(def).addr()) {
@@ -1402,13 +1409,14 @@ impl<'s, 'a> Search<'s, 'a> {
         };
         let Some(found) = found.as_ref().filter(|found| !found.paint.is_none()) else { return false };
         let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
+        let overprints = ex.overprint && ex.stand_in_overprints(found);
         let discard_white = &mut self.discard_white;
         let mut discards = |p: &Paint| is_white(p) && discard_white.get_or_insert_with(|| DiscardWhite::of(ex.doc)).discards(p);
         match self.sought {
             Sought::Transparency => blends || found.opacity < 1.0,
             Sought::Blending => blends,
-            Sought::Mixing => blends || (found.overprint && ex.overprint && !discards(&found.paint)),
-            Sought::Overprinting => found.overprint && ex.overprint && !discards(&found.paint),
+            Sought::Mixing => blends || (overprints && !discards(&found.paint)),
+            Sought::Overprinting => overprints && !discards(&found.paint),
         }
     }
 
@@ -1655,7 +1663,8 @@ mod tests {
 
     /// The one paint of a pattern past the deepest nesting overprints as the fill it comes from does, at
     /// any opacity. So does the one of a pattern that is not a tiling pattern, whose tiles can be too
-    /// many to place, in a see-through fill and where the tiles isolate their blending.
+    /// many to place, in a see-through fill. The overprint of an object that isolates blending stays
+    /// inside it (ISO 32000-1, 11.7.4), and does not reach the art below the one paint either.
     #[test]
     fn the_one_paint_of_a_pattern_overprints_as_its_art() {
         let square = |color: Color, overprint: bool| {
@@ -1683,28 +1692,35 @@ mod tests {
                 let tiles = Paint::Pattern { pattern: name.into(), xf: Affine::translate((x, 0.0)) };
                 search.paint(&tiles, opacity, At { paints: PaintTransforms::Stored, ..At::default() })
             };
-            for (name, mixes) in [("inks", true), ("inks above", false), ("discarded white", false), ("isolated inks", true)] {
+            for (name, mixes) in [("inks", true), ("inks above", false), ("discarded white", false), ("isolated inks", false)] {
                 // A transform past the PDF number limits writes no tiling pattern.
                 for (how, depth, x, opacity) in [("deep", limit, 0.0, 1.0), ("deep and see-through", limit, 0.0, 0.5), ("see-through", 0, 2e9, 0.5)] {
                     assert_eq!(shows(name, depth, x, opacity), mixes && overprints, "{name}, {how}, overprints {overprints}");
                 }
             }
-            assert_eq!(shows("isolated inks", 0, 2e9, 1.0), overprints, "opaque, overprints {overprints}");
+            assert!(!shows("isolated inks", 0, 2e9, 1.0), "opaque, overprints {overprints}");
+            // A flattened page opens no group for the object, so the paint overprints as its art does there.
+            ex.flattened = true;
+            let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
+            search.pattern_depth = limit;
+            let tiles = Paint::Pattern { pattern: "isolated inks".into(), xf: Affine::IDENTITY };
+            assert_eq!(search.paint(&tiles, 1.0, At::default()), overprints, "flattened, overprints {overprints}");
         }
     }
 
-    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is that of the one
-    /// paint that a pattern across many tiles may be written as.
+    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is left out of the
+    /// one paint that a pattern across many tiles may be written as. Without the setting it reaches the
+    /// art below.
     #[test]
-    fn a_tiling_patterns_stand_in_can_overprint_when_its_cell_cannot() {
+    fn a_tiling_pattern_keeps_the_overprint_of_an_isolated_object_inside() {
         let mut doc = Document::new(100.0, 100.0);
-        for (name, width) in [("Near", 10.0), ("Wide", 500.0)] {
+        for (name, width, isolate) in [("Near", 10.0, true), ("Wide", 500.0, true), ("Open", 500.0, false)] {
             let mut art = Node::path(
                 NodeId(0),
                 shapes::rectangle(Rect::new(0.0, 0.0, width, 4.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
             );
-            art.isolate = true;
+            art.isolate = isolate;
             art.appearance.fill_mut().unwrap().overprint = true;
             let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
             doc.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
@@ -1721,9 +1737,8 @@ mod tests {
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
         let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
-        let mixes =
-            ["Near", "Wide", "Refused"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
-        assert_eq!(mixes, [false, true, false]);
+        let mut mixes = |name: &str| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default());
+        assert_eq!(["Near", "Wide", "Open", "Refused"].map(&mut mixes), [false, false, true, false]);
     }
 
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so

@@ -1,13 +1,14 @@
 //! What the dialogs and panels of this crate use of the app's `panels::repeater`.
 
 use super::attributes::side_name;
-use crate::VectorcraftApp;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::form::Field;
 use craft::ui::pickers::Select;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+
+pub mod sources;
 
 /// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
 /// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
@@ -109,8 +110,4 @@ pub fn layout_option(ui: &mut Ui, layout: &str, path: &Value, has_template: bool
         }
     });
     choice
-}
-
-pub(crate) fn selected_template(app: &VectorcraftApp) -> Option<u64> {
-    app.panels_repeater_selected_template()
 }
