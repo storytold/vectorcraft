@@ -743,7 +743,6 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
-    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
     Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
 ];
 

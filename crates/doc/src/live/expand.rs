@@ -2566,8 +2566,9 @@ pub fn max_generated() -> usize {
 }
 
 /// What `run` gives when [`max_generated`] is `limit`, or [`MAX_GENERATED`] when that is less. The
-/// limit holds for the whole process, as an export can use more threads than this one, so only one
-/// test at a time can run with it (the `generated-limit` feature, dev-dependencies only).
+/// limit holds for the whole process, as an export can use more threads than this one, so it also
+/// changes what the tests beside this one make. A unit test that uses it runs in a process of its own
+/// (the `generated-limit` feature, dev-dependencies only).
 #[cfg(feature = "generated-limit")]
 pub fn with_max_generated<T>(limit: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(usize);

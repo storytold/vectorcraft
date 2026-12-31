@@ -200,6 +200,8 @@ pub struct CanvasCache {
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.
     pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
+    /// [`VectorcraftApp::key_object_box`], keyed as `selection_box` is.
+    pub(crate) key_object_box: Option<KeyObjectBoxCache>,
     /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
     /// Square to the Page is on.
     pub(crate) selection_angle: Option<((u64, u64), f64)>,
@@ -470,6 +472,9 @@ pub(crate) struct PatchCache {
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
+
+/// The selection box cache key and the eligible key object with its measured box.
+pub(crate) type KeyObjectBoxCache = ((SelectionBoxKey, bool), Option<(vectorcraft_doc::NodeId, vectorcraft_doc::OrientedBox)>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
 /// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are

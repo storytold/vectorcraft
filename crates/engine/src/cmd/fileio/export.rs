@@ -2398,6 +2398,7 @@ impl OutputCrops {
     /// ([`vectorcraft_render::placed_document::read_drawn_files`]).
     fn measure_reading<T>(&self, part: Document, measure: impl FnOnce(&Document) -> T) -> T {
         let _reads = self.full.use_prepared_placed_reads();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         vectorcraft_render::placed_document::read_drawn_files(&part);
         drop(part);
         measure(&self.full)

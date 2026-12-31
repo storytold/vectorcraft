@@ -1209,6 +1209,7 @@ impl Session {
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
+            transform_key_object_each: self.prefs.transform_key_object_each,
             scale_strokes: self.prefs.scale_strokes,
             scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
@@ -4090,11 +4091,18 @@ impl Session {
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
+        // The Selection tool keeps its handles on the key object also while a drag transforms pattern tiles alone.
+        let each = p[crate::cmd::KEY_OBJECT_EACH].as_bool() == Some(true) || (self.prefs.transform_key_object_each && self.tool_id() == "selection");
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
                 .active()
-                .map(|st| (st.selection.objects.clone(), st.selection.objects.first().map(|id| st.doc.layer_color(*id))))
+                .map(|st| {
+                    let key = each.then(|| vectorcraft_doc::hit::transform_each_key(&st.doc, &st.selection)).flatten();
+                    let objects = key.map_or_else(|| st.selection.objects.clone(), |key| vec![key]);
+                    let color = objects.first().map(|id| st.doc.layer_color(*id));
+                    (objects, color)
+                })
                 .unwrap_or_default();
             let transform_box =
                 if self.measures_deferred_box() || self.measures_free_transform_box(cmd) { self.shown_box(&objects).zip(color) } else { None };

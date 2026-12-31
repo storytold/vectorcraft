@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use craft::automation::agents::WhenAppClosed;
 use vectorcraft_engine::file_access::AutomationRoots;
-use vectorcraft_engine::shell::{Shell, flatpak_folder};
+use vectorcraft_engine::shell::{Shell, flatpak_folder, flatpak_path};
 
 const READ_ROOT: &str = "--automation-read-root";
 const WRITE_ROOT: &str = "--automation-write-root";
@@ -126,9 +126,9 @@ impl Given {
         })
     }
 
-    /// The folders given, opened. `Err` when a kind has none, with `example` (a whole command line), or
-    /// when one isn't an existing folder.
-    fn roots(&self, example: impl FnOnce() -> String) -> Result<Arc<AutomationRoots>, String> {
+    /// The folders given, opened. `Err` when a kind has none, with `example` (a whole command line, or why there is
+    /// none for the folders given), or when one isn't an existing folder.
+    fn roots(&self, example: impl FnOnce() -> Result<String, String>) -> Result<Arc<AutomationRoots>, String> {
         let missing = match (self.read_roots.is_empty(), self.write_roots.is_empty()) {
             (false, false) => None,
             (true, true) => Some("neither was given"),
@@ -136,12 +136,12 @@ impl Given {
             (false, true) => Some("--automation-write-root is missing"),
         };
         if let Some(missing) = missing {
+            let hint = example().map_or_else(|why| why, |line| format!("For example (make the folders first if they aren't there):\n  {line}"));
             return Err(format!(
                 "mcp needs --automation-read-root, a folder the agent may open files from, and --automation-write-root, a folder it may save files to: {missing}.\n\
-                 For example (make the folders first if they aren't there):\n  {}\n\
+                 {hint}\n\
                  VectorCraft has this setup ready to copy in Preferences › AI Integrations, while Let AI agents use this window and Allow Agent Control are on.\n\
-                 Without either folder, mcp starts only while “Let agents use files outside their folders” is on in that page: an agent can then open, change and replace any file that you can.",
-                example()
+                 Without either folder, mcp starts only while “Let agents use files outside their folders” is on in that page: an agent can then open, change and replace any file that you can."
             ));
         }
         let paths = |dirs: &[String]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -167,8 +167,16 @@ pub fn parse(args: &[String], safe_mode: bool, any_file: impl FnOnce() -> bool) 
     Ok(McpArgs { mode, files: Files::Folders(roots) })
 }
 
-/// A command line for this install with defaults for the missing kinds of folders.
-fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, safe_mode: bool, default: &Path) -> String {
+/// `folder` as the example for a Flatpak names it. `Err` says why Flatpak can't open it to the tool.
+fn flatpak_name(folder: &str) -> Result<String, String> {
+    flatpak_path(Path::new(folder)).and_then(|path| path.into_os_string().into_string().ok()).ok_or_else(|| {
+        format!("Flatpak can't open `{folder}` to the tool. Give the path of a folder, without `..` if it isn't there yet; it can't be `/`.")
+    })
+}
+
+/// A command line for this install with defaults for the missing kinds of folders. `Err` when a Flatpak can't be given
+/// one of the folders.
+fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, safe_mode: bool, default: &Path) -> Result<String, String> {
     let env = |key: &str| env(key).filter(|value| !value.is_empty());
     let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // Child processes inherit these variables, so check where this program runs.
@@ -176,16 +184,8 @@ fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, sa
     let image = env("APPIMAGE").filter(|_| env("APPDIR").is_some_and(|mount| resolved(exe).starts_with(resolved(Path::new(&mount)))));
     let default = [default.to_str().unwrap_or("agent-files").to_owned()];
     let folders = [&given.read_roots, &given.write_roots].map(|roots| if roots.is_empty() { default.as_slice() } else { roots.as_slice() });
-    let flatpak_folders = flatpak.as_ref().map(|_| {
-        folders.map(|roots| {
-            roots
-                .iter()
-                .map(|folder| {
-                    std::path::absolute(folder).ok().and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_else(|| folder.clone())
-                })
-                .collect::<Vec<_>>()
-        })
-    });
+    let named = |roots: &[String]| roots.iter().map(|folder| flatpak_name(folder)).collect::<Result<Vec<_>, _>>();
+    let flatpak_folders = if flatpak.is_some() { Some([named(folders[0])?, named(folders[1])?]) } else { None };
     let [read, write] = flatpak_folders.as_ref().map_or(folders, |roots| roots.each_ref().map(Vec::as_slice));
     let mut words: Vec<String> = match (flatpak, image) {
         (Some(id), _) => {
@@ -222,7 +222,7 @@ fn example(exe: &Path, env: impl Fn(&str) -> Option<OsString>, given: &Given, sa
             }
         }
     }
-    line(&words, Shell::HERE)
+    Ok(line(&words, Shell::HERE))
 }
 
 /// `words` as a command line for `shell`.
@@ -319,7 +319,7 @@ mod tests {
         let line = |exe: &str, vars: &[(&str, &str)]| {
             let env = |key: &str| vars.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value));
             let given = Given { read_roots: words(&["/work/in"]), write_roots: words(&["/work/out"]), ..Given::default() };
-            example(Path::new(exe), env, &given, false, Path::new("/work/default"))
+            example(Path::new(exe), env, &given, false, Path::new("/work/default")).unwrap()
         };
         let folders = "mcp --automation-read-root /work/in --automation-write-root /work/out";
         assert_eq!(line("/usr/bin/vectorcraft-cli", &[]), format!("/usr/bin/vectorcraft-cli {folders}"));
@@ -340,12 +340,54 @@ mod tests {
     fn the_flatpak_example_uses_absolute_folders() {
         let given = Given { read_roots: words(&["project"]), ..Given::default() };
         let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
-        let hint = example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out"));
+        let hint = example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out")).unwrap();
         let read = std::env::current_dir().unwrap().join("project");
         let read = read.to_str().unwrap();
         let grant = flatpak_folder(read).unwrap();
         assert!(hint.contains(&Shell::HERE.quoted(&grant)));
         assert!(hint.contains(&format!("{READ_ROOT} {}", Shell::HERE.quoted(read))));
+    }
+
+    /// Flatpak refuses `..`, and what it leads to after a link isn't what the path reads like.
+    #[cfg(unix)]
+    #[test]
+    fn the_flatpak_example_follows_links_and_parent_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("far/sub")).unwrap();
+        std::fs::create_dir(base.join("far/in")).unwrap();
+        std::fs::create_dir(base.join("in")).unwrap();
+        std::os::unix::fs::symlink(base.join("far/sub"), base.join("link")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
+        let hint = |folder: &str| {
+            let given = Given { read_roots: vec![folder.to_owned()], ..Given::default() };
+            example(Path::new("/app/bin/vectorcraft-cli"), env, &given, false, Path::new("/work/out"))
+        };
+        let path = |rest: &str| format!("{}/{rest}", base.display());
+        let read = path("far/in");
+        let words = [
+            "flatpak",
+            "run",
+            &flatpak_folder(&read).unwrap(),
+            "--filesystem=/work/out:create",
+            "--command=vectorcraft-cli",
+            "ai.storyteller.vectorcraft",
+            "mcp",
+            READ_ROOT,
+            &read,
+            WRITE_ROOT,
+            "/work/out",
+        ]
+        .map(str::to_owned);
+        assert_eq!(hint(&path("link/../in")), Ok(line(&words, Shell::HERE)));
+        for refused in [path("missing/../in"), path("file"), "/".to_owned()] {
+            let why = hint(&refused).unwrap_err();
+            assert!(why.starts_with(&format!("Flatpak can't open `{refused}` to the tool.")), "{why}");
+            let given = Given { read_roots: vec![refused.clone()], ..Given::default() };
+            let error = given.roots(|| hint(&refused)).unwrap_err();
+            assert_eq!(error.lines().nth(1), Some(why.as_str()));
+        }
     }
 
     #[test]
@@ -403,7 +445,7 @@ mod tests {
         let given = Given::parse(&words(&["--automation-read-root=-in", "--automation-write-root=-out"])).unwrap();
         assert_eq!(given.read_roots, ["-in"]);
         assert_eq!(given.write_roots, ["-out"]);
-        let hint = example(Path::new("vectorcraft-cli"), |_| None, &given, false, Path::new("DEFAULT"));
+        let hint = example(Path::new("vectorcraft-cli"), |_| None, &given, false, Path::new("DEFAULT")).unwrap();
         assert_eq!(hint, "vectorcraft-cli mcp --automation-read-root=-in --automation-write-root=-out");
     }
 
@@ -424,13 +466,13 @@ mod tests {
         let default = Path::new(&path);
         let given = Given::default();
         let expected = "vectorcraft-cli mcp --automation-read-root agent-files --automation-write-root agent-files";
-        assert_eq!(example(Path::new(&path), |_| None, &given, false, default), expected);
+        assert_eq!(example(Path::new(&path), |_| None, &given, false, default).unwrap(), expected);
         let env = |key: &str| match key {
             "APPIMAGE" => Some(path.clone()),
             "APPDIR" => Some("/tmp/.mount_Vector".into()),
             _ => None,
         };
-        assert_eq!(example(Path::new("/tmp/.mount_Vector/bin/vectorcraft-cli"), env, &given, false, default), expected);
+        assert_eq!(example(Path::new("/tmp/.mount_Vector/bin/vectorcraft-cli"), env, &given, false, default).unwrap(), expected);
     }
 
     #[cfg(unix)]
@@ -449,7 +491,7 @@ mod tests {
                 "APPDIR" => Some(appdir.as_os_str().to_owned()),
                 _ => None,
             };
-            let hint = example(exe, env, &Given::default(), false, Path::new("DEFAULT"));
+            let hint = example(exe, env, &Given::default(), false, Path::new("DEFAULT")).unwrap();
             assert_eq!(hint, "VectorCraft.AppImage --cli mcp --automation-read-root DEFAULT --automation-write-root DEFAULT");
         }
     }

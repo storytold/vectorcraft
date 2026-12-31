@@ -62,12 +62,13 @@ pub(super) const OUTLINE_MEMORY: u64 = 64;
 /// and their opacity masks, lines of type, and the copies of mask art each masked object takes. It is
 /// half of what a saved document of one chunk may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
-/// groups, clips and layers around them. A page of a million paths still comes in whole, as an
+/// groups, clips and layers around them. A page of a million short paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
 /// over and over, which neither the scan's operator limit nor the interpreter's budgets bound
 /// (#3569: 1 KB drawing 25 squares 32,000 times took 877 MB, about 1 KB an object, so this is
-/// about 2 GB). The objects made only to mask objects that overlap one by one are not among them: they
-/// are a quarter as many at most ([`Builder::split_objects_left`]).
+/// about 2 GB). A long path drawn, or a long clip round art, counts as more objects
+/// ([`Builder::charge`]). The objects made only to mask objects that overlap one by one are not among
+/// them: they are a quarter as many at most ([`Builder::split_objects_left`]).
 const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 
 /// Warning: the import reached [`MAX_OBJECTS`].

@@ -26,7 +26,7 @@ use craft::control::agents::{AgentFolders, folders_answer};
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::file_access::{self, Access, AutomationRoots};
-use vectorcraft_engine::shell::flatpak_folder;
+use vectorcraft_engine::shell::flatpak_path;
 
 use crate::VectorcraftApp;
 
@@ -139,20 +139,7 @@ impl Agents {
             (false, ..) => return Err(SetupProblem::AgentsOff),
         }
         let setup = self.setup.get_or_insert_with(AgentSetup::of_this_install).clone()?;
-        if setup.in_flatpak() {
-            let read = self.settings.read_folder();
-            let write = self.settings.write_folder();
-            let [read, write] = [read.as_deref(), write.as_deref()].map(|folder| folder.or(self.default_folder.as_deref()));
-            let (read, write) = (read.ok_or(SetupProblem::NoFolders)?, write.ok_or(SetupProblem::NoFolders)?);
-            // Flatpak can create folders outside the document portal.
-            for folder in [read, write] {
-                if !folder.is_absolute() || (flatpak_folder(folder.to_str().ok_or(SetupProblem::NotText)?).is_none() && !folder.is_dir()) {
-                    return Err(SetupProblem::NoFolders);
-                }
-            }
-            return setup.with_folders(read, write);
-        }
-        let (read, write) = self.setup_folders()?;
+        let (read, write) = self.setup_folders(setup.in_flatpak())?;
         setup.with_folders(read, write)
     }
 
@@ -164,12 +151,22 @@ impl Agents {
     }
 
     /// The folder agents may open files from and the one they may save to, by the saved settings. They are opened again
-    /// when the settings change, and on each call while one is missing.
-    fn setup_folders(&mut self) -> Result<(&std::path::Path, &std::path::Path), SetupProblem> {
+    /// when the settings change, and on each call while one can't be used. For a setup `in_flatpak` they may be missing:
+    /// the window can't see each one, and Flatpak can create it.
+    fn setup_folders(&mut self, in_flatpak: bool) -> Result<(&std::path::Path, &std::path::Path), SetupProblem> {
         if self.setup_folders.as_ref().is_none_or(|(settings, ..)| *settings != self.settings) {
-            let roots = roots_for(&self.settings, self.default_folder.as_deref()).map_err(|_| SetupProblem::NoFolders)?;
-            let folder = |access| roots.folders(access).next().map(std::path::Path::to_path_buf).ok_or(SetupProblem::NoFolders);
-            self.setup_folders = Some((self.settings.clone(), folder(Access::Read)?, folder(Access::Write)?));
+            let (read, write) = if in_flatpak {
+                let named = |folder: Option<PathBuf>| {
+                    let folder = folder.or_else(|| self.default_folder.clone()).filter(|folder| folder.is_absolute());
+                    folder.and_then(|folder| flatpak_path(&folder)).ok_or(SetupProblem::NoFolders)
+                };
+                (named(self.settings.read_folder())?, named(self.settings.write_folder())?)
+            } else {
+                let roots = roots_for(&self.settings, self.default_folder.as_deref()).map_err(|_| SetupProblem::NoFolders)?;
+                let folder = |access| roots.folders(access).next().map(std::path::Path::to_path_buf).ok_or(SetupProblem::NoFolders);
+                (folder(Access::Read)?, folder(Access::Write)?)
+            };
+            self.setup_folders = Some((self.settings.clone(), read, write));
         }
         self.setup_folders.as_ref().map(|(_, read, write)| (read.as_path(), write.as_path())).ok_or(SetupProblem::NoFolders)
     }
