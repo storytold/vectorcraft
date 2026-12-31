@@ -100,6 +100,8 @@
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
 //! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
 //!   by that name finds the default one ([`default_swatch`]);
+//! * `builtin-workspace`: a test that saves a workspace under the name of a built-in one, which the app
+//!   refuses ([`builtin_workspace`]);
 //! * `default-brush`: a test that takes a brush of the default library by its position, so a change
 //!   of the library's order gives it a brush of another type ([`default_brush`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
@@ -455,6 +457,7 @@ use std::process::{Command, Stdio};
 mod bare_decoder;
 mod bare_refusal;
 mod bent_closing_edge;
+mod builtin_workspace;
 mod cache_key;
 pub mod catalog_rows;
 mod clamped_param;
@@ -649,6 +652,7 @@ pub enum Rule {
     ExactPixel,
     DefaultSwatch,
     DefaultBrush,
+    BuiltinWorkspace,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -788,6 +792,7 @@ impl Rule {
         Rule::ExactPixel,
         Rule::DefaultSwatch,
         Rule::DefaultBrush,
+        Rule::BuiltinWorkspace,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -927,6 +932,7 @@ impl Rule {
             Rule::ExactPixel => "exact-pixel",
             Rule::DefaultSwatch => "default-swatch",
             Rule::DefaultBrush => "default-brush",
+            Rule::BuiltinWorkspace => "builtin-workspace",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -1072,6 +1078,9 @@ impl Rule {
             }
             Rule::DefaultBrush => {
                 "look the brush up by its name (`vectorcraft_brush::find(&d, \"3 pt. Round\")`) or by its kind: another brush can take its position"
+            }
+            Rule::BuiltinWorkspace => {
+                "use a name that no built-in workspace has (`builtins` in crates/ui-egui/src/workspaces.rs), such as \"Mine\", or check the refusal with `unwrap_err()`"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -4277,6 +4286,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
     hits.extend(default_brush::hits(&file));
+    hits.extend(builtin_workspace::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     hits.extend(export_date::hits(&file));

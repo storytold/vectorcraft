@@ -751,6 +751,12 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
+### Workspaces a test saves
+
+The app refuses to save a workspace under the name of a built-in one, so `app.run("window.workspace.new", json!({"name": "Tracing"})).unwrap()` panics each time the test runs. It compiles, so only a run of the test shows it. The lint also fails on a hit of `builtin-workspace`, which reports such a call with a built-in name written out, and also `save_as(&mut app.ui, "Tracing").unwrap()`. It takes the names from `builtins` in `crates/ui-egui/src/workspaces.rs`. Use a name that no built-in workspace has, such as "Mine".
+
+The rule does not report a call whose error the test checks, such as one with `is_err()` or `unwrap_err()`, or a call with `?`. It does not find a name that comes from a local or that a function of the test gets. To exempt a line, write `// test-lint: allow builtin-workspace <reason>` on it or on the line above.
+
 ### Lists that count their rows
 
 Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]` both write 34. Git merges them without a conflict, and the merged list has 35 rows and does not compile. The lint also fails on a hit of `counted-rows`, which reports a `let`, `const` or `static` in test code whose array type has a number as its length, when 8 or more rows of the list start on lines of their own. Let the compiler count the rows of a local: `let changes: [(&str, Change); _] = [ … ]`. A constant cannot have `_` there, so make it a slice: `const CHANGES: &[(&str, Change)] = &[ … ]`.
