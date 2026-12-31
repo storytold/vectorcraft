@@ -501,6 +501,48 @@ pub fn place(g: &mut Node, symbols: &SymbolBoxes) -> bool {
     moved
 }
 
+/// Puts the objects of the Objects on Path group `group` back on its path ([`place`]), which has another route
+/// than in `old`. They are placed at the size the art is drawn at, which `actual` scales it to, with the
+/// distances along the path that they had there, and only those that move there change.
+pub fn place_along(old: &Node, group: &mut Node, symbols: &SymbolBoxes, actual: Affine) {
+    if actual == Affine::IDENTITY {
+        place(group, symbols);
+        return;
+    }
+    let mut drawn = group.clone();
+    drawn.transform(actual, false);
+    // Start and Space are distances along the path, which an uneven scale changes by the route they are on.
+    let mut old = old.clone();
+    old.transform(actual, false);
+    drawn.extras_mut().objects_on_path = old.extras().objects_on_path.clone();
+    // The frame of each object before it is placed. One that the record does not list joins it in its frame
+    // as drawn.
+    let mut was: HashMap<NodeId, Affine> = drawn.children().into_iter().flatten().map(|c| (c.id, Member::new(c).frame)).collect();
+    was.extend(drawn.extras().objects_on_path.iter().flat_map(|on_path| &on_path.members).map(|m| (m.id, m.frame)));
+    place(&mut drawn, symbols);
+    let Some(mut placed) = drawn.extras().objects_on_path.as_deref().cloned() else { return };
+    let inverse = actual.inverse();
+    let moves: HashMap<NodeId, Affine> = placed
+        .members
+        .iter()
+        .filter_map(|m| Some((m.id, m.frame, *was.get(&m.id)?)))
+        .filter(|(_, now, was)| now != was)
+        .map(|(id, now, was)| (id, inverse * now * was.inverse() * actual))
+        .collect();
+    for child in group.children_mut().into_iter().flatten() {
+        if let Some(by) = moves.get(&child.id) {
+            Arc::make_mut(child).transform(*by, false);
+        }
+    }
+    placed.transform(inverse, route_in(&drawn, placed.path).zip(route_in(group, placed.path)));
+    group.extras_mut().objects_on_path = Some(Box::new(placed));
+}
+
+/// The path of the child `guide` of `group`.
+fn route_in(group: &Node, guide: NodeId) -> Option<&PathData> {
+    group.children()?.iter().find(|c| c.id == guide)?.path_data()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

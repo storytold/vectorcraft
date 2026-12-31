@@ -1442,6 +1442,35 @@ impl Document {
         copy
     }
 
+    /// What `reid` makes of `art`, drawn from the live object `source` of this document or of art made for it:
+    /// a copy with new ids and the same tree. `art` can hold an object of `source` more than once, under the id
+    /// it has there. Each copy of a symbol set of `source`, spaced as that one is ([`same_set`]), gets the
+    /// Symbol Set Density recorded for it ([`Self::set_densities_in`]).
+    pub fn reid_placed_copies(&mut self, source: &Node, art: Node, reid: impl FnOnce(&mut Self, Node) -> Node) -> Node {
+        let densities = self.set_densities_in([source]);
+        if densities.is_empty() {
+            return reid(self, art);
+        }
+        let mut sets: HashMap<NodeId, &Node> = HashMap::new();
+        crate::swatches::walk_with_masks_once(source, &mut HashSet::new(), &mut |n| {
+            if densities.contains_key(&n.id) {
+                sets.entry(n.id).or_insert(n);
+            }
+        });
+        let copy = reid(self, art.clone());
+        let mut copied = BTreeMap::new();
+        each_copied(&art, &copy, |drawn, c| {
+            if drawn.id != c.id
+                && let Some(density) = densities.get(&drawn.id)
+                && sets.get(&drawn.id).is_some_and(|set| same_set(set, drawn))
+            {
+                copied.insert(c.id, density.clone());
+            }
+        });
+        self.add_set_densities(copied);
+        copy
+    }
+
     /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {

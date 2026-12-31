@@ -9,9 +9,9 @@ use vectorcraft_doc::connector::{Binding, Connector, PLACED_ROUNDING, Route};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
-use vectorcraft_doc::objects_on_path::{Member, is_objects_on_path, place};
+use vectorcraft_doc::objects_on_path::{is_objects_on_path, place_along};
 use vectorcraft_doc::swatches::walk_with_masks_once;
-use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, NodeKind, Selection, SymbolBoxes, SymbolIndex};
 
 use super::gradient::{item_paint_bounds, new_art_paint_on};
 use super::newart::lies_as;
@@ -301,26 +301,59 @@ pub(crate) fn refresh_stored(before: &Document, doc: &mut Arc<Document>, wrap: &
 fn stored_connectors(doc: &Document) -> usize {
     let brushes = vectorcraft_brush::library(doc);
     let mut masks = HashSet::new();
+    doc.art_roots().map(|n| &**n).chain(brushes.iter().flat_map(vectorcraft_brush::Brush::art)).map(|art| connectors_in(art, &mut masks)).sum()
+}
+
+/// The number of connectors in `art` and in its opacity masks that are not in `masks` yet.
+fn connectors_in(art: &Node, masks: &mut HashSet<*const Node>) -> usize {
     let mut count = 0;
-    for art in doc.art_roots().map(|n| &**n).chain(brushes.iter().flat_map(vectorcraft_brush::Brush::art)) {
-        walk_with_masks_once(art, &mut masks, &mut |n| count += usize::from(n.extras().connector.is_some()));
-    }
+    walk_with_masks_once(art, masks, &mut |n| count += usize::from(n.extras().connector.is_some()));
     count
 }
 
+/// `art`, the art of symbol `name` with a variant's replacements in it, with its connectors on the ports that
+/// the replacements have ([`moved_route`]).
+pub(crate) fn on_ports(doc: &Document, name: &str, mut art: Arc<Node>, index: &mut Option<SymbolIndex>) -> Arc<Node> {
+    let mut attached = false;
+    walk_with_masks_once(&art, &mut HashSet::new(), &mut |node| {
+        attached |= node.extras().connector.is_some_and(|c| c.start.is_some() || c.end.is_some());
+    });
+    if !attached {
+        return art;
+    }
+    let boxes = doc.symbol_boxes_by(index.get_or_insert_with(|| doc.symbol_boxes().index()));
+    let space = Space { boxes: &boxes, actual: actual_size(doc, name) };
+    let mut passes_left = None;
+    while let Some(routed) = rerouted_tree(&art, space, &mut ChangedMasks::default()) {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + connectors_in(&art, &mut HashSet::new()));
+        art = routed;
+        *left -= 1;
+        if *left == 0 {
+            break;
+        }
+    }
+    art
+}
+
 /// `doc` with the connectors in its stored art on their ports as measured now, or `None` when they are
-/// there. The symbol being edited takes its art from the editing layer, and a variant from its base symbol,
-/// so both are left as they are.
+/// there. The symbol being edited takes its art from the editing layer, so it and its variants are left as
+/// they are.
 fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Option<Document>> {
     let mut next = doc.clone();
     let boxes = doc.symbol_boxes();
     let mut masks = ChangedMasks::default();
-    let mut derived: HashSet<String> = doc.symbol_variants().into_iter().map(|(name, _)| name).collect();
-    derived.extend(doc.symbol_edit.as_ref().map(|edit| edit.symbol.clone()));
+    let bases = doc.variant_bases();
+    let edited = doc.symbol_edit.as_ref().map(|edit| &edit.symbol);
     let mut changed = false;
-    for symbol in next.symbols.iter_mut().filter(|symbol| !derived.contains(&symbol.name)) {
+    for symbol in &mut next.symbols {
+        // A variant has the size of its base symbol, and gets its art and these routes from it again
+        // ([`on_ports`]).
+        let base = bases.get(&symbol.name).unwrap_or(&symbol.name);
+        if edited == Some(base) {
+            continue;
+        }
         // Symbols of other sizes route the connectors of a mask in other ways, so they share no masks.
-        let space = Space { boxes: &boxes, actual: actual_size(doc, &symbol.name) };
+        let space = Space { boxes: &boxes, actual: actual_size(doc, base) };
         if let Some(routed) = rerouted_tree(&symbol.art, space, &mut ChangedMasks::default()) {
             // test-lint: allow lost-symbol-size type that shows the symbol follows its new size in the same edit
             symbol.art = routed;
@@ -530,48 +563,6 @@ fn guide_of(node: &Node) -> Option<NodeId> {
     node.extras().objects_on_path.as_deref().filter(|_| is_objects_on_path(node)).map(|on_path| on_path.path)
 }
 
-/// Puts the objects of the Objects on Path group `group` back on its path, which has a new route since `old`.
-/// They are placed at the size the art is drawn at, with the distances along the path that they had there, and
-/// only those that move there change.
-fn place_along(old: &Node, group: &mut Node, space: Space) {
-    if space.actual == Affine::IDENTITY {
-        place(group, space.boxes);
-        return;
-    }
-    let mut drawn = group.clone();
-    drawn.transform(space.actual, false);
-    // Start and Space are distances along the path, which an uneven scale changes by the route they are on.
-    let mut old = old.clone();
-    old.transform(space.actual, false);
-    drawn.extras_mut().objects_on_path = old.extras().objects_on_path.clone();
-    // The frame of each object before it is placed. One that the record does not list joins it in its frame
-    // as drawn.
-    let mut was: HashMap<NodeId, Affine> = drawn.children().into_iter().flatten().map(|c| (c.id, Member::new(c).frame)).collect();
-    was.extend(drawn.extras().objects_on_path.iter().flat_map(|on_path| &on_path.members).map(|m| (m.id, m.frame)));
-    place(&mut drawn, space.boxes);
-    let Some(mut placed) = drawn.extras().objects_on_path.as_deref().cloned() else { return };
-    let inverse = space.actual.inverse();
-    let moves: HashMap<NodeId, Affine> = placed
-        .members
-        .iter()
-        .filter_map(|m| Some((m.id, m.frame, *was.get(&m.id)?)))
-        .filter(|(_, now, was)| now != was)
-        .map(|(id, now, was)| (id, inverse * now * was.inverse() * space.actual))
-        .collect();
-    for child in group.children_mut().into_iter().flatten() {
-        if let Some(by) = moves.get(&child.id) {
-            Arc::make_mut(child).transform(*by, false);
-        }
-    }
-    placed.transform(inverse, route_in(&drawn, placed.path).zip(route_in(group, placed.path)));
-    group.extras_mut().objects_on_path = Some(Box::new(placed));
-}
-
-/// The path of the child `guide` of `group`.
-fn route_in(group: &Node, guide: NodeId) -> Option<&PathData> {
-    group.children()?.iter().find(|c| c.id == guide)?.path_data()
-}
-
 /// The objects of `node` that a connector can be attached to, by id. Clipping paths have no ports.
 fn add_targets<'a>(node: &'a Node, targets: &mut HashMap<NodeId, &'a Node>) {
     targets.entry(node.id).or_insert(node);
@@ -700,7 +691,7 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: S
         if let Some(copy) = copy.as_mut()
             && guide_of(copy).is_some_and(|guide| routes.contains_key(&guide))
         {
-            place_along(node, copy, space);
+            place_along(node, copy, space.boxes, space.actual);
         }
         if let Some(copy) = copy {
             changed.get_or_insert_with(|| nodes.to_vec())[i] = Arc::new(copy);
