@@ -7633,6 +7633,97 @@ fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
     assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(75.0, -25.0, 175.0, 75.0)]), "{boxes:?}");
 }
 
+/// Each copy of a path or compound path carries the shadow and the crop marks listed before the copies
+/// around the 20 pt square that a live-effect plug-in paints for it: drawn, baked and measured with Use
+/// Preview Bounds. A plug-in on the fill runs in each copy, which carries the shadow too. The plug-in
+/// gives its square at the same place whatever it is given, so the squares of the fills lie on each other.
+#[test]
+fn each_copy_of_a_path_with_a_painting_plugin_carries_the_effects_before_it() {
+    let id = "test.effects.copies.path";
+    let piece = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    super::painted::install_painting(id, &json!({"objects": [{"path": shapes::rectangle(piece), "fills": [black]}]}));
+    let plugin = || fx(&format!("plugin.{id}"), json!({}));
+    let copying = || transform(json!({"moveH": 100, "copies": 1}));
+    let part = || Node::path(NodeId(512), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+    let compound = |n: &Node| {
+        let mut c = Node::new(n.id, NodeKind::Compound { children: vec![Arc::new(part())], rule: FillRule::NonZero });
+        c.appearance = n.appearance.clone();
+        c
+    };
+    let own = square(511, vec![plugin(), shadow(10.0, 0.0, 0.0), copying()]);
+    let on_fill = one_row(square(511, vec![shadow(10.0, 0.0, 0.0), copying()]), false, vec![plugin()]);
+    let moved = Rect::new(100.0, 0.0, 120.0, 20.0);
+    for (what, n, want) in [
+        ("path", own.clone(), [piece, moved]),
+        ("compound path", compound(&own), [piece, moved]),
+        ("path, on the fill", on_fill.clone(), [piece, piece]),
+        ("compound path, on the fill", compound(&on_fill), [piece, piece]),
+    ] {
+        assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+        for (how, art) in [("drawn", evaluated(&n)), ("baked", baked(n.clone()))] {
+            assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{what}, {how}: {:?}", shadows_in(&art));
+            assert!(rects_close(&painted_boxes(&art), &want), "{what}, {how}: {:?}", painted_boxes(&art));
+        }
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let seen = crate::preview::bounds_of(&d, &[NodeId(511)], true).unwrap();
+        assert!(rects_close(&[seen], &[Rect::new(0.0, 0.0, want[1].x1 + 10.0, 20.0)]), "{what}, measured: {seen:?}");
+    }
+    // A plug-in after the copies takes them together, so one shadow stays around what it paints.
+    let after = vec![shadow(10.0, 0.0, 0.0), copying(), plugin()];
+    for n in [square(511, after.clone()), group(511, vec![square(513, vec![])], after)] {
+        assert_eq!(crate::outer_effects(&n).len(), 3);
+        assert_eq!(shadows_in(&evaluated(&n)), [(10.0, 0.0)]);
+    }
+    // Crop marks before the plug-in go around the path without it, once.
+    assert!(crate::has_outer_crop_marks(&square(511, vec![crop_marks(), plugin(), copying()])));
+    for (what, effects) in [
+        ("marks after the plug-in", vec![plugin(), crop_marks(), copying()]),
+        ("marks on both sides of the plug-in", vec![crop_marks(), plugin(), crop_marks(), copying()]),
+    ] {
+        let marked = square(511, effects);
+        assert!(!crate::has_outer_crop_marks(&marked), "{what}");
+        let mut marks = marks_in(&evaluated(&marked));
+        marks.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        assert!(rects_close(&marks, &[framed(piece, 1.0), framed(moved, 1.0)]), "{what}: {marks:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
+/// Each copy of a group or layer carries the shadow listed before the copies around what a live-effect
+/// plug-in paints for its members, or for its own fill, and the members carry none: drawn and baked.
+#[test]
+fn each_copy_of_a_group_with_a_painting_plugin_carries_the_shadow_before_it() {
+    let id = "test.effects.copies.group";
+    let piece = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    super::painted::install_painting(id, &json!({"objects": [{"path": shapes::rectangle(piece), "fills": [black]}]}));
+    let plugin = || fx(&format!("plugin.{id}"), json!({}));
+    let effects = |own: bool| {
+        let copying = [shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
+        own.then(plugin).into_iter().chain(copying).collect::<Vec<_>>()
+    };
+    let members = || vec![square(522, vec![])];
+    let mut filled = group(521, members(), effects(false));
+    let fill = FillLayer { effects: vec![plugin()], ..FillLayer::new(Paint::solid(Color::BLACK)) };
+    filled.appearance.items.push(AppearanceItem::Fill(fill));
+    let boxes = [piece, Rect::new(100.0, 0.0, 120.0, 20.0)];
+    for (what, n, own) in
+        [("group", group(521, members(), effects(true)), true), ("layer", layer(521, members(), effects(true)), true), ("its fill", filled, false)]
+    {
+        assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+        let art = evaluated(&n);
+        assert!(close_all(&copy_shadows(&art), &[(10.0, 0.0, 0.0); 2]), "{what}: {:?}", copy_shadows(&art));
+        for (how, art) in [("drawn", art), ("baked", baked(n))] {
+            assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{what}, {how}: {:?}", shadows_in(&art));
+            assert!(!own || rects_close(&painted_boxes(&art), &boxes), "{what}, {how}: {:?}", painted_boxes(&art));
+        }
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// The own Transform effect of a fill turns each copy that carries a shadow after the copy is stretched,
 /// with and without Transform Patterns or Scale Strokes & Effects.
 #[test]
