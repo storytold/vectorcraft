@@ -349,10 +349,11 @@ impl Headless {
             }
         }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
-        // a selection marquee is dragged); otherwise it is a shortcut.
+        // a selection marquee is dragged); otherwise it is a shortcut. B of a Rotate drag also
+        // comes with Alt, which turns a copy there.
         let mut tk = tool_key(key);
-        if let Some(k @ ToolKey::Letter(_)) = tk
-            && (mods.cmd || mods.ctrl || mods.alt || !self.session.tool_claims_key(k, self.view))
+        if let Some(k @ ToolKey::Letter(letter)) = tk
+            && (mods.cmd || mods.ctrl || mods.alt && letter != 'b' || !self.session.tool_claims_key(k, self.view))
         {
             tk = None;
         }

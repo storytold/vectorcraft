@@ -425,6 +425,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!(
+        "markPathStart",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Mark the First Anchor of Selected Paths",
+        bool
+    ),
+    p!(
         "hideCornerWidgetAbove",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",

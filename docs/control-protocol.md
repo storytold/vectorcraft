@@ -2,7 +2,9 @@
 
 > **Last updated:** 2026-12-06 · **Change:** without the suite's `AI-MCP` flag the window serves agents while *Let AI agents use this window* and Allow Agent Control are on in Preferences › AI Integrations ([Agents in the open window](#agents-in-the-open-window)); previously: the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
 
-`vectorcraft --control <port>` starts the loopback-only control server. For an explicit connection,
+`vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>` starts the loopback-only
+control server. It needs both folders, or neither while the person lets agents use files outside their folders
+([Confining file access](#confining-file-access)). For an explicit connection,
 choose a fixed port from 1 to 65535 and connect to `127.0.0.1:<port>`. Each connection must authenticate
 with the app's control token before it can send commands. See the
 [MCP setup guide](mcp.md#explicit-loopback-connection-deprecated) to share a token file between the app and the CLI.
@@ -59,7 +61,7 @@ Preferences › AI Integrations, as with `--automation-read-root` and `--automat
 `prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
 as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
 nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
-`--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`--control` runs it in its own folders, or with any file when it was started without folders. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -95,8 +97,12 @@ These commands follow the rules of the control channel. They work only while **L
 **Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
 fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not show those two switches, and the ArtCraft
 Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
-Allow Agent Control saved as off still refuses them then. The commands read and write only inside the automation folders ([Confining file access](#confining-file-access)).
-With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
+Allow Agent Control saved as off still refuses them then. The commands read and write only inside the window's folders: those given with `--control`
+([Confining file access](#confining-file-access)), otherwise the ones saved in Preferences › AI Integrations
+(`Documents/ArtCraft/Agents/VectorCraft` when none is set). A command that names a file outside them fails, and the error says where
+the folders are set. Commands that use no file, such as `count` or `get name`, work without folders. While *Let agents use
+files outside their folders* is on in Preferences › AI Integrations, the commands can use any file, except in a window that
+was started with `--control` and folders. A document's `file`
 is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
 while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
 `exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
@@ -163,6 +169,13 @@ answering with its window hidden, minimized or covered, or with the screen locke
 vectorcraft --control 7979 --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
+`--control` needs a folder to open files from and one to save files to. Without one of them, the app prints which flag is
+missing, with a whole command to copy, and does not start. In a Flatpak the command names each folder with links and `..`
+followed; for a file, `/`, or a path with `..` to a folder that isn't there, the app says why there is no command. Without either, it starts only while *Let agents use files
+outside their folders* is on in Preferences › AI Integrations. Requests can then use any file that the person can, until the
+setting is turned off; from then on, every request that reads or writes a file fails. A run with `VECTORCRAFT_NO_PREFS` does
+not read the setting, so it always needs both folders.
+
 `--automation-read-root <dir>` and `--automation-write-root <dir>` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` /
 `VECTORCRAFT_AUTOMATION_WRITE_ROOT`; `--flag=<dir>` works too) confine what the control channel reads and
 writes, with the same flags as `vectorcraft-cli mcp` and the other Craft apps. Every path a request reads
@@ -172,7 +185,7 @@ ordinary error reply. The roots do not apply to the Libraries panel's own files,
 save that puts a graphic back into its library write in the app's library folder. Paths are made absolute against the app's working directory, links are followed
 (for a file that doesn't exist yet, its folder's), and the comparison is by whole folder names (`/work2` is
 not inside `/work`), ignoring case on Windows; `..` below a folder that doesn't exist, a link that leads
-nowhere, Windows device names and, on Windows, a `:` in any name after the drive (an NTFS alternate data stream such as `x.svg:evil`) are refused. A root left out grants none of its access. The roots must be
+nowhere, Windows device names and, on Windows, a `:` in any name after the drive (an NTFS alternate data stream such as `x.svg:evil`) are refused. The roots must be
 existing folders, or the app doesn't start; without `--control` they are ignored. See `docs/mcp.md`
 › Confining file access for the details.
 
@@ -489,9 +502,9 @@ that wraps to the panel's room and scrolls when they do not fit. `window.panel.d
 line. Alone in a dock column or a floating window, the strip narrows to one chip.
 A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
-with `focus: false`, so the active proxy stays as it was. While a Find or Replace color of the Find & Replace Art panel
-is active (its chip was clicked or focused last; each side also has a clear button that empties only that side), these actions and clicks in the dockable Swatches
-panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
+with `focus: false`, so the active proxy stays as it was. While the color of a condition or the Replace color of the
+Advanced Search & Replace panel is active (its chip was clicked or focused last, or its eyedropper is on), these actions
+and clicks in the dockable Swatches panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
 You can drag a color chip onto art, onto a Find or Replace color, or to another place in the Swatches panel. Dropping
@@ -1116,7 +1129,8 @@ the fonts and versions the document now needs to look for.
 `ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
 open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that
 was closed or reverted meanwhile are not used. While a folder search or download runs, the button is dimmed and
-confirmation returns an error naming the operation in progress.
+confirmation returns an error naming the operation in progress. Confirming `useForDocument` also returns an error
+if `canUseForDocument` has become false.
 `ui.dialog.set {field: "discard", value: true}` then `ui.dialog.confirm` is Find Fonts: the dialog closes and Type ›
 Find Font opens (dialog `findFont`) with the first missing font selected. `ui.dialog.set {field: "searchFolder",
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
@@ -1147,8 +1161,12 @@ style name takes `style: ""`. Setting `download` to `true` with no downloadable 
 `downloadable` returns an error.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
-returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open
-documents again with no undo step. The dialog lists the fonts still missing or closes when there are none.
+returns an error. A completed download that installed a font and a completed read of the document's `Fonts` folder
+are applied once no script, plug-in filter or font preview is running. If the download was not stopped,
+`downloadState` stays `downloading` until then. Applying a download runs `text.rescanFonts` to lay out open documents
+again with no undo step.
+The fields of an open Missing Fonts dialog are refreshed when the fonts are applied. The dialog closes when no
+fonts are missing.
 
 Only the person using a Craft app can turn font downloads on, by clicking Download or Turn On Font and Language Pack
 Downloads. The same setting allows language pack downloads.

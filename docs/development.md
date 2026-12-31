@@ -121,7 +121,7 @@ When the interface thread stays in one part of a frame for 3 s (VectorCraft's ow
 
 | Variable | Effect |
 |---|---|
-| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; a value that isn't a port from 1 to 65535 stops the app |
+| `VECTORCRAFT_CONTROL_PORT` | Same as `--control <port>`, which overrides it; 0 picks a free port, and a value that isn't a port from 0 to 65535 stops the app. Both need a folder to read from and one to write to, or neither while the person lets agents use files outside their folders ([Confining file access](control-protocol.md#confining-file-access)) |
 | `VECTORCRAFT_IN_WINDOW_MENUS` | Any value but empty or `0`: same as `--in-window-menus` (see [macOS: the menu bar](#macos-the-menu-bar)) |
 | `VECTORCRAFT_PRESENT_MODE` | Same as `--present-mode`, which overrides it: `fifo`, `autovsync` or `novsync`; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
 | `VECTORCRAFT_FRAME_LATENCY` | Same as `--frame-latency`, which overrides it: `1` to `3` frames; any other value stops the app (see [Desktop graphics processor](#desktop-graphics-processor)) |
@@ -239,9 +239,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   stack, which puts the UI language's faces after the interface face (ahead of it for a script
   that face lacks and that doesn't fit a Latin row, such as Georgian), then the other scripts'
   faces, then the installed fonts it finds for other scripts on the desktop. On the web the
-  `startup` and `demand` faces of `crates/text/web-fonts.txt` are served under `fonts/ui/`
-  instead (`cargo xtask web-fonts`, the Trunk hook, publishes them there): the stack fetches the UI
-  language's at once and the others the first time text needs them.
+  interface fetches the `startup`, `demand` and `background+interface` faces from their
+  `fonts/<sha16>/<file>` URLs. It fetches the UI language's faces at once and the others when
+  text needs them.
 - Document tab titles: desktop builds also embed the Noto Sans Condensed SemiBold row of the
   checkout's opt-in `fonts/latin-manifest.txt` (`Embed::tab_face` in `crates/text/build.rs`).
   By default, document tab titles use this face, scaled to the x-height of the
@@ -307,19 +307,26 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
-(only when the interface's text needs the face's script):
+it fetches from beside the wasm. `startup` faces load before the app starts, `background` faces
+load afterward for documents, and `demand` faces load when the interface needs them.
+`background+interface` faces such as NanumGothic load in the background for document fallback
+and can also be requested by the interface.
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
-  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
-  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
-  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
-  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
-  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
-  `web font …` for any document font that fails.
+  `startup`, `demand` and `background+interface` faces, with the same URLs).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies each file
+  there once with its license, checking the font's SHA-256. A listed face the checkout lacks is
+  skipped with a warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from `WEB_FONTS`
+  (without the `demand` faces) and for the interface from `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails. A request that gets no bytes for 30 seconds is ended
+  (`font_download.rs`). When it brought at least 64 KiB, the app asks at once for the rest of the file
+  with a `Range` request; a server without byte ranges sends the whole file again. Otherwise the fetch
+  fails. The interface font stack fetches its faces again later and continues from the bytes that
+  arrived. The document font database does without a `startup`, `background` or
+  `background+interface` face until the page loads again. The app checks each complete file against its
+  SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.

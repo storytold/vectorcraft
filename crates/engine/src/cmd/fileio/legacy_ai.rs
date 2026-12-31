@@ -38,7 +38,7 @@
 //! gradient or pattern fills) and type with rotated characters are always outlines.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
@@ -248,7 +248,10 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
         let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
         let (lost, omitted) = vectorcraft_eps::keep_hidden_members(&mut d, hidden);
-        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
+        let mut sources = HashMap::new();
+        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| {
+            expand_appearances_with_sources(&mut d, hidden, (!outline_text).then_some(&mut sources))
+        });
         if lost {
             note(&mut enc.warnings, vectorcraft_eps::HIDDEN);
         }
@@ -307,7 +310,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
         let art = || Cow::Owned(with_plain_templates(expanded.as_ref().unwrap_or(&d).clone()));
-        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art };
+        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art, sources: &sources };
         fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
         incomplete = incomplete || board_left_out.left_incomplete() && writes_incomplete_effect(&source, hidden, &omitted);
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
@@ -377,9 +380,10 @@ fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type
     (with_plain_templates(d), visible.map(with_plain_templates))
 }
 
-/// `d` with its template layers, those in symbols included, as ordinary layers.
+/// `d` with its template layers, those in symbols and pattern tiles included, as ordinary layers.
 fn with_plain_templates(mut d: Document) -> Document {
-    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
         make_templates_plain(Arc::make_mut(art));
     }
     d
@@ -471,12 +475,24 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool, keep_clip_type: bool)
     }
 }
 
+/// Expand appearances without collecting source ids.
+#[cfg(test)]
+pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+    expand_appearances_with_sources(d, hidden, None)
+}
+
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
 /// Art that an appearance reads from symbols, graph designs, pattern tiles and mounted brush art is
 /// read without its template sublayers ([`Document::without_template_sublayers`]).
 /// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
-pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+/// `sources` collects original object IDs by fresh ID in the expanded symbol art, including
+/// the instance IDs its roots stand for. `None` collects nothing.
+pub(super) fn expand_appearances_with_sources(
+    d: &mut Document,
+    hidden: HiddenObjects,
+    sources: Option<&mut HashMap<NodeId, Vec<NodeId>>>,
+) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
     let brushes = vectorcraft_brush::library(d);
     // Expand the layers first so their appearances can read the symbol instances they contain.
     let apart = match d.with_read_symbols_apart() {
@@ -512,7 +528,7 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (su
     }
     // The art of the symbols as the writer writes it.
     let art = held.as_ref().map_or_else(|| d.symbols.clone(), |held| held.symbols.clone());
-    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE);
+    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE, sources);
     if let Some(held) = held {
         // The document keeps this art as it holds it, and the writer draws that of symbols and
         // pattern tiles so.

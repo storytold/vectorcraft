@@ -360,6 +360,10 @@ pub struct Prefs {
     /// Selection tool and the tools that draw rectangles, ellipses, polygons and stars, objects selected whole show their
     /// outline and bounding box without anchor points.
     pub hide_anchors_with_selection_and_shape_tools: bool,
+    /// Selection & Anchor Display › Mark the First Anchor of Selected Paths (off by default): a ring around the first
+    /// anchor of each selected path, with every tool. While a tool draws on from an end of an open path, the ring marks
+    /// its other end even if the path is unselected.
+    pub mark_path_start: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
     pub curvature_rubber_band: bool,
@@ -1352,6 +1356,7 @@ impl Default for Prefs {
             highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: false,
             hide_anchors_with_selection_and_shape_tools: true,
+            mark_path_start: false,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
             curvature_rubber_band: true,

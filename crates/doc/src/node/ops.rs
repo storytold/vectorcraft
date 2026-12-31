@@ -1999,7 +1999,8 @@ impl Node {
 
     /// Whether blending inside this object reaches the art below it unless the object isolates
     /// it: a blend mode other than Normal on a child (or, in a leaf, on a fill or stroke that has
-    /// a paint), directly or through children that don't isolate their own blending. The art that
+    /// a paint), directly or through children that don't isolate their own blending, or on a fill or
+    /// stroke with which a group or layer paints the shapes of its members. The art that
     /// symbol instances, inline graphics, placed documents and brushed strokes show is left out
     /// ([`Self::shows_named_art`]): [`Self::blends_through_in`] counts it.
     pub fn blends_through(&self) -> bool {
@@ -2019,9 +2020,53 @@ impl Node {
             return true;
         }
         match self.children() {
-            Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
+            Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => self.own_paint_blends() || Self::children_blend(ch, inner),
             _ => self.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && i.blend() != BlendMode::Normal),
         }
+    }
+
+    /// Whether this is a group or layer with a fill or stroke that draws in a blend mode other than Normal.
+    /// Other containers do not draw their own fills and strokes. One that holds no shape to paint does not count
+    /// ([`Self::painted_member_shapes`]).
+    fn own_paint_blends(&self) -> bool {
+        self.paints_member_shapes() && self.appearance.blends_on_members() && self.painted_member_shapes() > 0
+    }
+
+    /// The most shapes that a fill or stroke of this group or layer can paint, up to 2: 0 for one that holds only
+    /// symbol instances and images, 1 for a single path. Anything that can make more shapes counts as 2: an
+    /// effect, a clipping path, type, live objects and the fills and strokes of groups in it.
+    pub(crate) fn painted_member_shapes(&self) -> usize {
+        fn remade(n: &Node) -> bool {
+            let look = &n.appearance;
+            n.clips() || n.is_compound_shape() || !look.effects.is_empty() || look.items.iter().any(|i| !i.effects().is_empty())
+        }
+        fn shapes(n: &Node) -> usize {
+            match &n.kind {
+                _ if !n.visible => 0,
+                _ if remade(n) => 2,
+                NodeKind::Path { guide, .. } => usize::from(!guide),
+                NodeKind::Compound { .. } => 1,
+                NodeKind::SymbolInstance { .. } | NodeKind::Image(_) => 0,
+                NodeKind::Group { .. } | NodeKind::Layer { .. } if n.appearance.items.is_empty() => members(n),
+                _ => 2,
+            }
+        }
+        fn members(n: &Node) -> usize {
+            let mut found = 0;
+            for c in n.children().into_iter().flatten() {
+                found += shapes(c);
+                if found > 1 {
+                    return 2;
+                }
+            }
+            found
+        }
+        if remade(self) { 2 } else { members(self) }
+    }
+
+    /// Whether the fills and strokes of this object paint the shapes of its members: those of a group or layer do.
+    pub(crate) fn paints_member_shapes(&self) -> bool {
+        matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
     }
 
     /// [`Self::blends_through`] of a group made of `children` (`inner` answers it for each child).

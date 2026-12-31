@@ -253,7 +253,7 @@ impl Session {
         if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
             self.finish_fonts()?;
         } else if waits && self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
@@ -419,6 +419,12 @@ impl Session {
             self.finish_tool_edit_later()?;
         }
         let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
+        if self.depth == 0
+            && let Some(st) = self.active_mut()
+        {
+            // It belongs to an edit of an earlier command.
+            st.unchanged_step = None;
+        }
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). A find that selects
@@ -542,11 +548,12 @@ impl Session {
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
         // as it runs, against the document the steps before it left (the effects `effect.setParams`
-        // edits). Of saved steps played with `replay`, only the files the command reads and the way a
-        // Scribble's angle turns are checked, the latter in all steps of a batch before the first one.
+        // edits). Of saved steps played with `replay`, only the files the command reads and the words
+        // that say how an effect's value counts are checked, the latter in all steps of a batch before
+        // the first one.
         if self.replaying {
             cmd::params::check_saved_file_values(id, spec.params, params)?;
-            cmd::params::check_saved_scribble_angles(id, params)?;
+            cmd::params::check_saved_effect_value_words(id, params)?;
         } else {
             self.check_params(id, params)?;
         }

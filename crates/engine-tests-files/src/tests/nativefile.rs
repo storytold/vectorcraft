@@ -442,6 +442,48 @@ fn a_version_5_file_of_an_earlier_release_keeps_its_look_and_its_stored_values()
     assert_eq!(in_file(&again), (3, stored));
 }
 
+/// For each effect, the saved values in each document version move a corner of the square to the same
+/// place. A row that fails here says that the effect reads its saved values another way. That needs a
+/// new document version whose reader converts the values of earlier ones, as
+/// `Document::migrate_pucker_bloat` does, and the same for style libraries and saved action steps.
+/// The rows stay as they are, and the new version gets rows of its own.
+#[test]
+fn saved_effect_values_of_each_document_version_move_a_corner_alike() {
+    use craft_geom::{Point, Rect};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let bounds = Rect::new(10.0, 10.0, 50.0, 50.0);
+    let square = craft_geom::shapes::rectangle(bounds);
+    let corners = json!([[0.25, 0.1], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    // The corner (10, 10) after a counterclockwise turn of 30° about (30, 30) and a move by (5, 3).
+    let turned = Point::new(30.0 - 10.0 * (3.0_f64.sqrt() + 1.0) + 5.0, 30.0 - 10.0 * (3.0_f64.sqrt() - 1.0) + 3.0);
+    let rows = [
+        // 0.27 writes version 3, whose anchors move half their amount.
+        ("distort.puckerBloat", vec![3], json!({"amount": 80.0}), Point::new(18.0, 18.0)),
+        ("distort.puckerBloat", vec![4, 5], json!({"amount": 40.0}), Point::new(18.0, 18.0)),
+        ("distort.freeDistort", vec![3, 4, 5], json!({"corners": corners}), Point::new(20.0, 14.0)),
+        ("distort.transform", vec![3, 4, 5], json!({"rotate": 30.0, "moveH": 5.0, "moveV": 3.0}), turned),
+        ("path.offsetPath", vec![3, 4, 5], json!({"offset": 5.0, "joins": "miter"}), Point::new(5.0, 5.0)),
+    ];
+    for (effect, versions, params, corner) in rows {
+        for version in versions {
+            let mut d = Document::new(100.0, 100.0);
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let look = Appearance { effects: vec![Effect { id: effect.into(), params: params.clone(), visible: true }], ..Appearance::default_art() };
+            d.insert(Some(l), 0, Node::path(id, square.clone(), look)).unwrap();
+            // The document goes into the file as it is: a save would write it in an earlier version.
+            let mut file = json_of(&vectorcraft_format::save(&d, false));
+            d.version = version;
+            file["document"] = serde_json::to_value(&d).unwrap();
+            let mut s = Session::new();
+            open(&mut s, "saved.vectorcraft", file.to_string().as_bytes());
+            let here = s.doc().unwrap().doc.node(id).unwrap().appearance.effects.clone();
+            let outline = vectorcraft_render::effects::apply_geometry(&here, &square, bounds);
+            let anchors: Vec<Point> = outline.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).collect();
+            assert!(anchors.iter().any(|p| (*p - corner).hypot() < 1e-6), "{effect}, version {version}: no anchor at {corner:?} in {anchors:?}");
+        }
+    }
+}
+
 /// An app that reads only versions below 6 takes Pucker & Bloat amounts up to 100% as they are
 /// here: a file for it with a larger one says so once, and the open document keeps its amount.
 #[test]

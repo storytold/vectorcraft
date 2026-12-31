@@ -172,6 +172,7 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::made_budget(lru::EFFECT_STROKE_BUDGET), 0),
             cur: None,
             made_again: false,
+            brush_overprints: false,
             made_strokes: 0,
             in_made_art: false,
             made_drawn: 0,

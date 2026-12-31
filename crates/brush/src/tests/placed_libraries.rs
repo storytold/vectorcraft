@@ -86,6 +86,36 @@ fn the_nib_of_a_placed_file_turns_and_stretches_with_it() {
     assert_eq!(room.union(drawn), room, "the room holds the art {drawn:?}");
 }
 
+/// A placed scatter brush spaces its copies by the inline symbol it shows from its file.
+#[test]
+fn a_placed_brush_spaces_type_by_its_mounted_inline_graphic() {
+    use vectorcraft_doc::{InlineArt, Symbol, TextRun};
+
+    let _owners = vectorcraft_doc::placed_document::BrushOwners::name();
+    let mut file = Document::new(100.0, 20.0);
+    file.symbols.push(Symbol { name: "Bar".into(), art: Arc::new(rect_art(30.0, 10.0)), dynamic: false });
+    let style = CharStyle { size: 16.0, ..Default::default() };
+    let mut text = TextObject::point(Point::ZERO, "", style.clone());
+    text.runs = vec![TextRun::inline(InlineArt::new("Bar"), style)];
+    let art = Node::new(file.alloc_id(), NodeKind::Text(Box::new(text)));
+    store(&mut file, &[Brush { name: "Bars".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let path = brushed(&mut file, "Bars");
+    let original = node_pieces(&file, &path).unwrap();
+    assert!(original.len() >= 2);
+
+    let mut doc = Document::new(100.0, 20.0);
+    place_art(&mut doc, "inline-brush", file, vec![Arc::new(path)]);
+    let object = doc.layers[0].children().unwrap()[0].clone();
+    let NodeKind::PlacedDocument(placed) = &object.kind else { panic!("a placed file") };
+    scope_placed_brushes(&mut doc);
+    doc.mount_placed_resources([placed.as_ref().clone()]);
+    let shown = placed.art_in(&object, Some(&doc));
+    let placed_path = &shown[0].children().unwrap()[0];
+    let copies = node_pieces(&doc, placed_path).unwrap();
+    let boxes = |pieces: &[Node]| pieces.iter().map(|p| p.geometric_bounds().unwrap()).collect::<Vec<_>>();
+    assert_placed(&boxes(&copies), &boxes(&original), Affine::IDENTITY, "mounted inline graphic");
+}
+
 /// `object` as a file with the brush `brush` shows it, placed in `doc` by `xf`. The caller keeps
 /// [`vectorcraft_doc::placed_document::BrushOwners`] alive.
 fn placed_object(doc: &mut Document, key: &str, brush: &Brush, object: &Node, xf: Affine) -> Node {
