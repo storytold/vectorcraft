@@ -426,6 +426,9 @@ pub struct SymbolBoxes<'a> {
     brush_plate: bool,
     /// Set in boxes made by [`Self::with_darkened_characters`], and in those of the files placed in them.
     darkens_characters: bool,
+    /// Whether a placed document whose file has not been read counts as not blending
+    /// ([`ReadDocument::art_blends`](crate::placed_document::ReadDocument::art_blends)).
+    skips_unread: bool,
     /// Whether the art of each symbol checked so far draws a turned or stretched Repeat in an inline
     /// graphic, by how the art is shown and symbol name ([`Self::draws_inline_repeat`]).
     inline_repeats: RefCell<HashMap<InlineUse, HashMap<String, bool>>>,
@@ -1030,6 +1033,7 @@ impl Document {
             host_discards_white: None,
             brush_plate: self.brush_plate.as_ref().is_some_and(|plate| !plate.is_postscript()),
             darkens_characters: false,
+            skips_unread: false,
             inline_repeats: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,

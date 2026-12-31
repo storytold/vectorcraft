@@ -736,6 +736,150 @@ fn create_outlines_keeps_type_whose_outlines_would_change_the_faces() {
     assert_eq!((text_objects(&s), undo_steps(&s)), (1, steps + 1), "the other type is outlined in one undo step");
 }
 
+/// Create Outlines of type that has a 3D effect and fills or strokes of its own gives one path with those
+/// fills and strokes, so the group draws the solid that the type drew: in no color of the characters, below
+/// or above them, and of the painted frame too. Type without paint of its own keeps a path for each
+/// character, and so does type with its own paint without a 3D effect.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
+    let (green, blue) = (Paint::solid(Color::rgb8(0, 255, 0)), Color::rgb8(0, 0, 255));
+    let framed = |mut n: Node| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 260.0, 160.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::None, 0.0)));
+        n
+    };
+    let own = |below: usize| {
+        let mut n = type_of_two_runs(100, blue);
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance.set_contents_at(below);
+        n
+    };
+    let outlined = |mut n: Node, id: Option<&str>| {
+        n.appearance.effects.extend(id.map(|id| effect(id, json!({}))));
+        let mut s = holding(vec![n], &[100]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        (s, out)
+    };
+    // The kinds of color on the solids of `n`: that of the characters or the frame, or the type's own.
+    let painted = |s: &Session, n: &Node| {
+        let doc = &s.doc().unwrap().doc;
+        let art = vectorcraft_render::effects::solid_art_in(Some(doc), n).unwrap();
+        let (mut characters, mut own) = (false, false);
+        art.walk(&mut |c| {
+            for color in c.appearance.items.iter().filter_map(|i| i.paint().color()) {
+                let [r, g, b] = color.to_rgb();
+                own |= g > r && g > b;
+                characters |= r > g || b > g;
+            }
+        });
+        (characters, own)
+    };
+    for id in ["threeD.extrude", "threeD.rotate"] {
+        for (what, n) in [("below", own(1)), ("above", own(0)), ("with a frame", framed(own(1)))] {
+            let (s, out) = outlined(n, Some(id));
+            let [only] = out.children().unwrap().as_slice() else { panic!("{id}, {what}: one path") };
+            assert_eq!(only.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&green], "{id}, {what}");
+            assert_eq!(painted(&s, &out), (false, true), "{id}, {what}: only the type's own color");
+            let whole = only.geometric_bounds().unwrap();
+            assert_eq!(whole.width() > 200.0, what == "with a frame", "{id}, {what}: {whole:?}");
+        }
+    }
+    let (_, flat) = outlined(own(1), None);
+    let (_, plain) = outlined(type_of_two_runs(100, blue), Some("threeD.rotate"));
+    let [flat, plain] = [flat, plain].map(|n| n.children().unwrap().len());
+    // "HiHi" and the outline that the own fill paints.
+    assert_eq!((flat, plain), (5, 4));
+}
+
+/// A stroke on the characters of type that is scaled unevenly becomes a filled path. The one path that Create
+/// Outlines makes of such type with a 3D effect covers that stroke too, once at its place in the document, in the
+/// type's own paint.
+#[test]
+fn create_outlines_of_3d_type_covers_the_strokes_of_unevenly_scaled_characters() {
+    let green = Paint::solid(Color::rgb8(0, 255, 0));
+    let bounds = |stroke: Paint| {
+        let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(green.clone()))], ..Default::default() }.into();
+        n.appearance.effects.push(effect("threeD.rotate", json!({})));
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= Affine::scale_non_uniform(2.0, 1.0);
+        for run in &mut t.runs {
+            (run.style.stroke, run.style.stroke_width) = (stroke.clone(), 4.0);
+        }
+        let mut s = holding(vec![n], &[100]);
+        let reply = run(&mut s, "type.createOutlines", json!({}));
+        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        let [only] = out.children().unwrap().as_slice() else { panic!("one path") };
+        assert_eq!(only.appearance.items.iter().map(AppearanceItem::paint).collect::<Vec<_>>(), [&green]);
+        only.geometric_bounds().unwrap()
+    };
+    let (letters, stroked) = (bounds(Paint::None), bounds(Paint::solid(Color::rgb8(255, 0, 0))));
+    // Half of the 4 pt stroke is outside the letters: 2 pt up and down, and 4 pt left and right.
+    let grown = [letters.x0 - stroked.x0, stroked.x1 - letters.x1, letters.y0 - stroked.y0, stroked.y1 - letters.y1];
+    for (grown, want) in grown.into_iter().zip([4.0, 4.0, 2.0, 2.0]) {
+        assert!((grown - want).abs() < 0.1, "{letters:?} {stroked:?}");
+    }
+}
+
+/// The outlines that Create Outlines makes of "HiHi" with Rotate and the fills and strokes of `look`, and an
+/// inline graphic of `art` after the letters: for each from the bottom up, whether it is the graphic.
+fn graphics_among_3d_outlines(look: Appearance, art: Node) -> Vec<bool> {
+    let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+    n.appearance = look.into();
+    n.appearance.effects.push(effect("threeD.rotate", json!({})));
+    let graphic = vectorcraft_doc::InlineArt { bounds: art.geometric_bounds(), ..vectorcraft_doc::InlineArt::new("Graphic") };
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let style = t.runs[0].style.clone();
+    t.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
+    let mut s = holding(vec![n], &[100]);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols.push(Symbol { dynamic: false, name: "Graphic".into(), art: Arc::new(art) });
+    let reply = run(&mut s, "type.createOutlines", json!({}));
+    let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+    out.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).collect()
+}
+
+/// The 3D effect on type leaves an inline graphic out. On the outlines it draws no solid beside a graphic with an
+/// image in it, so they keep the paths of the characters.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_characters_beside_an_image_in_a_graphic() {
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 10,
+        height: 10,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let picture = Node::new(NodeId(0), NodeKind::Image(Box::new(picture)));
+    let green = || Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    // "HiHi", the graphic and the outline that the own fill paints.
+    assert_eq!(graphics_among_3d_outlines(green(), picture), [false, false, false, false, true, false]);
+    assert_eq!(graphics_among_3d_outlines(green(), Node::clone(&square(0, 0.0, 0.0))), [true, false], "one path for the letters");
+}
+
+/// The one path that Create Outlines makes of type with a 3D effect is below an inline graphic when all of its
+/// paint is below the characters, also with a stroke of no paint above them, and above the graphic when some of
+/// its paint is above the characters.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_paint_below_or_above_a_graphic() {
+    let (green, red) = (Paint::solid(Color::rgb8(0, 255, 0)), Paint::solid(Color::rgb8(255, 0, 0)));
+    let cases = [
+        ("a fill below", Paint::None, 1, [false, true]),
+        ("a fill above", Paint::None, 0, [true, false]),
+        ("a fill below and a stroke above", red.clone(), 1, [true, false]),
+        ("a fill and a stroke below", red, 2, [false, true]),
+    ];
+    for (what, stroke, below, order) in cases {
+        let mut look = Appearance::basic(green.clone(), stroke, 2.0);
+        look.set_contents_at(below);
+        assert_eq!(graphics_among_3d_outlines(look, Node::clone(&square(0, 0.0, 0.0))), order, "{what}");
+    }
+}
+
 /// A blue square with a red stroke, or with `filled` off the stroke alone.
 fn stroked_square(id: u64, filled: bool) -> Node {
     let mut n = Node::clone(&square(id, 60.0, 60.0));
