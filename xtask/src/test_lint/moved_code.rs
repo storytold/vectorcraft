@@ -515,7 +515,9 @@ pub(super) fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
             }
             b"static" => return statement(m, "static", name, name_end),
             b"type" => return statement(m, "type", name, name_end),
-            b"use" | b"crate" => return statement(m, "use", String::new(), end),
+            b"use" => return statement(m, "use", String::new(), end),
+            // `extern crate name;`, and not the path of a macro call such as `crate::make! { … }`.
+            b"crate" if !m[after..].starts_with(b"::") => return statement(m, "use", String::new(), end),
             b"fn" => return block(m, "fn", name, name_end),
             b"struct" => return block(m, "struct", name, name_end),
             b"enum" => return block(m, "enum", name, name_end),

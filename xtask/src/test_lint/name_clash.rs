@@ -15,9 +15,10 @@
 //!
 //! - `Beside` is a type, unless the file names it in a `#[derive(…)]`: a derive macro can share its name with a type.
 //! - `MAX_SIZE` is a constant.
-//! - `read` is a function where the file calls `read(`, and a module where it has `read::` in front of another
-//!   name. The rule leaves the name out where it cannot tell: with neither or both of these, with a macro `read!`
-//!   or `#[read]`, in a `pub use` that the file does not use as a module, and beside a `mod read`.
+//! - `read` is a function where the file calls `read(` or `read::<u8>(`, and a module where it has `read::` in
+//!   front of another name. The rule leaves the name out where it cannot tell: with neither or both of these, with
+//!   `read::` and a `read` that stands alone, with a macro `read!` or `#[read]`, in a `pub use` that the file does
+//!   not use as a module, and beside a `mod read`.
 //!
 //! Two items under different `cfg` attributes are left out, unless one has all those of the other.
 
@@ -58,9 +59,9 @@ struct Cfgs {
 }
 
 impl Cfgs {
-    /// Adds the attribute `text` at `start..=end` when it is a `cfg`.
+    /// Adds the attribute `text` at `start..=end` when it is a `cfg` or a `cfg_attr` that adds one.
     fn add(&mut self, text: &str, start: usize, end: usize) {
-        if text.starts_with("#[cfg(") {
+        if text.starts_with("#[cfg(") || text.starts_with("#[cfg_attr(") && text.contains(",cfg(") {
             self.texts.insert(text.to_owned());
             self.places.extend([start, end]);
         }
@@ -201,7 +202,7 @@ fn spaces(m: &[u8], name: &Name, other: &Name) -> u8 {
     if matches!(other.source, Source::Item { module: true, .. }) {
         return 0;
     }
-    match used_as(m, &name.text) {
+    match used_as(m, name, other) {
         Some((true, false)) => TYPE,
         Some((false, true)) if !public => VALUE,
         _ => 0,
@@ -216,20 +217,36 @@ fn is_derived(m: &[u8], name: &str) -> bool {
     })
 }
 
-/// Whether the file uses `name` as a module (`name::`) and as a function (`name(`), `None` for a macro.
-fn used_as(m: &[u8], name: &str) -> Option<(bool, bool)> {
-    let (mut module, mut called) = (false, false);
-    for at in words(m, name.as_bytes(), 0, m.len()) {
+/// Whether the file uses the import `name` as a module (`name::`) and as a function (`name(`). `None` for a
+/// macro, and for a module whose name also stands alone, as in `map(name)`.
+fn used_as(m: &[u8], name: &Name, other: &Name) -> Option<(bool, bool)> {
+    let (mut module, mut called, mut alone) = (false, false, false);
+    for at in words(m, name.text.as_bytes(), 0, m.len()) {
+        // The `flow::` in `use super::flow::flow;` is not a use of what that brings.
+        if name.places.contains(&at) {
+            continue;
+        }
         let before = m[..at].trim_ascii_end();
-        let after = &m[skip_ws(m, at + name.len())..];
+        let after = &m[skip_ws(m, at + name.text.len())..];
         let is_run = after.starts_with(b"!") && !after.starts_with(b"!=");
         if is_run || before.ends_with(b"#[") || before.ends_with(b"macro_rules!") {
             return None;
         }
-        // A module inside this one also reaches the import as `super::name::`.
-        let first = !before.ends_with(b"::") && !before.ends_with(b".");
-        module |= after.starts_with(b"::") && (first || before.ends_with(b"super::") || before.ends_with(b"self::"));
-        called |= after.starts_with(b"(") && first && !before.ends_with(b"fn");
+        let first = !before.ends_with(b"::") && !before.ends_with(b".") && !before.ends_with(b"fn");
+        // `name::<u8>(` is a call.
+        let generic = after.strip_prefix(b"::").is_some_and(|rest| rest.trim_ascii_start().starts_with(b"<"));
+        if generic || after.starts_with(b"(") {
+            called |= first;
+        } else if after.starts_with(b"::") {
+            // A module inside this one also reaches the import as `super::name::`.
+            module |= first || before.ends_with(b"super::") || before.ends_with(b"self::");
+        } else {
+            // `name:` is a field or a parameter.
+            alone |= first && !after.starts_with(b":") && !other.places.contains(&at);
+        }
+    }
+    if module && alone {
+        return None;
     }
     Some((module, called))
 }
@@ -280,12 +297,17 @@ mod tests {
             ("use super::limits::MAX_SIZE;", "const MAX_SIZE: usize = 4;", "MAX_SIZE"),
             ("use super::limits::MAX_SIZE;", "static MAX_SIZE: usize = 4;", "MAX_SIZE"),
             ("use super::limits::sized;", "fn sized() -> u8 {\n    sized()\n}", "sized"),
+            ("use super::limits::sized;", "fn sized<T>() {\n    sized::<u8>();\n}", "sized"),
+            ("use super::flow::flow;", "fn flow() {\n    flow();\n}", "flow"),
             ("use super::limits::{self};", "mod limits {}", "limits"),
         ] {
             assert_eq!(found(&format!("{import}\n{item}\n")), one(2, name, "imported and declared", 1), "{import} {item}");
             let below = item.lines().count() + 1;
             assert_eq!(found(&format!("{item}\n{import}\n")), one(below, name, "imported and declared", 1), "{item} {import}");
         }
+        // The call of a macro ends with its brace.
+        let call = "use a::Beside;\ncrate::make! {\n    x\n}\nstruct Beside;\n";
+        assert_eq!(found(call), one(5, "Beside", "imported and declared", 1));
     }
 
     #[test]
@@ -333,6 +355,7 @@ mod tests {
             "use super::path;\nfn path() -> path::Kind {\n    path::Kind::Line\n}\n",
             "use craft::text;\nfn text() {}\nfn f() {\n    text();\n}\nmod tests {\n    use super::text::Run;\n}\n",
             "use craft::fmt::{self};\nfn fmt() {}\n",
+            "use craft::read::{self, read};\nfn f(v: &[u8]) -> Vec<read::Kind> {\n    v.iter().map(read).collect()\n}\n",
             // A macro.
             "use craft::text;\nfn text() {\n    text!(1);\n}\n",
             "use craft::traced;\n#[traced]\nfn traced() {\n    traced();\n}\n",
@@ -347,6 +370,7 @@ mod tests {
             // Builds that are not made together.
             "#[cfg(unix)]\nuse a::Beside;\n#[cfg(windows)]\nstruct Beside;\n",
             "#[cfg(test)]\nfn sized() {}\n#[cfg(not(test))]\nfn sized() {}\n",
+            "#[cfg_attr(unix, cfg(any()))]\nfn sized() {}\n#[cfg(unix)]\nfn sized() {}\n",
             // Text and the arguments of a macro.
             "use a::Beside;\n// struct Beside;\nconst TEXT: &str = \"struct Beside;\";\nmake! {\n    struct Beside;\n}\n",
         ] {
