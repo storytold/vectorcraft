@@ -787,7 +787,8 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
     let unrouted_membership = "<< /Type /OCMD /OCGs [] /P /AllOn >>";
     let resources = format!(
         "/Properties << /A {a} 0 R /B {b} 0 R /M {member} 0 R /Unrouted {unrouted_member} 0 R >> \
-         /XObject << /Form {form} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+         /XObject << /Form {form} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+         /T3 << /Type /Font /Subtype /Type3 >> >>"
     );
     let blue = "0 0 1 rg 10 10 4 4 re f";
     let clip = "0 0 12 12 re W n";
@@ -804,6 +805,13 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         (format!("/Form Do {blue}"), "/OC /A BDC 1 0 0 rg 5 5 4 4 re f EMC", true),
         (format!("/Form Do {blue}"), "/OC /A BDC EMC", false),
         ("/Form Do".into(), unrouted_form.as_str(), false),
+        // Text that only clips in the form. The glyphs of a Type 3 font can paint in that mode, and so
+        // can those of a font that the resources lack.
+        (format!("/Form Do {blue}"), "BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET", false),
+        (format!("/Form Do {blue}"), "BT /T3 12 Tf 7 Tr 9 8 Td (H) Tj ET", true),
+        (format!("/Form Do {blue}"), "BT /Lost 12 Tf 7 Tr 9 8 Td (H) Tj ET", true),
+        // A shading that the resources lack draws nothing in the visible group.
+        (format!("/Form Do {blue}"), "/OC /A BDC /Lost sh EMC", false),
         // A clip that cuts through hidden art, claimed first by an empty visible tag, by a
         // membership that hides it in an all-on copy too, or by the hidden art itself.
         (format!("q {clip} /OC /A BDC EMC {blue} Q"), "", false),
@@ -857,7 +865,7 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
         results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
     }
-    assert_eq!(results.len(), 21, "{results:?}");
+    assert_eq!(results.len(), 25, "{results:?}");
     assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
 }
 

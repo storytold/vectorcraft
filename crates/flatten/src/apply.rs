@@ -437,8 +437,9 @@ fn plan_noting(
     preserve_source_order: bool,
 ) -> Result<Plan> {
     // Colorized images Preserve Overprints keeps, found among the objects themselves: art drawn
-    // from elsewhere (symbols, placed documents) stays transparency.
-    let white = vectorcraft_doc::overprint::DiscardWhite::of(src);
+    // from elsewhere (symbols, placed documents) stays transparency. A white of a converted spot ink is
+    // paper white here too.
+    let white = vectorcraft_doc::overprint::DiscardWhite::printing(src, |ink| !o.converted_spots.contains(ink));
     let (mut kept_colorize, mut pixels) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for &id in roots {
         o.overprinting_colorize_of(src, id, &white, &mut pixels, &mut kept_colorize);

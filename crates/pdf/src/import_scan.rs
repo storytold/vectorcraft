@@ -1057,6 +1057,9 @@ fn sets_a_blend_mode(state: &Dict<'_>) -> bool {
 struct HiddenState {
     /// The text rendering mode.
     text_mode: i64,
+    /// Whether hidden content selected a font whose glyphs are outlines, not a Type 3 font. False for
+    /// a font that was selected outside of it.
+    outline_font: bool,
     compositing: Compositing,
     /// How many states are saved round the form.
     saves: usize,
@@ -2047,20 +2050,25 @@ impl<'p> Walker<'_, 'p> {
                     if let Some(d) = inner.get_ext_g_state(gs.0) {
                         self.note_parameters(form_saves + saved.len(), &d);
                         state.compositing.set(&d);
+                        if let Some(font) = state_font(&d) {
+                            state.outline_font = is_outline_font(&font);
+                        }
                     }
                 }
                 TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
                 TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
                 TypedInstruction::TextRenderingMode(mode) => state.text_mode = mode.0.as_i64(),
-                TypedInstruction::Shading(_) => self.reopen_drawn(),
+                TypedInstruction::TextFont(t) => state.outline_font = inner.get_font(t.0).is_some_and(|font| is_outline_font(&font)),
+                // As in the page's walk, a shading that is missing from the resources draws nothing.
+                TypedInstruction::Shading(s) if inner.get_shading(s.0).is_some() => self.reopen_drawn(),
                 TypedInstruction::ShowText(_)
                 | TypedInstruction::ShowTexts(_)
                 | TypedInstruction::NextLineAndShowText(_)
                 | TypedInstruction::ShowTextWithParameters(_)
                     if self.reopen_level().0 && shows_glyphs(&op) =>
                 {
-                    self.follow_hidden_text(&mut text_clip, state.text_mode);
+                    self.follow_hidden_text(&mut text_clip, state);
                 }
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
@@ -2074,11 +2082,13 @@ impl<'p> Walker<'_, 'p> {
         blank_tail(data.get(iter.committed()..).unwrap_or_default())
     }
 
-    fn follow_hidden_text(&mut self, text_clip: &mut TextClip, mode: i64) {
-        text_clip.show(mode);
-        match mode {
+    fn follow_hidden_text(&mut self, text_clip: &mut TextClip, state: HiddenState) {
+        text_clip.show(state.text_mode);
+        match state.text_mode {
             3 => {}
-            // The hidden walk does not track fonts. Type 3 glyphs can paint in mode 7.
+            // The glyphs only clip.
+            7 if state.outline_font => {}
+            // Type 3 glyphs can paint in mode 7, and so can those of a font the walk does not know.
             7 => self.reopen_unsafe = true,
             _ => self.reopen_drawn(),
         }
@@ -3039,7 +3049,12 @@ impl<'p> Walker<'_, 'p> {
 
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
-            let state = HiddenState { text_mode: self.state().images.text_mode, compositing: self.compositing(), saves: self.states.len() };
+            let state = HiddenState {
+                text_mode: self.state().images.text_mode,
+                outline_font: false,
+                compositing: self.compositing(),
+                saves: self.states.len(),
+            };
             self.hidden_xobject(s, res, depth, state);
             return;
         }
@@ -3480,6 +3495,11 @@ fn state_font<'p>(state: &Dict<'p>) -> Option<Dict<'p>> {
     let dict = entries.next()?.into_dict()?;
     entries.next()?.into_number()?;
     Some(dict)
+}
+
+/// Whether font `f` names a type other than Type 3, whose glyphs are content streams.
+fn is_outline_font(f: &Dict<'_>) -> bool {
+    f.get::<Name<'_>>(b"Subtype").is_some_and(|kind| kind.as_ref() != b"Type3")
 }
 
 /// The PostScript name of font `f`: its `BaseFont`. A composite (Type 0) font's `BaseFont` is its
