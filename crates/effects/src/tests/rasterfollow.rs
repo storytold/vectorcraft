@@ -7527,17 +7527,158 @@ fn copies_of_area_type_in_perspective_leave_its_frame_out() {
     assert_eq!(painted(vec![shadow(10.0, 0.0, 4.0), copies()]), (plain, 2), "the letters alone, with a shadow on each copy");
 }
 
-/// Type with a fill whose own geometry effects reshape it keeps one set of raster effects around
-/// all the copies.
+/// Each copy of type with a fill whose own geometry effects reshape it carries the shadow listed before
+/// the copies. In perspective, one shadow goes around all of them.
 #[test]
-fn type_with_a_reshaped_fill_keeps_one_shadow_around_its_copies() {
+fn each_copy_of_type_with_a_reshaped_fill_carries_the_shadow() {
     let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
-    let mut filled = type_node(98, effects.clone());
+    let mut filled = type_node(98, effects);
     filled.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer {
         effects: vec![fx("path.offsetPath", json!({"offset": 2}))],
         ..vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK))
     }));
-    assert_eq!(crate::outer_effects(&filled).len(), 2);
+    assert_eq!(crate::outer_effects(&filled).len(), 1);
+    assert_eq!(crate::outer_effects(&in_perspective(filled.clone())).len(), 2, "in perspective");
+    if !fonts() {
+        eprintln!("the drawn type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+        return;
+    }
+    let art = crate::reshape(None, &filled, None).unwrap();
+    assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
+}
+
+/// The box of each path that is painted in `art`, from left to right.
+fn painted_boxes(art: &Node) -> Vec<Rect> {
+    let mut boxes = vec![];
+    art.walk(&mut |m| {
+        let painted = m.children().is_none() && !m.appearance.items.is_empty();
+        boxes.extend(m.geometric_bounds().filter(|_| painted));
+    });
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    boxes
+}
+
+/// Each copy of a path or compound path whose fill has geometry effects of its own carries the shadow
+/// listed before the copies, and those effects reshape the fill of each copy about that copy: drawn,
+/// baked and measured with Use Preview Bounds.
+#[test]
+fn each_copy_of_a_path_with_a_reshaped_fill_carries_the_shadow() {
+    let copying = || vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
+    let turned = 25.0 * (std::f64::consts::SQRT_2 - 1.0);
+    let rows = [("offset", fx("path.offsetPath", json!({"offset": 10})), 10.0), ("turn", transform(json!({"rotate": 45})), turned)];
+    for (what, row, more) in rows {
+        let mut path = square(501, copying());
+        path.appearance.items[0].effects_mut().push(row);
+        let part = Node::path(NodeId(502), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        let mut compound = Node::new(NodeId(501), NodeKind::Compound { children: vec![Arc::new(part)], rule: FillRule::NonZero });
+        compound.appearance = path.appearance.clone();
+        for (kind, n) in [("path", path), ("compound path", compound)] {
+            let what = format!("{kind}, {what}");
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            assert_eq!(crate::outer_effects(&n).len(), 1, "{what}");
+            let drawn = shadows_in(&crate::reshape(None, &n, None).unwrap());
+            assert!(near(&drawn, &[(10.0, 0.0); 2]), "{what}: {drawn:?}");
+            let b = baked(n.clone());
+            assert!(near(&shadows_in(&b), &[(10.0, 0.0); 2]), "{what}, baked: {:?}", shadows_in(&b));
+            let boxes = painted_boxes(&b);
+            let want = [Rect::new(-more, -more, 50.0 + more, 50.0 + more), Rect::new(100.0 - more, -more, 150.0 + more, 50.0 + more)];
+            assert!(rects_close(&boxes, &want), "{what}, baked: {boxes:?}");
+            let mut d = Document::new(400.0, 400.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, n).unwrap();
+            let seen = crate::preview::bounds_of(&d, &[NodeId(501)], true).unwrap();
+            assert!(rects_close(&[seen], &[Rect::new(-more, -more, 160.0 + more, 50.0 + more)]), "{what}, measured: {seen:?}");
+        }
+    }
+}
+
+/// The own Transform effect of a fill turns each copy that carries a shadow after the copy is stretched,
+/// with and without Transform Patterns or Scale Strokes & Effects.
+#[test]
+fn a_fills_own_transform_turns_each_stretched_copy_that_carries_a_shadow() {
+    let half = |w: f64, h: f64| (w + h) * std::f64::consts::FRAC_1_SQRT_2;
+    for option in [json!({"rotate": 45}), json!({"rotate": 45, "patterns": true}), json!({"rotate": 45, "strokes": true})] {
+        let what = option.to_string();
+        let mut n = square(506, vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 300, "moveH": 200, "copies": 1}))]);
+        n.appearance.items[0].effects_mut().push(transform(option));
+        let boxes = painted_boxes(&baked(n));
+        assert_eq!(boxes.len(), 2, "{what}: {boxes:?}");
+        for (b, side) in boxes.iter().zip([half(50.0, 50.0), half(150.0, 50.0)]) {
+            assert!((b.width() - side).abs() < 0.05 && (b.height() - side).abs() < 0.05, "{what}: {b:?}, not {side}");
+        }
+    }
+}
+
+/// Zig Zag after the 101 copies of a path that carry a shadow is left out when the copies that the
+/// fill's own Transform effect makes of each denser path pass the effect budget, and runs otherwise.
+#[test]
+fn an_effect_after_copies_that_carry_a_shadow_counts_what_a_paths_own_fill_makes() {
+    let ridges = || fx("distort.zigZag", json!({"size": 1, "ridges": 8, "points": "corner"}));
+    let square_anchors = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)).anchor_count();
+    for (own, runs) in [(100, true), (1000, false)] {
+        let mut n = square(507, vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 60, "copies": 100})), ridges()]);
+        n.appearance.items[0].effects_mut().push(transform(json!({"moveH": 1, "copies": own})));
+        let art = crate::reshape(None, &n, None).unwrap();
+        assert_eq!(shadows_in(&art).len(), 101, "{own}: every copy, with its shadow");
+        let mut anchors = vec![];
+        art.walk(&mut |m| anchors.extend(m.path_data().map(|path| path.anchor_count())));
+        assert_eq!(anchors, vec![if runs { square_anchors * 9 } else { square_anchors }; 101], "{own}");
+    }
+}
+
+/// Convert to Rectangle on a fill draws one rectangle around the copies that a Transform effect before the
+/// shadow makes, in each copy that carries the shadow: baked and expanded.
+#[test]
+fn expand_appearance_keeps_earlier_copies_together_for_a_fills_geometry_effect() {
+    let mut n =
+        square(508, vec![transform(json!({"moveH": 100, "copies": 1})), shadow(10.0, 0.0, 0.0), transform(json!({"moveV": 100, "copies": 1}))]);
+    n.appearance.items[0].effects_mut().push(fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0})));
+
+    let expanded = expand_outlined(None, &n, None).unwrap();
+    let mut expanded_boxes = vec![];
+    expanded.walk(&mut |piece| {
+        if piece.children().is_none() {
+            let baked_piece = crate::bake_type_appearance(None, piece);
+            expanded_boxes.extend(painted_boxes(baked_piece.as_ref().unwrap_or(piece)));
+        }
+    });
+    let mut baked_boxes = painted_boxes(&baked(n));
+    baked_boxes.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    expanded_boxes.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+
+    let want = [Rect::new(0.0, 0.0, 150.0, 50.0), Rect::new(0.0, 100.0, 150.0, 150.0)];
+    assert!(rects_close(&baked_boxes, &want), "baked: {baked_boxes:?}");
+    assert!(rects_close(&expanded_boxes, &want), "expanded: {expanded_boxes:?}");
+}
+
+/// The geometry effects of a member's own fill run before those of the group around it, also when each
+/// copy of the member carries a shadow: the group doubles the offset fills.
+#[test]
+fn a_group_scales_the_reshaped_fills_of_a_members_copies() {
+    let mut member = square(503, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))]);
+    member.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+    let g = group(504, vec![member], vec![doubled()]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let boxes = painted_boxes(&art);
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|b| (b.width() - 140.0).abs() < 0.05 && (b.height() - 140.0).abs() < 0.05), "{boxes:?}");
+    assert_eq!(shadows_in(&art).len(), 2, "one shadow for each copy");
+}
+
+/// With Crop Marks, one shadow stays around all the copies of an object whose fill has geometry effects of
+/// its own, also in the object that is drawn inside the marks.
+#[test]
+fn crop_marks_keep_one_shadow_around_the_copies_of_a_path_with_a_reshaped_fill() {
+    let mut n = square(505, vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1})), crop_marks()]);
+    n.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+    assert!(!crate::copies_carry_raster(&n));
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n.clone()).unwrap();
+    let art = crate::crop_marks_art(Some(&d), &n).unwrap();
+    let object = art.children().and_then(|members| members.first()).unwrap();
+    assert!(!crate::has_crop_marks(object));
+    assert_eq!(crate::outer_effects(object).len(), 2, "the shadow stays with the effects around the copies");
 }
 
 /// Type whose own fill's Transform effect makes copies is drawn as its outlines, and each copy
