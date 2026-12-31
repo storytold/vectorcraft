@@ -20909,8 +20909,9 @@ red cross guide centered on the canvas viewport), `panWithSpaceWithoutClick` (of
 the tool does and the keys its hint-bar text lists, for the tools that have a description; a press, drag, key,
 modifier key, scroll or pinch puts the card away),
 `searchFindsSettings` (off by default: Help › Search Commands… also lists settings of the Preferences pages,
-main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window; a search
-lists each panel or dialog once, as the window itself or as the setting that matches best. Most check boxes of Preferences show
+main panels, dialogs and effect dialogs, each as "Setting, in Window", and choosing one runs the command that opens its window,
+except the options of panels and the Preferences check boxes that change at once; a search lists each panel or dialog
+once, as the window itself or as the setting that matches best. Most check boxes of Preferences show
 "On" or "Off" after their name, and choosing one runs `ui.preferences.toggle {key}`. Any other Preferences setting runs
 `edit.preferences {setting}`, and so do the check boxes that another setting can dim, those that apply at the next start,
 Enable Touch Workspace, and the check boxes that are not on/off preferences: Smart Guides, Snap to Grid, Enable Contextual
@@ -21890,7 +21891,7 @@ already changed the row in the dialog, for example with Reset Section. The box i
 `ui.dialog.set` sets `renderThreads` to -1 or a count.
 The web version always renders without worker threads, whatever `renderThreads` holds.
 `edit.preferences {category?, setting?}` opens the Preferences dialog (`preferences`) with its search field focused. With
-`setting`, the key of a row that the dialog shows (a preference's key, or a dialog field such as `__taskBar`), it opens
+`setting`, the key of a row on one of its pages (a preference's key, or a dialog field such as `__taskBar`), it opens
 the page of that row, scrolls to it and focuses its control instead; a row that is dimmed or has no control is shown and
 takes no focus. A dialog that is already open keeps its edits, clears its search and goes to the page or the row; without
 parameters it stays as it is. An unknown category or a key without a row is an error, and so are `setting` together with
