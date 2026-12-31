@@ -9287,7 +9287,7 @@ fn legacy_type_keeps_its_writing_direction() {
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
     // So does a control character.
-    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\003", false);
+    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\004", false);
     assert!(!control.vertical);
     // Type with no character that shows opens in the direction of its first one.
     let spaces = legacy_texts(&point_type("1 Tv\n( ) Tx\n0 Tv", " "));
