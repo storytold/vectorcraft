@@ -2,8 +2,7 @@
 //! glyph, since the stroke runs along it
 //! ([`stroke_boundary`](vectorcraft_render::effects::stroke_boundary)), so the shape has other contours than
 //! the glyph and matches none. The stroked outlines that match nothing are compared here with the outsides of
-//! the glyphs of the fonts compared ([`read`]) and of the installed fonts a search reads ([`OfInstalled`]),
-//! exactly.
+//! the glyphs of the fonts compared ([`read`]) and of the installed fonts a search reads ([`ByFace`]), exactly.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -19,9 +18,12 @@ use super::{Piece, inks};
 /// The glyphs drawn to compare their hulls, at most, shared out equally among the fonts.
 const MAX_DRAWN: usize = 1 << 17;
 
-/// The glyphs of one installed font drawn to compare their hulls, at most: a font of thousands of ideographs
-/// leaves some of [`MAX_DRAWN`] to the fonts read after it.
-const MAX_DRAWN_OF_INSTALLED: usize = 1 << 12;
+/// The glyphs [`ByFace`] draws to compare their hulls, at most, in all: as many as one search of the installed fonts
+/// draws for its other comparisons.
+const MAX_DRAWN_BY_FACE: usize = 500_000;
+
+/// Those it draws of one font, at most: a font of thousands of ideographs leaves some to the fonts after it.
+const MAX_DRAWN_OF_FACE: usize = 1 << 12;
 
 /// The attempts to work out a glyph's outside, at most.
 const MAX_OUTSIDES: usize = 4096;
@@ -36,8 +38,6 @@ pub(super) struct Outsides {
     pub(super) found: Vec<(usize, Vec<GlyphMatch>)>,
     /// Whether a limit left any glyphs out.
     pub(super) limited: bool,
-    /// Whether a limit left out glyphs that an outline without a match may match.
-    pub(super) limited_unmatched: bool,
     /// The number of each piece compared, those that match nothing included.
     compared: Vec<usize>,
 }
@@ -61,8 +61,12 @@ impl Outsides {
     pub(super) fn extend(&mut self, other: Outsides) {
         self.found.extend(other.found);
         self.limited |= other.limited;
-        self.limited_unmatched |= other.limited_unmatched;
         self.compared.extend(other.compared);
+    }
+
+    /// Whether a limit left out glyphs that a piece compared without an exact match in `found` may match.
+    pub(super) fn limited_unmatched(&self, found: &[Vec<Vec<GlyphMatch>>]) -> bool {
+        self.limited && self.compared.iter().any(|piece| found.get(*piece).is_some_and(|parts| no_exact(parts)))
     }
 
     /// Whether a limit left out glyphs for a piece compared that is none of `united`, the pieces read as
@@ -119,9 +123,8 @@ fn outsides_of(
     Ok((outsides, true))
 }
 
-/// The stroked shapes of one search of the installed fonts, compared with the outsides of the glyphs of each face
-/// it reads, within the limits [`read`] has.
-pub(super) struct OfInstalled {
+/// The stroked shapes of one search, compared with the outsides of the glyphs of one face after another.
+pub(super) struct ByFace {
     /// The number of each stroked shape and its [`roundness`].
     wanted: Vec<(usize, f64)>,
     /// The glyphs left to draw.
@@ -130,10 +133,10 @@ pub(super) struct OfInstalled {
     attempts: usize,
 }
 
-impl OfInstalled {
+impl ByFace {
     pub(super) fn new(shapes: &[Sought]) -> Self {
         let wanted = shapes.iter().enumerate().filter(|(_, s)| s.stroked && !is_plain(s.path)).filter_map(|(k, s)| Some((k, roundness(s.path)?)));
-        Self { wanted: wanted.collect(), drawn: MAX_DRAWN, attempts: MAX_OUTSIDES }
+        Self { wanted: wanted.collect(), drawn: MAX_DRAWN_BY_FACE, attempts: MAX_OUTSIDES }
     }
 
     /// Which of `shapes` whose number is `open` are the outside of a glyph of `face`, by number, and whether every
@@ -151,7 +154,7 @@ impl OfInstalled {
             return Ok((vec![], true));
         }
         let hulls: Vec<f64> = wanted.iter().map(|(_, own)| *own).collect();
-        let share = self.drawn.min(MAX_DRAWN_OF_INSTALLED);
+        let share = self.drawn.min(MAX_DRAWN_OF_FACE);
         let mut drawn = share;
         let (outsides, complete) = outsides_of(db, face, script, &hulls, &mut drawn, &mut self.attempts)?;
         self.drawn -= share - drawn;
@@ -206,9 +209,8 @@ fn read_with_outside_limit(
             found.push((*i, glyphs));
         }
     }
-    let limited_unmatched = limited && found.len() < wanted.len();
     let compared = wanted.iter().map(|(i, _, _)| *i).collect();
-    Ok(Outsides { found, limited, limited_unmatched, compared })
+    Ok(Outsides { found, limited, compared })
 }
 
 /// The area of the convex hull of `path` over the square of the hull's length, independent of size,

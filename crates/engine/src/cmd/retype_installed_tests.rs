@@ -2615,6 +2615,16 @@ fn a_stroked_shape_that_a_loaded_font_has_is_not_searched_for() {
     assert_eq!(open, [true, true], "no font holds either");
 }
 
+/// Loading the fonts found can move a loaded font out of those the panel compares, so it is handed in with them.
+#[test]
+fn a_loaded_font_with_a_stroked_shape_as_the_outside_of_a_glyph_is_handed_in() {
+    let (db, face, [stroked, _]) = super::super::outside::tests::loaded_with_outlines();
+    let other = db.face("Inter", "Regular").unwrap();
+    assert_ne!(other.id(), face.id());
+    let faces = super::faces_with_outsides(&db, &[other, face.clone()], std::iter::once(&stroked.path), None).unwrap();
+    assert_eq!(faces.iter().map(|f| f.id()).collect::<Vec<_>>(), [face.id()]);
+}
+
 #[test]
 fn a_cancel_after_the_files_are_read_loads_no_font_for_an_image_s_letters() {
     let pieces = slanted_letters("Type");

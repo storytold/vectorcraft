@@ -9,7 +9,7 @@ use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_fon
 use super::super::Piece;
 use super::super::installed::{Sought, search_for};
 use super::super::touching::tests::piece;
-use super::{OfInstalled, Outsides, read, read_with_outside_limit, roundness};
+use super::{ByFace, Outsides, read, read_with_outside_limit, roundness};
 
 const FAMILY: &str = "Retype Outside";
 
@@ -73,8 +73,8 @@ fn a_stroked_shape_that_is_the_outside_of_a_glyph_is_that_glyph() {
     for turn in [0.0, 0.7] {
         let shape = Affine::translate((50.0, 90.0)) * Affine::rotate(turn) * Affine::scale(0.04) * outside.clone();
         let matched = |pieces: &[Piece], open: bool| read(&db, pieces, |_| open, std::slice::from_ref(&face), None).unwrap();
-        let Outsides { found, limited, limited_unmatched, .. } = matched(&[outline(&shape, false), outline(&shape, true)], true);
-        assert!(!limited && !limited_unmatched);
+        let Outsides { found, limited, .. } = matched(&[outline(&shape, false), outline(&shape, true)], true);
+        assert!(!limited);
         let [(1, glyphs)] = found.as_slice() else { panic!("the stroked shape alone: {} found", found.len()) };
         assert_eq!((glyphs[0].ch, glyphs[0].exact), ('H', true));
         assert!((glyphs[0].scale - 0.04).abs() < 1e-5 && (glyphs[0].angle - turn).abs() < 1e-4, "{} {}", glyphs[0].scale, glyphs[0].angle);
@@ -93,7 +93,15 @@ fn a_limit_can_skip_glyphs_after_every_outline_matches() {
         let outsides = read_with_outside_limit(&db, &pieces, |_| true, &faces, None, max_outsides).unwrap();
         assert_eq!(outsides.holds(0), matches);
         assert!(outsides.limited);
-        assert_eq!(outsides.limited_unmatched, !matches);
+        let mut found = [vec![]];
+        outsides.fill(&mut found);
+        assert_eq!(outsides.limited_unmatched(&found), !matches);
+        // A comparison with other fonts that matches the piece leaves nothing for the limit to miss.
+        let mut both = outsides;
+        both.extend(read(&db, &pieces, |i| !both.holds(i), &faces, None).unwrap());
+        both.fill(&mut found);
+        assert_eq!((both.limited, both.limited_unmatched(&found)), (true, false));
+        let outsides = both;
         // Only the piece compared can miss the glyphs left out, and it does not once it reads as united letters.
         let beside = |united: &[usize]| outsides.limited_beside(&united.iter().copied().collect());
         assert_eq!([beside(&[]), beside(&[1]), beside(&[0])], [true, true, false]);
@@ -139,7 +147,7 @@ fn an_installed_font_counts_as_compared_only_when_every_glyph_is() {
     let shape = outside_of_h();
     let shapes = [Sought { stroked: true, ..Sought::unpainted(&shape, &[]) }];
     let fits = |drawn: Option<usize>, attempts: Option<usize>, open: bool| {
-        let mut outsides = OfInstalled::new(&shapes);
+        let mut outsides = ByFace::new(&shapes);
         outsides.drawn = drawn.unwrap_or(outsides.drawn);
         outsides.attempts = attempts.unwrap_or(outsides.attempts);
         outsides.fits(&db, &face, &shapes, None, |_| open).unwrap()

@@ -3108,12 +3108,12 @@ fn match_shapes(
     };
     let in_found = outside::read(db, &pieces, unmatched, &extra, None)?;
     outsides.extend(in_found);
-    truncated |= outsides.limited_unmatched;
     // The outlines to compare again, by id, since the letters read below change the numbers.
     let cut: std::collections::HashMap<NodeId, usize> =
         cut.into_iter().filter(|i| !outsides.holds(*i)).filter_map(|i| Some((pieces.get(i)?.id, i))).collect();
     match_installed_letters(&pieces, &mut found, &installed, image_tolerance);
     outsides.fill(&mut found);
+    truncated |= outsides.limited_unmatched(&found);
     // The face most shapes match, so a glyph several fonts share is set in the same font as
     // the glyphs around it. Among faces that as many shapes match, the one whose glyphs fit
     // them closest in all (the least leftover distance summed over those shapes), so every

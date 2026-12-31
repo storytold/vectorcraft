@@ -21,7 +21,7 @@ use vectorcraft_text::{FontDb, FontFace, InstalledFace};
 
 use super::super::{EngineError, Result, Session, bad};
 use super::fonts::Hit;
-use super::outside::{self, OfInstalled};
+use super::outside::{self, ByFace};
 
 #[path = "retype_installed_letters.rs"]
 mod letters;
@@ -394,7 +394,7 @@ fn search_files(db: &FontDb, shapes: &[Sought], letters: &mut Letters, how: &Sea
     let files = files_to_read(db, limits.script)?;
     // The shapes found: with `every`, by a glyph alone, and else by the outside of one too.
     let mut matched = vec![false; shapes.len()];
-    let mut outsides = OfInstalled::new(shapes);
+    let mut outsides = ByFace::new(shapes);
     // Is there no shape left to compare a face with, the traced letters aside?
     let done = |matched: &[bool]| matched.is_empty() || (!every && matched.iter().all(|m| *m));
     // Is a split shape not found yet: only then are faces kept in `partial`.
@@ -750,7 +750,7 @@ fn find_outsides(
     face: &Arc<FontFace>,
     shapes: &[Sought],
     how: &Search,
-    outsides: &mut OfInstalled,
+    outsides: &mut ByFace,
     matched: &mut [bool],
     faces: &mut Vec<Arc<FontFace>>,
 ) -> Result<bool> {
@@ -1113,6 +1113,25 @@ fn outline_shapes(pieces: &[super::Piece]) -> Vec<Shape> {
         .collect()
 }
 
+/// Those of `faces` with a glyph, of `script` when one is given, whose outside is one of the `stroked` shapes.
+fn faces_with_outsides<'a>(
+    db: &FontDb,
+    faces: &[Arc<FontFace>],
+    stroked: impl Iterator<Item = &'a BezPath>,
+    script: Option<Script>,
+) -> Result<Vec<Arc<FontFace>>> {
+    let shapes: Vec<Sought> = stroked.map(|path| Sought { stroked: true, ..Sought::unpainted(path, &[]) }).collect();
+    let mut outsides = ByFace::new(&shapes);
+    let mut out = vec![];
+    for face in faces {
+        let (fits, _) = outsides.fits(db, face, &shapes, script, |_| true)?;
+        if !fits.is_empty() {
+            out.push(face.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Which of the [`outlines`] of `pieces` are still to be found: those without a match in `parts` that are not the
 /// outside of a glyph of `faces` either. With them, the glyphs whose outsides the others are.
 fn still_open(
@@ -1290,11 +1309,16 @@ impl RetypeSearch {
                 None => self.shapes.iter().filter(|s| s.stroked).map(|s| Hit::address(&s.path)).collect(),
             };
             let listed = super::fonts::Listed { shapes: &shapes, letters: &letters, stroked: &stroked };
-            let (ranked, mut found, ..) = super::fonts::rank_listed(db, picked, &listed, self.script, true, None)?;
+            let (ranked, mut found, ..) = super::fonts::rank_listed(db, picked.clone(), &listed, self.script, true, None)?;
             // The loaded faces that match are handed in too, ahead of the installed ones found:
             // loading those can move a loaded face past the 96 the command lists.
             let mut faces: Vec<Arc<FontFace>> = ranked.iter().map(|r| r.face().clone()).collect();
-            for f in std::mem::take(&mut found.faces) {
+            let mut others = vec![];
+            if !found.faces.is_empty() {
+                let outlines = shapes.iter().copied().filter(|path| stroked.contains(&Hit::address(path)));
+                others = faces_with_outsides(db, &picked, outlines, self.script)?;
+            }
+            for f in others.into_iter().chain(std::mem::take(&mut found.faces)) {
                 if !faces.iter().any(|k| k.id() == f.id()) {
                     faces.push(f);
                 }
