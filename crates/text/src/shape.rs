@@ -1,6 +1,7 @@
 //! Shaping: text runs -> positioned glyphs in points (before line breaking).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -303,7 +304,7 @@ impl SGlyph {
     /// A space between words. Spaces inside a tate-chu-yoko or warichu block are set with the block
     /// and take no part in justifying or breaking its line.
     pub fn is_space(&self) -> bool {
-        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && matches!(self.ch, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+        self.inline.is_none() && self.tcy.is_none() && self.wari.is_none() && crate::is_line_space(self.ch)
     }
     /// A line may break after this glyph.
     pub fn break_after(&self) -> bool {
@@ -1959,8 +1960,9 @@ pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>, mirrored: &Mirro
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face
 /// (character map `pmap`) lacks a character of. The primary face draws it when it has the letters
 /// composed with their marks ([`crate::coverage`]) and the cluster is `whole`, in one run. Otherwise
-/// it is the first fallback face that draws all of it, so that a letter's marks are shaped with it
-/// and attach to it (#4491); when there is none, the face its first character takes on its own.
+/// it is the first fallback face of one of its characters that draws all of it, else any loaded face
+/// that does, so that a letter's marks are shaped with it and attach to it (#4491); when there is
+/// none, the face its first character takes on its own.
 fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap<'_>>, drawn: &str, whole: bool) -> Arc<FontFace> {
     let draws = |face: &FontFace, has: &dyn Fn(char) -> bool| crate::coverage::undrawn(drawn, whole, Some(face), has).is_empty();
     if draws(primary, &|c| in_face(pmap, c)) {
@@ -1973,11 +1975,20 @@ fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap
     let composes = whole && typed.len() > 1;
     let composed = typed.iter().copied().nfc().filter(|_| composes);
     let others = std::iter::once_with(|| crate::coverage::characters_of_other_fonts(drawn)).filter(|_| composes).flatten();
-    let wanted = typed.iter().copied().chain(composed).chain(others);
+    let candidates = typed.iter().copied().chain(composed).chain(others);
     // Each character and each face is tried once, so that a long run of marks takes linear time.
-    let (mut seen, mut tried) = (HashSet::new(), HashSet::new());
-    let mut faces = wanted.filter(|c| seen.insert(*c)).filter_map(fallback).filter(|face| tried.insert(face.id()));
-    if let Some(face) = faces.find(|face| draws(face, &|c| face.covers(c))) {
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    let tried = RefCell::new(HashSet::new());
+    let draws_all = |face: &FontFace| tried.borrow_mut().insert(face.id()) && draws(face, &|c| face.covers(c));
+    if let Some(face) = candidates.filter(|c| seen.insert(*c)).inspect(|&c| wanted.push(c)).filter_map(fallback).find(|face| draws_all(face)) {
+        return face;
+    }
+    // The fonts of the single characters can each have only a part of the cluster while another
+    // loaded font has all of it. Such a font has the cluster's letter in one of its forms.
+    let whole_face = |c| db.loaded_fallback_matching(c, primary.id(), primary.weight, primary.italic, &draws_all);
+    let letters = wanted.into_iter().enumerate().filter(|&(i, c)| typed.len() > 1 && (i == 0 || !is_mark(c)));
+    if let Some(face) = letters.map(|(_, c)| c).find_map(whole_face) {
         return face;
     }
     let own = typed.first().copied().filter(|&c| !in_face(pmap, c)).and_then(fallback);

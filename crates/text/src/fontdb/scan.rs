@@ -116,7 +116,8 @@ pub(super) fn enumerate_faces(data: &[u8]) -> Vec<(u32, FaceStyle)> {
     enumerate_faces_with_status(data).0
 }
 
-/// The styles of the readable faces and whether any faces could not be read.
+/// The styles of the readable faces and whether any faces could not be read, those past the limit on
+/// mark glyph sets ([`super::mark_sets`]) included.
 pub(super) fn enumerate_faces_with_status(data: &[u8]) -> (Vec<(u32, FaceStyle)>, bool) {
     let count = match FileRef::new(data) {
         Ok(FileRef::Font(_)) => 1,
@@ -130,6 +131,10 @@ pub(super) fn enumerate_faces_with_status(data: &[u8]) -> (Vec<(u32, FaceStyle)>
             unreadable = true;
             continue;
         };
+        if !super::mark_sets::mark_sets_within_limit(&face) {
+            unreadable = true;
+            continue;
+        }
         let face_styles = face_styles(&face);
         unreadable |= face_styles.is_empty();
         styles.extend(face_styles.into_iter().map(|style| (i, style)));
