@@ -2368,17 +2368,60 @@ fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
     }
 }
 
+/// `n` as a guide when it is a path.
+fn as_guide(mut n: Arc<Node>) -> Arc<Node> {
+    if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
+        *guide = true;
+    }
+    n
+}
+
+/// A group, a compound path or a live object of guides counts as a guide does for the options that an object
+/// made of others takes. A compound path made of guides takes theirs, and gives them back when it is taken
+/// apart. One that holds artwork too takes those of the artwork.
+#[test]
+fn objects_that_hold_only_guides_count_as_guides_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    let guides = |options| wrap_squares(3, 2, options).into_iter().map(as_guide).collect::<Vec<_>>();
+    let compound = |children| Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let taken = |sources: &[&Node]| {
+        let mut made = Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert!(!made.take_shared_text_wrap(sources));
+        made.extras().wrap
+    };
+    let intertwine = Node::new(NodeId(1), NodeKind::Intertwine { children: guides(None) });
+    for mut holder in [compound(guides(None)), Node::group(NodeId(1), guides(None)), intertwine] {
+        assert!(holder.holds_only_guides());
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "without options: {:?}", holder.kind);
+        holder.extras_mut().wrap = Some(own);
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "with options: {:?}", holder.kind);
+        assert_eq!(taken(&[&holder]), None, "alone: {:?}", holder.kind);
+    }
+    assert_eq!(Node::group(NodeId(1), guides(Some(own))).found_text_wrap(), Some(own));
+
+    let mut made = compound(guides(Some(own)));
+    made.gather_text_wrap();
+    assert_eq!(text_wraps(&made), [(1, own)]);
+    assert_eq!(made.members_with_text_wrap().iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+
+    let mut mixed = compound([vec![square.clone()], guides(Some(own))].concat());
+    assert!(!mixed.holds_only_guides());
+    mixed.gather_text_wrap();
+    assert_eq!(text_wraps(&mixed), [(1, wrap), (3, own), (4, own)]);
+
+    // Artwork made of guides, as a Live Paint group is, keeps the options of the guides on them.
+    let mut sources = guides(Some(own));
+    assert_eq!(Node::move_text_wrap(5, &mut sources), None);
+    assert_eq!(sources.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+    assert_eq!([Node::group(NodeId(1), vec![]), Node::clone(&square)].map(|n| n.holds_only_guides()), [false; 2]);
+}
+
 /// Guides do not count for the options that an object made of others takes, or that a live object gathers:
 /// neither one with options nor one without. A guide made of guides takes theirs.
 #[test]
 fn guides_do_not_count_for_shared_text_wrap() {
     let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
-    let as_guide = |mut n: Arc<Node>| {
-        if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
-            *guide = true;
-        }
-        n
-    };
     let square = wrap_squares(2, 1, Some(wrap)).remove(0);
     for options in [None, Some(own)] {
         let guide = as_guide(wrap_squares(3, 1, options).remove(0));

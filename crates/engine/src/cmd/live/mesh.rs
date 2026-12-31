@@ -2555,7 +2555,8 @@ mod tests {
     }
 
     /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
-    /// below around all the pieces is too much work, the expanded members lose their text wrap with a warning.
+    /// below around all the pieces is too much work, or the pieces are too many to join for a negative offset,
+    /// the expanded members lose their text wrap with a warning.
     #[test]
     fn global_edit_peers_of_an_expanded_mesh_drop_a_text_wrap_past_the_work_limit() {
         use vectorcraft_doc::TextWrap;
@@ -2563,24 +2564,28 @@ mod tests {
 
         use crate::cmd::textwrap::FitLimit;
 
-        let wrap = TextWrap { offset: 3.0, invert: false };
-        for (limit, kept) in [(MAX_WRAP_WORK, true), (30, false)] {
+        for (limit, offset, kept) in [(MAX_WRAP_WORK, 3.0, true), (30, 3.0, false), (MAX_WRAP_WORK, -2.0, false)] {
+            let wrap = TextWrap { offset, invert: false };
+            let limit_and_offset = format!("{limit}, {offset} pt");
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200}));
             run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 12, "area": {"width": 200, "height": 100}}));
             let [a, b] = [10, 100].map(|x| {
                 let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
                 run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+                // Shading from black to white leaves each patch in all of its pieces.
+                run(&mut s, "paint.setFill", json!({"ids": [id], "color": "#000000"}));
                 id
             });
             run(&mut s, "select.set", json!({"ids": [a]}));
-            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit_and_offset}");
             run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
             let outlines = [a, b].map(|id| {
                 let d = &s.doc().unwrap().doc;
-                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit}: object {id} is a mesh") };
+                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit_and_offset}: object {id} is a mesh") };
                 let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines_of(&live::mesh_piece_nodes(m, pieces)));
-                assert_ne!(meeting, overlapping, "{limit}: object {id}");
+                assert_ne!(meeting, overlapping, "{limit_and_offset}: object {id}");
+                assert!(meeting.len() > 200, "{limit_and_offset}: object {id} has {} pieces", meeting.len());
                 if kept { meeting } else { overlapping }
             });
             let reply = {
@@ -2590,12 +2595,12 @@ mod tests {
             let d = &s.doc().unwrap().doc;
             for (id, outlines) in [a, b].into_iter().zip(outlines) {
                 let n = d.node(NodeId(id)).unwrap();
-                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit}: object {id}");
-                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit}: object {id}");
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit_and_offset}: object {id}");
+                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit_and_offset}: object {id}");
                 let children: Vec<Node> = n.children().unwrap().iter().map(|c| (**c).clone()).collect();
-                assert_eq!(outlines_of(&children), outlines, "{limit}: the pieces of object {id}");
+                assert_eq!(outlines_of(&children), outlines, "{limit_and_offset}: the pieces of object {id}");
             }
-            assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
+            assert_eq!(reply["warning"].is_string(), !kept, "{limit_and_offset}: {reply}");
         }
     }
 
