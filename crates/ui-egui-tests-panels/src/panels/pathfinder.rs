@@ -154,7 +154,14 @@ mod tests {
         panel.app().status("Earlier status");
         panel.click("Unite");
         let app = panel.app();
-        assert!(app.ui.status.contains("already") && app.ui.status.contains("Expand"), "no-op explanation: {}", app.ui.status);
+        assert!(
+            app.ui.status.contains("already")
+                && app.ui.status.contains("containing compound shape")
+                && app.ui.status.contains("Expand Compound Shape")
+                && app.ui.status.contains("Pathfinder panel"),
+            "no-op explanation: {}",
+            app.ui.status
+        );
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "no undo step for the existing mode");
         assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&app.session), [ShapeMode::Add, ShapeMode::Add]);
     }

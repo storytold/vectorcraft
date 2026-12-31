@@ -150,7 +150,7 @@ pub(crate) fn shape_mode(app: &mut VectorcraftApp, op: &str, mode: ShapeMode, me
         } else if !vectorcraft_engine::cmd::selected_member_modes(&app.session).iter().all(|m| *m == mode) {
             crate::menus::invoke(app, "object.compoundShape.setMode", json!({"mode": mode.name()}));
         } else {
-            app.status("The selected compound shape members already use this mode. Use Expand to make the result permanent.");
+            app.status("Members already use this mode. For a permanent result, select their containing compound shapes and choose Expand Compound Shape in the Pathfinder panel.");
         }
     } else if alt != app.ui.shape_modes_compound {
         if super::selection_len(app) >= 2 {
