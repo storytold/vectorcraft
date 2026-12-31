@@ -1517,7 +1517,8 @@ pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bo
     if app.clipboard.readable_any_time() {
         app.publish_clipboard(cut);
     } else if let Some(ctx) = app.ui_ctx.clone() {
-        ctx.copy_text(app.session.clipboard.plain_text().unwrap_or_default());
+        // Such a host can't tell whose text a paste brings, so a forced line break goes out as it is.
+        ctx.copy_text(app.session.clipboard.text().unwrap_or_default());
     }
     Ok(true)
 }
@@ -1696,8 +1697,10 @@ fn pasted_text(app: &mut VectorcraftApp, s: Option<String>) -> Result<String, St
 fn text_paste_answered(app: &mut VectorcraftApp, s: Option<String>, plain: bool, answers: &Map<String, Value>) -> Result<Value, String> {
     check_panel_preview_text_range(app)?;
     let mut s = pasted_text(app, s)?;
-    // The system clipboard holds a forced line break as a line feed: our own copy goes back as it was.
-    if let Some(own) = app.session.clipboard.text().filter(|own| own.contains('\u{2028}'))
+    // The system clipboard holds a forced line break as a line feed: our own copy goes back as it was. A host that
+    // can't tell whether the copy is still ours holds the break itself, and its line feeds stay.
+    if app.clipboard.readable_any_time()
+        && let Some(own) = app.session.clipboard.text().filter(|own| own.contains('\u{2028}'))
         && app.session.clipboard.plain_text().is_some_and(|plain| plain == s.replace("\r\n", "\n"))
         && (app.placing.takes_internal_clipboard() || app.type_paste_has_our_clipboard())
     {
