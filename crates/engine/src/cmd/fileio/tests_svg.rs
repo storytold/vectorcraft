@@ -319,6 +319,41 @@ fn an_svg_names_no_missing_font_of_warped_type_outside_its_clipping_path() {
     }
 }
 
+/// An effect moves a linked opacity mask with its object, so warped type in the mask of an object that a
+/// Transform moves into the clipping path around it names its missing font. Without the effect the object
+/// is outside the clipping path and names none.
+#[test]
+fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clipping_path() {
+    const FONT: &str = "No Such Svg Moved Mask Family";
+    for (moved, in_symbol) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let live = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
+        let live = s.execute("text.create", &live).unwrap()["id"].as_u64().unwrap();
+        let square = json!({"x": 60, "y": 300, "width": 120, "height": 60});
+        let square = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        // The topmost object becomes the mask.
+        let mask = json!({"x": 70, "y": 345, "text": "Ab", "size": 40, "font": FONT});
+        let mask = s.execute("text.create", &mask).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"id": mask, "effect": "warp.arc", "item": null})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [square, mask], "clip": false})).unwrap();
+        if moved {
+            let up = json!({"moveV": -150});
+            s.execute("effect.apply", &json!({"id": square, "effect": "distort.transform", "params": up, "item": null})).unwrap();
+        }
+        let clip = json!({"x": 30, "y": 140, "width": 200, "height": 80});
+        let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+        let set = s.execute("object.clippingMask.make", &json!({"ids": [square, clip]})).unwrap()["id"].as_u64().unwrap();
+        if in_symbol {
+            s.execute("symbol.new", &json!({"name": "Sign", "ids": [live, set]})).unwrap();
+        }
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
+        let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(named, usize::from(moved), "moved {moved}, in a symbol {in_symbol}: {warnings:?}");
+    }
+}
+
 /// The parts of a composite font count where the file draws them: a Ruby reading can be the only
 /// type in its part, and characters that don't fit their frame draw nothing.
 #[test]

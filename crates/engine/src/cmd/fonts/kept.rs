@@ -151,7 +151,7 @@ impl<'a> TypeCounter<'a> {
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.add(&mask.art, place.of_mask(), count);
+            self.add(&mask.art, place.of_mask(n), count);
         }
         for name in paint_patterns(n) {
             count.add(self.shared_count(false, false, name));
@@ -256,10 +256,10 @@ struct Place<'p> {
 }
 
 impl Place<'_> {
-    /// The place of the opacity mask of an object here. The mask of a clipping path clips nothing, so its
-    /// type can stay type.
-    fn of_mask(self) -> Self {
-        Self { shown: false, clips: false, ..self }
+    /// The place of the opacity mask of `n`, which is here. The mask of a clipping path clips nothing, so its
+    /// type can stay type. An effect can move the mask with `n`, so it isn't measured then.
+    fn of_mask(self, n: &Node) -> Self {
+        Self { shown: false, clips: false, areas: self.areas.filter(|_| n.appearance.effects.is_empty()), ..self }
     }
 
     /// The place of a member here. `clips`: whether it is the clipping path, which also clips when it is
@@ -284,7 +284,7 @@ impl SymbolType<'_, '_, '_> {
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.find(&mask.art, place.of_mask(), written);
+            self.find(&mask.art, place.of_mask(n), written);
         }
         let areas = place.areas.filter(|_| members_stay(n));
         let clipped = self.source.walk.clip_areas(n, areas);
