@@ -651,6 +651,16 @@ impl Renderer {
         self.adjusts.insert(derived, (key.to_string(), hash, Arc::new(map.clone())));
     }
 
+    /// Whether `src`, the image a recolored one is made from, shows the missing-file placeholder: a
+    /// broken link looks broken whatever adjusts it. Asked when its pixels are drawn, and not when the
+    /// adjusted art is made, which is kept when the file loads under the same key.
+    fn stays_placeholder<'a>(&'a self, doc: &Document, mut src: &'a str) -> bool {
+        while let Some((inner, ..)) = self.adjusts.get(src) {
+            src = inner;
+        }
+        doc.images.get(src).is_some_and(|b| b.is_missing_placeholder())
+    }
+
     /// The pixels of image `key` (`own`, the pixels an image holds itself, a blob of `doc`, or a
     /// recoloured one named by [`Self::adjusted_image`]), or a greyscale copy of them, with their
     /// key in the shared store. With `embedded` ([`vectorcraft_doc::NodeExtras::embedded_profile`])
@@ -673,6 +683,9 @@ impl Renderer {
                     crate::paint::add_decode_failures(1);
                     return None;
                 };
+                if self.stays_placeholder(doc, &src) {
+                    return self.image_pixmap(doc, &src, None, embedded, grey, touch);
+                }
                 let (src_key, src) = self.image_pixmap(doc, &src, None, embedded, false, touch)?;
                 let key = images::ImageKey { adjust: Some(hash), ..src_key };
                 match lookup(&key, touch) {
@@ -714,6 +727,9 @@ impl Renderer {
             }
             None => {
                 let (src, hash, _) = self.adjusts.get(key)?;
+                if self.stays_placeholder(doc, src) {
+                    return self.image_key(doc, src, None, embedded, grey);
+                }
                 let (src_key, size) = self.image_key(doc, src, None, embedded, false)?;
                 (images::ImageKey { adjust: Some(*hash), ..src_key }, size)
             }

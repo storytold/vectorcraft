@@ -4811,26 +4811,42 @@ fn nothing_expanded(raster: &RasterBudget, held: bool) -> EngineError {
     EngineError::Other(reason.unwrap_or("Expand Appearance: the selection has a basic appearance").into())
 }
 
-/// The name of a linked image in `n` (or `n` itself, a color adjustment on it or around it when
-/// `adjusted`) that a color adjustment recolors while its file's pixels aren't loaded: its blob is its
-/// preview, whose colors output leaves be, or the missing-file placeholder. An adjustment on a fill or stroke row
-/// recolors only that row, and a colorized image takes one in its paint: neither touches pixels. Symbols are
-/// followed into their art, at most `MAX_SYMBOL_DEPTH` deep.
-fn unloaded_adjusted_link(d: &Document, n: &Node, adjusted: bool, depth: usize) -> Option<String> {
-    const MAX_SYMBOL_DEPTH: usize = 64;
-    let adjusted = adjusted || n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id));
-    match &n.kind {
-        NodeKind::Image(_) if n.extras().colorize.is_some() => None,
-        NodeKind::Image(im) if adjusted => {
-            let link = im.link.as_ref()?;
-            d.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_proxy).then(|| link.name().to_string())
+/// The name of a linked image in `root` that a color adjustment on it or around it recolors while its file's pixels
+/// aren't loaded: its blob is its preview, whose colors output leaves be, or the missing-file placeholder. An
+/// adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint: neither
+/// touches pixels. The art of a symbol counts where expanding `root` writes it out: under an object with an
+/// appearance, or for an instance that expands itself and that `keep` doesn't list. Each symbol is looked at once
+/// with an adjustment around it and once without.
+fn unloaded_adjusted_link(d: &Document, root: &Node, keep: &HashSet<NodeId>) -> Option<String> {
+    let mut seen = HashSet::new();
+    // Each node with whether an adjustment is around it, and whether the art around it is written out.
+    let mut todo = vec![(root, false, false)];
+    while let Some((n, adjusted, written)) = todo.pop() {
+        let adjusted = adjusted || n.appearance.effects.iter().any(|e| e.visible && effects::is_adjustment(&e.id));
+        match &n.kind {
+            NodeKind::Image(_) if n.extras().colorize.is_some() => {}
+            NodeKind::Image(im) => {
+                if let Some(link) = im.link.as_ref().filter(|_| adjusted)
+                    && d.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_proxy)
+                {
+                    return Some(link.name().to_string());
+                }
+            }
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if (written || (expandable(n) && !keep.contains(&n.id)))
+                    && seen.insert((symbol.as_str(), adjusted))
+                    && let Some(symbol) = d.symbol(symbol)
+                {
+                    todo.push((&symbol.art, adjusted, true));
+                }
+            }
+            _ => {
+                let written = written || !n.appearance.effects.is_empty() || !n.appearance.items.is_empty();
+                todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, written)));
+            }
         }
-        NodeKind::SymbolInstance { symbol, .. } if depth < MAX_SYMBOL_DEPTH => {
-            let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
-            unloaded_adjusted_link(d, &sym.art, adjusted, depth + 1)
-        }
-        _ => n.children()?.iter().find_map(|c| unloaded_adjusted_link(d, c, adjusted, depth)),
     }
+    None
 }
 
 /// Bake the appearance of the target objects using the current trimming setting, keeping the
@@ -4883,7 +4899,7 @@ fn expand_appearance_of(
     // would be dropped: Expand waits for them.
     {
         let d = &s.doc()?.doc;
-        if let Some(name) = roots.iter().filter_map(|id| d.node(*id)).find_map(|n| unloaded_adjusted_link(d, n, false, 0)) {
+        if let Some(name) = roots.iter().filter_map(|id| d.node(*id)).find_map(|n| unloaded_adjusted_link(d, n, &keep)) {
             return Err(EngineError::Other(format!(
                 "Expand Appearance: the linked file {name} isn't loaded, so its color adjustment can't be expanded: update or relink it first"
             )));

@@ -141,15 +141,13 @@ fn a_mask_that_hides_nothing_keeps_the_link_when_expansion_changes_no_pixels() {
     assert_eq!(images, [before]);
 }
 
-/// A linked image showing the missing-file placeholder keeps it unrecolored: a broken link looks
-/// broken under a color adjustment too.
-#[test]
-fn a_missing_files_placeholder_is_not_recolored() {
+/// A session with a linked image whose file was never read, showing `placeholder` at (100, 100), under a hue
+/// adjustment → it and the image.
+fn adjusted_placeholder(placeholder: Vec<u8>) -> (Session, NodeId) {
     let mut s = session();
-    let png = vectorcraft_doc::links::missing_placeholder().unwrap();
     let id = s
         .edit("t", |d, _| {
-            let bytes = std::sync::Arc::new(png.clone());
+            let bytes = std::sync::Arc::new(placeholder);
             d.images.insert(
                 "missing-art".into(),
                 vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() },
@@ -172,8 +170,44 @@ fn a_missing_files_placeholder_is_not_recolored() {
         .unwrap();
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
-    let [r, g, b, _] = drawn_at(&s.doc().unwrap().doc, (100.5, 100.5));
-    assert!(near([r, g, b], [200, 60, 60]), "the placeholder's red edge: {:?}", [r, g, b]);
+    (s, id)
+}
+
+/// A linked image showing a missing-file placeholder keeps it unrecolored, the one with a tile and the
+/// see-through one: a broken link looks broken under a color adjustment too, and under two of them.
+#[test]
+fn a_missing_files_placeholder_is_not_recolored() {
+    use vectorcraft_doc::links::{missing_placeholder, see_through_placeholder};
+    for placeholder in [missing_placeholder(), see_through_placeholder()] {
+        let (mut s, _) = adjusted_placeholder(placeholder.unwrap());
+        for adjusted in ["once", "twice"] {
+            let [r, g, b, _] = drawn_at(&s.doc().unwrap().doc, (100.5, 100.5));
+            assert!(near([r, g, b], [200, 60, 60]), "the placeholder's red edge, adjusted {adjusted}: {:?}", [r, g, b]);
+            s.execute("object.group", &json!({})).unwrap();
+            s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 60}})).unwrap();
+        }
+    }
+}
+
+/// The file of an image that was drawn as a placeholder loads under the same key: the same renderer then
+/// draws it recolored, though the image object is the one it drew before.
+#[test]
+fn a_file_that_loads_after_its_placeholder_was_drawn_is_recolored() {
+    let (mut s, id) = adjusted_placeholder(vectorcraft_doc::links::missing_placeholder().unwrap());
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let mut center = |s: &Session| {
+        let px = renderer.render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(109.5, 119.5, 110.5, 120.5), 1.0, false).to_straight();
+        [px[0], px[1], px[2]]
+    };
+    assert!(near(center(&s), [236, 236, 236]), "the placeholder's tile: {:?}", center(&s));
+    let before = s.doc().unwrap().doc.node_arc(id).cloned().unwrap();
+    s.edit("t", |d, _| {
+        d.images.insert("missing-art".into(), vectorcraft_doc::ImageBlob::new("image/png", png(64, 64, [255, 0, 0])));
+        Ok(())
+    })
+    .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, s.doc().unwrap().doc.node_arc(id).unwrap()));
+    assert!(near(center(&s), [0, 255, 0]), "red turned by 120 degrees: {:?}", center(&s));
 }
 
 /// Expand Appearance of a color adjustment on a linked image whose file's pixels aren't loaded
@@ -283,4 +317,26 @@ fn a_group_adjustment_preserves_different_adjustments_on_copies_of_one_link() {
     let expected = colors(&baked);
     assert_ne!(expected[0], expected[1]);
     assert_eq!(colors(doc), expected);
+}
+
+/// A symbol instance that Expand Appearance leaves as it is keeps the adjusted unloaded image in its symbol, so
+/// other objects expand beside it. An instance that expands is still refused.
+#[test]
+fn an_instance_that_stays_doesnt_stop_others_from_expanding() {
+    let (mut s, id) = opened_without_its_file("adjust-symbol", (640, 320), [28, 39, 52], 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"ids": [id.0], "name": "Photo"})).unwrap()["id"].clone();
+    let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let shadow = json!({"effect": "stylize.dropShadow", "params": {}});
+    s.execute("select.set", &json!({"ids": [path]})).unwrap();
+    s.execute("effect.apply", &shadow).unwrap();
+    let node = |s: &Session| s.doc().unwrap().doc.node(NodeId(instance.as_u64().unwrap())).cloned();
+    let before = node(&s);
+    s.execute("effect.expandAppearance", &json!({"ids": [path, instance]})).unwrap();
+    assert_eq!(node(&s), before, "the instance stays");
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("effect.apply", &shadow).unwrap();
+    let e = s.execute("effect.expandAppearance", &json!({"ids": [instance]}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("isn't loaded")), "{e:?}");
 }

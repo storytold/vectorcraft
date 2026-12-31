@@ -2200,10 +2200,6 @@ impl Renderer {
             outer,
             &swatches,
             &mut |key, map, _| {
-                // A link showing the missing-file placeholder looks broken whatever adjusts it.
-                if doc.images.get(key).is_some_and(|b| b.is_missing_placeholder()) {
-                    return None;
-                }
                 let mut h = std::hash::DefaultHasher::new();
                 // The pixel cache holds one adjustment hash. Include the
                 // source key, which carries any adjustments inside this one.

@@ -31780,9 +31780,10 @@ each colour keeping its colour model: `adjust.brightnessContrast`, `adjust.curve
 (`effect.list` documents their parameters). Apply them with `effect.apply` like any effect, or with `item` to recolour
 one fill or stroke; they stay editable (`effect.setParams`), export with the adjusted colours (an adjusted image as a
 recoloured copy, embedded: a linked image's no longer shows its file) and become permanent with
-`effect.expandAppearance`. The link itself stays as it is, and so does its file. A linked image whose file isn't loaded,
-only its preview, shows the preview recolored, exports as without the adjustment, and stops `effect.expandAppearance` with
-an error; one showing the missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
+`effect.expandAppearance`, which embeds each linked image it recolors. Until then the image keeps its link, and its file
+is never changed. A linked image whose file isn't loaded, only its preview, shows the preview recolored and exports as
+without the adjustment, and `effect.expandAppearance` gives an error when the adjustment recolors its pixels (the
+adjustment of a colorized image changes its paint instead); one showing the missing-file placeholder keeps the placeholder's colors. Edit Colors, an edit, leaves linked
 images alone. Patterns and the shadows and glows of raster effects keep their colours. These effects, and Exposure,
 Desaturate and Invert Colors of Effect → Color Effects, work on the colour as it shows. A CMYK colour takes the inks of the new look through the document's CMYK profile, with the
 relative colorimetric intent. Black ink alone stays black ink alone unless the effect adds a hue to a neutral grey, and a
