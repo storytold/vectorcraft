@@ -70,6 +70,7 @@ pub mod free_distort;
 pub mod glyph_snap_options;
 pub mod graphic_style_options;
 pub mod graphics;
+pub mod guide_grid;
 pub mod halftone;
 pub mod halftone_pictures;
 pub mod host;

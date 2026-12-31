@@ -687,6 +687,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "path.reshapeSegment" | "object.mesh.movePoint" | "object.mesh.movePoints" => &["dx", "dy"],
         "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
         "guide.add" | "guide.move" => &["pos", "dx", "dy"],
+        "guide.grid" => &["columnWidth", "columnGutter", "rowHeight", "rowGutter", "marginTop", "marginLeft", "marginBottom", "marginRight"],
         "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
         // Absolute scales are the size each object becomes.
         "object.transformEach" if params.get("relative").and_then(Value::as_bool) == Some(false) => &["moveH", "moveV", "scaleH", "scaleV"],

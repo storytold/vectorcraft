@@ -217,6 +217,12 @@ pub mod graphic_style_options {
     #[cfg(test)]
     mod tests;
 }
+pub mod guide_grid {
+    pub use vectorcraft_ui_dialogs::guide_grid::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod halftone {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::halftone::testing::*;

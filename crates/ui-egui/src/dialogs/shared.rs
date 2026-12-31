@@ -101,6 +101,14 @@ impl HostApp for VectorcraftApp {
         &mut self.object_dialogs.shared
     }
 
+    fn set_guides_visible(&mut self, visible: bool) -> bool {
+        let was_visible = std::mem::replace(&mut self.ui.view.guides, visible);
+        if !visible {
+            crate::menus::run::deselect_hidden_guides(self);
+        }
+        was_visible
+    }
+
     fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run(id, params)
     }
