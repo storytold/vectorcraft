@@ -525,7 +525,7 @@ pub(crate) fn selected_ids(app: &VectorcraftApp) -> Vec<u64> {
 }
 
 /// Why a command that needs a file or folder can't ask for one.
-const NO_PICKER: &str = "No file picker is available.";
+pub(crate) const NO_PICKER: &str = "No file picker is available.";
 
 /// Says why `r` failed in the status bar.
 pub(crate) fn say_failure<T>(app: &mut VectorcraftApp, r: Result<T, String>) {
@@ -620,7 +620,8 @@ fn missing_links(app: &mut VectorcraftApp) -> Vec<u64> {
     ids(&list["links"].as_array().into_iter().flatten().collect::<Vec<_>>(), |_| true)
 }
 
-/// Relink images `ids` (none: every missing one) to the files of their names in a picked folder.
+/// Relink the images and placed documents in `ids` by name in the picked folder. If `ids` is empty,
+/// look up which files are still missing after the folder is picked and relink those.
 pub(crate) fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
     // An image selected on the canvas can have no row here, and the command without ids takes that one.
     let all_missing = ids.is_empty();

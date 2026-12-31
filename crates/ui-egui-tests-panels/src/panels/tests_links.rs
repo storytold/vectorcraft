@@ -51,6 +51,7 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
         for command in ["links.reveal", "links.editOriginal"] {
             let error = app.run(command, json!({})).unwrap_err();
             assert!(error.contains("select a linked image"), "{command}, {selected:?}: {error}");
+            assert_eq!(error.contains("embedded one has no file"), !selected.is_empty(), "{command}, {selected:?}: {error}");
         }
     }
     app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
@@ -797,6 +798,34 @@ fn relink_to_folder_leaves_a_file_that_comes_back_during_the_pick() {
 
     assert_eq!(app.ui.status, "No linked file is missing");
     assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], path);
+}
+
+/// The picked folder can contain both files, but only the one still missing is relinked.
+#[test]
+fn relink_to_folder_relinks_only_the_file_still_missing_after_the_pick() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-one-back");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for (id, name) in [(linked, "linked.png"), (other, "other.png")] {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+        assert_eq!(app.run("links.info", json!({"id": id})).unwrap()["status"], "missing");
+    }
+    let original = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!(picker.requests().len(), 1);
+
+    std::fs::copy(moved.join("linked.png"), dir.0.join("linked.png")).unwrap();
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], original);
+    let info = app.run("links.info", json!({"id": other})).unwrap();
+    assert!(std::path::Path::new(info["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {info}", app.ui.status);
 }
 
 /// With nothing selected and no file missing, Relink to Folder… says so and asks for no folder.

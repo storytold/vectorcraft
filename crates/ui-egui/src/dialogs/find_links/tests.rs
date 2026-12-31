@@ -546,6 +546,39 @@ fn the_links_panel_looks_for_the_selected_or_the_missing_files() {
     assert_eq!(pick(&found(&app), "here.png"), json!(here));
 }
 
+#[test]
+fn find_in_folder_rejects_malformed_ids_before_asking() {
+    let root = folder("malformed-ids");
+    let mut app = app_for(&root);
+    let picker = crate::testing::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = root.join("here.png");
+    write(&path, &png(1));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    for params in [json!({"ids": 42}), json!({"ids": ["a"]})] {
+        let error = app.run("ui.findLinksInFolder", params).unwrap_err();
+        assert!(error.contains("ids"), "{error}");
+        assert!(picker.requests().is_empty());
+        assert!(!drive::is_open::<FindLinksDialog>(&app));
+    }
+}
+
+#[test]
+fn find_in_folder_reports_when_it_cannot_ask_for_a_folder() {
+    let root = folder("no-picker");
+    let mut app = app_for(&root);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = root.join("here.png");
+    write(&path, &png(1));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].clone();
+    app.ui_ctx = None;
+
+    let error = app.run("ui.findLinksInFolder", json!({"ids": [id]})).unwrap_err();
+    assert_eq!(error, crate::panels::links::NO_PICKER);
+}
+
 /// An empty `ids` looks for the missing files, also with a linked image selected.
 #[test]
 fn an_empty_list_of_ids_looks_for_the_missing_files() {
