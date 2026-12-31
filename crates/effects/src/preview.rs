@@ -3175,8 +3175,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
             }
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if holds_painted_parts(n) => {
+                // An envelope's bent art has the paths of the symbol instances and the type in it.
                 if let Some(art) = self.live_art(n) {
-                    self.add_painted_parts(&art, g);
+                    add(&art, g);
                 }
             }
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
