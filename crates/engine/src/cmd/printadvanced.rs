@@ -5,6 +5,7 @@
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
 //! PostScript separations flatten each plate instead ([`flatten_plate`]).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -469,6 +470,8 @@ struct OutlineDepth<'a> {
     in_live: bool,
     // What becomes of type frames that only Crop Marks draw.
     frames: MarkedFrames,
+    // A symbol instance around the art puts it on its plane.
+    on_plane: bool,
 }
 
 impl OutlineDepth<'_> {
@@ -482,6 +485,7 @@ impl OutlineDepth<'_> {
             in_envelope: self.in_envelope,
             in_live: self.in_live,
             frames: self.frames,
+            on_plane: self.on_plane,
         }
     }
 
@@ -806,7 +810,8 @@ impl<'a> CharacterOutlines<'a> {
         {
             // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
             let Surroundings { in_envelope, frames, .. } = around;
-            let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames };
+            let depth =
+                OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames, on_plane: false };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
@@ -1011,12 +1016,15 @@ impl<'a> CharacterOutlines<'a> {
             // The enclosing group and the cell group each take one of the source object's levels.
             depth.slice_levels += 2;
         }
+        depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
+        let flat = depth.leaves_flat();
         // Live objects are made from art that is on its plane.
         depth.in_live |= live::is_live(node);
-        depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
         if self.outline_framed_type(node, depth, inline_depth, rows)? {
             return Ok(());
         }
+        let projection = drawn_projection(node);
+        depth.on_plane |= projection.is_some() && !flat;
         let art = match &node.kind {
             NodeKind::Text(_) => effects::outline_text_with_inlines(
                 self.symbols,
@@ -1024,38 +1032,47 @@ impl<'a> CharacterOutlines<'a> {
                 node,
                 rows,
                 |nodes| self.charge(nodes),
-                |art, placement| self.place_inline(art, placement, depth, inline_depth, rows),
+                |art, placement| {
+                    let mut placed = self.place_inline(art, placement, depth, inline_depth, rows)?;
+                    if let Some(graphic) = placed.as_mut().filter(|_| depth.on_plane && !flat) {
+                        // The effects of the type measure its letters without this graphic.
+                        Arc::make_mut(graphic).extras_mut().inline_art = true;
+                    }
+                    Ok(placed)
+                },
             )?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             NodeKind::Blend { .. } => {
                 if let Some(art) = self.expand_character_blend(node, remaining + 1, inline_depth)? {
                     *node = Arc::new(art);
                     self.outline_children(node, depth, inline_depth, rows)?;
+                    // The art of a live object with a 3D effect keeps all of its effects.
+                    if depth.on_plane && !flat && !(effects::has_solid(node) || effects::has_revolve(node)) {
+                        let mut art = Node::clone(node);
+                        art.appearance.effects = self.run_effects_on_flat_art(node, &mut art, depth)?;
+                        *node = Arc::new(art);
+                    }
                 }
                 return Ok(());
             }
             _ => return self.outline_children(node, depth, inline_depth, rows),
         };
         if let Some(mut art) = art {
-            let projection = drawn_projection(node);
-            let flat = depth.leaves_flat();
+            // On a plane, the object's own geometry effects run first, as on the canvas.
+            let mut source = Cow::Borrowed(node.as_ref());
+            if depth.on_plane && !flat {
+                source.to_mut().appearance.effects = self.run_effects_on_flat_art(node, &mut art, depth)?;
+                effects::unmark_inlines(&mut art);
+            }
             if let Some(projection) = projection.filter(|_| !flat) {
                 let _fitted = effects::FittedGradients::enter(depth.in_envelope);
                 // The live objects in the art and in linked masks are evaluated for projection, so
                 // charge what they make too.
-                let failure = Cell::new(None);
-                let reserve = |nodes| match self.charge(nodes) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        failure.set(Some(error));
-                        false
-                    }
-                };
-                if !effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), &reserve) {
-                    return Err(failure.into_inner().unwrap_or_else(|| self.row_effect_error()));
+                if !self.reserving(|reserve| effects::project_leaves_reserving(&mut art, &projection, Some(self.doc), reserve))? {
+                    return Err(self.row_effect_error());
                 }
             }
-            let mut art = super::flatten::carry(self.doc, node, art, false);
+            let mut art = super::flatten::carry(self.doc, &source, art, false);
             art.knockout = Knockout::Off;
             art.visible = node.visible;
             if let Some(projection) = projection.filter(|_| flat) {
@@ -1091,6 +1108,16 @@ impl<'a> CharacterOutlines<'a> {
         self.charge(art.count_with_masks().saturating_sub(nodes))?;
         *node = Arc::new(art);
         Ok(true)
+    }
+
+    /// Run the geometry effects of `node` on `art`, the group of its art, before a plane takes the art,
+    /// and return the effects that are left for the group. In an instance that passes effects on, strokes that
+    /// become filled paths are marked for those, as [`Self::draw_members`] marks them.
+    fn run_effects_on_flat_art(&self, node: &Node, art: &mut Node, depth: OutlineDepth) -> Result<Vec<vectorcraft_doc::Effect>> {
+        let _fitted = effects::FittedGradients::enter(depth.in_envelope);
+        let marked = self.passes_on.get();
+        let left = self.reserving(|reserve| effects::run_effects_on_flat_art(self.doc, node, art, reserve, marked))?;
+        left.ok_or_else(|| self.row_effect_error())
     }
 
     fn place_inline(
