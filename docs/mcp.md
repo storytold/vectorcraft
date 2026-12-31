@@ -28626,8 +28626,9 @@ between orthographic syllables without a pack and take only a pack's exception w
   failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
   used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
   install into (`available`), and the languages of the front document's visible, unlocked type that have no
-  dictionary, or that name a region (`pt-PT`) and are spelled with the installed pack of another one (`pt-br`) while
-  the index lists one that matches the tag better and would replace it (`missing`: each `lang` with the `locale` of
+  dictionary, or that name a region (`pt-PT`) and are spelled with the installed pack of another one (`pt-br`) or of
+  the language alone (`sv` for `sv-FI`) while the index lists one that matches the tag better and would replace it
+  (`missing`: each `lang` with the `locale` of
   the pack that has its dictionary, `null` before the index is first fetched, and `hyphenation`, `true` when the
   language has no break points without a pack and gets them from this one, which before the index is first fetched is
   known only for German, Italian, Polish and Portuguese; a language the fetched index has no dictionary for is left

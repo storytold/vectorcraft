@@ -632,11 +632,11 @@ fn pack_locales(tag: &str) -> Vec<String> {
         return Vec::new();
     }
     if matches!(lang, ProofLang::Pack(_)) {
-        // The region's own pack comes before the one of the language alone.
-        let read_as = lang.tag().into_owned();
-        if !out.contains(&read_as) {
-            out.insert(1, read_as);
-        }
+        // The locales of the tag that craft-proof reads it as (`sv-se` and `sv` for `swe-SE`) come before
+        // the one of the language alone.
+        let mut read_as = pack_candidates(&lang.tag());
+        read_as.retain(|locale| !out.contains(locale));
+        out.splice(1..1, read_as);
         return out;
     }
     // An encoding or a modifier (`de_AT.UTF-8`) is no part of a pack's locale.

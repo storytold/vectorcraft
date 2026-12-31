@@ -273,7 +273,8 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
     let root = folder("own-region");
     let _reset = Reset(root.clone());
     let german_and_romance = ["de", "de-at", "de-ch", "es", "es-ar", "es-cl", "es-mx", "es-ph", "es-us", "it", "it-ch", "pt-br", "pt-pt"];
-    let index: Vec<Pack> = german_and_romance.into_iter().chain(["qaa", "qaa-fi", "qaa-se", "qab", "qab-fi"]).map(listed_pack).collect();
+    let index: Vec<Pack> =
+        german_and_romance.into_iter().chain(["sv", "sv-fi", "qaa", "qaa-fi", "qaa-se", "qab", "qab-fi"]).map(listed_pack).collect();
     let install = |locale: &str, word: &str| {
         write_pack(&root, locale, word, "a1b");
         packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.clone() })));
@@ -313,6 +314,10 @@ fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
         ("es-US", "es-ar", "es-us"),
         ("es-PH", "es-mx", "es"),
         ("it-CH", "it", "it-ch"),
+        ("sv-SE", "sv-fi", "sv"),
+        // The three-letter code names the same packs.
+        ("swe-SE", "sv-fi", "sv"),
+        ("swe-FI", "sv", "sv-fi"),
     ] {
         install(other, "qvorl");
         let by_other = knows("qvorl", tag);
