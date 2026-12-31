@@ -32393,6 +32393,41 @@ fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_ma
     }
 }
 
+/// An image with a Transform and a shadow opens with both whether its drawn look holds the shadow as an
+/// image or leaves it out, and keeps a look whose shadow is elsewhere.
+#[test]
+fn an_image_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
+    let image = |x: f64| raster7("", &format!("[ 40 0 0 40 {x} 60 ]"), (1, 1), "XI", "%FF0000\n") + "N\n";
+    // The image moves to 40 to 80 across and 20 to 60 up the page, so its shadow fills 43 to 83 across
+    // and 8 to 48 up, drawn here in pixels of half a point.
+    let shadow_at = |x: f64, top: f64| {
+        let row = |sample: &str| format!("%{}\n", sample.repeat(80));
+        let (color, alpha) = (row("000000").repeat(80), row("BF").repeat(80));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 {x} {top} ] 0 0 80 80 80 80 8 3 1 0 0 0 XI\n{color}{alpha}%AI5_EndRaster\nF\n")
+    };
+    // Blend modes: 0 Normal, 1 Multiply, 2 Screen. The drawn shadow is in Normal, which draws black as
+    // Multiply does and not as Screen does.
+    let cases = [
+        ("the shadow where it falls", shadow_at(43.0, 48.0), 0, true),
+        ("a shadow in Multiply", shadow_at(43.0, 48.0), 1, true),
+        ("a shadow in Screen", shadow_at(43.0, 48.0), 2, false),
+        ("no shadow", String::new(), 1, true),
+        ("the shadow above the image", shadow_at(43.0, 90.0), 0, false),
+        ("the shadow of the image that isn't moved", shadow_at(23.0, 48.0), 0, false),
+    ];
+    for (what, shadow, blend, live) in cases {
+        let effect = SHARP_SHADOW.replace("2 /Int (blnd)", &format!("{blend} /Int (blnd)"));
+        let styles = with_effects(&distort_styles("Adobe Transform", MOVE_20, None), &effect);
+        let r = read_ok(&format!("{styles}{}", layer(&bent(&format!("{shadow}{}", image(40.0)), &image(20.0)))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        let ids: Vec<_> = object.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        let want: &[&str] = if live { &["stylize.dropShadow", "distort.transform"] } else { &[] };
+        assert_eq!((matches!(object.kind, NodeKind::Image(_)), ids.as_slice()), (live, want), "{what}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
+    }
+}
+
 /// An image-only look, including a clipped image, preserves a brushed path with Gaussian Blur when the pixels match.
 #[test]
 fn an_art_brushed_path_with_blur_opens_when_its_image_only_look_matches() {

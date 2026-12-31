@@ -4195,6 +4195,9 @@ impl<'a> Reader<'a> {
             let look = self.copy_of(&look);
             if fits {
                 self.masked_looks.insert(to, look);
+                if self.shadows_in_look.contains(&from) {
+                    self.shadows_in_look.insert(to);
+                }
             } else {
                 drawn.insert(to, look);
             }
@@ -7903,6 +7906,7 @@ mod tests {
         let look = group_of(51, vec![leaf(52), leaf(53)], false);
         let mut reader = Reader::new(&[]);
         reader.masked_looks.insert(NodeId(50), look.clone());
+        reader.shadows_in_look.insert(NodeId(50));
         reader.open(Kind::Group, false).unwrap();
         reader.frames.last_mut().unwrap().children = vec![leaf(2), leaf(1)];
         reader.after_object = true;
@@ -7914,6 +7918,9 @@ mod tests {
         assert_eq!(reader.nodes - before, 4);
         let masked: Vec<bool> = reader.frames.last().unwrap().children.iter().map(|n| n.extras().mask.is_some()).collect();
         assert_eq!(masked, [true, true]);
+        // The copied look holds the shadows that the first one does.
+        let looks: std::collections::HashSet<NodeId> = reader.masked_looks.keys().copied().collect();
+        assert_eq!((looks.len(), &reader.shadows_in_look), (2, &looks));
 
         // Groups that make the frames too deep for the document once the file is read.
         for warped in [false, true] {

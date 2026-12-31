@@ -1832,6 +1832,8 @@ pub struct WarpedType {
     pub(super) masked: BTreeMap<NodeId, Node>,
     /// The images whose alpha channel is their opacity mask, those in the looks included.
     pub(super) alpha_masked: HashSet<NodeId>,
+    /// The images of [`Self::masked`] whose drawn looks hold their shadows, glows, feathers and blurs too.
+    pub(super) shadows_in_look: HashSet<NodeId>,
     pub(super) envelopes: Vec<TypedEnvelope>,
     pub(super) checks: usize,
     pub(super) spent: Spent,
@@ -2425,9 +2427,10 @@ impl WarpedType {
     /// takes no share, and one that shows only in others of them is compared as part of those
     /// ([`compared_in_masks`]). One whose place takes no other object ([`can_go`]), as where it clips the
     /// group around it, stays with what it holds, and so does one whose look would nest past the depth
-    /// limit; what they differ by counts all the same. The shadows, glows, feathers and blurs of an image,
-    /// which its drawn look doesn't hold, are left out of its comparison and of those of the objects that
-    /// hold it ([`without_raster_effects`]). Returns how many were replaced.
+    /// limit; what they differ by counts all the same. The shadows, glows, feathers and blurs of an image
+    /// are left out of its comparison and of those of the objects that hold it
+    /// ([`without_raster_effects`]), unless its drawn look holds them ([`Self::shadows_in_look`]).
+    /// Returns how many were replaced.
     pub(crate) fn settle_masked(&mut self, doc: &mut Document, aside: &mut [(usize, &mut Node)]) -> usize {
         let masked = std::mem::take(&mut self.masked);
         if masked.is_empty() || self.pages.is_empty() {
@@ -2443,7 +2446,7 @@ impl WarpedType {
         let mut bare: HashMap<NodeId, Node> = HashMap::new();
         for (id, f) in &found {
             let Some(look) = masked.get(id).filter(|_| matches!(f.node.kind, NodeKind::Image(_))) else { continue };
-            if f.node.appearance.effects.iter().any(|e| !vectorcraft_effects::is_geometry(&e.id)) {
+            if !self.shadows_in_look.contains(id) && f.node.appearance.effects.iter().any(|e| !vectorcraft_effects::is_geometry(&e.id)) {
                 let mut image = without_raster_effects(&f.node, &f.node.appearance);
                 if let Some(mask) = mask_for_look(look, &f.node, &self.alpha_masked) {
                     image.extras_mut().mask = Some(mask);
@@ -2458,22 +2461,33 @@ impl WarpedType {
         order.sort_by_key(|(id, _)| std::cmp::Reverse(found.get(id).map_or(0, |f| f.depth)));
         for (id, mut look) in order {
             let Some(InMask { node: whole, depth, can_go, .. }) = found.remove(&id) else { continue };
-            let shown = bare.get(&id).unwrap_or(&whole).clone();
-            let shown = with_looks_in(&shown, &mut bare).unwrap_or(shown);
-            // The objects in it that come in as their looks, as they show outside it too, are those looks here.
-            let placed = with_looks_in(&shown, &mut looks);
-            let (mut live, mut drawn) = (placed.unwrap_or(shown), look.clone());
+            let mut drawn = look.clone();
+            (drawn.visible, drawn.opacity, drawn.blend) = (true, 1.0, BlendMode::Normal);
             // The mask would be on either, so what it covers is compared too.
-            if mask_for_look(&look, &whole, &self.alpha_masked).is_some() {
-                live.extras_mut().mask = None;
-            }
-            for n in [&mut live, &mut drawn] {
-                (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
-            }
+            let masks_look = mask_for_look(&look, &whole, &self.alpha_masked).is_some();
             take_place(&mut look, &whole, &self.alpha_masked);
             let stays = !can_go || !fits(&look, depth);
-            let alike = checks > 0 && alike_on_pages(&live, &drawn, layer, &shared, &self.pages, &mut self.spent, stays);
-            checks = checks.saturating_sub(1);
+            // An image without its shadows, glows, feathers and blurs, and then with them.
+            let without = bare.get(&id).cloned();
+            let mut alike = false;
+            for (shown, with_shadows) in without.into_iter().map(|image| (image, false)).chain([(whole, true)]) {
+                let shown = with_looks_in(&shown, &mut bare).unwrap_or(shown);
+                // The objects in it that come in as their looks, as they show outside it too, are those looks here.
+                let mut live = with_looks_in(&shown, &mut looks).unwrap_or(shown);
+                if masks_look {
+                    live.extras_mut().mask = None;
+                }
+                (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
+                alike = checks > 0 && alike_on_pages(&live, &drawn, layer, &shared, &self.pages, &mut self.spent, stays);
+                checks = checks.saturating_sub(1);
+                if alike {
+                    // What holds the image is compared with it as it matched.
+                    if with_shadows {
+                        bare.remove(&id);
+                    }
+                    break;
+                }
+            }
             if !alike && !stays {
                 look.id = id;
                 looks.insert(id, look);
@@ -3117,6 +3131,23 @@ pub(super) fn alike_over(
         Ok(cost) => alike_within(live, drawn, (reach, cost, None), weighed, layer, shared, &[], spent),
         Err(alike) => alike,
     }
+}
+
+/// [`warped_alike`] on no page, with `live` and `drawn` each over a filled area (`area` in the group
+/// `group`), where what they draw in different blend modes differs. Ids no other node has are given.
+pub(super) fn alike_over_backdrop(
+    live: &Node,
+    drawn: &Node,
+    (layer, [group, area]): (NodeId, [NodeId; 2]),
+    shared: &Shared<'_>,
+    spent: &mut Spent,
+) -> bool {
+    let Some(reach) = craft_geom::union_opt(effects_reach(live, layer, shared), drawn.visual_bounds()) else { return true };
+    // A color that every blend mode changes otherwise than Normal does.
+    let fill = Paint::solid(vectorcraft_color::Color::rgb(0.4, 0.7, 0.5));
+    let backdrop = Arc::new(Node::path(area, craft_geom::shapes::rectangle(reach), Appearance::basic(fill, Paint::None, 0.0)));
+    let [live, drawn] = [live, drawn].map(|n| Node::group(group, vec![Arc::clone(&backdrop), Arc::new(n.clone())]));
+    warped_alike(&live, &drawn, None, layer, shared, &[], spent)
 }
 
 /// All that `live` draws, effects included.
@@ -5388,20 +5419,33 @@ mod tests {
 
     /// The drawn look of an image doesn't hold its shadow, so the shadow is no difference from it: past the
     /// share of a page, an image that draws as its look but for a shadow stays, on its own and in a group
-    /// that is compared with a look of its own. One that draws elsewhere than its look takes the look.
+    /// that is compared with a look of its own. One that draws elsewhere than its look takes the look. One
+    /// whose look holds its shadow is compared with the shadow.
     #[test]
     fn images_in_masks_are_compared_without_their_shadows() {
         // GUARDS: a shadow counted as a difference from the look, which replaced the image or its group.
         let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        for (in_group, moved, replaced) in [(false, 0.0, 0), (true, 0.0, 0), (false, 5.0, 1)] {
+        // With `shadowed`, how far the look's own shadow is from where the shadow falls, and whether the
+        // image is already known to match with its shadow. One that isn't is compared without it and then
+        // with it.
+        let cases = [
+            (false, 0.0, None, (0, 1)),
+            (true, 0.0, None, (0, 1)),
+            (false, 5.0, None, (1, 2)),
+            (false, 0.0, Some((0.0, true)), (0, 1)),
+            (true, 0.0, Some((0.0, true)), (0, 1)),
+            (false, 0.0, Some((20.0, true)), (1, 1)),
+            (false, 0.0, Some((0.0, false)), (0, 2)),
+        ];
+        for (in_group, moved, shadowed, want) in cases {
             let mut doc = Document::new(100.0, 100.0);
             let pixels = craft_image_codecs::Image::from_u8(1, 1, craft_image_codecs::ChannelLayout::Rgb, vec![0, 0, 0]).unwrap();
             let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
             doc.images.insert(key.clone(), blob);
-            let image = |id: NodeId, x: f64| {
-                let xf = Affine::new([40.0, 0.0, 0.0, 40.0, x, 10.0]);
+            let image = |id: NodeId, x: f64, y: f64| {
+                let xf = Affine::new([40.0, 0.0, 0.0, 40.0, x, y]);
                 let shown = vectorcraft_doc::ImageObject {
                     key: key.clone(),
                     width: 1,
@@ -5413,14 +5457,16 @@ mod tests {
                 };
                 Node::new(id, NodeKind::Image(Box::new(shown)))
             };
-            let mut live = image(doc.alloc_id(), 10.0);
+            let mut live = image(doc.alloc_id(), 10.0, 10.0);
             let mut appearance = (*live.appearance).clone();
             let shadow = serde_json::json!({"x": 10.0, "y": 10.0, "blur": 0.0, "opacity": 100.0});
             appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: shadow, visible: true });
             live.appearance = appearance.into();
-            let drawn = image(doc.alloc_id(), 10.0 + moved);
-            let look = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+            let own_shadow = shadowed.map(|(apart, _): (f64, bool)| image(doc.alloc_id(), 20.0 + apart, 20.0));
+            let drawn = image(doc.alloc_id(), 10.0 + moved, 10.0);
+            let look = Node::group(doc.alloc_id(), own_shadow.into_iter().chain([drawn]).map(Arc::new).collect());
             let mut warped = WarpedType { pages: vec![page], masked: BTreeMap::from([(live.id, look.clone())]), ..Default::default() };
+            warped.shadows_in_look.extend(shadowed.filter(|(_, known)| *known).map(|_| live.id));
             warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
             let art = if in_group {
                 let group = Node::group(doc.alloc_id(), vec![Arc::new(live)]);
@@ -5431,8 +5477,8 @@ mod tests {
             };
             let object = masked_square(&mut doc, &Arc::new(art));
             doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
-            assert_eq!(warped.settle_masked(&mut doc, &mut []), replaced, "in a group: {in_group}, moved: {moved}");
-            assert_eq!(warped.spent.compared, 1, "in a group: {in_group}, moved: {moved}");
+            let replaced = warped.settle_masked(&mut doc, &mut []);
+            assert_eq!((replaced, warped.spent.compared), want, "in a group: {in_group}, moved: {moved}, {shadowed:?}");
         }
     }
 
