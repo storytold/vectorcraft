@@ -1166,6 +1166,39 @@ fn a_recovered_picks_index_does_not_outlive_the_stops_it_was_moved_in() {
     }
 }
 
+/// Clearing the stops of the text that the recovered pick was made in leaves the stop shown for the text selected then,
+/// and the first text starts at its first stop when it is selected again.
+#[test]
+fn clearing_a_recovered_picks_text_keeps_the_stop_shown_for_the_selected_one() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    let other = {
+        let mut app = panel.app();
+        let area = json!({"x": 10, "y": 180, "text": "a\tb", "area": {"width": 300, "height": 60}});
+        let other = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        app.run("text.tabs.set", json!({"ids": [other], "stops": [{"position": 40}, {"position": 80}]})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        other
+    };
+    panel.frame();
+    panel.wheel_field("X:", 5);
+    let gesture = position_gesture(&panel.app()).expect("the wheel opened a preview");
+    let mut app = panel.app();
+    crate::edits::end_removed(&mut app, &[gesture]);
+    let moved = stops_json(&current(&app).unwrap().1);
+    let shown = |app: &VectorcraftApp| {
+        let (node, para, _) = current_para(app).unwrap();
+        (node.id.0, app.ui.tabs_panel.stop_for(shown_stop_target(app, &node), &para.tabs))
+    };
+    assert_eq!(shown(&app), (id, 1), "the moved stop is picked");
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    assert_eq!(shown(&app), (other, 1));
+    app.run("text.tabs.clear", json!({"ids": [id]})).unwrap();
+    app.run("text.tabs.set", json!({"ids": [id], "stops": moved})).unwrap();
+    assert_eq!(shown(&app), (other, 1), "clearing the first text leaves the pick in the other one");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    assert_eq!(shown(&app), (id, 0), "the stops made again start at the first one");
+}
+
 /// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document
 /// that may be open already leaves that open until a later step shows one by its tab.
 #[test]

@@ -88,6 +88,9 @@ pub(crate) struct TabsPanel {
     recovered_pick: Option<PositionPick>,
     /// The paragraph of the recovered pick that set [`Self::stop`]; `None` for an index picked in any other way.
     stop_recovered_in: Option<StopParagraph>,
+    /// The paragraph that lost all its stops after its recovered pick set [`Self::stop`]. Its first stop is picked in
+    /// place of that index, which other text keeps.
+    stop_cleared_in: Option<StopParagraph>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
     marker: Option<RulerItem>,
     /// The alignment the buttons show while no stop is picked, and the one a new stop takes.
@@ -145,23 +148,25 @@ pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[Gestur
 impl TabsPanel {
     /// Read the recovered pick only on the paragraph and stop list that own it.
     fn stop_for(&self, target: StopTarget, stops: &[TabStop]) -> usize {
-        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(self.stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
+        let stop = if self.stop_cleared_in == Some(target.paragraph) { 0 } else { self.stop };
+        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
     }
 
     fn select_stop(&mut self, target: StopTarget, at: usize) {
         self.recovered_pick.take_if(|pick| pick.target.paragraph == target.paragraph);
         self.stop = at;
         self.stop_recovered_in = None;
+        self.stop_cleared_in = None;
     }
 
-    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared`), the index that the pick set goes
-    /// back to the first stop, so stops made again do not inherit it. In a list that replaced the stops the index is
-    /// from then on one like any other.
+    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared`), the pick there goes back to the
+    /// first stop until another one is picked, so stops made again do not inherit the index that the recovered pick
+    /// set. In a list that replaced the stops the index is from then on one like any other.
     fn retire_recovered_pick(&mut self, cleared: bool) {
         let Some(pick) = self.recovered_pick.take() else { return };
-        let set_the_index = self.stop_recovered_in.take() == Some(pick.target.paragraph);
-        if cleared && set_the_index {
-            self.stop = 0;
+        let set_the_index = self.stop_recovered_in.take().filter(|paragraph| *paragraph == pick.target.paragraph);
+        if cleared && set_the_index.is_some() {
+            self.stop_cleared_in = set_the_index;
         }
     }
 }

@@ -1,7 +1,7 @@
 use vectorcraft_doc::{Document, Node, Selection};
 
 use super::*;
-use crate::testutil::{cx, paint};
+use crate::testutil::{cx, paint, turned_view};
 
 #[test]
 fn hit_box_prefers_last_containing_and_first_nearest_tie() {
@@ -333,15 +333,35 @@ fn an_upright_character_in_vertical_type_moves_down_and_across_its_column() {
     let acts = drag(&mut t, &cx, at, at + Vec2::new(4.0, 10.0));
     let p1 = preview(&acts[1]);
     assert!(close(p1["dx"].as_f64().unwrap_or(0.0), 10.0) && close(p1["dy"].as_f64().unwrap_or(0.0), 4.0), "{p1}");
-    for key in [ToolKey::Up, ToolKey::Down, ToolKey::Left, ToolKey::Right] {
+    // Each arrow key moves it the way the arrow points: `dx` counts down the column and `dy` to its right.
+    for (key, dx, dy) in [(ToolKey::Up, -1.0, 0.0), (ToolKey::Down, 1.0, 0.0), (ToolKey::Left, 0.0, -1.0), (ToolKey::Right, 0.0, 1.0)] {
         let acts = t.key(&cx, key, Mods::default());
         let moved = match acts.first() {
             Some(Action::Exec(c, v)) if c == "text.touchType" => v,
             other => panic!("{key:?}: {other:?}"),
         };
-        let parts = [&moved["dx"], &moved["dy"]].map(|v| v.as_f64().unwrap_or(0.0).abs());
-        assert!(close(parts[0] + parts[1], 1.0) && (close(parts[0], 0.0) || close(parts[1], 0.0)), "{key:?}: {moved}");
+        let part = |name: &str| moved[name].as_f64().unwrap_or(0.0);
+        assert!(close(part("dx"), dx) && close(part("dy"), dy), "{key:?}: {moved}");
     }
+}
+
+/// In a turned view (Rotate View) the resize and rotate pointers show the directions on screen.
+#[test]
+fn the_pointers_of_the_handles_turn_with_the_view() {
+    let (d, id, s) = doc_with_type();
+    let p = paint();
+    // Zoomed in, so that the handles of one letter do not overlap.
+    let mut cx = ToolContext { zoom: 4.0, ..cx(&d, &s, &p) };
+    let tool = TouchTypeTool { target: Some((id, 1)), ..Default::default() };
+    let [tl, tr, br, _] = quad(&tool, &cx);
+    let top = tl.midpoint(tr);
+    let shown = |cx: &ToolContext| [tl, tr, br, top].map(|p| tool.cursor(cx, p, Mods::default()));
+    assert_eq!(shown(&cx), [Cursor::ResizeV, Cursor::ResizeNeSw, Cursor::ResizeH, Cursor::RotateToward(0)]);
+    cx.screen = turned_view(90.0);
+    assert_eq!(shown(&cx), [Cursor::ResizeH, Cursor::ResizeNwSe, Cursor::ResizeV, Cursor::RotateToward(2)]);
+    // The direction turns by the 30° before it is rounded: the proportional handle is then 15° above level.
+    cx.screen = turned_view(30.0);
+    assert_eq!(shown(&cx)[..3], [Cursor::ResizeNeSw, Cursor::ResizeH, Cursor::ResizeNwSe]);
 }
 
 /// In type scaled unevenly, a drag's parts are measured in document points: right 10 pt and up 4

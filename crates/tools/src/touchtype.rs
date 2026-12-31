@@ -350,18 +350,7 @@ impl TouchTypeTool {
     }
 
     /// The document-space move of the arrow key `key`.
-    fn arrow_nudge(key: ToolKey, vertical: bool, step: f64) -> Option<Vec2> {
-        let key = if vertical {
-            match key {
-                ToolKey::Up => ToolKey::Left,
-                ToolKey::Down => ToolKey::Right,
-                ToolKey::Right => ToolKey::Up,
-                ToolKey::Left => ToolKey::Down,
-                other => other,
-            }
-        } else {
-            key
-        };
+    fn arrow_nudge(key: ToolKey, step: f64) -> Option<Vec2> {
         match key {
             ToolKey::Left => Some(Vec2::new(-step, 0.0)),
             ToolKey::Right => Some(Vec2::new(step, 0.0)),
@@ -488,9 +477,8 @@ impl Tool for TouchTypeTool {
             return vec![];
         }
         let Some((id, t, b)) = self.current(cx) else { return vec![] };
-        let lay = self.layout(t);
         let step = cx.keyboard_increment * if mods.shift { 10.0 } else { 1.0 };
-        let Some(d) = Self::arrow_nudge(key, lay.vertical, step) else { return vec![] };
+        let Some(d) = Self::arrow_nudge(key, step) else { return vec![] };
         // The step is measured on the canvas at the character's pen position.
         let placement = Placement::of(cx, id);
         let Some(moved) = placement.page(t, b.pen).and_then(|at| placement.moved(t, at, at + d)) else { return vec![] };
@@ -531,14 +519,15 @@ impl Tool for TouchTypeTool {
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
         let Some((id, t, b)) = self.current(cx) else { return Cursor::Arrow };
         let placement = Placement::of(cx, id);
-        // The way a scale handle is dragged, as the canvas shows it, measured from the box's side of the handle: a
-        // point beyond the box can lie past the horizon.
+        // The way a scale handle is dragged on screen, where the view can be turned (Rotate View), measured from the
+        // box's side of the handle: a point beyond the box can lie past the horizon.
+        let view = craft_geom::rotate_deg(cx.view_angle());
         let resize = |part: Part, axis: Vec2| {
             let at = b.handle(part);
-            placement.page(t, at - axis).zip(placement.page(t, at)).map_or(Cursor::Move, |(from, to)| resize_cursor(to - from))
+            placement.page(t, at - axis).zip(placement.page(t, at)).map_or(Cursor::Move, |(from, to)| resize_cursor(linear(view, to - from)))
         };
         match Self::part_at(cx, &placement, t, &b, p) {
-            Some(Part::Rotate) => placement.page(t, b.pivot).map_or(Cursor::Rotate, |pivot| Cursor::rotate_about(pivot, p)),
+            Some(Part::Rotate) => placement.page(t, b.pivot).map_or(Cursor::Rotate, |pivot| Cursor::rotate_about_in_view(pivot, p, cx.view_angle())),
             Some(Part::VScale) => resize(Part::VScale, b.ey),
             Some(Part::HScale) => resize(Part::HScale, b.ex),
             Some(Part::Scale) => resize(Part::Scale, b.ex + b.ey),
