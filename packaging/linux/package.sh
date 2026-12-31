@@ -95,6 +95,14 @@ rm -rf "$WORK"
 install -Dm755 "$BIN/vectorcraft" "$STAGE/usr/bin/vectorcraft"
 install -Dm755 "$BIN/vectorcraft-cli" "$STAGE/usr/bin/vectorcraft-cli"
 "${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/vectorcraft" "$STAGE/usr/bin/vectorcraft-cli" 2>/dev/null || true
+# A Nightly's command line reports the version the package has.
+if [[ "$IS_NIGHTLY" = 1 && ( -z "${CROSS_TARGET:-}" || -n "${EMULATOR:-}" ) ]]; then
+  cli_version="$(${CROSS_TARGET:+"$EMULATOR"} "$STAGE/usr/bin/vectorcraft-cli" --version)"
+  if [[ "$cli_version" != "vectorcraft-cli $VERSION" ]]; then
+    echo "error: vectorcraft-cli --version printed \"$cli_version\", not the Nightly's version $VERSION" >&2
+    exit 2
+  fi
+fi
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   # The standard Nightly layout, for every format this tree feeds (tar, deb/rpm, AppImage, Flatpak):
   # `<app>` is the launcher and `<app>-bin` the GUI it starts in the channel's own profile.

@@ -5184,6 +5184,9 @@ file's results. `--commands` may be given more than once (standard input once). 
 must be UTF-8 (a byte order mark is skipped), at most 64 MiB and 100,000 steps, and a malformed step stops the run
 before anything runs, with the step's number and its entry (`entry 3`) or line (`line 3`) in the message.
 
+An `--export` file that is the `--in` file under a name with another format's extension (a link to it), or that is
+an `--in` file without an extension, stops the run before anything runs. The drawing is not changed.
+
 ### What a headless session remembers
 
 `vectorcraft-cli run` and the headless `mcp` server keep these between runs, in folders and files next to the
