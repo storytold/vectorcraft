@@ -797,6 +797,9 @@ fn equivalent_scale_and_ppi_rows_still_export_one_file() {
     // 72 × 0.3 is not exactly 21.6 in floating point.
     let p = json!({"formats": [{"format": "png", "scale": "0.3x"}, {"format": "png", "scale": "21.6ppi"}]});
     assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@0.3x.png"]);
+    // The export refuses a scale over 64 but writes such a resolution at 64: they are two rows.
+    let p = json!({"formats": [{"format": "png", "scale": "7200ppi"}, {"format": "png", "scale": "100x"}]});
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@100x.png", "Artboard-1@100x-2.png"]);
 }
 
 /// Names and folders that differ only in case match when a letter's lower case depends on where
