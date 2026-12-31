@@ -546,6 +546,8 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
             }
         };
         let after = crate::dialogs::command::standalone_undo_step(app);
+        // Read before the dialog opens: a new step can be typing that a make without a step of its own ended.
+        let unchanged = app.session.active().is_some_and(|st| st.last_edit_unchanged());
         let make_journal = journal_start..app.session.journal.len();
         if let Some(repeat) = made
             && let Some(uid) = app.session.active().map(|st| st.uid)
@@ -553,7 +555,7 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         {
             fields["__doc"] = json!(uid);
             match app.run("ui.paramDialog", json!({"command": "object.repeat.options", "label": "Repeat Options", "params": fields})) {
-                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, make_journal, id),
+                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, unchanged, make_journal, id),
                 Err(e) => app.status(e),
             }
         }
