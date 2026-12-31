@@ -135,9 +135,14 @@ fn array_of(m: &[u8], all: &[Callable], name: &str, at: usize) -> Option<Array> 
             None => !inside.is_empty(),
         })
     };
-    let nested = !mapped && written.iter().all(|&(from, to)| is_filled_list(&norm(&m[from..to])));
-    let len = if has_top_level(entries, b';') { int_literal(norm(entries).rsplit_once(';')?.1)? } else { written.len() };
-    Some(Array { len, nested, start })
+    let (filled, len) = if has_top_level(entries, b';') {
+        let repeated = norm(entries);
+        let (entry, count) = repeated.rsplit_once(';')?;
+        (is_filled_list(entry), int_literal(count)?)
+    } else {
+        (written.iter().all(|&(from, to)| is_filled_list(&norm(&m[from..to]))), written.len())
+    };
+    Some(Array { len, nested: filled && !mapped, start })
 }
 
 /// Whether `m[at..to]` has a `.map(…)`, `None` when it has anything else.
@@ -250,6 +255,8 @@ mod tests {
                 "kept = [[], []]",
                 "kept = [vec![0; 0], vec![0; 0usize]]",
                 "kept = [vec![0; count()], vec![1]]",
+                "kept = [[]; 2]",
+                "kept = [rows(1); 2]",
                 "kept = [vec![1].split_off(1), vec![1]]",
                 "kept = [1, 2].map(rows)",
                 "kept: [Vec<u8>; 2] = rows()",
@@ -269,6 +276,8 @@ mod tests {
             ("[[1, 2], [3, 4]]", "kept.iter().flatten()"),
             ("[vec![1], vec![2]]", "kept[0].iter()"),
             ("[vec![0; 2], vec![1]]", "kept.iter().flatten()"),
+            ("[[1, 2]; 3]", "kept.iter().flatten()"),
+            ("[vec![1]; 3]", "kept[0].iter()"),
         ] {
             assert_eq!(
                 lines(&format!("let kept = {value};\nassert_eq!(kept.len(), 2);\nassert!({receiver}.all(|x| valid(x)));")),
