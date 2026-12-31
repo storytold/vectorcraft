@@ -1773,9 +1773,13 @@ changed that file since VectorCraft read or wrote it. The file is left as it is,
 path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
 `document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf` and `file.print`,
 in the window, headless and in a batch, also when the path names the file through `..` or a link. A file that has
-other bytes counts as changed. When VectorCraft may not read the file or it was larger than 64 MiB when opened,
-it counts as changed if its size, its modification time or, on macOS and Linux, the file itself differs.
-Write to another file to keep both versions. Export for Screens and font exports do not make this check.
+other bytes counts as changed, and one with the same bytes and another modification time does not. When the bytes
+last read or written are not known, which can be so for a file larger than 64 MiB until it is saved, or the file
+cannot be read now, it counts as changed if its size, its modification time or, on macOS and Linux, the file
+itself differs.
+Write to another file to keep both versions. Export for Screens and font exports do not make this check. When an
+export writes a file for each artboard and one of them is a hard link to the document's file, that file is compared
+as long as the link is there: a file that replaced the link during the encoding is written over.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

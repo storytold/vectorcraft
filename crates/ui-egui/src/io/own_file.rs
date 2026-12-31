@@ -1,8 +1,8 @@
 //! Writes over the document's own file that nobody can be asked about: a save or an export that
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
-use super::VectorcraftApp;
 use super::fileio::{OwnFile, OwnFileCell, SaveMode};
+use super::{VectorcraftApp, fileio};
 
 /// A document's own file, for a write that may replace it.
 #[derive(Clone, Default)]
@@ -60,11 +60,14 @@ impl OwnTarget {
 
     /// Whether the file at `path` may be written now.
     pub(super) fn check(&self, path: &str) -> vectorcraft_engine::Result<()> {
-        if !self.unasked {
-            return Ok(());
-        }
+        self.compared_at(path).map_or(Ok(()), |file| file.check_at(path))
+    }
+
+    /// The version that a write to `path` is compared with: `path` leads to the document's file, or did
+    /// earlier ([`Self::reaching`]), and nobody was asked about it.
+    fn compared_at(&self, path: &str) -> Option<OwnFile> {
         let reached = || self.reached.as_ref().filter(|(reached, _)| reached == path).map(|(_, file)| file.clone());
-        self.file_at(path).or_else(reached).map_or(Ok(()), |file| file.check_at(path))
+        if self.unasked { self.file_at(path).or_else(reached) } else { None }
     }
 
     /// `fill`, which encodes into the file at `path`, with [`Self::check`] once it is encoded: that takes a
@@ -77,12 +80,28 @@ impl OwnTarget {
         let target = self.reaching(path);
         move |w| {
             fill(w)?;
-            target.check(path).map_err(|e| std::io::Error::other(e.to_string()))
+            target.check(path).map_err(std::io::Error::other)
         }
     }
 
+    /// Runs `write`, which writes the file at `path`, with [`Self::check`] once more just before the
+    /// writer replaces the file: the bytes are flushed to the disk before that, which takes a while too.
+    /// Notes the version that the writer put in place, also when it failed after that.
+    pub(super) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
+        let (out, placed) = fileio::comparing_own_file(self.compared_at(path), path, write);
+        if placed.is_some() {
+            self.file.set(placed);
+        }
+        out
+    }
+
+    /// This file once a person answered the question about replacing it.
+    pub(super) fn answered(self) -> Self {
+        Self { unasked: false, ..self }
+    }
+
     /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`.
-    pub(super) fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
+    fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
         if let Some(file) = self.file_at(path)
             && let Some(digest) = digest()
         {
@@ -90,9 +109,11 @@ impl OwnTarget {
         }
     }
 
-    /// Records a successful write or verifies the file after a writer reports an error.
+    /// Records a successful write or verifies the file after a writer reports an error. A write that nobody
+    /// was asked about can have been refused over the same contents: [`Self::replacing`] tells whether it
+    /// put the file in place.
     pub(super) fn written_after(&self, path: &str, success: bool, digest: impl FnOnce() -> Option<[u8; 32]>) {
-        self.written(path, || digest().filter(|digest| success || holds(path, *digest)));
+        self.written(path, || digest().filter(|digest| success || !self.unasked && holds(path, *digest)));
     }
 }
 
@@ -153,13 +174,20 @@ pub(crate) fn before_engine_command(app: &mut VectorcraftApp, id: &str) {
 }
 
 /// When the file of document `uid` is another version than the document knows, waits for the saves
-/// and exports of the document in the background, one of which may have written it.
+/// and exports of the document in the background, one of which may have written it. The document in front
+/// is in front again afterwards, also when the queued work of another document asks something.
 #[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
 pub(crate) fn wait_for_own_write(app: &mut VectorcraftApp, uid: u64) {
     // The comparison can read the whole file.
     if app.background.writes_for(uid) && app.session.documents().iter().any(|st| st.uid == uid && st.own_file().is_some_and(|file| file.changed())) {
         #[cfg(not(target_arch = "wasm32"))]
-        super::background::wait_for_files_of(app, uid);
+        {
+            let front = app.session.active().map(|st| st.uid);
+            super::background::wait_for_files_of(app, uid);
+            if let Some(front) = front {
+                super::background::bring_to_front(app, front);
+            }
+        }
     }
 }
 
@@ -193,6 +221,53 @@ mod tests {
                 Ok(()) => assert!(!automated, "automation's export replaces the file"),
                 Err(e) => assert!(automated && e.contains(vectorcraft_engine::CHANGED_ON_DISK), "automated: {automated}, {e}"),
             }
+        }
+    }
+
+    /// The wait for a document's writes starts the queued save of another document, which asks something and
+    /// comes to the front: the command goes on with the document it was given for.
+    #[test]
+    fn a_wait_for_a_documents_writes_keeps_it_in_front() {
+        use crate::background::{Kind, Waits, queue_for};
+
+        let folder = vectorcraft_testkit::TempDir::new("own-target-front");
+        let own = folder.join("own.svg");
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own.to_string_lossy()})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        let other = app.session.active().unwrap().uid;
+        crate::background::bring_to_front(&mut app, uid);
+        std::fs::write(&own, "another program's version").unwrap();
+        queue_for(&mut app, other, Waits::Document, Kind::Save, String::new(), |_| Ok(json!({"pending": "question"})));
+        queue_for(&mut app, uid, Waits::Document, Kind::Export, String::new(), |_| Ok(json!({})));
+        before_engine_command(&mut app, "document.save");
+        assert!(!app.background.writes_for(uid) && !app.background.writes_for(other), "the queued work has run");
+        assert_eq!(app.session.active().map(|st| st.uid), Some(uid));
+    }
+
+    /// The writer compares the file once more just before it replaces it, also when another program has put
+    /// its file in the place of a hard link since the last comparison: automation's write is refused, and a
+    /// person's goes on.
+    #[test]
+    fn a_write_keeps_a_file_put_in_the_place_of_a_hard_link_after_the_check() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-late-link");
+        let (own, link) = (folder.join("own.svg"), folder.join("link.svg"));
+        let path = link.to_string_lossy().into_owned();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own.to_string_lossy()})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        for (automated, kept) in [(true, "another program's version"), (false, "ours")] {
+            let _ = std::fs::remove_file(&link);
+            std::fs::hard_link(&own, &link).unwrap();
+            let target = crate::file_asks::as_automated(&mut app, automated, |app| OwnTarget::of(app, uid, &path, false)).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            std::fs::write(&link, "another program's version").unwrap();
+            let written = target.replacing(&path, || fileio::write_atomic(&link, b"ours"));
+            assert_eq!(written.is_err(), automated);
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), kept, "automated: {automated}");
         }
     }
 
