@@ -1288,6 +1288,16 @@ pub(crate) fn check_saved_effect_value_words(id: &str, params: &Value) -> Result
     Ok(())
 }
 
+/// Checks the switches of a command that applies an effect, the values it gives the effect and the word
+/// beside its amount.
+fn check_applied_effect(id: &str, params: &Value) -> Result<()> {
+    super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+    if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+        check_effect_params(id, effect, given)?;
+    }
+    check_applied_amount_word(id, params)
+}
+
 /// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
 /// bounded drawing trail.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
@@ -1297,11 +1307,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
     check_object(id, params)?;
     if matches!(id, "effect.apply" | "appearance.addEffect") {
-        super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
-        if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
-            check_effect_params(id, effect, given)?;
-        }
-        check_applied_amount_word(id, params)?;
+        check_applied_effect(id, params)?;
     } else if id == "effect.setParams" {
         check_effect_value_words(id, params)?;
     }
