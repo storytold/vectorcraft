@@ -1880,6 +1880,17 @@ impl WrittenLayers {
         }
     }
 
+    /// These and what `other` has.
+    fn and_what(self, other: Self) -> Self {
+        Self {
+            hidden: self.hidden || other.hidden,
+            non_printing: self.non_printing || other.non_printing,
+            hidden_objects: self.hidden_objects || other.hidden_objects,
+            masks: self.masks || other.masks,
+            tiles: self.tiles || other.tiles,
+        }
+    }
+
     /// Are some hidden layers or other hidden objects among them?
     fn with_hidden(self) -> bool {
         self.hidden || self.hidden_objects
@@ -6372,12 +6383,13 @@ fn bake_all(
 ) -> Option<Document> {
     let mut placed = doc.with_placed_art();
     let written = placing.map(|(_, _, layers)| layers);
+    // Any of the layers can show a tile, so the tiles are baked with what the export writes in any of them.
+    let in_tiles = written.and_then(|layers| placed.layers.iter().map(|l| layers(l)).reduce(WrittenLayers::and_what));
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let mut symbols = HashSet::new();
         // Also those that show one in a placed document only, which are not among the symbols above.
         let mut repeaters: Vec<(WrittenLayers, RepeaterSymbols)> = vec![];
-        for layer in &placed.layers {
-            let layers = layers(layer);
+        for layers in placed.layers.iter().map(|l| layers(l)).chain(in_tiles) {
             if !repeaters.iter().any(|(written, _)| *written == layers) {
                 symbols.extend(drawn_symbols(&placed, layers));
                 repeaters.push((layers, repeater_symbols(&placed, layers)));
@@ -6473,7 +6485,11 @@ fn bake_all(
         enter_layer(l);
         needs_bake(l) || holds_export_art(l)
     };
-    if !placed.layers.iter().any(to_bake) && tiles_to_bake(&placed).is_empty() {
+    let tiles_left = || {
+        enter_tiles(in_tiles);
+        !tiles_to_bake(&placed).is_empty()
+    };
+    if !placed.layers.iter().any(to_bake) && !tiles_left() {
         let Cow::Owned(mut d) = placed else { return None };
         if let Some(files) = &mut files {
             files.bake_others(&mut d);
@@ -6515,11 +6531,19 @@ fn bake_all(
     };
     let layers = crate::drawing_three_d_members(false, || layers.iter().map(&mut bake_layer).collect());
     d.layers = layers;
+    enter_tiles(in_tiles);
     bake_tiles(&mut d, incomplete_patterns);
     if let Some(files) = &mut files {
         files.bake_others(&mut d);
     }
     Some(d)
+}
+
+/// Set what the export writes to `written` for the art that is baked next, which no one layer holds.
+fn enter_tiles(written: Option<WrittenLayers>) {
+    if let Some(written) = written {
+        PLACING.with(|p| p.borrow().iter().for_each(|p| p.layers.set(written)));
+    }
 }
 
 /// Bake the tiles of the patterns that the baked layers of `d` use: an effect can add or drop a use of one. The
