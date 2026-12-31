@@ -493,7 +493,7 @@ fn hebrew_comes_back_in_logical_order() {
         eprintln!("SKIPPED: hebrew_comes_back_in_logical_order; no font covers Hebrew");
         return;
     };
-    for text in ["שלום עולם", "שלום 123", "Hello שלום"] {
+    for text in ["שלום עולם", "שלום 123", "Hello שלום", "(שלום)", "שלום (123)", "א)"] {
         let style = vectorcraft_doc::CharStyle { font_family: face.family.clone(), size: 24.0, ..Default::default() };
         let mut d = Document::new(300.0, 200.0);
         let l = d.layers[0].id;

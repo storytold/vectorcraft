@@ -119,7 +119,7 @@ pub use export::{
     unused_option_notes, write_native_with,
 };
 pub(crate) use export::{
-    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
+    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, png_dimensions, rasterize_band_fallback_over,
     uncut_strokes_warning_over, writes_blend_loss,
 };
 pub(crate) use load::clear_resolved_preview_notices;
@@ -291,7 +291,7 @@ pub use formats::{
     UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
     label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, read_formats, readable_format,
-    readable_format_for_name, reads_as_dwg, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
+    readable_format_for_name, reads_as_dwg, title_stem, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
 };
 pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads, writes};
 

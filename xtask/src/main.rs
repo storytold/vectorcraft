@@ -137,12 +137,27 @@ commands:
                   and built-in tests its interpreter supports and the String, Number, RegExp
                   and Date built-ins tests, printing the counts; then fetch json2.js into
                   corpus/json2 (sha256 verified) and run it
-  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site, the
-                  interface's startup and demand faces also under fonts/ui/ (the Trunk post_build
-                  hook; a no-op without CRAFT_FONTS_DIR)
-  whats-new [--version X.Y.Z[-pre]]
+  web-fonts       copy the craft-fonts faces in crates/text/web-fonts.txt into the web site: the
+                  startup and background faces under fonts/<sha16>/, the startup and demand faces
+                  under fonts/ui/ (the Trunk post_build hook; a no-op without CRAFT_FONTS_DIR)
+  version [set X.Y.Z[-pre]]
+                  print the workspace version, or write it to Cargo.toml and Cargo.lock
+  version release <file> [X.Y.Z[-pre]]
+                  print the version a release gets: the one given, a workspace version without -dev as
+                  it is, and otherwise the minor version after the newest release. Fail when it is
+                  published. <file> has a line for each release: the tag, whether it is a draft and
+                  whether it is a pre-release (true or false), with tabs between them
+  version next <file>
+                  print the version main has after the newest release: the next minor version with
+                  -dev. <file> has the tag of one published release a line
+  version set next <file>
+                  set that version, unless the workspace has it or a higher one
+  version check <file>
+                  fail unless the version is higher than the newest release in <file>
+  whats-new [--dry-run | --version X.Y.Z[-pre]]
                   fail when the entries of What's New are not for the release of the workspace
-                  version, or of --version, when there are none, or when one has no picture
+                  version (0.4.0 for 0.4.0-dev), or of --version, when there are none, or when one has
+                  no picture. --dry-run takes entries for a release before a -dev version
   whats-new uncovered <file>
                   list the pull requests in <file>, one [number, \"title\"] a line, that no entry
                   covers, as Markdown

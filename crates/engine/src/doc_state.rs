@@ -6,6 +6,11 @@ use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 use super::{EngineError, Result};
 
+/// What the tab of a document opened from an older native file adds to its name.
+pub(crate) const CONVERTED_MARK: &str = " [Converted]";
+/// What the tab of a document Data Recovery opened adds to its name.
+pub(crate) const RECOVERED_MARK: &str = " [Recovered]";
+
 /// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IsolationChanges {
@@ -1663,21 +1668,46 @@ impl DocState {
         }
     }
 
+    /// The document's name on its tab: its file's name, else its own title, with [`CONVERTED_MARK`]
+    /// or [`RECOVERED_MARK`] in place of the file extension where one applies.
     pub fn title(&self) -> String {
-        let name = self
-            .path
-            .as_deref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.doc.title.clone());
         if self.converted {
-            format!("{} [Converted]", cmd::fileio::file_stem(&name))
+            format!("{}{CONVERTED_MARK}", self.name_stem())
         } else if self.recovered {
-            format!("{} [Recovered]", cmd::fileio::file_stem(&name))
+            format!("{}{RECOVERED_MARK}", self.name_stem())
         } else {
-            name
+            self.file_name().unwrap_or_else(|| self.doc.title.clone())
         }
     }
+
+    /// The document's name without a file extension: its file's, else its own title's. Only a file
+    /// extension the app knows is taken off a title ([`cmd::fileio::title_stem`]), and none off the
+    /// title of a recovered document, which Data Recovery already named without one.
+    pub fn name_stem(&self) -> String {
+        match self.file_name() {
+            Some(name) => cmd::fileio::file_stem(&name),
+            None if self.recovered => self.doc.title.clone(),
+            None => cmd::fileio::title_stem(&self.doc.title),
+        }
+    }
+
+    /// The name a save suggests: the file's stem or, without a file, the last component of the
+    /// title. For a title, removes a known file extension unless the document was recovered.
+    pub fn save_stem(&self) -> String {
+        if let Some(name) = self.file_name() {
+            return cmd::fileio::file_stem(&name);
+        }
+        let title = self.doc.title.as_str();
+        let name = std::path::Path::new(title).file_name().and_then(|name| name.to_str()).unwrap_or(title);
+        if self.recovered { name.to_string() } else { cmd::fileio::title_stem(name) }
+    }
+
+    /// The name of the document's file, if it has one.
+    fn file_name(&self) -> Option<String> {
+        let path = std::path::Path::new(self.path.as_deref()?);
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
     /// Where new art is inserted: the isolation container, else the active layer.
     /// The current layer, if the remembered id still names a layer (ids are reused after undo).
     pub fn current_layer(&self) -> Option<NodeId> {

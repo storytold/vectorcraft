@@ -55,6 +55,7 @@ mod symbol;
 mod text;
 mod type1;
 mod type42;
+mod typed;
 
 #[cfg(test)]
 mod testing;

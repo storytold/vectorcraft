@@ -288,7 +288,8 @@ fn distorted_repeaters(places: &[i32]) -> Session {
     s
 }
 
-/// How many warnings of an incomplete effect an export gives when it may distort `limit` objects.
+/// How many warnings of an incomplete effect an export gives when it may distort `limit` objects. The limit is the whole
+/// process's, so a test that uses it runs in a process of its own ([`crate::tests::in_own_process`]).
 fn incomplete_warnings(s: &mut Session, (command, params): (&str, &Value), limit: usize) -> usize {
     let out = vectorcraft_doc::live::with_max_generated(limit, || s.execute(command, params).unwrap());
     let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
@@ -305,6 +306,9 @@ fn limit_of_one_repeater(alone: &mut Session, export: (&str, &Value)) -> usize {
 /// incomplete only when the other is distorted before it.
 #[test]
 fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first") {
+        return;
+    }
     let document = distorted_repeaters;
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let warned = |s: &mut Session, limit: usize| incomplete_warnings(s, ("document.export", &cmx), limit);
@@ -355,6 +359,9 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
 /// Repeater that the symbol has besides is distorted after the one on the artboard, so it takes nothing from it.
 #[test]
 fn an_export_warns_of_the_limit_that_a_file_in_a_later_symbol_takes() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_of_the_limit_that_a_file_in_a_later_symbol_takes") {
+        return;
+    }
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
     let mut alone = distorted_repeaters(&[10]);
@@ -376,6 +383,9 @@ fn an_export_warns_of_the_limit_that_a_file_in_a_later_symbol_takes() {
 /// the other comes first, also where the one on the artboard is placed again beside it.
 #[test]
 fn an_export_warns_of_the_limit_that_one_placed_file_takes_from_another() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_of_the_limit_that_one_placed_file_takes_from_another") {
+        return;
+    }
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
     let dir = crate::tests_links::Folder::new("two-files-effect-limit");
@@ -408,6 +418,9 @@ fn an_export_warns_of_the_limit_that_one_placed_file_takes_from_another() {
 
 #[test]
 fn an_export_warns_when_an_earlier_file_leaves_a_nested_repeater_incomplete() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_when_an_earlier_file_leaves_a_nested_repeater_incomplete") {
+        return;
+    }
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
     let dir = crate::tests_links::Folder::new("nested-file-effect-limit");
@@ -435,6 +448,9 @@ fn an_export_warns_when_an_earlier_file_leaves_a_nested_repeater_incomplete() {
 
 #[test]
 fn a_blank_artboard_omits_the_warning_for_a_repeater_beside_it() {
+    if !crate::tests::in_own_process("tests::printadvanced::a_blank_artboard_omits_the_warning_for_a_repeater_beside_it") {
+        return;
+    }
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
     assert_eq!(incomplete_warnings(&mut distorted_repeaters(&[10]), export, 0), 1);
@@ -444,6 +460,10 @@ fn a_blank_artboard_omits_the_warning_for_a_repeater_beside_it() {
 #[test]
 fn an_export_warns_when_clipping_repeats_exceed_the_limit_and_reach_the_artboard() {
     use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_when_clipping_repeats_exceed_the_limit_and_reach_the_artboard") {
+        return;
+    }
 
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
@@ -474,6 +494,9 @@ fn an_export_warns_when_clipping_repeats_exceed_the_limit_and_reach_the_artboard
 
 #[test]
 fn an_export_warns_when_placements_together_exceed_the_clip_copy_limit() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_when_placements_together_exceed_the_clip_copy_limit") {
+        return;
+    }
     let cmx = json!({"format": "cmx", "useArtboards": true});
     let export = ("document.export", &cmx);
     let dir = crate::tests_links::Folder::new("placed-clip-copy-limit");
@@ -499,6 +522,9 @@ fn an_export_warns_when_placements_together_exceed_the_clip_copy_limit() {
 /// beside the artboard, where the file has opacity masks. A clipping path without paint shows no mask.
 #[test]
 fn an_export_warns_of_the_limit_that_a_file_in_the_mask_of_a_later_clipping_path_takes() {
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_of_the_limit_that_a_file_in_the_mask_of_a_later_clipping_path_takes") {
+        return;
+    }
     let pdf = json!({"compatibility": "1.7", "preserveEditing": false, "thumbnails": false});
     let export = ("document.exportPdf", &pdf);
     let mut alone = distorted_repeaters(&[10]);
@@ -537,6 +563,10 @@ fn an_export_warns_of_a_pattern_tile_that_art_beside_the_artboard_leaves_incompl
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
 
+    // The limit is the whole process's.
+    if !crate::tests::in_own_process("tests::printadvanced::an_export_warns_of_a_pattern_tile_that_art_beside_the_artboard_leaves_incomplete") {
+        return;
+    }
     // A square on the artboard, painted with the pattern or not, under a Repeater beside the artboard or none.
     let document = |tiled: bool, beside: bool| {
         let mut s = Session::new();

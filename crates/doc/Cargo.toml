@@ -54,6 +54,10 @@ craft-i18n = { workspace = true }
 [target.'cfg(any(unix, windows))'.dependencies]
 fs4 = "1.1"
 
+# The volume and index of a file (`source::file_id`). Already in Cargo.lock (same-file).
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 flate2 = { workspace = true }
 # The CMYK JPEG reader `cmyk` had before craft-image-codecs, kept as the reference its inks match.

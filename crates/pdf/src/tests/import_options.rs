@@ -200,6 +200,23 @@ fn art_of_an_ai_page_reaching_left_does_not_lie_over_the_page_before() {
     assert_eq!(d.artboards[1].rect.x0, d.artboards[0].rect.x1 + 36.0);
 }
 
+/// The import tells the page of each object, also of one that covers more of the next artboard in the row
+/// than of its own.
+#[test]
+fn art_reaching_over_the_next_artboard_keeps_its_page() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let page = |width: f64, content: &str| PdfPage { entries: ai.into(), ..PdfPage::new(width, 100.0, content) };
+    // Page 2's square is far enough into its page for that page to stay 36 points from page 1.
+    let pages = [page(100.0, "0 g 60 10 140 20 re f"), page(300.0, "1 0 0 rg 150 10 20 20 re f")];
+    let r = import_with_report(&pdf(&pages, None), &ImportOptions::default()).unwrap();
+    let boards: Vec<Rect> = r.document.artboards.iter().map(|a| a.rect).collect();
+    let art: Vec<_> = r.document.layers.iter().flat_map(|l| l.children().unwrap()).collect();
+    assert_eq!((boards.len(), art.len()), (2, 2));
+    let wide = art[0].visual_bounds().unwrap();
+    assert!(wide.intersect(boards[1]).area() > wide.intersect(boards[0]).area(), "{wide:?} {boards:?}");
+    assert_eq!(art.iter().map(|n| r.art_pages.page_of(n)).collect::<Vec<_>>(), [Some(0), Some(1)]);
+}
+
 #[test]
 fn an_encrypted_pdf_opens_with_its_password_only() {
     let bytes = pdf(&[PdfPage::new(200.0, 100.0, "1 0 0 rg 10 10 50 50 re f")], Some("secret"));

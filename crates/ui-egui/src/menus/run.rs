@@ -1436,9 +1436,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "links.copyInfo" => crate::panels::links::copy_info(app, p),
         "ui.placementOptionsDialog" => crate::dialogs::placement_options::open(app, p),
         "ui.relinkDialog" => crate::dialogs::relink::open(app, p),
-        "ui.findLinksInFolder" => {
-            crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids").and_then(Value::as_array).cloned())
-        }
+        "ui.findLinksInFolder" => crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids")),
         "ui.packageDialog" => crate::dialogs::package::open(app),
         "ui.cutDialog" => crate::dialogs::cut::open(app),
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),

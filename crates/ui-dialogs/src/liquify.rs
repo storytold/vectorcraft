@@ -1,7 +1,7 @@
 //! Liquify Tool Options (double-click a Liquify tool: Warp, Twirl, Pucker, Bloat, Scallop,
 //! Crystallize, Wrinkle): the Global Brush Dimensions the seven tools share, the tool's own options
 //! and Show Brush Size. OK sets them with `tool.setOption {tool, values}` (they last across tool
-//! switches and are saved with the preferences).
+//! switches and are saved with the preferences). Reset puts the defaults back in the fields.
 //!
 //! Fields: `width`, `height` (points), `angle` (degrees), `intensity` (%), `usePressure`;
 //! `detail` (1–10); `simplify` (0–100) and `simplifyOn` (Warp, Twirl, Pucker, Bloat); `rate`
@@ -9,7 +9,7 @@
 //! Crystallize, Wrinkle); `horizontal`, `vertical` (Wrinkle, %); `showBrush`.
 
 use craft::ui::contract::Bind;
-use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
@@ -95,17 +95,21 @@ fn params(k: LiquifyKind, lengths: LengthUnits) -> Vec<Param> {
     rows
 }
 
-/// The option rows of Liquify tool `k` with their current values.
-fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
-    let params = params(k, crate::canvas::general_lengths(app));
-    let o = app.session().tool_options_of(k.id());
-    let mut values: Map<String, Value> = KEYS.iter().filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
+/// The Liquify `options` as the rows `params` hold them.
+fn fields_of(params: &[Param], options: &Value) -> DialogFields {
+    let mut values: Map<String, Value> = KEYS.iter().filter_map(|key| Some((key.to_string(), options.get(*key)?.clone()))).collect();
     for key in PERCENT {
         if let Some(v) = values.get(key).and_then(Value::as_f64) {
             values.insert(key.into(), json!((v * 100.0).round()));
         }
     }
-    let fields = form::fields_of(&params, &values);
+    form::fields_of(params, &values)
+}
+
+/// The option rows of Liquify tool `k` with their current values.
+fn rows(app: &VectorcraftApp, k: LiquifyKind) -> ToolRows {
+    let params = params(k, crate::canvas::general_lengths(app));
+    let fields = fields_of(&params, &app.session().tool_options_of(k.id()));
     ToolRows::new(params, fields, save)
 }
 
@@ -153,14 +157,16 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     let params = form::paired(params, &[("width", "height"), ("angle", "intensity"), ("affectIn", "affectOut")]);
     let opened = form::json_of(&params, &fields);
     let title = crate::i18n::fmt(tl!("{tool} Tool Options"), &[("tool", tl!(k.label()))]);
-    let shown = params.clone();
+    let (shown, defaults) = (params.clone(), fields_of(&params, &tool_options::default_options(k.id())));
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut values = form::json_of(&params, &result.fields);
         values.retain(|key, value| opened.get(key) != Some(value));
         save(app, k.id(), values)
     };
     let opened = app.ui_ctx().and_then(|ctx| {
-        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)));
+        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
+            ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)).reset_to(defaults.clone()).reset_button(true)
+        });
         host::open_held(app, dialog, ok)
     });
     if opened.is_none() {

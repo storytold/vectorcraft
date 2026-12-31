@@ -2232,8 +2232,56 @@ fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
     }
 }
 
+/// #951: a `.ai` of two artboards whose layers can't be read opens from its PDF part on the artboards of
+/// its editing data, as type and as outlines. A bar of the first page that covers more of the second page in
+/// the PDF part's row than of its own stays with the first artboard.
+#[test]
+fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
+    let board = |name: &str, [x0, y0, x1, y1]: [i32; 4]| {
+        format!(
+            "%_/Dictionary :\n%_{x0} {y0} /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_{x1} {y1} /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_({name}) /UnicodeString (Name) ,\n%_; ,\n"
+        )
+    };
+    let boards = format!(
+        "%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /NotRecorded ,\n%_;\n",
+        board("One", [0, 100, 100, 0]),
+        board("Two", [0, -50, 300, -150])
+    );
+    let data = ai::editing_data(100.0, 100.0, &(boards + &ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n")));
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let page = |width: f64, content: &str| PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2)),
+        ..PdfPage::new(width, 100.0, content)
+    };
+    let pages = [page(100.0, "0 g 60 10 140 20 re f BT /F1 12 Tf 10 50 Td (Hi) Tj ET"), page(300.0, "1 0 0 rg 150 10 20 20 re f")];
+    let file = pdf_with(&pages, &[&stream], None);
+    let near = |a: craft_geom::Rect, b: craft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "boards.ai", &file, params.clone()).unwrap();
+        assert!(r["warnings"].to_string().contains("they come from its PDF part"), "{params}: {r}");
+        let d = &s.doc().unwrap().doc;
+        let [one, two] = d.artboards.as_slice() else { panic!("{params}: two artboards") };
+        assert_eq!((one.name.as_str(), two.name.as_str()), ("One", "Two"), "{params}: {r}");
+        assert!(near(one.rect, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), "{params}: {:?}", one.rect);
+        assert!(near(two.rect, craft_geom::Rect::new(0.0, 150.0, 300.0, 250.0)), "{params}: {:?}", two.rect);
+        assert_eq!(d.opened_artboard, Some(two.id), "{params}: {r}");
+        let (mut found, mut boxes) = (0, vec![]);
+        d.walk(|n| {
+            found += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            boxes.extend(n.visual_bounds().filter(|_| matches!(n.kind, NodeKind::Path { .. })));
+        });
+        assert_eq!(found, texts, "{params}: {r}");
+        assert_eq!(boxes.iter().any(|r| r.x1 < 40.0), texts == 0, "{params}: the outlines of the type in {boxes:?}");
+        for art in [craft_geom::Rect::new(60.0, 70.0, 200.0, 90.0), craft_geom::Rect::new(150.0, 220.0, 170.0, 240.0)] {
+            assert!(boxes.iter().any(|r| near(*r, art)), "{params}: {art:?} in {boxes:?}");
+        }
+    }
+}
+
 /// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
-/// copies, and a data set changes the text of each, as it changes what the effect draws.
+/// copies,and a data set changes the text of each, as it changes what the effect draws.
 #[test]
 fn a_data_set_changes_every_copy_of_type_in_an_ai_save() {
     let mut s = Session::new();

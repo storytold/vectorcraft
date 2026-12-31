@@ -633,10 +633,16 @@ pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObjec
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns,
-/// gradients the data holds or nothing ([`held_color`])?
+/// gradients the data holds or nothing ([`held_color`]), with a fill opacity and a stroke opacity of
+/// 1 where they paint?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
-        r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
+        r.inline.is_none()
+            && !r.text.contains(['\r', '\u{3}'])
+            && held_color(&r.style.fill).is_some()
+            && held_color(&r.style.stroke).is_some()
+            && (r.style.fill.is_none() || r.style.fill_opacity >= 1.0)
+            && (!r.style.has_stroke() || r.style.stroke_opacity >= 1.0)
     })
 }
 
@@ -1541,9 +1547,12 @@ fn even_scale(xf: Affine) -> Option<f64> {
 }
 
 /// Character attributes `s` as type draws them: without a drawn stroke, its cap, join, miter limit,
-/// dashes, alignment and overprint are at their defaults. Only a stroke without paint has its weight
-/// reset.
-fn drawn(s: CharStyle) -> CharStyle {
+/// dashes, alignment, opacity and overprint are at their defaults. Only a stroke without paint has its
+/// weight reset. Without a fill, the fill's opacity is at its default.
+fn drawn(mut s: CharStyle) -> CharStyle {
+    if s.fill.is_none() {
+        s.fill_opacity = 1.0;
+    }
     if s.has_stroke() {
         return s;
     }
@@ -1555,6 +1564,7 @@ fn drawn(s: CharStyle) -> CharStyle {
         stroke_miter_limit: unstroked.stroke_miter_limit,
         stroke_dash: unstroked.stroke_dash,
         stroke_align: unstroked.stroke_align,
+        stroke_opacity: unstroked.stroke_opacity,
         overprint_stroke: unstroked.overprint_stroke,
         ..s
     }

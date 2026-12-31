@@ -1,5 +1,8 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
-use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
+use super::brackets::{as_drawn, turned_brackets};
+use super::cid::{
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
+};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
     HIDDEN_ART_MOVED, LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY,
@@ -71,8 +74,9 @@ const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
 /// copies made to mask objects that overlap one by one ([`Builder::flush_split`]) have as many of their own.
 const MAX_MASK_COPY_POINTS: usize = 1 << 20;
 
-/// How many points take the memory of about one object, for the points that mask art used by several
-/// objects does not share with its copies ([`MaskCopy::unshared`]).
+/// How many points take the memory of about one object, for the points of the paths drawn and of the clips
+/// round art ([`objects_of_points`]), and those that mask art used by several objects does not share
+/// with its copies ([`MaskCopy::unshared`]).
 const POINTS_PER_OBJECT: usize = 16;
 
 /// The most corners of opaque polygons read in one import to tell whether they hide art
@@ -172,6 +176,7 @@ impl<'p> Builder<'p> {
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
             matched: HashMap::new(),
+            undecided: HashMap::new(),
             identified: HashMap::new(),
             versions: HashMap::new(),
             mask: None,
@@ -188,6 +193,7 @@ impl<'p> Builder<'p> {
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
+            objects_apart: 0,
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
             mask_points_left: MAX_MASK_COPY_POINTS,
             split_objects_left: max_objects() / 4,
@@ -1048,6 +1054,76 @@ impl<'p> Builder<'p> {
         shows
     }
 
+    /// Charges the points of a path, leaving one object for the path itself. If a nonzero charge
+    /// would leave no room for the path, warns and returns `false` without spending anything.
+    pub(super) fn charge(&mut self, objects: usize) -> bool {
+        self.charge_beside(objects, 0)
+    }
+
+    /// [`Self::charge`] that leaves room for `others` too, the objects that wait to be pushed.
+    fn charge_beside(&mut self, objects: usize, others: usize) -> bool {
+        if objects > 0 && self.objects_left < objects.saturating_add(others).saturating_add(1) {
+            self.warn(TOO_MANY_OBJECTS);
+            return false;
+        }
+        self.objects_left -= objects;
+        true
+    }
+
+    /// Frees `objects` that were counted for art the import doesn't keep, unless the memory ran out: then
+    /// nothing more comes in.
+    pub(super) fn give_back(&mut self, objects: usize) {
+        if !self.room.as_ref().is_some_and(Room::is_full) {
+            self.objects_left = self.objects_left.saturating_add(objects);
+        }
+    }
+
+    /// [`Self::push_node`] for the path `n` that the file draws, whose points count too.
+    pub(super) fn push_path(&mut self, n: Node) {
+        if self.charge(objects_of_path(&n)) {
+            self.push_node(n);
+        }
+    }
+
+    /// The frame of a clip to `path`, whose points count toward the import's objects unless it ends with
+    /// no art in it ([`Self::pop_clip`]). Without room for them the frame has no clip, and its art is left
+    /// out ([`Self::leave_out_unclipped`]).
+    pub(super) fn clip_frame(&mut self, path: &BezPath, rule: FillRule) -> Frame {
+        let clip = self.clip_node(path, rule);
+        let Some(left) = self.objects_left.checked_sub(objects_of_path(&clip)) else {
+            return Frame { no_room: Some(self.free_or_apart()), ..Frame::new(FrameKind::Skip) };
+        };
+        self.objects_left = left;
+        Frame::new(FrameKind::Clip(Box::new(clip), self.current_group()))
+    }
+
+    /// How many of the import's objects are left or went to art that is kept apart ([`Self::objects_apart`]).
+    /// Only the art of the open frames makes it less.
+    fn free_or_apart(&self) -> usize {
+        self.objects_left.saturating_add(self.objects_apart)
+    }
+
+    /// Leaves out the art of the frame `f`, which ends, with a warning, when there was no room for the clip
+    /// round it. All that the art took is free again, unless the memory ran out. Soft masks, the cells of
+    /// patterns and letters that wait stay counted.
+    fn leave_out_unclipped(&mut self, f: &mut Frame) {
+        let Some(before) = f.no_room else { return };
+        self.give_back(before.saturating_sub(self.free_or_apart()));
+        if f.children.is_empty() {
+            return;
+        }
+        for n in f.children.drain(..) {
+            // What is told of its lines goes too, as nothing counts it now.
+            n.walk(&mut |n| {
+                self.lines.remove(&n.id);
+                self.outlined_lines.remove(&n.id);
+                self.pages.round_strokes.remove(&n.id);
+            });
+        }
+        f.child_groups.clear();
+        self.warn(TOO_MANY_OBJECTS);
+    }
+
     /// A clip path node.
     pub(super) fn clip_node(&mut self, path: &BezPath, rule: FillRule) -> Node {
         let mut clip = Node::new(self.id(), NodeKind::Path { path: PathData::from_bezpath(path), rule, live: None, clipping: true, guide: false });
@@ -1511,7 +1587,8 @@ impl<'p> Builder<'p> {
         if self.stack.len() <= 1 {
             return;
         }
-        let Some(f) = self.stack.pop() else { return };
+        let Some(mut f) = self.stack.pop() else { return };
+        self.leave_out_unclipped(&mut f);
         let group = f.group;
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
@@ -1739,6 +1816,7 @@ impl<'p> Builder<'p> {
     /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
     fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>, opened: Option<usize>) {
         if art.is_empty() {
+            self.give_back(objects_of_path(&clip));
             return;
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
@@ -1772,6 +1850,8 @@ impl<'p> Builder<'p> {
             if let Some(group) = shown.iter().map(|(_, g)| *g).min_by_key(|g| self.shows(*g)) {
                 let node = self.clipped_art(clip, shown);
                 self.emit_in(node, group);
+            } else {
+                self.give_back(objects_of_path(&clip));
             }
             return;
         }
@@ -3593,7 +3673,8 @@ impl<'p> Builder<'p> {
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
     /// before it on the open line was stroked so too, is held with the line instead of ending it
     /// (an editor writes type on a path glyph by glyph, each followed by the stroke added to the
-    /// type). `false`: it isn't one. `walked`: the path in the page's walk.
+    /// type). `false`: it isn't one. `true` also covers a stroke left out because there is no room
+    /// for its points. `walked`: the path in the page's walk.
     pub(super) fn hold_glyph_stroke(
         &mut self,
         path: &BezPath,
@@ -3619,6 +3700,11 @@ impl<'p> Builder<'p> {
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         let overprint = self.path_overprint();
+        // The type and the strokes held before this one are pushed first, the line as one object.
+        let waiting = self.open_type_objects().saturating_sub(self.text_glyphs.len().saturating_sub(1));
+        if !self.charge_beside(objects_of_points(path.elements().len()), waiting) {
+            return true;
+        }
         // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
         let n = self.line_node(&bp, transform, props, (p.clone(), opacity, overprint)).unwrap_or_else(|| {
             let mean = mean_scale(transform);
@@ -3711,6 +3797,7 @@ impl<'p> Builder<'p> {
         // The art of a type 3 glyph goes in the open group, after the changes that wait. That of a mask or a
         // cell does not.
         let glyph = matches!(scope, Some(crate::import_scan::ImageScope::Type3(_)));
+        let (objects_left, apart) = (self.objects_left, self.objects_apart);
         let open_groups = if glyph { self.next_groups().inside() } else { Default::default() };
         let read_as_shape = self.next_alpha_is_shape();
         let outer_type3 = self.type3_run.take();
@@ -3748,6 +3835,8 @@ impl<'p> Builder<'p> {
         // A stroke in a pattern still finds the fill drawn before its cell was read.
         if !glyph {
             self.last_fill = saved.last_fill;
+            // What was read in it is among its objects.
+            self.objects_apart = apart.saturating_add(objects_left.saturating_sub(self.objects_left));
         }
         Some(art)
     }
@@ -4332,8 +4421,17 @@ impl<'p> Builder<'p> {
     /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
     /// its ends, over `under`, the same shape in the shading's background, and both clipped to
     /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
-    /// with `under` (left out of both) applies to them together.
-    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+    /// with `under` (left out of both) applies to them together. The `points` counted for the art
+    /// ([`Self::charge`]) are free again when it paints nothing, or when the cell of its pattern left no
+    /// room for it.
+    pub(super) fn push_shaded(
+        &mut self,
+        art: Option<Node>,
+        band: Option<&BezPath>,
+        boxed: Option<&BezPath>,
+        under: Option<(Node, f32)>,
+        points: usize,
+    ) {
         let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
             Some(path) => {
                 let clip = b.clip_node(path, rule);
@@ -4349,14 +4447,16 @@ impl<'p> Builder<'p> {
                 both
             }
             (None, Some(art)) => art,
-            (None, None) => return,
+            (None, None) => return self.give_back(points),
         };
         let node = wrap(self, boxed, FillRule::NonZero, node);
+        let no_room = self.objects_left == 0;
         self.push_node(node);
+        if no_room {
+            self.give_back(points);
+        }
     }
 
-    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
-    /// name, else the available family its name reads as; whether it is available.
     /// The character of glyph `glyph` of font `key` that no mapping names, found by its outline in
     /// the installed face of the font's name ([`identify_glyph`]); cached per glyph.
     fn identified_char(&mut self, key: u128, glyph: u32, o: &craft::pdf::interpret::font::OutlineGlyph) -> Option<char> {
@@ -4368,6 +4468,51 @@ impl<'p> Builder<'p> {
         c
     }
 
+    /// The installed face that draws the PDF glyph for `c` in font `key`, whose name is that of `face`
+    /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. After
+    /// [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
+    fn match_face(
+        &mut self,
+        key: u128,
+        face: &Arc<vectorcraft_text::FontFace>,
+        c: char,
+        outline: &BezPath,
+    ) -> Option<Arc<vectorcraft_text::FontFace>> {
+        let matched = match matching_face(face, c, outline) {
+            FaceMatch::Face(face) => Some(face),
+            FaceMatch::Blank => {
+                self.undecided.entry(key).or_default();
+                return Some(face.clone());
+            }
+            FaceMatch::Unlike => None,
+            FaceMatch::Unsure(off, near) => {
+                let (compared, nearest) = self.undecided.entry(key).or_default();
+                *compared += 1;
+                *nearest = nearer_face(nearest.take(), (off, near));
+                if *compared < MAX_UNSURE_GLYPHS {
+                    return Some(face.clone());
+                }
+                nearest.as_ref().map(|(_, face)| face.clone())
+            }
+        };
+        self.matched.insert(key, matched.clone());
+        matched
+    }
+
+    /// `look` has the face that a glyph of its font just told: the glyphs before it in the open and parked
+    /// lines and in the open span, which took the face of the font's name, take it too.
+    fn settle_face(&mut self, look: &Look) {
+        if !self.matched.contains_key(&look.font) || self.undecided.remove(&look.font).is_none() {
+            return;
+        }
+        for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
+            line.take_face(look);
+        }
+        self.actual.take_face(look);
+    }
+
+    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
+    /// name, else the available family its name reads as; whether it is available.
     fn font_name(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph) -> FontInfo {
         if let Some(n) = self.font_names.get(&key) {
             return n.clone();
@@ -4626,6 +4771,8 @@ impl<'p> Builder<'p> {
         // vowel sign, an anusvara), which stays on its line (#5235).
         let horizontal = self.fonts.get(&key).is_some_and(|f| f.vertical.is_none());
         let upright = !horizontal && width.is_some_and(|w| w.abs() <= 1.0);
+        // Inside a span with replacement text, the glyph keeps the character of the file's map, to compare the two.
+        let text = as_drawn(text, || (!authored && !upright).then(|| o.outline()));
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
@@ -4638,12 +4785,13 @@ impl<'p> Builder<'p> {
                 // A glyph that can't be compared (several characters, a vertical form) or that
                 // shows nothing (invisible text) decides nothing: it takes the face of its name
                 // until one that can be compared does.
-                None if paint.is_none() || comparable(&text, upright).is_none() => Some(face.clone()),
-                None => {
-                    let m = matching_face(face, &text, o, upright);
-                    self.matched.insert(key, m.clone());
-                    m
-                }
+                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
+                    Some(c) => self.match_face(key, face, c, &o.outline()),
+                    None => {
+                        self.undecided.entry(key).or_default();
+                        Some(face.clone())
+                    }
+                },
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.
             let Some(f) = decided.or_else(|| paint.is_none().then(|| face.clone())) else {
@@ -4687,6 +4835,7 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        self.settle_face(&look);
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
             self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
@@ -4900,13 +5049,13 @@ pub(super) fn glyph_run(
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
 /// in logical order (lam then alef for لا), while a horizontal line of type is gathered glyph by
 /// glyph in visual order and only then put back in logical order. Right-to-left characters are
-/// turned round here so that putting the line back restores them.
-fn visual_glyph_text(text: String) -> String {
+/// turned round here, and their brackets mirrored, so that putting the line back restores them.
+pub(super) fn visual_glyph_text(text: String) -> String {
     if text.chars().nth(1).is_none() {
         return text;
     }
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
-    let chars: Vec<char> = text.chars().collect();
+    let chars = turned_brackets(&text);
     order.iter().filter_map(|&i| chars.get(i)).collect()
 }
 
@@ -4926,6 +5075,17 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
 /// How many gradient stops `p` holds.
 pub(super) fn paint_stops(p: &Paint) -> usize {
     if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 }
+}
+
+/// How many objects the `points` count for in addition to the path itself. These are the path elements
+/// of a drawn path or the anchors of a clip or path node.
+pub(super) fn objects_of_points(points: usize) -> usize {
+    points / POINTS_PER_OBJECT
+}
+
+/// [`objects_of_points`] for the anchors of the path `n`.
+fn objects_of_path(n: &Node) -> usize {
+    objects_of_points(n.path_data().map_or(0, PathData::anchor_count))
 }
 
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
@@ -5379,6 +5539,38 @@ mod tests {
     use super::super::state::rgba_png;
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn unsure_glyphs_keep_the_nearest_face_seen() {
+        let nearest = (0..MAX_UNSURE_GLYPHS).fold(None, |best, glyph| {
+            let deviation = if glyph == 1 { 0.25 } else { 0.5 };
+            nearer_face(best, (deviation, glyph))
+        });
+        assert_eq!(nearest.map(|(_, glyph)| glyph), Some(1));
+    }
+
+    #[test]
+    fn blank_glyphs_do_not_settle_the_face_or_use_its_comparison_budget() {
+        let db = vectorcraft_text::FontDb::global();
+        let face = db.face(vectorcraft_text::FALLBACK_FAMILY, "Regular").unwrap();
+        let space = face.glyph_for(' ');
+        assert_ne!(space, 0);
+        assert!(db.outline(&face, space).elements().is_empty());
+        with_builder(16, usize::MAX, |b| {
+            let blank = BezPath::new();
+            for _ in 0..MAX_UNSURE_GLYPHS {
+                let used = b.match_face(1, &face, ' ', &blank).expect("the named face stays in use");
+                assert_eq!(used.id(), face.id());
+                assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
+                assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
+            }
+            let scale = 1000.0 / face.units_per_em();
+            let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
+            assert!(!ink.elements().is_empty());
+            b.match_face(1, &face, 'H', &ink).expect("the letter matches");
+            assert_eq!(b.matched.get(&1).and_then(Option::as_ref).map(|f| f.id()), Some(face.id()));
+        });
+    }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
     /// path elements of glyph outlines kept.
@@ -6299,6 +6491,95 @@ mod tests {
                 b.push_node(area.with_mask(Some(Box::new(OpacityMask::new(mask, true)))));
                 assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
                 assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
+            });
+        }
+    }
+
+    /// A path pushed with its points takes an object for each [`POINTS_PER_OBJECT`] of them and one for
+    /// itself. Without room for them it is left out, with a warning.
+    #[test]
+    fn a_path_pushed_with_its_points_counts_them() {
+        for (objects, added, left) in [(4, 1, 1), (3, 1, 0), (2, 0, 2), (1, 0, 1)] {
+            with_builder(objects, usize::MAX, |b| {
+                let mut path = BezPath::new();
+                path.move_to((0.0, 0.0));
+                (1..2 * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+                let n = Node::path(b.id(), PathData::from_bezpath(&path), Appearance::default());
+                b.push_path(n);
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
+                assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
+            });
+        }
+    }
+
+    /// An open zigzag whose points count as `objects` besides the path itself.
+    fn zigzag(objects: usize) -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        (1..=objects * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+        path
+    }
+
+    /// A line that paints nothing gives back the objects of its points, unless it is kept for the glyph it
+    /// goes along: then they count, also when they are charged only now.
+    #[test]
+    fn an_unpainted_line_counts_its_points_only_on_a_glyph() {
+        for (on_glyph, points, added, left) in [(true, (6, 0), 1, 8), (true, (0, 6), 1, 2), (false, (6, 0), 0, 15)] {
+            with_builder(10, usize::MAX, |b| {
+                let line = zigzag(6);
+                let glyph = Node::path(b.id(), PathData::from_bezpath(&line), Appearance::default());
+                if on_glyph {
+                    let (ink, ink_areas) = (vec![line.bounding_box()], vec![crate::import_text::OutlineArea::of(&line)]);
+                    b.lines.insert(glyph.id, LineFacts { ink, ink_areas, ..LineFacts::default() });
+                }
+                b.push_node(glyph);
+                b.push_unpainted_line(line, vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0), BlendMode::Normal, points);
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (1 + added, left), "{on_glyph} {points:?}");
+            });
+        }
+    }
+
+    /// Without room for its copies, a clip round nothing but art of hidden layers goes, and gives back the
+    /// objects of its points.
+    #[test]
+    fn a_clip_dropped_from_hidden_art_gives_back_its_points() {
+        with_builder(1, usize::MAX, |b| {
+            b.scan.hidden.extend([1, 2]);
+            let clip = b.clip_node(&zigzag(6), FillRule::NonZero);
+            let art = [1, 2].map(|group| (Arc::new(Node::path(b.id(), PathData::from_bezpath(&zigzag(1)), Appearance::default())), Some(group)));
+            b.pop_clip(clip, Vec::from(art), None, None);
+            assert_eq!((b.stack[0].children.len(), b.objects_left), (2, 7));
+        });
+    }
+
+    /// Art left out with its clip gives its objects back, but not once the memory for them ran out. What is
+    /// told of the lines in it goes with it.
+    #[test]
+    fn art_left_out_with_its_clip_leaves_nothing_behind() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let mut clip = BezPath::new();
+        clip.move_to((0.0, 0.0));
+        (1..=6 * POINTS_PER_OBJECT).for_each(|i| clip.line_to((i as f64, (i % 2) as f64)));
+        for (full, left) in [(false, 5), (true, 0)] {
+            with_builder(5, usize::MAX, |b| {
+                let frame = b.clip_frame(&clip, FillRule::NonZero);
+                b.stack.push(frame);
+                let n = Node::path(b.id(), PathData::from_bezpath(&clip), Appearance::default());
+                b.lines.insert(n.id, LineFacts::default());
+                b.outlined_lines.insert(n.id, (clip.clone(), vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0)));
+                b.pages.round_strokes.insert(n.id, Rect::ZERO);
+                let group = Node::group(b.id(), vec![Arc::new(n)]);
+                b.push_node(group);
+                assert_eq!(b.objects_left, 4);
+                if full {
+                    b.most_objects = usize::MAX;
+                    b.room = Some(Room::new(1, OBJECT_MEMORY));
+                    assert!(with_free(Some(SPARE_MEMORY), None, || b.out_of_memory()));
+                }
+                b.pop_frame();
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (0, left), "{full}");
+                assert_eq!((b.lines.len(), b.outlined_lines.len(), b.pages.round_strokes.len()), (0, 0, 0), "{full}");
             });
         }
     }

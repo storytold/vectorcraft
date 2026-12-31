@@ -5,10 +5,10 @@
 //! `<text>` element with a placeholder `<g>` that carries the element's id, transform, conditional
 //! attributes, opacity, blending, clip, mask and filter. The group holds a rectangle over the text's
 //! bounds (id `{prefix}{i}`, filled with colour `i` so it is still found inside `<use>` instances,
-//! where usvg drops ids), followed by one rectangle per `url(#…)` paint, painted with it. usvg then
-//! keeps the text's z-order, parent groups, clips, masks and `<use>` instances, and resolves its
-//! gradients and patterns in the text's user space; the importer swaps each placeholder for the
-//! [`PendingText`] it stands for.
+//! where usvg drops ids), followed by one rectangle per `url(#…)` paint with id `{prefix}paint-{i}-{k}`.
+//! usvg keeps the text's z-order, parent groups, clips, masks and `<use>` instances and resolves its
+//! gradients and patterns in the text's user space. The importer swaps each placeholder for its
+//! [`PendingText`].
 //!
 //! usvg accepts only shapes, `<text>` and `<use>` as the children of a `<clipPath>`, so a `<text>`
 //! there (and a `<use>` there that shows one) becomes a placeholder path instead, which the importer
@@ -332,8 +332,8 @@ fn is_font_style(v: &str) -> bool {
 }
 
 /// Whether CSS reads `v` as a value of `property`. Only `font-size`, `font-weight`, `font-style`,
-/// `font-feature-settings`, `font-variation-settings` and `font-optical-sizing` are checked: any value of
-/// another property is taken to be one.
+/// `font-feature-settings`, `font-variation-settings`, `font-optical-sizing`, `fill-opacity` and
+/// `stroke-opacity` are checked: any value of another property is taken to be one.
 pub(super) fn is_value(property: &str, v: &str) -> bool {
     let is_own = match property {
         "font-size" => is_font_size(v.trim()),
@@ -342,6 +342,7 @@ pub(super) fn is_value(property: &str, v: &str) -> bool {
         "font-feature-settings" => feature_settings(v).is_some(),
         "font-variation-settings" => variation_settings(v).is_some(),
         "font-optical-sizing" => optical_sizing(v).is_some(),
+        "fill-opacity" | "stroke-opacity" => paint_opacity(v).is_some(),
         _ => return true,
     };
     is_own || (v.len() <= MAX_SETTINGS_LEN && inherits(v))
@@ -444,8 +445,23 @@ fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String
     }
 }
 
-fn solid(c: svgtypes::Color) -> Paint {
-    Paint::solid(Color::rgb8(c.red, c.green, c.blue))
+/// The paint of color `c` in a fill or stroke of `opacity`, and that opacity with the color's own alpha.
+fn solid(c: svgtypes::Color, opacity: f32) -> (Paint, Option<String>, f32) {
+    (Paint::solid(Color::rgb8(c.red, c.green, c.blue)), None, opacity * (f32::from(c.alpha) / 255.0))
+}
+
+/// An SVG paint opacity is a unitless number or percentage. Invalid values leave inheritance intact.
+fn paint_opacity(value: &str) -> Option<f32> {
+    if value.trim().eq_ignore_ascii_case("initial") {
+        return Some(1.0);
+    }
+    let length = svgtypes::Length::from_str(value.trim()).ok()?;
+    let amount = match length.unit {
+        svgtypes::LengthUnit::None => length.number,
+        svgtypes::LengthUnit::Percent => length.number / 100.0,
+        _ => return None,
+    };
+    amount.is_finite().then(|| amount.clamp(0.0, 1.0) as f32)
 }
 
 fn parse_transform(s: Option<&str>) -> Affine {
@@ -1285,10 +1301,12 @@ fn placeholder(
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
-    const REST: &str = "stroke:none;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
+    // The character style carries fill opacity. The paths only identify text or resolve paint servers.
+    const REST: &str = "stroke:none;fill-opacity:1;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
     let _ = write!(out, "<{q}path id=\"{prefix}{index}\" style=\"fill:#{:06x};{REST}\" d=\"{d}\"/>", index & 0xff_ffff);
-    for p in paints {
-        let _ = write!(out, "<{q}path style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
+    // Match the main path's ID presence for author rules. The paint prefix cannot parse as a slot.
+    for (k, p) in paints.iter().enumerate() {
+        let _ = write!(out, "<{q}path id=\"{prefix}paint-{index}-{k}\" style=\"fill:{};{REST}\" d=\"{d}\"/>", xml_escape(p));
     }
     let _ = write!(out, "</{q}g>");
 }
@@ -1631,18 +1649,20 @@ impl Ctx {
         w
     }
 
-    /// A fill or stroke: a ready paint, or a `url(#…)` paint for usvg to resolve.
-    fn paint(&self, n: XNode, prop: &str) -> (Paint, Option<String>) {
+    /// A fill or stroke and its opacity, 1 for no paint. usvg resolves any `url(#…)` paint separately.
+    fn paint(&self, n: XNode, prop: &str, opacity_prop: &str) -> (Paint, Option<String>, f32) {
+        let opacity = self.lineage(n).find_map(|a| self.css.own_as(a, opacity_prop, paint_opacity)).unwrap_or(1.0);
         let initial = if prop == "fill" { Paint::solid(Color::BLACK) } else { Paint::None };
-        let Some(v) = self.prop(n, prop) else { return (initial, None) };
+        let Some(v) = self.prop(n, prop) else { return (initial, None, opacity) };
         match svgtypes::Paint::from_str(&v) {
-            Ok(svgtypes::Paint::None) => (Paint::None, None),
-            Ok(svgtypes::Paint::Color(c)) => (solid(c), None),
-            Ok(svgtypes::Paint::CurrentColor) => {
-                (self.prop(n, "color").and_then(|c| svgtypes::Color::from_str(&c).ok()).map_or(Paint::solid(Color::BLACK), solid), None)
-            }
-            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v)),
-            _ => (initial, None),
+            Ok(svgtypes::Paint::None) => (Paint::None, None, 1.0),
+            Ok(svgtypes::Paint::Color(c)) => solid(c, opacity),
+            Ok(svgtypes::Paint::CurrentColor) => self
+                .prop(n, "color")
+                .and_then(|c| svgtypes::Color::from_str(&c).ok())
+                .map_or((Paint::solid(Color::BLACK), None, opacity), |c| solid(c, opacity)),
+            Ok(svgtypes::Paint::FuncIRI(..)) => (Paint::None, Some(v), opacity),
+            _ => (initial, None, opacity),
         }
     }
 
@@ -1678,11 +1698,13 @@ impl Ctx {
             (st.font_family, st.font_style) = (family, style);
         }
         self.set_optical_size(n, &mut st);
-        let (fill, mut fill_url) = self.paint(n, "fill");
+        let (fill, mut fill_url, fill_opacity) = self.paint(n, "fill", "fill-opacity");
         st.fill = fill;
-        let (stroke, mut stroke_url) = self.paint(n, "stroke");
+        st.fill_opacity = fill_opacity;
+        let (stroke, mut stroke_url, stroke_opacity) = self.paint(n, "stroke", "stroke-opacity");
         if !stroke.is_none() || stroke_url.is_some() {
             st.stroke = stroke;
+            st.stroke_opacity = stroke_opacity;
             st.stroke_width = self.prop(n, "stroke-width").and_then(|w| self.length(&w, size, size)).unwrap_or(1.0);
             st.stroke_cap = match self.prop(n, "stroke-linecap").as_deref() {
                 Some("round") => LineCap::Round,
@@ -1745,6 +1767,7 @@ impl Ctx {
         st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
+            (st.fill_opacity, st.stroke_opacity) = (1.0, 1.0);
         }
         let word_spacing = self.prop(n, "word-spacing").and_then(|v| self.length(&v, size, size)).unwrap_or(0.0);
         let order = self.prop(n, "paint-order").and_then(|v| svgtypes::PaintOrder::from_str(&v).ok()).unwrap_or_default().order;
