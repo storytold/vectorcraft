@@ -263,9 +263,8 @@ fn names_painted_points(command: &str, params: &Value) -> bool {
 /// Whether an effect step gives an SVG filter's origin, or a transform its pivot, in the four numbers that Action Studio
 /// records. Earlier builds read two: they leave another origin out, or refuse the step.
 fn names_a_four_number_origin(params: &Value) -> bool {
-    ["/params/originRel", "/originRel"]
-        .into_iter()
-        .any(|at| params.pointer(at).and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4))
+    let four = |at: &str| params.pointer(at).and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4);
+    four("/params/originRel") || four("/originRel")
 }
 
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
