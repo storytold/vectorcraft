@@ -4199,7 +4199,13 @@ impl Writer<'_> {
                 (Some(name), Some(typed)) if !aligned || self.dashes_read(n, orig, &typed.text) => {
                     // Taken first: the type's opacity mask, written with it, may hold paths that take more.
                     self.dash_checks_left -= usize::from(aligned);
+                    let charges = self.charges();
                     let styling = self.styled_object(n, orig, name, Some(typed), self.copies_left, None);
+                    if styling == Styling::Cut && self.has_own_stroke(orig.id) {
+                        // [`Self::text`] writes the stroke on the characters, which may fit: the definition or
+                        // envelope that holds the type isn't short of art.
+                        self.forget_left_out(charges);
+                    }
                     self.dash_checks_left += usize::from(aligned && styling != Styling::Written);
                     Some(styling)
                 }
@@ -4796,7 +4802,7 @@ impl Writer<'_> {
             styled.push((n.id, Arc::new(texts::with_own_stroke(orig)?)));
             Some(own)
         })?;
-        self.styled.extend(styled);
+        self.styled.extend(styled.into_iter().filter(|(id, _)| ids.contains(id)));
         self.own_strokes = ids;
         art.into_iter().next()
     }

@@ -187,7 +187,7 @@ fn keep_box(content: &[Arc<Node>], made: &mut [Arc<Node>], ids: &mut HashSet<Nod
     }
     let original = suffix.pop().flatten();
     let mut prefix = None;
-    for (before, after) in content.iter().zip(made) {
+    for (before, after) in content.iter().zip(made.iter_mut()) {
         let rest = union(prefix, suffix.pop().flatten());
         let changed = !Arc::ptr_eq(before, after);
         let after_box = bounds(after);
@@ -201,6 +201,12 @@ fn keep_box(content: &[Arc<Node>], made: &mut [Arc<Node>], ids: &mut HashSet<Nod
         } else {
             prefix = union(prefix, after_box);
         }
+    }
+    // A member with only one box can still contribute to the whole stroked box.
+    let stroked = |nodes: &[Arc<Node>]| envelope_content_boxes(nodes, Affine::IDENTITY).map(|(stroked, _)| stroked);
+    if !stroked(content).zip(stroked(made)).is_some_and(|(a, b)| same_stroked_box(a, b)) {
+        made.clone_from_slice(content);
+        ids.clear();
     }
 }
 

@@ -20329,7 +20329,7 @@ fn type_in_an_instance_written_as_its_art_without_room_for_its_style_stays_type(
     let style = objects(&made(StrokeAlign::Inside, false)) - objects(&made(StrokeAlign::Center, false));
     let doc = made(StrokeAlign::Inside, true);
     let out = export_within(&doc, &opts(), objects(&doc) - style).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
     let back = crate::ai_alone(&out.program).unwrap().0;
     assert_own_stroke(&symbol_type(&back)[0], StrokeAlign::Inside, 1.5, "the definition");
     let mut stroked = vec![];
@@ -20365,7 +20365,7 @@ fn repeated_ids_in_a_symbol_do_not_share_type_strokes() {
         assert_character_stroke(first, SKY, 1.5);
         if masked {
             let mask = mask_art_in(second).expect("the second member's opacity mask");
-            assert!(matches!(mask.kind, NodeKind::Path(_)), "{mask:#?}");
+            assert!(matches!(mask.kind, NodeKind::Path { .. }), "{mask:#?}");
             assert_eq!(mask.appearance.fill_paint().color().unwrap().to_rgb(), Color::BLACK.to_rgb());
             assert_eq!(stroke_sides(&mask), []);
         } else {
@@ -23445,6 +23445,11 @@ fn saved_as(doc: &Document, version: AiVersion) -> (String, Document, Vec<String
 /// How many objects of `program` are written with an art style of an object's own.
 fn own_styles(program: &str) -> usize {
     program.lines().filter(|l| l.starts_with("1 (Anon ") && l.ends_with(") XW")).count()
+}
+
+/// [`own_styles`] with those of objects in an envelope's dictionary.
+fn own_styles_within(program: &str) -> usize {
+    own_styles(&program.replace("\n%_", "\n"))
 }
 
 /// A symbol instance and a clipping group with a drop shadow, a feather or a geometry effect are
@@ -41527,36 +41532,71 @@ fn a_stroke_beside_characters_in_an_envelope_stays_on_its_side() {
     }
 }
 
-/// At every limit between a character stroke and its art style, the envelope stays live.
+#[test]
+fn repeated_ids_in_an_envelope_do_not_share_type_strokes() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = Document::new(200.0, 100.0);
+    let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("envelope") };
+    content.remove(0);
+    let [path, typed] = content.as_mut_slice() else { panic!("two envelope members") };
+    Arc::make_mut(path).id = typed.id;
+    let NodeKind::Text(t) = &mut Arc::make_mut(typed).kind else { panic!("type") };
+    let run = &mut t.runs[0].style;
+    (run.stroke, run.stroke_width, run.stroke_align) = (solid(SKY), 0.1, StrokeAlign::Inside);
+
+    let doc = alone(envelope);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    assert_eq!(own_styles_within(&shown(&out.program)), 0);
+    let (top, notes) = read_beside_page(&doc, &out.program);
+    let [back] = top.as_slice() else { panic!("{top:#?} {notes:?}") };
+    let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    let [_, typed] = content.as_slice() else { panic!("two envelope members: {content:#?}") };
+    assert_character_stroke(typed, SKY, 0.1);
+}
+
+/// As the room for objects shrinks, an envelope of type with a stroke inside its characters is written live
+/// with the stroke in an art style, then live with the stroke on the characters and the warning, then as its art.
 #[test]
 fn an_envelope_retries_with_character_strokes_at_the_object_limit() {
     use vectorcraft_doc::StrokeAlign;
-    let objects = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
     for editing in [false, true] {
-        let make = |align| {
-            let mut doc = Document::new(200.0, 100.0);
-            let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
-            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("envelope") };
-            let NodeKind::Text(t) = &mut Arc::make_mut(content.last_mut().unwrap()).kind else { panic!("type") };
-            let run = &mut t.runs[0].style;
-            (run.stroke, run.stroke_width, run.stroke_align) = (solid(SKY), 0.1, align);
-            alone(envelope)
-        };
-        let (center, inside) = (make(StrokeAlign::Center), make(StrokeAlign::Inside));
-        let (least, most) = (objects(&center), objects(&inside));
-        assert!(least < most, "editing {editing}: {least} and {most} objects");
-        for max in least..=most {
-            let what = format!("editing {editing}, limit {max}");
-            for doc in [&center, &inside] {
-                let out = export_within(doc, &opts(), max).unwrap();
-                assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{what}: {:?}", out.warnings);
-                let (top, notes) = read_beside_page(doc, &out.program);
-                let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
-                let NodeKind::Envelope { content, editing: mode, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
-                assert_eq!(*mode, editing, "{what}");
-                assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("envelope") };
+        let NodeKind::Text(t) = &mut Arc::make_mut(content.last_mut().unwrap()).kind else { panic!("type") };
+        let run = &mut t.runs[0].style;
+        (run.stroke, run.stroke_width, run.stroke_align) = (solid(SKY), 0.1, StrokeAlign::Inside);
+        let doc = alone(envelope);
+        let most = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        let mut written = vec![];
+        for max in (1..=most).rev() {
+            let what = format!("editing {editing}, limit {max} of {most}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program);
+            if !program.contains("(AIDeformArtKey)") {
+                assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
+                written.push("art");
+                break;
+            }
+            let (top, notes) = read_beside_page(&doc, &out.program);
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let NodeKind::Envelope { content, editing: mode, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+            assert_eq!(*mode, editing, "{what}");
+            let typed = content.iter().find(|c| matches!(c.kind, NodeKind::Text(_))).expect("type in the envelope");
+            let styled = own_styles_within(&program) == 1;
+            assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), !styled, "{what}: {:?}", out.warnings);
+            if styled {
+                assert_own_stroke(typed, StrokeAlign::Inside, 0.1, &what);
+                written.push("own stroke");
+            } else {
+                assert_character_stroke(typed, SKY, 0.1);
+                written.push("character stroke");
             }
         }
+        written.dedup();
+        assert_eq!(written, ["own stroke", "character stroke", "art"], "editing {editing}");
     }
 }
 
@@ -41580,7 +41620,7 @@ fn type_with_a_stroke_beside_its_characters_in_an_envelope_keeps_its_text_variab
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::ENVELOPES), "{tracking}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), !styled, "{tracking}: {:?}", out.warnings);
-        assert_eq!(own_styles(&shown(&out.program)), usize::from(styled), "{tracking}");
+        assert_eq!(own_styles_within(&shown(&out.program)), usize::from(styled), "{tracking}");
         let (back, notes) = opened_beside_page(&doc, &out.program);
         let [envelope] = back.layers[0].children().unwrap().as_slice() else { panic!("{tracking}: one envelope, {notes:?}") };
         let NodeKind::Envelope { content, .. } = &envelope.kind else { panic!("{tracking}: {envelope:#?} {notes:?}") };
@@ -41614,7 +41654,7 @@ fn a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
     assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
-    assert_eq!(own_styles(&shown(&out.program)), 0);
+    assert_eq!(own_styles_within(&shown(&out.program)), 0);
     let (top, notes) = read_beside_page(&doc, &out.program);
     let [back] = top.as_slice() else { panic!("{top:#?} {notes:?}") };
     let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
@@ -41634,7 +41674,8 @@ fn an_envelope_moves_only_strokes_that_keep_its_source_box() {
     let NodeKind::Text(t) = &mut Arc::make_mut(&mut content[0]).kind else { panic!("type") };
     let run = &mut t.runs[0].style;
     (run.stroke, run.stroke_width, run.stroke_align) = (solid(LEAF), 0.1, StrokeAlign::Outside);
-    let inside = vectorcraft_doc::CharStyle { size: 9.0, ..sided_characters(StrokeAlign::Inside) };
+    // As the object's, the stroke's bounds allow for miter joins: a thin one keeps them in the larger type's.
+    let inside = vectorcraft_doc::CharStyle { size: 9.0, stroke_width: 0.3, ..sided_characters(StrokeAlign::Inside) };
     let inner = vectorcraft_doc::TextObject::point(craft_geom::Point::new(112.0, 57.0), "i", inside);
     content.push(Arc::new(text_node(&mut doc, inner)));
     let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
@@ -41643,7 +41684,7 @@ fn an_envelope_moves_only_strokes_that_keep_its_source_box() {
     let doc = alone(envelope);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     let program = shown(&out.program);
-    assert_eq!(own_styles(&program), 1);
+    assert_eq!(own_styles_within(&program), 1);
     for (key, want) in [("AIDeformArtWidthKey", stroked.width()), ("AIDeformArtHeightKey", stroked.height())] {
         let suffix = format!(" /Real ({key}) ,");
         let size: f64 = program
@@ -41661,7 +41702,7 @@ fn an_envelope_moves_only_strokes_that_keep_its_source_box() {
     let [outside, inside] = content.as_slice() else { panic!("two type objects: {content:#?}") };
     assert_eq!(type_in(content), [("Type".to_string(), true), ("i".to_string(), true)]);
     assert_character_stroke(outside, LEAF, 0.1);
-    assert_own_stroke(inside, StrokeAlign::Inside, 1.5, "inside the box");
+    assert_own_stroke(inside, StrokeAlign::Inside, 0.3, "inside the box");
 }
 
 /// Type with a stroke of its own in an envelope's contents keeps its text variable, and a visibility
