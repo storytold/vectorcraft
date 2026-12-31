@@ -247,12 +247,19 @@ pub(crate) struct Reuse {
 /// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
 /// overlap by a set distance along the page's axes, so a def of such art stands only for placements
 /// with the size and the axes it was written for ([`keeps_page_axes`]). `find` finds a symbol of
-/// `doc` by name.
+/// `doc` by name. An envelope or an effect that bends art counts only when some of the art can draw an
+/// image ([`can_draw_image`]).
 pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
-    let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
     let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
+    let (mut bent, mut image) = (false, false);
     while let Some(n) = stack.pop() {
-        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            return true;
+        }
+        bent |= matches!(n.kind, NodeKind::Envelope { .. })
+            || node_appearances(n).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && bends(e)));
+        image |= can_draw_image(n);
+        if bent && image {
             return true;
         }
         let mut show = |name: &'d str| {
@@ -264,9 +271,6 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
         };
         let mut paints = vec![];
         for ap in node_appearances(n) {
-            if ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(bends) {
-                return true;
-            }
             paints.extend(ap.items.iter().map(|i| i.paint()));
         }
         match &n.kind {
@@ -293,6 +297,24 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
     }
     false
+}
+
+/// Is `e` an effect that moves the points of the art, as a warp does?
+fn bends(e: &vectorcraft_doc::Effect) -> bool {
+    e.id.starts_with("warp.") || e.id.starts_with("distort.")
+}
+
+/// Can `n` itself, apart from its members, its opacity mask and the patterns and symbols it shows, draw an
+/// image? Besides an image, type can, whose characters can be bitmaps, and so can brushed strokes, contour
+/// gradients and the effects that do not only bend art.
+fn can_draw_image(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::Text(_))
+        || node_appearances(n).any(|ap| {
+            ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && !bends(e))
+                || ap.items.iter().any(|i| {
+                    matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) || matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some())
+                })
+        })
 }
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
