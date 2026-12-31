@@ -665,7 +665,9 @@ impl Session {
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let (art_before, art_from) = (self.next_art_ids(), journal);
         let stroke_before = self.action_studio_stroke_selection(id);
+        let watch = self.watch_command(id);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
+        self.note_replaced_effects(watch, r.is_ok() && Self::action_records(id, params));
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.
@@ -741,9 +743,11 @@ impl Session {
             let changes = drawing_state.map_or((false, false), |(selection, paint)| {
                 (self.active().is_some_and(|st| st.selection != selection), ran_defaults_only && self.paint != paint)
             });
+            let origin = cmd::actionstudio::take_origin(self, id, &p);
             let buffered = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|it| super::edit::journals_in_preview(it, id, typing));
             if let Some(it) = buffered {
                 buffer_preview_command(it, id, p, &r, ran_defaults_only, basic, changes);
+                it.note_direct_origin(origin);
             } else {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
@@ -751,6 +755,7 @@ impl Session {
                 self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
+                self.step_origins = origin.map(|origin| (0, origin)).into_iter().collect();
                 let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r), &art_before, Vec::new());
                 self.keep_take_back(live);
             }
@@ -952,7 +957,8 @@ impl Session {
 
     /// Record a command with its starting stroke selection and any art it drew. `art_before` holds the
     /// next object ids from before it ran, and is empty when they are not known. `steps_made` is the
-    /// type that the steps of a `command.batch` made, for [`Session::made_with_type`].
+    /// type that the steps of a `command.batch` made, for [`Session::made_with_type`]. Takes the
+    /// origins in [`Session::step_origins`]; without them, the command that just ran gives its own.
     pub(crate) fn record_action_studio_after(
         &mut self,
         id: &str,
@@ -962,21 +968,14 @@ impl Session {
         art_before: &[crate::action_art::NextId],
         steps_made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
-        let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
-        if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
-            if is_xform {
-                self.rotate_pivot_rel = None;
-            }
-            return None;
+        let mut origins = std::mem::take(&mut self.step_origins);
+        if origins.is_empty() {
+            origins.extend(cmd::actionstudio::take_origin(self, id, params).map(|origin| (0, origin)));
         }
         // A PDF password is never recorded: an action does not keep PDF passwords either.
-        if Self::has_pdf_password(params) {
-            if is_xform {
-                self.rotate_pivot_rel = None;
-            }
+        if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) || Self::has_pdf_password(params) {
             return None;
         }
-        let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
         let unselected = self.drawn_by_hand && crate::cmd::actionstudio::is_unselected_stroke(id, params);
         let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
             .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
@@ -984,68 +983,10 @@ impl Session {
         let (rec_id, recorded_params) = if self.updating_changed_links && id == "links.update" {
             // Played back, it looks for what has changed then.
             ("links.updateChanged", serde_json::json!({}))
-        } else if id == "object.transform"
-            && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
-        {
-            ("object.rotate", rotated)
         } else {
-            let mut recorded_params = params.clone();
-            // Record transform origins relative to the object instead of artboard coordinates,
-            // so playing them on another object acts about the equivalent relative point.
-            if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
-                && let Some(obj) = recorded_params.as_object_mut()
-                && obj.remove("origin").is_some()
-                && let Some([rx, ry]) = rotate_rel
-                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
-            {
-                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
-            } else if id == "object.transform"
-                && params.get("ids").is_none_or(Value::is_null)
-                && params.get("anchors").and_then(Value::as_bool) != Some(true)
-                && let Some([rx, ry]) = rotate_rel
-                && let Some(obj) = recorded_params.as_object_mut()
-            {
-                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
-            } else if id == "command.batch"
-                && let Some([rx, ry]) = rotate_rel
-                && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
-            {
-                // Committed preview batches keep the pivot on the single transform step they ran.
-                let mut xform_indices = steps.iter().enumerate().filter_map(|(i, step)| {
-                    let cmd = step.get("command").and_then(Value::as_str)?;
-                    let _ = step.get("params").filter(|v| !v.is_null())?;
-                    matches!(cmd, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform").then_some(i)
-                });
-                if let Some(idx) = xform_indices.next()
-                    && xform_indices.next().is_none()
-                    && let Some(step) = steps.get_mut(idx)
-                {
-                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("").to_string();
-                    let step_p = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({}));
-                    if cmd == "object.transform"
-                        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_p, Some([rx, ry]))
-                        && let Some(obj) = step.as_object_mut()
-                    {
-                        obj.insert("command".to_string(), Value::String("object.rotate".to_string()));
-                        obj.insert("params".to_string(), rotated);
-                    } else if cmd == "object.transform"
-                        && step_p.get("ids").is_none_or(Value::is_null)
-                        && step_p.get("anchors").and_then(Value::as_bool) != Some(true)
-                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
-                    {
-                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
-                    } else if matches!(cmd.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
-                        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
-                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
-                        && obj.remove("origin").is_some()
-                    {
-                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
-                    }
-                }
-            } else if let Some(rel) = crate::cmd::actionstudio::relative_effect_params(self, id, &recorded_params) {
-                recorded_params = rel;
-            }
-            (id, recorded_params)
+            // Origins are recorded relative to the object instead of in artboard coordinates, so playing
+            // them on another object acts about the same place of that object.
+            crate::cmd::actionstudio::recorded_entry(id, params, &origins)
         };
         // Coalesce repeated setter updates inside one open undo scope (e.g. dragging Opacity in
         // Properties): take back the previous intermediate entry (restoring anything it evicted)

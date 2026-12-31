@@ -31,19 +31,23 @@ impl Session {
     /// moves is measured there. The box around the selection and its handles, square to the page
     /// with General › Keep Bounding Box Square to the Page on.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
-        self.drawn_box(ids, self.prefs.bounding_box_stays_square)
+        self.drawn_box(ids, self.bounds_measure(), self.prefs.bounding_box_stays_square)
     }
     /// [`Session::shown_box`] at the angle the objects keep, whatever that preference says: the box
     /// that `basis: "box"` names.
     pub fn kept_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
-        self.drawn_box(ids, false)
+        self.kept_box_with(ids, self.bounds_measure())
+    }
+    /// [`Session::kept_box`] measured by `measure` instead of by the preferences.
+    pub(crate) fn kept_box_with(&self, ids: &[NodeId], measure: effects::preview::Measure) -> Option<OrientedBox> {
+        self.drawn_box(ids, measure, false)
     }
     /// The box of `ids` where the canvas shows them, with `square` square to the page.
-    fn drawn_box(&self, ids: &[NodeId], square: bool) -> Option<OrientedBox> {
+    fn drawn_box(&self, ids: &[NodeId], measure: effects::preview::Measure, square: bool) -> Option<OrientedBox> {
         let doc = &self.doc().ok()?.doc;
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
-        effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
+        effects::preview::box_bounds_with(&shown, &ids, measure, square)
     }
     /// The center of the bounding box of each of `ids`, none inside another, less those without bounds: the box the
     /// canvas shows with the object alone selected ([`Session::shown_box`]), or without `drawn` the box where the
