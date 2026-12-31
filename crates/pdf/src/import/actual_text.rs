@@ -684,6 +684,9 @@ pub(super) enum Change {
     Knockout,
     /// The group that just began is isolated.
     Isolated,
+    /// The constant alpha and the soft mask become part of the shape, or of the opacity
+    /// ([`Builder::alpha_is_shape`]).
+    AlphaIsShape(bool),
 }
 
 /// The glyphs of a span that wait for its end, and the changes among them.
@@ -707,6 +710,8 @@ pub(super) struct Waiting {
     blend: Option<BlendMode>,
     /// The soft mask after [`Self::changes`], when one of them sets it.
     mask: Option<Option<Arc<MaskSpec>>>,
+    /// Whether alpha is shape after [`Self::changes`], when one of them sets it.
+    alpha_is_shape: Option<bool>,
     /// The clips that begin among [`Self::changes`] and don't end there: which do nothing, and for the
     /// inner one of a pair ([`crate::unpainted`]) how many of [`Self::glyphs`] are drawn before it.
     clips: Vec<(bool, Option<usize>)>,
@@ -1653,6 +1658,10 @@ impl Builder<'_> {
                 return false;
             }
             Change::Isolated => return false,
+            Change::AlphaIsShape(alpha_is_shape) => {
+                waiting.alpha_is_shape = Some(*alpha_is_shape);
+                return groups.in_knockout();
+            }
         }
         true
     }
@@ -1665,6 +1674,17 @@ impl Builder<'_> {
     /// The soft mask of what is drawn next, after the changes that wait ([`Self::waits`]).
     pub(super) fn next_mask(&self) -> Option<&Arc<MaskSpec>> {
         self.actual.waiting.mask.as_ref().unwrap_or(&self.mask).as_ref()
+    }
+
+    /// Whether what is drawn next has its alpha in its shape ([`Self::alpha_is_shape`]), after the changes that
+    /// wait ([`Self::waits`]).
+    pub(super) fn next_alpha_is_shape(&self) -> bool {
+        self.actual.waiting.alpha_is_shape.unwrap_or(self.alpha_is_shape)
+    }
+
+    /// The groups that what is drawn next goes in, after the changes that wait ([`Self::waits`]).
+    pub(super) fn next_groups(&self) -> &OpenGroups {
+        self.actual.waiting.groups.as_ref().unwrap_or(&self.open_groups)
     }
 
     /// Place the glyphs of the open span that wait, and make the changes among them ([`Change`]), in the

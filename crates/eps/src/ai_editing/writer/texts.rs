@@ -1395,22 +1395,46 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
 
 /// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
 /// as a stroke of the object's own ([`with_own_stroke`]): an art style holds its side, and the text
-/// document has no place for it. That is type on the layers, in their groups too, outside threads,
-/// graphs, Objects on Path groups (which take no type with an art style), groups whose effects change their
-/// members' outlines and clipping paths. The ids of that type come with it. `None` when there is none.
+/// document has no place for it. That is type on the layers, in their groups too, outside threads and
+/// where [`own_strokes_in`] doesn't look. The ids of that type come with it. `None` when there is none.
+/// The type in the art of symbols, of instances written as their art and in envelopes gets such a stroke
+/// when that art is written ([`super::Writer::own_symbol_strokes`], [`super::Writer::placed_type`],
+/// [`own_contents_strokes`]).
 pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Document, HashSet<NodeId>)> {
-    fn walk(n: &Arc<Node>, threaded: &HashSet<NodeId>, ids: &mut Vec<NodeId>) -> Option<Arc<Node>> {
-        if let NodeKind::Text(t) = &n.kind {
-            let own = if threaded.contains(&n.id) { None } else { with_own_stroke(n, t).map(Arc::new) };
-            ids.extend(own.is_some().then_some(n.id));
-            return own;
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let (layers, ids) = own_strokes_in(&doc.layers, &mut |n| if threaded.contains(&n.id) { None } else { with_own_stroke(n) })?;
+    let mut out = doc.clone();
+    out.layers = layers;
+    Some((out, ids))
+}
+
+/// `content`, an envelope's contents, with the stroke beside the characters of type as a stroke of the
+/// object's own, and the ids of that type ([`own_strokes_in`]). Type whose id another object of the
+/// contents has is left as it is.
+pub(super) fn own_contents_strokes(content: &[Arc<Node>]) -> Option<(Vec<Arc<Node>>, HashSet<NodeId>)> {
+    if !content.iter().any(|c| super::styles::holds_type(c)) {
+        return None;
+    }
+    let times = super::styles::id_counts_with_masks(content);
+    own_strokes_in(content, &mut |n| if times.get(&n.id) == Some(&1) { with_own_stroke(n) } else { None })
+}
+
+/// `art` with what `own` gives for the type in it, and the ids of what it gives: type in groups and layers
+/// too, outside graphs, Objects on Path groups (which take no type with an art style), groups whose effects
+/// change their members' outlines, live objects and clipping paths. `None` when it gives nothing.
+pub(super) fn own_strokes_in(art: &[Arc<Node>], own: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<(Vec<Arc<Node>>, HashSet<NodeId>)> {
+    fn walk(n: &Arc<Node>, own: &mut dyn FnMut(&Node) -> Option<Node>, ids: &mut Vec<NodeId>) -> Option<Arc<Node>> {
+        if super::styles::is_type(n) {
+            let made = own(n).map(Arc::new);
+            ids.extend(made.as_ref().map(|made| made.id));
+            return made;
         }
         let members = super::styles::members(n)?;
         if n.extras().graph.is_some() || n.extras().objects_on_path.is_some() {
             return None;
         }
         let (clip, before) = (n.clipping_path_index(), ids.len());
-        let mut member = |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { None } else { walk(c, threaded, ids) };
+        let mut member = |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { None } else { walk(c, own, ids) };
         let made: Vec<Option<Arc<Node>>> = members.iter().enumerate().map(&mut member).collect();
         if made.iter().all(Option::is_none) {
             return None;
@@ -1427,22 +1451,17 @@ pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Documen
         }
         Some(Arc::new(out))
     }
-    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
     let mut ids = vec![];
-    let made: Vec<Option<Arc<Node>>> = doc.layers.iter().map(|l| walk(l, &threaded, &mut ids)).collect();
-    if ids.is_empty() {
-        return None;
-    }
-    let mut out = doc.clone();
-    for (layer, made) in out.layers.iter_mut().zip(made) {
-        if let Some(made) = made {
-            *layer = made;
-        }
-    }
-    Some((out, ids.into_iter().collect()))
+    let made: Vec<Arc<Node>> = art.iter().map(|n| walk(n, own, &mut ids).unwrap_or_else(|| n.clone())).collect();
+    (!ids.is_empty()).then(|| (made, ids.into_iter().collect()))
 }
 
-/// Type `n` (`t`) with the stroke of its characters as a stroke of the object's own, right above its
+/// Do the characters of type `t` have a stroke inside or outside their outlines?
+pub(super) fn strokes_beside(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.text.is_empty() && r.style.has_stroke() && r.style.stroke_align != StrokeAlign::Center)
+}
+
+/// Type `n` with the stroke of its characters as a stroke of the object's own, right above its
 /// characters and at the weight they draw it in the document. `None` for type with characters in
 /// several runs, which paint one after the other, each over the strokes before it; for type without a
 /// stroke of a solid color inside or outside its outlines, for a stroke that an art
@@ -1451,7 +1470,8 @@ pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Documen
 /// or inline graphics, defines the knockout shape by its opacity, is drawn unevenly scaled or in
 /// perspective, has a visible Pathfinder or other stroke-reading effect on the object or one of
 /// its fills or strokes, or has a scaled stroke outside the reader's ranges.
-fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
+pub(super) fn with_own_stroke(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let one = styles.next().filter(|s| s.has_stroke() && s.stroke_align != StrokeAlign::Center)?;
     let mut stroke = one.stroke_layer();
