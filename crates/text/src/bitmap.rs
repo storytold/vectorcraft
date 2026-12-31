@@ -78,8 +78,8 @@ fn named_picture<'a>(font: &skrifa::FontRef<'a>, strikes: &BitmapStrikes<'a>, gi
         best = found.or(best);
     }
     let (mut g, named) = best?;
-    // The picture keeps its own offset, from the bearings of the glyph it is drawn for (as macOS
-    // places it).
+    // The picture keeps its own offset from the bearings of the glyph it is drawn for.
+    // Bearings default to zero when their metrics are unreadable, as with missing outline bounds.
     let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
     g.bearing_x = metrics.left_side_bearing(gid).unwrap_or_default();
     g.bearing_y = metrics.bounds(gid).unwrap_or_default().y_min;
