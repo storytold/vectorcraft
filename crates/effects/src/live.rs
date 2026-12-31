@@ -235,14 +235,15 @@ pub(crate) fn makes_solid(n: &Node) -> bool {
 /// that the effect builds from outside an envelope ([`crate::solids::type_as_path`]), painted by the type's
 /// own fills and strokes, without the paint of its characters and frame. A Pathfinder effect of the type
 /// then combines what all of them draw. `None` for other objects, for type whose 3D effect builds nothing
-/// before the bend, which draws as its outlines, and for what clipping type paints.
-fn type_with_item_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
+/// before the bend, which draws as its outlines, for what clipping type paints, and where something takes
+/// the shapes of the type ([`crate::reshape::PathShapes`]), which builds no faces from them.
+pub(crate) fn type_with_item_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let three_d = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && crate::is_three_d(&e.id));
     let on_item = matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| crate::paints(i) && three_d(i.effects()));
-    if !on_item || three_d(&n.appearance.effects) || n.extras().clip_type_paint || !crate::bake::builds_three_d_art(doc, n) {
+    if !on_item || three_d(&n.appearance.effects) || n.extras().clip_type_paint || crate::reshape::PathShapes::on() {
         return None;
     }
-    crate::solids::type_as_path(n)
+    if crate::bake::bends_with_three_d_art(doc, n) { crate::solids::type_as_path(n) } else { None }
 }
 
 /// `n`, the group that the pieces of one object's fills and strokes make, with the object's own geometry
@@ -809,9 +810,7 @@ pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible
     let clip_region = |n: &Node| crate::HiddenArt::bake(|| crate::clip::live_clip_region(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
     let origin = ORIGIN.get();
-    // Something that takes the shapes of the members builds no faces from them.
-    let solid = |n: &Node| open().then(|| type_with_item_solid(doc, n)).flatten();
-    let outline = |n: &Node| solid(n).or_else(|| outline_showing(doc, n));
+    let outline = |n: &Node| type_with_item_solid(doc, n).or_else(|| outline_showing(doc, n));
     let live_member = |m: &Node, _: usize| {
         let has_effects = m.appearance.effects.iter().any(|e| e.visible);
         has_effects.then(|| crate::reshape::bent_member_art(doc, m, visible_only, nodes)).flatten()

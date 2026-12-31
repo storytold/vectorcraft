@@ -3534,21 +3534,41 @@ fn flat_steps_knock_out(n: &Node) -> bool {
 /// whether solids are built does not depend on their Knockout Groups, and asking at each level would
 /// take twice the time for each blend around.
 pub(crate) fn draws_flat_steps(doc: Option<&Document>, n: &Node) -> bool {
-    thread_local! {
-        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    /// Lets the next object be asked again when dropped.
-    struct Asked;
-    impl Drop for Asked {
-        fn drop(&mut self) {
-            ASKED.set(false);
-        }
-    }
-    if !flat_steps_knock_out(n) || ASKED.replace(true) {
+    if !flat_steps_knock_out(n) {
         return false;
     }
-    let _asked = Asked;
+    let Some(_asked) = Asked::enter() else { return false };
     !builds_three_d_art(doc, n)
+}
+
+/// [`builds_three_d_art`] for type `n` that an envelope is to bend. Type in the art of an object that is
+/// asked about, such as in a symbol on its faces, is taken to build it, as asking at each level would take
+/// twice the time for each object around.
+pub(crate) fn bends_with_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    let Some(_asked) = Asked::enter() else { return true };
+    builds_three_d_art(doc, n)
+}
+
+thread_local! {
+    /// Is an object on this thread asked about ([`Asked`])?
+    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while [`draws_flat_steps`] or [`bends_with_three_d_art`] asks about an object, so that they do
+/// not ask about the objects in it.
+struct Asked;
+
+impl Asked {
+    /// `None` while another is held.
+    fn enter() -> Option<Self> {
+        if ASKED.replace(true) { None } else { Some(Self) }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        ASKED.set(false);
+    }
 }
 
 /// Is `n` a blend that has only color adjustments of its own, which it takes on its steps?
