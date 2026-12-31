@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that; the geometry a plain path has already records no undo step. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that; the geometry the path has already records no undo step, and a live shape stays live. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -2117,19 +2117,24 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
         return set_type_anchors(s, id, &data);
     }
-    // A plain path that has this geometry already records no undo step. A live shape becomes a plain path.
-    if s.doc()?.doc.node(id).is_some_and(|n| {
-        matches!(&n.kind, NodeKind::Path { path, live: None, .. } if *path == data) && {
-            let mut edited = n.clone();
-            CustomShape::anchors_edited(&mut edited);
-            edited == *n
-        }
-    }) {
+    let set = |d: &mut Document| -> Result<()> {
+        *path_mut(d, id)? = data.clone();
+        super::object::resnap(d, id);
+        Ok(())
+    };
+    // A path that has this geometry already, on the pixel grid when it is aligned to it, records no undo step. A live
+    // shape stays one, as after any edit that leaves its outline as it was.
+    let now = &s.doc()?.doc;
+    let mut then = Document::clone(now);
+    set(&mut then)?;
+    if let (Some(was), Some(n)) = (now.node(id), then.node_mut(id)) {
+        CustomShape::restore_unchanged(was, n);
+    }
+    if then.layers == now.layers {
         return ok();
     }
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
-        *path_mut(d, id)? = data;
-        super::object::resnap(d, id);
+        set(d)?;
         if let Some(path) = d.node(id).and_then(Node::path_data) {
             forget_lost_points(sel, id, &path.subpaths);
         }

@@ -546,16 +546,17 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         if id.as_ref().is_some_and(|id| id.starts_with(crate::import::MADE_UP_ID)) {
             return Err(format!("SVG IDs starting with {} are reserved for SVG import", crate::import::MADE_UP_ID));
         }
-        let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        // A repeated class counts once, as when a file is opened.
+        let mut seen = HashSet::new();
+        let class = edit_key
+            .and_then(|_| different("class"))
+            .map(|classes| classes.split_ascii_whitespace().filter(|class| seen.insert(*class)).map(str::to_owned).collect::<Vec<_>>());
         if class.as_ref().is_some_and(|classes| classes.len() > MAX_CLASSES || classes.iter().any(|c| c.len() > MAX_CLASS_BYTES)) {
             return Err(format!("SVG Source supports up to {MAX_CLASSES} classes per object, each up to {MAX_CLASS_BYTES} bytes"));
         }
         if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
-        // A repeated class counts once, as when a file is opened.
-        let mut seen = HashSet::new();
-        let class = class.map(|classes| classes.into_iter().filter(|class| seen.insert(class.clone())).collect::<Vec<_>>());
         let opacity = if opacity_key.is_some() && a.attribute("opacity") != b.attribute("opacity") {
             let original = parse_opacity(a.attribute("opacity"))?;
             let value = parse_opacity(b.attribute("opacity"))?;
@@ -956,6 +957,9 @@ mod tests {
     fn a_repeated_class_counts_once() {
         let repeated = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"b a b\ta\"");
         assert_eq!(changes(SOURCE, &repeated).unwrap()[0].class.as_deref(), Some(&["b".to_string(), "a".to_string()][..]));
+        // Also toward the most classes an object can have.
+        let many = format!("id=\"mark\" class=\"{}\"", "a ".repeat(MAX_CLASSES + 1));
+        assert_eq!(changes(SOURCE, &SOURCE.replace("id=\"mark\"", &many)).unwrap()[0].class.as_deref(), Some(&["a".to_string()][..]));
     }
 
     #[test]

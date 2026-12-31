@@ -85,7 +85,10 @@ impl Guide {
             // The distance from the origin grows by the determinant over the direction's stretch. A mapped point of the
             // line can lie so far along it that its distance from the origin is lost to rounding.
             let side = self.direction().cross(self.normal());
-            offset += side * self.pos * ((xx / length) * yy - (xy / length) * yx);
+            // The shorter column over the stretch cannot overflow where the longer one could.
+            let first = xx.hypot(xy) <= yx.hypot(yy);
+            let stretch = if first { (xx / length) * yy - (xy / length) * yx } else { (yy / length) * xx - (yx / length) * xy };
+            offset += side * self.pos * stretch;
         }
         let (vertical, pos, angle) = line_along((n * offset).to_point(), d)?;
         Some(Self { angle, ..Self::new(vertical, pos) })
@@ -287,6 +290,9 @@ mod tests {
         let mapped = guide.mapped(craft_geom::Affine::new([m, m, 0.0, 1.0, 0.0, 0.0])).unwrap();
         // The point (0, 141.42) of the guide stays where it is.
         assert!(mapped.offset(Point::new(0.0, 100.0 * std::f64::consts::SQRT_2)).abs() < 1e-9, "{mapped:?}");
+        // One axis stretched near the largest number: (1e-308, 0) maps to (1, 0).
+        let far = Guide::new(true, 1e-308).mapped(craft_geom::Affine::new([1e308, 0.0, 0.1, 0.1, 0.0, 0.0])).unwrap();
+        assert!(far.offset(Point::new(1.0, 0.0)).abs() < 1e-9, "{far:?}");
         // The other way round, and moved: the same line as its points give.
         let xf = craft_geom::Affine::new([0.0, 2.0, 3.0, 0.5, 7.0, -4.0]);
         for angle in [45.0, -30.0, 100.0] {

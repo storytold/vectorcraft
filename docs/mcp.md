@@ -34445,7 +34445,7 @@ source and applies supported changes in one undo step. Both commands return an e
 Use the `data-vc-source-node` markers as supplied so the
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
 older revision, also include the original source as `baseSource`. It must exactly match the current projection, and a `baseSource` that is
-not text is refused at any revision. A repeated class counts once. New IDs can be up to
+neither text nor `null` (none) is refused at any revision. A repeated class counts once. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
 underscores, hyphens, or periods. VectorCraft reserves the `vectorcraft-id-` prefix for SVG import. An ID edit
 fails if it would break a same-document fragment link. A Layer Names export preserves explicit IDs that look

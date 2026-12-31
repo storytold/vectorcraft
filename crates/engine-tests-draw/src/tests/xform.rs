@@ -3907,23 +3907,24 @@ fn a_transform_that_loses_an_anchor_is_refused() {
     }
 }
 
-/// `path.setAnchors` with the geometry a plain path has already records no undo step. A live shape
-/// becomes a plain path in one.
+/// `path.setAnchors` with the geometry a live shape or a plain path has already records no undo step and
+/// changes nothing.
 #[test]
 fn setting_the_anchors_a_path_has_records_no_undo_step() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
     let square = [[10, 20], [60, 20], [60, 60], [10, 60]].map(|[x, y]| json!({"x": x, "y": y}));
-    let params = json!({"id": id, "subpaths": [{"anchors": square, "closed": true}]});
-    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
-    let before = steps(&s);
-    for _ in 0..2 {
-        s.execute("path.setAnchors", &params).unwrap();
-        assert_eq!(steps(&s), before + 1, "only the live rectangle changes");
-    }
-    let mut moved = params.clone();
+    let own = json!({"id": id, "subpaths": [{"anchors": square, "closed": true}]});
+    let mut moved = own.clone();
     moved["subpaths"][0]["anchors"][0]["x"] = json!(5);
+    let state = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.clone());
+    let live = state(&s);
+    s.execute("path.setAnchors", &own).unwrap();
+    assert_eq!(state(&s), live, "the live rectangle");
     s.execute("path.setAnchors", &moved).unwrap();
-    assert_eq!(steps(&s), before + 2);
+    let plain = state(&s);
+    assert_eq!(plain.0, live.0 + 1);
+    s.execute("path.setAnchors", &moved).unwrap();
+    assert_eq!(state(&s), plain, "the plain path");
 }
