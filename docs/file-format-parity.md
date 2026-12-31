@@ -556,7 +556,7 @@ private editing data. VectorCraft:
   stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
   or beside one fill, and so does such a stroke of a type object's own appearance. A width profile needs version 15
   or later. A solid stroke inside or outside the characters of eligible single-run type is written as a stroke of
-  the type object. A visible Pathfinder
+  the type object, on the layers, in a symbol's art and in an envelope's contents. A visible Pathfinder
   or other stroke-reading effect on the object or on one of its fills or strokes prevents that move. Where type can be
   written without an art style, including eligible type in a symbol's art, the fallback keeps a centered character
   stroke with a warning. Type that needs an art style is written as outlines when the style can't be written. Type in
