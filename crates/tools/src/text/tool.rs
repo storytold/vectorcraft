@@ -52,7 +52,8 @@ fn from_clipboard(v: &Value) -> Option<serde_json::Map<String, Value>> {
 /// End stays on a visible line, even if a soft return's continuation has no line.
 fn visible_line_end(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &str, caret: usize) -> usize {
     let to = vectorcraft_text::line_end_of(lay, caret);
-    if matches!(kind, TextKind::Area { .. })
+    if caret < to
+        && matches!(kind, TextKind::Area { .. })
         && lay.overflow
         && lay.line_of(caret) + 1 == lay.lines.len()
         && lay.lines.last().is_some_and(|line| line.start < line.end && to == line.end)

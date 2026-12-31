@@ -896,6 +896,13 @@ fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
     tool.key(&c, ToolKey::Right, Mods::default());
     assert_eq!(tool.sel(), (after, after));
     assert!(!shows_text_caret(&tool, &c), "the caret after the soft return is overset");
+    for key in [ToolKey::Down, ToolKey::End] {
+        for mods in [Mods::default(), SHIFT] {
+            tool.key(&c, key, mods);
+            assert_eq!(tool.sel(), (after, after), "{key:?} must not step back from the overset offset, even with Shift");
+            assert!(!shows_text_caret(&tool, &c), "the caret remains overset");
+        }
+    }
     tool.key(&c, ToolKey::Left, Mods::default());
     assert_eq!(tool.sel(), (before, before));
     assert!(shows_text_caret(&tool, &c), "Left restores visibility");
