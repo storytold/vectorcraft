@@ -2313,7 +2313,8 @@ fn spacing_width(art: &Node, bounds: Rect) -> f64 {
 }
 
 /// The width the renderer spaces copies of the scatter brush's artwork by, or None when the
-/// artwork has no geometric bounds and the renderer places no copy.
+/// artwork has no geometric bounds and the renderer places no copy. An inline graphic of unknown size in
+/// the artwork's type counts as a square; [`scatter_art_width_in`] takes its size from the document.
 pub fn scatter_art_width(sc: &Scatter) -> Option<f64> {
     measured_width(&crate::type_boxes::measured_art(None, &sc.art))
 }

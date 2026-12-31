@@ -13079,7 +13079,8 @@ see-through group, or in type or a symbol instance with an opacity below 100%, o
 characters leave the ink below the group as solid as it is, unless the group isolates its blending. On an
 overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
 too, and a paper white in it knocks out while `discardWhiteOverprint` is on. With it on, all the art of a stroke that is
-itself paper white knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
+itself paper white knocks out. The art of a see-through stroke with such a white covers the ink below it as a whole
+where many blending groups are nested around it. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white also any other type with its inline graphics, isolated or knockout group, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. The faces
