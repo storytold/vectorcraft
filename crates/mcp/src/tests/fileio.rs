@@ -754,6 +754,22 @@ fn readonly_save_file_keeps_the_stable_error_prefix() {
     }
 }
 
+#[test]
+fn save_file_and_export_keep_another_programs_version_of_the_file() {
+    let dir = TempFolder::new("fileio-changed");
+    let own = tmp(&dir, "own.svg");
+    let mut h = Headless::new();
+    call_tool(&mut h, "command_run", &json!({"command": "document.new", "params": {"width": 50, "height": 50}}));
+    assert!(!call_tool(&mut h, "save_file", &json!({"path": own})).is_error);
+    std::fs::write(&own, "another program's version").unwrap();
+    for (tool, args) in [("save_file", json!({})), ("export", json!({"path": own}))] {
+        let r = call_tool(&mut h, tool, &args);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(r.is_error && text.contains(vectorcraft_engine::CHANGED_ON_DISK), "{tool}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version");
+}
+
 fn pdf_pages(pdf: &[u8]) -> usize {
     let mut h = Headless::new();
     h.call("engine.execute", json!({"command": "document.open", "params": {"name": "p.pdf", "dataBase64": vectorcraft_format::base64_encode(pdf)}}))

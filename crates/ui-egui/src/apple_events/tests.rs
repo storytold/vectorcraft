@@ -660,13 +660,65 @@ fn a_file_another_program_changed_is_not_replaced() {
     // The same file by another path.
     let respelled = w.file("in/../out/shared.svg");
     let named = |file| vec![(codes::FILE_PARAM, file)];
-    for (event, params) in [(SAVE, vec![]), (SAVE, named(file)), (SAVE, named(respelled)), (CLOSE, vec![yes])] {
+    for (event, params) in [
+        (SAVE, vec![]),
+        (SAVE, named(file.clone())),
+        (SAVE, named(respelled.clone())),
+        (CLOSE, vec![yes]),
+        (EXPORT, named(file)),
+        (EXPORT, named(respelled)),
+    ] {
         let error = w.ask(event, [vec![(codes::DIRECT, by_id(uid))], params].concat()).unwrap_err();
         assert!(error.message.contains("another program changed the file"), "{error:?}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
     let other = w.file("out/mine.svg");
     assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, other)]), Ok(None));
+}
+
+#[test]
+fn exports_over_the_documents_file_are_the_apps_own_version() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    let file = w.file("out/own.svg");
+    let named = vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)];
+    for event in [SAVE, EXPORT, EXPORT, SAVE] {
+        assert_eq!(w.ask(event, named.clone()), Ok(None));
+    }
+}
+
+#[test]
+fn a_canceled_save_returns_an_event_error() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    w.app.services.save_write = Some(std::sync::Arc::new(|_, _| Err(vectorcraft_engine::EngineError::Cancelled)));
+    let name = "out/canceled.svg";
+    let file = w.file(name);
+    let reply = w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]);
+    assert_eq!(number(reply), EventError::failed("").number);
+    assert_eq!(w.app.ui.status, crate::io::save::SAVE_CANCELED);
+    assert!(!w.folder.path().join(name).exists());
+}
+
+/// `save` writes the drawing without an SVG Source edit that can't be applied, and its error says so.
+#[test]
+fn a_save_without_the_svg_source_edit_is_an_error() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    let path = w.folder.path().join("out/source.svg");
+    let file = w.file("out/source.svg");
+    crate::panels::svg_source::stage_draft_for_test(&mut w.app, |svg| svg.replace("</svg>", ""));
+    let error = w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]).unwrap_err();
+    assert_eq!(error.message, SAVED_WITHOUT_DRAFT);
+    assert!(path.exists(), "the drawing is saved");
+    let yes = (codes::SAVING_PARAM, Desc::Code(codes::YES));
+    let error = w.ask(CLOSE, vec![(codes::DIRECT, by_id(uid)), yes]).unwrap_err();
+    assert_eq!(error.message, SAVED_WITHOUT_DRAFT);
+    assert_eq!(w.uids(), [uid], "the document stays open with the edit");
+    assert!(w.app.ui.svg_source_editor.dirty_for(uid));
+    crate::panels::svg_source::stage_draft_for_test(&mut w.app, |svg| svg.replace("</svg>", "<circle r=\"9\"/></svg>"));
+    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+    assert!(!w.app.ui.svg_source_editor.dirty_for(uid), "the edit is in the saved drawing");
 }
 
 #[test]

@@ -127,11 +127,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Cleanup attempts to remove the temporary file and ignores removal errors.
 /// When the folder refuses the temporary file or the rename, the content is copied into `path` instead (see the module docs).
 pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    write_atomic_with_check(path, fill, || Ok(()))
+}
+
+/// Runs `before_replace` just before renaming the staged file or writing the destination in place.
+/// A refusal leaves the destination alone and removes the staging file and any backup.
+pub fn write_atomic_with_check(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    before_replace: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     // Replacing a file: its staging copy starts owner-only, so a private document is never readable
     // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
     let replacing = path.exists();
     let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_stepping(path, fill, create, |tmp, target| std::fs::rename(tmp, target))
+    write_atomic_staged(path, fill, create, || Ok(()), before_replace, |tmp, target| std::fs::rename(tmp, target))
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -156,14 +166,26 @@ pub fn write_atomic_checked(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_checked_in(path, fill, allowed, false)
+    write_atomic_checked_with(path, fill, allowed, || Ok(()))
+}
+
+/// Like [`write_atomic_checked`], with a separate check just before renaming the staged file or
+/// writing the destination in place. A refusal removes the staging file and any backup.
+#[cfg(unix)]
+pub fn write_atomic_checked_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
+    before_replace: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    write_checked_in(path, fill, allowed, before_replace, false)
 }
 
 /// Exclusive creation with the same open-folder checks as [`write_atomic_checked`]. Existing
 /// entries, including symbolic links, are never followed or replaced.
 #[cfg(unix)]
 pub fn write_new_checked(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, allowed: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
-    write_checked_in(path, fill, allowed, true)
+    write_checked_in(path, fill, allowed, || Ok(()), true)
 }
 
 #[cfg(unix)]
@@ -171,6 +193,7 @@ fn write_checked_in(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
+    before_replace: impl Fn() -> io::Result<()>,
     exclusive: bool,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
@@ -321,7 +344,7 @@ fn write_checked_in(
                 let _ = keep_permissions_at(&dir, &name, &old, &f);
             }
             drop(f);
-            if let Err(e) = still_allowed() {
+            if let Err(e) = still_allowed().and_then(|()| before_replace()) {
                 remove_tmp();
                 return Err(e);
             }
@@ -363,7 +386,7 @@ fn write_checked_in(
                 synced: &synced,
                 still_allowed: &still_allowed,
             };
-            write_over_in(&over, refused.into())
+            write_over_in(&over, refused.into(), &before_replace)
         }
         // A folder that isn't there, a full volume: nothing can be saved there.
         Err(e) if matches!(io::Error::from(e).kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) => {
@@ -407,7 +430,7 @@ fn write_checked_in(
                 synced: &synced,
                 still_allowed: &still_allowed,
             };
-            write_over_in(&over, refused.into())
+            write_over_in(&over, refused.into(), &before_replace)
         }
     }
 }
@@ -446,10 +469,23 @@ pub fn write_atomic_checked(
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     allowed: impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_checked_with(path, fill, allowed, || Ok(()))
+}
+
+/// Checks the path before staging and before putting the file in place. Runs `before_replace`
+/// right before renaming the staged file or writing in place. Removes the staged file after a
+/// refusal when possible.
+#[cfg(not(unix))]
+pub fn write_atomic_checked_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    allowed: impl Fn(&Path) -> io::Result<()>,
+    before_replace: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     allowed(path)?;
     let replacing = path.exists();
     let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
+    write_atomic_staged(path, fill, create, || allowed(path), before_replace, |tmp, target| std::fs::rename(tmp, target))
 }
 
 /// Exclusive creation checked before staging and again before placement. Off Unix these checks
@@ -590,22 +626,23 @@ fn keep_acl_at(_: &std::os::fd::OwnedFd, _: &std::ffi::OsStr, _: &rustix::fs::St
 
 /// [`write_atomic_with`], with `create` making the temporary file beside the target and `rename`
 /// moving it over the target.
+#[cfg(test)]
 fn write_atomic_stepping(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_atomic_staged(path, fill, create, || Ok(()), rename)
+    write_atomic_staged(path, fill, create, || Ok(()), || Ok(()), rename)
 }
 
-/// [`write_atomic_stepping`], with `check` run after the temporary file is filled and right before
-/// it is put in place. An error from `check` removes the temporary file and leaves `path` unchanged.
+/// Checks the path after staging and checks the destination again just before writing it.
 fn write_atomic_staged(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
     check: impl Fn() -> io::Result<()>,
+    before_replace: impl Fn() -> io::Result<()>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let resolved = resolve_link(path)?;
@@ -636,11 +673,15 @@ fn write_atomic_staged(
             // Best effort: a volume without Unix permissions (SMB, FAT) refuses them, and has none
             // to keep.
             let _ = keep_permissions(target, &tmp);
+            if let Err(e) = before_replace() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
             let Err(e) = rename(&tmp, target) else { return sync_written_parent(target) };
             e
         }
     };
-    write_over(&tmp, target, refused, &check)
+    write_over(&tmp, target, refused, &check, &before_replace)
 }
 
 /// The content of `tmp`, which is whole and flushed, copied into `target` itself, and `tmp`
@@ -651,7 +692,13 @@ fn write_atomic_staged(
 /// error says where they are. Both stay too when `target` can't be emptied for the copy, which leaves
 /// it as it was ([`overwrite_cut_short`] is `false` then). `check` runs again right before `target` is
 /// overwritten.
-fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+fn write_over(
+    tmp: &Path,
+    target: &Path,
+    refused: io::Error,
+    check: &dyn Fn() -> io::Result<()>,
+    before_replace: &dyn Fn() -> io::Result<()>,
+) -> io::Result<()> {
     let old = tmp.with_extension("old");
     let over = Over {
         tmp: &|| tmp.to_path_buf(),
@@ -679,7 +726,7 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error, check: &dyn Fn() ->
         synced: &|| sync_written_parent(target),
         still_allowed: check,
     };
-    write_over_in(&over, refused)
+    write_over_in(&over, refused, before_replace)
 }
 
 /// How [`write_over_in`] reaches its files: by their paths, or through a folder opened once
@@ -708,7 +755,7 @@ struct Over<'a> {
 }
 
 /// [`write_over`] through `over`.
-fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
+fn write_over_in(over: &Over<'_>, refused: io::Error, before_replace: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     // A missing target is created only after the final check.
     if let Err(e) = (over.still_allowed)() {
         (over.remove_tmp)();
@@ -751,7 +798,7 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         );
         return Err(io::Error::new(refused.kind(), RecoveryError(why)));
     }
-    if let Err(e) = (over.still_allowed)() {
+    if let Err(e) = (over.still_allowed)().and_then(|()| before_replace()) {
         // Nothing was overwritten: neither copy is needed.
         drop((from, to));
         (over.remove_tmp)();
@@ -1869,6 +1916,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_check_runs_after_the_fallback_backup() {
+        let (d, root, _) = checked_folders("checked-after-backup");
+        let folder = root.join("inside");
+        let path = folder.join("doc.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let newer = path.clone();
+        BEFORE_TARGET_OPEN.set(Some(Box::new(move || std::fs::write(newer, b"newer").unwrap())));
+        RENAME_REFUSED.set(true);
+        let result = write_atomic_checked_with(
+            &path,
+            |f| f.write_all(b"ours"),
+            under(&root),
+            || {
+                if std::fs::read(&path)? == b"original" {
+                    return Ok(());
+                }
+                assert!(leftovers(&folder, "doc.txt").iter().any(|name| name.ends_with(".old")));
+                Err(io::Error::other("destination changed"))
+            },
+        );
+        RENAME_REFUSED.set(false);
+        assert_eq!(result.unwrap_err().to_string(), "destination changed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        assert!(leftovers(&folder, "doc.txt").is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A failed fallback names the recovery files in the folder's current location when available.
     /// A move is refused when the system cannot resolve the open folder's current path.
     #[cfg(unix)]
@@ -1927,7 +2003,7 @@ mod tests {
             checks.set(checks.get() + 1);
             if checks.get() == 1 { Ok(()) } else { Err(io::Error::other("moved outside")) }
         };
-        let e = write_over(&tmp, &path, denied::<()>().unwrap_err(), &check).unwrap_err();
+        let e = write_over(&tmp, &path, denied::<()>().unwrap_err(), &check, &|| Ok(())).unwrap_err();
         assert_eq!(checks.get(), 2);
         assert!(e.to_string().contains("moved outside"), "{e}");
         assert!(!path.exists(), "the refused write created {}", path.display());
@@ -1968,7 +2044,7 @@ mod tests {
                 }
             },
         };
-        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
         assert_eq!(checks.get(), 2);
         assert!(e.to_string().contains("moved outside"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
@@ -2007,7 +2083,7 @@ mod tests {
                 if inside.exists() { Ok(()) } else { Err(io::Error::other("moved outside")) }
             },
         };
-        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
         assert_eq!(checks.get(), 2);
         assert!(e.to_string().contains("moved outside"), "{e}");
         assert!(!e.to_string().contains(&outside.display().to_string()), "{e}");
@@ -2056,7 +2132,7 @@ mod tests {
                 }
             },
         };
-        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
         assert_eq!(checks.get(), 2);
         assert!(e.to_string().contains("moved outside"), "{e}");
         assert!(!created.get());
@@ -2185,7 +2261,7 @@ mod tests {
                     if allowed { Ok(()) } else { Err(io::Error::other("moved outside")) }
                 },
             };
-            let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+            let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
             assert_eq!(checks.get(), 2);
             if !allowed {
                 assert!(e.to_string().contains("moved outside"), "{e}");
@@ -2224,7 +2300,7 @@ mod tests {
             synced: &|| Ok(()),
             still_allowed: &|| Ok(()),
         };
-        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
         assert!(e.to_string().contains("the file was replaced while it was opened"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
@@ -2764,7 +2840,7 @@ mod tests {
                 synced: &|| Ok(()),
                 still_allowed: &|| Ok(()),
             };
-            let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+            let e = write_over_in(&over, denied::<()>().unwrap_err(), &|| Ok(())).unwrap_err();
             assert_eq!(overwrite_cut_short(&e), before.is_none(), "{before:?}: {e:?}");
             assert!(!put_in_place(&e) && !read_only_location(&e), "{before:?}: {e:?}");
             assert_eq!(std::fs::read(&path).unwrap(), before.unwrap_or_default(), "{before:?}");
@@ -2876,9 +2952,9 @@ mod tests {
             renamed.set(true);
             Ok(())
         };
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), rename);
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), || Ok(()), rename);
         assert_eq!(r.unwrap_err().to_string(), "moved away");
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), rename);
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), || Ok(()), rename);
         assert_eq!(r.unwrap_err().to_string(), "moved away");
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert!(!renamed.get() && leftovers(&d, "staged-check.vectorcraft").is_empty());
@@ -2888,7 +2964,7 @@ mod tests {
             calls.set(calls.get() + 1);
             if calls.get() > 1 { Err(io::Error::other("moved away")) } else { Ok(()) }
         };
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, check, |_, _| denied());
+        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, check, || Ok(()), |_, _| denied());
         assert!(r.is_err_and(|e| e.to_string().contains("moved away")));
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert!(leftovers(&d, "staged-check.vectorcraft").is_empty());

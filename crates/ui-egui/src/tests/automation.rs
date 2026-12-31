@@ -1225,12 +1225,14 @@ fn an_engine_save_by_a_request_holds_the_documents_the_close_goes_on_to() {
         let (first, second) = (base.join("out/a.vectorcraft"), base.join("outside/b.vectorcraft"));
         changed_document(&mut app, &first);
         changed_document(&mut app, &second);
-        let before = std::fs::read(&second).unwrap();
+        let (saved, before) = (std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
         std::fs::write(&first, "changed by another app").unwrap();
         app.run("file.closeAll", json!({})).unwrap();
         person_confirms(&mut app, &[("choice", json!("save")), ("applyToAll", json!(true))]);
         let question = open_dialogs(&app).pop().expect("the first save asks about the file that changed on disk").id;
 
+        // The other app puts the saved version back, which the engine's save replaces.
+        std::fs::write(&first, saved).unwrap();
         app.session.set_active(0);
         if by_person {
             app.run("document.save", json!({})).unwrap();
@@ -1591,6 +1593,83 @@ fn a_save_a_request_let_go_on_opens_no_save_panel_later() {
         assert_eq!(told, if by_person { vec![] } else { vec!["injected refusal"] }, "the message gives the reason alone");
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+/// Requests in the window leave a version of the document's file that another program wrote as it is,
+/// whichever command writes it. The app's own writes, in the background too, are no such version.
+#[test]
+fn requests_keep_another_programs_version_of_the_documents_file() {
+    let shared: SharedWriteFn = std::sync::Arc::new(|p, b| vectorcraft_format::write_atomic(Path::new(p), b).map_err(|e| e.to_string()));
+    let (mut app, tx, base) = confined_with("other-version", Some(shared));
+    let own = base.join("out/doc.svg");
+    changed_document(&mut app, &own);
+    let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
+    let path = json!({"path": own});
+    let writes = [
+        ("app.save", json!({"wait": true})),
+        ("app.save", json!({"path": base.join("in/../out/doc.svg"), "wait": true})),
+        ("app.export", json!({"path": own, "wait": true})),
+        engine("document.save", json!({})),
+        engine("document.export", path.clone()),
+        engine("document.exportPdf", path.clone()),
+        engine("file.exportAs", path),
+    ];
+    for background in [false, true] {
+        app.session.prefs.background_save = background;
+        app.session.prefs.background_export = background;
+        // The first save has no comparison, and each write replaces the one before.
+        for (method, params) in &writes {
+            let r = request(&mut app, &tx, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params}: {r}");
+        }
+        crate::background::wait_all(&mut app);
+        std::fs::write(&own, "another program's version").unwrap();
+        for (method, params) in &writes {
+            let r = request(&mut app, &tx, method, params.clone());
+            assert!(r["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{method} {params}: {r}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version", "{method} {params}");
+        }
+        std::fs::remove_file(&own).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_streamed_save_keeps_a_version_written_during_encoding() {
+    use std::io::Write;
+
+    const OTHER: &[u8] = b"another program's version";
+
+    struct ChangesDestination<'a> {
+        destination: Option<&'a str>,
+        staged: &'a mut std::fs::File,
+    }
+
+    impl Write for ChangesDestination<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(path) = self.destination.take() {
+                std::fs::write(path, OTHER)?;
+            }
+            self.staged.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.staged.flush()
+        }
+    }
+
+    let (mut app, tx, base) = confined("streamed-other-version");
+    let path = base.join("out/doc.vectorcraft");
+    changed_document(&mut app, &path);
+    app.services.stream_shared = Some(std::sync::Arc::new(|path, fill| {
+        vectorcraft_format::write_atomic_with(Path::new(path), |staged| fill(&mut ChangesDestination { destination: Some(path), staged }))
+            .map_err(|e| e.to_string())
+    }));
+    let reply = request(&mut app, &tx, "app.save", json!({"wait": true}));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)), "{reply}");
+    assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    std::fs::remove_dir_all(base).unwrap();
 }
 
 /// A dialog request that has nothing to do with the person's save does not make the save the request's: when the pump

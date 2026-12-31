@@ -111,7 +111,8 @@ Except for the dialogs of a script, a command does not wait for an answer in a d
 - `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
 
 `save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
-writes the drawing without it and gives no error, and the document's `modified` stays true.
+writes the drawing without it and gives an error that says so. The edit stays in the panel, the document's `modified`
+stays true, and `close` with `saving yes` leaves the document open.
 
 `save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
 while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
@@ -1779,6 +1780,15 @@ An automation-root denial, an encoding failure, and an error retaining recovery 
 not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves may already have written other output files.
+
+A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
+changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its
+path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
+`document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf` and `file.print`,
+in the window, headless and in a batch, also when the path names the file through `..` or a link. A file that has
+other bytes counts as changed. When VectorCraft may not read the file or it was larger than 64 MiB when opened,
+it counts as changed if its size, its modification time or, on macOS and Linux, the file itself differs.
+Write to another file to keep both versions. Export for Screens and font exports do not make this check.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

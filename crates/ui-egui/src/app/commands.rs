@@ -911,6 +911,7 @@ impl VectorcraftApp {
             self.set_command_error(id, &e);
             return Err(e);
         }
+        io::own_file::before_engine_command(self, id);
         let draft_note = if id == "document.save" {
             let note =
                 panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
