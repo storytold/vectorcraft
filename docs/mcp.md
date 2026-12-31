@@ -2660,7 +2660,8 @@ for a type path. The Transparency panel and Control bar require an active paint 
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
 frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
 selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
-frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. It refuses
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters, or as part
+of the one path that type with a 3D effect and paint of its own becomes (see `type.createOutlines`). It refuses
 type in perspective with stored frame paint; detach the type from perspective before converting it. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
@@ -5191,6 +5192,9 @@ and count with them for `"$N"`, so a file can refer to the ids an earlier `--cmd
 file's results. `--commands` may be given more than once (standard input once). The text is untrusted input: it
 must be UTF-8 (a byte order mark is skipped), at most 64 MiB and 100,000 steps, and a malformed step stops the run
 before anything runs, with the step's number and its entry (`entry 3`) or line (`line 3`) in the message.
+
+An `--export` file that is the `--in` file under a name with another format's extension (a link to it), or that is
+an `--in` file without an extension, stops the run before anything runs. The drawing is not changed.
 
 ### What a headless session remembers
 
@@ -14388,9 +14392,12 @@ library, for a style whose only brushed strokes are in its pattern tiles too. Li
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Charcoal Shade adds a 6 pt stroke, Ink Contour a 2 pt one and Wet Ink
-an 8 pt one) under one object effect that repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
-`sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Ink Contour adds a 2 pt stroke) under one object effect that
+repaints fill and stroke together: `artistic.sponge`, `artistic.paintDaubs`, `artistic.roughPastels`,
+`sketch.graphicPen`, `brushStrokes.inkOutlines`, `artistic.smudgeStick` and `sketch.graphicPen`, in that order.
+Charcoal Shade and Fine Pen draw black strokes on white, and the others keep the color of their fill on any shape. A file
+or `.vcstyles` library from VectorCraft 0.27 or earlier opens with the current look of Washed Blue, Bristle Ochre, Charcoal
+Shade, Ink Contour, Wet Ink and Damp Paper (Textures) where an appearance is exactly the style's earlier one. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.
 
@@ -23541,7 +23548,8 @@ With a color adjustment such as `adjust.hueSaturation` in the list, it makes one
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left in the path's own list and its grid fits within 64 million pixels and 32,768 pixels
-per side. A geometry effect on a visible fill or stroke can keep the shadow on the parent alongside Rasterize.
+per side. The shadow moves onto each copy also when a visible fill or stroke has a geometry effect of its own, unless
+the path has Crop Marks too. A shadow listed after the Transform effect stays on the parent alongside Rasterize.
 Expand Appearance finishes that path's combined effects with Document Raster Effects Settings. With a white document
 raster-effects background, the document's raster clipping mask off, and transparent Bitmap Rasterize, Expand
 Appearance fills the gap with white. PDF and SVG leave it transparent when they use Rasterize's own options.
@@ -28297,6 +28305,12 @@ Appearance panel's Characters row, not the characters' formatting) go on paths o
 below the Characters row on one path under the glyph paths, the others on one path over them, in their order and with
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
+When the type object has a visible 3D effect that builds solids and fills or strokes of its own that paint, the group
+has one path with those fills and strokes instead, of all the glyphs, the bars, the character strokes that uneven
+scaling makes filled paths and the painted type path, since the effect draws them as one solid in that paint. Inline
+graphics and color glyphs stay objects of their own, over that path when all of its paint is below the Characters row,
+and under it otherwise. The paths described above stay when the outlines hold an image (a bitmap color glyph, or an
+image in the symbol of an inline graphic), and when all the characters are color glyphs, with or without bars.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
 mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group

@@ -91,6 +91,7 @@ pub mod pattern;
 pub mod perspective;
 mod pixels;
 pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, NotCmyk, PixelPick, bilevel_coverage, header_size};
+mod painted_styles;
 pub mod placed_document;
 pub mod plugin_data;
 pub mod png_rows;
@@ -193,6 +194,7 @@ pub use node::{
     split_clipping_path,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
+pub use node::{MAX_THREE_D_MEMBERS, fewest_solid_members};
 pub use node::{RepeaterExtent, Scaling};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
