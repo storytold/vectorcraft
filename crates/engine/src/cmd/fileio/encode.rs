@@ -2158,9 +2158,10 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
         return all;
     }
     let hidden = match format {
+        "txt" => return vec![],
         // These files hold no images.
-        "txt" | "hpgl" | "cmx" => return vec![],
-        "dxf" | "dwg" if enc.linked.is_empty() => return vec![],
+        "hpgl" | "cmx" => return placed_without_file(enc, doc, &all, HiddenArtwork::Omitted),
+        "dxf" | "dwg" if enc.linked.is_empty() => return placed_without_file(enc, doc, &all, HiddenArtwork::Layers),
         // Hidden layers are written, switched off, also those in symbols. The art of a placed file is
         // read without its hidden layers.
         "dxf" | "dwg" => HiddenArtwork::Layers,
@@ -2169,7 +2170,19 @@ fn drawn_previews(enc: &Encoded, doc: &Document, format: &str, all: Vec<String>)
     if matches!(format, "png" | "jpg" | "webp" | "jxl" | "gif" | "png8" | "tiff" | "bmp" | "tga" | "psd") {
         return crate::cmd::fonts::drawn_bitmap_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden, None);
     }
-    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), hidden)
+    crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), super::HeldArt { hidden, ..enc.held })
+}
+
+/// [`drawn_previews`] of files that hold no images: only the warning about the placed documents whose files
+/// are not in the document. These files hold the art of the others as vectors.
+fn placed_without_file(enc: &Encoded, doc: &Document, all: &[String], hidden: super::export::HiddenArtwork) -> Vec<String> {
+    use crate::cmd::place::document::{previews_counted, warn_placed_without_file};
+
+    let tells = |w: &String| previews_counted(warn_placed_without_file, w).is_some();
+    let all: Vec<String> = all.iter().filter(|w| tells(w)).cloned().collect();
+    let mut drawn = crate::cmd::fonts::drawn_preview_warnings(&all, doc, &enc.layer_art, enc.areas.as_deref(), super::HeldArt { hidden, ..enc.held });
+    drawn.retain(tells);
+    drawn
 }
 
 /// [`encode_all`] of `doc` as it is.

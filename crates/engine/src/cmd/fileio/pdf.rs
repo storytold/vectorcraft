@@ -1173,7 +1173,13 @@ pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &
     }
     let opts = options(cmd, doc, p)?;
     let hidden = hidden_artwork(cmd, doc, &opts)?;
-    Ok(crate::cmd::fonts::drawn_preview_warnings(all, &pdf_art(doc, &opts.settings), &[], Some(&page_regions(doc, &opts)), hidden))
+    Ok(crate::cmd::fonts::drawn_preview_warnings(
+        all,
+        &pdf_art(doc, &opts.settings),
+        &[],
+        Some(&page_regions(doc, &opts)),
+        super::HeldArt::with_hidden(hidden),
+    ))
 }
 
 /// The areas of `doc` whose art the pages of a PDF with `opts` hold: the chosen artboards with

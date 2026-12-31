@@ -19,7 +19,7 @@ use vectorcraft_render::effects::MeasuredClips;
 use vectorcraft_render::effects::clips_partly;
 use vectorcraft_text::TextLayout;
 
-use super::fileio::HiddenArtwork;
+use super::fileio::{HeldArt, HiddenArtwork};
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
@@ -713,6 +713,8 @@ pub(super) struct PrintedFallbacks {
     /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows,
     /// by the key that the image of a preview would have.
     pub placed_left_out: BTreeSet<String>,
+    /// Placed documents whose files are not in the document, so that nothing of them shows, by the same key.
+    pub placed_without_file: BTreeSet<String>,
     /// Whether the art draws a placed document whose file is not mounted in the document: one past the
     /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
     pub uninspected: bool,
@@ -733,16 +735,11 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// [`super::place::document::full_documents`] prepares it. `all` is what that gave for all the art
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
-/// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
-/// the export writes anyway. The other warnings in `all` are kept.
-pub(super) fn drawn_preview_warnings(
-    all: &[String],
-    d: &Document,
-    extra: &[Arc<Node>],
-    areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
-) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, hidden, None))
+/// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
+/// shown objects. Masks and tiles that it leaves out count where its images and halftones show them. The
+/// other warnings in `all` are kept.
+pub(super) fn drawn_preview_warnings(all: &[String], d: &Document, extra: &[Arc<Node>], areas: Option<&[Rect]>, held: HeldArt) -> Vec<String> {
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, held, None))
 }
 
 /// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
@@ -759,13 +756,14 @@ fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) 
     warnings
 }
 
-/// The placed documents in the art of `d`, an SVG's art as it is written, that are past the limits of
-/// drawing and have no preview.
-pub(super) fn placed_left_out(d: &Document, hidden: HiddenArtwork) -> BTreeSet<String> {
+/// The placed documents in the art of `d`, an SVG's art as it is written, that show nothing: those past the
+/// limits of drawing that have no preview, and those whose files are not in the document.
+pub(super) fn placed_left_out(d: &Document, held: HeldArt) -> (BTreeSet<String>, BTreeSet<String>) {
     if !super::links::with_brush_art(d).has_placed() {
-        return BTreeSet::new();
+        return Default::default();
     }
-    drawn_fallbacks(d, (&[], false), None, hidden, None).placed_left_out
+    let drawn = drawn_fallbacks(d, (&[], false), None, held, None);
+    (drawn.placed_left_out, drawn.placed_without_file)
 }
 
 /// [`drawn_preview_warnings`] of output drawn in pixels, which reads placed files at any count up to
@@ -779,7 +777,7 @@ pub(super) fn drawn_bitmap_preview_warnings(
     hidden: HiddenArtwork,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, hidden, trace_options))
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, HeldArt::with_hidden(hidden), trace_options))
 }
 
 /// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
@@ -788,7 +786,7 @@ fn drawn_fallbacks(
     d: &Document,
     (extra, bitmap): (&[Arc<Node>], bool),
     areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
+    held: HeldArt,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> PrintedFallbacks {
     let d = d.without_edit_modes();
@@ -797,9 +795,24 @@ fn drawn_fallbacks(
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let layers = [&mounted.layers[..], extra].concat();
+    // Masks and tiles that the file leaves out still show in the art that it draws into images and halftones.
+    let samples = |n: &Node| {
+        use super::rasterfx::{bakes_whole, tiny_svg_image};
+        let shown = (!n.visible).then(|| Node { visible: true, ..n.clone() });
+        let n = shown.as_ref().unwrap_or(n);
+        vectorcraft_render::effects::addons::halftone::has_halftone(n) || tiny_svg_image(&mounted, n, bakes_whole(n))
+    };
     let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.hidden = hidden;
+    walk.hidden = held.hidden;
+    walk.omit_non_printing = !held.non_printing;
+    walk.omit_masks = !held.masks;
+    walk.omit_pattern_tiles = !held.tiles;
+    if !held.masks || !held.tiles {
+        // The walk looks for that art while it collects images.
+        walk.images = Some(BTreeMap::new());
+        walk.makes_image = Some(&samples);
+    }
     walk.trace_options = trace_options;
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
@@ -1161,6 +1174,8 @@ struct Printed<'a> {
     omit_masks: bool,
     /// Whether to skip pattern tiles outside raster effects.
     omit_pattern_tiles: bool,
+    /// Whether to skip layers that do not print.
+    omit_non_printing: bool,
     /// Whether the output uses glyph outlines for every clipping region.
     count_clip_fonts: bool,
     /// What applies around the object being walked, without its own effects.
@@ -1518,6 +1533,7 @@ impl<'a> Printed<'a> {
             in_effect: false,
             omit_masks: false,
             omit_pattern_tiles: false,
+            omit_non_printing: false,
             count_clip_fonts: false,
             around: Around::default(),
             objects: HashSet::new(),
@@ -1636,6 +1652,9 @@ impl<'a> Printed<'a> {
             return;
         }
         if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
+            return;
+        }
+        if self.omit_non_printing && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
             return;
         }
         let painting = self.painting;
@@ -2312,9 +2331,15 @@ impl<'a> Printed<'a> {
         if self.brushes_only.is_some() {
             return;
         }
-        let Some(blob) = self.d.images.get(&p.key) else { return };
         use vectorcraft_render::placed_document::{ExactPlacedArt, exact_placed_art};
 
+        let Some(blob) = self.d.images.get(&p.key) else {
+            let preview = self.preview_key(&p.key);
+            if let Some(out) = &mut self.fallbacks {
+                out.placed_without_file.insert(preview);
+            }
+            return;
+        };
         let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
             Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
             Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
@@ -2353,15 +2378,19 @@ impl<'a> Printed<'a> {
             out.image_read_limit.extend(inside.image_read_limit);
             out.placed.extend(inside.placed);
             out.placed_read_limit.extend(inside.placed_read_limit);
+            out.placed_without_file.extend(inside.placed_without_file);
         }
     }
 
     /// The art that placed document `p`, object `n`, shows. One that shows nothing, because it is past the
-    /// limits of drawing and has no preview, is recorded, and so is that a file is not mounted.
+    /// limits of drawing and has no preview or because its file is not in the document, is recorded, and so
+    /// is that a file is not mounted.
     fn placed_art(&mut self, n: &Node, p: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
         let art = p.art_in(n, Some(self.d));
         let left_out = art.is_empty() && self.d.placed_left_out(&p.key);
-        let uninspected = !self.d.prepared_placement(&p.key) && self.d.images.contains_key(&p.key);
+        let unmounted = !self.d.prepared_placement(&p.key);
+        let without_file = art.is_empty() && unmounted && !self.d.images.contains_key(&p.key);
+        let uninspected = unmounted && self.d.images.contains_key(&p.key);
         let preview = self.preview_key(&p.key);
         if self.painting
             && let Some(out) = &mut self.fallbacks
@@ -2369,6 +2398,8 @@ impl<'a> Printed<'a> {
             out.uninspected |= uninspected;
             if left_out {
                 out.placed_left_out.insert(preview);
+            } else if without_file {
+                out.placed_without_file.insert(preview);
             }
         }
         art
