@@ -277,6 +277,59 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
     Ok(snapped)
 }
 
+/// Route the connectors in stored art to the ports of the symbols the edit changed since `before`. A new
+/// route in a symbol's art changes the size of its instances and inline graphics on the layers. The
+/// connectors and the type there follow, `resolved` with them, and so does the symbol being edited. Returns
+/// whether art that followed the routes was snapped back to the pixel grid.
+fn refresh_stored_connectors(
+    before: &Document,
+    doc: &mut Arc<Document>,
+    selection: &mut Selection,
+    resolved: &mut Option<cmd::inline::Resolved>,
+    wrap: &mut cmd::textwrap::WrapRefreshBudget,
+) -> Result<bool> {
+    let mut snapped = false;
+    let mut settled: Option<Arc<Document>> = None;
+    // Writing back the symbol being edited can move ports in other stored art.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let before_route = doc.clone();
+        if !cmd::connector::refresh_stored(settled.as_deref().unwrap_or(before), doc, wrap)? {
+            break;
+        }
+        settled = Some(doc.clone());
+        snapped |= refresh_connectors_after_art(doc, selection, wrap)?;
+        refresh_blend_matches(&before_route, doc);
+        let (laid_out, layout_snap) = refresh_edit_text_layout(doc, resolved.as_ref(), &before_route, wrap)?;
+        if laid_out.is_some() {
+            *resolved = laid_out;
+        }
+        snapped |= layout_snap;
+        // The layout wrote the symbol being edited back, which moves the ports of its instances.
+        if doc.symbol_edit.is_some() {
+            snapped |= refresh_connectors_after_layout(doc, selection, wrap)?;
+        }
+    }
+    Ok(snapped)
+}
+
+/// Reroute connectors to the ports that [`refresh_edit_text_layout`] moved, and write the new routes on an
+/// editing layer back to the symbol or the opacity mask. Returns whether art that followed the routes was
+/// snapped back to the pixel grid.
+fn refresh_connectors_after_layout(doc: &mut Arc<Document>, selection: &mut Selection, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<bool> {
+    let before_route = doc.clone();
+    let mut snapped = refresh_connectors_after_art(doc, selection, wrap)?;
+    // The new routes can be in blend keys.
+    refresh_blend_matches(&before_route, doc);
+    let doc = Arc::make_mut(doc);
+    if doc.symbol_edit.is_some() {
+        snapped |= cmd::symboledit::sync(&before_route, doc, wrap)?;
+    }
+    if doc.mask_edit.is_some() {
+        cmd::maskedit::sync(doc);
+    }
+    Ok(snapped)
+}
+
 /// Refresh text that follows the edit. Reports whether writing the symbol back snapped its
 /// geometry or rounded a painted stroke.
 fn refresh_edit_text_layout(
@@ -562,17 +615,7 @@ fn refresh_after_edit(
         snapped |= layout_snap;
         // Final symbol art, Shaper fills and Dimension lines can move ports.
         if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
-            let before_route = doc.clone();
-            snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
-            // The new routes can be in blend keys.
-            refresh_blend_matches(&before_route, doc);
-            let doc = Arc::make_mut(doc);
-            if doc.symbol_edit.is_some() {
-                snapped |= cmd::symboledit::sync(&before_route, doc, &mut wrap)?;
-            }
-            if doc.mask_edit.is_some() {
-                cmd::maskedit::sync(doc);
-            }
+            snapped |= refresh_connectors_after_layout(doc, selection, &mut wrap)?;
         }
         Ok(())
     })();
@@ -587,6 +630,7 @@ fn refresh_after_edit(
     synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+    snapped |= refresh_stored_connectors(before, doc, selection, &mut resolved, &mut wrap)?;
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
