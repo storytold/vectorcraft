@@ -164,7 +164,7 @@ fn save_timestamped_copy(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|f| !f.is_empty())
             .ok_or_else(|| bad(C, "the document has never been saved: give `folder`"))?,
     };
-    let stem = fileio::file_stem(st.path.as_deref().unwrap_or(&st.doc.title));
+    let stem = st.save_stem();
     let given = date_param(p, "time", C)?;
     let t = clock_date(s, "time", given).ok_or_else(|| bad(C, "there is no clock here: give `time` (Unix seconds)"))?;
     let [y, mo, d, h, mi, _] = vectorcraft_doc::metadata::civil(t);
