@@ -5446,7 +5446,7 @@ fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
 }
 
 #[test]
-fn a_double_click_on_repeated_art_opens_its_style() {
+fn a_double_click_on_repeated_art_opens_its_options() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind, RepeatSpec};
     let mut doc = Document::new(200.0, 200.0);
@@ -5458,7 +5458,7 @@ fn a_double_click_on_repeated_art_opens_its_style() {
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::Repeat(repeat))).unwrap();
     let (selection, paint) = (Selection::default(), paint());
     let actions = SelectionTool::default().pointer(&cx(&doc, &selection, &paint), &ev(PointerKind::DoubleClick, 70.0, 70.0));
-    assert_eq!(actions, [Action::Dialog("repeaterStyle".into(), json!({ "id": id.0 }))]);
+    assert_eq!(actions, [Action::Dialog("repeaterOptions".into(), json!({ "id": id.0 }))]);
 }
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show

@@ -56,7 +56,7 @@ pub(crate) mod raster_effects;
 pub(crate) mod rearrange_artboards;
 pub(crate) mod recolor;
 pub(crate) mod relink;
-pub(crate) mod repeater_style;
+pub(crate) mod repeater_options;
 pub(crate) mod revolve;
 pub(crate) mod revolve_gizmo;
 pub(crate) mod saturate;
