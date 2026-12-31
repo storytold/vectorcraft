@@ -129,6 +129,7 @@ pub mod edit_views {
     mod tests;
 }
 pub(crate) mod effect;
+mod offset_preview;
 pub(crate) mod effect_adjust {
     #[cfg(test)]
     pub(crate) use vectorcraft_ui_dialogs::effect_adjust::testing::*;

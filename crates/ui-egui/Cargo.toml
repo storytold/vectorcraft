@@ -152,6 +152,8 @@ vectorcraft-testkit = { workspace = true }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["swatch-scans", "visual-box-count", "image-room"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+# The offsets the effect dialog's preview makes on its own threads.
+vectorcraft-effects = { workspace = true, features = ["work-count"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }

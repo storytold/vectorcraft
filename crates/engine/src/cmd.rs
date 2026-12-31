@@ -1098,6 +1098,9 @@ pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 /// The Pathfinder Options a new Pathfinder effect takes (`effect.apply`).
 pub use effectcmd::pathfinder_effect_options;
 
+/// The offsets of a preview of the Offset Path effect, made off the UI thread.
+pub use effectcmd::OffsetRun;
+
 /// What the steps of an action editor need for an effect: the defaults of a new step, and the check of
 /// an effect's `params`.
 pub use effectcmd::{set_new_effect_step_defaults, validate_effect_params};
