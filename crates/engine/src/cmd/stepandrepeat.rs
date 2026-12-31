@@ -114,6 +114,13 @@ fn sheet_param(p: &Value) -> Result<Option<Rect>> {
 
 fn bridge_params(p: &Value) -> Result<Option<bridges::Bridges>> {
     let Some(bridge) = super::given(p, "bridges") else { return Ok(None) };
+    let known = |key: &str| matches!(key, "width" | "count" | "spacing" | "placement");
+    // A step saved when other keys were left out plays as it did then.
+    if !super::is_reading_saved_step()
+        && let Some(key) = bridge.as_object().and_then(|bridge| bridge.keys().find(|key| !known(key)))
+    {
+        return Err(bad(CMD, format!("unknown key `{key}` in `bridges`; it takes: width, count, spacing, placement")));
+    }
     let width = bridge
         .get("width")
         .and_then(Value::as_f64)

@@ -593,8 +593,13 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
     // the 258 pt outline, and 5 pt with 100%.
     vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush("Sparse", 10000.0), brush("Dense", 100.0)]);
 
-    let triangle = |s: &mut Session, brush: &str| {
-        let triangle = id(run(s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let triangle = |s: &mut Session, brush: &str, compound: bool| {
+        let mut triangle = id(run(s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+        if compound {
+            let hole = id(run(s, "path.create", json!({"d": "M5 5 V15 L15 5 Z"})));
+            run(s, "select.set", json!({"ids": [triangle.0, hole.0]}));
+            triangle = id(run(s, "object.compoundPath.make", json!({})));
+        }
         let node = node_mut(s, triangle);
         node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
         node.appearance.stroke_mut().unwrap().brush = Some(brush.into());
@@ -602,10 +607,12 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
         em(s, triangle)
     };
 
-    let sparse = triangle(&mut s, "Sparse");
-    assert!(sparse.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{sparse:?}");
-    let dense = triangle(&mut s, "Dense");
-    assert!(dense.center().distance(Point::new(300.0, 300.0)) > 1.0, "{dense:?}");
+    for compound in [false, true] {
+        let sparse = triangle(&mut s, "Sparse", compound);
+        assert!(sparse.center().distance(Point::new(300.0, 300.0)) < 1e-6, "compound {compound}: {sparse:?}");
+        let dense = triangle(&mut s, "Dense", compound);
+        assert!(dense.center().distance(Point::new(300.0, 300.0)) > 1.0, "compound {compound}: {dense:?}");
+    }
 }
 
 #[test]

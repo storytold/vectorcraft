@@ -743,7 +743,12 @@ fn read_text(app: &mut VectorcraftApp, held: Option<Vec<u8>>, failed: Option<Fai
     // Something else may have dropped the copy since, with no later Copy or Cut.
     let dropped = |copied| app.clipboard_publishing.latest() == copied && app.unwritten_copy_unchecked().is_none();
     if let Some(failed) = failed.filter(|failed| !dropped(failed.copied)) {
-        if failed.held == held {
+        // A paste event brings the text with LF line ends, a read with the clipboard's own.
+        let same = match (&held, &failed.held) {
+            (Some(now), Some(then)) => now == then || std::str::from_utf8(now).is_ok_and(|now| crate::fields::is_held(now, then)),
+            (now, then) => now == then,
+        };
+        if same {
             return Some(failed.text.unwrap_or_default());
         }
         // As `holds_unwritten_copy`: only other text shows another app's copy.

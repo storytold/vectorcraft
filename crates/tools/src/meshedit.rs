@@ -10,7 +10,7 @@
 //! mesh lines through the picked points, or the picked anchors of an outline (`edit.clear`).
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Vec2};
@@ -83,8 +83,8 @@ pub enum EditPoints<'a> {
     Outline(Cow<'a, PathData>),
 }
 
-/// What the numbers of a node's [`EditPoints`] depend on: in two versions of the node with equal
-/// layouts they name the same points.
+/// What the numbers of a node's [`EditPoints`] depend on: two versions of the node with other layouts number
+/// other points ([`EditPoints::keeps_numbers`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointLayout {
     /// A grid's rows and columns of patches.
@@ -168,6 +168,31 @@ impl<'a> EditPoints<'a> {
             Self::Grid(g) => PointLayout::Grid(g.rows, g.cols),
             Self::Outline(path) => PointLayout::Outline(path.subpaths.iter().map(|sp| sp.anchors.len()).collect()),
         }
+    }
+
+    /// Whether the numbers of these points still name the same ones in `now`, another version of the object: the
+    /// layouts are equal, and no point is found under the number of another one while the first and the last point
+    /// stay, as when one line of a mesh was removed and another added. An object moved, turned or reflected keeps its
+    /// numbers, and so do points moved together by one distance, or that traded places, inside it.
+    pub fn keeps_numbers(&self, now: &EditPoints<'_>) -> bool {
+        if self.layout() != now.layout() {
+            return false;
+        }
+        let points: Vec<(Point, Point)> = self.each().zip(now.each()).collect();
+        let stays = |ends: Option<&(Point, Point)>| ends.is_none_or(|(then, now)| then == now);
+        if !stays(points.first()) || !stays(points.last()) {
+            return true;
+        }
+        let place = |p: Point| (p.x.to_bits(), p.y.to_bits());
+        let moved: Vec<_> = points.iter().filter(|(then, now)| then != now).collect();
+        let Some((then, now)) = moved.first() else { return true };
+        let by = *now - *then;
+        if moved.iter().all(|(then, now)| (*now - *then - by).hypot() < 1e-6) {
+            return true;
+        }
+        let left: HashSet<_> = moved.iter().map(|(then, _)| place(*then)).collect();
+        let taken: HashSet<_> = moved.iter().map(|(_, now)| place(*now)).collect();
+        left == taken || left.is_disjoint(&taken)
     }
 }
 
