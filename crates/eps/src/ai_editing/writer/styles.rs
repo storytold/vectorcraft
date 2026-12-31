@@ -49,7 +49,7 @@ pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp that shows and bends is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const DISTORTED_PATHS: &str = "paths and compound paths with a geometry effect other than a Warp on the object, such as a Distort & Transform effect, are written as their drawn look, without this effect, in the editing data for other apps when the data can't hold it, as with Roughen, Tweak, a Transform with Random or an effect of a plug-in, when it can't hold it with the rest of the object's appearance, as with a Transform, Twist or Free Distort beside another effect, a gradient or an opacity mask, or a Twist or a Transform that scales or turns on an object with a stroke, when the last copy that a Transform makes doesn't show, past the first 256 objects with such copies or 1,000,000 parts drawn for them, when the object limit has no room for the object beside its drawn look, when they define a knockout shape or are clipping paths, and when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects";
-pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, when the outline that the effect draws takes more than 2,000 lines or is too long to compare, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, when the outline that the effect draws takes more than 2,000 lines or is too long to compare, when there is not enough room in the file's outline comparison limits, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const MASK_COMPARISONS: &str = "objects in opacity masks whose effects or dashes are compared with artboards when the file is opened are written as their drawn look, without live effects, in the editing data for other apps past the 2,048 comparisons with artboards that they share with envelopes, images, paths and type, and once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const APPLIED_PATHFINDERS: &str = "groups whose Pathfinder effect the editing data can't hold are written as the pieces it makes, where it can no longer be edited, in the editing data for other apps; their other effects stay live";
@@ -76,9 +76,16 @@ struct Place {
 /// The envelopes counted for the art of each symbol in each place it is written.
 type PlacedEnvelopes = HashMap<(String, Place), usize>;
 
-/// What one drawing of an object takes of the work left for geometry effects, and how many times more that
-/// was taken for it ([`Writer::outlines_fit`]); `None` for one that didn't fit.
-type FittedWork = Option<(vectorcraft_effects::EffectWork, usize)>;
+/// What one drawing takes, how many extra drawings take that much again, and what its outline comparison takes.
+#[derive(Clone, Copy)]
+pub(super) struct FittedDrawing {
+    cost: vectorcraft_effects::EffectWork,
+    extra: usize,
+    comparison: Option<OutlineWork>,
+}
+
+/// The work kept for an object, or `None` if it does not fit.
+pub(super) type FittedWork = Option<FittedDrawing>;
 
 /// What an object about to be written with its style takes ([`Writer::style_room`]).
 struct StyleRoom {
@@ -1008,21 +1015,72 @@ const MAX_COMPARED_DISTANCES: f64 = 4_000_000.0;
 /// The reader's spacing in points between samples along each line.
 const OUTLINE_SAMPLE_SPACING: f64 = 0.125;
 
-/// Check the drawn path or compound path against the reader's line and distance limits. Flatten
-/// curves to within 0.025 points and count one distance per sample in each direction, including
-/// both ends of each line. The reader can check additional distances. Other objects pass this check.
-fn outline_comparable(look: &Node) -> bool {
+/// The lines and distances left for outline comparisons or taken by one comparison.
+#[derive(Clone, Copy, Default)]
+pub(super) struct OutlineWork {
+    pub(super) lines: usize,
+    pub(super) pairs: usize,
+}
+
+impl OutlineWork {
+    /// The reader allows 16 objects' worth of counted and flattened segments and point-to-segment distances per file.
+    pub(super) const FILE: Self = Self { lines: 16 * crate::import::MAX_OUTLINE_LINES, pairs: 16 * 4_000_000 };
+}
+
+/// The reader counts a lone anchor as one segment.
+fn outline_segments(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.segment_count().max(1)).sum()
+}
+
+/// Count the source path and the segments Zig Zag reserves before drawing it. Pucker & Bloat
+/// reserves one output segment per input segment. The members of a compound path or group count as
+/// objects too, at any depth.
+fn outline_reservation(orig: &Node) -> usize {
+    fn counted(n: &Node, times: usize) -> usize {
+        let own = n.path_data().map_or(0, outline_segments).saturating_mul(times).saturating_add(1);
+        n.children().into_iter().flatten().fold(own, |total, child| total.saturating_add(counted(child, times)))
+    }
+    let times = orig
+        .appearance
+        .effects
+        .iter()
+        .filter(|e| e.visible && e.id == "distort.zigZag")
+        .fold(1_usize, |times, e| times.saturating_mul(e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 1));
+    counted(orig, times)
+}
+
+/// The outlines of the paths in the drawn look `look`, a path, a compound path or a group that doesn't
+/// clip of them. Other art has none.
+fn look_outline(look: &Node) -> Option<PathData> {
+    match &look.kind {
+        NodeKind::Path { path, .. } => Some(path.clone()),
+        NodeKind::Compound { .. } => Some(compound_path(look)),
+        NodeKind::Group { children, clip: false } => {
+            Some(PathData::new(children.iter().filter_map(|c| look_outline(c)).flat_map(|p| p.subpaths).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The segments the reader counts in the drawn look `look`: one at least for each path.
+fn look_segments(look: &Node) -> usize {
+    let members: usize = look.children().into_iter().flatten().map(|c| look_segments(c)).sum();
+    members.saturating_add(look.path_data().map_or(0, outline_segments)).max(1)
+}
+
+/// Check the drawn path or compound path against the reader's line and distance limits, and it or a
+/// drawn group against what the file has `left`. Flatten curves to within 0.025 points and count one
+/// distance per sample in each direction, including both ends of each line, at `scale` times the size
+/// of `look`: the reader compares at the document's size, and a large canvas is written smaller. The
+/// reader can check additional distances. Other looks take no work here.
+fn outline_comparable(look: &Node, orig: &Node, left: OutlineWork, scale: f64) -> Option<OutlineWork> {
     use kurbo::{PathEl, Point};
 
-    let path = match &look.kind {
-        NodeKind::Path { path, .. } => path.clone(),
-        NodeKind::Compound { .. } => compound_path(look),
-        _ => return true,
-    };
+    let Some(path) = look_outline(look) else { return Some(OutlineWork::default()) };
     let (mut start, mut last) = (Point::ZERO, Point::ZERO);
     let mut lines = 0;
     let mut distances = 0.0;
-    craft_geom::flatten(path.to_bezpath(), 0.025, |el| {
+    craft_geom::flatten(path.to_bezpath(), 0.025 / scale, |el| {
         let to = match el {
             PathEl::MoveTo(p) => {
                 (start, last) = (p, p);
@@ -1033,10 +1091,23 @@ fn outline_comparable(look: &Node) -> bool {
             _ => return,
         };
         lines += 1;
-        distances += 2.0 * (((to - last).hypot() / OUTLINE_SAMPLE_SPACING).ceil() + 2.0);
+        distances += 2.0 * (((to - last).hypot() * scale / OUTLINE_SAMPLE_SPACING).ceil() + 2.0);
         last = to;
     });
-    lines <= MAX_COMPARED_LINES && distances <= MAX_COMPARED_DISTANCES
+    // The objects of a group are compared each with its own part of the look.
+    let group = matches!(look.kind, NodeKind::Group { .. });
+    let comparable = group || (lines <= MAX_COMPARED_LINES && distances <= MAX_COMPARED_DISTANCES);
+    if !comparable {
+        return None;
+    }
+    // The reader counts the look, then the segments the effect makes and one object, and flattens
+    // both outlines. It also keeps the count of segments that a later effect, such as Convert to
+    // Shape, takes away.
+    let made = outline_segments(&path).saturating_add(1);
+    let made = made.max(outline_reservation(orig));
+    let lines = look_segments(look).saturating_add(made).saturating_add(2 * lines);
+    let work = OutlineWork { lines, pairs: distances as usize + 1 };
+    (work.lines <= left.lines && work.pairs <= left.pairs).then_some(work)
 }
 
 /// Does the reader compare the object's outline for a visible Zig Zag or an active Pucker & Bloat?
@@ -2864,20 +2935,17 @@ impl Writer<'_> {
     /// [`drawn_on_large_canvas`] tells which objects have none. `None` too, with a warning, for an object
     /// whose geometry effects need more than is left for the comparisons ([`Self::outline_fits`],
     /// [`ImageLook::NoWork`]), and for a drawn path whose outline exceeds the reader's line or
-    /// distance limit ([`outline_comparable`]).
+    /// distance limit ([`Self::outline_style_fits`]).
     fn found_style(&mut self, n: &Node, orig: &Node) -> Option<FoundStyle> {
         let warped = warped_image(orig);
         if !warped && !outline_compared(orig) {
             return self.style_read(n, orig);
         }
         // The pieces of an image's drawn look have its id: no style is looked for on them once it is refused.
-        if self.outlines_fit.get(&orig.id) != Some(&None) {
+        if !self.outlines_fit.get(&orig.id).is_some_and(Option::is_none) {
             let mark = self.definitions_mark();
             let style = self.style_read(n, orig)?;
-            if !warped && !brushed(orig) && !outline_comparable(n) {
-                self.outlines_fit.insert(orig.id, None);
-            }
-            if self.outline_fits(orig) {
+            if self.outline_style_fits(n, orig, warped) {
                 return Some(style);
             }
             self.definitions_rollback(mark);
@@ -2885,6 +2953,30 @@ impl Writer<'_> {
         self.drawn_warps += usize::from(warped);
         self.warn(if warped { WARPED_IMAGES } else { OUTLINE_WORK });
         None
+    }
+
+    /// Do the geometry effects of `orig`, drawn as `look`, fit in what is left for the file's outline
+    /// comparisons and in [`Self::outline_fits`]? The comparison's work is taken once for each object.
+    fn outline_style_fits(&mut self, look: &Node, orig: &Node, warped: bool) -> bool {
+        if warped || brushed(orig) {
+            return self.outline_fits(orig);
+        }
+        // The wrap preflight supplies the original object in place of its drawn look.
+        let charge = !std::ptr::eq(look, orig) && self.outlines_fit.get(&orig.id).and_then(|fit| (*fit)?.comparison).is_none();
+        let left = if charge { self.outline_work_left } else { OutlineWork::FILE };
+        let Some(work) = outline_comparable(look, orig, left, self.canvas_scale) else {
+            self.outlines_fit.insert(orig.id, None);
+            return false;
+        };
+        if !self.outline_fits(orig) {
+            return false;
+        }
+        if charge && let Some(Some(fit)) = self.outlines_fit.get_mut(&orig.id) {
+            self.outline_work_left.lines -= work.lines;
+            self.outline_work_left.pairs -= work.pairs;
+            fit.comparison = Some(work);
+        }
+        true
     }
 
     /// Do the geometry effects of `orig` fit in what is left for this file's comparisons with drawn
@@ -2911,13 +3003,13 @@ impl Writer<'_> {
         let taken = match self.outlines_fit.get(&orig.id) {
             Some(None) => return false,
             Some(taken) => *taken,
-            None => self.work_left().work_out(orig).map(|cost| (cost, 0)),
+            None => self.work_left().work_out(orig).map(|cost| FittedDrawing { cost, extra: 0, comparison: None }),
         };
         let extra = self.more_drawings(orig) / 4;
-        let taken = taken.and_then(|(cost, before)| {
-            let more = extra.saturating_sub(before);
-            let work = vectorcraft_effects::EffectWork::new(cost.anchors().saturating_mul(more), cost.lines().saturating_mul(more));
-            self.work_left().take(work).then_some((cost, before.max(extra)))
+        let taken = taken.and_then(|fit| {
+            let more = extra.saturating_sub(fit.extra);
+            let work = vectorcraft_effects::EffectWork::new(fit.cost.anchors().saturating_mul(more), fit.cost.lines().saturating_mul(more));
+            self.work_left().take(work).then_some(FittedDrawing { extra: fit.extra.max(extra), ..fit })
         });
         if taken.is_none() {
             give_back_work(work_in(&mut self.warped_type, &mut self.effect_work), start, &mut self.work_refunds);
@@ -2950,18 +3042,25 @@ impl Writer<'_> {
 
     /// Object `id` isn't written with the style found for it, as its copies or its pages don't fit: what
     /// was taken of [`Self::work_left`] since `start` goes back ([`give_back_work`]), and so does what its
-    /// style took before ([`Self::drawings_fit`]), beyond what [`Self::outlines_fit`] held for it then,
+    /// style took before ([`Self::outline_style_fits`]), beyond what [`Self::outlines_fit`] held for it then,
     /// `fitted`, which is put back there.
     fn work_back(&mut self, id: NodeId, fitted: Option<FittedWork>, start: vectorcraft_effects::EffectWork) {
         let taken = self.outlines_fit.get(&id).copied().flatten();
-        let drawings = |(_, more): (vectorcraft_effects::EffectWork, usize)| more.saturating_add(1);
-        let before = taken.map_or(start, |(cost, more)| {
-            let times = drawings((cost, more)).saturating_sub(fitted.flatten().map_or(0, drawings));
+        let drawings = |fit: FittedDrawing| fit.extra.saturating_add(1);
+        let before = taken.map_or(start, |fit| {
+            let times = drawings(fit).saturating_sub(fitted.flatten().map_or(0, drawings));
+            let cost = fit.cost;
             start.plus(vectorcraft_effects::EffectWork::new(cost.anchors().saturating_mul(times), cost.lines().saturating_mul(times)))
         });
         let given = give_back_work(work_in(&mut self.warped_type, &mut self.effect_work), before, &mut self.work_refunds);
         if !given || taken.is_none() {
             return;
+        }
+        if fitted.flatten().and_then(|fit| fit.comparison).is_none()
+            && let Some(work) = taken.and_then(|fit| fit.comparison)
+        {
+            self.outline_work_left.lines += work.lines;
+            self.outline_work_left.pairs += work.pairs;
         }
         match fitted {
             Some(fitted) => self.outlines_fit.insert(id, fitted),
@@ -4398,7 +4497,7 @@ impl Writer<'_> {
         let Some(name) = name else {
             self.instance_texts_unused(charges);
             // [`OUTLINE_WORK`] tells of a path whose effects don't fit.
-            if full_size && (warped || self.outlines_fit.get(&orig.id) != Some(&None)) {
+            if full_size && (warped || !self.outlines_fit.get(&orig.id).is_some_and(Option::is_none)) {
                 self.lost_path_effects(orig);
             }
             return false;

@@ -977,7 +977,9 @@ pub(super) struct Writer<'a> {
     /// the other objects in opacity masks that are compared with pages, each with what one drawing of it
     /// takes and how many times more that was taken for the drawings after it ([`Self::outline_fits`],
     /// [`Self::drawings_fit`]). `None`: that didn't fit in what was left.
-    outlines_fit: HashMap<NodeId, Option<(vectorcraft_effects::EffectWork, usize)>>,
+    outlines_fit: HashMap<NodeId, styles::FittedWork>,
+    /// What the reader may still spend on outline comparisons for this file.
+    outline_work_left: styles::OutlineWork,
     /// How many more strokes of type with an Art brush may be written live, and how much more brush
     /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
     /// [`crate::import::MAX_BRUSHED_ART`]).
@@ -1257,6 +1259,7 @@ impl<'a> Writer<'a> {
             effect_work: crate::import::save_work(),
             work_refunds: crate::import::save_work(),
             outlines_fit: HashMap::new(),
+            outline_work_left: styles::OutlineWork::FILE,
             art_left: (crate::import::MAX_BRUSHED_TYPE, crate::import::MAX_BRUSHED_ART),
             flow_left: crate::import::MAX_FLOWED_TEXT,
             dash_checks_left: crate::import::MAX_DASH_CHECKS,
@@ -1759,6 +1762,11 @@ impl<'a> Writer<'a> {
         if !self.warnings.iter().any(|x| x == w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn outline_comparison_budget(&mut self) -> (&mut usize, &mut usize) {
+        (&mut self.outline_work_left.lines, &mut self.outline_work_left.pairs)
     }
 
     /// Give back what the reader spends on the brushed paths checked since `c`, except those of the

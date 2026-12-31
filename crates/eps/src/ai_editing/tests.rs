@@ -35241,6 +35241,52 @@ fn a_zig_zag_with_too_many_lines_is_its_drawn_look() {
     }
 }
 
+/// The outline comparison takes from both file limits once per object. A later path that
+/// exceeds either remaining limit keeps its drawn look and triggers the warning.
+#[test]
+fn zig_zag_paths_share_the_files_outline_comparison_budget() {
+    let mut doc = Document::new(200.0, 100.0);
+    let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": 3, "points": "corner"}));
+    let ap = Appearance { effects: vec![zig_zag], ..Appearance::basic(black_fill(), Paint::None, 0.0) };
+    let orig = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 26.0)), ap);
+    let mut next = orig.clone();
+    next.id = doc.alloc_id();
+    put(&mut doc, orig.clone());
+    put(&mut doc, next.clone());
+    let art = baked(&doc).unwrap();
+    let look = art.node(orig.id).unwrap();
+    let next_look = art.node(next.id).unwrap();
+    let writer = || Writer::new(&art, Affine::IDENTITY, (0.0, 0.0));
+    let mut measure = writer();
+    let (lines, pairs) = measure.outline_comparison_budget();
+    (*lines, *pairs) = (512, 8_192);
+    assert!(measure.object_style(look, &orig).is_some());
+    let (lines, pairs) = measure.outline_comparison_budget();
+    let (lines, pairs) = (512 - *lines, 8_192 - *pairs);
+    assert!(lines > 0 && pairs > 0);
+
+    for (line_room, pair_room) in [(lines, 2 * pairs), (2 * lines, pairs)] {
+        let mut w = writer();
+        let (left_lines, left_pairs) = w.outline_comparison_budget();
+        (*left_lines, *left_pairs) = (line_room, pair_room);
+        assert!(w.object_style(look, &orig).is_some());
+        assert!(w.object_style(look, &orig).is_some());
+        let (left_lines, left_pairs) = w.outline_comparison_budget();
+        assert_eq!((*left_lines, *left_pairs), (line_room - lines, pair_room - pairs));
+        assert!(w.object_style(next_look, &next).is_none());
+        assert!(w.warnings.iter().any(|w| w == writer::OUTLINE_WORK));
+    }
+
+    // The drawn look has room, but the live object beside it does not.
+    let mut w = writer();
+    w.max_objects = 1;
+    let (left_lines, left_pairs) = w.outline_comparison_budget();
+    (*left_lines, *left_pairs) = (lines, pairs);
+    w.with_style(look, &orig);
+    let (left_lines, left_pairs) = w.outline_comparison_budget();
+    assert_eq!((*left_lines, *left_pairs), (lines, pairs));
+}
+
 /// A zero-amount Pucker & Bloat stays live on a path with more than 2,000 lines.
 #[test]
 fn a_zero_amount_pucker_and_bloat_stays_live_on_a_path_with_many_lines() {
