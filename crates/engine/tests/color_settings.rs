@@ -4257,20 +4257,63 @@ fn a_turned_linked_png_keeps_its_named_color_space() {
     };
     let exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
     let turned = chunk(b"eXIf", exif);
-    std::fs::write(&plain, [&png[..33], &turned, &png[33..]].concat()).unwrap();
-    std::fs::write(&tagged, [&png[..33], &turned, &chunk(b"sRGB", &[0]), &png[33..]].concat()).unwrap();
+    let padding = chunk(b"vpAg", &vec![0; vectorcraft_doc::source::HEAD]);
+    let named = [&png[..33], &turned, &padding, &chunk(b"sRGB", &[0]), &png[33..]].concat();
+    std::fs::write(&plain, [&png[..33], &turned, &padding, &png[33..]].concat()).unwrap();
+    std::fs::write(&tagged, &named).unwrap();
     let place = |path: &std::path::Path| {
         let mut s = session();
         exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded"}));
         exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
         let reply = exec(&mut s, "file.place", json!({"path": path}));
         assert_eq!(reply["warnings"], json!([]));
-        let (_, pixels, icc) = only_image(&s);
+        let (_, pixels, _) = only_image(&s);
         assert!(pixels.height() > pixels.width());
-        icc
+        s
     };
-    assert!(place(&plain).is_some());
-    assert!(place(&tagged).is_none());
+    let mut placed_plain = place(&plain);
+    let named_profile = only_image(&place(&tagged)).2;
+    assert!(only_image(&placed_plain).2.is_some());
+    assert!(named_profile.is_none());
+    std::fs::write(&plain, named).unwrap();
+    let id = image_nodes(&placed_plain)[0].id.0;
+    assert_eq!(exec(&mut placed_plain, "links.update", json!({"ids": [id]}))["updated"], json!([id]));
+    assert_eq!(only_image(&placed_plain).2, named_profile);
+}
+
+/// A BMP file of one 24-bit pixel with a header of `size` bytes, 108 or 124, of the color space type
+/// `kind`.
+fn typed_bmp(size: u32, kind: &[u8; 4]) -> Vec<u8> {
+    let start = 14 + size;
+    let mut file = b"BM".to_vec();
+    for field in [start + 4, 0, start, size, 1, 1, 0x0018_0001, 0, 4] {
+        file.extend(field.to_le_bytes());
+    }
+    file.resize(start as usize, 0);
+    file[70..74].copy_from_slice(kind);
+    file.extend([90, 20, 200, 0]);
+    file
+}
+
+/// A BMP file whose header says that its colors are sRGB or calibrated RGB keeps them, and one that
+/// says nothing about them takes the document's profile.
+#[test]
+fn a_bmp_that_names_its_color_space_keeps_its_colors() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("typed-bmp");
+    let path = dir.join("pixel.bmp");
+    let profile_of = |size, kind| {
+        std::fs::write(&path, typed_bmp(size, kind)).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::DISPLAY_P3}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        only_image(&s).2
+    };
+    let unnamed = profile_of(124, b" niW");
+    assert_eq!(unnamed.as_deref(), Some(&cms::icc_bytes(cms::DISPLAY_P3).unwrap()[..]));
+    for (size, kind) in [(124, b"BGRs"), (108, b"BGRs"), (108, b"\0\0\0\0")] {
+        assert_eq!(profile_of(size, kind), None, "{size} {kind:?}");
+    }
 }
 
 /// `s` saved in `dir` and opened again from there.
@@ -4500,6 +4543,43 @@ fn shared_link_previews_recover_each_color_rule() {
         .filter(|href| href.starts_with("data:image/"))
         .collect();
     assert_eq!(embedded.len(), 2, "output holds both sets of colors");
+}
+
+#[test]
+fn missing_links_keep_their_shared_preview_in_either_order() {
+    use vectorcraft_doc::{LinkedPixels, NodeKind};
+    let _restore = restored_settings();
+    for missing in [0, 1] {
+        let dir = fresh_dir("missing-shared-link-preview");
+        let paths = [dir.join("first.png"), dir.join("second.png")];
+        let icc = cms::icc_bytes(cms::SRGB).unwrap();
+        let png = tagged_png(&image::RgbImage::from_pixel(300, 40, image::Rgb(GREEN)).into(), &icc);
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "rgb": cms::SRGB}));
+        let ids = paths.each_ref().map(|path| {
+            std::fs::write(path, &png).unwrap();
+            let placed = exec(&mut s, "file.place", json!({"path": path, "link": true}));
+            vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap())
+        });
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Image(im) = &mut doc.node_mut(ids[1 - missing]).unwrap().kind else { panic!("an image") };
+        im.link.as_mut().unwrap().pixels = LinkedPixels::Numbers { rgb: cms::DISPLAY_P3.to_owned() };
+        let original_key = im.key.clone();
+        let preview = doc.images[&original_key].proxy.clone().unwrap();
+        assert_eq!(doc.images.len(), 1);
+        std::fs::remove_file(&paths[missing]).unwrap();
+
+        let opened = opened_again(&mut s, &dir);
+        let doc = &opened.doc().unwrap().doc;
+        let keys = ids.map(|id| {
+            let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { panic!("an image") };
+            &im.key
+        });
+        assert_eq!(keys[missing], &original_key);
+        assert_eq!(doc.images[keys[missing]].bytes, preview);
+        assert_ne!(keys[1 - missing], keys[missing]);
+        assert!(!doc.images[keys[1 - missing]].is_proxy());
+    }
 }
 
 #[test]
@@ -6310,17 +6390,6 @@ fn the_question_about_an_image_file_is_about_its_image() {
     let mut table = [[90; 3]; 256];
     let core_gray = bmp(true, &table);
     table[255] = [90, 90, 91];
-    // A BMP file of one 24-bit pixel with a 124-byte header of the color space type `kind`.
-    let typed_bmp = |kind: &[u8; 4]| {
-        let mut file = b"BM".to_vec();
-        for field in [142u32, 0, 138, 124, 1, 1, 0x0018_0001, 0, 4] {
-            file.extend(field.to_le_bytes());
-        }
-        file.resize(138, 0);
-        file[70..74].copy_from_slice(kind);
-        file.extend([90, 20, 200, 0]);
-        file
-    };
     let mut rgb_bmp = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(4, 4, image::Rgb([90; 3])).write_to(&mut rgb_bmp, image::ImageFormat::Bmp).unwrap();
     // Inks with an alpha channel are read into RGB.
@@ -6405,9 +6474,9 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("core-gray.bmp", core_gray, None),
         ("core-color.bmp", bmp(true, &table), Some((missing, Rgb, None, "assignWorking"))),
         ("rgb.bmp", rgb_bmp.into_inner(), Some((missing, Rgb, None, "assignWorking"))),
-        ("srgb.bmp", typed_bmp(b"BGRs"), Some((missing, Rgb, None, "assignWorking"))),
-        ("embedded.bmp", typed_bmp(b"DEBM"), None),
-        ("linked.bmp", typed_bmp(b"KNIL"), None),
+        ("srgb.bmp", typed_bmp(124, b"BGRs"), Some((missing, Rgb, None, "assignWorking"))),
+        ("embedded.bmp", typed_bmp(124, b"DEBM"), None),
+        ("linked.bmp", typed_bmp(124, b"KNIL"), None),
         ("press.tif", magenta_cmyk_tiff(Some(&press)), Some((mismatch, Cmyk, name_of(&press), "discard"))),
         ("own.tif", magenta_cmyk_tiff(Some(&own_press)), None),
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),

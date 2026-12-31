@@ -1806,7 +1806,7 @@ fn recovered_blobs(d: &Document, sources: &mut RasterSources, held: &BTreeSet<&s
         let assigned = if !held.contains(key.as_str()) && blobs.get(key).is_none_or(|old: &ImageBlob| old.bytes == blob.bytes) {
             key.clone()
         } else {
-            recovery_key(blob, |key| blobs.get(key).or_else(|| d.images.get(key)))
+            recovery_key(blob, None, |key| blobs.get(key).or_else(|| d.images.get(key)))
         };
         source.image.blob = blobs.entry(assigned.clone()).or_insert_with(|| blob.clone()).clone();
         source.image.key = assigned;
@@ -1815,12 +1815,12 @@ fn recovered_blobs(d: &Document, sources: &mut RasterSources, held: &BTreeSet<&s
 }
 
 /// A distinct recovered image uses its content key, with a copy number if the key is occupied.
-fn recovery_key<'a>(blob: &ImageBlob, stored: impl Fn(&str) -> Option<&'a ImageBlob>) -> String {
+fn recovery_key<'a>(blob: &ImageBlob, reserved: Option<&str>, stored: impl Fn(&str) -> Option<&'a ImageBlob>) -> String {
     let content = blob.content_key();
     let copies = (2u64..).map(|n| format!("{content} {n}"));
     std::iter::once(content.clone())
         .chain(copies)
-        .find(|key| stored(key).is_none_or(|old| !old.is_proxy() && old.bytes == blob.bytes))
+        .find(|key| reserved != Some(key.as_str()) && stored(key).is_none_or(|old| !old.is_proxy() && old.bytes == blob.bytes))
         .unwrap_or_else(|| content.clone())
 }
 
@@ -4854,6 +4854,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     let mut moved: Vec<MovedLink> = vec![];
     let groups = groups_by_file(d, None, base, |_| true);
     let previews: BTreeSet<_> = groups.iter().filter(|g| g.document.is_none() && previewing(d, &g.key)).map(|g| g.key.clone()).collect();
+    let mut recovered = OpenImages::new(&groups, &previews);
     let mut reads = OpenReads { room: ReadRoom::of(d, &groups), ..OpenReads::default() };
     let mut groups = groups.into_iter();
     loop {
@@ -4861,7 +4862,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         if vectorcraft_doc::cancel::is_cancelled() {
             return out;
         }
-        let Some(mut g) = groups.next() else { break };
+        let Some(g) = groups.next() else { break };
         let row = rows(std::iter::once(&g), base.doc);
         let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
@@ -4942,12 +4943,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
-                    store_open_image(d, &mut g, blob);
                     let link = f.link_hashed(hash, size, &g.link);
-                    if link != g.link {
-                        set_links(d, &g.ids, &link);
-                        moved.push((g.showing(), false, link));
-                    }
+                    recovered.store(d, g, blob, link, &mut moved);
                     continue;
                 }
                 // Read when the images show the preview, or when the file's details changed.
@@ -4968,7 +4965,9 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
-                    store_open_image(d, &mut g, blob);
+                    let link = f.link(b, &g.link);
+                    recovered.store(d, g, blob, link, &mut moved);
+                    continue;
                 } else if let Some(b) = d.images.get(&g.key).filter(|b| b.proxy.is_none()) {
                     // Linked before links kept a preview.
                     let b = ShownInks::in_document(d, g.own_profile).preview(b.clone());
@@ -4988,6 +4987,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Ok, None) => {}
         }
     }
+    recovered.finish(d, &mut moved);
     set_moved_links(d, moved);
     super::place::document::keep_folders_apart(d);
     // Color masks of images whose files were read again are made for the new pixels.
@@ -4998,9 +4998,59 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     out
 }
 
-fn store_open_image(d: &mut Document, group: &mut Group, blob: ImageBlob) {
-    if d.images.get(&group.key).is_some_and(|old| !old.is_proxy() && old.bytes != blob.bytes) {
-        let key = recovery_key(&blob, |key| d.images.get(key));
+/// A preview shared by different color rules stays in place until all its links have been checked.
+struct OpenImages {
+    mixed: BTreeSet<String>,
+    pending: Vec<(Group, ImageBlob, LinkInfo)>,
+}
+
+impl OpenImages {
+    fn new(groups: &[Group], previews: &BTreeSet<String>) -> Self {
+        let mut first = BTreeMap::new();
+        let mut mixed = BTreeSet::new();
+        for g in groups.iter().filter(|g| g.document.is_none() && previews.contains(&g.key)) {
+            if *first.entry(&g.key).or_insert(&g.link.pixels) != &g.link.pixels {
+                mixed.insert(g.key.clone());
+            }
+        }
+        Self { mixed, pending: Vec::new() }
+    }
+
+    fn store(&mut self, d: &mut Document, group: Group, blob: ImageBlob, link: LinkInfo, moved: &mut Vec<MovedLink>) {
+        if self.mixed.contains(&group.key) {
+            self.pending.push((group, blob, link));
+        } else {
+            store_open_image(d, group, blob, link, false, moved);
+        }
+    }
+
+    fn finish(self, d: &mut Document, moved: &mut Vec<MovedLink>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut recovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (group, _, _) in &self.pending {
+            recovered.entry((group.key.as_str(), group.link.path.as_str())).or_default().push(group.showing());
+        }
+        let mut unresolved: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        d.visit_stored(|n, _| {
+            if let Some((link, key, None)) = linked(n)
+                && self.mixed.contains(key)
+                && !recovered.get(&(key, link.path.as_str())).is_some_and(|shown| shown.iter().any(|what| shows(n, what, false)))
+            {
+                unresolved.entry(key.to_owned()).or_default().insert(link.pixels.clone());
+            }
+        });
+        for (group, blob, link) in self.pending {
+            let keep = unresolved.get(&group.key).is_some_and(|rules| rules.len() > 1 || !rules.contains(&group.link.pixels));
+            store_open_image(d, group, blob, link, keep, moved);
+        }
+    }
+}
+
+fn store_open_image(d: &mut Document, mut group: Group, blob: ImageBlob, link: LinkInfo, keep: bool, moved: &mut Vec<MovedLink>) {
+    if keep || d.images.get(&group.key).is_some_and(|old| !old.is_proxy() && old.bytes != blob.bytes) {
+        let key = recovery_key(&blob, keep.then_some(group.key.as_str()), |key| d.images.get(key));
         let showing = group.showing();
         d.edit_nodes_where(
             |n| shows(n, &showing, false),
@@ -5013,6 +5063,10 @@ fn store_open_image(d: &mut Document, group: &mut Group, blob: ImageBlob) {
         group.key = key;
     }
     store_image(d, &group.key, blob, true);
+    if link != group.link {
+        set_links(d, &group.ids, &link);
+        moved.push((group.showing(), false, link));
+    }
 }
 
 /// Whether an earlier read had `shown`, the groups of its objects one by one, and all of them show the file `f`

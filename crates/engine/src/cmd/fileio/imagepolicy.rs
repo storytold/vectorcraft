@@ -24,6 +24,7 @@
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::FillRule;
@@ -162,22 +163,39 @@ fn stores_untagged_rgb(format: &str, source: Source<'_>, stores_rgb: Option<bool
 
 /// Set [`RasterImage::untagged`] of `img`, which was read from `source`, a file of format `format`,
 /// with what its reader says in `stores_rgb`. A PNG file whose `sRGB` or `cICP` chunk names its color
-/// space is not untagged.
+/// space is not untagged, nor is a BMP file whose header does.
 pub(crate) fn note_untagged(img: &mut RasterImage, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<()> {
     let blob = &img.blob;
     let no_profile = || rgb_icc(&blob.bytes).is_some_and(|icc| !usable_rgb(&icc).is_ok_and(|own| converts(&own)));
-    img.untagged = !blob.is_cmyk()
-        && !blob.is_separated()
-        && no_profile()
-        && !names_color_space(source.head())
-        && stores_untagged_rgb(format, source, stores_rgb)?;
+    img.untagged =
+        !blob.is_cmyk() && !blob.is_separated() && no_profile() && !names_color_space(source) && stores_untagged_rgb(format, source, stores_rgb)?;
     Ok(())
 }
 
-/// Whether `bytes` are a PNG that names a standard color space.
-fn names_color_space(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        && vectorcraft_doc::ppi::png_chunks(bytes).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"sRGB" || kind == b"cICP")
+/// Whether a PNG names a standard color space before its image data, or a BMP does in its header.
+fn names_color_space(source: Source<'_>) -> bool {
+    if source.head().starts_with(b"BM") {
+        return bmp_names_rgb_space(source.head());
+    }
+    if !source.head().starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut at = 8;
+    for _ in 0..4096 {
+        let mut header = [0; 8];
+        if source.reader(at).read_exact(&mut header).is_err() {
+            break;
+        }
+        let [a, b, c, d, kind @ ..] = header;
+        at += 12 + u64::from(u32::from_be_bytes([a, b, c, d]));
+        if at > source.len() || matches!(&kind, b"IDAT" | b"IEND") {
+            break;
+        }
+        if matches!(&kind, b"sRGB" | b"cICP") {
+            return true;
+        }
+    }
+    false
 }
 
 /// What the answer to the [`ProfileQuestion`] about an image file does with its image.
@@ -1016,6 +1034,13 @@ pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
 /// `MBED` or `LINK` then, stored with its last letter first.
 fn bmp_names_profile(file: &[u8]) -> bool {
     file.get(14..18) == Some(&124u32.to_le_bytes()[..]) && matches!(file.get(70..74), Some(b"DEBM" | b"KNIL"))
+}
+
+/// Does the header of BMP `file`, of 108 bytes or more, say that its colors are sRGB (the type `sRGB`,
+/// stored with its last letter first) or calibrated RGB (the type 0)?
+fn bmp_names_rgb_space(file: &[u8]) -> bool {
+    let Some(size) = file.get(14..18).and_then(|field| field.try_into().ok()).map(u32::from_le_bytes) else { return false };
+    size >= 108 && matches!(file.get(70..74), Some(b"BGRs" | b"\0\0\0\0"))
 }
 
 /// Is every color in the color table of BMP `file` a gray? The format has no gray type, so that is

@@ -5324,7 +5324,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
   or `links.replaceEmbedded` embeds it. A gray image, a bitmap from the clipboard, and a PNG file whose `sRGB` or
-  `cICP` chunk names its color space keep their colors, and so do files of the formats above that are converted to sRGB
+  `cICP` chunk names its color space keep their colors. So do BMP files with `LCS_sRGB` or `LCS_CALIBRATED_RGB` in the
+  V4 or V5 header's color-space field, and files of the formats above that are converted to sRGB
   when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
