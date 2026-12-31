@@ -539,7 +539,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-crop-image.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Crop Image (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-crystallize.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-cube.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
-| `assets/icons/dc-curvature.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Curvature tool |
+| `assets/icons/dc-curvature.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Curvature tool |
 | `assets/icons/dc-curvature-circle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (an arch with the circle that touches it at its top, and that circle's center) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-curvature-comb.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Show Curvature Comb, on a custom toolbar |
 | `assets/icons/dc-custom-dictionary.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Custom Dictionary…, on a custom toolbar |
@@ -1069,10 +1069,11 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-pattern-save-copy.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save a Copy of a pattern (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pdf-preset-edit.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | PDF Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-pdf-presets.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › PDF Presets…, on a custom toolbar |
-| `assets/icons/dc-pen.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pen tool |
-| `assets/icons/dc-pen-add.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Add Anchor Point tool; Object › Path › Add Anchor Points, on a custom toolbar |
+| `assets/icons/dc-pen.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pen tool |
+| `assets/icons/dc-pen-add.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Add Anchor Point tool; Object › Path › Add Anchor Points, on a custom toolbar |
 | `assets/icons/dc-pen-close-join.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Smart Pen's Close or Join (a Command Palette command), on a custom toolbar |
-| `assets/icons/dc-pen-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Delete Anchor Point tool; Remove Anchor Points in the Control bar, the contextual bar and on a custom toolbar |
+| `assets/icons/dc-pen-convert.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Anchor Point tool |
+| `assets/icons/dc-pen-delete.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Delete Anchor Point tool; Remove Anchor Points in the Control bar, the contextual bar and on a custom toolbar |
 | `assets/icons/dc-pencil.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pencil tool |
 | `assets/icons/dc-perspective-attach.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Perspective › Attach to Active Plane, on a custom toolbar |
 | `assets/icons/dc-perspective-define.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Perspective Grid › Define Grid…, on a custom toolbar |
@@ -1157,7 +1158,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-quick-actions-reset.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reset Quick Actions (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-pen-pin.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Pin Toolbar Position (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-pen-reset.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reset Toolbar Position (a Command Palette command), on a custom toolbar |
-| `assets/icons/dc-quick-pen.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a line and a half circle with a dot at each point) | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-quick-pen.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft (a pen with a half circle between two points) | MIT OR Apache-2.0 | Quick Pen tool |
 | `assets/icons/dc-quick-pen-arc-larger.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Quick Pen's Increase Arc Size (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-pen-arc-smaller.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Quick Pen's Decrease Arc Size (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-pen-flip-arc.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Quick Pen's Flip Arc (a Command Palette command), on a custom toolbar |
@@ -1390,7 +1391,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-slide-anchor.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-smart-guides.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Smart Guides menu's button and first row; View › Smart Guides › Smart Guides, on a custom toolbar |
 | `assets/icons/dc-smart-guides-preferences.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: two shapes under a guide over two sliders | MIT OR Apache-2.0 | View › Smart Guides › Smart Guides Preferences…, in the Smart Guides menu and on a custom toolbar |
-| `assets/icons/dc-smart-pen.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Smart Pen tool and panel |
+| `assets/icons/dc-smart-pen.svg` | VectorCraft contributors, nib designed by erolka | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Smart Pen tool and panel |
 | `assets/icons/dc-smart-punctuation.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Type › Smart Punctuation…, on a custom toolbar |
 | `assets/icons/dc-smooth.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-smooth-auto.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Smooth › Auto-Smooth (a Command Palette command), on a custom toolbar |
