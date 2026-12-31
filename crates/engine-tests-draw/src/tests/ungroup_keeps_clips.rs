@@ -92,7 +92,7 @@ fn catalog_offers_release_for_a_stray_clipping_path() {
     assert!(release.offered(&s).is_err());
 }
 
-/// Ungroup and Release Clipping Mask run with `ids` or `includeClipGroups` while the catalogue does not offer them for
+/// Ungroup and Release Clipping Mask run with `ids` or `includeClipGroups` while the catalog does not offer them for
 /// the selection, and Ungroup's reason for a kept clip group is the warning that running it gives.
 #[test]
 fn commands_not_offered_for_the_selection_run_with_their_own_params() {

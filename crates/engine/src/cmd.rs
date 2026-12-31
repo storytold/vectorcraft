@@ -288,7 +288,7 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 }
 
 impl CommandSpec {
-    /// Whether menus, controls and the command catalogue offer the command, else why not: its [`Self::enabled`] check,
+    /// Whether menus, controls and the command catalog offer the command, else why not: its [`Self::enabled`] check,
     /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
     /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
     pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
