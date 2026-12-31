@@ -28,6 +28,39 @@ fn revert_shows_warnings_from_the_reloaded_file() {
     assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
 }
 
+/// The status bar and the reply of a save name an open document that places the file and could not be
+/// updated to show it.
+#[test]
+fn a_save_shows_which_document_refused_the_new_version_of_a_placed_file() {
+    use vectorcraft_doc::{NodeKind, links::Preserve};
+
+    let folder = vectorcraft_testkit::TempDir::new("save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    let source = app.session.active_index().unwrap();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("file.place", json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let Some(NodeKind::PlacedDocument(placed)) = doc.node_mut(vectorcraft_doc::NodeId(id)).map(|node| &mut node.kind) else {
+        panic!("not a placed document")
+    };
+    placed.xf = craft_geom::Affine::scale(10_000.0);
+    placed.placement.preserve = Preserve::Transforms;
+    let title = st.title();
+
+    app.session.set_active(source);
+    app.run("artboard.setProps", json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    let reply = app.run("file.save", json!({})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert_eq!(warnings.len(), 1, "{reply}");
+    assert!(warnings[0].contains(&title), "{reply}");
+    assert!(app.ui.status.contains(&warnings[0]), "{}", app.ui.status);
+}
+
 #[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");

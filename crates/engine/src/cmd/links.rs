@@ -5185,8 +5185,10 @@ fn placed_targets(st: &crate::DocState, path: &str) -> PlacedTargets {
 /// Placed documents of the document saved at `path` (document `saved` of `s`) in the other open
 /// documents, in the layers, symbols, graph designs, patterns, opacity masks and the art of the
 /// stored brushes: refresh all matching placements ([`placed_targets`]) in a single Update Links
-/// step per document.
-pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
+/// step per document. → a warning with the reason for each document where placements keep what they
+/// showed: it refuses the step, or the file no longer has the artboard they show. A file that is gone,
+/// or that the document's opener may not read, gives none.
+pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) -> Vec<String> {
     let path = absolute_path(path);
     let targets: Vec<_> = s
         .documents()
@@ -5198,8 +5200,9 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
             (!found.ids.is_empty()).then_some((i, found))
         })
         .collect();
+    let mut warnings = vec![];
     if targets.is_empty() {
-        return;
+        return warnings;
     }
     // Each document is updated as the active one, through its own profiles, without switching
     // tools.
@@ -5207,17 +5210,24 @@ pub(crate) fn refresh_placed(s: &mut Session, saved: u64, path: &str) {
     for (i, found) in targets {
         s.active = Some(i);
         s.sync_front_profiles();
-        if found.found_elsewhere {
+        let mut reasons = vec![];
+        let refreshed = if found.found_elsewhere {
             let roots = caller_roots(&s.documents()[i]);
-            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
-            let _ = crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, Some(Arc::new(found.links)), None));
+            let matched = Some(Arc::new(found.links));
+            crate::file_access::confine(roots.as_ref(), || update_where(s, Some(found.ids), None, matched, None, &mut reasons))
         } else {
-            // test-lint: allow dropped-edit a file that can't be read leaves what its objects show, and links.check reports it
-            let _ = update_where(s, None, Some(&path), None, None);
+            update_where(s, None, Some(&path), None, None, &mut reasons)
+        };
+        reasons.extend(refreshed.err().map(update_files::reason));
+        let title = s.documents()[i].title();
+        let mut told = std::collections::HashSet::new();
+        for reason in reasons.iter().filter(|reason| told.insert(*reason)) {
+            warnings.push(format!("the open document “{title}” could not be updated to show this version of the file: {reason}"));
         }
     }
     s.active = back;
     s.sync_front_profiles();
+    warnings
 }
 
 // ---------- relative paths ----------
@@ -5522,7 +5532,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let ahead = s.update_hand_off.take();
-    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead)
+    update_where(s, ids_param(p, "ids", update_files::CMD)?, None, None, ahead, &mut vec![])
 }
 
 /// Does an image read again for group `g` show its inks through the CMYK profile its file embeds?
@@ -5560,13 +5570,15 @@ fn refreshed_profile_note<'a>(d: &Document, g: &Group, read: &'a Read) -> Option
 /// changed or show their preview), or with `path`, for the placed documents of the file at `path`
 /// whatever their status. The objects in symbols, graph designs, patterns and opacity masks that
 /// show the same content are read again too, of the placed documents there only those with a link in
-/// `matched` when it is given. The files that `ahead` holds are not read again.
+/// `matched` when it is given. The files that `ahead` holds are not read again. `unreadable` gets why
+/// each file that is there could not be read ([`Updated::Unreadable`]).
 fn update_where(
     s: &mut Session,
     ids: Option<Vec<NodeId>>,
     path: Option<&str>,
     matched: Option<Arc<StoredLinks>>,
     ahead: Option<UpdateRead>,
+    unreadable: &mut Vec<String>,
 ) -> Result<Value> {
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
@@ -5594,6 +5606,10 @@ fn update_where(
         for (group, updated) in file.parts(updated.len()).into_iter().zip(updated) {
             match updated {
                 Updated::Missing => missing.extend(ids_json(&group.ids)),
+                Updated::Unreadable(why) => {
+                    missing.extend(ids_json(&group.ids));
+                    unreadable.push(why);
+                }
                 Updated::Unchanged => unchanged.push(group),
                 Updated::Read(read) => reads.push((group, *read)),
                 Updated::Refused(why) => warnings.push(why),

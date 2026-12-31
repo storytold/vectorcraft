@@ -173,6 +173,88 @@ fn a_save_refreshes_placed_documents_found_away_from_their_stored_path() {
     assert_ne!(placed_key(&s, parent, id), before, "the file found beside the document is read again");
 }
 
+/// A save whose file a document can't take, here since it would reach past the canvas, succeeds, and its
+/// reply names that document and the reason. A document that takes the file is updated without a warning.
+#[test]
+fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
+    let dir = Folder::new("placed-refused");
+    let badge = dir.file("badge.vectorcraft");
+    let mut s = session();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    // One document finds the file beside it, one stores its path, and one shows it at its own size.
+    let mut placed = vec![];
+    for (name, elsewhere, scale) in [("found", true, 10_000.0), ("stored", false, 10_000.0), ("small", false, 1.0)] {
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = if elsewhere {
+            place_badge(&mut s, &badge, None)
+        } else {
+            NodeId(s.execute("file.place", &json!({"path": badge, "link": true})).unwrap()["ids"][0].as_u64().unwrap())
+        };
+        let parent = s.active_index().unwrap();
+        let st = s.doc_mut().unwrap();
+        st.path = Some(dir.file(&format!("{name}.vectorcraft")));
+        let Some(NodeKind::PlacedDocument(p)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).map(|node| &mut node.kind) else {
+            panic!("not a placed document")
+        };
+        p.xf = craft_geom::Affine::scale(scale);
+        p.placement.preserve = vectorcraft_doc::links::Preserve::Transforms;
+        placed.push((parent, id, placed_key(&s, parent, id).to_owned()));
+    }
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    let warning = |name: &str| {
+        let reason = crate::session::OUT_OF_RANGE;
+        format!("the open document “{name}.vectorcraft” could not be updated to show this version of the file: {reason}")
+    };
+    assert_eq!(saved["warnings"], json!([warning("found"), warning("stored")]));
+    assert!(!s.doc().unwrap().is_dirty(), "the file is saved");
+    let updated: Vec<bool> = placed.iter().map(|(parent, id, before)| placed_key(&s, *parent, *id) != before).collect();
+    assert_eq!(updated, [false, false, true]);
+}
+
+/// The warnings of the documents a save could not update follow what the file itself loses.
+#[test]
+fn the_warnings_of_documents_not_updated_follow_those_of_the_file() {
+    let mut reply = json!({"path": "a.vectorcraft", "warnings": ["the file's own"]});
+    crate::cmd::fileio::add_save_warnings(&mut reply, vec![]);
+    assert_eq!(reply["warnings"], json!(["the file's own"]));
+    crate::cmd::fileio::add_save_warnings(&mut reply, vec!["a document's".into()]);
+    assert_eq!(reply, json!({"path": "a.vectorcraft", "warnings": ["the file's own", "a document's"]}));
+}
+
+/// A save of a file without the artboard that a placement shows tells of it. A placement of the artboard
+/// that is still there is updated.
+#[test]
+fn a_save_tells_of_a_placed_artboard_the_file_no_longer_has() {
+    let dir = Folder::new("placed-artboard-gone");
+    let badge = dir.file("badge.vectorcraft");
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut place_page = |page: u32| {
+        let placed = s.execute("file.place", &json!({"path": badge, "link": true, "page": page})).unwrap();
+        NodeId(placed["ids"][0].as_u64().unwrap())
+    };
+    let (kept, gone) = (place_page(1), place_page(2));
+    let parent = s.active_index().unwrap();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let before = [kept, gone].map(|id| placed_key(&s, parent, id).to_owned());
+
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("artboard.delete", &json!({"index": 1})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    let warning =
+        "the open document “doc.vectorcraft” could not be updated to show this version of the file: page 2: `badge.vectorcraft` has 1 artboard";
+    assert_eq!(saved["warnings"], json!([warning]));
+    let after = [kept, gone].map(|id| placed_key(&s, parent, id).to_owned());
+    assert_eq!([after[0] == before[0], after[1] == before[1]], [false, true]);
+}
+
 /// Placements with the same stored path and content refresh according to their own relative paths.
 /// A placement that stores the saved path refreshes in the same undo step.
 #[test]

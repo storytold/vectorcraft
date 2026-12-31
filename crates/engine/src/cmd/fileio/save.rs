@@ -1895,8 +1895,10 @@ impl SaveJob {
     }
 
     /// [`SaveJob::finish`] for document `uid` of `s`, if it is still open; a file that became
-    /// its own also ends its Data Recovery copy if no unsaved edits remain.
-    pub fn complete(self, s: &mut Session, uid: u64) {
+    /// its own also ends its Data Recovery copy if no unsaved edits remain. → a warning for each other
+    /// open document that places the file and could not be updated to show it, for the reply
+    /// ([`add_save_warnings`]).
+    pub fn complete(self, s: &mut Session, uid: u64) -> Vec<String> {
         let saved = self.plan.retargets() && self.plan.path.is_some();
         if saved && self.plan.format.id == "vectorcraft" {
             let mut last = self.plan.options.clone();
@@ -1921,13 +1923,20 @@ impl SaveJob {
             // Also when the document closed while its file was being written.
             s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
-        if let Some(path) = written {
-            if native {
-                s.arrowheads_saved(&path);
-                s.bevels_saved(&path);
-            }
-            crate::cmd::links::refresh_placed(s, uid, &path);
+        let Some(path) = written else { return vec![] };
+        if native {
+            s.arrowheads_saved(&path);
+            s.bevels_saved(&path);
         }
+        crate::cmd::links::refresh_placed(s, uid, &path)
+    }
+}
+
+/// Add `warnings`, from [`SaveJob::complete`], after those in the reply `out` of [`SaveJob::write`], an
+/// object with a list of `warnings`.
+pub fn add_save_warnings(out: &mut Value, warnings: Vec<String>) {
+    if let Some(all) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+        all.extend(warnings.into_iter().map(Value::from));
     }
 }
 
@@ -1936,8 +1945,8 @@ impl SaveJob {
 pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let job = save_job(s, plan)?;
     let uid = s.doc()?.uid;
-    let out = job.write(write)?;
-    job.complete(s, uid);
+    let mut out = job.write(write)?;
+    add_save_warnings(&mut out, job.complete(s, uid));
     Ok(out)
 }
 
@@ -2089,7 +2098,7 @@ fn save_unless(
     if stopped {
         return Ok(out);
     }
-    job.complete(s, uid);
+    add_save_warnings(&mut out, job.complete(s, uid));
     if let (Some(path), Some((metadata, digest))) = (target, wrote) {
         s.note_saved_file(SavedFile { uid, path, metadata, digest, scope: crate::file_access::ScopeHandle::capture_roots() });
     }

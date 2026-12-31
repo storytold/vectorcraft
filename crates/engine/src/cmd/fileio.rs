@@ -177,9 +177,10 @@ pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Readi
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use save::COPY_INCOMPLETE;
 pub use save::{
-    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
-    file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
-    save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, add_save_warnings, dialog_folder, documents_dialog_folder,
+    export_folder, file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters,
+    save_format, save_job, save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder,
+    templates_folder,
 };
 pub(crate) use save::{job_for, save_to_new_names, tells_of_previews};
 pub use screens::{
