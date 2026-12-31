@@ -165,6 +165,7 @@ fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<
             store.paint(painter, rect, &state, &ThumbPaint::default());
         })
     });
+    crate::graphics::note_drawing(ui.ctx(), grid.response.response.id);
     grid.response.events.iter().find_map(|event| match event {
         CollectionEvent::Delete(keys) => keys.iter().copied().find(|key| selection.items.first() == Some(key)),
         _ => None,
