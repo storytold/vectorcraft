@@ -141,6 +141,13 @@ fn the_view_option_marks_the_centers_of_deselected_objects() {
     app.run("select.none", json!({})).unwrap();
     assert_eq!(centers_shown(&mut app, &ctx), all, "after an undo");
 
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    centers_shown(&mut app, &ctx);
+    app.run("object.move", json!({"dx": 25, "dy": 5})).unwrap();
+    assert!(!centers_shown(&mut app, &ctx).contains(&(30, 30)), "no mark stays where a selected object was");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(centers_shown(&mut app, &ctx), moved, "after a move of the selection");
+
     app.run("view.presentation", json!({})).unwrap();
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::new(), "Presentation Mode");
     app.run("view.presentation", json!({})).unwrap();
