@@ -6835,3 +6835,335 @@ fn preferred_snap_targets_keep_a_shift_move_exactly_on_a_ruler_guide() {
     let (moved, _) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(13.1, 0.0), false);
     assert!(moved_by(moved, (13.0, 0.0)), "near the guide: {moved:?}");
 }
+
+#[test]
+fn an_interior_grab_keeps_an_anchor_landing_over_a_nearer_painted_edge() {
+    use craft_geom::{PathData, kurbo::BezPath};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let moving = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let mut path = BezPath::new();
+    path.move_to((294.0, 178.0));
+    path.line_to((319.0, 178.0));
+    path.line_to((319.0, 237.0));
+    path.line_to((294.0, 237.0));
+    path.line_to((297.0, 198.0));
+    path.close_path();
+    doc.insert(Some(layer), 1, Node::path(moving, PathData::from_bezpath(&path), Appearance::default_art())).unwrap();
+
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let start = Point::new(306.5, 207.5);
+    let proposed = Vec2::new(-200.0, -100.0);
+    let anchor_move = Vec2::new(-197.0, -98.0);
+    for anchor_path_labels in [true, false] {
+        let cx = ToolContext {
+            anchor_path_labels,
+            snap_to_stroke_edges: true,
+            snap_moved_nearest: true,
+            snap_tangent: false,
+            snap_to_point: false,
+            spacing_guides: false,
+            snapping_tolerance: 4.0,
+            ..cx(&doc, &selection, &paint)
+        };
+        let mut snap = MoveSnap::new(&cx);
+        let painted = snap.targets.as_ref().unwrap().of(&cx);
+        let (painted_shift, ..) = painted
+            .snap_stroke_move(
+                start + proposed,
+                snap.edges.unwrap() + proposed,
+                None,
+                cx.snap_tol(),
+                None,
+                OrdinaryMoveContact::Coupled(anchor_move - proposed),
+            )
+            .expect("the nearer painted edge would otherwise win");
+        assert!(painted_shift.hypot() < (anchor_move - proposed).hypot());
+        let (shift, guides) = snap.snap(&cx, start, proposed, false);
+        assert!(moved_by(shift, (-197.0, -98.0)), "{anchor_path_labels}: {shift:?}");
+        let point_label = |g: &Overlay| matches!(g, Overlay::Label { text, .. } if matches!(text.as_str(), "anchor" | "corner"));
+        assert_eq!(guides.iter().any(point_label), anchor_path_labels);
+    }
+}
+
+#[test]
+fn a_stroke_entering_the_view_can_snap_a_move_already_in_progress() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let mut doc = Document::new(1200.0, 400.0);
+    let layer = doc.layers[0].id;
+    let (moving, target) = (doc.alloc_id(), doc.alloc_id());
+    let bounds = Rect::new(100.0, 135.0, 120.0, 155.0);
+    doc.insert(Some(layer), 0, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    let path = craft_geom::shapes::line(Point::new(800.0, 100.0), Point::new(800.0, 220.0));
+    doc.insert(Some(layer), 1, Node::path(target, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0))).unwrap();
+
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let screen =
+        crate::ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (400.0, 400.0), bars: (0.0, 0.0) };
+    let cx = ToolContext {
+        screen: Some(screen),
+        snap_to_stroke_edges: true,
+        snap_to_point: false,
+        snap_moved_nearest: false,
+        snap_tangent: false,
+        spacing_guides: false,
+        snapping_tolerance: 4.0,
+        ..cx(&doc, &selection, &paint)
+    };
+    let start = bounds.center();
+    let mut snap = MoveSnap::new(&cx);
+    let (_, before) = snap.snap(&cx, start, Vec2::new(50.0, 0.0), false);
+    assert!(!before.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+
+    let shown = ToolContext { screen: Some(crate::ScreenFrame { origin: Point::new(650.0, 0.0), ..screen }), ..cx };
+    let (shift, guides) = snap.snap(&shown, start, Vec2::new(674.6, 0.0), false);
+    assert!(moved_by(shift, (675.0, 0.0)), "{shift:?}");
+    assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+
+    // The same painted edge is no target when Shared Points moves its path too.
+    let mut joined = MoveSnap::with_neighbors(&cx, false, vec![target]);
+    let (shift, guides) = joined.snap(&shown, start, Vec2::new(674.6, 0.0), false);
+    assert!(moved_by(shift, (674.6, 0.0)), "{shift:?}");
+    assert!(!guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+}
+
+#[test]
+fn a_move_can_land_on_two_inner_stroke_edges() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    doc.insert(Some(layer), 1, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let drag = |doc: &Document, left: f64, top: f64, enabled: bool| {
+        let cx = ToolContext {
+            snap_to_stroke_edges: enabled,
+            snap_to_point: false,
+            snap_moved_nearest: false,
+            snap_tangent: false,
+            spacing_guides: false,
+            snapping_tolerance: 4.0,
+            ..cx(doc, &selection, &paint)
+        };
+        let by = Vec2::new(left - bounds.x0, top - bounds.y0);
+        let (delta, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), by, false);
+        (bounds + delta, guides)
+    };
+    let (off, _) = drag(&doc, 105.0, 105.6, false);
+    assert!((off.y0 - 105.6).abs() < 1e-6);
+    for (x, y) in [(105.0, 105.6), (105.6, 105.0)] {
+        let (landed, guides) = drag(&doc, x, y, true);
+        assert!((landed.x0 - 105.0).abs() < 1e-6 && (landed.y0 - 105.0).abs() < 1e-6, "{landed:?}");
+        let labels = guides.iter().filter(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge"));
+        assert_eq!(labels.count(), 2);
+    }
+    let (outside, _) = drag(&doc, 105.0, 109.5, true);
+    assert!((outside.y0 - 109.5).abs() < 1e-6);
+}
+
+#[test]
+fn a_nearer_object_alignment_leaves_the_other_axis_for_a_stroke() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    doc.insert(Some(layer), 1, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    let other = doc.alloc_id();
+    let rect = Rect::new(104.8, 260.0, 164.8, 320.0);
+    doc.insert(Some(layer), 2, Node::path(other, craft_geom::shapes::rectangle(rect), Appearance::default_art())).unwrap();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    for enabled in [false, true] {
+        let cx = ToolContext {
+            snap_to_stroke_edges: enabled,
+            snap_to_point: false,
+            snap_moved_nearest: false,
+            snap_tangent: false,
+            spacing_guides: false,
+            snapping_tolerance: 4.0,
+            ..cx(&doc, &selection, &paint)
+        };
+        let by = Vec2::new(104.7 - bounds.x0, 105.6 - bounds.y0);
+        let (delta, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), by, false);
+        let top = if enabled { 105.0 } else { 105.6 };
+        assert!(moved_by(delta, (104.8 - bounds.x0, top - bounds.y0)), "{delta:?}");
+        let on_line = |x: f64| (x - 104.8).abs() < 1e-6;
+        assert!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if on_line(a.x) && on_line(b.x))));
+        let has_edge = guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge"));
+        assert_eq!(has_edge, enabled);
+    }
+}
+
+#[test]
+fn a_painted_edge_move_keeps_orthogonal_object_alignment_and_spacing() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    doc.insert(Some(layer), 1, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let cx = ToolContext {
+        snap_to_stroke_edges: true,
+        snap_to_point: false,
+        snap_moved_nearest: false,
+        snap_tangent: false,
+        spacing_guides: false,
+        snapping_tolerance: 4.0,
+        ..cx(&doc, &selection, &paint)
+    };
+    let start = bounds.center();
+    let stroke_label = |g: &Overlay| matches!(g, Overlay::Label { p, text, .. } if (p.x - 205.0).abs() < 1e-6 && text == "stroke edge");
+    let proposed = Vec2::new(205.4 - bounds.x0, 101.5 - bounds.y0);
+    for stroke in [false, true] {
+        let cx = ToolContext { snap_to_stroke_edges: stroke, ..cx };
+        let (by, guides) = MoveSnap::new(&cx).snap(&cx, start, proposed, false);
+        let left = if stroke { 205.0 } else { 205.4 };
+        assert!(moved_by(by, (left - bounds.x0, 100.0 - bounds.y0)), "{stroke}: {by:?}");
+        assert_eq!(guides.iter().any(stroke_label), stroke);
+        assert!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == 100.0 && b.y == 100.0)));
+    }
+
+    let mut spaced = doc.clone();
+    for (index, y) in [89.0, 151.0].into_iter().enumerate() {
+        let id = spaced.alloc_id();
+        let path = craft_geom::shapes::rectangle(Rect::new(210.0, y, 230.0, y + 20.0));
+        spaced.insert(Some(layer), 2 + index, Node::path(id, path, Appearance::default_art())).unwrap();
+    }
+    // No Y alignment is in reach. Spacing gives two 11-point gaps in the column.
+    let proposed = Vec2::new(205.4 - bounds.x0, 120.5 - bounds.y0);
+    for spacing in [false, true] {
+        let cx = ToolContext { doc: &spaced, spacing_guides: spacing, ..cx };
+        let (by, guides) = MoveSnap::new(&cx).snap(&cx, start, proposed, false);
+        let top = if spacing { 120.0 } else { 120.5 };
+        assert!(moved_by(by, (205.0 - bounds.x0, top - bounds.y0)), "{spacing}: {by:?}");
+        assert!(guides.iter().any(stroke_label));
+        for (y0, y1) in [(109.0, 120.0), (140.0, 151.0)] {
+            let gap = |g: &Overlay| matches!(g, Overlay::Line { a, b, .. } if a.x == b.x && a.y == y0 && b.y == y1);
+            assert_eq!(guides.iter().any(gap), spacing);
+        }
+    }
+}
+
+#[test]
+fn a_painted_edge_move_keeps_the_orthogonal_ruler_even_at_zero_stroke_travel() {
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let id = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    let path = craft_geom::shapes::rectangle(bounds);
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    appearance.stroke_mut().unwrap().width = 16.0;
+    doc.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, appearance)).unwrap();
+
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    // Preview bounds extend eight points past the geometric edge. The stroke contact still uses
+    // the geometric X edge, while the ruler follows the selected bounds mode on Y.
+    let cases = [(false, 151.0, 1.0, true), (false, 150.0, 0.0, true), (true, 159.0, 1.0, true), (false, 159.0, 0.0, false)];
+    for (preview_bounds, y, dy, ruler_visible) in cases {
+        let mut doc = doc.clone();
+        doc.add_ruler_guide(&vectorcraft_doc::Guide::new(false, y));
+        doc.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 216.0));
+        let cx = ToolContext { snap_to_stroke_edges: true, preview_bounds, ..cx(&doc, &selection, &paint) };
+        for dx in [-54.6, -55.0] {
+            let (shift, guides) = MoveSnap::new(&cx).snap(&cx, bounds.center(), Vec2::new(dx, 0.0), false);
+            assert!((shift - Vec2::new(-55.0, dy)).hypot() < 1e-6, "{preview_bounds} {y}: {shift:?}");
+            assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "stroke edge")));
+            assert_eq!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == y && b.y == y)), ruler_visible);
+            assert!(!guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.x == 216.0 && b.x == 216.0)));
+        }
+    }
+}
+
+#[test]
+fn moving_by_an_anchor_keeps_the_nearer_path_contact() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 8.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(300.0, 300.0, 320.0, 320.0);
+    doc.insert(Some(layer), 1, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    let start = Point::new(300.0, 300.0);
+    let (shift, guides) = MoveSnap::by_anchor(&cx).snap(&cx, start, Point::new(100.1, 137.0) - start, false);
+    assert!((start + shift).distance(Point::new(100.0, 137.0)) < 1e-6);
+    assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "path")));
+
+    let id = doc.alloc_id();
+    let line = craft_geom::shapes::line(Point::new(87.0, 137.0), Point::new(129.0, 137.0));
+    doc.insert(Some(layer), 2, Node::path(id, line, Appearance::default_art())).unwrap();
+    let cx = ToolContext { snap_to_stroke_edges: true, ..crate::testutil::cx(&doc, &selection, &paint) };
+    let (shift, guides) = MoveSnap::by_anchor(&cx).snap(&cx, start, Point::new(96.5, 137.0) - start, false);
+    assert!((start + shift).distance(Point::new(100.0, 137.0)) < 1e-6);
+    assert!(guides.iter().any(|g| matches!(g, Overlay::Label { text, .. } if text == "intersect")));
+}
+
+#[test]
+fn the_nearer_alignment_keeps_its_axis_when_a_ruler_holds_the_other() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Guide, Node};
+
+    let mut doc = Document::new(800.0, 450.0);
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(20.0, 20.0, 420.0, 220.0);
+    doc.insert(Some(layer), 0, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    let target = doc.alloc_id();
+    let line = craft_geom::shapes::line(Point::new(508.0, 130.0), Point::new(508.0, 260.0));
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    doc.insert(Some(layer), 1, Node::path(target, line, stroke)).unwrap();
+    doc.add_ruler_guide(&Guide::new(false, 303.9));
+
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let try_move = |doc: &Document, snap_to_stroke_edges| {
+        let context = ToolContext {
+            snap_to_stroke_edges,
+            snapping_tolerance: 4.0,
+            snap_moved_nearest: false,
+            snap_tangent: false,
+            spacing_guides: false,
+            ..cx(doc, &selection, &paint)
+        };
+        MoveSnap::new(&context).snap(&context, bounds.center(), Vec2::new(80.0, 80.0), false)
+    };
+    let (stroke_only, guides) = try_move(&doc, true);
+    assert!((stroke_only - Vec2::new(83.0, 83.9)).hypot() < 1e-6, "{stroke_only:?}");
+    assert!(guides.iter().any(|guide| matches!(guide, Overlay::Label { text, .. } if text == "stroke edge")));
+
+    let alignment = doc.alloc_id();
+    let edge = craft_geom::shapes::rectangle(Rect::new(500.1, 350.0, 600.0, 390.0));
+    let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    doc.insert(Some(layer), 2, Node::path(alignment, edge, fill)).unwrap();
+    for enabled in [false, true] {
+        let (shift, guides) = try_move(&doc, enabled);
+        assert!((shift - Vec2::new(80.1, 83.9)).hypot() < 1e-6, "{enabled}: {shift:?}");
+        assert!(guides.iter().any(|guide| matches!(guide, Overlay::Line { a, b, .. } if a.y == 303.9 && b.y == 303.9)));
+        assert!(!guides.iter().any(|guide| matches!(guide, Overlay::Label { text, .. } if text == "stroke edge")));
+    }
+}

@@ -472,6 +472,7 @@ pub struct Prefs {
     pub rotation_shift_step: f64,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    pub snap_to_stroke_edges: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
     pub snap_moved_nearest: bool,
     /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
@@ -1410,6 +1411,7 @@ impl Default for Prefs {
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_to_stroke_edges: false,
             snap_moved_nearest: true,
             snap_moved_tangent: true,
             snap_active_artboard_only: false,

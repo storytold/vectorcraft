@@ -321,6 +321,8 @@ pub struct ToolContext<'a> {
     /// points (a transform's reference point) land on anchors and ruler guides within
     /// [`Self::snap_tolerance`].
     pub snap_to_point: bool,
+    /// Smart Guides can snap ordinary moves and points to painted stroke contours.
+    pub snap_to_stroke_edges: bool,
     /// View → Snapping → Snap to Tangent: with Smart Guides on, a line drawn
     /// from an anchor lands where it touches a nearby curve, and a Line Segment
     /// drag from one convex curved path to another lands on their common tangent.
@@ -602,6 +604,10 @@ pub struct ToolContext<'a> {
 }
 
 impl<'a> ToolContext<'a> {
+    pub(crate) fn snaps_to_stroke_edges(&self) -> bool {
+        self.smart_guides && self.snap_to_stroke_edges && !self.outline && !self.grid_overrides_snap_targets()
+    }
+
     /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
     /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
     pub fn snap_art(&self) -> guides::SnapArt<'a> {

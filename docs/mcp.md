@@ -21574,6 +21574,9 @@ params opens the dialog that asks for the step, and while `rotationAngleTicks` i
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it
   snaps as before. An Alt copy is not pulled back onto its original, and with View › Snap to Grid or Snap to Pixel on
   the move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
+- `snapToStrokeEdges` (Snap to Stroke Edges, off by default): with Smart Guides on in Preview, points and ordinary moves can
+  snap to nearby painted edges of plain center-, inside- and outside-aligned strokes, including variable-width strokes.
+  Dashed and brushed strokes, strokes with arrowheads, effects or outward contour gradients, and clipped strokes give no painted-edge targets.
 - `snapMovedNearest` (Snap Moved Objects by Nearest Point, on by default; also in the Snapping menu): with Smart
   Guides on, a selection dragged from inside its art or by its center (Selection, Group Selection or Direct Selection
   tool, `pointer_gesture`) also lands on the other art within `snappingTolerance`, wherever it was grabbed. One of the

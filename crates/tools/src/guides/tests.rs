@@ -3217,7 +3217,7 @@ fn hiding_a_guide_preserves_the_visible_paths_snap_owners() {
     let mut targets = Targets::for_drawing(&d, &[], None, None).styled(&c);
     let on_guide = Point::new(210.0, 101.0);
     let near_shared = Point::new(301.0, 101.0);
-    let hit = |t: &Targets, at| t.drawing_hit(at, None, c.snap_tol());
+    let hit = |t: &Targets, at| t.drawing_hit(at, None, c.snap_tol(), c.snaps_to_stroke_edges());
     assert_eq!(hit(&targets, on_guide).3, Some(guide));
     assert_eq!(hit(&targets, near_shared).3, Some(guide));
 
@@ -3831,4 +3831,88 @@ fn an_isolated_blend_key_gives_targets_where_it_is_drawn() {
     let t = Targets::collect(art, &[], None);
     let inside = drawn.inflate(1e-6, 1e-6);
     assert!(!t.points.is_empty() && t.points.iter().all(|(p, _)| inside.contains(*p)), "only the key's own points, as drawn");
+}
+
+#[test]
+fn drawn_points_snap_to_rendered_stroke_edges_only_when_enabled() {
+    use vectorcraft_doc::StrokeAlign;
+
+    let (mut doc, path) = doc_with_rect();
+    let (selection, paint) = (Selection::default(), paint());
+    for (align, edges) in [(StrokeAlign::Center, [95.0, 105.0]), (StrokeAlign::Inside, [110.0, 100.0]), (StrokeAlign::Outside, [90.0, 100.0])] {
+        let stroke = doc.node_mut(path).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 10.0;
+        stroke.align = align;
+        let mut snap = DrawSnap::default();
+        let p = Point::new(edges[0] + 0.4, 137.0);
+        let off = cx(&doc, &selection, &paint);
+        assert_eq!(snap.hover(&off, p, &[], None), p);
+        let on = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+        for edge in edges {
+            let q = snap.press(&on, Point::new(edge + 0.4, p.y), &[], None);
+            assert!(q.distance(Point::new(edge, p.y)) < 1e-6, "{align:?}: {q:?}");
+            assert_eq!(labels(snap.guides()), [if edge == 100.0 { "path" } else { "stroke edge" }]);
+        }
+        assert_eq!(snap.drag(&off, p, None), p);
+    }
+
+    let line = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    let path = craft_geom::PathData::single(SubPath::polyline(&[Point::new(270.0, 250.0), Point::new(370.0, 250.0)], false));
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.width = 10.0;
+    stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] });
+    doc.insert(Some(layer), 1, Node::path(line, path, appearance)).unwrap();
+
+    let on = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    let mut snap = DrawSnap::default();
+    let p = Point::new(320.0, 260.0);
+    let q = snap.hover(&on, p + Vec2::new(0.0, 0.5), &[], None);
+    assert!(q.distance(p) < 0.05, "{q:?}");
+    assert_eq!(labels(snap.guides()), ["stroke edge"]);
+    assert_eq!(doc.node(line).unwrap().appearance.stroke_width(), 10.0);
+}
+
+#[test]
+fn a_drawn_point_prefers_the_nearer_path_to_a_painted_edge() {
+    let (mut doc, path) = doc_with_rect();
+    doc.node_mut(path).unwrap().appearance.stroke_mut().unwrap().width = 8.0;
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    let mut snap = DrawSnap::default();
+    let p = Point::new(100.1, 137.0);
+    assert!(snap.press(&cx, p, &[], None).distance(Point::new(100.0, 137.0)) < 1e-6);
+    assert_eq!(labels(snap.guides()), ["path"]);
+
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let line = craft_geom::shapes::line(Point::new(87.0, 137.0), Point::new(129.0, 137.0));
+    doc.insert(Some(layer), 1, Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let cx = ToolContext { snap_to_stroke_edges: true, ..crate::testutil::cx(&doc, &selection, &paint) };
+    let mut snap = DrawSnap::default();
+    assert!(snap.press(&cx, Point::new(96.5, 137.0), &[], None).distance(Point::new(100.0, 137.0)) < 1e-6);
+    assert_eq!(labels(snap.guides()), ["intersect"]);
+}
+
+#[test]
+fn painted_edge_of_the_back_ellipse_still_snaps() {
+    let mut doc = Document::new(600.0, 400.0);
+    let layer = doc.layers[0].id;
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    appearance.stroke_mut().unwrap().width = 10.0;
+    for i in 0..17 {
+        let id = doc.alloc_id();
+        // All sixteen front ellipses are close enough for the old miter allowance
+        // to put them ahead of the one under the pointer.
+        let x = if i == 0 { 100.0 } else { 150.0 + i as f64 };
+        let path = craft_geom::shapes::ellipse(Rect::new(x, 119.0, x + 30.0, 155.0));
+        doc.insert(Some(layer), i, Node::path(id, path, appearance.clone())).unwrap();
+    }
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_stroke_edges: true, ..cx(&doc, &selection, &paint) };
+    let mut snap = DrawSnap::default();
+    let p = Point::new(95.4, 137.0);
+    assert!(snap.press(&cx, p, &[], None).distance(Point::new(95.0, 137.0)) < 0.06);
+    assert_eq!(labels(snap.guides()), ["stroke edge"]);
 }

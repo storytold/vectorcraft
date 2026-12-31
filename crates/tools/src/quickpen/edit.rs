@@ -184,7 +184,10 @@ impl Edit {
             out.push(Action::Begin("Move".into()));
             // A held anchor snaps; the anchors and segments that stay put are targets too.
             if matches!(self.grab, Grab::Anchor { .. }) {
-                self.snap = Some(PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), &moving)));
+                self.snap = Some(
+                    PointSnap::moving_without_stroke_edges(cx, || Targets::for_anchor_drag(cx.snap_art(), &moving))
+                        .with_drag_stroke_edges(cx, &moving.objects),
+                );
             }
             self.began = true;
         }

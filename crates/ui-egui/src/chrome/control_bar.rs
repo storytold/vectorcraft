@@ -343,6 +343,8 @@ pub(super) struct SnapChecks {
     snap_to_glyph: bool,
     /// The Snap Moved Objects by Nearest Point preference.
     snap_moved_nearest: bool,
+    /// Whether Smart Guides snap to the painted edges of strokes.
+    snap_to_stroke_edges: bool,
     /// The Snap to Tangent preference.
     snap_tangent: bool,
     /// The Snap Moved Objects Tangent to Paths preference.
@@ -368,6 +370,7 @@ impl SnapChecks {
             snap_to_pixel: view.snap_to_pixel,
             snap_to_glyph: view.snap_to_glyph,
             snap_moved_nearest: prefs.snap_moved_nearest,
+            snap_to_stroke_edges: prefs.snap_to_stroke_edges,
             snap_tangent: prefs.snap_tangent,
             snap_moved_tangent: prefs.snap_moved_tangent,
             snap_perpendicular: prefs.snap_perpendicular,
@@ -505,6 +508,7 @@ fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static s
         ],
         vec![
             preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
+            preference(tl!("Snap to Stroke Edges"), "snapToStrokeEdges", checks.snap_to_stroke_edges),
             preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
             preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
             preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),

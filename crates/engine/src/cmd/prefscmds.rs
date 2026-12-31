@@ -513,6 +513,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
+    p!("snapToStrokeEdges", "Smart Guides", "Geometric Guides", "Snap to Stroke Edges", bool),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapMovedTangent", "Smart Guides", "Geometric Guides", "Snap Moved Objects Tangent to Paths", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),

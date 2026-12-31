@@ -217,7 +217,26 @@ impl PointSnap {
 
     /// Snapping for a moved point (an anchor, or the selection held by one).
     pub fn moving(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
+        Self::moving_without_stroke_edges(cx, targets).with_drag_stroke_edges(cx, &cx.selection.objects)
+    }
+
+    pub(crate) fn moving_without_stroke_edges(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
         Self::for_op(cx, PixelOp::Moving, targets)
+    }
+
+    pub(crate) fn with_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_targets(cx, |targets| targets.with_stroke_edges(cx, exclude))
+    }
+
+    pub(crate) fn with_drag_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_targets(cx, |targets| targets.with_drag_stroke_edges(cx, exclude))
+    }
+
+    fn with_stroke_targets(mut self, cx: &ToolContext, gather: impl FnOnce(Targets) -> Targets) -> Self {
+        if cx.snaps_to_stroke_edges() {
+            self.targets = self.targets.map(|(targets, tol)| (ShownTargets::new(gather(targets.all)), tol));
+        }
+        self
     }
 
     /// Snapping for a dragged handle that scales ([`Self::snap_scale`]).
@@ -337,7 +356,7 @@ impl PointSnap {
             return (q, grid_snap_guides(cx, [q]), [hit; 2], None);
         }
         match self.shown(cx) {
-            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(tol)),
+            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(tol), cx.snaps_to_stroke_edges()),
             None => (keep(p), vec![], [false; 2], None),
         }
     }
@@ -352,7 +371,7 @@ impl PointSnap {
 
     fn target_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Option<SnapHit> {
         let (targets, tolerance) = self.shown(cx)?;
-        let hit = targets.drawing_hit(p, from, cx.tol(tolerance));
+        let hit = targets.drawing_hit(p, from, cx.tol(tolerance), cx.snaps_to_stroke_edges());
         hit.2.contains(&true).then_some(hit)
     }
 
@@ -816,7 +835,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -844,6 +863,7 @@ impl SnapKey {
                 cx.guides_visible,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
+                cx.snap_to_stroke_edges,
                 cx.outline,
                 cx.snap_to_slices,
             ],
@@ -866,7 +886,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -1094,7 +1114,10 @@ impl DrawSnap {
         cx.smart_guides
             && !cx.snaps_to_pixel(snap.op)
             && !cx.grid_overrides_snap_targets()
-            && snap.shown(cx).is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(tol)).2)
+            && snap.shown(cx).is_some_and(|(t, tol)| {
+                let tol = cx.tol(tol);
+                t.snap_result(p, from, tol, tol, true, cx.snaps_to_stroke_edges()).2.contains(&true)
+            })
     }
 
     /// Whether the last hover, press or drag landed on a target, including Snap to Point,
@@ -1145,7 +1168,8 @@ impl DrawSnap {
             #[cfg(test)]
             DRAWING_GATHERS.with(|gathers| gathers.set(gathers.get() + 1));
             Targets::for_drawing(cx.snap_art(), &key.exclude, visible(cx), key.snap_to_glyph)
-        });
+        })
+        .with_stroke_edges(cx, &key.exclude);
         self.targets = Some((Some(key), snap));
     }
 
@@ -1269,7 +1293,7 @@ fn snap_near(
     }
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
     let targets = add(Targets::near(cx.snap_art(), &roots, near, segments, skip_guides, cx.hide_templates)).styled(cx);
-    let (q, guides, _, owner) = targets.drawing_hit(p, None, tol);
+    let (q, guides, _, owner) = targets.drawing_hit(p, None, tol, cx.snaps_to_stroke_edges());
     (q, guides, owner)
 }
 

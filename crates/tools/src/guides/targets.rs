@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::hit::{AncestorClips, drawn_transform, placed_keys, placed_within};
 
-use super::snap::{Leave, meeting, seg_direction, touch_params};
+use super::snap::{Leave, meeting, seg_direction, touch_params, visible};
+use super::stroke::StrokeTargets;
 use super::{
     Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, HitOptions, Line, Node, NodeId, NodeKind, OrientedBox, Overlay,
     ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
@@ -45,6 +46,12 @@ impl Kind {
             Kind::Glyph => "glyph",
         }
     }
+}
+
+/// The result of ordinary move snapping before considering a painted stroke.
+pub(crate) enum OrdinaryMoveContact {
+    Coupled(Vec2),
+    Alignment { move_by: Vec2, axes: [bool; 2] },
 }
 
 /// Which entries of the [`Targets`] lists of the same names come from guide objects (paths made into
@@ -96,6 +103,7 @@ pub(super) type SnapHit = (Point, Vec<Overlay>, [bool; 2], Option<NodeId>);
 /// Snap targets gathered from the document (excluding the objects being edited).
 #[derive(Clone, Default)]
 pub struct Targets {
+    pub(super) stroke_edges: StrokeTargets,
     pub(super) points: Vec<(Point, Kind)>,
     pub(super) xs: Vec<(f64, Point, Kind)>,
     pub(super) ys: Vec<(f64, Point, Kind)>,
@@ -1952,23 +1960,114 @@ impl Targets {
     /// crossing, a midpoint, a segment, a construction guide or a target's line), whether or not its
     /// guides show. A point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
-        let (q, guides, held, _) = self.snap_result(p, from, tol, tol, true);
+        let (q, guides, held, _) = self.snap_result(p, from, tol, tol, true, false);
         (q, guides, held.contains(&true))
     }
 
-    /// The snapped point, its guides, the axes it holds, and the object it lands on.
-    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> SnapHit {
-        self.snap_result(p, from, tol, tol, false)
+    pub(crate) fn with_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_edges_in(cx, exclude, visible(cx))
+    }
+
+    /// Moves keep these targets through autoscroll, including strokes outside the starting view.
+    pub(crate) fn with_drag_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_edges_in(cx, exclude, None)
+    }
+
+    fn with_stroke_edges_in(mut self, cx: &ToolContext, exclude: &[NodeId], area: Option<Rect>) -> Self {
+        if cx.snaps_to_stroke_edges() {
+            self.stroke_edges = StrokeTargets::gather(cx.snap_art(), exclude, area);
+        }
+        self
+    }
+
+    /// The nearer painted-edge move can also line up along the contour's free axis.
+    /// Use geometric bounds for the stroke and object guides, and preview-aware bounds for rulers.
+    /// The last flag keeps the ordinary guides when their alignment wins one axis.
+    pub(crate) fn snap_stroke_move(
+        &self,
+        held: Point,
+        edges: Rect,
+        ruler_bounds: Option<Rect>,
+        tol: f64,
+        rulers: Option<&Self>,
+        ordinary: OrdinaryMoveContact,
+    ) -> Option<(Vec2, Vec<Overlay>, bool)> {
+        let outlines = self.stroke_edges.move_outlines(held, edges, tol);
+        let (shift, contact, segment) = outlines.move_contact(held, edges, tol)?;
+        let axes_for = |d: Vec2, seg: PathSeg| {
+            let span = seg.bounding_box();
+            [span.height() > 1e-6 || d.x.abs() > 1e-6, span.width() > 1e-6 || d.y.abs() > 1e-6]
+        };
+        let taken = axes_for(shift, segment);
+        // Reuse the same bounded expansion. A closer hit on the occupied axis
+        // must not hide the nearest perpendicular edge.
+        let free_edge = |by: Vec2, axes: [bool; 2]| {
+            outlines.contact_where(held + by, edges + by, tol, |d, _, seg| {
+                let other = axes_for(d, seg);
+                axes[0] != other[0] && axes[1] != other[1]
+            })
+        };
+        let ordinary_wins = match ordinary {
+            OrdinaryMoveContact::Coupled(move_by) => move_by.hypot2() <= shift.hypot2(),
+            OrdinaryMoveContact::Alignment { move_by, axes } => {
+                let competing = [axes[0] && taken[0], axes[1] && taken[1]];
+                // An independent target on the contour's free axis does not compete.
+                let distance = |d: Vec2| Vec2::new(if competing[0] { d.x } else { 0.0 }, if competing[1] { d.y } else { 0.0 }).hypot2();
+                competing.contains(&true) && distance(move_by) <= distance(shift)
+            }
+        };
+        if ordinary_wins {
+            let OrdinaryMoveContact::Alignment { move_by, axes } = ordinary else { return None };
+            if axes[0] == axes[1] {
+                return None;
+            }
+            let (adj, at, _) = free_edge(move_by, axes)?;
+            return Some((move_by + adj, self.label(at, "stroke edge").into_iter().collect(), true));
+        }
+        let keeps_contact = |slide: Vec2| slide == Vec2::ZERO || segment.nearest(contact + slide, 1e-6).distance_sq <= 1e-12;
+        let mut slide = Vec2::ZERO;
+        let mut guides = vec![];
+        let mut occupied = taken;
+        if let Some(rulers) = rulers {
+            let (adj, ov, _, axes, _) = rulers.snap_move_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken, taken);
+            if keeps_contact(adj) {
+                slide = adj;
+                guides = ov;
+                occupied = [taken[0] || axes[0], taken[1] || axes[1]];
+            }
+        }
+        if matches!(ordinary, OrdinaryMoveContact::Alignment { .. }) && occupied[0] != occupied[1] {
+            // Measure on the painted edge so the alignment and gap marks reach the landed box.
+            let (adj, ov, axes) = self.snap_rects_on(&[edges + shift + slide], tol, occupied);
+            if axes.contains(&true) && keeps_contact(slide + adj) {
+                slide += adj;
+                guides.extend(ov);
+            } else if let Some((extra, at, _)) = free_edge(shift + slide, occupied)
+                && keeps_contact(slide + extra)
+            {
+                slide += extra;
+                guides.extend(self.label(at, "stroke edge"));
+            }
+        }
+        guides.extend(self.label(contact + slide, "stroke edge"));
+        Some((shift + slide, guides, false))
+    }
+
+    /// The same snap, with the axes it holds. Point and path hits hold both axes, while
+    /// independent alignment holds only the axes it reached.
+    pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64, stroke_edges: bool) -> SnapHit {
+        self.snap_result(p, from, tol, tol, false, stroke_edges)
     }
 
     /// The guides of what a drawn point on a whole pixel, `q`, lies on or lines up with. `reach` is
     /// the snapping tolerance in document units, which sizes the square corner mark.
     pub(super) fn guides_at(&self, q: Point, from: Option<&Leave>, reach: f64) -> Vec<Overlay> {
-        self.snap_result(q, from, PIXEL_ALIGNED, reach, false).1
+        self.snap_result(q, from, PIXEL_ALIGNED, reach, false, false).1
     }
 
-    /// Snap `p` within `tol` and report the winning target's owner. `mark` sizes the corner mark.
-    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> SnapHit {
+    /// Where `p` goes with targets `tol` away or nearer, its guides and the axes it holds. `mark`
+    /// sizes the square corner mark ([`Self::touch_guides`]).
+    pub(super) fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool, stroke_edges: bool) -> SnapHit {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -1991,11 +2090,19 @@ impl Targets {
         if let Some((q, index, side)) = self.midpoint_source(p, tol) {
             return (q, self.landed_on(q, "midpoint", q, None), [true; 2], self.midpoint_owner(index, side));
         }
-        if let Some((index, _, q)) = self.segment_source(p, tol) {
+        let path = self.segment_source(p, tol);
+        if stroke_edges
+            && let Some(q) = self.stroke_edges.nearest(p, tol)
+            && path.is_none_or(|(_, _, on_path)| p.distance(q) < p.distance(on_path))
+            && from.is_none_or(|f| p.distance(f.at) > 2.0 * tol || q.distance(f.at) >= p.distance(f.at))
+        {
+            return (q, self.label(q, "stroke edge").into_iter().collect(), [true; 2], None);
+        }
+        if let Some((index, _, q)) = path {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2], self.path_owner(index));
         }
         if let Some(q) = self.on_ruler_line(p, tol) {
-            let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
+            let (out, ov, held) = self.snap_line_up(p, tol, &[], &[], [false; 2]);
             if held.contains(&true) {
                 return (out, ov, [true; 2], None);
             }
@@ -2017,14 +2124,21 @@ impl Targets {
                 None => (q, vec![construction(q)], [construction_target || !own_construction; 2], None),
             };
         }
-        let (q, guides, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);
+        let (q, guides, held) = self.snap_line_up(p, tol, &self.xs, &self.ys, [false; 2]);
         (q, guides, held, None)
     }
 
     /// `p` lined up with the nearest of the lines `xs` (upright) and `ys` (level) and the
     /// vertical and horizontal ruler guides running past it, each axis within `tol`: where it
     /// goes, the guides showing it, and whether it lined up on each axis (x, y).
-    fn snap_line_up(&self, p: Point, tol: f64, xs: &[(f64, Point, Kind)], ys: &[(f64, Point, Kind)]) -> (Point, Vec<Overlay>, [bool; 2]) {
+    fn snap_line_up(
+        &self,
+        p: Point,
+        tol: f64,
+        xs: &[(f64, Point, Kind)],
+        ys: &[(f64, Point, Kind)],
+        occupied: [bool; 2],
+    ) -> (Point, Vec<Overlay>, [bool; 2]) {
         let mut out = p;
         let mut ov = vec![];
         // The targets' lines along one axis and the ruler guides running past `p`, the nearest
@@ -2039,12 +2153,16 @@ impl Targets {
                 .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()))
         };
         let mut aligned = [false; 2];
-        if let Some((x, from, _)) = nearest(xs, true, p.x) {
+        if !occupied[0]
+            && let Some((x, from, _)) = nearest(xs, true, p.x)
+        {
             out.x = x;
             aligned[0] = true;
             ov.extend(self.line(from, Point::new(x, p.y)));
         }
-        if let Some((y, from, _)) = nearest(ys, false, p.y) {
+        if !occupied[1]
+            && let Some((y, from, _)) = nearest(ys, false, p.y)
+        {
             out.y = y;
             aligned[1] = true;
             ov.extend(self.line(from, Point::new(p.x, y)));
@@ -2542,7 +2660,7 @@ impl Targets {
             return self.snap_point(p, tol);
         }
         let rects: Vec<Rect> = std::iter::once(Vec2::ZERO).chain(offsets.iter().copied()).map(|o| Rect::from_points(p + o, p + o)).collect();
-        let (adj, mut ov, aligned) = self.align_rects(&rects, tol);
+        let (adj, mut ov, aligned) = self.align_rects(&rects, tol, [false; 2]);
         let out = p + adj;
         if aligned.contains(&true) {
             ov.extend(self.label(out, "align"));
@@ -2678,15 +2796,21 @@ impl Targets {
 
     /// [`Self::snap_rects`], also saying which axes (x, y) lined up or were spaced evenly.
     pub(crate) fn snap_rects_axes(&self, rects: &[Rect], tol: f64) -> (Vec2, Vec<Overlay>, [bool; 2]) {
-        let (mut d, mut ov, aligned) = self.align_rects(rects, tol);
+        self.snap_rects_on(rects, tol, [false; 2])
+    }
+
+    /// Align or space the rectangles only along axes that are still free.
+    fn snap_rects_on(&self, rects: &[Rect], tol: f64, occupied: [bool; 2]) -> (Vec2, Vec<Overlay>, [bool; 2]) {
+        let (mut d, mut ov, aligned) = self.align_rects(rects, tol, occupied);
         let mut taken = aligned;
         if let [r] = rects
             && !self.boxes.is_empty()
         {
             let moved = *r + d;
+            let blocked = [aligned[0] || occupied[0], aligned[1] || occupied[1]];
             let mut spaced = false;
-            for (x, lined_up) in [true, false].into_iter().zip(aligned) {
-                if !lined_up && let Some((shift, _)) = self.even_spacing(moved, x, tol) {
+            for (x, blocked) in [true, false].into_iter().zip(blocked) {
+                if !blocked && let Some((shift, _)) = self.even_spacing(moved, x, tol) {
                     *(if x { &mut d.x } else { &mut d.y }) += shift;
                     taken[usize::from(!x)] = true;
                     spaced = true;
@@ -2695,8 +2819,8 @@ impl Targets {
             // The equal gaps, marked where the rectangle ends up.
             if spaced {
                 let done = *r + d;
-                for (x, lined_up) in [true, false].into_iter().zip(aligned) {
-                    let gaps = if lined_up { None } else { self.even_spacing(done, x, tol) };
+                for (x, blocked) in [true, false].into_iter().zip(blocked) {
+                    let gaps = if blocked { None } else { self.even_spacing(done, x, tol) };
                     ov.extend(gaps.into_iter().flat_map(|(_, gaps)| gaps).flat_map(|g| self.gap_marks(g, x, tol)));
                 }
             }
@@ -2889,8 +3013,8 @@ impl Targets {
 
     /// [`Self::snap_rects`] before Spacing Guides, also saying whether each axis (x, y) lined up
     /// (even with Alignment Guides off, or already in line, when there is no line or shift to
-    /// tell).
-    fn align_rects(&self, rects: &[Rect], tol: f64) -> (Vec2, Vec<Overlay>, [bool; 2]) {
+    /// tell). An occupied axis is neither measured nor illustrated.
+    fn align_rects(&self, rects: &[Rect], tol: f64, occupied: [bool; 2]) -> (Vec2, Vec<Overlay>, [bool; 2]) {
         let nearest = |targets: &[(f64, Point, Kind)], along: fn(&Rect) -> [f64; 3]| {
             rects
                 .iter()
@@ -2899,8 +3023,8 @@ impl Targets {
                 .filter(|(d, ..)| d.abs() <= tol)
                 .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
         };
-        let best_x = nearest(&self.xs, |r| [r.x0, r.center().x, r.x1]);
-        let best_y = nearest(&self.ys, |r| [r.y0, r.center().y, r.y1]);
+        let best_x = (!occupied[0]).then(|| nearest(&self.xs, |r| [r.x0, r.center().x, r.x1])).flatten();
+        let best_y = (!occupied[1]).then(|| nearest(&self.ys, |r| [r.y0, r.center().y, r.y1])).flatten();
         let mut d = Vec2::ZERO;
         let mut ov = vec![];
         if let Some((dx, from, x, r)) = best_x {
@@ -2925,15 +3049,41 @@ impl Targets {
     /// past it within `tol` goes onto it (#5746). Returns the shift, the guides (none when nothing
     /// lines up), whether a guide held the grabbed point, and the axes (x, y) a guide put in line.
     pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool, [bool; 2]) {
-        let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
-        // The grabbed point near an angled ruler guide lands on it.
+        let (shift, guides, held, axes, _) = self.snap_moved_to_rulers_with_contact(p, r, tol, taken);
+        (shift, guides, held, axes)
+    }
+
+    /// Also reports when a single angled guide couples the two axes.
+    pub(crate) fn snap_moved_to_rulers_with_contact(
+        &self,
+        p: Point,
+        r: Option<Rect>,
+        tol: f64,
+        taken: [bool; 2],
+    ) -> (Vec2, Vec<Overlay>, bool, [bool; 2], bool) {
+        self.snap_move_rulers(p, r, tol, taken, [false; 2])
+    }
+
+    /// Ordinary bounds alignment leaves the grabbed point free to take a ruler. A painted
+    /// contact already holds the point on its occupied axes as well as the bounds.
+    fn snap_move_rulers(
+        &self,
+        p: Point,
+        r: Option<Rect>,
+        tol: f64,
+        taken: [bool; 2],
+        occupied: [bool; 2],
+    ) -> (Vec2, Vec<Overlay>, bool, [bool; 2], bool) {
+        let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[], occupied);
+        // An angled ruler would couple the axes, so use one only while both are free.
         if !held.contains(&true)
+            && !occupied.contains(&true)
             && let Some(q) = self.on_ruler_line(p, tol)
         {
-            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, [true; 2]);
+            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, [true; 2], true);
         }
         let mut d = q - p;
-        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held) };
+        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held, false) };
         // The guide upright (`vertical`) or level nearest one of `vs`, running past `r` across.
         let nearest = |vertical: bool, vs: [f64; 3]| {
             let (c, half) =
@@ -2960,7 +3110,7 @@ impl Targets {
         if lined && !held.contains(&true) {
             ov.extend(self.label(p + d, "align"));
         }
-        (d, ov, held.contains(&true), [held[0] || hx.is_some(), held[1] || hy.is_some()])
+        (d, ov, held.contains(&true), [held[0] || hx.is_some(), held[1] || hy.is_some()], false)
     }
 
     /// [`Self::snap_moved_to_rulers`] for a selection a move Shift keeps to its line (through the

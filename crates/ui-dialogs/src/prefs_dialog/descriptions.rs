@@ -444,6 +444,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",
     ),
     ("snapTangent", "Snaps the end of a line segment, or a circle drawn from its center, so that it touches a nearby curve."),
+    ("snapToStrokeEdges", "Adds nearby painted stroke edges to Smart Guides. It can skip complex outlines and is unavailable in Outline view."),
     (
         "snapMovedTangent",
         "With Smart Guides and Snap to Tangent on, dragged art lands where its outline is tangent to a nearby path, or to two paths at once, unless its bounds line up sooner.",

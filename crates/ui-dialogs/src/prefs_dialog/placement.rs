@@ -264,6 +264,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                 &[
                     "allowSnapping",
                     "snapToLastLocation",
+                    "snapToStrokeEdges",
                     "snapMovedNearest",
                     "snappingTolerance",
                     "snapTangent",
@@ -368,6 +369,7 @@ const SYNONYMS: &[(&str, &str)] = &[
     ("historyStates", "undo redo memory"),
     ("snapToPointTolerance", "snap snapping"),
     ("snapToLastLocation", "snap"),
+    ("snapToStrokeEdges", "snap stroke edge outline contour painted"),
     ("snapMovedNearest", "snapping anchor edge"),
     ("snappingTolerance", "snap"),
     ("snapTangent", "snap"),

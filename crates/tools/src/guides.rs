@@ -71,6 +71,7 @@ mod bitangent;
 pub(crate) mod level;
 mod moved;
 mod snap;
+mod stroke;
 mod targets;
 pub(crate) mod ticks;
 mod touch;
@@ -86,7 +87,7 @@ pub(crate) use snap::{
     SnapSettings, SnappedObject, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point, snap_reference_point_onto,
 };
 use targets::Kind;
-pub(crate) use targets::{ArtWithoutGuides, PIXEL_ALIGNED, ShownTargets, is_whole};
+pub(crate) use targets::{ArtWithoutGuides, OrdinaryMoveContact, PIXEL_ALIGNED, ShownTargets, is_whole};
 pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};

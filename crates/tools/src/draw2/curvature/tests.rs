@@ -1,6 +1,6 @@
 use super::*;
 use crate::testutil::*;
-use craft_geom::{ParamCurve, PathData};
+use craft_geom::{ParamCurve, PathData, Rect};
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
 
 /// The Curvature tool has its own cursor, not the Pen's start-a-path one.
@@ -923,4 +923,28 @@ fn the_measurement_label_shows_with_the_rubber_band_off() {
     // Hovering exactly on the last point measures no segment.
     t.pointer(&off, &PointerEvent::new(PointerKind::Move, from.x, from.y));
     assert!(measure(&t.overlays(&off)).is_empty());
+}
+
+#[test]
+fn anchor_drag_uses_a_stationary_stroke_but_never_its_own() {
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    let mut appearance = Appearance::default_art();
+    appearance.stroke_mut().unwrap().width = 10.0;
+    doc.insert(Some(layer), 1, Node::path(moving, path, appearance)).unwrap();
+    let (selection, paint) = (selected(moving, None), paint());
+    for (enabled, x, expected_x) in [(true, 95.5, 95.0), (false, 95.5, 95.5), (true, 405.5, 405.5)] {
+        let cx = ToolContext { snap_to_stroke_edges: enabled, ..cx(&doc, &selection, &paint) };
+        let mut tool = CurvatureTool::default();
+        let y = if x > 400.0 { 337.0 } else { 137.0 };
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y));
+        let (op, moved) = actions.iter().find_map(edit_op).expect("Curvature anchor move");
+        assert_eq!(op, "move");
+        let actual = pt(moved["x"].as_f64().unwrap(), moved["y"].as_f64().unwrap());
+        assert!(actual.distance(pt(expected_x, y)) < 1e-6, "{actual:?}");
+    }
 }

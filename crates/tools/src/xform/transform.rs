@@ -126,8 +126,8 @@ struct Drag {
     pivot: bool,
     /// The drag draws a Reflect axis from the pressed point ([`TransformTool::draws_axis`]).
     draws_axis: bool,
-    /// How the last drag event snapped to the angle ticks, to work out the transform again at the
-    /// release.
+    /// The last drag event's angle ticks before point snapping suppressed them. Alt can change
+    /// the snapped point at release.
     ticks: TickSnap,
     /// Stores the last drag sample's level snapping distances if level guides were on at that sample.
     level_settings: Option<LevelSettings>,
@@ -248,6 +248,8 @@ pub struct TransformTool {
     snapped: SnappedObject,
     /// What the dragged pointer snaps to, gathered when the drag begins.
     snap: Option<PointSnap>,
+    /// The same snap targets without painted stroke edges for a copy drag.
+    copy_snap: Option<PointSnap>,
     /// What the dragged reference point snaps to, and the options it was gathered for
     /// ([`TransformTool::snap_dragged_point`]).
     point_snap: Option<(PointSnapOptions, PointSnap)>,
@@ -341,6 +343,7 @@ impl TransformTool {
             hover: vec![],
             snapped: SnappedObject::default(),
             snap: None,
+            copy_snap: None,
             point_snap: None,
             level: None,
             copy_level: None,
@@ -575,11 +578,29 @@ impl TransformTool {
         self.guide = None;
         self.measure = None;
         self.readout = None;
-        self.snap = None;
+        (self.snap, self.copy_snap) = (None, None);
         self.point_snap = None;
         (self.level, self.copy_level) = (None, None);
         self.clear_hover();
         self.drag.take()
+    }
+
+    fn start_drag_snap(&mut self, cx: &ToolContext) {
+        // The selection moves, so only the other objects are targets. The Scale tool's
+        // drag scales; the others move the art about the reference point.
+        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
+        self.snap = Some(if self.kind == TransformKind::Scale {
+            PointSnap::scaling(cx, targets)
+        } else {
+            // Alt can go down or up after the art starts moving. Gather both sets now.
+            self.copy_snap = cx.snaps_to_stroke_edges().then(|| PointSnap::moving_without_stroke_edges(cx, targets));
+            PointSnap::moving(cx, targets)
+        });
+    }
+
+    fn snap_drag(&self, cx: &ToolContext, p: Point, copy: bool) -> (Point, Vec<Overlay>, bool) {
+        let snap = if copy { self.copy_snap.as_ref().or(self.snap.as_ref()) } else { self.snap.as_ref() };
+        snap.map_or((p, vec![], false), |s| s.snap_hit(cx, p))
     }
 
     /// Drops the snap feedback, with the object it outlines.
@@ -674,15 +695,11 @@ impl TransformTool {
         }
         let raw = p;
         let moved = raw - d.start;
-        let (snapped, guides, hit) = if ctrl {
-            (axis_snap_point(d.origin, raw).unwrap_or(raw), vec![], true)
-        } else {
-            self.snap.as_ref().map_or((raw, vec![], false), |s| s.snap_hit(cx, raw))
-        };
+        let copy = cx.drag_copies(ev.mods.alt, d.copies);
+        let (snapped, guides, hit) = if ctrl { (axis_snap_point(d.origin, raw).unwrap_or(raw), vec![], true) } else { self.snap_drag(cx, raw, copy) };
         (d.pointer, d.raw_pointer, d.moved, d.ctrl) = (snapped, raw, moved, ctrl);
         (d.shift, d.shift_step) = (ev.mods.shift, cx.rotation_shift_step);
         self.hover = guides;
-        let copy = cx.drag_copies(ev.mods.alt, d.copies);
         d.copies = copy;
         let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
         let levels = if copy && d.axes.anchors { self.copy_level.as_ref() } else { self.level.as_ref() };
@@ -717,16 +734,28 @@ impl TransformTool {
             _ => None,
         };
         // A one-drag axis ends where the button goes up, with Shift as it is then.
-        let axis_end = self.drag.filter(|d| d.began && d.draws_axis).map(|_| self.snap.as_ref().map_or(p, |s| s.snap_hit(cx, p).0));
+        let copy = self.drag.is_some_and(|d| cx.drag_copies(ev.mods.alt, d.copies));
+        let axis_end = self.drag.filter(|d| d.began && d.draws_axis).map(|_| self.snap_drag(cx, p, copy).0);
         // With Rotate's Ctrl axis lock on, a release whose position or Ctrl state changed
         // is one more drag with the same snapping as the drag branch, before end_drag
         // clears the snap state.
         let release_drag = self.release_as_drag(cx, ev, p);
+        // Alt can change at release. Keep the locked axis when Ctrl already took the pointer.
+        let copy_sample = self
+            .drag
+            .filter(|d| !release_drag && !d.ctrl && d.transforming() && !d.draws_axis && copy != d.copies && self.copy_snap.is_some())
+            .map(|d| {
+                let (point, _, hit) = self.snap_drag(cx, d.raw_pointer, copy);
+                (point, hit)
+            });
         // The levels end with the drag, but its release may work out the turn again.
         let (level, copy_level) = (self.level.take(), self.copy_level.take());
         let Some(mut d) = self.end_drag() else { return vec![] };
         if let Some(end) = axis_end {
             (d.pointer, d.moved, d.shift) = (end, p - d.start, ev.mods.shift);
+        }
+        if let Some((point, hit)) = copy_sample {
+            (d.pointer, d.pulled) = (point, hit);
         }
         if let Some(released) = released {
             // The reference point dragged to a new place, for the selection as it is. A
@@ -753,13 +782,12 @@ impl TransformTool {
             // along the box or the page and which levels pull Rotate's turn. A backquote
             // state that changed at the release changes whether the levels pull it, so the
             // turn is worked out again.
-            let copy = cx.drag_copies(ev.mods.alt, d.copies);
             let level_changed = level.is_some() && !d.pulled && d.backquote != ev.backquote;
             let levels = if copy && d.axes.anchors { copy_level.as_ref() } else { level.as_ref() };
             let level = levels.filter(|_| !d.pulled && !ev.backquote);
             let m = if release_drag {
                 d.last
-            } else if d.axes.anchors || level_changed || axis_end.is_some() {
+            } else if d.axes.anchors || level_changed || axis_end.is_some() || copy_sample.is_some() {
                 let angle = d.axes.angle_for(copy, ev.backquote);
                 self.solve(
                     angle,
@@ -922,11 +950,7 @@ impl Tool for TransformTool {
                     d.began = true;
                     d.origin = if d.draws_axis { d.point } else { d.origin };
                     if !d.pivot {
-                        // The selection moves, so only the other objects are targets. The Scale tool's
-                        // drag scales; the others move the art about the reference point.
-                        let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
-                        self.snap =
-                            Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
+                        self.start_drag_snap(cx);
                         let rotate = self.kind == TransformKind::Rotate;
                         self.level = if rotate { LevelSnap::begin(cx, true) } else { None };
                         self.copy_level = if rotate && d.axes.anchors { LevelSnap::begin(cx, false) } else { None };
@@ -942,6 +966,7 @@ impl Tool for TransformTool {
                     self.drag = Some(d);
                     return out;
                 }
+                let copy = cx.drag_copies(ev.mods.alt, d.copies);
                 let raw = p;
                 let moved = raw - d.start;
                 // Ctrl while rotating locks the line from the pivot to the pointer to the nearest
@@ -949,11 +974,8 @@ impl Tool for TransformTool {
                 // smart-guide pointer snap, the angle ticks and the level guides give way to it.
                 // Gated by Smart Guides › Ctrl Locks the Rotation Line to an Axis (off by default).
                 let ctrl = self.kind == TransformKind::Rotate && cx.smart_guides && cx.rotation_ctrl_axis_lock && ev.mods.ctrl;
-                let (p, guides, hit) = if ctrl {
-                    (axis_snap_point(d.origin, raw).unwrap_or(raw), vec![], true)
-                } else {
-                    self.snap.as_ref().map_or((raw, vec![], false), |s| s.snap_hit(cx, raw))
-                };
+                let (p, guides, hit) =
+                    if ctrl { (axis_snap_point(d.origin, raw).unwrap_or(raw), vec![], true) } else { self.snap_drag(cx, raw, copy) };
                 (d.pointer, d.raw_pointer, d.moved) = (p, raw, moved);
                 self.hover = guides;
                 if d.draws_no_line(cx) {
@@ -963,11 +985,11 @@ impl Tool for TransformTool {
                     out.push(preview(cx, self.kind, d.last, false, false));
                     return out;
                 }
-                let copy = cx.drag_copies(ev.mods.alt, d.copies);
                 d.copies = copy;
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
-                let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                let angle_ticks = TickSnap::rotation(cx);
+                let ticks = if hit { TickSnap::NONE } else { angle_ticks };
                 // The levels do not pull such a pointer either, but their lines still show when the
                 // turn lies level. A backquote drag, which turns only pattern tiles, gets neither.
                 // With anchors selected, an Alt drag turns a copy of the whole objects.
@@ -1080,6 +1102,7 @@ impl Tool for TransformTool {
         // and the preference were on, and no point, pixel or grid snap pulled the pointer.
         if let (Some(d), TransformKind::Rotate) = (self.drag, self.kind)
             && d.transforming()
+            && !d.pulled
             && d.ticks != TickSnap::NONE
         {
             o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer, d.ticks.step()));
@@ -1507,6 +1530,53 @@ mod tests {
             }
             let up = t.pointer(&on, &ev(PointerKind::Up, to.x, to.y));
             assert!((turn_of(&up[0]) - 31.0).abs() < 1e-9, "{to:?}: {up:?}");
+        }
+    }
+
+    #[test]
+    fn a_rotate_drag_ignores_stroke_edges_only_while_copying() {
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, id) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let target = d.alloc_id();
+        let mut appearance = Appearance::default_art();
+        appearance.stroke_mut().unwrap().width = 20.0;
+        let anchor = Point::new(260.0, 220.0);
+        let outline = craft_geom::shapes::rectangle(Rect::from_origin_size(anchor, (120.0, 120.0)));
+        d.insert(Some(layer), 1, Node::path(target, outline, appearance)).unwrap();
+
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let cx = ToolContext { snap_to_stroke_edges: true, alt_drag_keeps_copy: false, ..cx(&d, &selection, &paint) };
+        let origin = Point::new(150.0, 150.0);
+        let raw = Point::new(310.0, 212.0);
+        let edge = Point::new(310.0, 210.0);
+        let destination = |copy| if copy { raw } else { edge };
+        let event = |kind, at: Point, copy| ev(kind, at.x, at.y).with_mods(if copy { alt() } else { Mods::default() });
+        let check = |actions: &[Action], copy, at: Point| {
+            let a = actions.iter().find(|a| matches!(a, Action::Preview(..))).expect("Rotate previews a matrix");
+            assert_eq!(copies(a), copy);
+            assert!((turn_of(a) - (at - origin).atan2().to_degrees()).abs() < 1e-6, "{at:?}: {a:?}");
+        };
+
+        // Alt changes the snap at the same drag position and can change again on mouse-up.
+        for release_copy in [false, true] {
+            let mut tool = TransformTool::new(TransformKind::Rotate);
+            assert!(tool.pointer(&cx, &ev(PointerKind::Down, 240.0, 150.0)).is_empty());
+            check(&tool.pointer(&cx, &event(PointerKind::Drag, raw, false)), false, edge);
+            assert!(labels(&tool, &cx).iter().any(|label| label == "stroke edge"));
+            check(&tool.pointer(&cx, &event(PointerKind::Drag, raw, true)), true, raw);
+            assert!(!labels(&tool, &cx).iter().any(|label| label == "stroke edge"));
+            let near_anchor = anchor + Vec2::new(0.5, -0.5);
+            check(&tool.pointer(&cx, &event(PointerKind::Drag, near_anchor, true)), true, anchor);
+            let last_copy = !release_copy;
+            check(&tool.pointer(&cx, &event(PointerKind::Drag, raw, last_copy)), last_copy, destination(last_copy));
+            let release = raw + Vec2::new(3.0, 8.0);
+            let up = tool.pointer(&cx, &event(PointerKind::Up, release, release_copy));
+            check(&up, release_copy, destination(release_copy));
+            assert_eq!(up.last(), Some(&Action::Commit));
         }
     }
 
