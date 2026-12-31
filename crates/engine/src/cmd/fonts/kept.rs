@@ -85,15 +85,16 @@ struct TypeCounter<'a> {
     hidden: bool,
     /// Whether the outlines of type that clips count. They are never type in a written document.
     clips: bool,
-    /// The counts of the symbols (`true`) and patterns counted so far, by name.
-    shared: HashMap<(bool, String), TypeCount>,
+    /// The counts of the symbols (`true`) and patterns counted so far, by name, apart for those in a
+    /// clipping path whose type doesn't count (the second `true`).
+    shared: HashMap<(bool, bool, String), TypeCount>,
 }
 
 impl TypeCounter<'_> {
     /// The type in `n`, which counts also when it is hidden.
     fn count(&mut self, n: &Node) -> TypeCount {
         let mut count = TypeCount::default();
-        self.add(n, true, &mut count);
+        self.add(n, true, false, &mut count);
         count
     }
 
@@ -115,37 +116,39 @@ impl TypeCounter<'_> {
         }
     }
 
-    /// Adds the type in `n` to `count`. `shown`: whether `n` counts also when it is hidden.
-    fn add(&mut self, n: &Node, shown: bool, count: &mut TypeCount) {
+    /// Adds the type in `n` to `count`. `shown`: whether `n` counts also when it is hidden. `outlines`:
+    /// whether `n` is in a clipping path whose own type doesn't count. The type that its opacity masks and
+    /// patterns draw clips nothing, so it counts there too.
+    fn add(&mut self, n: &Node, shown: bool, outlines: bool, count: &mut TypeCount) {
         if !(n.visible || self.hidden || shown) || n.is_template() {
             return;
         }
         match &n.kind {
+            NodeKind::Text(_) if outlines => {}
             NodeKind::Text(t) => {
                 let fonts: BTreeSet<FontName> = type_fonts(t).into_iter().map(|(family, style, _)| (family, style)).collect();
                 fonts.into_iter().for_each(|font| count.add_font(font, 1));
             }
-            NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, symbol)),
+            NodeKind::SymbolInstance { symbol, .. } => count.add(self.shared_count(true, outlines, symbol)),
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.add(&mask.art, false, count);
+            self.add(&mask.art, false, false, count);
         }
         for name in paint_patterns(n) {
-            count.add(self.shared_count(false, name));
+            count.add(self.shared_count(false, false, name));
         }
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
             let clips = clip == Some(i);
-            if !clips || self.clips {
-                self.add(c, clips, count);
-            }
+            self.add(c, clips, outlines || clips && !self.clips, count);
         }
     }
 
     /// The type in the art of the symbol, or else the pattern, called `name`. One inside itself has none.
-    fn shared_count(&mut self, symbol: bool, name: &str) -> TypeCount {
-        let key = (symbol, name.to_string());
+    /// `outlines` is as in [`Self::add`].
+    fn shared_count(&mut self, symbol: bool, outlines: bool, name: &str) -> TypeCount {
+        let key = (symbol, outlines, name.to_string());
         if let Some(count) = self.shared.get(&key) {
             return count.clone();
         }
@@ -154,11 +157,11 @@ impl TypeCounter<'_> {
         let d = self.d;
         if symbol {
             if let Some(s) = d.symbol(name) {
-                self.add(&s.art, true, &mut count);
+                self.add(&s.art, true, outlines, &mut count);
             }
         } else {
             for n in d.pattern(name).into_iter().flat_map(|p| &p.art) {
-                self.add(n, false, &mut count);
+                self.add(n, false, outlines, &mut count);
             }
         }
         self.shared.insert(key, count.clone());
@@ -238,7 +241,8 @@ impl SymbolType<'_, '_, '_> {
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
-            self.find(&mask.art, Place { shown: false, ..place }, written);
+            // The mask of a clipping path clips nothing, so its type can stay type.
+            self.find(&mask.art, Place { shown: false, clips: false, ..place }, written);
         }
         let clip = n.clipping_path_index();
         for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -261,7 +265,7 @@ impl SymbolType<'_, '_, '_> {
     /// Looks for the type that `instance` of `symbol` draws in each of `written`, the objects written in its
     /// place.
     fn find_in_symbol(&mut self, instance: &Node, symbol: &str, clips: bool, written: &[&Node]) {
-        if written.is_empty() || self.source.shared_count(true, symbol).fonts.is_empty() {
+        if written.is_empty() || self.source.shared_count(true, false, symbol).fonts.is_empty() {
             return;
         }
         let Some(s) = self.source.d.symbol(symbol) else { return };
@@ -536,5 +540,108 @@ impl<'a> Printed<'a> {
             lost.drawn.insert(key, fonts.clone());
         }
         fonts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Point, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, CharStyle, OpacityMask, PatternDef, Symbol, TextObject};
+
+    use super::super::svg_font_warnings;
+    use super::*;
+
+    const FONT: &str = "No Such Clipping Mask Family";
+
+    /// How a clipping path draws the type that isn't its own.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Drawn {
+        Mask,
+        Pattern,
+        /// The opacity mask of an object in a symbol whose instance is in the clipping path.
+        SymbolMask,
+    }
+
+    fn square(d: &mut Document, fill: Paint) -> Node {
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    fn type_in_font(d: &mut Document) -> Node {
+        let style = CharStyle { font_family: FONT.into(), ..Default::default() };
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(30.0, 60.0), "Ab", style))))
+    }
+
+    fn group(d: &mut Document, children: Vec<Arc<Node>>, clip: bool) -> Node {
+        Node::new(d.alloc_id(), NodeKind::Group { children, clip })
+    }
+
+    fn instance(d: &mut Document, name: &str, art: Node) -> Node {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() })
+    }
+
+    /// The warnings that name [`FONT`] for an instance written as the art of its symbol: live type beside
+    /// a clip group whose clipping path draws other type as `drawn` says. `outlined`: whether that other
+    /// type is written as a path.
+    fn named(drawn: Drawn, visible: bool, outlined: bool) -> usize {
+        let mut source = Document::new(100.0, 100.0);
+        let d = &mut source;
+        let black = Paint::solid(Color::BLACK);
+        let other = type_in_font(d);
+        let other_id = other.id;
+        let mut clip = if drawn == Drawn::Pattern {
+            d.patterns.push(PatternDef::new("Letters", vec![Arc::new(other)]));
+            square(d, Paint::Pattern { pattern: "Letters".into(), xf: Default::default() })
+        } else {
+            let mut masked = square(d, black.clone());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(other, false)));
+            if drawn == Drawn::SymbolMask {
+                // A symbol shapes no region, so a path beside it does.
+                let badge = instance(d, "Badge", masked);
+                let shape = square(d, black.clone());
+                group(d, vec![Arc::new(shape), Arc::new(badge)], false)
+            } else {
+                masked
+            }
+        };
+        clip.visible = visible;
+        let content = square(d, black.clone());
+        let clipped = group(d, vec![Arc::new(clip), Arc::new(content)], true);
+        let live = type_in_font(d);
+        let NodeKind::Text(t) = &live.kind else { panic!("type_in_font makes type") };
+        let face = (FONT.to_string(), t.runs[0].style.font_style.clone());
+        let art = group(d, vec![Arc::new(live), Arc::new(clipped)], false);
+        let sign = instance(d, "Sign", art.clone());
+        let sign_id = sign.id;
+        let mut layer = Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut().unwrap().push(Arc::new(sign));
+        d.layers = vec![Arc::new(layer)];
+
+        let mut written = source.clone();
+        written.node_mut(sign_id).unwrap().kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
+        if outlined {
+            let path = square(&mut written, black).kind;
+            written.edit_nodes_where(|n| n.id == other_id, |n| n.kind = path.clone());
+            let other = nodes_by_id(&written)[&other_id];
+            assert!(matches!(other.kind, NodeKind::Path { .. }), "CONTROL: the other type is a path");
+        }
+        let report = WrittenType { live_fonts: BTreeSet::from([face]), outlined_fonts: BTreeSet::new() };
+        let art = || Cow::Borrowed(&written);
+        let kept = KeptType { written: &report, art: &art, sources: &HashMap::new() };
+        let warnings = svg_font_warnings(&source, &source.layers, HiddenArtwork::Omitted, false, Some(&kept));
+        warnings.iter().filter(|w| w.contains(FONT)).count()
+    }
+
+    /// The type in the opacity masks and patterns of a clipping path isn't what clips. Written as live
+    /// type it names no font, also when the clipping path is hidden. Written as outlines it names its font.
+    #[test]
+    fn live_type_that_a_clipping_path_draws_is_not_lost() {
+        for drawn in [Drawn::Mask, Drawn::Pattern, Drawn::SymbolMask] {
+            for visible in [true, false] {
+                assert_eq!(named(drawn, visible, false), 0, "{drawn:?}, visible {visible}");
+            }
+            assert_eq!(named(drawn, true, true), 1, "{drawn:?} as outlines");
+        }
     }
 }

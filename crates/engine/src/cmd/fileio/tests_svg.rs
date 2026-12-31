@@ -208,6 +208,48 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol
     }
 }
 
+/// Type in the opacity mask of a painted clipping path clips nothing and stays live, so in a symbol that
+/// is written as other art, for the live copies in it, it names no font. A hidden clipping path draws no
+/// mask and names none.
+#[test]
+fn an_svg_names_no_missing_font_of_live_type_in_the_mask_of_a_clipping_path() {
+    const FONT: &str = "No Such Svg Clip Mask Family";
+    for visible in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let create = |s: &mut Session, y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let square = |s: &mut Session, x: u32| {
+            let square = json!({"x": x, "y": 150, "width": 100, "height": 80});
+            s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap()
+        };
+        let copied = create(&mut s, 60);
+        let copies = json!({"moveH": 60, "copies": 2});
+        s.execute("effect.apply", &json!({"id": copied, "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        let (content, clip) = (square(&mut s, 60), square(&mut s, 30));
+        // The topmost object becomes the mask.
+        let mask = create(&mut s, 200);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [clip, mask], "clip": false})).unwrap();
+        let set = s.execute("object.clippingMask.make", &json!({"ids": [content, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Paint the clipping path", |d, _| {
+            let clip = d.node_mut(vectorcraft_doc::NodeId(clip)).unwrap();
+            clip.appearance = vectorcraft_doc::Appearance::default_art().into();
+            clip.visible = visible;
+            assert!(clip.extras().mask.is_some(), "CONTROL: the clipping path has its opacity mask");
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.new", &json!({"name": "Sign", "ids": [copied, set]})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let in_mask = svg.split_once("<mask ").is_some_and(|(_, mask)| mask.split_once("</mask>").unwrap().0.contains("<text"));
+        assert_eq!(in_mask, visible, "CONTROL: the file has the live mask type when the clipping path paints");
+        assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), 0, "visible {visible}: {warnings:?}");
+    }
+}
+
 /// Warped type outside the clipping path around it draws nothing, so the live type in the same missing
 /// font is all that uses it. Inside the clipping path the warped type names the font.
 #[test]
