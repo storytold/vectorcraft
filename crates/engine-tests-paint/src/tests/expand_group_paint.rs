@@ -9,7 +9,9 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Effect, FillLayer, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject,
+};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
 use crate::*;
@@ -749,7 +751,7 @@ fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
     };
     let own = |below: usize| {
         let mut n = type_of_two_runs(100, blue);
-        n.appearance = Appearance::basic(green.clone(), Paint::None, 0.0).into();
+        n.appearance = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(green.clone()))], ..Default::default() }.into();
         n.appearance.set_contents_at(below);
         n
     };
@@ -791,12 +793,30 @@ fn create_outlines_of_3d_type_keeps_its_one_solid_in_its_own_paint() {
     assert_eq!((flat, plain), (5, 4));
 }
 
+/// The outlines that Create Outlines makes of "HiHi" with Rotate and the fills and strokes of `look`, and an
+/// inline graphic of `art` after the letters: for each from the bottom up, whether it is the graphic.
+fn graphics_among_3d_outlines(look: Appearance, art: Node) -> Vec<bool> {
+    let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
+    n.appearance = look.into();
+    n.appearance.effects.push(effect("threeD.rotate", json!({})));
+    let graphic = vectorcraft_doc::InlineArt { bounds: art.geometric_bounds(), ..vectorcraft_doc::InlineArt::new("Graphic") };
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let style = t.runs[0].style.clone();
+    t.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
+    let mut s = holding(vec![n], &[100]);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.symbols.push(Symbol { dynamic: false, name: "Graphic".into(), art: Arc::new(art) });
+    let reply = run(&mut s, "type.createOutlines", json!({}));
+    let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+    out.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).collect()
+}
+
 /// The 3D effect on type leaves an inline graphic out. On the outlines it draws no solid beside a graphic with an
 /// image in it, so they keep the paths of the characters.
 #[test]
 fn create_outlines_of_3d_type_keeps_its_characters_beside_an_image_in_a_graphic() {
-    let image = |key: &str| vectorcraft_doc::ImageObject {
-        key: key.into(),
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
         width: 10,
         height: 10,
         xf: Affine::IDENTITY,
@@ -804,23 +824,29 @@ fn create_outlines_of_3d_type_keeps_its_characters_beside_an_image_in_a_graphic(
         placement: Default::default(),
         pixels: None,
     };
-    let picture = Node::new(NodeId(0), NodeKind::Image(image("picture")));
-    for (art, joined) in [(picture, false), (Node::clone(&square(0, 0.0, 0.0)), true)] {
-        let mut n = type_of_two_runs(100, Color::rgb8(0, 0, 255));
-        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0).into();
-        n.appearance.effects.push(effect("threeD.rotate", json!({})));
-        let graphic = vectorcraft_doc::InlineArt { bounds: art.geometric_bounds(), ..vectorcraft_doc::InlineArt::new("Graphic") };
-        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-        let style = t.runs[0].style.clone();
-        t.runs.push(vectorcraft_doc::TextRun::inline(graphic, style));
-        let mut s = holding(vec![n], &[100]);
-        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        doc.symbols.push(Symbol { dynamic: false, name: "Graphic".into(), art: Arc::new(art) });
-        let reply = run(&mut s, "type.createOutlines", json!({}));
-        let out = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
-        let (graphics, paths): (Vec<_>, Vec<_>) = out.children().unwrap().iter().partition(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
-        // "HiHi" and the outline that the own fill paints, or one path for all of them.
-        assert_eq!((graphics.len(), paths.len()), (1, if joined { 1 } else { 5 }));
+    let picture = Node::new(NodeId(0), NodeKind::Image(Box::new(picture)));
+    let green = || Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    // "HiHi", the graphic and the outline that the own fill paints.
+    assert_eq!(graphics_among_3d_outlines(green(), picture), [false, false, false, false, true, false]);
+    assert_eq!(graphics_among_3d_outlines(green(), Node::clone(&square(0, 0.0, 0.0))), [true, false], "one path for the letters");
+}
+
+/// The one path that Create Outlines makes of type with a 3D effect is below an inline graphic when all of its
+/// paint is below the characters, also with a stroke of no paint above them, and above the graphic when some of
+/// its paint is above the characters.
+#[test]
+fn create_outlines_of_3d_type_keeps_its_paint_below_or_above_a_graphic() {
+    let (green, red) = (Paint::solid(Color::rgb8(0, 255, 0)), Paint::solid(Color::rgb8(255, 0, 0)));
+    let cases = [
+        ("a fill below", Paint::None, 1, [false, true]),
+        ("a fill above", Paint::None, 0, [true, false]),
+        ("a fill below and a stroke above", red.clone(), 1, [true, false]),
+        ("a fill and a stroke below", red, 2, [false, true]),
+    ];
+    for (what, stroke, below, order) in cases {
+        let mut look = Appearance::basic(green.clone(), stroke, 2.0);
+        look.set_contents_at(below);
+        assert_eq!(graphics_among_3d_outlines(look, Node::clone(&square(0, 0.0, 0.0))), order, "{what}");
     }
 }
 

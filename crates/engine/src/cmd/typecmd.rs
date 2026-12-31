@@ -1260,8 +1260,9 @@ fn one_solid(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text:
     look.pin_gradients(t.xf.transform_rect_bbox(lay.bounds));
     let mut joined: Vec<Arc<Node>> =
         children.iter().filter(|c| !matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).cloned().collect();
-    // Own fills and strokes above the characters are above the inline graphics too.
-    let at = if n.appearance.split_contents().1.is_empty() { 0 } else { joined.len() };
+    // Own fills and strokes that paint above the characters are above the inline graphics too.
+    let above = n.appearance.split_contents().1.iter().any(effects::paints);
+    let at = if above { joined.len() } else { 0 };
     joined.insert(at, Arc::new(Node::path(d.alloc_id(), path, look)));
     let mut group = Node::group(n.id, joined.clone());
     group.appearance.effects = n.appearance.effects.clone();
