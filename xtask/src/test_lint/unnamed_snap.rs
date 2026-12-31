@@ -9,11 +9,15 @@
 //! `snap_reference_point` or `snap_reference_point_onto`. It reports each of them when the `impl Tool` has no
 //! `hover_object`. A tool that snaps through a function that gets the `DrawSnap` as an argument, or through a
 //! type of another file, is not found. The rule does not compare the `cfg` of `hover_object` with that of the snap.
+//!
+//! The rule knows a type by its last name. It leaves out a name that the file gives to several types, such as one
+//! in each of two modules, and a name with several `impl Tool`.
 
-use super::flow::{Span, is_declared, receiver, type_name};
+use super::flow::{Span, is_declared, receiver, trait_end, type_name};
 use super::loops::shipped;
+use super::shared_process::enclosing_brace;
 use super::types::{declared, fields};
-use super::{File, Hit, Rule, calls_at, contains, matching, norm, words};
+use super::{File, Hit, Rule, calls_at, contains, is_ident, matching, norm, words};
 
 const REFERENCE_POINT: [&str; 2] = ["snap_reference_point", "snap_reference_point_onto"];
 
@@ -33,8 +37,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let blocks = blocks(&m);
-    let names_object = |block: &Block| words(&m, b"hover_object", block.body.0, block.body.1).into_iter().any(|at| is_declared(&m, at));
-    let silent: Vec<&Block> = blocks.iter().filter(|block| block.is_tool && !names_object(block)).collect();
+    // A function inside a method of the block is no method.
+    let is_method = |at: usize, block: &Block| is_declared(&m, at) && enclosing_brace(&m, at) == Some(block.body.0);
+    let names_object = |block: &Block| words(&m, b"hover_object", block.body.0, block.body.1).into_iter().any(|at| is_method(at, block));
+    let is_one_type = |kind: &str| types_named(&m, kind) <= 1 && blocks.iter().filter(|block| block.is_tool && block.kind == kind).count() == 1;
+    let silent: Vec<&Block> = blocks.iter().filter(|block| block.is_tool && !names_object(block) && is_one_type(&block.kind)).collect();
     let mut out = vec![];
     for tool in silent {
         let held = snap_fields(&m, &tool.kind);
@@ -65,8 +72,7 @@ fn blocks(m: &[u8]) -> Vec<Block> {
             return None;
         }
         let open = at + m[at..].iter().position(|&c| c == b'{')?;
-        let is_tool =
-            words(m, b"for", at, open).last().is_some_and(|&end| words(m, b"Tool", at, end).last().is_some_and(|&tool| is_end(m, tool, end)));
+        let is_tool = trait_end(m, (at, open)).is_some_and(|end| words(m, b"Tool", at, end).last().is_some_and(|&tool| is_end(m, tool, end)));
         Some(Block { kind: type_name(m, (at, open)), is_tool, body: (open, matching(m, open)?) })
     };
     words(m, b"impl", 0, m.len()).into_iter().filter_map(block).collect()
@@ -75,6 +81,15 @@ fn blocks(m: &[u8]) -> Vec<Block> {
 /// Whether the `Tool` at `tool` is the last name before the `for` at `end`.
 fn is_end(m: &[u8], tool: usize, end: usize) -> bool {
     m[tool + "Tool".len()..end].trim_ascii().is_empty()
+}
+
+/// How many structs and enums of the name `kind` the file declares, in all of its modules.
+fn types_named(m: &[u8], kind: &str) -> usize {
+    let is_type = |at: usize| {
+        let head = m[..at].trim_ascii_end();
+        [&b"struct"[..], b"enum"].iter().any(|word| head.strip_suffix(*word).is_some_and(|before| !before.last().copied().is_some_and(is_ident)))
+    };
+    words(m, kind.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_type(at)).count()
 }
 
 /// The fields of the struct `kind` whose type names a `DrawSnap`.
@@ -133,6 +148,40 @@ mod tests {
         // A type that is no tool, beside a tool that does not snap.
         let drag = helper.replace("CutTool", "OriginDrag");
         assert_eq!(lines(&format!("struct OriginDrag {{\n    snap: DrawSnap,\n}}\n{drag}{}", tool("self.press(cx, p)", ""))), [0; 0]);
+    }
+
+    #[test]
+    fn a_function_inside_a_method_is_not_the_method_of_the_trait() {
+        let body = "fn hover_object() {}\n        self.snap.hover(cx, p, &[], None)";
+        assert_eq!(lines(&tool(body, "")), [9]);
+        assert_eq!(lines(&tool(body, NAMED)), [0; 0]);
+    }
+
+    #[test]
+    fn a_bound_with_a_lifetime_of_its_own_keeps_the_tool() {
+        for (head, name) in [("impl<F> Tool for", "CutTool<F> where F: for<'a> Fn(&'a ())"), ("impl<F: for<'a> Fn(&'a ())> Tool for", "CutTool<F>")] {
+            let with_bound = |more: &str| {
+                let src = tool("self.snap.hover(cx, p, &[], None)", more);
+                src.replace("struct CutTool", "struct CutTool<F>").replace("impl Tool for CutTool", &format!("{head} {name}"))
+            };
+            assert_eq!(lines(&with_bound("")), [8], "{head} {name}");
+            assert_eq!(lines(&with_bound(NAMED)), [0; 0], "{head} {name}");
+        }
+    }
+
+    #[test]
+    fn a_name_of_two_types_is_left_out() {
+        let snaps = "self.snap.hover(cx, p, &[], None)";
+        let both = |other: &str| format!("mod a {{\n{}}}\nmod b {{\n{other}}}\n", tool(snaps, NAMED));
+        let silent = "struct CutTool;\nimpl Tool for CutTool {\n    fn pointer(&mut self) {}\n}\n";
+        assert_eq!(lines(&both(silent)), [0; 0]);
+        assert_eq!(lines(&both(&tool(snaps, ""))), [0; 0]);
+        // A name of its own is read again.
+        assert_eq!(lines(&both(&tool(snaps, "").replace("CutTool", "KnifeTool"))).len(), 1);
+        // Two tools whose types other files declare.
+        let far = "impl Tool for a::CutTool {\n    fn pointer(&mut self) {\n        snap_reference_point(cx, p);\n    }\n}\n";
+        assert_eq!(lines(far), [3]);
+        assert_eq!(lines(&format!("{far}{}", far.replace("a::", "b::"))), [0; 0]);
     }
 
     #[test]

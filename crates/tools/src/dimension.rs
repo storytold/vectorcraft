@@ -1411,14 +1411,17 @@ impl Tool for DimensionTool {
         }
     }
     /// The object that a Linear click at `p` lands on. None on the art of another dimension, while a
-    /// dimension is placed, where Shift takes the second point off the object, and after Use Preview
-    /// Bounds changed, until the pointer moves.
+    /// dimension is placed, where Shift takes the second point away from the object, and after Use Preview
+    /// Bounds changed, until the pointer moves. Shift keeps the distance to the first point, so it can put
+    /// the second one a little beside the path. The object is named while [`pick`], which gives the path
+    /// that the click links the point to, still finds it.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
         let picks = self.kind == Kind::Linear && self.pending.is_none() && self.landed_with_preview == cx.preview_bounds;
         let (at, _) = self.snapped.as_ref().filter(|_| picks)?;
         let object = self.landed_on.at(cx, p)?;
         let first = self.points.last().filter(|_| mods.shift);
-        let stays = first.is_none_or(|(first, _)| constrained(cx, *first, *at).distance(*at) <= 1e-9);
+        let moved = first.map(|(first, _)| constrained(cx, *first, *at)).filter(|to| to.distance(*at) > 1e-9);
+        let stays = moved.is_none_or(|to| pick(cx, to).is_some_and(|edge| edge.node == object));
         stays.then(|| HoverTarget::object(object))
     }
     fn cursor(&self, _: &ToolContext, _: Point, _: Mods) -> Cursor {
@@ -1777,6 +1780,34 @@ mod tests {
         let mut t = DimensionTool::default();
         assert_eq!(named(&mut t, &bounds, (99.5, 99.5), none), Some(id));
         assert_eq!(t.hover_object(&c, Point::new(99.5, 99.5), none), None, "Use Preview Bounds changed");
+    }
+
+    /// Shift that moves the second point along the path it is on keeps the path named: the click links the
+    /// point to it.
+    #[test]
+    fn a_linear_pick_that_shift_moves_along_its_path_names_the_path() {
+        let _held = hold_outside_inputs();
+        let (d, id) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { snap_perpendicular: false, ..cx(&d, &s, &p) };
+        let shift = Mods { shift: true, ..Mods::default() };
+        let mut t = DimensionTool::default();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            t.pointer(&c, &PointerEvent::new(kind, 94.0, 130.0));
+        }
+        let first = t.points.last().expect("the first point").0;
+        assert!(first.distance(Point::new(100.0, 130.0)) < 1e-6, "{first:?}");
+        let at = Point::new(206.0, 137.5);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(shift));
+        let landed = t.snapped.as_ref().expect("the second point").0;
+        assert!(landed.distance(Point::new(200.0, 137.5)) < 1e-6, "{landed:?}");
+        assert!(constrained(&c, first, landed).distance(landed) > 1.0, "Shift moves the point");
+        assert_eq!(t.hover_object(&c, at, shift).map(|h| h.id), Some(id));
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            t.pointer(&c, &PointerEvent::new(kind, at.x, at.y).with_mods(shift));
+        }
+        let source = t.pending.as_ref().and_then(|pending| pending.source.as_ref());
+        assert!(matches!(source, Some(DimensionSource::Points { free_b: Some(link), .. }) if link.node() == id), "{source:?}");
     }
 
     /// A point on the line of another dimension lands there and names no object. The same line outside a

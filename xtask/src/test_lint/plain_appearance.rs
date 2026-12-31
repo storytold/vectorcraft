@@ -7,8 +7,10 @@
 //! The rule reports an assignment to the `appearance` of a local or of a call, such as
 //! `d.node_mut(id).unwrap().appearance`, whose value is one of [`MAKERS`] or an `Appearance { … }` with nothing after
 //! it. The `appearance` of a style is no `Shared`. The rule leaves out a function that names a graphic style or a
-//! struct of the file with such a field, and a place that goes through a field, such as `self.look.appearance`.
+//! struct of the file with such a field, also as the `self` or `Self` of its `impl`, and a place that goes
+//! through a field, such as `self.look.appearance`. A struct that another file declares is not known.
 
+use super::counted_rows::type_around;
 use super::flow::{callables, receiver};
 use super::types::{declared, fields};
 use super::{File, Hit, Rule, contains, is_assignment, matching, norm, skip_ws, words};
@@ -33,9 +35,16 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     let plain = plain_structs(m);
     // A nested function belongs to the one around it.
     let around = |at: usize| all.iter().filter(|c| c.scope.is_none() && c.span.0 < at && at < c.span.1).map(|c| c.span).min_by_key(|span| span.0);
+    let is_plain = |name: &str| STYLES.contains(&name) || plain.iter().any(|own| own == name);
     let names_style = |at: usize| {
         let Some((from, to)) = around(at) else { return false };
         let code = &m[from..to];
+        // `self` and `Self` stand for the type of the `impl` around the function.
+        let (start, end) = receiver(m, at);
+        let names_own = m[start..end].trim_ascii() == b"self" || !words(m, b"Self", from, to).is_empty();
+        if names_own && type_around(m, at).is_some_and(|kind| is_plain(&kind)) {
+            return true;
+        }
         STYLES.iter().any(|name| contains(code, name.as_bytes())) || plain.iter().any(|name| !words(m, name.as_bytes(), from, to).is_empty())
     };
     let found = assigned.filter(|&(at, _)| !names_style(at));
@@ -142,6 +151,28 @@ mod tests {
         assert_eq!(hits_in(own), []);
         let shared = own.replace("vectorcraft_doc::Appearance", "Shared<Appearance>");
         assert_eq!(hits_in(&shared).iter().map(|h| h.line).collect::<Vec<_>>(), [5]);
+    }
+
+    #[test]
+    fn a_method_of_a_struct_with_a_plain_appearance_is_not_reported() {
+        for (head, body) in [
+            ("impl Look", "fn reset(&mut self) {\n        self.appearance = Appearance::default();\n    }"),
+            ("impl Reset for Look", "fn reset(&mut self) {\n        if true { self.appearance = Appearance::default(); }\n    }"),
+            (
+                "impl Look",
+                "fn new() -> Self {\n        let mut made = Self::empty();\n        made.appearance = Appearance::default();\n        made\n    }",
+            ),
+        ] {
+            let own = format!("struct Look {{\n    appearance: Appearance,\n}}\n{head} {{\n    {body}\n}}\n");
+            assert_eq!(hits_in(&own), [], "{head}: {body}");
+            // A field of a node, and the method of another type beside the struct.
+            assert_eq!(hits_in(&own.replace(": Appearance,", ": Shared<Appearance>,")).len(), 1, "{head}: {body}");
+            assert_eq!(hits_in(&own.replace("Look {\n    fn", "Leaf {\n    fn")).len(), 1, "{head}: {body}");
+        }
+        // A node that the method gets.
+        let node = "struct Look {\n    appearance: Appearance,\n}\nimpl Look {\n    fn paint(&self, n: &mut Node) {\n        n.appearance = Appearance::default();\n    }\n}\n";
+        assert_eq!(hits_in(node).iter().map(|h| h.line).collect::<Vec<_>>(), [6]);
+        assert_eq!(hits_in("impl GraphicStyle {\n    fn reset(&mut self) {\n        self.appearance = Appearance::default();\n    }\n}\n"), []);
     }
 
     #[test]

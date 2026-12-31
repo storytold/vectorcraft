@@ -389,6 +389,14 @@ struct ScissorsHover {
     zoom: f64,
     isolation: Option<NodeId>,
     selection_tolerance: f64,
+    anchor_size: u32,
+}
+
+impl ScissorsHover {
+    /// Whether a click reaches as far for a path and for an anchor as when the pointer hovered.
+    fn same_reach(&self, cx: &ToolContext) -> bool {
+        self.selection_tolerance == cx.selection_tolerance && self.anchor_size == cx.anchor_size
+    }
 }
 
 /// What the nearest-point search's result depends on, beyond the hover itself: a redraw with
@@ -583,8 +591,15 @@ impl AnchorTool {
         if fallback {
             self.scissors_snap.clear();
         }
-        self.scissors_hover =
-            Some(ScissorsHover { raw, shared, snapped, zoom: cx.zoom, isolation: cx.isolation, selection_tolerance: cx.selection_tolerance });
+        self.scissors_hover = Some(ScissorsHover {
+            raw,
+            shared,
+            snapped,
+            zoom: cx.zoom,
+            isolation: cx.isolation,
+            selection_tolerance: cx.selection_tolerance,
+            anchor_size: cx.anchor_size,
+        });
         let owner = cut.filter(|cut| cut.point(cx).is_some()).map(|cut| cut.subpath().0);
         self.scissors_object = SnappedObject::new(cx, raw, owner);
         cut
@@ -1327,9 +1342,11 @@ impl Tool for AnchorTool {
         self.handle_hover = None;
         self.clear_scissors_snap();
     }
-    /// The path that a Scissors click at `p` cuts. None where it cuts none, and while Alt adds an anchor.
+    /// The path that a Scissors click at `p` cuts. None where it cuts none, while Alt adds an anchor, and
+    /// after the selection tolerance or the anchor size changed, until the pointer moves.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
-        if self.id != "scissors" || scissors_adds(mods) {
+        let same_reach = self.scissors_hover.as_ref().is_some_and(|hover| hover.same_reach(cx));
+        if self.id != "scissors" || scissors_adds(mods) || !same_reach {
             return None;
         }
         self.scissors_object.at(cx, p).map(HoverTarget::object)
