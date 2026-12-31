@@ -382,11 +382,26 @@ pub(crate) enum MoreRow {
     Item(Shown, Offer),
     /// A menu of the menu bar, or one of its submenus, by its title in the interface language.
     Menu(String, Vec<MoreRow>),
+    /// A dividing line between two groups of rows.
+    Divider,
+    /// A caption over the rows that follow it, in the interface language.
+    Heading(String),
+}
+
+impl MoreRow {
+    /// What the row is to [`items::grouped`].
+    fn part(&self) -> items::Part {
+        match self {
+            MoreRow::Item(..) | MoreRow::Menu(..) => items::Part::Entry,
+            MoreRow::Divider => items::Part::Divider,
+            MoreRow::Heading(_) => items::Part::Heading,
+        }
+    }
 }
 
 /// The rows of the More Quick Actions menu for the selection: the default Quick Actions it offers that the Quick
 /// Actions do not show (the user removed them), then the Object menu, and the Type menu for a selection that holds
-/// type, in their submenus as the menu bar has them, with each item whose command acts on the selection
+/// type, in their submenus and groups as the menu bar has them, with each item whose command acts on the selection
 /// ([`acting_on_selection`]) and is on in the menu bar. A submenu with no such item is left out. An item that runs what the
 /// Image Trace button runs counts as shown while the section shows that button.
 pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRow> {
@@ -435,6 +450,7 @@ fn commands_of<'a>(rows: &[items::Row], all: &'a items::MenuBarItems, out: &mut 
         match row {
             items::Row::Menu(_, inner) => commands_of(inner, all, out),
             items::Row::Item(at, _) => out.extend(all.items.get(*at).filter(|item| item.built()).map(|item| item.command.id.as_str())),
+            items::Row::Divider | items::Row::Heading(_) => {}
         }
     }
 }
@@ -459,7 +475,8 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// The rows of [`more_rows`] for the menu bar's rows `rows`: the enabled items the menu bar shows that act on the
-    /// selection and are new to `seen`, in their submenus.
+    /// selection and are new to `seen`, in their submenus, with the dividers between the groups that are left
+    /// ([`items::grouped`]).
     fn rows(&self, rows: &[items::Row], seen: &mut HashSet<String>) -> Vec<MoreRow> {
         let lang = crate::i18n::current();
         let mut out = Vec::new();
@@ -492,9 +509,11 @@ impl Walk<'_> {
                     };
                     out.push(MoreRow::Item(Shown { id: id.to_string(), label: shown_label, run, enabled: true }, offer));
                 }
+                items::Row::Divider => out.push(MoreRow::Divider),
+                items::Row::Heading(label) => out.push(MoreRow::Heading(crate::i18n::tr(lang, label).to_string())),
             }
         }
-        out
+        items::grouped(out, MoreRow::part)
     }
 }
 
@@ -504,6 +523,7 @@ fn flattened(rows: &[MoreRow], out: &mut Vec<(Shown, Offer)>) {
         match row {
             MoreRow::Item(entry, offer) => out.push((entry.clone(), *offer)),
             MoreRow::Menu(_, inner) => flattened(inner, out),
+            MoreRow::Divider | MoreRow::Heading(_) => {}
         }
     }
 }
@@ -739,6 +759,12 @@ fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite_shortcut: O
             }
             MoreRow::Item(entry, _) => {
                 MenuItem::command(entry.run.clone()).label(entry.label.clone()).show(ui);
+            }
+            MoreRow::Divider => {
+                Divider::horizontal().show(ui);
+            }
+            MoreRow::Heading(label) => {
+                MenuItem::heading(label.clone()).show(ui);
             }
         }
     }
