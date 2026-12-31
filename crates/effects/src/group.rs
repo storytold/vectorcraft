@@ -5552,7 +5552,7 @@ fn combine_whole(doc: Option<&Document>, whole: &mut Node) {
         return;
     }
     hide_effects(whole, |id| id == crate::trap::TRAP);
-    if as_measured(|| counting_own_members(|| combine_members(doc, whole))) && whole.extras().clip_intersect {
+    if as_measured(|| counting_own_members(|| combine_members(doc, whole))) {
         whole.extras_mut().clip_intersect = false;
     }
     hide_effects(whole, is_pathfinder);
