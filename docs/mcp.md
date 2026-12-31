@@ -17271,7 +17271,8 @@ are left out of the Brushes panel or come in without some of their settings, or 
 holds a copy of a placed file and opens with only a link to that file, as for a DCS file or an EPS file that can't be
 read. It also holds for an `.ai` or EPS file that opens with a warning that something was left out or changed: tab stops,
 fonts and other type settings past VectorCraft's limits, Kinsoku and Mojikumi sets, images, shadings, patterns, graphic
-styles and variables that can't be read, the data of a graph that opens as plain art, the spot inks or the full size of an image,
+styles and variables that can't be read, the data of a graph that opens as plain art, objects that open as the art the file
+draws of them, type and paths that no longer clip, the full names of spot inks, the spot inks or the full size of an image,
 or the rest of a file that was read up to an error. A warning that a text came in as several objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A

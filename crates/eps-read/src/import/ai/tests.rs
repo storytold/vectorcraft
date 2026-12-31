@@ -22531,7 +22531,7 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(a[0].appearance.effects.iter().any(|e| e.id == "distort.zigZag"), "{a:#?}");
-    assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)") && crate::is_loss(w)), "{:?}", r.warnings);
 }
 
 #[test]

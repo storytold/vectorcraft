@@ -5017,7 +5017,7 @@ fn ai_variable_library_pdf_fallback() {
     // The objects the library binds aren't those of the page: none is bound, and the note counts
     // the library's three bindings.
     let bindings = "the file's variable bindings weren't all read (bindings skipped: 3): those objects aren't bound to their variables".to_string();
-    assert!(r.warnings.contains(&bindings), "{:?}", r.warnings);
+    assert!(r.warnings.contains(&bindings) && crate::is_loss(&bindings), "{:?}", r.warnings);
     assert!(r.document.variables.bindings.is_empty());
     let (d, warnings, _) = crate::layered_ai(&private(&art), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
     assert!(warnings.contains(&bindings), "{warnings:?}");

@@ -1592,6 +1592,8 @@ pub fn bindings_note(skipped: usize) -> Option<String> {
 pub(super) const BINDINGS_UNREAD: &str = "the file's variable bindings weren't all read";
 /// What both notes of [`VariableRead::note`] start with.
 pub(super) const VARIABLES_UNREAD: &str = "the file's variable library";
+/// What the note of the objects read as their drawn look ([`Reader::drawn_looks`]) starts with.
+pub(super) const DRAWN_LOOKS: &str = "objects with several fills or strokes, variable-width strokes, effects or brushes came in as their drawn look";
 
 impl VariableRead {
     /// The import's note about what of the library wasn't read: nothing when all of it was.

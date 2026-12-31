@@ -21,6 +21,11 @@ use vectorcraft_effects::preview::{Measure, bounds_in_with};
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
 
+/// The notes of a pattern's tile whose art shows past the tile, in a file with too many objects or in art
+/// that is nested too deeply.
+pub(super) const TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art within the object limit";
+pub(super) const DEEP_TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art without nesting objects too deeply";
+
 /// The comment that declares a file's large canvas scale.
 const CANVAS_SCALE: &[u8] = b"%AI24_LargeCanvasScale:";
 
@@ -907,7 +912,7 @@ impl<'a> Reader<'a> {
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
         if self.nodes > self.node_room.most - 2 && !within_tile(&self.doc, &art, tile) {
             self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
-            self.warn("a pattern's tile could not clip its art within the object limit");
+            self.warn(TILE_NOT_CLIPPED);
             return art;
         }
         let (art, cut) = cut_to_tile(&mut self.doc, art, tile);
@@ -1877,7 +1882,7 @@ pub(crate) fn cut_to_tile(doc: &mut Document, art: Vec<Arc<Node>>, tile: Rect) -
     }
     let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
     if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
-        return (art, Err("a pattern's tile could not clip its art without nesting objects too deeply"));
+        return (art, Err(DEEP_TILE_NOT_CLIPPED));
     }
     let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
     let clip = Arc::new(Node::new(doc.alloc_id(), clip));

@@ -269,13 +269,21 @@ mod legacy_text;
 
 /// The notes of this reader that say something of the file is left out or opens changed, besides those
 /// that [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 23] = [
+pub(crate) const READ_LOSSES: [&str; 32] = [
     art::IMAGE_CUT_SHORT,
     art::IMAGE_REDUCED,
     art::MESH_LINKS_LIMIT,
     assets::CUT,
+    containers::GROUP_EFFECTS_NOT_COPIED,
+    containers::GROUP_NOT_CLIPPED,
     containers::GROUPED_TYPE_TAGS,
+    containers::PATHS_NOT_CLIPPED,
     containers::SYMBOL_FRAME_PATTERN,
+    containers::TYPE_UNCLIPPED,
+    containers::WRAPAROUND_PAINT_CLIP,
+    containers::WRAPAROUND_PATH_PAINT_CUT,
+    directives::DEEP_TILE_NOT_CLIPPED,
+    directives::TILE_NOT_CLIPPED,
     document::BINDINGS_UNREAD,
     document::TYPED_TILES_LEFT_OUT,
     document::VARIABLES_UNREAD,
@@ -284,6 +292,7 @@ pub(crate) const READ_LOSSES: [&str; 23] = [
     legacy_text::DIRECTION_CHANGE_LEFT_OUT,
     legacy_text::JAPANESE_LAYOUT_LEFT_OUT,
     legacy_text::LINE_BREAKING_LEFT_OUT,
+    legacy_text::MASK_NOT_CLIPPED,
     legacy_text::TYPE_PATH_PATTERN_LEFT_OUT,
     legacy_text::TYPE_PATTERN_BLACK,
     legacy_text::UNREAD_MASK_NOT_CLIPPED,
@@ -293,6 +302,19 @@ pub(crate) const READ_LOSSES: [&str; 23] = [
     types::IMAGE_UNREAD,
     types::NON_NATIVE_ART_UNREAD,
     types::STYLES_UNREAD,
+];
+
+/// What the notes of objects that came in as the art the file draws of them start with. They are losses for the
+/// file's own objects ([`crate::is_loss`]), not for those of a file it places, whose bytes the document keeps.
+pub(crate) const DRAWN_NOTES: [&str; 8] = [
+    document::DRAWN_LOOKS,
+    graph::DRAWN,
+    live_paint::DRAWN,
+    trace::DRAWN,
+    super::blend::DRAWN,
+    super::envelope::DRAWN,
+    super::envelope::MASKED_LOOKS_DRAWN,
+    super::envelope::TYPE_DRAWN,
 ];
 
 #[cfg(test)]

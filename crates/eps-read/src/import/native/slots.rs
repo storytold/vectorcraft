@@ -50,11 +50,13 @@ const PARTS_LEFT_OUT: [&str; 4] = [
 
 /// The other notes of the page's program, the text document, the symbols and the text frames that say
 /// something of the file is left out or opens changed ([`is_loss`]).
-const READER_LOSSES: [&str; 12] = [
+const READER_LOSSES: [&str; 14] = [
     ai::SWATCH_NAMES_SHORTENED,
     crate::symbol_guides::UNREAD,
     super::build::CLIPPING_FRAME_UNPAINTED,
     super::build::DEEP_FRAME_UNPAINTED,
+    super::layers::INK_LINKS_LOST,
+    super::layers::INK_NAMES_SHORT,
     crate::import::ate::KINSOKU_SETS_LEFT_OUT,
     crate::import::ate::MOJIKUMI_SETS_LEFT_OUT,
     crate::import::data::IMAGE_UNREAD,
@@ -73,8 +75,9 @@ const READER_LOSSES: [&str; 12] = [
 /// isn't read and has no drawing, glyphs of a font it carries that aren't drawn, characters in a CMap
 /// VectorCraft doesn't have, which can be other ones in the document, characters left out of the document,
 /// brushes left out or without some of their settings, the data of graphs that come in as plain art,
-/// variables, the spot inks or the full size of images, the included bytes of placed files that come in as
-/// links, or the page's type that no text object takes or may not take)?
+/// variables, the spot inks or the full size of images, the full names of spot inks, the included bytes of
+/// placed files that come in as links, objects that come in as the art the file draws of them, type and paths
+/// that no longer clip, or the page's type that no text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
 pub fn is_loss(note: &str) -> bool {
     note.ends_with(TEXT_LEFT_OUT)
@@ -82,6 +85,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with("they came in as the page's art")
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
+        || ai::DRAWN_NOTES.iter().any(|n| note.starts_with(n))
         || crate::import::is_graphic_style_tile_loss(note)
         || ai::is_brush_loss(note)
         || [crate::import::GRAPHIC_STYLES_IN_PART, crate::import::GRAPHIC_STYLES_LEFT_OUT].iter().any(|n| note.starts_with(n))
@@ -1062,8 +1066,9 @@ pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, la
 mod tests {
     use super::*;
 
-    /// What the notes of something left out for a limit, or for a part that isn't read, say.
-    const LEFT_OUT: [&str; 8] = [
+    /// What the notes of something left out for a limit, or for a part that isn't read, say, and those of
+    /// objects that come in as drawn art, of masks that don't clip and of names and links that aren't kept.
+    const LEFT_OUT: [&str; 21] = [
         "left out",
         "cut short",
         "were shortened",
@@ -1072,6 +1077,19 @@ mod tests {
         "past its limits",
         "couldn't be read",
         "could not be read",
+        "partly read",
+        "weren't all read",
+        "as its drawn",
+        "as their drawn",
+        "came in as drawn",
+        "the envelope's drawn",
+        "keeps its drawn",
+        "doesn't clip",
+        "don't clip",
+        "does not clip",
+        "could not clip",
+        "shortened names",
+        "lost the link",
     ];
 
     /// The texts of the reader's sources with one of [`LEFT_OUT`] that aren't notes of a loss, and why.
@@ -1159,6 +1177,10 @@ mod tests {
         // A reason after the note, or a placed file's name for it before, leaves it a loss.
         for note in READER_LOSSES.iter().chain(&ai::READ_LOSSES) {
             assert!(is_loss(&format!("{note} (it has too many objects)")) && is_loss(&format!("a placed EPS file: {note}")), "{note}");
+        }
+        // The document keeps the bytes of a placed file, so its objects are not lost.
+        for note in ai::DRAWN_NOTES {
+            assert_eq!([format!("{note} (2)"), format!("a placed EPS file: {note} (2)")].map(|n| is_loss(&n)), [true, false], "{note}");
         }
     }
 
