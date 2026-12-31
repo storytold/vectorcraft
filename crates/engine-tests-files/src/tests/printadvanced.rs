@@ -312,6 +312,14 @@ fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first()
         })
         .unwrap();
     assert_eq!(warned(&mut hidden, limit), 0, "a hidden Repeater before the one on the artboard");
+    // The art of a placed file is distorted before the layers, so a file above the Repeater takes the limit too.
+    let dir = crate::tests_links::Folder::new("placed-effect-limit");
+    let src = dir.file("repeater.vectorcraft");
+    alone.execute("file.save", &json!({"path": src})).unwrap();
+    let mut below = document(&[10]);
+    below.execute("file.place", &json!({"path": src, "at": [400, 10]})).unwrap();
+    assert_eq!(warned(&mut below, limit), 1, "a placed file beside the artboard takes the limit");
+    assert_eq!(warned(&mut below, 2 * limit), 0, "room for both");
 }
 
 /// Pattern tiles are distorted after all the layers. A Repeater beside the artboard, above the art that paints with

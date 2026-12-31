@@ -478,13 +478,28 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
     }
     /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
     /// wider than a line break and has none. Vertical type and type on a path draw no such bars
-    /// ([`vectorcraft_text::decorations`]).
+    /// ([`vectorcraft_text::decorations`]). Spaces past the end of an area draw none.
     fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
-        let draws_bars = !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. });
-        t.runs.iter().filter(|r| r.inline.is_none()).any(|r| {
-            let barred = draws_bars && (r.style.underline || r.style.strikethrough);
-            !r.text.trim().is_empty() || (barred && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'))
-        })
+        use vectorcraft_doc::TextKind;
+
+        let runs = || t.runs.iter().filter(|r| r.inline.is_none());
+        if runs().any(|r| !r.text.trim().is_empty()) {
+            return true;
+        }
+        let barred = runs().any(|r| (r.style.underline || r.style.strikethrough) && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'));
+        if !barred || t.vertical {
+            return false;
+        }
+        match &t.kind {
+            TextKind::Point => true,
+            TextKind::OnPath { .. } => false,
+            // Only type without a letter is laid out here, as the panel asks every frame.
+            TextKind::Area { .. } => {
+                let db = vectorcraft_text::FontDb::global();
+                let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
+                bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()))
+            }
+        }
     }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
