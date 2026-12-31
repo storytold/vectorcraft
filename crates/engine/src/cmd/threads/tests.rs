@@ -1929,6 +1929,13 @@ fn editing_a_pattern_or_a_mask_made_of_a_thread_keeps_what_its_frames_took_from_
             opened.execute("object.pattern.done", &json!({})).unwrap();
             let tile = &opened.doc().unwrap().doc.pattern("Story").unwrap().art;
             assert_eq!(tile.iter().flat_map(|n| frame_states(n)).collect::<Vec<_>>(), page, "in the pattern after Done");
+            // The last frame of a thread made on the layer whose other frames are gone.
+            let mut alone = vectorcraft_format::load(&saved).unwrap();
+            let last = edited(&s).children().unwrap().last().unwrap().id;
+            alone.text_threads = vec![vec![last]];
+            let mut opened = Session::new();
+            opened.add_document(alone, None);
+            assert_eq!(frame_states(&edited(&opened)).last(), Some(&OWN_STORY), "a frame left alone in its thread");
         }
     }
 }

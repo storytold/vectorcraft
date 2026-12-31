@@ -577,8 +577,8 @@ fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::
 /// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
 /// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
 /// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
-/// shapes it gives. The type on the editing layers of `doc` ([`frames_on`]) stays as it is: a file saved
-/// during pattern editing holds that layer.
+/// shapes it gives. The type on the editing layers of `doc` ([`frames_on`]) that no thread lists stays as it
+/// is: a file saved during pattern editing holds that layer.
 pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
@@ -592,7 +592,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
         return;
     }
     // As in [`reflow`]: a frame counts in its thread's first place only, and a thread with fewer
-    // than two area or path frames left is no thread.
+    // than two area or path frames left is no thread. `seen` gets every frame that a thread lists.
     let mut seen = std::collections::HashSet::new();
     let mut threaded = std::collections::HashSet::new();
     for thread in &doc.text_threads {
@@ -602,7 +602,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
         }
     }
     let edited: std::collections::HashSet<NodeId> = editing_layers(doc).flat_map(|layer| frames_on(doc, layer)).collect();
-    stale.retain(|id| !threaded.contains(id) && !edited.contains(id));
+    stale.retain(|id| !threaded.contains(id) && (seen.contains(id) || !edited.contains(id)));
     for id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             start_story(t);
