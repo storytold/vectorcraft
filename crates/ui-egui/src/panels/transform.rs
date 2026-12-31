@@ -575,17 +575,17 @@ pub(crate) fn sync_size_units(app: &mut VectorcraftApp) {
     }
 }
 
-/// The scope of artboard `index`'s size unit: the active document and the artboards selected with it, locked ones
-/// included.
+/// The scope of artboard `index`'s size unit: the active document since its last Revert and the artboards selected with
+/// it, locked ones included.
 fn artboard_size_scope(app: &VectorcraftApp, index: usize) -> SizeScope {
     let selected = app.session.active().and_then(|st| {
         st.doc.artboards.get(index)?;
-        Some((st.uid, artboard_ids(app, super::artboards::renamed_with(app, index))))
+        Some((st.uid, st.reverts, artboard_ids(app, super::artboards::renamed_with(app, index))))
     });
     SizeScope::Artboards(IdSalt::new(selected))
 }
 
-/// Identifies the active document and its selection across Undo and Redo.
+/// Identifies the active document since its last Revert and its selection, across Undo and Redo.
 fn selection_scope(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
@@ -594,7 +594,7 @@ fn selection_scope(app: &mut VectorcraftApp) -> IdSalt {
     {
         return scope;
     }
-    let scope = selection_salt(st.uid, &st.selection);
+    let scope = selection_salt((st.uid, st.reverts), &st.selection);
     app.ui.transform_panel.selection_size_scope = Some((key, scope));
     scope
 }

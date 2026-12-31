@@ -2037,6 +2037,21 @@ fn the_artboards_unit_follows_the_selected_artboards_and_not_their_locks() {
     assert_eq!(p.value("Width"), Some(pt(300.0)));
 }
 
+/// Reading the document again ends the artboards' unit, although the artboards keep their ids.
+#[test]
+fn a_document_read_again_shows_its_artboards_in_the_general_unit() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    let saved = (*app.session.active().unwrap().doc).clone();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+    assert!(p.app().session.replace_document(0, saved));
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(300.0)));
+}
+
 /// Other anchors of the same path are another selection, whose W and H show in the General unit.
 #[test]
 fn a_unit_picked_for_some_anchors_does_not_carry_to_others() {
