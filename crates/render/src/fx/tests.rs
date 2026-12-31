@@ -1398,6 +1398,15 @@ fn pixels_do_not_depend_on_the_thread_count() {
         frames.push(r.render(&d, 1200, 900, Affine::scale(6.0), &opts).pixels);
     }
     assert!(frames.windows(2).all(|w| w[0] == w[1]), "the thread count changed pixels");
+    // The ink amounts of a CMYK document.
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let [on_workers, for_pictures] = [Renderer::new(), Renderer::for_pictures()].map(|mut r| {
+        r.threads = 4;
+        (r.render_region_inks(&d, Rect::new(0.0, 0.0, 200.0, 150.0), 2.0, &opts), r.stats.threads)
+    });
+    assert_eq!((on_workers.1, for_pictures.1), (4, 0));
+    assert_eq!(on_workers.0.len(), 400 * 300 * 4);
+    assert!(on_workers.0 == for_pictures.0, "the thread count changed inks");
 }
 
 #[test]

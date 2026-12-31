@@ -3328,7 +3328,7 @@ fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<S
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let failed = vectorcraft_render::decode_failures();
-    let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    let png = vectorcraft_render::Renderer::for_pictures().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
     vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused || definition_blend_refused);
     warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))

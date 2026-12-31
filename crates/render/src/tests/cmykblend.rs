@@ -1193,6 +1193,13 @@ fn ink_planes_compose_on_the_renderer_threads() {
             assert_eq!(threads, usize::from(n), "composed on {threads} threads, not {n}");
             assert!(pixels == one, "{n} threads changed pixels");
         }
+        // A renderer for pictures composes a small frame on the calling thread.
+        for (w, h, scale, threads) in [(800, 600, 4.0, (0, 1)), (1200, 900, 6.0, (3, 3))] {
+            let mut r = Renderer::for_pictures();
+            r.threads = 3;
+            r.render(&d, w, h, Affine::scale(scale), &opts);
+            assert_eq!((r.stats.threads, r.stats.ink_threads), threads, "{w} × {h}");
+        }
     }
 }
 

@@ -1065,7 +1065,7 @@ impl ThumbSource<(String, bool)> for ArrowSource<'_> {
         let Some(doc) = arrow_doc(self.0.cloned(), key.1, w, h) else { return ThumbRender::Blank };
         let scale = f64::from(request.side.max(1)) / w;
         let (px, py) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
-        let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
+        let img = vectorcraft_render::Renderer::for_pictures().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
         let rgba: Vec<u8> = (0..py).flat_map(|y| (0..px).map(move |x| (x, y))).flat_map(|(x, y)| img.pixel(x, y)).collect();
         ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([px as usize, py as usize], &rgba))
     }
