@@ -1037,6 +1037,23 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
     }
 }
 
+/// The character of a bitmap glyph that is another glyph's picture is written after the rest of its
+/// run: the paragraph gives the reading order.
+#[test]
+fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdftagged Flip";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    for (text, actual) in [("FG", Some("FG")), ("EG", None)] {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), text, st))))]);
+        let paragraphs = read(&tagged(&d, json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text}");
+    }
+}
+
 #[test]
 fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
     let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());
