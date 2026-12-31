@@ -367,7 +367,8 @@ fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjec
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let d = in_one_document(written_art_with_templates(d, hidden, false));
-    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+    let held = (super::HeldArt::with_hidden(super::HiddenArtwork::Included), crate::cmd::fonts::EffectImages::RasterEffects);
+    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, held)
 }
 
 /// [`written_art`] with its template layers as ordinary layers, which the file holds too.

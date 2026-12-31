@@ -7055,6 +7055,32 @@ fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
     }
 }
 
+/// A distorted Repeater in a symbol that only an opacity mask shows takes from the allowance when the export
+/// writes masks: with room for one Repeater, that of the object after it stays live. An export that leaves
+/// masks out bakes both, also for a mask in the art of the mask.
+#[test]
+fn a_symbols_repeater_in_a_mask_that_is_left_out_takes_nothing_from_the_allowance() {
+    let shown = distorted_repeater(960);
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &shown);
+    assert!(cost > 0);
+    for nested in [false, true] {
+        let mask = instance(970, "Copies", craft_geom::Affine::IDENTITY);
+        let mask = if nested { masked_square(980, mask, false) } else { mask };
+        let mut d = doc_with(masked_square(950, mask, false));
+        add_symbol(&mut d, "Copies", distorted_repeater(800));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, shown.clone()).unwrap();
+        for (masks, live) in [(true, true), (false, false)] {
+            let layers = WrittenLayers { masks, ..WrittenLayers::default() };
+            let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+            assert_eq!(holds_live(out.node(NodeId(960)).unwrap()), live, "masks: {masks}, nested: {nested}");
+            let art = &out.node(NodeId(950)).unwrap().extras().mask.as_ref().unwrap().art;
+            let art = if nested { &art.extras().mask.as_ref().unwrap().art } else { art };
+            assert!(!matches!(art.kind, NodeKind::SymbolInstance { .. }) && !holds_live(art), "masks: {masks}, nested: {nested}, {art:?}");
+        }
+    }
+}
+
 /// A Repeater without a distortion takes its boundary only from a path or compound path, so what is
 /// in a group there leaves the allowance to the distorted Repeater after it.
 #[test]
@@ -12065,6 +12091,28 @@ fn omitted_art_past_the_limit_leaves_the_clip_copies_of_written_art() {
     assert_eq!(clipped_region(&out.symbols[0].art).width(), 12.0, "the symbol in type");
 }
 
+/// Copies that do not fit in an opacity mask take the copies out of the clipping paths of the other art, and
+/// leave the next instance as it is, only when the export writes masks.
+#[test]
+fn a_mask_that_is_left_out_past_the_limit_leaves_the_written_art() {
+    let mut d = doc_with(masked_square(950, instance(970, "Many", craft_geom::Affine::IDENTITY), false));
+    add_symbol(&mut d, "Many", copied_square(800, 50));
+    add_symbol(&mut d, "Few", copied_square(810, 5));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, clipped_by_copies(2)).unwrap();
+    d.insert(Some(layer), 2, instance(960, "Few", craft_geom::Affine::IDENTITY)).unwrap();
+    for (masks, width) in [(true, 10.0), (false, 12.0)] {
+        let (before, lost) = (made::LIMIT.replace(20), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, WrittenLayers { masks, ..ALL })));
+        made::LIMIT.set(before);
+        let out = out.expect("something is baked");
+        assert!(mask_art(out.node(NodeId(950)).unwrap()).0, "the mask keeps its instance, masks: {masks}");
+        assert_eq!(clipped_region(out.node(NodeId(700)).unwrap()).width(), width, "masks: {masks}");
+        assert_eq!(is_instance(&out, 960), masks, "masks: {masks}");
+        assert_eq!(art_left_out() > lost, masks, "masks: {masks}");
+    }
+}
+
 /// A hidden object in the clipping path of written art that does not fit still takes the copies out of the
 /// clipping paths there.
 #[test]
@@ -12332,6 +12380,32 @@ fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
     assert_eq!(placing.graphics.borrow().len(), 1);
     assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
     assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// The copies in an inline graphic that is in written art and in the art of an opacity mask that the export
+/// leaves out count as written art and as omitted art, whichever is baked first.
+#[test]
+fn an_inline_graphic_counts_as_omitted_art_in_an_omitted_mask() {
+    use vectorcraft_doc::InlineArt;
+
+    for mask_first in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        add_symbol(&mut d, "S", copied_square(800, 50));
+        let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+        let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+        let room = UNWRITTEN_MASKS_LEFT.replace(Some(1_000));
+        made::Counts::default().put_back();
+        let text = showing_inline(900, vec![InlineArt::new("S")]);
+        for in_mask in [mask_first, !mask_first] {
+            let _mask = in_mask.then(|| UnwrittenMask::enter().unwrap());
+            assert!(graphics::bake_inline_graphics(&mut d, &text).is_some());
+        }
+        let made::Counts { instances: (written, omitted), .. } = made::Counts::now();
+        made::Counts::default().put_back();
+        UNWRITTEN_MASKS_LEFT.set(room);
+        assert!(written > 0, "mask first: {mask_first}");
+        assert_eq!(written, omitted, "mask first: {mask_first}");
+    }
 }
 
 /// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they

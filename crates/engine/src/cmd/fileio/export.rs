@@ -1112,8 +1112,9 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
 
     let count = uncut_strokes();
     let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
-    // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
-    let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    // `shown` has only the art to check, so all of it is baked, but for the layers that do not print in the
+    // symbols of a file that leaves them out. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
     let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
     restore_uncut_strokes(count);
     shows
