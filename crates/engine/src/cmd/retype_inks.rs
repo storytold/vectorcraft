@@ -252,7 +252,7 @@ fn has_clear_pixels(raster: &tr::Raster) -> bool {
 /// around the scanned area.
 #[derive(Clone, Copy, PartialEq)]
 enum Beside {
-    /// The paper beside that ink: it reaches a corner of the crop.
+    /// The paper beside that ink: it holds a corner of the crop.
     Paper,
     /// A solid shape ([`is_solid_shape`]), as a cell of a ruled grid is. It may be a letter such as an I when
     /// other letters lie on that ink.
@@ -264,8 +264,9 @@ enum Beside {
 impl Beside {
     /// `inside` is the crop without its outermost pixels.
     fn of(part: &Part, inside: Rect) -> Self {
-        let b = part.bounds;
-        if (b.x0 < inside.x0 || b.x1 > inside.x1) && (b.y0 < inside.y0 || b.y1 > inside.y1) {
+        let corners = [inside.x0, inside.x1].into_iter().flat_map(|x| [inside.y0, inside.y1].map(|y| Point::new(x, y)));
+        // A letter can leave the crop by two sides that meet and not hold the corner between them.
+        if corners.into_iter().any(|corner| part.path.winding(corner) != 0) {
             Beside::Paper
         } else if is_solid_shape(&part.path) {
             Beside::Solid

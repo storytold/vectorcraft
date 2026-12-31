@@ -682,8 +682,11 @@ fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_pape
             let light = match cut {
                 "L" => l(140, 170, 260, 276),
                 "bar" => l(140, 260, 260, 266),
+                // It leaves by the top and by the right, and the corner between them is dark.
+                "corner" => (410..416).contains(&x) && y < 180 || x >= 410 && (174..180).contains(&y),
                 _ => false,
             };
+            let cross = cross || matches!(cut, "band" | "corner") && (320..500).contains(&x) && (100..200).contains(&y);
             let light = light || whole_letter && l(290, 296, 310, 276);
             // A shape with a hole, so that the light pixels are read for letters.
             let in_square = |from: u32, to: u32| (from..to).contains(&x) && (from..to).contains(&y);
@@ -693,7 +696,7 @@ fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_pape
         letters_around(&source, seen, around, 90_000, true, &mut LeftOut::default()).unwrap().1.across
     };
     for ring in [false, true] {
-        for (cut, across) in [("", false), ("L", true), ("bar", false)] {
+        for (cut, across) in [("", false), ("L", true), ("bar", false), ("band", false), ("corner", true)] {
             assert_eq!(reported(cut, false, ring), across, "cut: {cut:?}, ring: {ring}");
         }
         for (cut, across) in [("", false), ("bar", true)] {
