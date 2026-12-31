@@ -6012,15 +6012,25 @@ fn sharing_fits(a: &Node, b: &Node, pairs: &MemberPairs) -> bool {
 }
 
 /// Whether `sp` has a segment the canonical Hermite would reconstruct differently: a segment
-/// whose controls lie exactly on its chord is straight and adds no station, while any other
-/// segment can make [`refine_stations`] add one. This is deliberately stricter than
-/// [`SubPath::segment_is_line`], which accepts handles off the chord within its own epsilon; a
-/// hair off the chord still turns the derivative into a full-length arm in the reconstruction.
+/// whose controls lie exactly on its chord and run in order along it is straight and adds no
+/// station, while any other segment can make [`refine_stations`] add one. This is deliberately
+/// stricter than [`SubPath::segment_is_line`], which accepts handles off the chord within its own
+/// epsilon; a hair off the chord still turns the derivative into a full-length arm in the
+/// reconstruction. Collinear is not enough: a cubic that doubles back along its chord (`0, 300,
+/// -200, 100`) has zero cross products but a very different curve.
 fn has_unstraight_segment(sp: &SubPath) -> bool {
     (0..sp.segment_count()).any(|i| {
         let c = sp.segment(i);
         let chord = c.p3 - c.p0;
-        chord.hypot() > 1e-12 && ((c.p1 - c.p0).cross(chord) != 0.0 || (c.p2 - c.p0).cross(chord) != 0.0)
+        if chord.hypot() == 0.0 {
+            // A zero chord is a point: straight only when its controls sit on it too, otherwise the
+            // segment is a loop the canonical Hermite replaces by a point.
+            return (c.p1 - c.p0).hypot() > 0.0 || (c.p2 - c.p0).hypot() > 0.0;
+        }
+        // Project the controls on the chord as dot products, so a control exactly at an end compares
+        // equal to it rather than a rounding a division would turn into a hair outside.
+        let (d1, d2) = ((c.p1 - c.p0).dot(chord), (c.p2 - c.p0).dot(chord));
+        (c.p1 - c.p0).cross(chord) != 0.0 || (c.p2 - c.p0).cross(chord) != 0.0 || d1 < 0.0 || d1 > d2 || d2 > chord.dot(chord)
     })
 }
 
@@ -24144,6 +24154,69 @@ mod tests {
         for t in [0.25, 0.5, 0.75] {
             let step = &pair.at(t).subpaths[0];
             assert!(step.anchors.len() <= most, "the hair-off step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A cubic that doubles back along its chord has both cross products zero, so it is collinear but
+    /// not straight: the canonical Hermite is the chord while the key loops away from it, and
+    /// `refine_stations` adds anchors. The bound must treat it as curved (#12166 review).
+    #[test]
+    fn a_pair_a_cubic_that_doubles_back_is_charged_the_refined_bound() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let looping =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (300.0, 0.0)), anc((100.0, 0.0), (-200.0, 0.0), (100.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&looping), key(&line));
+        let most = most_step_anchors(&a, &b);
+        assert!(most > REFINE_GROWTH * (2 + 3 - 3), "the doubling-back pair was bounded by its station union: {most}");
+        let pair = PathPair::new(&looping, &line, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the doubling-back step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A segment whose ends coincide is a point only when its controls sit on it too; with controls
+    /// off the point it is a loop, which `refine_stations` splits while the canonical Hermite
+    /// replaces it by a point. The bound must treat it as curved (#12166 review).
+    #[test]
+    fn a_pair_a_zero_chord_loop_is_charged_the_refined_bound() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let looped =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (100.0, 0.0)), anc((0.0, 0.0), (-100.0, 0.0), (0.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&looped), key(&line));
+        let most = most_step_anchors(&a, &b);
+        assert!(most > REFINE_GROWTH * (2 + 3 - 3), "the zero-chord loop was bounded by its station union: {most}");
+        let pair = PathPair::new(&looped, &line, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the zero-chord step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A zero-chord segment is a point only when its controls sit on it too. Controls a hair off the
+    /// point make a loop, which the canonical Hermite replaces by a point; the bound must treat it
+    /// as curved even when the hair is below the path-size floor (#12166 review).
+    #[test]
+    fn a_pair_a_tiny_zero_chord_loop_is_charged_the_refined_bound() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let looped =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (1e-12, 0.0)), anc((0.0, 0.0), (0.0, 1e-12), (0.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((0.5, 0.0)), at((1.0, 0.0))], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&looped), key(&line));
+        let most = most_step_anchors(&a, &b);
+        assert!(most > REFINE_GROWTH * (2 + 3 - 3), "the tiny loop was bounded by its station union: {most}");
+        let pair = PathPair::new(&looped, &line, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the tiny loop step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
     }
 
