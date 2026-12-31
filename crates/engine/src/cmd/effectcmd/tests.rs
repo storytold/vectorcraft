@@ -54,6 +54,79 @@ fn the_random_blend_warning_goes_with_the_resources_that_joined() {
     }
 }
 
+/// Two members of a group whose files both name the pattern `Tile`, which only the second file has: the
+/// group's art is not in the document yet when the second file joins, and its pattern does not fill the
+/// name that the first member shows nothing for. Once the first expansion is discarded, the name is free.
+#[test]
+fn a_member_that_expands_later_does_not_fill_the_names_of_an_earlier_one() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let square =
+        |id: u64, paint: Paint| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let lacks = Document::new(100.0, 100.0);
+    let mut has = Document::new(100.0, 100.0);
+    has.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(20, Paint::solid(Color::BLACK)))]));
+    // The pattern that the member of `file` names once the file's resources have joined.
+    let join = |d: &mut Document, file: &Document, raster: &mut super::RasterBudget| {
+        let mut art = Node::group(NodeId(30), vec![Arc::new(square(31, pattern_paint("Tile")))]);
+        assert!(super::join_file_resources(d, &mut file.clone(), &mut art, raster));
+        let Paint::Pattern { pattern, .. } = &art.children().unwrap()[0].appearance.fill().unwrap().paint else { panic!("a pattern") };
+        pattern.clone()
+    };
+    for (discarded, want) in [(false, "Tile 2"), (true, "Tile")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut raster = super::RasterBudget::new();
+        let unexpanded = super::Unexpanded::of(&d, true, true, &raster);
+        assert_eq!(join(&mut d, &lacks, &mut raster), "Tile", "discarded: {discarded}");
+        if discarded {
+            unexpanded.restore(&mut d, &mut raster);
+        }
+        assert_eq!(join(&mut d, &has, &mut raster), want, "discarded: {discarded}");
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [want], "discarded: {discarded}");
+    }
+}
+
+/// The paints that a graph keeps and the appearances that a Shaper group keeps need the resources of a
+/// placed file too, also when no visible piece shows them.
+#[test]
+fn detects_placed_resources_in_what_graphs_and_shaper_groups_keep() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
+    use vectorcraft_doc::{Appearance, Document, GraphSpec, Node, PatternDef, SeriesPaint, pattern::pattern_paint};
+
+    let tile = format!("{RESOURCE_PREFIX}file/Tile");
+    let shaper = |look: Appearance| {
+        let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: Point::ZERO, erase: false, paint: Some(look) };
+        let mut n = Node::group(NodeId(1), vec![]);
+        n.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+        n
+    };
+    let mut graph = Node::group(NodeId(2), vec![]);
+    let series_paints = vec![SeriesPaint { fill: Some(pattern_paint(&tile)), ..Default::default() }];
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_paints, ..Default::default() }));
+    let edges = shaper(Appearance::basic(pattern_paint(&tile), Paint::None, 0.0));
+
+    let without = Document::new(100.0, 100.0);
+    let mut with = without.clone();
+    with.patterns.push(PatternDef::new(&tile, vec![]));
+    for (n, what) in [(&graph, "graph"), (&edges, "Shaper group")] {
+        assert_eq!([&without, &with].map(|d| super::keeps_placed_looks(d, n)), [true, false], "{what}");
+    }
+
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.brush, stroke.brush_placement) = (Some("Nib".into()), Some("unread file".into()));
+    let brushed = shaper(look);
+    let plain = super::without_placed_brushes(&with, &brushed).expect("the stroke names a brush");
+    assert_eq!([&brushed, &plain].map(|n| super::keeps_placed_looks(&with, n)), [true, false]);
+}
+
 /// Art of a placed file needs the file's images, patterns and material textures, on type paths as
 /// well, until the document holds them.
 #[test]

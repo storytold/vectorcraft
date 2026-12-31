@@ -3,7 +3,6 @@
 //! document as placing the files without Link brings them in ([`super::adopt`]), before the object
 //! is evaluated.
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -11,7 +10,7 @@ use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, ReadDocument
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{Result, bad};
 
-use super::adopt::{adopt_beside, each_mut, placed_documents};
+use super::adopt::{NamesInArt, adopt_among, each_mut, placed_documents};
 
 /// A copy of `d` in which the placed documents that the objects in `n`, a live object of `d`, show
 /// give art that names the copy's resources; `None` when they show no placed document. The files
@@ -44,7 +43,7 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
     }
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
-    let mut lacking_names = OnceCell::new();
+    let mut in_art = NamesInArt::default();
     let mut nested = 0;
     let mut remaining = vectorcraft_doc::live::max_generated();
     // Files are read in the order of how deep they are, so a file that is placed at several depths
@@ -68,8 +67,7 @@ pub fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str)
         if let Some(file) = file {
             let mut art = [(*file.art).clone()];
             let source = previews_by_content(&file.doc, &mut art[0]);
-            let beside: Vec<&Node> = shown.values().filter_map(|entry| Some(&entry.art.as_ref()?.1)).collect();
-            adopt_beside(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &beside, &mut lacking_names, cmd)?;
+            adopt_among(&mut doc, source.as_ref().unwrap_or(&file.doc), &mut art, &mut in_art, cmd)?;
             for q in placed_documents(&doc, &art) {
                 entry.inner.push(q.key.clone());
                 waiting.push_back((q, depth + 1));

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::placed_document::{RESOURCE_PREFIX, brushed_strokes, strokes_mut};
 use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{
@@ -1988,8 +1988,8 @@ fn node_names(n: &Node, f: &mut dyn FnMut(ArtName<'_>)) {
 }
 
 /// The names that art gives for resources that its document does not have, by kind.
-#[derive(Default)]
-pub(super) struct LackingNames {
+#[derive(Clone, Default)]
+struct LackingNames {
     images: BTreeSet<String>,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
@@ -1998,9 +1998,9 @@ pub(super) struct LackingNames {
 }
 
 impl LackingNames {
-    /// The names that the art, graphic styles and swatches of `d`, the art of its `brushes` and the art
-    /// `beside` give for resources that `d` does not have.
-    fn of(d: &Document, brushes: &[Brush], beside: &[&Node]) -> Self {
+    /// The names that the art, graphic styles and swatches of `d` and the art of its `brushes` give for
+    /// resources that `d` does not have.
+    fn of(d: &Document, brushes: &[Brush]) -> Self {
         let held_symbols: HashSet<&str> = d.symbols.iter().map(|s| s.name.as_str()).collect();
         let held_patterns: HashSet<&str> = d.patterns.iter().map(|p| p.name.as_str()).collect();
         let held_brushes: HashSet<&str> = brushes.iter().map(|b| b.name.as_str()).collect();
@@ -2024,10 +2024,54 @@ impl LackingNames {
             pattern_names(style.appearance.items.iter().map(AppearanceItem::paint), &mut note);
         }
         pattern_names(d.swatches_iter().map(|swatch| &swatch.paint), &mut note);
-        let apart = brushes.iter().flat_map(Brush::art).chain(beside.iter().copied());
         let mut seen = HashSet::new();
-        apart.for_each(|n| walk_with_masks_once(n, &mut seen, &mut |n| node_names(n, &mut note)));
+        brushes.iter().flat_map(Brush::art).for_each(|n| walk_with_masks_once(n, &mut seen, &mut |n| node_names(n, &mut note)));
         lacking
+    }
+
+    fn is_empty(&self) -> bool {
+        let Self { images, symbols, patterns, brushes, designs } = self;
+        [images, symbols, patterns, brushes, designs].into_iter().all(BTreeSet::is_empty)
+    }
+
+    /// Take in the names of `other`.
+    fn add(&mut self, mut other: Self) {
+        self.images.append(&mut other.images);
+        self.symbols.append(&mut other.symbols);
+        self.patterns.append(&mut other.patterns);
+        self.brushes.append(&mut other.brushes);
+        self.designs.append(&mut other.designs);
+    }
+}
+
+/// The names that are not free for the definitions of placed files because art gives them for resources
+/// that the document lacks. One value serves for files whose art goes into the document only once all of
+/// them have joined it ([`adopt_among`]). A copy shares the names until one of the two changes.
+#[derive(Clone, Default)]
+pub struct NamesInArt {
+    /// Those that the art of the files so far gives.
+    of_files: Arc<LackingNames>,
+    /// Those and the ones that the document's own art gives, once a file needed them.
+    all: OnceCell<Arc<LackingNames>>,
+}
+
+impl NamesInArt {
+    /// All the names, those of document `d` with the brushes `library` included. They are looked up in `d`
+    /// the first time only.
+    fn in_document(&self, d: &Document, library: &[Brush]) -> &LackingNames {
+        self.all.get_or_init(|| {
+            let mut all = LackingNames::of(d, library);
+            all.add((*self.of_files).clone());
+            Arc::new(all)
+        })
+    }
+
+    /// Take in the names `lacking` that the art of one more file gives.
+    fn add(&mut self, lacking: LackingNames) {
+        if !lacking.is_empty() {
+            let names = self.all.get_mut().unwrap_or(&mut self.of_files);
+            Arc::make_mut(names).add(lacking);
+        }
     }
 }
 
@@ -2038,8 +2082,8 @@ fn takes_image(lacking: &BTreeSet<String>, src: &Definitions<'_, ImageBlob>, key
 }
 
 /// The names that `renames` gives those of the `used` resources that `src` does not define.
-fn undefined<'a, T>(used: &'a [String], src: &Definitions<'_, T>, renames: &'a Renames) -> Vec<&'a String> {
-    let new = |name: &'a String| renames.get(name).and_then(|(new, _)| new.as_ref()).unwrap_or(name);
+fn undefined<T>(used: &[String], src: &Definitions<'_, T>, renames: &Renames) -> BTreeSet<String> {
+    let new = |name: &String| renames.get(name).and_then(|(new, _)| new.clone()).unwrap_or_else(|| name.clone());
     used.iter().filter(|name| !src.0.contains_key(name.as_str())).map(new).collect()
 }
 
@@ -2099,18 +2143,17 @@ fn copy_brushes(
 /// planes ([`leave_planes`]). Returns the renamed image and placed document keys and whether a blend
 /// in a copied definition outside a dynamic symbol could not keep the random values of its keys.
 pub fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<(BTreeMap<String, String>, bool)> {
-    adopt_beside(dst, src, nodes, &[], &mut OnceCell::new(), cmd)
+    adopt_among(dst, src, nodes, &mut NamesInArt::default(), cmd)
 }
 
-/// [`adopt`] for art shown with the art `beside`, which names the resources of `dst` and is not
-/// stored in it. The cell keeps the [`LackingNames`] of `dst` and that art from one call to the next:
-/// a call that needs them looks them up once, and each call adds those that `nodes` bring.
-pub(super) fn adopt_beside(
+/// [`adopt`] for one of several files whose art is not in `dst` yet when the next one joins it. `in_art`
+/// goes from one call to the next: the definitions of a file do not get the names that the art of those
+/// before it gives for resources they lack.
+pub fn adopt_among(
     dst: &mut Document,
     src: &Document,
     nodes: &mut [Node],
-    beside: &[&Node],
-    lacking_names: &mut OnceCell<LackingNames>,
+    in_art: &mut NamesInArt,
     cmd: &str,
 ) -> Result<(BTreeMap<String, String>, bool)> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
@@ -2133,8 +2176,8 @@ pub(super) fn adopt_beside(
     // A definition copied under a name that art of the document gives for one it lacks would show in
     // that art, so a copy avoids those names. They are looked up only when something is copied.
     let dst_brushes = vectorcraft_brush::library(dst);
-    let known = &*lacking_names;
-    let unmet = || known.get_or_init(|| LackingNames::of(dst, &dst_brushes, beside));
+    let known = &*in_art;
+    let unmet = || known.in_document(dst, &dst_brushes);
     let mut images = names(listed(&used.images), &src_images, &dst_images, |key| takes_image(&unmet().images, &src_images, key), |a, b| a == b);
     name_lacking_images(&src_images, &dst_images, &mut images);
     reuse_image_copies(&src_images, &dst_images, &used.images, &mut images);
@@ -2268,15 +2311,16 @@ pub(super) fn adopt_beside(
     check_new_designs(dst, &new_designs, cmd)?;
 
     // Nothing below fails.
-    if let Some(names) = lacking_names.get_mut() {
-        names.images.extend(undefined(&used.images, &src_images, &images).into_iter().cloned());
-        names.symbols.extend(undefined(&used.symbols, &src_symbols, &symbols).into_iter().cloned());
-        names.patterns.extend(undefined(&used.patterns, &src_patterns, &patterns).into_iter().cloned());
-        names.brushes.extend(undefined(&used.brushes, &src_named_brushes, &brushes).into_iter().cloned());
-        // A graph lets go of a design that only the document has.
-        let designs = undefined(&used.graph_designs, &src_designs, &designs).into_iter();
-        names.designs.extend(designs.filter(|name| dst_designs.get(name).is_none()).cloned());
-    }
+    let mut lacked = LackingNames {
+        images: undefined(&used.images, &src_images, &images),
+        symbols: undefined(&used.symbols, &src_symbols, &symbols),
+        patterns: undefined(&used.patterns, &src_patterns, &patterns),
+        brushes: undefined(&used.brushes, &src_named_brushes, &brushes),
+        designs: undefined(&used.graph_designs, &src_designs, &designs),
+    };
+    // A graph lets go of a design that only the document has.
+    lacked.designs.retain(|name| !dst_designs.0.contains_key(name.as_str()));
+    in_art.add(lacked);
     if let Some(plan) = plan {
         let mut masks = ChangedMasks::default();
         for n in nodes.iter_mut() {
@@ -2375,22 +2419,12 @@ fn placed_brush(dst: &Document, st: &StrokeLayer) -> Option<PlacedBrush> {
     Some((key.clone(), st.brush.clone()?))
 }
 
-/// The strokes of `n` itself and of the path its type is on.
-fn own_strokes(n: &mut Node) -> impl Iterator<Item = &mut StrokeLayer> {
-    let type_path = match &mut n.kind {
-        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
-        _ => None,
-    };
-    let items = n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items));
-    items.filter_map(|item| if let AppearanceItem::Stroke(st) = item { Some(st) } else { None })
-}
-
 /// Point the strokes of `root` that name a brush of a placed file ([`placed_brush`]) at that brush under
 /// a name of its own, as the file's other resources have ([`RESOURCE_PREFIX`]). `found` gets each one, and `masks`
 /// is for all the trees of one pass.
 fn point_at_placed_brushes(dst: &Document, root: &mut Node, masks: &mut ChangedMasks, found: &mut BTreeMap<String, PlacedBrush>) {
     each_mut_with(root, masks, &mut |n| {
-        for st in own_strokes(n) {
+        for st in strokes_mut(n) {
             if let Some((key, name)) = placed_brush(dst, st) {
                 let mounted = format!("{RESOURCE_PREFIX}{key}/{name}");
                 (st.brush, st.brush_placement, st.brush_space) = (Some(mounted.clone()), None, None);
@@ -2403,15 +2437,7 @@ fn point_at_placed_brushes(dst: &Document, root: &mut Node, masks: &mut ChangedM
 /// Does a stroke in `root` name a brush of a placed file ([`placed_brush`])?
 fn uses_placed_brush(dst: &Document, root: &Node) -> bool {
     let mut uses = false;
-    walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
-        let type_path = if let NodeKind::Text(text) = &n.kind { text.type_path_paint.as_deref() } else { None };
-        uses |= n
-            .appearance
-            .items
-            .iter()
-            .chain(type_path.into_iter().flat_map(|a| &a.items))
-            .any(|item| matches!(item, AppearanceItem::Stroke(st) if placed_brush(dst, st).is_some()));
-    });
+    walk_with_masks_once(root, &mut HashSet::new(), &mut |n| uses |= brushed_strokes(n).any(|st| placed_brush(dst, st).is_some()));
     uses
 }
 
@@ -3886,26 +3912,59 @@ mod reference_tests {
         }
     }
 
-    /// The names looked up for one file count for the next ones too, with those that the art of the files
-    /// between them gives, which the document does not hold.
+    /// The names that the art of one file gives count for the next files too while the document does not
+    /// hold that art, whether a file before them had the names of the document looked up or not.
     #[test]
     fn names_that_the_art_of_one_file_gives_are_not_free_for_the_next_one() {
         let shown = Node::new(NodeId(910), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
         let mut first = Document::new(10.0, 10.0);
         first.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(square(900, Color::BLACK)) });
-        let mut target = Document::new(10.0, 10.0);
-        let mut lacking = OnceCell::new();
-        adopt_beside(&mut target, &first, &mut [shown], &[], &mut lacking, "file.place").unwrap();
-        assert!(lacking.get().is_some(), "a symbol came in");
-
         let without = Document::new(10.0, 10.0);
         let with = holding(Color::BLACK, 1, 2);
-        for (file, want) in [(&without, ["Nib", "Leaf", "texture"]), (&with, ["Nib 2", "Leaf 2", "texture 2"])] {
-            let mut placed = art();
-            adopt_beside(&mut target, file, &mut placed, &[], &mut lacking, "file.place").unwrap();
-            assert_eq!(names_in(&placed)[2..], want);
+        for (looked_up, symbols) in [(true, &["Star", "Leaf 2"][..]), (false, &["Leaf 2"][..])] {
+            let mut target = Document::new(10.0, 10.0);
+            let mut in_art = NamesInArt::default();
+            if looked_up {
+                adopt_among(&mut target, &first, &mut [shown.clone()], &mut in_art, "file.place").unwrap();
+            }
+            assert_eq!(in_art.all.get().is_some(), looked_up, "a symbol that comes in needs the names");
+            for (file, want) in [(&without, ["Nib", "Leaf", "texture"]), (&with, ["Nib 2", "Leaf 2", "texture 2"])] {
+                let mut placed = art();
+                adopt_among(&mut target, file, &mut placed, &mut in_art, "file.place").unwrap();
+                assert_eq!(names_in(&placed)[2..], want, "looked up before: {looked_up}");
+            }
+            assert_eq!(held(&target).1, symbols, "looked up before: {looked_up}");
         }
-        assert_eq!(held(&target).1, ["Star", "Leaf 2"]);
+    }
+
+    /// The paints and brushes that a Shaper group keeps for its edges are those of its file after Expand
+    /// Appearance, next to other ones of the document with the same names.
+    #[test]
+    fn expanded_shaper_groups_keep_the_paints_and_brushes_of_their_file() {
+        use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
+
+        let mut target = holding(Color::BLACK, 1, 2);
+        target.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(901, Color::BLACK))]));
+        let mut within = target.clone();
+        let tile = format!("{RESOURCE_PREFIX}a/Tile");
+        within.patterns.push(PatternDef::new(&tile, vec![Arc::new(square(902, Color::WHITE))]));
+        let mut look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(&tile), Paint::solid(Color::BLACK), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.brush_placement) = (Some("Nib".into()), Some("a".into()));
+        let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: Point::ZERO, erase: false, paint: Some(look) };
+        let mut shaper = Node::group(NodeId(8), vec![]);
+        shaper.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+
+        let mut nodes = [shaper];
+        take_file_names(&target, &mut within, &mut nodes);
+        adopt(&mut target, &within, &mut nodes, "Expand Appearance").unwrap();
+        let look = nodes[0].extras().shaper.as_ref().unwrap().looks().next().unwrap();
+        let Paint::Pattern { pattern, .. } = &look.fill().unwrap().paint else { panic!("a pattern") };
+        assert_eq!(pattern, "Tile 2");
+        assert_eq!(target.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tile", "Tile 2"]);
+        // The file is not at hand, so its brush has no definition: the stroke does not get the document's.
+        let stroke = look.stroke().unwrap();
+        assert_eq!((stroke.brush.as_deref(), stroke.brush_placement.as_deref()), (Some("Nib 2"), None));
     }
 
     /// A brush that comes in under another name keeps the random variation it has in its file, which starts

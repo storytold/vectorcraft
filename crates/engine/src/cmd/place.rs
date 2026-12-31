@@ -2970,7 +2970,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         // Read before the replaced object goes: whether it is the clipping path of its clip.
         let clipped_by = old.filter(|old| d.parent_of(*old).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *old));
-        // The replaced object goes first, so the names that it gives for missing graph designs are free.
+        // The replaced object goes first, so the names that it gives for missing resources are free.
         let replaced = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
