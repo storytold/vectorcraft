@@ -1150,24 +1150,32 @@ impl Document {
     }
 
     /// Does the art of this document hold symbol set `set`: a group of its id and name with the same
-    /// objects in it? They can be moved, scaled or painted otherwise there. An object on a layer goes before
-    /// stored art with its id, which a symbol pasted from another document can have.
+    /// objects in it, as far apart ([`spaced_alike`])? They can be painted otherwise there. An object on a
+    /// layer goes before stored art with its id, which a symbol pasted from another document can have.
     fn holds_set(&self, set: &Node) -> bool {
         fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
             n.children().into_iter().flatten().map(|c| c.id)
         }
         fn is(n: &Node, set: &Node) -> bool {
-            n.id == set.id && n.name == set.name && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind) && ids(n).eq(ids(set))
+            n.id == set.id
+                && n.name == set.name
+                && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind)
+                && ids(n).eq(ids(set))
+                && spaced_alike(n, set)
         }
-        fn holds(n: &Node, set: &Node) -> bool {
+        // `masks` holds the opacity masks looked in, which objects can share.
+        fn holds(n: &Node, set: &Node, masks: &mut HashSet<*const Node>) -> bool {
             is(n, set)
-                || n.extras().mask.as_deref().is_some_and(|mask| holds(&mask.art, set))
-                || n.children().into_iter().flatten().any(|c| holds(c, set))
+                || n.extras().mask.as_deref().is_some_and(|mask| masks.insert(Arc::as_ptr(&mask.art)) && holds(&mask.art, set, masks))
+                || n.children().into_iter().flatten().any(|c| holds(c, set, masks))
         }
-        match self.node(set.id) {
-            Some(n) => is(n, set),
-            None => self.art_roots().any(|art| holds(art, set)),
+        if let Some(n) = self.node(set.id) {
+            return is(n, set);
         }
+        // Copies of a symbol's art are the most common, so the layers, which only hold `set` in opacity
+        // masks here, come last.
+        let mut masks = HashSet::new();
+        self.art_roots().skip(self.layers.len()).chain(self.layers.iter()).any(|art| holds(art, set, &mut masks))
     }
 
     /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants, opacity masks
@@ -1253,6 +1261,21 @@ impl Document {
     /// not at its port is detached ([`Self::release_moved_connector_ends`]).
     pub fn reid_drawn(&mut self, art: Node) -> Node {
         self.drawn_copy(art, None)
+    }
+
+    /// [`Self::reid_drawn`] for art that is drawn again at each change, as the marks of a graph are. The
+    /// symbol sets in the copy get no Symbol Set Density, so the document's record does not grow with
+    /// each redraw.
+    pub fn reid_redrawn(&mut self, art: Node) -> Node {
+        if self.set_densities_of(std::slice::from_ref(&art)).is_empty() {
+            return self.reid_drawn(art);
+        }
+        let densities = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY).map(std::mem::take);
+        let copy = self.reid_drawn(art);
+        if let (Some(densities), Some(record)) = (densities, self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)) {
+            *record = densities;
+        }
+        copy
     }
 
     /// Restores a drawn copy's connectors from a source with the same tree structure, pairing nodes
@@ -1438,6 +1461,29 @@ impl Document {
         }
         n
     }
+}
+
+/// Are the symbol instances in `a` placed as those in `b`, apart from one transform of them all? A set
+/// packed at another density is not. An instance that draws another symbol in `b` is not compared, since
+/// its transform has the size of that symbol.
+fn spaced_alike(a: &Node, b: &Node) -> bool {
+    let mut moved: Option<Affine> = None;
+    a.children().into_iter().flatten().zip(b.children().into_iter().flatten()).all(|(a, b)| {
+        let (NodeKind::SymbolInstance { symbol: old, xf: from }, NodeKind::SymbolInstance { symbol: new, xf: to }) = (&a.kind, &b.kind) else {
+            return true;
+        };
+        if old != new {
+            return true;
+        }
+        let there = (*moved.get_or_insert_with(|| *to * from.inverse()) * *from).as_coeffs();
+        let to = to.as_coeffs();
+        // The scale and turn, then the position, each to a millionth of its size.
+        [0..4, 4..6].into_iter().all(|part| {
+            let (there, to) = (&there[part.clone()], &to[part]);
+            let size = to.iter().fold(0.0_f64, |size, v| size.max(v.abs()));
+            there.iter().zip(to).all(|(a, b)| (a - b).abs() <= 1e-6 * size + 1e-9)
+        })
+    })
 }
 
 /// What a walk picked in a node: its children by index in order, each with what was picked

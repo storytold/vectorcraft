@@ -819,12 +819,13 @@ fn a_placed_set_packs_from_the_density_its_file_records() {
 }
 
 /// A set stored in a symbol keeps its density there while other sets are sprayed, so the set that Break
-/// Link to Symbol makes packs from it. A copy of the symbol and the symbol of a placed file keep it too.
+/// Link to Symbol makes packs from it. A copy of the symbol and the symbol of a placed file keep it too, and
+/// so does the art of a stretched instance of a symbol with 9-slice guides.
 #[test]
 fn a_set_in_a_symbol_keeps_its_density() {
     let dir = vectorcraft_testkit::TempDir::new("symbol-set-density");
     let path = dir.join("set.vectorcraft").to_string_lossy().into_owned();
-    for case in ["break", "duplicate", "place"] {
+    for case in ["break", "duplicate", "place", "slices"] {
         let mut s = session();
         let row = |y: f64| (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), y])).collect::<Vec<_>>();
         let spray = |s: &mut Session, y: f64, density: u32| {
@@ -847,6 +848,16 @@ fn a_set_in_a_symbol_keeps_its_density() {
             _ => json!("Row"),
         };
         let instance = s.execute("symbol.place", &json!({"name": name, "x": 200, "y": 150})).unwrap()["id"].clone();
+        if case == "slices" {
+            s.execute("symbol.options", &json!({"name": "Row", "nineSlice": true})).unwrap();
+            s.edit("Stretch", |d, _| {
+                if let Some(NodeKind::SymbolInstance { xf, .. }) = d.node_mut(NodeId(instance.as_u64().unwrap())).map(|n| &mut n.kind) {
+                    *xf *= Affine::scale_non_uniform(2.0, 1.0);
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
         let made = s.execute("symbol.breakLink", &json!({"ids": [instance]})).unwrap();
         let set = NodeId(made["ids"][0].as_u64().unwrap());
         assert!(vectorcraft_engine::cmd::is_symbol_set(&node(&s, set)), "{case}");
@@ -860,6 +871,31 @@ fn a_set_in_a_symbol_keeps_its_density() {
             // Density 2 has spacing 0.95, and density 9 has 0.25.
             assert!((after - (middle + (before - middle) * 0.25 / 0.95)).abs() < 1e-9, "{case}: {before} -> {after}");
         }
+    }
+}
+
+/// The marks and columns of a graph, which it draws again at each change, record no density for the copies
+/// of a set in their design. The set and the one in the design keep theirs.
+#[test]
+fn a_graph_drawn_with_a_set_adds_no_densities() {
+    for (ty, command) in [("line", "graph.marker"), ("column", "graph.column")] {
+        let mut s = session();
+        let row: Vec<Value> = (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), 60.0])).collect();
+        let r = s.execute("symbol.spray", &json!({"name": "Dot", "points": row, "radius": 4, "density": 2})).unwrap();
+        s.execute("graph.design", &json!({"new": "Row", "ids": [r["id"]]})).unwrap();
+        s.select(|_, sel| sel.clear()).unwrap();
+        let densities = |s: &Session| s.doc().unwrap().doc.unknown[Document::SYMBOL_SET_DENSITY_KEY].clone();
+        let was = densities(&s);
+        assert_eq!(was.as_object().map(serde_json::Map::len), Some(2), "{ty}");
+
+        let data = json!({"type": ty, "x": 20, "y": 100, "width": 300, "height": 150, "rows": [[3], [5], [2]]});
+        let graph = NodeId(s.execute("graph.create", &data).unwrap()["id"].as_u64().unwrap());
+        s.execute(command, &json!({"id": graph.0, "design": "Row"})).unwrap();
+        s.execute("graph.setData", &json!({"id": graph.0, "rows": [[4], [1], [6]]})).unwrap();
+        let mut copies = 0;
+        node(&s, graph).walk(&mut |n| copies += usize::from(vectorcraft_engine::cmd::is_symbol_set(n)));
+        assert!(copies >= 3, "{ty}: {copies}");
+        assert_eq!(densities(&s), was, "{ty}");
     }
 }
 

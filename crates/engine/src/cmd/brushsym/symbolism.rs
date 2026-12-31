@@ -96,7 +96,8 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
 }
 
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
-/// longer symbol sets, on the layers or in stored art.
+/// longer symbol sets on the layers or in the art of symbols, graph designs, patterns and opacity masks. A
+/// set in the art of a brush alone has none: its id is that of the set the brush was made of.
 pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),

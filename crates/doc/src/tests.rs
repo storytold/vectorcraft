@@ -990,6 +990,40 @@ fn reid_copies_the_density_of_a_set_in_a_symbols_art() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// A copy of a set whose instances were turned, scaled and moved together takes the density of the set on a
+/// layer, and art with the same ids whose instances are closer together takes none. Art that is drawn again
+/// takes none either, and the record stays as it is.
+#[test]
+fn reid_copies_a_density_only_to_a_set_spaced_as_the_one_it_is_recorded_for() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((40.0 + apart * i as f64, 30.0)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(25.0)).unwrap();
+    let record = serde_json::json!({ set.0.to_string(): 2.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.clone());
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let drawn = d.reid_redrawn(row(25.0));
+    assert_ne!(drawn.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+
+    let mut moved = row(25.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+
+    let copy = d.reid(&row(10.0));
+    assert_eq!(density(&d, copy.id), None);
+}
+
 /// The copy of a set in an object's opacity mask takes the density recorded for the set.
 #[test]
 fn carry_set_densities_follows_an_opacity_mask() {

@@ -147,11 +147,12 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
 }
 
 /// Adds to `held` the ids of the objects in the opacity masks on the layers of `d`, and in the art of the
-/// symbols, patterns and graph designs `used`.
+/// symbols, patterns and graph designs `used` and of the tile that pattern editing's Cancel puts back.
 fn hold_stored(d: &Document, used: &Used, held: &mut HashSet<NodeId>) {
     let symbols = d.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| &s.art);
     let designs = d.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
-    let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).flat_map(|p| &p.art);
+    let original = d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref());
+    let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).chain(original).flat_map(|p| &p.art);
     for art in d.layers.iter().chain(symbols).chain(designs).chain(patterns) {
         walk_with_masks(art, &mut |n| {
             held.insert(n.id);
@@ -626,7 +627,8 @@ mod tests {
         }
     }
 
-    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it.
+    /// The pattern being edited stays while its editing layer does, as the layer is drawn by it, and so do
+    /// the Symbol Set Densities of the tile that Cancel puts back.
     #[test]
     fn the_pattern_being_edited_stays_with_its_layer() {
         for (layer, kept) in [(NodeId(1), vec!["Tile"]), (NodeId(50), vec![])] {
@@ -635,8 +637,11 @@ mod tests {
             d.swatches.push(ink("Red"));
             let original = Some(PatternDef::new("Tile", vec![Arc::new(filled(17, linked("Red")))]));
             d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original });
+            let key = Document::SYMBOL_SET_DENSITY_KEY;
+            d.unknown.insert(key.into(), json!({"17": 2.0}));
             let d = with_used_resources(d);
             assert_eq!(names(&d.patterns, |p| &p.name), kept);
+            assert_eq!(d.unknown.get(key).is_some(), !kept.is_empty(), "the density of a set in that tile");
             // Cancel puts the tile from before the edit back, with its swatch.
             assert_eq!(names(&d.swatches, |w| &w.name).contains(&"Red"), !kept.is_empty());
             assert_eq!(d.pattern_edit.and_then(|edit| edit.original).is_some(), !kept.is_empty());
