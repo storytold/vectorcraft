@@ -1054,6 +1054,40 @@ fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
     }
 }
 
+/// The character of a glyph drawn as its outline, its bitmap past the size cap, is in no text: the
+/// paragraph spells it out.
+#[test]
+fn a_glyph_with_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    const FAMILY: &str = "Pdftagged Oversized";
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let text = format!("{COLOUR_CHAR}F");
+    let st = CharStyle { font_family: FAMILY.into(), ..style() };
+    let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), &text, st))))]);
+    let paragraphs = read(&tagged(&d, json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some(text.as_str())]);
+}
+
+/// So does one whose glyph has no outline to draw instead. A joiner, which draws nothing whatever its
+/// glyph's bitmap is, leaves the paragraph as written, on its own or in a letter's cluster.
+#[test]
+fn a_glyph_without_an_outline_and_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdftagged Bare";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let spelled = format!("{COLOUR_CHAR}F");
+    for (text, actual) in [(spelled.as_str(), Some(spelled.as_str())), ("\u{200D}F", None), ("F\u{200D}", None)] {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let t = TextObject::point(Point::new(20.0, 60.0), text, st);
+        let glyphs = vectorcraft_text::layout(db, &t).glyphs;
+        let bare = glyphs.iter().filter(|g| g.outline.elements().is_empty() && db.has_layers_or_bitmap(g.font_id, g.gid));
+        assert_eq!((glyphs.len(), bare.count()), (2, 1), "{text:?}: a glyph with a bitmap alone beside F");
+        let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text:?}");
+    }
+}
+
 #[test]
 fn type_in_an_inline_graphic_belongs_to_the_text_around_it() {
     let mut text = TextObject::point(Point::new(20.0, 60.0), "Before ", style());

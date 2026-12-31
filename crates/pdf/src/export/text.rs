@@ -121,6 +121,7 @@ impl Exporter<'_> {
         let nowhere = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
         let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
+        let typed = plain.as_deref().map_or_else(|| Cow::Owned(t.plain_text()), Cow::Borrowed);
         for (i, run) in t.runs.iter().enumerate() {
             let stroked = run.style.has_stroke();
             let mut outlined = TypePaths::default();
@@ -185,6 +186,16 @@ impl Exporter<'_> {
                 );
                 s.pop();
             });
+            // Type drawn as outlines alone doesn't reach the text writer, which warns of the glyphs whose
+            // colors are left out.
+            if plain.is_none() || (fill.is_none() && stroked) {
+                let characters = |g: &PositionedGlyph| typed.get(g.byte..g.byte + g.len).unwrap_or_default();
+                for (_, g) in glyphs.of(i).filter(|(_, g)| !g.off_path && !looks_as_laid_out(g)) {
+                    if !draws_nothing(g, characters(g)) {
+                        self.warn_of_unused_colors(g);
+                    }
+                }
+            }
             // They paint themselves, whatever the fill.
             let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
             s.push_transform(&text_space);
@@ -501,7 +512,8 @@ impl Exporter<'_> {
     /// text in their fonts, embedded (in text space; `text` is the plain text followed by
     /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
     /// searchable) → the outlines of the glyphs left to draw as paths:
-    /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
+    /// those of fonts that can't be embedded, missing glyphs, and glyphs whose font would draw them
+    /// in colours the layout leaves out ([`looks_as_laid_out`]). Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
     /// COLR, SVG), where `shown` is given, are written as text too, which draws their images or layers; the
     /// indices of those it can't write or draw (SVG glyphs, and bitmaps that are another glyph's
@@ -604,14 +616,12 @@ impl Exporter<'_> {
                 }
             };
             let marker_at = in_marker.map(|m| m.glyphs.start);
-            // Spaces are written too (text extraction needs them); control characters and soft
-            // hyphens draw nothing.
-            let blank = g.outline.elements().is_empty() && !coloured;
             // Characters before the start of an open path are not drawn, spaces included.
-            if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
+            let characters = in_marker.map_or(text, |m| m.text.as_str()).get(range.clone()).unwrap_or_default();
+            if g.off_path || draws_nothing(g, characters) {
                 continue;
             }
-            let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
+            let font = ch.and_then(|_| self.text_font(g));
             let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
@@ -783,8 +793,8 @@ impl Exporter<'_> {
     }
 
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
-    /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
-    /// stands for characters (a kashida stands for none), as a list marker's or a line-break
+    /// not left as an outline: its font can be embedded and draws it as laid out
+    /// ([`looks_as_laid_out`]), it isn't an SVG glyph, and it stands for characters (a kashida stands for none), as a list marker's or a line-break
     /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
     /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
@@ -840,6 +850,29 @@ impl Exporter<'_> {
         let outlined: HashSet<usize> =
             t.runs.iter().enumerate().filter(|(i, run)| self.may_fill_outlines(&run.style.fill, colored.contains(i))).map(|(i, _)| i).collect();
         vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |_, gi, g| plain && !outlined.contains(&g.run) && as_text(gi, g))
+    }
+
+    /// The font that writes glyph `g` as text, as [`Self::font`] gives it; `None` for a glyph that
+    /// text doesn't show as laid out ([`looks_as_laid_out`]), with a warning unless it is a missing one.
+    fn text_font(&mut self, g: &PositionedGlyph) -> Option<(krilla::text::Font, f64)> {
+        if looks_as_laid_out(g) {
+            return self.font(g.font_id);
+        }
+        self.warn_of_unused_colors(g);
+        None
+    }
+
+    /// Warn that glyph `g`, which doesn't look as its font has it ([`looks_as_laid_out`]), has colors that
+    /// are left out. A missing glyph has none.
+    fn warn_of_unused_colors(&mut self, g: &PositionedGlyph) {
+        if g.gid != 0
+            && let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id)
+        {
+            self.warn(format!(
+                "the font “{} {}” has color glyphs that are too large or can't be used: their characters are left out of the text, and any outlines they have are drawn where they show",
+                face.family, face.style
+            ));
+        }
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -910,6 +943,35 @@ fn shows_other_glyph(g: &PositionedGlyph) -> bool {
     g.image.as_ref().is_some_and(|image| image.from_other_glyph)
 }
 
+/// Does text show glyph `g` as the layout has it? Not a missing glyph, nor one laid out as its
+/// outline whose font has COLR layers or a bitmap for it that the layout leaves out: the PDF writer
+/// draws the font's own layers or bitmap in text, invisible text included.
+fn looks_as_laid_out(g: &PositionedGlyph) -> bool {
+    let coloured = g.image.is_some() || g.colour.is_some();
+    g.gid != 0 && (coloured || !vectorcraft_text::FontDb::global().has_layers_or_bitmap(g.font_id, g.gid))
+}
+
+/// Is there nothing to write or draw for glyph `g`, which stands for `characters`? So it is for
+/// control and format characters (soft hyphens too) and glyphs with no ink. Not for spaces, which text
+/// extraction needs, nor for a glyph without an outline whose colours the layout leaves out
+/// ([`looks_as_laid_out`]): its characters are missing from what shows.
+fn draws_nothing(g: &PositionedGlyph, characters: &str) -> bool {
+    if g.image.is_some() || g.colour.is_some() || !g.outline.elements().is_empty() {
+        return false;
+    }
+    let Some(first) = characters.chars().next().filter(|c| !c.is_control()) else { return true };
+    if first.is_whitespace() {
+        return false;
+    }
+    if g.gid == 0 || looks_as_laid_out(g) {
+        return true;
+    }
+    // Shapers put the space's glyph in place of a format character, which can follow a letter that has
+    // a glyph of its own.
+    characters.chars().any(vectorcraft_text::is_format_control)
+        && vectorcraft_text::FontDb::global().face_by_id(g.font_id).is_some_and(|face| face.glyph_for(' ') == g.gid)
+}
+
 /// Is `g` drawn beside the text, its characters written as invisible text?
 fn written_unseen(g: &PositionedGlyph) -> bool {
     g.bend.is_some() || shows_other_glyph(g)
@@ -918,7 +980,7 @@ fn written_unseen(g: &PositionedGlyph) -> bool {
 /// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
 /// ([`Exporter::writes_as_text`]).
 fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
-    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+    looks_as_laid_out(g) && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
 }
 
 /// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its
