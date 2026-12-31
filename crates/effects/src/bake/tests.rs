@@ -8410,6 +8410,97 @@ fn effects_reshape_masks_with_repeaters_in_repeat_sources_symbols_or_boundaries(
     }
 }
 
+/// The opacity masks in an object with an effect are looked through once while it bakes, for all the kinds
+/// of art that its effects can make.
+#[test]
+fn the_masks_in_an_object_are_looked_through_once_while_it_bakes() {
+    let member = Node::path(NodeId(951), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let group = with_effects(Node::group(NodeId(950), vec![Arc::new(member)]), &[("distort.transform", json!({"moveV": 5}))]);
+    let d = doc_with(group);
+    made::MASK_SCANS.take();
+    let out = bake(&d, None).unwrap();
+    let scans = made::MASK_SCANS.take();
+    assert_ne!(out.node(NodeId(950)), d.node(NodeId(950)), "the effect is applied");
+    assert_eq!(scans.iter().filter(|id| **id == NodeId(950)).count(), 1, "{scans:?}");
+}
+
+/// The symbols that hold distorted Repeaters are looked for once while the groups of an export are
+/// evaluated before its raster effects, and not kept after that.
+#[test]
+fn the_symbols_with_repeaters_stay_known_while_groups_are_evaluated_before_raster_effects() {
+    let group = with_effects(Node::group(NodeId(700), vec![Arc::new(shows("Copies"))]), &[("pathfinder.add", json!({}))]);
+    let mut d = doc_with(group.clone());
+    d.symbols = doc_with_copies().symbols;
+    let known = evaluating_before_raster(|| {
+        drop(drawn_container_before_raster(&d, &group));
+        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.contains("Copies"))))
+    });
+    assert_eq!(known, Some((2, true)));
+    assert!(REACHED.with_borrow(Option::is_none));
+}
+
+/// A bake that asks about the symbols of a second document gets the answer for that document, and not the
+/// one it keeps for the first, whose symbols have the same names.
+#[test]
+fn the_symbols_with_repeaters_are_known_for_each_document_apart() {
+    let copies = doc_with_copies();
+    let mut plain = Document::new(0.0, 0.0);
+    plain.symbols.push(symbol("Copies", moved_square(900)));
+    plain.symbols.push(symbol("Outer", shows("Copies")));
+    let _reached = ReachedBefore::enter();
+    let instance = shows("Outer");
+    let reaches = [&copies, &plain, &copies].map(|d| reaches_repeater(d, &instance, false));
+    assert_eq!(reaches, [true, false, true]);
+}
+
+/// A symbol dropped from a document and another one added in its place are told apart, also when the list of
+/// symbols has the same length and place in memory.
+#[test]
+fn a_symbol_added_in_place_of_a_dropped_one_is_looked_through() {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Plain", moved_square(900)));
+    let _reached = ReachedBefore::enter();
+    let before = [reaches_repeater(&d, &shows("Plain"), false), reaches_repeater(&d, &shows("Copies"), false)];
+    d.symbols.pop();
+    d.symbols.push(symbol("Copies", distorted_repeater(900)));
+    assert_eq!((before, reaches_repeater(&d, &shows("Copies"), false)), ([false, false], true));
+}
+
+/// A symbol that gets another name and keeps its art is found by the new name and not by the old one.
+#[test]
+fn a_symbol_with_a_new_name_and_the_same_art_is_looked_through() {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Before", distorted_repeater(900)));
+    let _reached = ReachedBefore::enter();
+    let found = |d: &Document| ["Before", "After"].map(|name| reaches_repeater(d, &shows(name), false));
+    let before = found(&d);
+    d.symbols[0].name = "After".into();
+    assert_eq!([before, found(&d)], [[true, false], [false, true]]);
+}
+
+/// An instance whose only effect is a shadow on its fill stays an instance with that effect, and counts for
+/// the warning, when the distorted Repeater in its symbol's art does not fit: art with the Repeater live in
+/// it could not have the shadow.
+#[test]
+fn an_instance_with_a_shadow_on_its_fill_stays_when_its_repeater_does_not_fit() {
+    let mut n = instance(900, "Copies", craft_geom::Affine::IDENTITY);
+    let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    look.fill_mut().unwrap().effects.push(fx("stylize.dropShadow", json!({})));
+    n.appearance = look.into();
+    let mut d = doc_with(n);
+    d.symbols = doc_with_copies().symbols;
+    for limit in [0, vectorcraft_doc::live::MAX_GENERATED] {
+        let lost = art_left_out();
+        let baked = with_repeater_allowance(limit, || bake(&d, None));
+        let out = baked.as_ref().unwrap_or(&d);
+        assert_eq!(is_instance(out, 900), limit == 0, "room for {limit}");
+        assert_eq!(art_left_out() - lost, u64::from(limit == 0), "room for {limit}");
+        if limit == 0 {
+            assert_eq!(out.node(NodeId(900)), d.node(NodeId(900)));
+        }
+    }
+}
+
 /// A distorted Repeater that is hidden in the art of a symbol, or in a hidden instance, counts when
 /// the export writes hidden objects: the effect that takes it in stays with the live Repeater when it
 /// does not fit. Left out of the file, it does not count and the effect is applied.
