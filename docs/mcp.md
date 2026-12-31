@@ -2171,7 +2171,7 @@ With no such version (a file reopened does not bring back the version it was sav
 with `useRememberedOptions: false`, or with other options the format reads but no `version`, it writes version 6 for a document that needs it and version 5 for any other. A document needs version 6 when it has an infinite canvas,
 a Pucker & Bloat amount past 100% either way or the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi.
 A save as version 5 or lower writes Scribble angles clockwise and Pucker & Bloat amounts doubled, as VectorCraft 0.27 and earlier read them,
-in a version 3 or earlier document, and opening it converts them back. A version 5 file that holds a version 5 document opens with its values as they are. `document.inspect` reports `canvas`.
+in a version 3 or earlier document, and opening it converts them back. A Pucker & Bloat amount past 100% either way opens again as 100%, and the save returns a warning. A version 5 file that holds a version 5 document opens with its values as they are. `document.inspect` reports `canvas`.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value
