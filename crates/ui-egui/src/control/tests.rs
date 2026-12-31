@@ -815,6 +815,28 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
     assert_eq!(result["result"]["tool"], "rectangle");
 }
 
+/// Params that are no object are refused, so a request that names its dialog in a list answers no other one.
+#[test]
+fn dialog_requests_refuse_params_that_are_no_object() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    for method in ["ui.dialog.set", "ui.dialog.confirm", "ui.dialog.cancel"] {
+        for params in [json!([]), json!(["top"]), json!("top"), json!(1)] {
+            let (req, reply) = ControlRequest::new(method, params.clone());
+            tx.send(req).unwrap();
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            let refused = reply.try_recv().ok().map(|reply| (reply["ok"].clone(), reply["error"].is_string()));
+            assert_eq!(refused, Some((json!(false), true)), "{method} {params}");
+            assert!(app.any_dialog_open(), "{method} {params} leaves the dialog open");
+        }
+    }
+}
+
 /// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
 /// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
 /// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the

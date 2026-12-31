@@ -485,8 +485,19 @@ pub fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
     if u64::from(w) * u64::from(h) * 4 > max {
         return Err(err(too_large_to_draw(w, h, 4, max)));
     }
+    // The buffer of decoded pixels can be longer than the pixels it holds, which the encoder refuses
+    // by a panic.
+    let padded = img.as_rgba8().and_then(|p| {
+        let len = w as usize * h as usize * 4;
+        p.as_raw().get(..len).filter(|_| p.as_raw().len() > len)
+    });
     let mut png = Vec::new();
-    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    match padded {
+        Some(pixels) => image::ImageEncoder::write_image(encoder, pixels, w, h, image::ExtendedColorType::Rgba8),
+        None => img.write_with_encoder(encoder),
+    }
+    .map_err(err)?;
     stored(png, "image/png", (w, h), None)
 }
 

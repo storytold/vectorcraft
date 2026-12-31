@@ -341,9 +341,9 @@ impl Node {
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
     /// place? On a group or layer that is no clip group it combines the members. On a clip group it does
     /// nothing, on its 3D art either. Any other object gives it faces to combine when it has 3D faces
-    /// ([`Node::has_faces`]) and shows no image, which no 3D effect builds faces from
-    /// ([`Node::shows_image_in`], with the symbols and placed documents of `doc`). The letters of type are
-    /// combined before that group is made ([`Node::combines_letters`]).
+    /// ([`Node::has_faces`]), shows no image, which no 3D effect builds faces from, and holds no more
+    /// objects than a 3D effect takes ([`Node::shows_image_in`], with the symbols and placed documents of
+    /// `doc`). The letters of type are combined before that group is made ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self, doc: Option<&crate::Document>) -> bool {
         self.runs_pathfinder_looking(doc).0
     }
@@ -448,6 +448,19 @@ impl Node {
     /// A guide of either kind: a ruler guide, or a path made into a guide.
     pub fn is_guide(&self) -> bool {
         matches!(self.kind, NodeKind::RulerGuide { .. } | NodeKind::Path { guide: true, .. })
+    }
+
+    /// Whether this object is a guide, or holds shown objects (a group, a compound path, a live object)
+    /// that are all guides or hold only guides. The boundary of a Repeater does not count. The clipping
+    /// path of a clip group does, shown or not.
+    pub fn holds_only_guides(&self) -> bool {
+        if self.is_guide() {
+            return true;
+        }
+        let (boundary, clip) = (self.repeater_boundary(), self.clipping_path_index());
+        let counts = |i: usize, c: &Node| (c.visible || Some(i) == clip) && Some(c.id) != boundary;
+        let mut held = self.children().into_iter().flatten().enumerate().filter(|(i, c)| counts(*i, c)).map(|(_, c)| c).peekable();
+        held.peek().is_some() && held.all(|c| c.holds_only_guides())
     }
 
     /// This object without the paths made into guides among the members of its groups, layers,
@@ -699,14 +712,7 @@ impl Node {
             NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
             NodeKind::Repeat(r) => match symbols {
                 Some(s) => r.reach_of_copies(s, |n| n.letters_past_bounds(symbols)),
-                None => {
-                    let most = r.repeated().iter().map(|n| n.letters_past_bounds(None)).fold(0.0, f64::max);
-                    if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) {
-                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
-                    } else {
-                        most
-                    }
-                }
+                None => r.reach_of_stretched_copies(|n| n.letters_past_bounds(None)),
             },
             _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
         }
@@ -898,7 +904,7 @@ impl Node {
     }
 
     /// The first child of an Image Trace object when it is an image: the bitmap the trace keeps.
-    fn trace_source(&self) -> Option<&Arc<Node>> {
+    pub(crate) fn trace_source(&self) -> Option<&Arc<Node>> {
         self.extras().trace.as_ref()?;
         self.children()?.first().filter(|n| matches!(n.kind, NodeKind::Image(_)))
     }
@@ -1149,7 +1155,7 @@ impl Node {
             NodeKind::Blend { children, spec } => {
                 let painted: Vec<Option<Rect>> = children.iter().map(|c| c.visual(symbols)).collect();
                 let measure = |n: &Node, visual: bool| if visual { n.visual(symbols) } else { n.geometric(symbols) };
-                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, &measure);
+                let uneven = crate::blend::uneven_reach((children, spec), &painted, symbols, Affine::IDENTITY, &measure);
                 let b = painted.into_iter().fold(uneven, craft_geom::union_opt);
                 let steps = crate::live::blend_step_room(children, symbols);
                 let mut o = crate::live::max_outset_turned(children, symbols, spec.turns_steps()) + steps;
@@ -1175,7 +1181,8 @@ impl Node {
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
-                let o = crate::live::max_outset_reshaped(r.repeated(), symbols, r.turns_copies(), Reshaping::of(self));
+                let strokes = crate::live::max_outset_reshaped(r.repeated(), symbols, r.turns_copies(), Reshaping::of(self));
+                let o = strokes + r.outlined_letters_past(symbols);
                 let b = match symbols {
                     Some(symbols) => crate::live::geometric_with_drawn_envelopes(self, symbols),
                     None => self.geometric(None),
@@ -1264,10 +1271,10 @@ impl Node {
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
-    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
-    /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
-    /// gradients follow, the group whose bounds its effects use, and the transform an open parametric
-    /// slice keeps in its object data.
+    /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the box
+    /// a path stands for between 9-slice guides, the box and the art that its gradients follow, the
+    /// group whose bounds its effects use, the object that a Repeat measures in place of this one, and
+    /// the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling, masks: &mut TransformedMasks) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1285,13 +1292,13 @@ impl Node {
         if let Some(attrs) = &mut e.attrs {
             crate::shape_data::transform(&mut attrs.data, a);
         }
-        for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
+        for b in [&mut e.slicing_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
         }
         if let Some(art) = &mut e.gradient_art {
             Arc::make_mut(art).transform(a, true);
         }
-        if let Some(whole) = &mut e.measured_as {
+        for whole in [&mut e.measured_as, &mut e.laid_out_as].into_iter().flatten() {
             Arc::make_mut(whole).transform_scaled(a, sc, masks);
         }
     }

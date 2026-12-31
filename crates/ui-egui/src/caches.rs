@@ -216,6 +216,8 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// The object center marks of the current window.
+    pub(crate) object_centers: Option<canvas::selection::ObjectCenters>,
     /// By document uid: what the panes of the documents other than the current one draw their marks from
     /// ([`canvas::marks::PaneMemos`]).
     pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
@@ -395,9 +397,11 @@ pub struct CanvasCache {
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information, for its key.
-    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
+    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, crate::panels::repeater::SelectionInfo)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
+    /// The source and symbol chosen in the Repeater panel, for the Repeater it shows.
+    pub(crate) repeater_sources: vectorcraft_ui_dialogs::panels::repeater::sources::SourceList,
     /// The Attributes panel's values and whether they apply, for the panel's key.
     pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
@@ -445,6 +449,9 @@ pub struct CanvasCache {
     /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
     /// so each opening reads the options again.
     pub(crate) palette_options: Option<craft::tracked::Revision>,
+    /// The preferences that `palette` has the states of its Preferences check boxes from; none while the palette is
+    /// closed or lists no settings.
+    pub(crate) palette_prefs: Option<Box<vectorcraft_engine::Prefs>>,
 }
 
 #[derive(Default)]

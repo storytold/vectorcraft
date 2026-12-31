@@ -75,6 +75,18 @@ fn angled_guides_reopen_at_their_angles() {
     assert_eq!(board.artboard, Some(back.artboards[0].id));
 }
 
+/// The file only moves the origin, so a guide a hair off an axis is written with its own angle.
+#[test]
+fn a_guide_a_hair_off_an_axis_is_written_at_its_angle() {
+    for angle in [0.00000001, 89.99999999, -60.0] {
+        let mut d = doc();
+        d.add_ruler_guide(&Guide { angle, ..Guide::new(false, 70.0) });
+        let svg = export(&d, &on());
+        let written = svg.split("orientation=\"angled\"").nth(1).and_then(|rest| rest.split('"').nth(3));
+        assert_eq!(written, Some(angle.to_string().as_str()), "{svg}");
+    }
+}
+
 /// A root transform moves, scales and turns an angled guide's line as it does the art's: the guide comes back vertical,
 /// horizontal or angled as its line runs. A transform that collapses the line leaves the guide out with a warning, and an
 /// angled guide without an angle is skipped.

@@ -652,6 +652,33 @@ pub(crate) fn drawn_own_solids_art(symbols: &SymbolBoxes, n: &Node) -> Option<No
     Some(without_carried_marks(&art).into_owned())
 }
 
+/// The map by which the own geometry effects of `n`, an object of `doc`, move the objects in it from where
+/// they draw without those effects to where the canvas draws them: the identity without such effects, and
+/// the map of the Transform effects together when `n` is a group, layer or Intertwine group with no other
+/// ones. `None` when a Transform effect makes copies, for any other geometry effect, a 3D effect, a
+/// perspective or another object with geometry effects, and when an effect is left out because its result
+/// would be too large.
+pub fn container_map(doc: &Document, n: &Node) -> Option<Affine> {
+    let solid = n.appearance.effects.iter().any(|e| e.visible && crate::is_three_d(&e.id));
+    if n.projection().is_some() || (solid && holds_members(n)) {
+        return None;
+    }
+    let effects = geometry_effects(n);
+    if effects.is_empty() {
+        return Some(Affine::IDENTITY);
+    }
+    let moves = effects.iter().all(|e| e.id == "distort.transform") && !crate::geometry_makes_copies(&n.appearance.effects);
+    if !moves || !holds_members(n) {
+        return None;
+    }
+    let doc = Some(doc);
+    let carry = crate::group::measuring_beside_members(|| match &n.kind {
+        NodeKind::Intertwine { children } => crate::group::container_carry(doc, &intertwine_group(n, children), true),
+        _ => crate::group::container_carry(doc, n, false),
+    });
+    carry?.map()
+}
+
 /// `n`, a path, compound path, type or an image whose Rasterize image Transform effects place
 /// ([`rasterize_stage`]), as the areas that its images paint, for the pointer: a group of a path over
 /// each image, turned and scaled with it, that has a hard shadow without an offset, which covers what
@@ -795,6 +822,14 @@ fn holds_white_image(n: &Node) -> bool {
         holds = holds || (!std::ptr::eq(c, n) && white(&c.appearance.effects)) || c.appearance.items.iter().any(|i| white(i.effects()));
     });
     holds
+}
+
+/// Whether `n` holds what a clipping path leaves out of its region and a drawing paints: a symbol
+/// instance, or type with more than its letters ([`crate::paints_beside_letters`]).
+fn holds_painted_parts(n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    let part = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) || crate::paints_beside_letters(c);
+    n.try_walk(&mut |c| if part(c) { Break(()) } else { Continue(()) }).is_break()
 }
 
 fn transparent_rasterize(fx: &RasterFx) -> bool {
@@ -1531,9 +1566,7 @@ struct PlacedNode {
     stage: OnceCell<Option<Rc<RasterStage>>>,
     /// Its [`Drawn::drawn_art`].
     art: OnceCell<Option<Arc<Node>>>,
-    /// Its art with the copies that carry raster effects of their own ([`outer_effects`]). In several
-    /// places, that is the member of the group of a path with a linked opacity mask: the member is
-    /// without the mask that keeps the path's copies from carrying them.
+    /// Its art with the copies that carry raster effects of their own ([`outer_effects`]).
     copied: OnceCell<Option<Arc<Node>>>,
     /// [`RasterBounds::page`] of what its own raster stack paints around.
     page: OnceCell<Option<Rect>>,
@@ -2087,6 +2120,25 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if self.skips_paint(n) {
             return Painted::default();
         }
+        if whole && let Some(art) = crop_marks_art(Some(self.symbols.document()), n) {
+            let measure = |c: &Node| self.bounds_in(c, a);
+            return self.paint(&art, a, &mut || measure(&art), &measure, whole);
+        }
+        match crate::reshape::carrying_without_marks(n) {
+            Some(object) => self.paint_unmarked(&object, a, own_box, measure, whole),
+            None => self.paint_unmarked(n, a, own_box, measure, whole),
+        }
+    }
+
+    /// [`Self::paint`] of `n` without the crop marks around its whole art.
+    fn paint_unmarked(
+        &self,
+        n: &Node,
+        a: Affine,
+        own_box: &mut dyn FnMut() -> Option<Rect>,
+        measure: &dyn Fn(&Node) -> Option<Rect>,
+        whole: bool,
+    ) -> Painted {
         let doc = self.symbols.document();
         // A path in the art can still have a fill or stroke with geometry effects, such as the
         // Convert to Shape effect of an image's fill, which its raster effects spread from.
@@ -2095,10 +2147,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
             _ => self.with_shown_brushes(c, a, c.transform_bounds_in(self.symbols, a, true)),
         };
         let leaf = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        if whole && let Some(art) = crop_marks_art(Some(doc), n) {
-            let measure = |c: &Node| self.bounds_in(c, a);
-            return self.paint(&art, a, &mut || measure(&art), &measure, whole);
-        }
         if (whole || self.has_raster_reach(n))
             && let Some((solids, around)) = self.solids_of(n)
         {
@@ -3119,9 +3167,66 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let art = self.art_of(n);
         let art = art.as_deref().unwrap_or(n);
-        let (mut g, _) = crate::clip_outline(art)?;
+        let (mut g, _) = self.painted_outline(art)?;
         self.add_images(n, &mut |(image, _)| g.extend(image.iter()));
         Some(g)
+    }
+
+    /// The outline, with its fill rule, of all that `art` paints, for measuring: its clipping region
+    /// ([`crate::clip_outline`]) with what a region leaves out ([`holds_painted_parts`]). `None` when
+    /// nothing in it has an outline, and when no work is left to make those parts.
+    fn painted_outline(&self, art: &Node) -> Option<(BezPath, FillRule)> {
+        let region = crate::clip_outline(art);
+        if !holds_painted_parts(art) {
+            return region;
+        }
+        let has_region = region.is_some();
+        let (mut g, rule) = region.unwrap_or_else(|| (BezPath::new(), FillRule::NonZero));
+        self.apart(|| self.add_painted_parts(art, &mut g))?;
+        (has_region || !g.elements().is_empty()).then_some((g, rule))
+    }
+
+    /// Adds to `g` the outlines of the symbol instances in `n` as their symbols' art, and of its type with
+    /// the bars, frame and inline graphics. A clip group shows nothing past its region. An instance whose
+    /// art is not made adds its box.
+    fn add_painted_parts(&self, n: &Node, g: &mut BezPath) {
+        let add = |art: &Node, g: &mut BezPath| {
+            let drawn = self.drawn_art(art);
+            let art = drawn.as_ref().unwrap_or(art);
+            if let Some((outline, _)) = crate::clip_outline(art) {
+                g.extend(outline.iter());
+            }
+            self.add_images(art, &mut |(image, _)| g.extend(image.iter()));
+            self.add_painted_parts(art, g);
+        };
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => {
+                if let Some(art) = self.raster_art(n) {
+                    add(&art, g);
+                } else if let Some(b) = n.geometric_bounds_with(self.symbols) {
+                    g.extend(b.path_elements(0.1));
+                }
+            }
+            NodeKind::Text(_) if crate::paints_beside_letters(n) => {
+                let rows = crate::TypeRowLayout::default();
+                let made = crate::reshape_type_rows_as(self.symbols.document(), n, rows);
+                if let Some(art) = made.filter(|art| !matches!(art.kind, NodeKind::Text(_))) {
+                    add(&art, g);
+                }
+            }
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if holds_painted_parts(n) => {
+                // An envelope's bent art has the paths of the symbol instances and the type in it.
+                if let Some(art) = self.live_art(n) {
+                    add(&art, g);
+                }
+            }
+            NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
+                for c in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && !c.is_guide()) {
+                    self.add_painted_parts(c, g);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The path of path or compound path `n`, or of its fill or stroke `item`, with the geometry effects.
@@ -3207,7 +3312,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn stage_outline(&self, stage: &Node) -> Option<(BezPath, FillRule)> {
         let own_shape = leaf_geometry(stage).is_some() && !images_transform_art(stage);
         let art = if own_shape { None } else { self.art_of(stage) };
-        let outline = crate::clip_outline(art.as_deref().unwrap_or(stage))?;
+        let outline = self.painted_outline(art.as_deref().unwrap_or(stage))?;
         Some(self.with_white_images(stage, outline))
     }
 
@@ -3223,7 +3328,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         crate::geometric_clip_outline(&Node::group(n.id, images)).unwrap_or(outline)
     }
 
-    /// The contours, for measuring, of what raster effects on `n`, a path, type, an image or a symbol instance, clip to
+    /// The contours, for measuring, of what raster effects on `n`, an object as in [`Self::raster_stage`], clip to
     /// when a Rasterize effect drew it as an image ([`Self::image_places`]). Places that overlap can
     /// cancel each other out in it, which leaves its bounds as they are.
     fn image_outline(&self, n: &Node) -> Option<BezPath> {
@@ -3237,12 +3342,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn images_together(&self, group: &Node) -> Option<(BezPath, FillRule)> {
         crate::members_outline(group, &|c| match self.image_places(c) {
             Some((outline, maps)) => Some(crate::placed_outline(&outline, &maps)),
-            None => crate::clip_outline(self.art_of(c).as_deref().unwrap_or(c)).map(|outline| self.with_white_images(c, outline)),
+            None => self.painted_outline(self.art_of(c).as_deref().unwrap_or(c)).map(|outline| self.with_white_images(c, outline)),
         })
     }
 
-    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, a path,
-    /// type, an image or a symbol instance, and the places it is drawn in: the box of an image on white, else the outline
+    /// The outline, with its fill rule, of the image that a Rasterize effect made of `n`, an object as in
+    /// [`Self::raster_stage`], and the places it is drawn in: the box of an image on white, else the outline
     /// of the art in the image, in every place the Transform effects after it put the image. `None`
     /// when no Rasterize effect on white is listed and no Transform effect moves the image.
     fn image_places(&self, n: &Node) -> Option<((BezPath, FillRule), Vec<Affine>)> {
@@ -3250,8 +3355,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let white = |n: &Node| {
             // The copies in an image are measured with the raster effects they carry, and the effects of
             // their art paint around all of them.
+            let copied = || match n.kind {
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => drawn_container(Some(self.symbols.document()), n),
+                _ => reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()),
+            };
             if images_copies(n)
-                && let Some(art) = self.art_once(n, |p| &p.copied, || reshape(Some(self.symbols.document()), n, self.shown_symbol_art(n).as_deref()))
+                && let Some(art) = self.art_once(n, |p| &p.copied, copied)
             {
                 let outline = crate::white_image_outline(&art.appearance.effects, self.image_extent(&art), ppi, n.id.0);
                 return outline.map(|outline| (outline, vec![Affine::IDENTITY]));
@@ -3305,8 +3414,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(bounds)
     }
 
-    /// A path, type, an image or a symbol instance whose own Rasterize effect is followed by Transform
-    /// effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
+    /// A path, compound path, type, image, symbol instance, group, layer or live object whose own Rasterize
+    /// effect is followed by Transform effects that move or copy its image ([`rasterize_stage`]), with those Transform effects hidden, and the maps that
     /// place the image. `None` for any other object, and for one the renderer draws through other art
     /// (with a 3D effect, Crop Marks, Vector Halftone or a color adjustment), which makes one image of
     /// that art after its Transform effects.
@@ -3981,7 +4090,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// symbol instances, also `None` when the art shows symbols with 9-slice guides, and when a place
     /// changes the layout of a Repeat in it or the live corners in a symbol that it shows.
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
-        if !can_paint_stroke(n) || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE) || has_solid(n) || has_revolve(n) {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        if !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
+            || !(path || places_art_images(n))
+            || !can_paint_stroke(n)
+            || has_solid(n)
+            || has_revolve(n)
+        {
             return None;
         }
         let group;
@@ -4000,7 +4115,6 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let at = rasterize_stage(placing)?;
         let by_effects = strokes_enlarged_by(at.iter().filter_map(|&i| placing.appearance.effects.get(i)), stage.maps.len());
-        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let mut art = self.art_in_image(&stage.node)?;
         if !path {
             // The image scales as pixels, so live corners scale with their paths.
@@ -4046,6 +4160,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 let art = self.shown_symbol_art(n)?;
                 Node::group(n.id, vec![Arc::new(self.symbols.document().place_symbol_art(symbol, &art, *xf)?)])
             }
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => own().or_else(|| self.container_art(n)).unwrap_or_else(|| n.clone()),
+            _ if vectorcraft_doc::live::is_live(n) => own().unwrap_or_else(|| expanded_live_group(doc, n)),
             _ => own()?,
         };
         Some(self.drawn_art(&art).unwrap_or(art))
@@ -4121,8 +4237,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 }
 
-/// Whether `n` is a path, compound path, type or an image that paints a stroke, on its characters, their
-/// inline graphics or its frame included, or a symbol instance, whose art can have strokes.
+/// Whether the object or its art can paint a stroke.
 fn can_paint_stroke(n: &Node) -> bool {
     let strokes = |ap: &Appearance| ap.items.iter().any(|i| !i.is_fill() && paints(i));
     match &n.kind {
@@ -4132,7 +4247,13 @@ fn can_paint_stroke(n: &Node) -> bool {
                 || t.runs.iter().any(|r| r.inline.is_some() || r.style.has_stroke())
                 || t.type_path_appearance().is_some_and(strokes)
         }
-        NodeKind::SymbolInstance { .. } => true,
+        NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Group { .. }
+        | NodeKind::Layer { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_)
+        | NodeKind::Intertwine { .. } => strokes(&n.appearance) || n.drawn_children().any(|c| can_paint_stroke(c)),
         _ => false,
     }
 }
@@ -4929,8 +5050,7 @@ mod tests {
     }
 
     /// An Offset Path effect, a shadow that each of three copies carries, an image of them on white
-    /// that is moved, then a shadow around it, all of it in `copies` more places. The copies carry the
-    /// shadow on a path with a linked opacity mask only as the member of its [`placed_image_group`].
+    /// that is moved, then a shadow around it, all of it in `copies` more places.
     fn moved_image_of_copies(copies: u32) -> [(&'static str, serde_json::Value); 7] {
         use serde_json::json;
 

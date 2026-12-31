@@ -9066,6 +9066,42 @@ fn a_re_encoded_fonts_own_encoding_pairs_decode_only_its_strings() {
     assert_eq!(texts[0].runs[0].style.font_family, "Courier");
 }
 
+/// `TE` and `TZ` read every glyph name the page's fonts read: Cyrillic and Central European letters
+/// (the Adobe Glyph List), `uniXXXX`, and ASCII letters and signs at other codes. A name that says no
+/// letter leaves its code: a control or format character, or a dingbat's name, which a font can have for
+/// any glyph. So does a name after a number past the last code.
+#[test]
+fn encoding_pairs_read_the_glyph_list() {
+    let setup = "[200/afii10049/ccaron/uni0416/B/comma/nosuchglyph/uni0007/uni202E 256/ccaron\nTE\n\
+                 %AI3_BeginEncoding: _F F\n[ 200/ohungarumlaut\n/_F/F 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    let got = legacy_chars(setup, &["_F", "_G"], "\\310\\311\\312\\313\\314\\315\\316\\317\\320");
+    assert_eq!(got, ["őčЖB,ÍÎÏÐ", "ЯčЖB,ÍÎÏÐ"]);
+}
+
+/// A font's own name for a code goes before `TE`'s, also when it says no letter: the code's letter then stays.
+/// `.notdef` leaves the code to `TE`.
+#[test]
+fn a_fonts_name_that_says_no_letter_is_not_replaced_by_the_file_encoding() {
+    let setup = "[65/B/B\nTE\n%AI3_BeginEncoding: _F F\n[ 65/nosuchglyph/.notdef\n/_F/F 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n";
+    assert_eq!(legacy_chars(setup, &["_F", "_G"], "A\\102"), ["AB", "BB"]);
+    let setup = setup.replace("[65/B/B", "[65/B/D");
+    assert_eq!(legacy_chars(&setup, &["_F"], "A\\102"), ["AD"]);
+}
+
+/// Type at a code whose glyph name says no letter opens with the code's letter, with a warning that counts
+/// as a loss. `.notdef` and a name at a code that the type doesn't use give none.
+#[test]
+fn glyph_names_that_say_no_letter_are_noted_where_type_uses_them() {
+    use crate::import::text::UNREAD_NAMES;
+    for (chars, notes) in [("\\310", 1), ("\\311", 1), ("\\312", 0), ("A", 0), ("A\\010", 1), ("A\\011", 0)] {
+        let setup = "%%BeginSetup\n[200/nosuchglyph/afii57664/.notdef 8/nosuchglyph/controlHT\nTE\n%%EndSetup";
+        let data = type_stream7(&point_type("", chars)).replace("%%BeginSetup\n%%EndSetup", setup);
+        let r = read(data.as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{chars}: {:?}", r.warnings);
+    }
+    assert!(crate::is_loss(UNREAD_NAMES), "writing over the file would keep the wrong letters");
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]
@@ -9370,6 +9406,11 @@ fn legacy_type_in_a_plain_chinese_font_decodes_by_the_font_s_own_encoding() {
     assert_eq!(legacy_chars(&setup, &["_DFKaiShu-SB-Estd-BF", "_PMingLiU"], "\\244\\244\\244\\345"), ["中文", "中文"]);
     // Re-encoded by its pairs (0xD6 is Ü), or not Chinese: byte by byte, `TE`'s 128 included.
     assert_eq!(legacy_chars(&setup, &["_SimHei", "_Helvetica"], "\\326'\\200"), ["Ü'Ä", "Ö'Ä"]);
+    // Pairs that give no code a name are no pairs.
+    for code in ["256", "200.5"] {
+        let setup = plain("SimSun").replace("\n[/", &format!("\n[ {code}/ccaron/"));
+        assert_eq!(legacy_chars(&setup, &["_SimSun"], "\\326\\320\\316\\304"), ["中文"], "{code}");
+    }
     let art = point_type("", "\\326\\320\\r\\316\\304").replace("/_Helvetica", "/_SimSun");
     let data = type_stream7(&art).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{}%%EndSetup", plain("SimSun")));
     let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
@@ -9969,7 +10010,7 @@ fn legacy_type_keeps_its_writing_direction() {
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
     }
     // So does a control character.
-    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\003", false);
+    let (control, _) = mixed_directions("(Body) Tx\n1 Tv", "\\004", false);
     assert!(!control.vertical);
     // Type with no character that shows opens in the direction of its first one.
     let spaces = legacy_texts(&point_type("1 Tv\n( ) Tx\n0 Tv", " "));
@@ -10219,7 +10260,7 @@ fn legacy_discretionary_hyphens_set_no_writing_direction() {
 #[test]
 fn legacy_control_characters_end_no_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
-    for (code, c) in [("\\003", '\u{3}'), ("\\013", '\u{b}')] {
+    for (code, c) in [("\\004", '\u{4}'), ("\\013", '\u{b}')] {
         for tv in ["0 Tv", "1 Tv"] {
             // The digits on both sides are one block, nine half-width characters with the control.
             let (long, runs) = mixed_directions(&format!("0 Tv\n(1234) Tx\n{tv}\n({code}) Tx\n0 Tv\n(5678) Tx\n1 Tv"), "A", true);
@@ -10287,11 +10328,14 @@ fn legacy_forced_line_breaks_end_a_horizontal_block() {
     let run = |text: &str, kumi: bool| (text.to_string(), kumi);
     // U+2028 in UTF-8.
     let (font, brk) = ("/_HeiseiMin-W3-UniJIS-UTF8-H 12 Tf", "\\342\\200\\250");
-    for tv in ["0 Tv", "1 Tv"] {
-        let attrs = format!("{font}\n1 Tv\n(A) Tx\n0 Tv\n(1234) Tx\n{tv}\n({brk}) Tx\n0 Tv\n(5678) Tx\n1 Tv");
-        let (column, runs) = mixed_directions(&attrs, "B", false);
-        assert!(column.vertical, "{tv}");
-        assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{tv}");
+    // And byte 0x03, which no encoding names.
+    for (face, code) in [(font, brk), ("", "\\003")] {
+        for tv in ["0 Tv", "1 Tv"] {
+            let attrs = format!("{face}\n1 Tv\n(A) Tx\n0 Tv\n(1234) Tx\n{tv}\n({code}) Tx\n0 Tv\n(5678) Tx\n1 Tv");
+            let (column, runs) = mixed_directions(&attrs, "B", false);
+            assert!(column.vertical, "{code} {tv}");
+            assert_eq!(runs, [run("A", false), run("1234", true), run("\u{2028}", false), run("5678", true), run("B", false)], "{code} {tv}");
+        }
     }
     // A break marked as part of a Kumi block ends that block as well.
     let attrs = format!("{font}\n1 Tv\n1 Ty\n(1234{brk}) Tx\n0 Ty\n0 Tv\n(56789) Tx\n1 Tv");

@@ -54,9 +54,39 @@ pub enum Access {
 pub struct AutomationRoots {
     read: RootSet,
     write: RootSet,
+    /// Every file of the computer, whatever the folders above ([`AutomationRoots::any_file`]).
+    any_file: bool,
+    /// Nothing is granted unless each of these says yes.
+    while_on: Vec<StaysOn>,
 }
 
-#[derive(Debug, Default)]
+/// Whether a person's setting is on now ([`AutomationRoots::any_file`]): asked again for each path.
+#[derive(Clone)]
+struct StaysOn(Arc<dyn Fn() -> bool + Send + Sync>);
+
+// The function only answers yes or no, and a panic in it grants nothing, so roots may cross a caught panic.
+impl std::panic::UnwindSafe for StaysOn {}
+impl std::panic::RefUnwindSafe for StaysOn {}
+
+impl std::fmt::Debug for StaysOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StaysOn({})", (self.0)())
+    }
+}
+
+/// The control method that an agent session started without folders sends each of its requests in, as
+/// `{method, params}`: the window runs the request with any file while “Let agents use files outside their folders” is
+/// on there, and refuses it with [`ANY_FILE_OFF`] while it is off.
+pub const ANY_FILE_METHOD: &str = "agent.anyFile";
+
+/// Why a request of a session started without folders is refused while the setting is off.
+pub const ANY_FILE_OFF: &str = "this session was started without folders, and “Let agents use files outside their folders” is off in VectorCraft's Preferences › AI Integrations: start `mcp` with --automation-read-root and --automation-write-root, or a person turns the setting on there; nothing was run";
+
+/// Why a path is refused after the setting that let automation use any file was turned off.
+pub const ANY_FILE_TURNED_OFF: &str =
+    "automation filesystem access is not granted: “Let agents use files outside their folders” was turned off in Preferences › AI Integrations";
+
+#[derive(Clone, Debug, Default)]
 struct RootSet {
     folders: Vec<Root>,
     /// Shares this scope may look up, from the given and resolved root names.
@@ -167,13 +197,39 @@ impl AutomationRoots {
             }
             Ok(roots)
         };
-        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)? })))
+        Ok(Some(Self::of_sets(open(read, Access::Read)?, open(write, Access::Write)?)))
+    }
+
+    fn of_sets(read: RootSet, write: RootSet) -> Arc<Self> {
+        Arc::new(Self { read, write, any_file: false, while_on: Vec::new() })
+    }
+
+    /// Roots that grant every file of the computer while `on` says yes, and none once it says no. `on` is asked for each
+    /// path, so work that is still running loses its access too. They count as roots in force ([`current`]): what asks
+    /// whether automation is confined still finds that it is.
+    pub fn any_file(on: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { read: RootSet::default(), write: RootSet::default(), any_file: true, while_on: vec![StaysOn(Arc::new(on))] })
+    }
+
+    /// Whether these are [`Self::any_file`] roots, even when the setting is off.
+    pub fn is_any_file(&self) -> bool {
+        self.any_file
+    }
+
+    /// Whether these roots grant every file now ([`AutomationRoots::any_file`]).
+    pub fn grants_any_file(&self) -> bool {
+        self.any_file && self.is_on()
+    }
+
+    /// Whether each setting these roots depend on is on now.
+    fn is_on(&self) -> bool {
+        self.while_on.iter().all(|on| (on.0)())
     }
 
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: RootSet::default(), write: RootSet::default() })
+        Self::of_sets(RootSet::default(), RootSet::default())
     }
 
     /// Roots that grant reading inside `real`, a folder's path with its links followed already. It
@@ -185,7 +241,7 @@ impl AutomationRoots {
         }
         let mut read = RootSet::default();
         read.add(Root { resolved: real.to_path_buf(), shown: crate::paths::plain(real.to_path_buf()) }, real);
-        Arc::new(Self { read, write: RootSet::default() })
+        Self::of_sets(read, RootSet::default())
     }
 
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
@@ -197,6 +253,14 @@ impl AutomationRoots {
     /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
     /// roots. Looked up again, `path` may lead to a place that was not checked.
     pub fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        self.check_on()?;
+        if self.any_file {
+            // Asking the system about a device opens it.
+            if cfg!(windows) && elsewhere(path) == Some(Elsewhere::Device) {
+                return Err(format!("automation path rejected: reserved device names are not allowed: {path}"));
+            }
+            return resolve(path);
+        }
         let set = self.of(access);
         let roots = &set.folders;
         if roots.is_empty() {
@@ -218,8 +282,13 @@ impl AutomationRoots {
     /// compared with the roots as it is, and not looked up again.
     #[cfg(any(unix, windows))]
     pub fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
+        self.check_on()?;
         let roots = &self.of(access).folders;
-        if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+        if self.any_file || roots.iter().any(|r| inside(real, &r.resolved)) {
+            Ok(())
+        } else {
+            Err(refused(roots, &real.display().to_string(), access))
+        }
     }
 
     /// Where `path`, saved by an earlier caller, is with its links followed, when these roots allow
@@ -230,6 +299,9 @@ impl AutomationRoots {
     pub fn locate_saved(&self, path: &Path, access: Access) -> Option<PathBuf> {
         /// The links followed at most, as many as Linux follows.
         const MAX_LINKS: usize = 40;
+        if self.any_file || !self.is_on() {
+            return path.to_str().and_then(|path| self.check_resolved(path, access).ok()).filter(|place| place.exists());
+        }
         let mut path = std::path::absolute(path).ok()?;
         for _ in 0..=MAX_LINKS {
             match self.of(access).folders.iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
@@ -240,7 +312,12 @@ impl AutomationRoots {
         None
     }
 
-    /// The folders of the kind `access`, as people read them.
+    /// `Err` once a setting these roots depend on is off.
+    fn check_on(&self) -> Result<(), String> {
+        if self.is_on() { Ok(()) } else { Err(ANY_FILE_TURNED_OFF.into()) }
+    }
+
+    /// The folders of the kind `access`, as people read them; none for roots that grant every file.
     pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
         self.of(access).folders.iter().map(|r| r.shown.as_path())
     }
@@ -271,24 +348,43 @@ impl AutomationRoots {
             let shares = if folders.is_empty() { HashSet::new() } else { a.shares.intersection(&b.shares).cloned().collect() };
             RootSet { folders, shares }
         };
-        Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
+        let (read, write) = match (self.any_file, other.any_file) {
+            (true, _) => (other.read.clone(), other.write.clone()),
+            (false, true) => (self.read.clone(), self.write.clone()),
+            (false, false) => (both(&self.read, &other.read), both(&self.write, &other.write)),
+        };
+        let mut while_on = self.while_on.clone();
+        while_on.extend(other.while_on.iter().filter(|on| !self.while_on.iter().any(|own| Arc::ptr_eq(&own.0, &on.0))).cloned());
+        Arc::new(Self { read, write, any_file: self.any_file && other.any_file, while_on })
     }
 
     /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
     /// these roots of the same kind and, on Windows, these roots allow lookup on each network share
     /// that `other` does.
     pub fn contains(&self, other: &Self) -> bool {
-        self.read.contains(&other.read) && self.write.contains(&other.write)
+        self.contains_kind(other, Access::Read) && self.contains_kind(other, Access::Write)
+    }
+
+    /// [`AutomationRoots::contains`] for one kind of access. Roots without a folder of that kind, and those whose setting
+    /// is off, grant nothing, which any roots contain.
+    fn contains_kind(&self, other: &Self, access: Access) -> bool {
+        if !other.is_on() || (!other.any_file && other.of(access).folders.is_empty()) {
+            return true;
+        }
+        self.is_on() && (self.any_file || (!other.any_file && self.of(access).contains(other.of(access))))
     }
 
     /// Whether these roots and `other` let the same files be read: each read root of either lies
     /// inside a read root of the other and, on Windows, both allow lookup on the same network shares.
     pub fn same_reads(&self, other: &Self) -> bool {
-        self.read.contains(&other.read) && other.read.contains(&self.read)
+        self.contains_kind(other, Access::Read) && other.contains_kind(self, Access::Read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
+        if self.grants_any_file() {
+            return "read any file; write any file".to_string();
+        }
         let list = |roots: &[Root]| {
             if roots.is_empty() { "none".to_string() } else { roots.iter().map(|r| r.shown.display().to_string()).collect::<Vec<_>>().join(", ") }
         };
@@ -1722,6 +1818,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Roots for any file grant every path while their setting is on and none once it is off, also to a scope captured
+    /// before. They count as roots in force, and folders they are narrowed by keep their limit and depend on the setting.
+    #[test]
+    fn roots_for_any_file_grant_it_only_while_the_setting_is_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (base, folders) = folders("any-file");
+        let on = Arc::new(AtomicBool::new(true));
+        let setting = Arc::clone(&on);
+        let any = AutomationRoots::any_file(move || setting.load(Ordering::SeqCst));
+        let secret = s(base.join("outside/secret.svg"));
+        let new = s(base.join("outside/new.svg"));
+        let both = any.intersect(&folders);
+        assert!(any.is_any_file());
+        assert!(!folders.is_any_file());
+        assert!(!both.is_any_file());
+        #[cfg(windows)]
+        assert!(any.check("CON", Access::Read).is_err_and(|e| e.contains("reserved device names")));
+        let captured = confine(Some(&any), || {
+            assert_eq!((check_read(&secret), check_write(&new)), (Ok(()), Ok(())));
+            assert!(current().is_some_and(|roots| roots.grants_any_file()));
+            ScopeHandle::capture()
+        });
+        assert_eq!((any.contains(&folders), folders.contains(&any)), (true, false));
+        assert!(!both.grants_any_file());
+        assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), Ok(()));
+        assert!(both.check(&secret, Access::Read).is_err());
+        on.store(false, Ordering::SeqCst);
+        let refused = || Err(ANY_FILE_TURNED_OFF.to_string());
+        assert_eq!(captured.run(|| (check_read(&secret), check_write(&new))), (refused(), refused()));
+        assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), refused());
+        assert!(any.is_any_file());
+        assert_eq!((any.grants_any_file(), any.contains(&folders), folders.contains(&any)), (false, false, true));
+        // Neither grants anything, so each contains the other. One kind of folder is not contained in none.
+        let none = AutomationRoots::none();
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none), none.same_reads(&any)), (true, true, true, true));
+        assert_eq!((none.contains(&folders), none.same_reads(&folders), any.same_reads(&folders)), (false, false, false));
+        on.store(true, Ordering::SeqCst);
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none)), (true, false, false));
+        on.store(false, Ordering::SeqCst);
+        assert_eq!(any.locate_saved(Path::new(&secret), Access::Read), None);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// The roots both grant: the deeper of two nested roots, nothing for roots apart, and a kind
     /// only one grants is not granted.
     #[test]
@@ -2047,7 +2186,7 @@ mod tests {
             let mut read = RootSet::default();
             read.add(root.clone(), Path::new(alias));
             read.add(root, Path::new(common));
-            AutomationRoots { read, write: RootSet::default() }
+            AutomationRoots::of_sets(read, RootSet::default())
         };
         let a = scope(r"\\first\share\art", r"\\common\share\one");
         let b = scope(r"\\second\share\art", r"\\COMMON\SHARE\two");

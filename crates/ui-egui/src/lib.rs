@@ -66,6 +66,7 @@ mod fields {
     pub use vectorcraft_ui_dialogs::fields::*;
 
     mod pastes;
+    pub(crate) use pastes::is_held;
 }
 mod file_asks;
 pub mod find_font;
@@ -460,8 +461,8 @@ pub struct VectorcraftApp {
     pub(crate) flattener_preview: panels::flattener_preview::FlattenerPreviewModel,
     /// The Flatten Transparency dialog's record.
     pub(crate) flatten_dialog: dialogs::flatten::FlattenDialog,
-    /// The Print dialogs' records.
-    pub(crate) print_dialog: dialogs::print::PrintDialogs,
+    /// The Print dialogs' records. Boxed: they are large.
+    pub(crate) print_dialog: Box<dialogs::print::PrintDialogs>,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
     /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
@@ -506,6 +507,8 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// Whether [`Self::automation_roots`] grants any file now, for an agent started without folders.
+    outside: app::OutsideFolders,
     /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).

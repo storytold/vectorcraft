@@ -506,10 +506,12 @@ fn repeat_value(e: &Value) -> Option<String> {
         "radial" => tl!("Radial Repeat"),
         "grid" => tl!("Grid Repeat"),
         "mirror" => tl!("Mirror Repeat"),
+        "repeater" => tl!("Repeater"),
         _ => return None,
     };
     let n = e["instances"].as_u64()?;
-    let instances = crate::i18n::tn(n, "{n} instance", "{n} instances");
+    let instances =
+        if e["type"] == "repeater" { crate::i18n::tn(n, "{n} copy", "{n} copies") } else { crate::i18n::tn(n, "{n} instance", "{n} instances") };
     if e["type"] != "grid" {
         return Some(crate::i18n::fmt(tl!("{kind}, {instances}"), &[("kind", kind), ("instances", &instances)]));
     }
@@ -1157,6 +1159,8 @@ mod tests {
             shown.unwrap_or_else(|| panic!("{e}"))
         };
         assert_eq!(in_lang("en", &radial(1)), "Radial Repeat, 1 instance");
+        let repeater = |n: u64| json!({"name": "P", "type": "repeater", "instances": n});
+        assert_eq!([1, 12].map(|n| in_lang("en", &repeater(n))), ["Repeater, 1 copy", "Repeater, 12 copies"]);
         assert_eq!(in_lang("en", &grid), "Grid Repeat, 500 rows × 500 columns, 125000 instances");
         assert_eq!(
             [1, 3, 5, 21].map(|n| in_lang("ru", &radial(n))),

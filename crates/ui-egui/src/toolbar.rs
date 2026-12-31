@@ -13,7 +13,7 @@ use craft::behavior::geometry::BoxState;
 use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
-use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
+use craft::draw::ui::transform::{TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
@@ -25,7 +25,7 @@ use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
+use craft::ui::pickers::{Anchor9, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::runtime::env::{Env, with_env, with_values};
@@ -1283,7 +1283,8 @@ fn rotate_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let on = option.is_on(&app.session.prefs);
         let tip = option.tip(app.ui.view.smart_guides);
         let button = ToggleButton::new(label, Bind::given(on)).variant(Variant::GHOST).icon(icon);
-        let button = button.tooltip(format!("{}\n{tip}", tl!(option.label))).description(tip);
+        let name = crate::menus::name_with_keys(app, tl!(option.label), option.id);
+        let button = button.tooltip(format!("{name}\n{tip}")).description(tip);
         if button.show(ui).events.committed().is_some() {
             crate::menus::invoke(app, option.id, json!({}));
         }
@@ -1379,16 +1380,19 @@ pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Width tool's Control bar: Start Arrow, the `widthToolStartArrow` preference. The switch has no other place, so
 /// its row has no rank: it stays when the bar is narrow, and the ranked groups leave.
 fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "widthToolStartArrow";
     let on = app.session.prefs.width_tool_start_arrow;
+    let help = tl!(
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
+    );
+    let tip = crate::menus::help_with_keys(app, tl!("Start Arrow"), help, &crate::shortcuts::switches::toggle_command(KEY));
     Row::new().show(ui, |ui, _| {
         Divider::vertical().show(ui);
         let switch = ToggleButton::new(tl!("Start Arrow"), Bind::given(on))
             .icon(IconId::new("dc-width-start-arrow"))
             .variant(Variant::GHOST)
-            .tooltip(tl!(
-                "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
-            ));
-        crate::chrome::preference_switch(app, ui, "widthToolStartArrow", on, switch);
+            .tooltip(tip.clone());
+        crate::chrome::preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -1402,7 +1406,8 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             for switch in crate::menus::tool_switches::of_tool("pen") {
-                if MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip)).show(ui).ran {
+                let item = MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip));
+                if crate::chrome::with_shortcut(item, switch.id, &json!({}), ui).show(ui).ran {
                     ran = Some(switch.id);
                 }
             }
@@ -1418,10 +1423,11 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn tool_switch(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, icon: &'static str) {
     let Some(switch) = crate::menus::tool_switches::switch(id) else { return };
     let on = switch.is_on(&app.session.prefs);
+    let tip = crate::menus::help_with_keys(app, tl!(switch.label), tl!(switch.tip), &crate::keymap::command_of(id));
     let mut picked = None;
     Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
-        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tl!(switch.tip));
+        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tip.clone());
         picked = button.show(ui).events.committed().copied();
     });
     if picked.is_some_and(|value| value != on) {
@@ -1539,10 +1545,11 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
 }
 
 /// Crop Image's cropping options: the cropped image's resolution ([`crop_resolution`]), the reference point, the
-/// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
+/// box's X and Y (that point) and size (W, H) with the link that keeps their
 /// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape). The
 /// fields drop an unfinished value when another image is selected.
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::panels::transform;
     use vectorcraft_tools::cropimage as crop;
     let opts = app.session.tool_options();
     let set = opts["rect"].as_array().and_then(|v| match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
@@ -1557,26 +1564,18 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }) else {
         return;
     };
-    let target = crate::panels::transform::selection_target(app);
+    let target = transform::selection_target(app);
     let reference = opts["reference"].as_u64().filter(|v| *v <= 8).map_or(crop::CENTER, |v| v as usize);
     let linked = opts["linked"].as_bool().unwrap_or(false);
     let mut edits = Vec::new();
     crop_resolution(app, ui, opts["ppi"].as_f64(), own, max, target);
     Divider::vertical().show(ui);
-    let rulers = crate::canvas::rulers::general_rulers(app);
     let pivot = craft_geom::reference_point(r, reference);
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
-        .rulers(rulers)
-        .size_unit(SizeUnit::length(rulers.x, rulers.y))
-        .length_decimals(crate::canvas::rulers::length_decimals)
-        .reference_look(ReferencePointLook::Squares)
-        .groups(groups)
-        .edit_target(target)
-        .bar();
-    let out = crate::panels::transform::with_length_steps(app, fields).show(ui);
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked)).groups(groups).bar();
+    let out = transform::show_fields(app, ui, fields, target, transform::SizeScope::Selection);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }

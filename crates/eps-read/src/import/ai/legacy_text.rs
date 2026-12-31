@@ -31,7 +31,9 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::is_format_control;
 
+use super::super::super::glyph_list::{letter_named, names_control};
 use super::super::super::predefined_cmap::{self, CMapCodes, composite_font};
+use super::super::super::text::UNREAD_NAMES;
 use super::super::obj::V;
 use super::art::path_data;
 use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look_of};
@@ -222,6 +224,9 @@ pub(super) struct LegacyText {
     rotation_set: bool,
     /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
     near_cmap: bool,
+    /// Characters were read by their codes, as their glyph names say no letter
+    /// ([`TypeState::has_unread_name`]).
+    unread_name: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
     /// Characters were left out so, or past [`MAX_CHARS`], in any rendering mode: the letters that stay aren't the whole
@@ -764,13 +769,13 @@ fn add_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle, totals: &mut
 
 /// Give the last character of `runs` (with the variation selector after it) the manual kerning
 /// `kerning` (None: automatic), in a run of its own unless its run has one character, which joins
-/// the run before it when their styles match. False when there is no character or the last one ends a
-/// paragraph: the kerning is at the start of a line. A new run's style is counted in `totals`, and
+/// the run before it when their styles match. False when there is no character or the last one ends a line (a paragraph return or
+/// U+2028): the kerning is at the start of a line. A new run's style is counted in `totals`, and
 /// that of a run joined to another no longer is: past [`MAX_STYLES`] the character stays as it is,
 /// and `left_out` is set.
 fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>, totals: &mut TypeTotals, left_out: &mut bool) -> bool {
     let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
-    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n') else { return false };
+    let Some(c) = last.text.chars().next_back().filter(|&c| c != '\n' && c != '\u{2028}') else { return false };
     if last.style.kerning == kerning {
         return true;
     }
@@ -838,6 +843,40 @@ fn each_paragraph(runs: Vec<ParaRun>, copied: &mut usize, left_out: &mut bool) -
     each
 }
 
+/// What the encoding of a font says of one code.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum NamedCode {
+    /// It gives the code no name, or that of a code that shows nothing (`.notdef`, `controlHT`).
+    #[default]
+    Unnamed,
+    /// The letter its glyph name says.
+    Letter(char),
+    /// Its glyph name says no letter ([`letter_named`]).
+    Unread,
+}
+
+impl NamedCode {
+    /// Glyph name `name` at code `code`, read as in Windows-1252, else as [`letter_named`] has it.
+    fn of(code: u8, name: &str) -> Self {
+        match latin::glyph(code, name).or_else(|| letter_named(code, name)) {
+            Some(c) => Self::Letter(c),
+            // Names of codes that show nothing.
+            None if [".notdef", ".null", "nonmarkingreturn"].contains(&name) || names_control(name) => Self::Unnamed,
+            None => Self::Unread,
+        }
+    }
+
+    /// Return the letter named by the code.
+    fn letter(self) -> Option<char> {
+        if let Self::Letter(c) = self { Some(c) } else { None }
+    }
+}
+
+/// What `encodings` say of code `b`: the first of them that names it, also when its name says no letter.
+fn named_code(encodings: &[&[NamedCode]], b: u8) -> NamedCode {
+    encodings.iter().filter_map(|names| names.get(usize::from(b)).copied()).find(|n| *n != NamedCode::Unnamed).unwrap_or_default()
+}
+
 /// The modal type attributes of the legacy format, which last from one text object to the next.
 #[derive(Debug)]
 pub(super) struct TypeState {
@@ -865,13 +904,13 @@ pub(super) struct TypeState {
     line_breaking: bool,
     /// Japanese layout rules (`Xu`, `Tu`) are on: VectorCraft has no setting for them.
     japanese_layout: bool,
-    /// The encoding strings are in, by code (`TE`); None where it says nothing.
-    encoding: Vec<Option<char>>,
+    /// The encoding strings are in, by code (`TE`).
+    encoding: Vec<NamedCode>,
     /// Re-encoded fonts' original names (`%AI3_BeginEncoding: _new old`, or `TZ`'s).
     fonts: Vec<(String, FontName)>,
     /// Re-encoded fonts' own encodings (`TZ`), by the new font's name: what its encoding pairs
-    /// change, by code (None where they say nothing), and whether `TE`'s encoding applies to it.
-    font_encodings: Vec<(String, Vec<Option<char>>, bool)>,
+    /// change, by code, and whether `TE`'s encoding applies to it.
+    font_encodings: Vec<(String, Vec<NamedCode>, bool)>,
     /// The new fonts' names whose `TZ` gives encoding pairs, which no composite font has.
     paired_fonts: Vec<String>,
     /// The font `Tf` set last, as the file names it.
@@ -909,7 +948,7 @@ impl Default for TypeState {
             kumi_recorded: false,
             line_breaking: false,
             japanese_layout: false,
-            encoding: vec![None; 256],
+            encoding: vec![NamedCode::Unnamed; 256],
             fonts: vec![],
             font_encodings: vec![],
             paired_fonts: vec![],
@@ -1003,19 +1042,39 @@ impl TypeState {
                 return text.replace('\r', "\n");
             }
         }
-        let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
-        let (own, te) = own.map_or((None, true), |(_, e, te)| (Some(e.as_slice()), *te));
+        let encodings = self.encodings();
         bytes
             .iter()
             .map(|&b| {
                 if b == b'\r' {
                     return '\n';
                 }
-                own.and_then(|e| e.get(usize::from(b)).copied().flatten())
-                    .or_else(|| if te { self.encoding.get(usize::from(b)).copied().flatten() } else { None })
-                    .unwrap_or_else(|| latin::decode(b))
+                let named = named_code(&encodings, b).letter();
+                // A 0x03 that no encoding names is a forced line break.
+                named.unwrap_or_else(|| if b == 3 { '\u{2028}' } else { latin::decode(b) })
             })
             .collect()
+    }
+
+    /// The encodings of strings in the current font, by code: the font's own (`TZ`), then `TE`'s; empty
+    /// for one that doesn't apply.
+    fn encodings(&self) -> [&[NamedCode]; 2] {
+        let own = self.font.as_ref().and_then(|f| self.font_encodings.iter().find(|(n, _, _)| n == f));
+        match own {
+            Some((_, names, true)) => [names, &self.encoding],
+            Some((_, names, false)) => [names, &[]],
+            None => [&[], &self.encoding],
+        }
+    }
+
+    /// Does string `bytes`, in the current font, show a code whose glyph name says no letter
+    /// ([`Self::decode`] gives another letter for it)?
+    fn has_unread_name(&self, bytes: &[u8]) -> bool {
+        if self.cmap.is_some() || self.multibyte.is_some() {
+            return false;
+        }
+        let encodings = self.encodings();
+        bytes.iter().any(|&b| b != b'\r' && named_code(&encodings, b) == NamedCode::Unread)
     }
 
     /// How strings in a font with predefined CMap `cmap` decode; `None` when the CMap can't be read.
@@ -1107,16 +1166,20 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
-/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`.
-fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
+/// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`
+/// ([`NamedCode::of`]). Names after a number that is no code are
+/// left out. Did they give any code a name?
+fn encoding_pairs(table: &mut [NamedCode], vals: &[V]) -> bool {
     let mut code: Option<usize> = None;
+    let mut paired = false;
     for v in vals {
         match v {
-            V::Num(n) if n.is_finite() && (0.0..256.0).contains(n) => code = Some(*n as usize),
+            V::Num(n) => code = ((0.0..256.0).contains(n) && n.fract() == 0.0).then_some(*n as usize),
             V::Name(name) => {
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
-                        *slot = latin::glyph(b, name);
+                        *slot = NamedCode::of(b, name);
+                        paired = true;
                     }
                     code = Some(c + 1);
                 }
@@ -1124,6 +1187,7 @@ fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
             _ => {}
         }
     }
+    paired
 }
 
 /// An operator's `N` operands, the last `N` values before it, when each is a finite number.
@@ -1193,9 +1257,8 @@ impl Reader<'_> {
         // The pairs start after the `[` that opens them.
         let pairs = vals.get(..new_at).unwrap_or_default();
         let pairs = pairs.iter().rposition(|v| matches!(v, V::Mark)).map_or(pairs, |m| pairs.get(m + 1..).unwrap_or_default());
-        let mut table = vec![None; 256];
-        encoding_pairs(&mut table, pairs);
-        if pairs.iter().any(|v| matches!(v, V::Name(_))) {
+        let mut table = vec![NamedCode::Unnamed; 256];
+        if encoding_pairs(&mut table, pairs) {
             st.paired_fonts.push(new.to_string());
         }
         st.font_encodings.push((new.into_owned(), table, te));
@@ -1619,6 +1682,7 @@ impl Reader<'_> {
         let Some(t) = self.text.as_mut() else { return };
         // Control codes are the same characters in the stand-in.
         t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
+        t.unread_name |= self.type_state.unread_cmap.is_none() && self.type_state.has_unread_name(&bytes);
         let decoded = match &self.type_state.unread_cmap {
             Some(cmap) => {
                 let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
@@ -1900,6 +1964,7 @@ impl Reader<'_> {
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),
                 (t.transparency_changes, TRANSPARENCY_CHANGE_LEFT_OUT),
                 (frame_differs, FRAME_TRANSPARENCY),
+                (t.unread_name, UNREAD_NAMES),
             ];
             for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
                 self.warn_once_shown(note);

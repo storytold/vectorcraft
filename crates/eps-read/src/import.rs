@@ -41,6 +41,7 @@ mod cid;
 mod data;
 mod file_fonts;
 mod font_info;
+mod glyph_list;
 mod graphics;
 mod interp;
 mod lex;
@@ -54,6 +55,7 @@ mod symbol;
 mod text;
 mod type1;
 mod type42;
+mod typed;
 
 #[cfg(test)]
 mod testing;

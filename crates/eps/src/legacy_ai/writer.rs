@@ -11,12 +11,12 @@ use super::{
     TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{
-    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, RASTER_FX, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
+    CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, PERCEPTUAL_STOPS, RASTER_FX,
+    SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
-use crate::scene::{PATTERN_TILES, colorized_coverage, joined_page_pieces};
+use crate::scene::{PATTERN_TILES, SYMBOLS_LEFT_OUT, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
@@ -192,6 +192,8 @@ pub(super) struct Writer<'a> {
     locked: bool,
     /// Symbols and live objects being written inside one another.
     pub(super) nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    pub(super) symbol_nodes: u64,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// What to do with hidden objects.
@@ -282,6 +284,7 @@ impl<'a> Writer<'a> {
             written_type: vectorcraft_text::WrittenType::default(),
             locked: false,
             nest: 0,
+            symbol_nodes: 0,
             pattern_depth: 0,
             hidden: o.hidden,
             outline_text: o.outline_text,
@@ -667,17 +670,12 @@ impl<'a> Writer<'a> {
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 self.warn(LIVE);
-                let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return };
-                if self.nest >= MAX_NEST {
-                    self.warn(DEEP_ART);
-                } else if let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf) {
+                if let Some(mut art) = self.symbol_art(n, symbol, *xf) {
                     art.visible = true;
                     self.mark_expanded(n, &mut art);
                     self.nest += 1;
                     self.node(&art, locked);
                     self.nest -= 1;
-                } else {
-                    self.warn(OMITTED_SYMBOL);
                 }
             }
             NodeKind::Blend { .. }
@@ -709,6 +707,34 @@ impl<'a> Writer<'a> {
             // Ruler guides are kept in the document's native copy only.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the file may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with a
+    /// warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left.
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let doc = self.doc;
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.warn(SYMBOLS_LEFT_OUT);
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(DEEP_ART);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = doc.symbol_slice_map(symbol, xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = doc.place_symbol_art(symbol, &art, xf);
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.warn(SYMBOLS_LEFT_OUT);
+        }
+        placed.flatten()
     }
 
     /// Make `art`, which `n` is written as, overprint where `n` is in the art of an overprinting brush
@@ -1688,7 +1714,7 @@ impl<'a> Writer<'a> {
         let mut para_start = true;
         // The attributes of the paragraph written last: paragraphs may share them.
         let mut last: Option<&ParaStyle> = None;
-        // No character of the current paragraph has been written.
+        // No character of the current line (a paragraph's first, or one after U+2028) has been written.
         let mut line_start = true;
         for run in &t.runs {
             let text = shown_text(run);
@@ -1708,16 +1734,17 @@ impl<'a> Writer<'a> {
                 self.char_style(&run.style, t.para_at(para), &font, run_japanese, needs_initial_roman);
                 // Whether the font the last `Tf` set is the Japanese form.
                 let mut japanese = run_japanese;
-                // The space before a line's first character, kerning before it (§15.4.6.1).
-                if line_start && !piece.is_empty() && run.style.kerning_before != 0.0 {
-                    self.kern(run.style.kerning_before);
-                }
-                line_start = false;
                 // Manual kerning after each character (0 included, which differs from automatic
                 // kerning), a soft hyphen as a discretionary hyphen (§15.4.10.1).
                 let kerning = run.style.kerning;
                 let mut bytes = vec![];
                 for (c, selector) in with_selectors(piece) {
+                    // The space before a line's first character, kerning before it (§15.4.6.1).
+                    if line_start && run.style.kerning_before != 0.0 {
+                        self.text_string(&mut bytes);
+                        self.kern(run.style.kerning_before);
+                    }
+                    line_start = c == '\u{2028}';
                     if c == '\u{ad}' {
                         self.text_string(&mut bytes);
                         self.line("T+");
@@ -1729,7 +1756,9 @@ impl<'a> Writer<'a> {
                     // In a run with Japanese characters, those its encoding lacks (é, €) are set in
                     // the font's Windows-1252 form.
                     let in_encoding = if run_japanese { japanese_code(c, selector) } else { None };
-                    let Some(code) = in_encoding.or_else(|| latin::encode(c).map(u16::from)) else { continue };
+                    // A forced line break is the byte 0x03, inside its paragraph.
+                    let forced = (c == '\u{2028}').then_some(3);
+                    let Some(code) = in_encoding.or(forced).or_else(|| latin::encode(c).map(u16::from)) else { continue };
                     if japanese != in_encoding.is_some() {
                         self.text_string(&mut bytes);
                         japanese = !japanese;
@@ -1740,7 +1769,8 @@ impl<'a> Writer<'a> {
                         bytes.push(high);
                     }
                     bytes.push(low);
-                    if let Some(k) = kerning {
+                    // As after a paragraph return, a `Tk` after the break is the space before the next line.
+                    if let Some(k) = kerning.filter(|_| forced.is_none()) {
                         self.text_string(&mut bytes);
                         self.kern(k);
                     }
