@@ -1775,7 +1775,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let names = sets.names(&BUILTINS);
     let before_show = sets.active_name(&BUILTINS).to_string();
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
+    let mut selected_another = false;
     if sets.active_name(&BUILTINS) != before_show {
+        selected_another = sets.get(&before_show, &BUILTINS).is_some();
         if let Some(shared) = &mut app.ui.shared_options.shortcut_set {
             leave_deleted_set(keymap, sets, shared, &names);
         }
@@ -1800,6 +1802,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.shortcuts_dialog = Some(current);
     }
     crate::workspaces::options::follow_renamed_set(&mut app.ui, &names);
+    if selected_another {
+        crate::workspaces::options::keep_selected_set(&mut app.ui, &before_show);
+    }
     match outcome {
         Some(Outcome::Ok) => {
             if let Err(e) = save_hold_setting(app, &setting) {
@@ -2421,25 +2426,20 @@ fn conflicts(app: &VectorcraftApp) -> Result<Value, String> {
 /// Makes the set `name` the one in use.
 fn select_set(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     dialog_closed(app)?;
+    let previous = app.ui.shortcut_sets.active_name(&BUILTINS).to_owned();
     app.ui.shortcut_sets.select(name, &BUILTINS).map_err(|e| e.to_string())?;
+    crate::workspaces::options::keep_selected_set(&mut app.ui, &previous);
     use_active_set(app);
     Ok(Value::Null)
 }
 
-/// `shortcuts.preset {name}`: selects a built-in set or keeps the set in use in place of a missing set.
+/// `shortcuts.preset {name}`: selects a built-in shortcut set, for this workspace until Reset if it sets its own.
 fn preset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let name = text_param(p, "name")?;
-    let name = name.as_deref().map(set_name);
-    let replaces_missing =
-        name == Some(app.ui.shortcut_sets.active_name(&BUILTINS)) && crate::workspaces::options::missing_shortcut_set(&app.ui).is_some();
-    let Some(name) = name.filter(|n| replaces_missing || PRESETS.contains(n)) else {
+    let Some(name) = name.as_deref().map(set_name).filter(|n| PRESETS.contains(n)) else {
         return Err(format!("unknown preset (one of {})", PRESETS.join(", ")));
     };
-    let result = select_set(app, name)?;
-    if replaces_missing {
-        app.ui.workspace_options.shortcut_set = Some(name.to_owned());
-    }
-    Ok(result)
+    select_set(app, name)
 }
 
 /// `shortcuts.export {path?}`: the set in use as craft-keymap JSON, written to `path` or a picked

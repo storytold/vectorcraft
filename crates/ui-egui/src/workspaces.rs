@@ -574,9 +574,9 @@ pub fn reset(app: &mut VectorcraftApp) -> String {
     current_name(&app.ui).to_string()
 }
 
-/// Set the current workspace's units from `p` (`general`, `stroke`, `type`: a unit name, or null to
-/// follow Preferences ▸ Units) as [`options::set`] does, which takes every option. Another key is an
-/// error, and nothing changes.
+/// Set the current workspace's `general`, `stroke` and `type` units from `p` as [`options::set`] does.
+/// Null follows Preferences ▸ Units for Stroke and Type. A cleared General unit follows the open
+/// document's units, or the General preference when no document is open. Another key is an error.
 pub fn set_units(app: &mut VectorcraftApp, p: &Value) -> Result<UnitOverrides, String> {
     let keys = options::UNIT_KEYS.map(|(key, _)| key);
     if let Some(key) = p.as_object().and_then(|fields| fields.keys().find(|key| !keys.contains(&key.as_str()))) {
@@ -690,7 +690,12 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
     if bytes.len() > WORKSPACE_FILE_LIMIT {
         return Err("This workspace file is too large".into());
     }
-    let mut file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| "Invalid VectorCraft workspace file".to_string())?;
+    let invalid = || "Invalid VectorCraft workspace file".to_string();
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let record = raw.get("record").filter(|record| record.is_object()).ok_or_else(invalid)?;
+    options::validate_file_options(record)?;
+    // The typed read also rejects duplicate fields in the original JSON.
+    let mut file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if file.format != WORKSPACE_FORMAT {
         return Err("Invalid VectorCraft workspace file".into());
     }
@@ -1091,6 +1096,9 @@ fn listed(ui: &UiState) -> Vec<Value> {
         .collect()
 }
 
+/// Run a workspace command, or `document.switchUnits` when a document is open and the workspace sets the General unit.
+/// Returns `None` for commands handled elsewhere. Switching, resetting, setting options and listing report
+/// `missingShortcutSet` with the requested set's name when the shared set is used in its place.
 pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let path = || match p.get("path") {
@@ -1198,6 +1206,41 @@ mod tests {
         assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&future).unwrap()).is_err());
         assert!(import_workspace_bytes(&mut editor.ui, b"{}").is_err());
         assert_eq!(editor.ui.workspaces, before);
+    }
+
+    #[test]
+    fn workspace_file_import_rejects_invalid_options_and_units() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        let saved = find(&editor.ui, "Studio").unwrap();
+        let mut file = serde_json::to_value(WorkspaceFile {
+            format: WORKSPACE_FORMAT.into(),
+            version: 1,
+            toolbar_version: edit_toolbar::EDITS_VERSION,
+            name: "Imported".into(),
+            layout: saved.layout.clone(),
+            record: saved_record(&editor.ui.workspaces, &saved.id),
+        })
+        .unwrap();
+        let before = editor.ui.workspaces.clone();
+        for (section, key, value, error) in [
+            ("options", "keyboardIncrement", json!(0), "`keyboardIncrement` must be between 0.001 and 1296 (got 0)"),
+            ("options", "grid", json!("on"), "`grid` must be true, false or null"),
+            ("options", "shortcutSet", json!(1), "`shortcutSet` must be the name of a shortcut set or null"),
+            ("units", "general", json!("furlongs"), "`general`: unknown unit `furlongs`"),
+        ] {
+            let mut invalid = file.clone();
+            invalid["record"][section][key] = value;
+            assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&invalid).unwrap()).unwrap_err(), error);
+            assert_eq!(editor.ui.workspaces, before);
+        }
+        file["record"]["options"]["shortcutSet"] = json!("Missing");
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap(), "Imported");
+        assert_eq!(current_name(&editor.ui), "Studio");
+        assert_eq!(
+            editor.run("window.workspace", json!({"name": "Imported"})).unwrap(),
+            json!({"workspace": "Imported", "missingShortcutSet": "Missing"})
+        );
     }
 
     #[test]

@@ -131,6 +131,14 @@ pub fn current(ui: &UiState) -> WorkspaceOptions {
     options
 }
 
+/// Keep the selected shortcut set until Reset if the current workspace sets its own.
+pub(crate) fn keep_selected_set(ui: &mut UiState, previous: &str) {
+    if let Some(name) = &mut ui.workspace_options.shortcut_set {
+        ui.shared_options.shortcut_set.get_or_insert_with(|| previous.to_owned());
+        ui.shortcut_sets.active_name(&BUILTINS).clone_into(name);
+    }
+}
+
 /// The names of the shortcut sets were `before`, and Keyboard Shortcuts has run since: when it renamed a set, the
 /// workspaces that use it and the shared set follow to its new name.
 pub(crate) fn follow_renamed_set(ui: &mut UiState, before: &[String]) {
@@ -244,9 +252,8 @@ pub fn listed(ui: &UiState) -> Value {
     all
 }
 
-/// Sets the one that `key` names, in `units` or `options`, to `value`: null follows the shared setting. `ui` holds the
-/// shortcut sets there are.
-fn set_one(ui: &UiState, units: &mut UnitOverrides, options: &mut WorkspaceOptions, key: &str, value: &Value) -> Result<(), String> {
+/// Sets the option or unit named by `key`. Null follows the shared setting. With `ui`, a shortcut set must exist.
+fn set_one(ui: Option<&UiState>, units: &mut UnitOverrides, options: &mut WorkspaceOptions, key: &str, value: &Value) -> Result<(), String> {
     if let Some(&(_, measure)) = UNIT_KEYS.iter().find(|(k, _)| *k == key) {
         let name = match value {
             Value::Null => None,
@@ -268,9 +275,13 @@ fn set_one(ui: &UiState, units: &mut UnitOverrides, options: &mut WorkspaceOptio
         SHORTCUT_SET => {
             options.shortcut_set = match value {
                 Value::Null => None,
-                Value::String(name) if ui.shortcut_sets.get(name, &BUILTINS).is_some() => Some(name.clone()),
                 Value::String(name) => {
-                    return Err(format!("no shortcut set `{name}` (one of {})", ui.shortcut_sets.names(&BUILTINS).join(", ")));
+                    if let Some(ui) = ui
+                        && ui.shortcut_sets.get(name, &BUILTINS).is_none()
+                    {
+                        return Err(format!("no shortcut set `{name}` (one of {})", ui.shortcut_sets.names(&BUILTINS).join(", ")));
+                    }
+                    Some(name.clone())
                 }
                 _ => return Err(format!("`{SHORTCUT_SET}` must be the name of a shortcut set or null")),
             }
@@ -280,6 +291,27 @@ fn set_one(ui: &UiState, units: &mut UnitOverrides, options: &mut WorkspaceOptio
             let keys: Vec<_> = units.chain([KEYBOARD_INCREMENT]).chain(VIEW_OPTIONS.iter().map(|row| row.key)).chain([SHORTCUT_SET]).collect();
             return Err(format!("unknown key `{key}` (one of {})", keys.join(", ")));
         }
+    }
+    Ok(())
+}
+
+/// Check the known units and options in a workspace file before deserializing its record.
+pub(super) fn validate_file_options(record: &Value) -> Result<(), String> {
+    for key in ["units", "options"] {
+        if record.get(key).is_some_and(|value| !value.is_object()) {
+            return Err(format!("`{key}` must be an object"));
+        }
+    }
+    let mut units = UnitOverrides::default();
+    let mut options = WorkspaceOptions::default();
+    let unit_fields = UNIT_KEYS.iter().filter_map(|(key, _)| record["units"].get(*key).map(|value| (*key, value)));
+    let option_fields = VIEW_OPTIONS
+        .iter()
+        .map(|row| row.key)
+        .chain([KEYBOARD_INCREMENT, SHORTCUT_SET])
+        .filter_map(|key| record["options"].get(key).map(|value| (key, value)));
+    for (key, value) in unit_fields.chain(option_fields) {
+        set_one(None, &mut units, &mut options, key, value)?;
     }
     Ok(())
 }
@@ -304,9 +336,9 @@ pub fn set(app: &mut VectorcraftApp, p: &Value) -> Result<(), String> {
     let record = ui.workspaces.records.get(&id).filter(|_| save).map(|r| (r.units, r.options.clone()));
     let mut saved = record.clone();
     for (key, value) in fields.iter().filter(|(key, _)| *key != SAVE) {
-        set_one(ui, &mut units, &mut options, key, value)?;
+        set_one(Some(ui), &mut units, &mut options, key, value)?;
         if let Some((units, options)) = &mut saved {
-            set_one(ui, units, options, key, value)?;
+            set_one(Some(ui), units, options, key, value)?;
         }
     }
     if (units, &options) == (opening.0, &opening.1) && saved == record {
@@ -533,6 +565,19 @@ mod tests {
         assert_eq!(app.run("window.workspace.list", json!({})).unwrap()["options"], answer["options"]);
     }
 
+    #[test]
+    fn saving_one_option_leaves_another_temporary_until_reset() {
+        let mut app = app();
+        save_as(&mut app.ui, "Mine").unwrap();
+        app.run(SET_OPTIONS, json!({"grid": false})).unwrap();
+        app.run(SET_OPTIONS, json!({"grid": true, "save": false})).unwrap();
+        app.run(SET_OPTIONS, json!({"keyboardIncrement": 8})).unwrap();
+        assert_eq!(listed(&app.ui), json!({"grid": true, "keyboardIncrement": 8.0}));
+        assert_eq!(app.run("window.workspace.reset", json!({})).unwrap(), json!({"workspace": "Mine"}));
+        assert_eq!(listed(&app.ui), json!({"grid": false, "keyboardIncrement": 8.0}));
+        assert_eq!((app.ui.view.grid, app.session.keyboard_increment()), (false, 8.0));
+    }
+
     /// Options set in a built-in workspace stay with it until Reset drops them.
     #[test]
     fn reset_drops_options_set_in_a_built_in_workspace() {
@@ -607,6 +652,7 @@ mod tests {
             app.run("window.workspace.setOptions", json!({})).unwrap(),
             json!({"workspace": "Mine", "options": {"shortcutSet": "Gone"}, "missingShortcutSet": "Gone"})
         );
+        assert_eq!(app.run("shortcuts.preset", json!({"name": "Shared"})).unwrap_err(), format!("unknown preset (one of {})", PRESETS.join(", ")));
         app.run("shortcuts.preset", json!({"name": PRESETS[1]})).unwrap();
         assert_eq!(listed(&app.ui), json!({"shortcutSet": PRESETS[1]}), "a set chosen here is this workspace's");
         assert_eq!(app.run("window.workspace.list", json!({})).unwrap().get("missingShortcutSet"), None);
@@ -622,7 +668,7 @@ mod tests {
         assert_eq!(active_set(&app), PRESETS[0]);
     }
 
-    /// Choosing the shortcut set already in use replaces the missing name in the current workspace.
+    /// Choosing the shared set explicitly replaces a missing set, including after choosing another preset.
     #[test]
     fn choosing_the_shared_shortcut_set_replaces_a_missing_set() {
         let mut app = app();
@@ -633,14 +679,24 @@ mod tests {
         switch(&mut app, ESSENTIALS).unwrap();
         app.ui.shortcut_sets.delete("Missing", &BUILTINS).unwrap();
         switch(&mut app, "Mine").unwrap();
-        let before = app.run("window.workspace.list", json!({})).unwrap();
-        assert_eq!(before["missingShortcutSet"], "Missing");
-        assert_eq!(active_set(&app), PRESETS[0]);
-
-        assert_eq!(app.run("shortcuts.preset", json!({"name": PRESETS[0]})).unwrap(), Value::Null);
-        let after = app.run("window.workspace.list", json!({})).unwrap();
-        assert_eq!(after["options"], json!({"shortcutSet": PRESETS[0]}));
-        assert_eq!(after.get("missingShortcutSet"), None);
+        for choices in [
+            &[("shortcuts.preset", PRESETS[0])][..],
+            &[("shortcuts.preset", PRESETS[1]), ("shortcuts.preset", PRESETS[0])],
+            &[("shortcuts.reset", PRESETS[0])],
+        ] {
+            assert_eq!(reset(&mut app), "Mine");
+            assert_eq!(missing_shortcut_set(&app.ui).as_deref(), Some("Missing"));
+            assert_eq!(active_set(&app), PRESETS[0]);
+            for &(command, name) in choices {
+                let params = if command == "shortcuts.reset" { json!({}) } else { json!({"name": name}) };
+                assert_eq!(app.run(command, params).unwrap(), Value::Null);
+                assert_eq!(active_set(&app), name);
+                assert_eq!(listed(&app.ui), json!({"shortcutSet": name}));
+            }
+            let after = app.run("window.workspace.list", json!({})).unwrap();
+            assert_eq!(after["options"], json!({"shortcutSet": PRESETS[0]}));
+            assert_eq!(after.get("missingShortcutSet"), None);
+        }
     }
 
     /// A set renamed in Keyboard Shortcuts keeps its workspaces, those saved, those left with changes and the current

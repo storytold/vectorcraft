@@ -357,6 +357,17 @@ fn a_workspaces_keyboard_increment_moves_art_and_leaves_the_preference() {
     assert!((left(&s) - start - 11.0).abs() < 1e-9, "{} from {start}", left(&s));
 }
 
+#[test]
+fn tool_context_uses_the_workspace_increment() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    s.prefs.keyboard_increment = 3.0;
+    s.keyboard_increment_override = Some(8.0);
+    assert_eq!(s.with_tool_context(view, |cx| cx.keyboard_increment), 8.0);
+    s.keyboard_increment_override = None;
+    assert_eq!(s.with_tool_context(view, |cx| cx.keyboard_increment), 3.0);
+}
+
 /// The General, Stroke and Type units can be set, each to a unit their preferences offer: Ha is East
 /// Asian Type's alone, which follows its preference, and an unknown name is refused, each leaving the
 /// units as they were.

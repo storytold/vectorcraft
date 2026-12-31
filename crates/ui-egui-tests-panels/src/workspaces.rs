@@ -414,6 +414,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn workspace_options_refuses_a_shortcut_set_deleted_while_open() {
+        use crate::tests::{panel_harness::Panel, picks::dialogs};
+        use craft::ui::contract::Role;
+        use vectorcraft_ui_egui::shortcut_editor::BUILTINS;
+
+        let mut app = app();
+        app.ui.shortcut_sets.save_as("Temporary Keys", Default::default(), &BUILTINS).unwrap();
+        let mut panel = Panel::new(app, dialogs);
+        panel.app().run("window.workspace.options", json!({})).unwrap();
+        panel.frame();
+        panel.click_role("General", Role::COMBO_BOX);
+        panel.click_menu_item("Millimeters");
+        panel.click_role("Shortcut Set", Role::COMBO_BOX);
+        panel.click_menu_item("Temporary Keys");
+        panel.app().ui.shortcut_sets.delete("Temporary Keys", &BUILTINS).unwrap();
+        panel.click("OK");
+        panel.frame();
+
+        assert!(panel.shows("no shortcut set `Temporary Keys` (one of VectorCraft Defaults, Classic Defaults)"));
+        assert_eq!(panel.value_role("Shortcut Set", Role::COMBO_BOX).as_deref(), Some("Temporary Keys"));
+        assert_eq!(options::listed(&panel.app().ui), json!({}));
+    }
+
     /// Switching away and back before the next frame cannot revive an old opening, including
     /// when New Workspace made the other workspace current. Canceling and reopening starts fresh.
     #[test]

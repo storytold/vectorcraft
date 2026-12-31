@@ -280,6 +280,27 @@ fn a_workspace_with_a_held_view_setting_keeps_its_own_value() {
     assert!(app.ui.view.smart_guides, "the workspace's value");
 }
 
+/// Setting a held switch ends its hold. Setting another option leaves the switch held until release.
+#[test]
+fn setting_workspace_options_ends_only_the_holds_it_sets() {
+    let (mut app, ctx) = app_with_f(&held_view("view.smartGuides"));
+    let set = "window.workspace.setOptions";
+    app.run(set, json!({"smartGuides": true})).unwrap();
+
+    press_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+    app.run(set, json!({"keyboardIncrement": 8})).unwrap();
+    assert!(!app.ui.view.smart_guides);
+    release_f(&mut app, &ctx);
+    assert!(app.ui.view.smart_guides);
+
+    press_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+    app.run(set, json!({"smartGuides": false})).unwrap();
+    release_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+}
+
 #[test]
 fn a_batch_that_sets_a_held_preference_keeps_the_change() {
     let key = "selectInsideUnfilledShapes";
@@ -305,6 +326,7 @@ fn a_refused_command_leaves_the_hold() {
         (&preference, "command.batch", json!({"commands": [{"command": "prefs.set", "params": set}]})),
         (&preference, "prefs.reset", json!({"category": "No such category"})),
         (&held_view("view.smartGuides"), menus::snapping_presets::COMMAND, json!({"preset": "No such preset"})),
+        (&held_view("view.smartGuides"), "window.workspace.setOptions", json!({"smartGuides": "on"})),
     ] {
         let (mut app, ctx) = app_with_f(row);
         let value = |app: &VectorcraftApp| (app.session.prefs.select_inside_unfilled_shapes, app.ui.view.smart_guides);
