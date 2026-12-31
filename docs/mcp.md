@@ -11969,10 +11969,11 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with a step that applies a Pucker & Bloat with an `amount` past 100 either way, or
-  with an `effect.setParams` step that gives an `angle` without `scribbleAngle: "clockwise"` or an `amount` without
-  `puckerBloatAmount: "half"`, use version 15, so older builds refuse the file instead of playing a Pucker & Bloat or a
-  Scribble another way. Other files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
+  (`ui.action.stepDialogs`). Files use version 15 when a step applies a Pucker & Bloat with an `amount` past 100 either
+  way or with a `puckerBloatAmount` other than `"full"`, `"half"`, or `null`. They also use version 15 when an
+  `effect.setParams` step gives an `angle` without `scribbleAngle: "clockwise"` or an `amount` without
+  `puckerBloatAmount: "half"`. Older builds refuse version 15 files. Other files with a `paint.setFill`,
+  `paint.lastColor`, `paint.sampleColor` or
   `transparency.set` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
   the file. Other files with an
   `object.repeater.make` step whose `createMode` is non-null use version 13,

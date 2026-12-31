@@ -442,13 +442,13 @@ fn a_version_5_file_of_an_earlier_release_keeps_its_look_and_its_stored_values()
     assert_eq!(in_file(&again), (3, stored));
 }
 
-/// Files keep their look: the values that a document of each version holds move the corner of a square
-/// to the same place. A row that fails here says that an effect reads its saved values another way.
-/// That needs a new document version whose reader converts the values of earlier ones, as
+/// For each effect, the saved values in each document version move a corner of the square to the same
+/// place. A row that fails here says that the effect reads its saved values another way. That needs a
+/// new document version whose reader converts the values of earlier ones, as
 /// `Document::migrate_pucker_bloat` does, and the same for style libraries and saved action steps.
 /// The rows stay as they are, and the new version gets rows of its own.
 #[test]
-fn saved_effect_values_of_each_document_version_keep_their_outlines() {
+fn saved_effect_values_of_each_document_version_move_a_corner_alike() {
     use craft_geom::{Point, Rect};
     use vectorcraft_doc::{Appearance, Document, Effect, Node};
     let bounds = Rect::new(10.0, 10.0, 50.0, 50.0);
