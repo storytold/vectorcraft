@@ -1515,10 +1515,10 @@ mod tests {
             (c.circle.center, c.circle.radius, c.first, c.second) = (Point::new(x, 0.0), r, Point::new(x, -r), Point::new(x, r));
             c
         };
-        assert!(draw(&circle(100.0, 20.0), 1e-3).is_some());
+        assert!(circle_params(&circle(100.0, 20.0), 1e-3).is_some());
         // At 10⁹ pt from the origin, where coordinates step by about 1.2e-7 pt, a radius of 5e-8 pt
         // rounds the three points onto one line.
-        assert!(draw(&circle(1e9, 5e-8), 1e-3).is_none());
+        assert!(circle_params(&circle(1e9, 5e-8), 1e-3).is_none());
         // The preview leaves such a circle out, even nearest the pointer: no red circle for a click
         // that draws nothing.
         let at = Point::new(1e9, 0.0);
