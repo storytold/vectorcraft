@@ -516,6 +516,12 @@ fn same_brush(dst: &Document, docs: [&Document; 2], ours: &Brush, theirs: &Brush
         && same_densities(docs, &our_art, &their_art)
 }
 
+/// Does the random variation of `brush`, if its kind has any, start from the same name as brush `a_name`
+/// of `a` and as brush `b_name` of `b`?
+fn same_brush_seed(a: &Document, a_name: &str, b: &Document, b_name: &str, brush: &Brush) -> bool {
+    !brush.varies_by_name() || vectorcraft_brush::seed_name(a, a_name) == vectorcraft_brush::seed_name(b, b_name)
+}
+
 /// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
 /// have ([`canon`])? A brush of `dst` keeps the file's ids but those of its symbol sets, and random Transform
 /// effects draw by the ids, so both are compared with the values they give ([`settled_to_compare`]).
@@ -1101,7 +1107,7 @@ fn reusable_name(
                 let (mut normalized, own) = candidate.apart();
                 normalized.name = incoming.name.clone();
                 normalized == incoming
-                    && vectorcraft_brush::seed_name(dst, &candidate.name) == vectorcraft_brush::seed_name(src, &key.1)
+                    && same_brush_seed(dst, &candidate.name, src, &key.1, &incoming)
                     && own.len() == art.len()
                     && canon_own_brush_art(dst, &own).same(theirs.get_or_init(|| canon_brush_art(dst, &art)))
                     && same_densities([dst, src], &own, &art)
@@ -2057,7 +2063,7 @@ fn copy_brushes(
     let mut added = vec![];
     for (old, new) in copied {
         if let Some(mut def) = brushes.iter().find(|b| b.name == *old).cloned() {
-            def.name = new.to_string();
+            def.name = (*new).to_string();
             for a in brush_art(&mut def) {
                 refs(a, masks, rename);
             }
@@ -2178,11 +2184,7 @@ pub(super) fn adopt_beside(
         &src_named_brushes,
         &dst_named_brushes,
         |name| unmet().brushes.contains(name),
-        |a, b| {
-            vectorcraft_brush::seed_name(dst, &a.name) == vectorcraft_brush::seed_name(src, &b.name)
-                && same_brush(dst, [dst, src], a, b)
-                && !moves_art(b)
-        },
+        |a, b| same_brush_seed(dst, &a.name, src, &b.name, b) && same_brush(dst, [dst, src], a, b) && !moves_art(b),
     );
     // The document's graph designs are shared here, and the loop below copies those that draw
     // otherwise. A graph that names a design its file lacks draws without one: it lets go of the
@@ -2485,8 +2487,9 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
         |k| placed_brushes.get(k).cloned(),
         |k| brush(k).is_some(),
         |a, b| {
-            vectorcraft_brush::seed_name(src, a) == vectorcraft_brush::seed_name(src, b)
-                && brush(a).zip(brush(b)).is_some_and(|(x, y)| same_brush(dst, [src, src], &Brush { name: y.name.clone(), ..x.clone() }, y))
+            brush(a).zip(brush(b)).is_some_and(|(x, y)| {
+                same_brush_seed(src, a, src, b, x) && same_brush(dst, [src, src], &Brush { name: y.name.clone(), ..x.clone() }, y)
+            })
         },
     );
     let private = src.private_placed_swatches();
@@ -2553,8 +2556,8 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
         let added = replace_named(library.iter_mut(), new_brushes, |b| &b.name);
         library.extend(added);
         vectorcraft_brush::store(src, &library);
-        for (old, new) in copies(&brushes) {
-            let seed = vectorcraft_brush::seed_name(src, old).to_owned();
+        let seeds: Vec<_> = copies(&brushes).into_iter().map(|(old, new)| (new, vectorcraft_brush::seed_name(src, old).to_owned())).collect();
+        for (new, seed) in seeds {
             vectorcraft_brush::set_seed_name(src, new, &seed);
         }
     }
@@ -3932,6 +3935,27 @@ mod reference_tests {
             assert_eq!(names, ["Nib", "Nib 2"]);
             assert_eq!(vectorcraft_brush::seed_name(&target, "Nib"), "Pen");
             assert_eq!(vectorcraft_brush::seed_name(&target, "Nib 2"), "Quill");
+        }
+    }
+
+    /// Art brushes have no random variation, so that name does not keep them apart.
+    #[test]
+    fn art_brushes_with_different_seed_names_share_a_definition_when_placed_again() {
+        let mut first = holding(Color::BLACK, 3, 2);
+        let mut second = first.clone();
+        vectorcraft_brush::set_seed_name(&mut first, "Nib", "Pen");
+        vectorcraft_brush::set_seed_name(&mut second, "Nib", "Quill");
+        let mut target = Document::new(10.0, 10.0);
+        vectorcraft_brush::store(&mut target, &[]);
+
+        for _ in 0..2 {
+            for source in [&first, &second] {
+                let mut placed = art();
+                adopt(&mut target, source, &mut placed, "file.place").unwrap();
+                assert_eq!(names_in(&placed)[2], "Nib");
+            }
+            let names: Vec<_> = vectorcraft_brush::library(&target).into_iter().map(|brush| brush.name).collect();
+            assert_eq!(names, ["Nib"]);
         }
     }
 

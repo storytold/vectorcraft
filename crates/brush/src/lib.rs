@@ -810,6 +810,14 @@ impl Colorization {
 }
 
 impl Brush {
+    /// Whether drawing this kind of brush uses a seed derived from its name.
+    pub fn varies_by_name(&self) -> bool {
+        match &self.kind {
+            BrushKind::Calligraphic(_) | BrushKind::Scatter(_) | BrushKind::Bristle(_) => true,
+            BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+        }
+    }
+
     /// The art the brush is made of: a scatter or art brush's art, a pattern brush's tiles.
     pub fn art(&self) -> Vec<&Node> {
         match &self.kind {
