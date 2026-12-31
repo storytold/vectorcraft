@@ -2591,6 +2591,12 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the running Rotate drag turns only the selection's bounding box; `None` while none runs
+    /// ([`vectorcraft_tools::Tool::rotating_box_only`]).
+    pub fn tool_rotating_box_only(&self) -> Option<bool> {
+        self.tool.rotating_box_only()
+    }
+
     /// Whether the active tool's pointer is loaded with text from a port and no press is placing it
     /// ([`vectorcraft_tools::Tool::holds_loaded_text`]).
     pub fn tool_holds_loaded_text(&self) -> bool {

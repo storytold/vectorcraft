@@ -2892,6 +2892,7 @@ impl Session {
             ("Group by Row" | "Group by Column", "addon.arrange.groupRows", _) => {
                 it.label = if preview.1["direction"] == "column" { "Group by Column" } else { "Group by Row" }.into();
             }
+            ("Rotate", "object.rotateBoundingBox", _) => it.label = "Rotate Bounding Box".into(),
             _ => {}
         }
         // The preview can set repeat values even if settling drops its undo step.
