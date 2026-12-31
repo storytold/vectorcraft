@@ -27272,7 +27272,8 @@ On the web, the app composes the print job before replying. A composition error,
 is returned as the command's error. For a job sent to the browser's print dialog, the reply has `printed: false` and
 `dialogPending: true`. Once that job loads, the app asks the browser to open the dialog. The person can pick a printer or cancel there.
 The status line shows an error when the browser reports one. A job saved to a file, as with `toFile`, has `printed: false` without
-`dialogPending`. A job of more than `maxPages` pages is not sent, and its reply is `{pages, format}`. The web app refuses a printer name.
+`dialogPending`. A job of more than `maxPages` pages is not sent, and its reply is `{pages, format}`. The web app refuses
+a printer name for a job sent to the dialog and ignores it for a job saved to a file.
 The app reads linked files during composition. For a desktop background job, leave them in place until the status line reports the job.
 Invalid settings, such as a missing printer profile or artboard, cause a command error. For desktop background jobs, errors
 found during composition, such as a job with nothing to print, appear in the status line. With `maxPages` or while an action
