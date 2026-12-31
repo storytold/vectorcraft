@@ -111,10 +111,12 @@ $Exe = Join-Path $TargetDir "$Target\nightly\vectorcraft.exe"
 $pe = [System.IO.File]::ReadAllBytes($Exe)
 if ($pe.Length -lt 64) { throw 'truncated nightly PE executable' }
 $offset = [BitConverter]::ToInt32($pe, 0x3C)
-if ($offset -lt 0 -or $offset -gt $pe.Length - 0x5E) { throw 'invalid nightly PE header offset' }
+if ($offset -lt 0 -or $offset -gt $pe.Length - 0x68) { throw 'invalid nightly PE header offset' }
 if ([BitConverter]::ToUInt16($pe, $offset + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($pe, $offset + 0x5C) -ne 2) {
   throw 'nightly executable must be x86_64 Windows GUI'
 }
+# apps/vectorcraft/windows_stack.rs sets it.
+if ([BitConverter]::ToUInt64($pe, $offset + 0x60) -ne 8MB) { throw 'nightly executable must reserve 8 MiB of stack' }
 $VersionInfo = (Get-Item -LiteralPath $Exe).VersionInfo
 $ProductName = $VersionInfo.ProductName
 if ($VersionInfo.ProductVersion -cne $Version) { throw 'nightly PE ProductVersion differs from the feed identity' }
