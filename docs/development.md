@@ -799,6 +799,12 @@ Three rules read the code that ships instead of the tests. They report loops who
 
 None of these rules reads code that only test builds have, and none follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
 
+### Print settings of a region
+
+`PrintSettings::default()` is on Letter paper. The session knows the paper of the system's region, which is A4 in most of the world.
+
+- `letter-paper` reports `PrintSettings::default`, called or passed on as a function, in the code that ships outside `crates/pdf`. Take the settings from `Session::default_print_settings`, or from `Session::first_print_settings` for a document that was never set up for printing. The rule does not report `..Default::default()` in a `PrintSettings { … }`, which can be there for another option than the paper. It does not find a default that only a type names, such as `let set: PrintSettings = Default::default();` or `serde_json::from_value(v).unwrap_or_default()`. When only options other than the paper are read, write `// test-lint: allow letter-paper <reason>` on the line above.
+
 ### Outlines that a clipping mask cuts
 
 `node_outline` in `crates/tools/src/builder` gives the whole outline of a path, also where a clip group hides it. A tool that finds a click with it takes art that the user cannot see.
