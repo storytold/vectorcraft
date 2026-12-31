@@ -22330,10 +22330,12 @@ its deepest objects are merged into the group around them, and symbol instances 
 left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
 bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add. Output
 draws what lies past that box too, and so does the canvas once the file is read; of a file of more than 5,000 objects the
-canvas draws only what is inside the box. An SVG, DXF, DWG or HP-GL file is not
+canvas draws only what is inside the box while it draws the file from a bitmap. It draws a file exactly, whatever its
+number of objects, when the bitmap would be longer than 4,096 pixels on a side. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
 effects add. Blend modes in a placed file reach the art below the placed document, unless it isolates blending, on the
-canvas too once the file is read; the canvas draws a file of more than 5,000 objects by itself, without that art.
+canvas too once the file is read; from a bitmap, the canvas draws a file of more than 5,000 objects by itself, without
+that art.
 When the document stores only a preview of a linked file, the canvas draws the preview, cut at the box and without
 those blends, until the zoom needs a finer picture or something else reads the file.
 A placed document's art and symbols draw, on the canvas and in
