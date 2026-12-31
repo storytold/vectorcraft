@@ -1458,7 +1458,7 @@ impl Interp<'_> {
         let shading = self.g.shading.clone();
         let paints = !self.g.paint.is_none() && !self.g.null;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
-        let natural = advances(&typed, &layout, widths, size);
+        let natural = MeasuredCodes::new(&typed, &layout, widths, size);
         // Not held while `kshow`'s procedure runs.
         drop(layout);
         // Each code's move (user space) and that move in text space, along the baseline (down the
@@ -1475,7 +1475,7 @@ impl Interp<'_> {
         for (i, &(code, n)) in codes.codes.iter().enumerate() {
             let own = match widths.and_then(|w| w.of.get(i).copied().flatten()) {
                 Some(width) => width,
-                None => natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size,
+                None => natural.advances.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size,
             };
             k += n;
             let mut d = spacing.advance(i, i64::from(code), em(own));
@@ -1581,7 +1581,7 @@ impl Interp<'_> {
     fn place_code_stretches(
         &mut self,
         line: CodeLine<'_>,
-        set: (TextObject, Vec<f64>, Typed<'_>),
+        set: (TextObject, MeasuredCodes, Typed<'_>),
         shading: Option<(DictRef, Affine)>,
         visible: &[bool],
         made: Made,
@@ -1593,7 +1593,7 @@ impl Interp<'_> {
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
         let typed_text = typed.shown();
         let codes = typed.codes;
-        let stretches = ordered_stretches(&typed, moves, &natural, size, vertical, kept);
+        let stretches = ordered_stretches(&typed, moves, &natural.advances, size, vertical, kept);
         let mut pushed = 0;
         // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
         // have changed the paint and the matrix since.
@@ -1634,7 +1634,7 @@ impl Interp<'_> {
                     self.split_ligatures(&typed, &mut t, &mut layout, false)?;
                     t.cached_bounds = Some(layout.bounds);
                     let widths = widths.map(|w| w.part(stretch.codes.clone()));
-                    let natural = advances(&typed, &layout, widths, size);
+                    let natural = MeasuredCodes::new(&typed, &layout, widths, size);
                     (t, natural, typed)
                 }
                 (None, None) => break,
@@ -3458,24 +3458,94 @@ fn advances(typed: &Typed, layout: &TextLayout, widths: Option<Widths>, size: f6
     natural
 }
 
-/// Type `t`, the characters `typed` at size `size`, tracked so that the codes they come from move the
-/// point as `moves` says, not by the characters' advances `natural` (in the order they are shown in) →
-/// how far the codes before its
-/// first character move it (user space). A move past [`TRACKING`] after the last character is
-/// left out: no character follows it. The copies of its paint that its runs have are counted
-/// ([`Interp::keep`]) and added to `kept_bytes`, which holds that of its one run.
-fn track(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, moves: &[Move], natural: &[f64], size: f64, kept_bytes: &mut usize) -> Res<Vec2> {
-    let (lead, target, end) = tracking_targets(typed, moves, natural);
-    let tracks_over = |natural: &[f64]| -> Vec<f64> {
-        let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
-        if let Some(last) = end.and_then(|at| tracks.get_mut(at))
-            && !TRACKING.contains(last)
+/// A measured cluster of several characters, in typing order (bytes) and file order (characters).
+struct SharedCluster {
+    bytes: Range<usize>,
+    shown: Range<usize>,
+}
+
+/// The advances and shared glyph clusters of the layout that tracking is measured against.
+struct MeasuredCodes {
+    advances: Vec<f64>,
+    shared: Vec<SharedCluster>,
+}
+
+impl MeasuredCodes {
+    fn new(typed: &Typed, layout: &TextLayout, widths: Option<Widths>, size: f64) -> Self {
+        let advances = advances(typed, layout, widths, size);
+        let mut spans: Vec<_> = layout
+            .glyphs
+            .iter()
+            .filter(|g| typed.text.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()))
+            .map(|g| (g.byte, g.byte + g.len))
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        if spans.is_empty() {
+            return Self { advances, shared: vec![] };
+        }
+        let starts: Vec<_> = typed.text.char_indices().map(|(b, _)| b).chain([typed.text.len()]).collect();
+        let code_starts: Vec<_> = typed.code_starts().collect();
+        // The interpreter's memory limit keeps these character indices exactly representable.
+        let shown = typed.as_typed((0..advances.len()).map(|i| i as f64).collect());
+        let shared = spans
+            .into_iter()
+            .filter_map(|(start, end)| {
+                let chars = starts.binary_search(&start).ok()?..starts.binary_search(&end).ok()?;
+                // Only characters from one PostScript code share tracking.
+                if code_starts.get(chars.start + 1..chars.end)?.contains(&true) {
+                    return None;
+                }
+                let (lo, hi) = shown.get(chars.clone())?.iter().fold((usize::MAX, 0), |(lo, hi), &i| (lo.min(i as usize), hi.max(i as usize)));
+                (hi + 1 - lo == chars.len()).then_some(SharedCluster { bytes: start..end, shown: lo..hi + 1 })
+            })
+            .collect();
+        Self { advances, shared }
+    }
+
+    /// Tracking for each measured cluster, copied to its characters so they shape in one style.
+    /// The shaper reads tracking from the first typed character and adds it once per cluster.
+    fn tracks(&self, target: &[f64], end: Option<usize>, size: f64) -> Vec<f64> {
+        let mut tracks: Vec<_> = target.iter().zip(&self.advances).map(|(want, has)| want - has).collect();
+        let mut last = end.map(|i| i..i + 1);
+        for cluster in &self.shared {
+            if let Some(moves) = tracks.get_mut(cluster.shown.clone()) {
+                let extra = moves.iter().sum();
+                moves.fill(extra);
+                if end.is_some_and(|i| cluster.shown.contains(&i)) {
+                    last = Some(cluster.shown.clone());
+                }
+            }
+        }
+        for extra in &mut tracks {
+            *extra = tracking(*extra, size);
+        }
+        if let Some(last) = last.and_then(|last| tracks.get_mut(last))
+            && last.first().is_some_and(|t| !TRACKING.contains(t))
         {
-            *last = 0.0;
+            last.fill(0.0);
         }
         tracks
-    };
-    let mut tracks = tracks_over(natural);
+    }
+}
+
+/// Type `t`, the characters `typed` at size `size`, tracked so that the codes they come from move the
+/// point as `moves` says → how far the codes before its first character move it (user space).
+/// A move past [`TRACKING`] after the last cluster is left out of the type because no character
+/// follows it. The paint of the replacement runs is counted ([`Interp::keep`]) in `kept_bytes`.
+fn track(
+    it: &mut Interp<'_>,
+    t: &mut TextObject,
+    typed: &Typed,
+    moves: &[Move],
+    natural: &MeasuredCodes,
+    size: f64,
+    kept_bytes: &mut usize,
+) -> Res<Vec2> {
+    let (lead, target, end) = tracking_targets(typed, moves, &natural.advances);
+    let mut tracks = natural.tracks(&target, end, size);
+    let mut shared = natural.shared.as_slice();
+    let kerned;
     // Letters the file placed as the font kerns them keep the font's kerning, as in PDF import, when
     // that takes less tracking than their plain widths do. `advances` measures them in the installed or
     // fallback font alone, not in one kept from the file.
@@ -3483,16 +3553,18 @@ fn track(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, moves: &[Move],
         it.spend(layout_work(typed.text.len()))?;
         set_kerning(t, None);
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let over = tracks_over(&advances(typed, &layout, None, size));
+        kerned = MeasuredCodes::new(typed, &layout, None, size);
+        let over = kerned.tracks(&target, end, size);
         let fewer = untracked(&over) || (!even(&tracks) && (even(&over) || changes(&over) < changes(&tracks)));
         if fewer && over.iter().all(|t| TRACKING.contains(t)) {
             tracks = over;
+            shared = &kerned.shared;
             t.cached_bounds = Some(layout.bounds);
         } else {
             set_kerning(t, Some(0.0));
         }
     }
-    apply_tracking(it, t, typed, tracks, kept_bytes)?;
+    apply_tracking(it, t, typed, tracks, shared, kept_bytes)?;
     Ok(lead)
 }
 
@@ -3525,27 +3597,42 @@ fn tracking_targets(typed: &Typed, moves: &[Move], natural: &[f64]) -> (Vec2, Ve
 }
 
 /// Apply tracking in typing order and count copied paint.
-fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks: Vec<f64>, kept_bytes: &mut usize) -> Res {
+fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks: Vec<f64>, shared: &[SharedCluster], kept_bytes: &mut usize) -> Res {
     if tracks.iter().any(|t| *t != 0.0) {
         let before = run_paint_bytes(t);
         let mut runs: Vec<vectorcraft_doc::TextRun> = Vec::new();
         let letters = t.runs.iter().flat_map(|run| run.text.chars().map(move |c| (run, c)));
-        for ((run, c), tr) in letters.zip(typed.as_typed(tracks)) {
+        let mut shared = shared.iter().peekable();
+        for (((run, c), tr), (byte, _)) in letters.zip(typed.as_typed(tracks)).zip(typed.text.char_indices()) {
+            while shared.next_if(|cluster| cluster.bytes.end <= byte).is_some() {}
             // The other characters are within reach, but for how the stretch is laid out alone.
             let tr = tr.clamp(*TRACKING.start(), *TRACKING.end());
+            let features = &run.style.features;
+            // Tracking also suppresses standard ligatures. Keep those enabled over a measured
+            // cluster so its measured advance and glyph positions still apply.
+            let keep_liga = shared.peek().is_some_and(|cluster| cluster.bytes.contains(&byte)) && vectorcraft_text::ligatures_suppressed_by(tr) && {
+                let (features, explicit) = vectorcraft_text::OtFeatures::for_style(&run.style, run.style.file_font_id.is_some());
+                features.ligatures && !explicit
+            };
+            let same_features = |previous: &[String]| {
+                if keep_liga {
+                    previous.split_last().is_some_and(|(tag, rest)| tag == "+liga" && rest == features.as_slice())
+                } else {
+                    previous == features.as_slice()
+                }
+            };
             match runs.last_mut() {
-                // The runs of split ligatures differ only in their features.
-                Some(last) if last.style.tracking == tr && last.style.features == run.style.features => last.text.push(c),
+                Some(last) if last.style.tracking == tr && same_features(&last.style.features) => last.text.push(c),
                 _ => {
                     let copied = super::graphics::paint_bytes(&run.style.fill);
                     it.keep(copied)?;
                     it.spend_bytes(copied)?;
                     *kept_bytes += copied;
-                    runs.push(vectorcraft_doc::TextRun {
-                        text: c.to_string(),
-                        style: CharStyle { tracking: tr, ..run.style.clone() },
-                        inline: run.inline.clone(),
-                    });
+                    let mut style = CharStyle { tracking: tr, ..run.style.clone() };
+                    if keep_liga {
+                        style.features.push("+liga".to_string());
+                    }
+                    runs.push(vectorcraft_doc::TextRun { text: c.to_string(), style, inline: run.inline.clone() });
                 }
             }
         }
