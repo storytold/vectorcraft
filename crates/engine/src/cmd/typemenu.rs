@@ -2373,7 +2373,7 @@ fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) 
 
 // ---------- Find and Replace ----------
 
-pub(crate) fn is_word(c: char) -> bool {
+fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

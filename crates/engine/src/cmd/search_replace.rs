@@ -20,7 +20,7 @@ use vectorcraft_color::value::color_is_finite;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
-    ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextKind, TextObject, TextRun, TraceMade, TransformedMasks,
+    Appearance, ColorMode, Document, LockedArtboards, Node, NodeId, NodeKind, Scaling, TextKind, TextObject, TextRun, TraceMade, TransformedMasks,
 };
 use web_time::Instant;
 
@@ -255,7 +255,7 @@ impl PathFilter {
 
 /// Typed path sub-filter payload used when `ConditionField::Type` targets `ObjectKind::Path`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "camelCase")]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
 pub enum PathSubFilter {
     #[default]
     /// Matches paths without checking their properties.
@@ -653,6 +653,7 @@ enum ReplaceActionSerde {
 
 /// A swatch given in place of a color, with a tint from 0 to 100 other than its own.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SwatchValue {
     swatch: String,
     #[serde(default)]
@@ -704,6 +705,7 @@ impl ReplaceAction {
             Self::FontSize(sz) if !sz.is_finite() || !(TYPE_SIZES.0..=TYPE_SIZES.1).contains(sz) => {
                 Err(bad(cmd, format!("font size must be from {} to {}", TYPE_SIZES.0, TYPE_SIZES.1)))
             }
+            Self::Font(family) if family.trim().is_empty() => Err(bad(cmd, "the replacement font must be named")),
             Self::FillColor(Some(c)) | Self::StrokeColor(Some(c)) if !color_is_finite(c) => Err(bad(cmd, "color components must be finite")),
             Self::FillSwatch { swatch, tint } | Self::StrokeSwatch { swatch, tint }
                 if swatch.trim().is_empty() || tint.is_some_and(|t| !t.is_finite() || !(0.0..=100.0).contains(&t)) =>
@@ -793,7 +795,8 @@ fn compile_text_regex(pattern: &str, match_case: bool, whole_word: bool) -> std:
     if hir.properties().minimum_len().unwrap_or(0) == 0 {
         return Err("regex may match an empty string".into());
     }
-    let expr = if whole_word { format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}") } else { pattern.to_string() };
+    // The parsed form has no comments of the `x` flag, which could reach past the pattern.
+    let expr = if whole_word { format!(r"\b{{start-half}}(?:{hir})\b{{end-half}}") } else { pattern.to_string() };
     RegexBuilder::new(&expr).case_insensitive(!match_case).size_limit(REGEX_SIZE).build().map_err(|e| e.to_string())
 }
 
@@ -1592,11 +1595,21 @@ fn replace_paint_on_node(n: &mut Node, paint: Paint, is_fill: bool, run_mask: Op
             if is_fill {
                 n.appearance.set_fill(paint);
             } else {
-                restore_unpainted_stroke(&mut n.appearance, None, &paint);
-                n.appearance.set_stroke(paint);
+                set_object_stroke(&mut n.appearance, paint);
             }
             NodeReplaceOutcome::Updated
         }
+    }
+}
+
+/// Sets the stroke of an object as `paint.setStroke` does: a stroke without paint has no weight, and painting it again
+/// gives it the default one.
+fn set_object_stroke(appearance: &mut Appearance, paint: Paint) {
+    let cleared = paint.is_none();
+    restore_unpainted_stroke(appearance, None, &paint);
+    appearance.set_stroke(paint);
+    if cleared && let Some(stroke) = appearance.stroke_mut() {
+        stroke.width = 0.0;
     }
 }
 
@@ -1687,9 +1700,6 @@ fn apply_replace_to_node(
         }
         ReplaceAction::Font(family) => {
             let family = family.trim();
-            if family.is_empty() {
-                return Ok(NodeReplaceOutcome::Skipped);
-            }
             let NodeKind::Text(t) = &mut n.kind else { return Ok(NodeReplaceOutcome::Skipped) };
             let mut changed = false;
             for (ri, r) in t.runs.iter_mut().enumerate() {
@@ -1984,6 +1994,9 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 }
             }
         }
+        // An Intertwine group does not hold every kind of object.
+        let replaced: Vec<NodeId> = replaced_ancestors.into_iter().collect();
+        super::intertwine::check_placed(d, &replaced, cmd)?;
         Ok(updated)
     })?;
     Ok(SearchReplaceResult { matched, updated, skipped })
@@ -3261,7 +3274,7 @@ mod tests {
 
     #[test]
     fn whole_word_checks_only_characters_outside_a_hit() {
-        for (op, pattern) in [(ConditionOp::Regex, r"C\+\+"), (ConditionOp::Contains, "C++")] {
+        for (op, pattern) in [(ConditionOp::Regex, r"C\+\+"), (ConditionOp::Regex, r"(?x) C \+\+ # comment"), (ConditionOp::Contains, "C++")] {
             let value = ConditionValue::Text { pattern: pattern.into(), match_case: true, whole_word: true };
             let query = joined(vec![SearchCondition { field: ConditionField::Text, op, value }], LogicOp::And);
             let (s, _) = text_of_runs(&[("C++ code C++x xC++ C++\u{301}", RED, 12.0)]);
@@ -3276,9 +3289,10 @@ mod tests {
     #[test]
     fn replacing_an_unpainted_stroke_restores_the_set_stroke_width() {
         let (mut s, target, reference, _, _) = setup_doc();
-        s.execute("paint.setStroke", &json!({"ids": [target.0, reference.0], "none": true})).unwrap();
-
         let query = joined(vec![named("Hero Rect")], LogicOp::And);
+        execute_search_replace(&mut s, &query, &ReplaceAction::StrokeColor(None)).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [reference.0], "none": true})).unwrap();
+
         let result = s.execute("edit.findReplace", &json!({"query": query, "replace": {"kind": "strokeColor", "value": RED}})).unwrap();
         assert_eq!(result, json!({"matched": 1, "updated": 1, "skipped": 0}));
         s.execute("paint.setStroke", &json!({"ids": [reference.0], "color": RED})).unwrap();
@@ -3322,6 +3336,24 @@ mod tests {
                 assert!(evaluate_query(&s, &query).is_err(), "{query:?}");
             }
         }
+    }
+
+    /// A misspelled bound would leave the range open and change more paths than the query asks for.
+    #[test]
+    fn a_misspelled_key_and_an_empty_font_change_nothing() {
+        let (mut s, target, _, _, _) = setup_doc();
+        let before = s.doc().unwrap().doc.node(target).unwrap().clone();
+        let length = json!({"field": "type", "op": "is", "value": {"kind": "path", "value": {"mode": "length", "minn": 50}}});
+        let name = json!({"field": "name", "op": "equals", "value": {"kind": "name", "value": "Hero Rect"}});
+        for (condition, replace) in [
+            (length, json!({"kind": "opacity", "value": 50})),
+            (name.clone(), json!({"kind": "fillColor", "value": {"swatch": "Black", "tnt": 50}})),
+            (name, json!({"kind": "font", "value": " "})),
+        ] {
+            let params = json!({"query": {"conditions": [condition]}, "replace": replace});
+            assert!(s.execute("edit.findReplace", &params).is_err(), "{params}");
+        }
+        assert_eq!(*s.doc().unwrap().doc.node(target).unwrap(), before);
     }
 
     #[test]

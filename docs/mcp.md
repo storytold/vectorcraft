@@ -29001,8 +29001,9 @@ recorded for undo.
   as it is. The legacy `edit.findNext`, `edit.replaceMatch` and `{find, ...}` form of `edit.findReplace` each search
   within individual style runs, so none can replace a match spanning runs. The structured search can match text across
   runs. In a group of conditions joined with `and`, the style conditions (fill, stroke, stroke weight, font and font
-  size) must all hold on one run, and a text match counts only when every run it touches meets them. Conditions on
-  different sides of an `or` match on their own.
+  size) must all hold on one run, and a text match counts only when every run it touches meets them. In a group without
+  a text condition, `isNot` and `ne` must hold on every run of the text. Conditions on different sides of an `or` match
+  on their own.
 
 `edit.replaceMatch {find, replace?, matchCase?, wholeWord?, id, start, end}` replaces that one match with `replace`
 as one undo step and returns `{id, start, end, replaced}`, with `start` and `end` the replacement's bytes. Bytes that
@@ -29046,7 +29047,8 @@ a compound path are skipped when the template is not a plain path. A request who
 objects is rejected before editing. Copies retain internal connector, clipping, mask, trace and fitted-type references.
 An empty regular expression matches nothing. A nonempty regex that can match an empty string or compiles to more than
 2 MiB is rejected, and a search whose regexes run for more than 2 seconds ends with an error. Empty numeric condition
-and replacement fields are errors. The panel shows the error and disables Replace All until a number is entered.
+and replacement fields are errors, and so is an empty replacement font. The panel shows the error and disables
+Replace All until a value is entered.
 
 ```json
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true}}}

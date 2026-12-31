@@ -555,6 +555,7 @@ impl Default for SearchReplaceUi {
 }
 
 impl SearchReplaceUi {
+    /// Whether the panel has fewer than [`MAX_CONDITIONS`] conditions.
     pub fn can_add_condition(&self) -> bool {
         self.conditions.len() < MAX_CONDITIONS
     }
@@ -761,6 +762,7 @@ impl SearchReplaceUi {
                 ReplaceAction::StrokeWeight(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?)
             }
             ReplaceField::Opacity => ReplaceAction::Opacity(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?),
+            ReplaceField::Font if self.replace_font.trim().is_empty() => return Err(tl!("Select a replacement font").to_string()),
             ReplaceField::Font => ReplaceAction::Font(self.replace_font.clone()),
             ReplaceField::FontSize => ReplaceAction::FontSize(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?),
             ReplaceField::Name => ReplaceAction::Name(self.replace_name.clone()),
@@ -2361,6 +2363,10 @@ mod tests {
         assert!(panel.build_replace().unwrap_err().contains("number"));
         panel.replace_field = ReplaceField::FontSize;
         assert!(panel.build_replace().unwrap_err().contains("number"));
+        panel.replace_field = ReplaceField::Font;
+        assert!(panel.build_replace().unwrap_err().contains("font"));
+        panel.replace_font = "Inter".into();
+        assert_eq!(panel.build_replace(), Ok(ReplaceAction::Font("Inter".into())));
     }
 
     #[test]
