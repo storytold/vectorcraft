@@ -33683,7 +33683,8 @@ Tools:
   one beside it) where it touches them, with `path.insertAnchor` at that point, so the segments are split without
   changing their shape; the anchors and the circle are one `command.batch` undo step, and one Undo removes all of them.
   When a touched path was not selected, a `select.set` step puts the selection back before the circle is drawn, so
-  Draw Behind places the circle behind the objects that were selected.
+  Draw Behind places the circle behind the objects that were selected; the current layer, which takes the circle, stays
+  as it is.
   A touch within 0.05 screen pixels of an existing anchor adds no anchor there; when neither touch adds one, only the
   circle is drawn. Alt (Option on macOS) held at the release turns `addPoints` the other way for that circle, and a
   dot right of and below the pointer shows while it is in effect, following Alt as it is pressed and let go.
@@ -33705,7 +33706,10 @@ Tools:
   cannot take (locked or hidden) shows why and leaves OK off; a radius outside 0.01 to
   1000000 pt, typed or set, shows the range of each field and leaves OK off, except the radius the dialog opened with.
   `ui.dialog.set` gives an error for a diameter or radius that is not a number. OK draws the circle in one undo
-  step with `shape.circleThroughPoints` and adds no anchor points, even with Add Points to Existing Paths on.
+  step with `shape.circleThroughPoints`. When `addPoints` was in effect at the click's release (Alt turns it the other
+  way there too), OK also adds the anchor points where the circle it draws touches the segments, in one `command.batch`
+  as described above; the preview shows only the circle, and a path that would get an anchor point but is locked, hidden
+  or outside the isolated object by then shows why and leaves OK off.
   With `autoUpdateDefault` on, OK also sets `radius` to the given radius if it is in that range.
   Cancel draws nothing, leaves no undo step and keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,

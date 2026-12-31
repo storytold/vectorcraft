@@ -1827,6 +1827,37 @@ fn the_tangent_circle_tool_adding_points_draws_behind_the_selection() {
     assert!(p == q && c + 1 == o, "the circle is right behind the selected line: {c} and {o}");
 }
 
+/// The Tangent Circle tool draws on the current layer, also when Add Points to Existing Paths puts
+/// back a selection on another layer, and shows the warning of an anchor point that expands Live
+/// Corners.
+#[test]
+fn the_tangent_circle_tool_adding_points_keeps_the_layer_and_shows_the_warning() {
+    let mut s = session();
+    let selected = line(&mut s, &[(100.0, 280.0), (300.0, 280.0)], false);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    s.execute("object.setLiveShape", &json!({"radius": 40})).unwrap();
+    line(&mut s, &[(250.0, 20.0), (250.0, 200.0)], false);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let top = s.doc().unwrap().doc.layers[1].id;
+    select(&mut s, &[selected]);
+    s.execute("layer.setCurrent", &json!({"id": top.0})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    // The middle of the top right corner's curve, 40 pt from (160, 140), and the line beside it.
+    let reach = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = (160.0 + reach, 140.0 - reach);
+    let mut shown = vec![];
+    for (kind, x, y) in [(PointerKind::Down, x, y), (PointerKind::Up, x, y), (PointerKind::Down, 250.0, 86.0), (PointerKind::Up, 250.0, 86.0)] {
+        shown = s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    let st = s.doc().unwrap();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert_eq!((st.doc.layer_containing(circle), st.current_layer()), (Some(top), Some(top)));
+    assert_eq!(st.highlighted_rows(), [top]);
+    assert!(shown.iter().any(|r| matches!(r, crate::UiRequest::Status(w) if w.contains("Live Corners"))), "{shown:?}");
+}
+
 #[test]
 fn divide_into_dashes_cuts_a_path_into_open_pieces_keeping_its_look() {
     let mut s = session();

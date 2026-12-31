@@ -1112,6 +1112,31 @@ fn drawings_are_recorded_selecting_their_art() {
     }
 }
 
+/// A selection restored before drawing stays for Draw Behind, and a restoration after drawing goes.
+#[test]
+fn recorded_drawings_keep_the_selection_restored_before_drawing() {
+    let anchor = json!({ "command": "path.insertAnchor", "params": { "id": 3, "segment": 0, "t": 0.5 } });
+    let before = json!({ "command": "select.set", "params": { "ids": [7] }, "restoredSelection": true });
+    let after = json!({ "command": "select.set", "params": { "ids": [8] }, "restoredSelection": true });
+    let points = [[0, 0], [20, 0], [10, 10]];
+    let circle = json!({ "command": "shape.circleThroughPoints", "params": { "points": points, "select": false } });
+    let drawn = json!({ "command": "shape.circleThroughPoints", "params": { "points": points } });
+    let stroke = json!({ "command": "path.blob", "params": { "points": [[0, 0], [20, 0]] } });
+    let batch = |commands: Vec<Value>| json!({ "commands": commands });
+    let record = |steps| crate::cmd::actionstudio::selecting_new_art("command.batch", batch(steps));
+    for (draw, recorded) in [
+        (circle.clone(), drawn.clone()),
+        (json!({ "command": "perspective.draw", "params": circle }), json!({ "command": "perspective.draw", "params": drawn })),
+        (stroke.clone(), stroke),
+    ] {
+        assert_eq!(
+            record(vec![anchor.clone(), before.clone(), draw, after.clone()]),
+            ("command.batch", batch(vec![anchor.clone(), before.clone(), recorded]))
+        );
+    }
+    assert_eq!(record(vec![anchor.clone(), before, after]), ("command.batch", batch(vec![anchor])));
+}
+
 /// A drawing command run directly keeps its `select: false` and `keepSelected: false`, with Select
 /// Newly Drawn Objects on or off.
 #[test]
