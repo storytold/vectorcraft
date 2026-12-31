@@ -1,5 +1,5 @@
-/// The window's dialogs with Repeater Style open over a Repeater of two sources, named First and Second.
-fn dialog() -> Panel {
+/// The panel over a Repeater of two sources, named First and Second.
+fn sources_panel() -> Panel {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
@@ -14,17 +14,7 @@ fn dialog() -> Panel {
     }
     app.run("select.all", json!({})).unwrap();
     app.run("object.repeater.make", json!({})).unwrap();
-    let mut panel = Panel::new(app, |app, ui| {
-        *app.ui_ctx_mut() = Some(ui.ctx().clone());
-        if let Some(dialogs) = app.dialogs() {
-            dialogs.with(|host| host.run(ui));
-        }
-        crate::dialogs::host::pump(app, ui.ctx());
-    });
-    {
-        let app: &mut VectorcraftApp = &mut panel.app();
-        open(app).unwrap();
-    }
+    let mut panel = Panel::new(app, show);
     panel.frame();
     panel.frame();
     panel

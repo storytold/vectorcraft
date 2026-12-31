@@ -22,7 +22,7 @@ use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, L
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
 /// (hatch boundaries, R12 polylines).
-const FLATNESS: f64 = 0.05;
+pub(crate) const FLATNESS: f64 = 0.05;
 /// Longest text value older DXF versions read.
 const MAX_TEXT: usize = 250;
 /// The lineweights DXF knows (hundredths of a millimetre).

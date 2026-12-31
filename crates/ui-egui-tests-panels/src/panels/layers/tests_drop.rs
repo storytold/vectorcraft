@@ -100,6 +100,12 @@ impl Rig {
     }
 }
 
+/// The row `name` of the layer "One" while the rig is made.
+fn object_in_one(app: &VectorcraftApp, name: &str) -> NodeId {
+    let one = &app.session.active().unwrap().doc.layers[1];
+    one.children().unwrap().iter().find(|n| n.name.as_deref() == Some(name)).unwrap().id
+}
+
 /// Whether `mark` is the box on the row that holds `at`.
 fn boxes(mark: Option<DropMark>, at: Pos2) -> bool {
     matches!(mark, Some(DropMark::Into(row)) if row.contains(at))
@@ -295,26 +301,95 @@ fn an_object_row_dropped_under_a_populated_bottom_layer_goes_below_its_last_chil
     assert_eq!(rig.inside(rig.base), [rig.lower, rig.upper]);
 }
 
-/// Bring to Front on a focused object row takes the object into the top layer, and Send Backward on the last row of a
-/// layer takes it into the layer under it. A locked layer there refuses it.
+/// The stacking keys move a focused object row within its own layer. At the edge of the layer they do nothing and add no
+/// undo step.
 #[test]
-fn stacking_keys_on_an_object_row_take_it_into_the_layer_at_that_place() {
-    let keys =
-        [("Upper", Key::CloseBracket, Modifiers::COMMAND | Modifiers::SHIFT, "Three"), ("Lower", Key::OpenBracket, Modifiers::COMMAND, "Base")];
-    for (row, key, mods, layer) in keys {
-        for locked in [false, true] {
-            let mut rig = Rig::with(|app, three| {
-                let target = if layer == "Three" { three } else { app.session.active().unwrap().doc.layers[0].id };
-                run(app, "layer.setProps", json!({"ids": [target.0], "locked": locked}));
-            });
-            let at = rig.at(row, 0.5);
-            rig.panel.click_at(at);
-            let before = rig.steps();
-            rig.panel.key(key, mods);
-            let (art, target) = if row == "Upper" { (rig.upper, rig.three) } else { (rig.lower, rig.base) };
-            assert_eq!(rig.parent(art), Some(if locked { rig.one } else { target }), "{row} to {layer}, locked: {locked}");
-            assert_eq!(rig.steps(), before + usize::from(!locked));
-        }
+fn stacking_keys_on_an_object_row_keep_it_in_its_layer() {
+    type Order = fn(&Rig) -> [NodeId; 3];
+    let start: Order = |rig| [rig.sub, rig.upper, rig.lower];
+    let keys: [(&str, Key, Modifiers, Order, usize); _] = [
+        ("Upper", Key::OpenBracket, Modifiers::COMMAND, |rig| [rig.sub, rig.lower, rig.upper], 1),
+        ("Lower", Key::CloseBracket, ALL_THE_WAY, |rig| [rig.lower, rig.sub, rig.upper], 1),
+        ("Lower", Key::OpenBracket, Modifiers::COMMAND, start, 0),
+        ("Lower", Key::OpenBracket, ALL_THE_WAY, start, 0),
+    ];
+    for (row, key, mods, order, steps) in keys {
+        let mut rig = Rig::new();
+        let at = rig.at(row, 0.5);
+        rig.panel.click_at(at);
+        let before = rig.steps();
+        rig.panel.key(key, mods);
+        assert_eq!(rig.inside(rig.one), order(&rig), "{row} with {key:?} and {mods:?}");
+        assert_eq!(rig.steps(), before + steps, "{row} with {key:?} and {mods:?}");
+    }
+}
+
+/// The keys that Bring to Front and Send to Back have beside the bracket.
+const ALL_THE_WAY: Modifiers = Modifiers { alt: false, ctrl: false, shift: true, mac_cmd: false, command: true };
+
+/// In a group the stacking keys move an object row among the group's own rows only.
+#[test]
+fn stacking_keys_on_a_row_in_a_group_keep_it_in_the_group() {
+    for (row, steps) in [("Lower", 1), ("Upper", 0)] {
+        let mut rig = Rig::with(|app, _| {
+            let rows = ["Upper", "Lower"].map(|name| object_in_one(app, name).0);
+            run(app, "select.set", json!({"ids": rows}));
+            run(app, "object.group", json!({}));
+            expand(app, &json!({})).unwrap();
+        });
+        let group = rig.parent(rig.upper).unwrap();
+        assert_eq!(rig.parent(group), Some(rig.one));
+        let at = rig.at(row, 0.5);
+        rig.panel.click_at(at);
+        let before = rig.steps();
+        rig.panel.key(Key::CloseBracket, ALL_THE_WAY);
+        let order = if steps == 1 { [rig.lower, rig.upper] } else { [rig.upper, rig.lower] };
+        assert_eq!(rig.inside(group), order, "{row}");
+        assert_eq!(rig.steps(), before + steps, "{row}");
+    }
+}
+
+/// Rows that are selected in two layers do not move with the stacking keys.
+#[test]
+fn stacking_keys_leave_rows_of_two_layers_where_they_are() {
+    let mut rig = Rig::with(|app, _| {
+        let (lower, sub) = (object_in_one(app, "Lower"), object_in_one(app, "Sub"));
+        let over = made(&run(app, "shape.rectangle", json!({"x": 110, "y": 20, "width": 30, "height": 30})));
+        run(app, "layer.move", json!({"ids": [lower.0, over.0], "target": sub.0, "place": "inside"}));
+        expand(app, &json!({})).unwrap();
+    });
+    let inside = rig.inside(rig.sub);
+    assert_eq!(inside[1..], [rig.lower], "under the other rectangle");
+    let (upper, lower) = (rig.at("Upper", 0.5), rig.at("Lower", 0.5));
+    rig.panel.click_at(upper);
+    rig.panel.click_at_with(lower, Modifiers::COMMAND);
+    assert_eq!(rig.panel.app().session.active().unwrap().layer_rows.len(), 2);
+    let before = rig.steps();
+    rig.panel.key(Key::CloseBracket, ALL_THE_WAY);
+    assert_eq!(rig.inside(rig.one), [rig.sub, rig.upper]);
+    assert_eq!(rig.inside(rig.sub), inside);
+    assert_eq!(rig.steps(), before);
+}
+
+/// The top object under a layer's ruler guides is at the front already: Bring to Front makes no undo step.
+#[test]
+fn stacking_keys_on_the_top_object_under_a_ruler_guide_do_nothing() {
+    let mut rig = Rig::with(|app, _| {
+        let (lower, sub) = (object_in_one(app, "Lower"), object_in_one(app, "Sub"));
+        run(app, "layer.move", json!({"ids": [lower.0], "target": sub.0, "place": "above"}));
+        let one = app.session.active().unwrap().doc.layers[1].id;
+        run(app, "guide.add", json!({"layer": one.0, "vertical": true, "pos": 120}));
+        expand(app, &json!({})).unwrap();
+    });
+    let order = rig.inside(rig.one);
+    assert_eq!(order[1..], [rig.lower, rig.sub, rig.upper], "the guide is over the art");
+    let at = rig.at("Lower", 0.5);
+    rig.panel.click_at(at);
+    let before = rig.steps();
+    for mods in [Modifiers::COMMAND, ALL_THE_WAY] {
+        rig.panel.key(Key::CloseBracket, mods);
+        assert_eq!(rig.inside(rig.one), order, "{mods:?}");
+        assert_eq!(rig.steps(), before, "{mods:?}");
     }
 }
 

@@ -91,6 +91,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
+        "list_documents" => j(exec(b, "document.list", json!({}))?),
         "doc_inspect" | "inspect_document" => {
             // Only the slicing and scope options reach the command, which validates them.
             let slice: Map<String, Value> =

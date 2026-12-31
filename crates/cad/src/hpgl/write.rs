@@ -298,11 +298,15 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         d
     });
     let doc = outlined.as_ref().unwrap_or(doc);
+    let unmasked = left_out::document_without_made_masks(doc);
+    let doc = unmasked.as_ref().unwrap_or(doc);
     let effects_kept = vectorcraft_effects::group_effects_kept();
     let baked = vectorcraft_effects::bake_document_without_masks(doc);
-    // A plot draws the objects that keep their effects without them.
+    // A plot draws the objects that keep their effects without them, with a warning ([`keeps_effects`]).
     let effects_kept = vectorcraft_effects::group_effects_kept() != effects_kept;
     let doc = baked.as_ref().unwrap_or(doc);
+    // An effect that moves art could have put it in a region that shows none of the object without it.
+    let moved = effects_kept && holds_moving_effect(&doc.layers, false);
     // Baking adds the symbols of placed files.
     let along_lines = left_out::document_with_center_lines(doc);
     let doc = along_lines.as_ref().unwrap_or(doc);
@@ -323,6 +327,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         walk.points = points;
         walk.origin = Some(o);
         walk.page = r;
+        walk.effects_kept = effects_kept;
         // One walk passes all art off its page, so the first looks for the art off every artboard.
         walk.boards = std::mem::take(&mut boards);
         // Only a region past the range can have art the range cuts off.
@@ -364,10 +369,10 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
     let mut of_line = of_line.into_iter();
     let mut out = Vec::with_capacity(plots.len());
     for (lines, mut warnings, off_page) in plots {
-        if effects_kept && !lines.is_empty() {
+        let empty = lines.is_empty();
+        if moved && !empty {
             warn(&mut warnings, vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
         }
-        let empty = lines.is_empty();
         let left_out = LeftOut { off: if empty { off_page } else { left_out.off }, ..left_out };
         let mut by_pen: Vec<Vec<Vec<(i64, i64)>>> = vec![vec![]; pens.len()];
         for ((_, pts), pen) in lines.into_iter().zip(of_line.by_ref()) {
@@ -640,6 +645,9 @@ struct Walk<'a> {
     asked: Option<Region>,
     /// The region asked for, also past the plotter's range.
     page: Rect,
+    /// Baking left objects with effects that the plot draws them without
+    /// ([`vectorcraft_effects::group_effects_kept`]). Those with lines in the plot give a warning.
+    effects_kept: bool,
     /// The document's artboards and the regions of all plots of the export, in the walk that looks for
     /// art off all of them. Empty in the others.
     boards: Vec<Rect>,
@@ -754,6 +762,7 @@ impl<'a> Walk<'a> {
             range: None,
             asked: None,
             page: region,
+            effects_kept: false,
             boards: vec![],
             off_page: false,
             off_boards: false,
@@ -915,6 +924,10 @@ impl<'a> Walk<'a> {
         }
         if unsure && plotted {
             self.note_raster_effects(n, true);
+        }
+        // Symbol art and live objects are looked at whole, by the object of the document that shows them.
+        if self.effects_kept && plotted && self.nest == 0 && keeps_effects(n) {
+            self.warn(vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT);
         }
     }
 
@@ -1951,6 +1964,40 @@ fn common(a: Rect, b: Rect) -> Option<Rect> {
 /// Is `n` left out of a plot with all that is in it: hidden, unless `force`, or at no opacity?
 fn skips_plot_paint(n: &Node, force: bool) -> bool {
     (!force && !n.visible) || n.opacity <= 0.0
+}
+
+/// Does `n`, an object of a baked document, still have geometry or Pathfinder effects of its own, which a
+/// plot draws it without? Those of the members of a live object and of a clipping path count too, as the
+/// walk does not draw these as objects of their own. The members of other groups and layers do not count.
+/// The art of a symbol is baked when it is placed ([`Walk::baked`]).
+fn keeps_effects(n: &Node) -> bool {
+    fn own(n: &Node) -> bool {
+        keeps_moving_effect(n) || vectorcraft_effects::has_pathfinder(n)
+    }
+    fn within(n: &Node) -> bool {
+        own(n) || n.children().into_iter().flatten().any(|c| within(c))
+    }
+    match n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => within(n),
+        _ => own(n) || n.clipping_path().is_some_and(|clip| within(clip)),
+    }
+}
+
+/// Does `n`, an object of a baked document, still have a geometry effect or a perspective, which can put its
+/// art where a plot does not draw it? An object that never holds others is left out: only the ones around a
+/// Repeater keep effects because of it.
+fn keeps_moving_effect(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) | NodeKind::SymbolInstance { .. })
+        && (vectorcraft_effects::has_geometry(&n.appearance.effects) || n.projection().is_some())
+}
+
+/// Is there a [`keeps_moving_effect`] object that shows among `nodes` and what is in them? Hidden ones show
+/// in the steps of a blend, which `in_blend` tells of `nodes`.
+fn holds_moving_effect(nodes: &[Arc<Node>], in_blend: bool) -> bool {
+    nodes.iter().filter(|n| in_blend || !skips_plot_paint(n, false)).any(|n| {
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        keeps_moving_effect(n) || n.children().is_some_and(|members| holds_moving_effect(members, in_blend))
+    })
 }
 
 /// Has `n` an opacity mask that applies?

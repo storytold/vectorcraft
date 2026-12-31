@@ -182,6 +182,7 @@ impl VectorcraftApp {
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,
                 selection_marks: None,
+                object_centers: None,
                 pane_memos: Default::default(),
                 window_memos: Default::default(),
                 content_bounds: Vec::new(),
@@ -253,6 +254,7 @@ impl VectorcraftApp {
                 attributes_info: None,
                 repeater_info: None,
                 repeater_make: None,
+                repeater_sources: Default::default(),
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -271,6 +273,7 @@ impl VectorcraftApp {
                 map_surfaces: None,
                 palette: None,
                 palette_options: None,
+                palette_prefs: None,
             }),
             display_profile: Default::default(),
             perf: Perf::default(),
@@ -423,10 +426,22 @@ impl VectorcraftApp {
         }
     }
 
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
+    /// own stack frame. Constructing the app still uses about 100 KB of stack.
+    #[inline(never)]
+    pub fn boxed(session: Session, services: Services) -> Box<Self> {
+        Box::new(Self::new(session, services))
+    }
+
     /// Answers the control channel whose requests arrive on `rx`.
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
-        self.channel = Some(ControlChannel::new(rx));
+        self.set_control(rx);
         self
+    }
+
+    /// [`Self::with_control`] for an app that stays where it is: the app is too large to pass by value on a small stack.
+    pub fn set_control(&mut self, rx: Receiver<ControlRequest>) {
+        self.channel = Some(ControlChannel::new(rx));
     }
 
     /// Confine what the control channel does to `roots` (#832): its requests, the input it
@@ -435,10 +450,16 @@ impl VectorcraftApp {
     /// against the roots in force, and so does the engine; outside those scopes the person at the
     /// keyboard works as usual.
     pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
-        let Some(roots) = roots else { return self };
+        self.set_automation_roots(roots);
+        self
+    }
+
+    /// [`Self::with_automation_roots`] for an app that stays where it is.
+    /// `None` leaves the roots that are in force.
+    pub fn set_automation_roots(&mut self, roots: Option<Arc<AutomationRoots>>) {
+        let Some(roots) = roots else { return };
         self.automation_roots = Some(roots);
         self.check_file_services();
-        self
     }
 
     /// Lets agents into this window while the person lets them use it (“Let AI agents use this
@@ -446,9 +467,15 @@ impl VectorcraftApp {
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.set_agents(agents);
+        self
+    }
+
+    /// [`Self::with_agents`] for an app that stays where it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_agents(&mut self, agents: crate::agents::Agents) {
         self.agents = Some(Box::new(agents));
         self.check_file_services();
-        self
     }
 
     /// Has the host's file services check every path against the roots in force ([`file_access`]), and
@@ -970,6 +997,7 @@ impl VectorcraftApp {
         panels::asset_export::drop_deleted_presets(self);
         // Interface state loaded or merged from another window this frame brings its workspace's units.
         crate::workspaces::sync_units(self);
+        panels::transform::sync_size_units(self);
         // Last, so the messages of this frame count as the start's while its work goes on.
         crate::start_notices::poll(self);
     }

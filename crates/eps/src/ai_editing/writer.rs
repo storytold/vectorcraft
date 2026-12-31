@@ -730,14 +730,20 @@ pub(super) struct Writer<'a> {
     /// each with the id the group took from it ([`variables::marked_objects`]).
     pub(super) marked: HashMap<NodeId, NodeId>,
     /// The changed copies of the widened pieces being written ([`Self::warp_pieces`]: each piece and
-    /// its clipping path), each with the object it is written in place of.
+    /// its clipping path), and the objects of an envelope's contents whose type is written with its
+    /// characters' stroke as the object's, each with the object it is written in place of.
     widened: HashMap<*const Node, *const Node>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
     pub(super) wraps_held: HashSet<NodeId>,
-    /// The type whose characters' stroke is a stroke of its own here ([`texts::with_own_strokes`]).
+    /// The type whose characters' stroke is a stroke of its own here: on the layers
+    /// ([`texts::with_own_strokes`]), and while they are written in the art of the symbol being defined
+    /// ([`Self::own_symbol_strokes`]) or in an envelope's contents ([`texts::own_contents_strokes`]).
     pub(super) own_strokes: HashSet<NodeId>,
+    /// Such type in the instances written as their symbols' art ([`Self::placed_type`]), by ids that no
+    /// other object has.
+    pub(super) placed_strokes: HashSet<NodeId>,
     /// The containers whose hidden members are kept without the geometry effects of the others, or
     /// left out of a definition ([`super::moved_from_hidden`]).
     pub(super) hidden_moved: HashSet<NodeId>,
@@ -1149,6 +1155,7 @@ impl<'a> Writer<'a> {
             texts: texts::TextDoc::for_document(doc),
             wraps_held: HashSet::new(),
             own_strokes: HashSet::new(),
+            placed_strokes: HashSet::new(),
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
@@ -3910,14 +3917,14 @@ impl<'a> Writer<'a> {
     /// threaded area type names the story of its thread, which its first frame holds
     /// ([`Self::placed_in_thread`]); one with an art style is written by [`Self::with_style`]. In a
     /// drawn look, type is its outlines: the type itself follows the look ([`Self::styled_object`]).
-    /// Type of [`Self::own_strokes`] without an art style is written with that stroke on its characters.
+    /// Type whose characters' stroke is a stroke of the object's own ([`Self::has_own_stroke`]) is written
+    /// with that stroke on its characters when it has no art style.
     fn text(&mut self, n: &Node, xy: Xy) {
         if self.in_look {
             return self.outlined_text(n, xy);
         }
         // Without an art style for the stroke of its characters, the type keeps it on them.
-        let own = self.drawn == 0 && !self.in_symbol && self.defining.is_empty() && self.own_strokes.contains(&n.id);
-        let on_characters = if own { texts::with_character_stroke(n) } else { None };
+        let on_characters = self.on_characters(n);
         let n = on_characters.as_ref().unwrap_or(n);
         let NodeKind::Text(t) = &n.kind else { return };
         // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its

@@ -322,6 +322,15 @@ fn id_counts(art: &Node) -> HashMap<NodeId, usize> {
     times
 }
 
+/// How many objects of `nodes` have each id, those of opacity masks' art included.
+pub(super) fn id_counts_with_masks(nodes: &[Arc<Node>]) -> HashMap<NodeId, usize> {
+    let mut times: HashMap<NodeId, usize> = HashMap::new();
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| *times.entry(n.id).or_default() += 1);
+    }
+    times
+}
+
 /// `n` with what `new` gives for it, or else for the objects in its layers and groups, in their place;
 /// `None` when nothing changes.
 pub(super) fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
@@ -883,8 +892,9 @@ fn holds(n: &Node, is: fn(&Node) -> bool) -> bool {
     }
 }
 
-/// Is `n` type, or a group holding any?
-fn holds_type(n: &Node) -> bool {
+/// Is `n` type, or does any object in it ([`Node::children`], at any depth) hold some? Opacity masks aren't
+/// looked at.
+pub(super) fn holds_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|c| holds_type(c)))
 }
 
@@ -1190,7 +1200,7 @@ fn draws_as_look(
 ) -> ImageLook {
     let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false, None));
-    let Some(read) = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance)) else { return ImageLook::NotCompared };
+    let Some(read) = read.filter(|read| crate::import::blurs_follow(&read.appearance)) else { return ImageLook::NotCompared };
     let before = *work;
     let look = crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi, (&mut *work, more));
     if look == ImageLook::NoWork {
@@ -4155,7 +4165,7 @@ impl Writer<'_> {
             // Type that baking leaves with an appearance of its own takes two objects at least, as type
             // with a style and as outlines: without room for them it is left out before it is laid out.
             // A copy of art that holds it keeps what fits, as it does when outlines have no room.
-            if lent && !self.has_room(2) && !texts::plain(n) {
+            if lent && !self.has_room(2) && !self.plain_type(n) {
                 return !self.take_objects(2);
             }
             #[cfg(test)]
@@ -4190,7 +4200,13 @@ impl Writer<'_> {
                 (Some(name), Some(typed)) if !aligned || self.dashes_read(n, orig, &typed.text) => {
                     // Taken first: the type's opacity mask, written with it, may hold paths that take more.
                     self.dash_checks_left -= usize::from(aligned);
+                    let charges = self.charges();
                     let styling = self.styled_object(n, orig, name, Some(typed), self.copies_left, None);
+                    if styling == Styling::Cut && self.has_own_stroke(orig.id) {
+                        // [`Self::text`] writes the stroke on the characters, which may fit: the definition or
+                        // envelope that holds the type isn't short of art.
+                        self.forget_left_out(charges);
+                    }
                     self.dash_checks_left += usize::from(aligned && styling != Styling::Written);
                     Some(styling)
                 }
@@ -4700,7 +4716,8 @@ impl Writer<'_> {
     /// instance is `on_layers` ([`Self::on_live_layers`]), its type is as baking leaves it there, and the
     /// type that may be written with an art style ([`styled_objects`]) comes with it, by id, as it is
     /// before baking. Type whose id other objects of the art have, as the pieces that 9-slice guides cut
-    /// it into do, gets an id of its own, but for the frames of a thread, which have no style here.
+    /// it into do, gets an id of its own, but for the frames of a thread, which have no style here. So does
+    /// type whose characters have a stroke beside their outlines ([`Self::own_placed_strokes`]).
     pub(super) fn placed_type(&mut self, art: Node, on_layers: bool) -> (Arc<Node>, StyledMap) {
         let art = Arc::new(art);
         if !on_layers || !holds_type(&art) {
@@ -4720,6 +4737,7 @@ impl Writer<'_> {
             Some(Arc::new(own))
         })
         .unwrap_or(art);
+        let art = self.own_placed_strokes(&art, &mut from).unwrap_or(art);
         let mut lent = styled_in(std::slice::from_ref(&art), is_type, false);
         lent.retain(|id, _| !shared(*id));
         let baked = with_objects(&art, &mut |n| {
@@ -4743,6 +4761,83 @@ impl Writer<'_> {
             Some(baked)
         });
         (baked.unwrap_or(art), lent)
+    }
+
+    /// `art`, a symbol's art that [`Self::placed_type`] makes ready, with the stroke that the characters of
+    /// type have beside their outlines as a stroke of the object's own ([`texts::with_own_stroke`]), at the
+    /// weight that the instance draws it. Such type gets an id of its own, noted in
+    /// [`Self::placed_strokes`] and in `from` with the id it had in the symbol. `None` when there is none.
+    fn own_placed_strokes(&mut self, art: &Arc<Node>, from: &mut HashMap<NodeId, NodeId>) -> Option<Arc<Node>> {
+        let (art, ids) = texts::own_strokes_in(std::slice::from_ref(art), &mut |n| {
+            if self.thread_of(n.id).is_some() {
+                return None;
+            }
+            let mut own = texts::with_own_stroke(n)?;
+            own.id = self.scratch_doc().alloc_id();
+            let before = from.get(&n.id).copied().unwrap_or(n.id);
+            from.insert(own.id, before);
+            Some(own)
+        })?;
+        self.placed_strokes.extend(ids);
+        art.into_iter().next()
+    }
+
+    /// `root`, the art of the symbol being defined, with the stroke that the characters of type have beside
+    /// their outlines as a stroke of the object's own ([`texts::with_own_stroke`]), which that type's art
+    /// style holds: it is among [`Self::styled`] and [`Self::own_strokes`] then. Type that baking changes
+    /// and type whose id another object of the art has are left as they are, and so is all of it in a symbol
+    /// with 9-slice guides (`sliced`) when the art would have another box with its strokes, which the file
+    /// measures the guides from. `None` when there is none.
+    pub(super) fn own_symbol_strokes(&mut self, root: &Node, sliced: bool) -> Option<Arc<Node>> {
+        if !holds_type(root) {
+            return None;
+        }
+        let root = [Arc::new(root.clone())];
+        let times = id_counts_with_masks(&root);
+        let mut styled = vec![];
+        let (art, ids) = texts::own_strokes_in(&root, &mut |n| {
+            // The type before baking, whose opacity mask is baked for its style.
+            let orig = self.styled.get(&n.id).map_or(n, Arc::as_ref);
+            if times.get(&n.id) != Some(&1) || !is_type(orig) || vectorcraft_effects::needs_bake(orig) {
+                return None;
+            }
+            let own = texts::with_own_stroke(n)?;
+            styled.push((n.id, Arc::new(texts::with_own_stroke(orig)?)));
+            Some(own)
+        })?;
+        if sliced {
+            let boxes = self.doc.symbol_boxes();
+            let drawn = |art: &[Arc<Node>]| art.first().and_then(|n| n.visual_bounds_with(&boxes));
+            if drawn(&root) != drawn(&art) {
+                return None;
+            }
+        }
+        self.styled.extend(styled.into_iter().filter(|(id, _)| ids.contains(id)));
+        self.own_strokes = ids;
+        art.into_iter().next()
+    }
+
+    /// Is `id` that of type whose characters' stroke is a stroke of the object's own where the art is being
+    /// written: on the layers, in the art of the symbol being defined, in an envelope's contents
+    /// ([`Self::own_strokes`]) or in an instance written as its art ([`Self::placed_strokes`])? Other art
+    /// can have objects with the ids of the first three.
+    pub(super) fn has_own_stroke(&self, id: NodeId) -> bool {
+        let on_layers = self.drawn == 0 && !self.in_symbol && self.defining.is_empty();
+        let in_contents = self.contents_level.is_some_and(|contents| contents.level == (self.hidden, self.nest));
+        let placed = on_layers || in_contents || self.in_symbols_own_art();
+        self.placed_strokes.contains(&id) || (placed && self.own_strokes.contains(&id))
+    }
+
+    /// Type `n` as [`Self::text`] writes it without an art style, when that isn't as it is: with the stroke
+    /// moved from its characters on them again ([`Self::has_own_stroke`]).
+    pub(super) fn on_characters(&self, n: &Node) -> Option<Node> {
+        if self.has_own_stroke(n.id) { texts::with_character_stroke(n) } else { None }
+    }
+
+    /// Is type `n` without fills, strokes and effects of its own when it is written without an art style
+    /// ([`texts::plain`])?
+    fn plain_type(&self, n: &Node) -> bool {
+        texts::plain(self.on_characters(n).as_ref().unwrap_or(n))
     }
 
     /// The type of the symbol being defined was `written` with an art style as object `id`, when it is
@@ -5122,11 +5217,11 @@ impl Writer<'_> {
     /// May object `n` (as baking left it; `orig` before baking), with no room for its look's group and
     /// itself, fit without its style: a stack with a gradient fill ([`graded_stack`]), a path with a stroke
     /// inside or outside it or of varying width ([`sided_path`]), a group that holds type, type with the
-    /// stroke of its characters ([`Writer::own_strokes`]), or an object other than type whose drawn look
+    /// stroke of its characters ([`Writer::has_own_stroke`]), or an object other than type whose drawn look
     /// fits whole ([`room_after`])?
     fn may_fit_unstyled(&self, n: &Node, orig: &Node, typed: bool) -> bool {
         let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
-        let own_stroke = self.own_strokes.contains(&orig.id);
+        let own_stroke = self.has_own_stroke(orig.id);
         graded_stack(orig)
             || sided_path(orig)
             || typed_group
@@ -5155,7 +5250,7 @@ impl Writer<'_> {
     /// path with a stroke inside or outside it or of varying width ([`sided_path`]) without
     /// room for the objects are written as their drawn look instead, which may fit
     /// ([`Styling::Cut`]), and so are live art, a group that holds type and type with the stroke of its
-    /// characters ([`Writer::own_strokes`]), without the style, any object
+    /// characters ([`Writer::has_own_stroke`]), without the style, any object
     /// whose drawn look alone fits ([`Self::may_fit_unstyled`]) and in a copy of art any object without
     /// room for the name or for the text of its type. So too when some of the look's art, of
     /// the object or of its opacity mask's art is left out for a limit after that, live art, `live`
@@ -5294,7 +5389,7 @@ impl Writer<'_> {
         }
         // The document's own object, or its copy in a layer of its own: its dictionary and its
         // members' name their variables.
-        let of_document = self.layered == Some(n.id) || self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let of_document = self.layered == Some(n.id) || self.of_document(n);
         // Another object being written so may hold this one, in a member's opacity mask.
         let outer_level = std::mem::replace(&mut self.own_level, of_document.then_some((self.hidden, self.nest)));
         let own_bytes = self.styled_itself(n, orig, typed, fit, xy);
