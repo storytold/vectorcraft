@@ -27,7 +27,8 @@
 //! Art that an effect or a live object makes of a placed document needs the file read, not a
 //! bitmap. A frame on screen that finds the file not read yet asks a background worker to read it,
 //! with the files placed in it, and draws without it; [`generation`], [`made_between`] and [`busy`]
-//! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]).
+//! tell of that read as they do of a bitmap ([`Renderer::ask_for_placed_files`]). A 3D effect on a file
+//! whose stored preview is shown has the file read the same way.
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
 //! up to their resolution in the color settings they were made or first drawn in, when drawing from
@@ -2093,6 +2094,20 @@ fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<Placed
     unread
 }
 
+/// Whether an effect of `a` builds its art from the art of the files placed in `a`, as a 3D effect builds
+/// solids. Transform moves a placed document as it is.
+fn builds_from_files(a: &Node) -> bool {
+    use crate::effects::{has_geometry, has_pathfinder, has_revolve, has_solid, has_vector_bevel};
+    let reshapes = |e: &vectorcraft_doc::Effect| e.id != "distort.transform" && has_geometry(std::slice::from_ref(e));
+    has_solid(a) || has_revolve(a) || has_vector_bevel(a) || has_pathfinder(a) || a.appearance.effects.iter().any(reshapes)
+}
+
+/// Whether a bitmap of the file under `key` was made from its preview, which is enough at its zoom step,
+/// so that nothing asked for the file.
+fn drawn_from_preview(key: &str) -> bool {
+    lock(&BITMAPS).map.iter().any(|(k, b)| k.0 == key && b.inputs.trim.is_none() && !b.inputs.unread)
+}
+
 /// The art selected for exact bitmap drawing of a placement.
 pub enum ExactPlacedArt {
     Document { read: Arc<vectorcraft_doc::placed_document::ReadDocument>, saved_preview: bool },
@@ -2556,7 +2571,8 @@ impl Renderer {
 
     /// On screen, have the files read in the background ([`read_file`]) that `art`, what the effects
     /// or the evaluation of `a` made of it, was made without. A file whose placed document is still
-    /// one in `art` is left out: it draws from its bitmap ([`Self::draw_placed`]).
+    /// one in `art` is left out: it draws from its bitmap ([`Self::draw_placed`]). It is read when an
+    /// effect of `a` would build art from it ([`builds_from_files`]) and that bitmap shows its preview.
     #[inline(never)]
     pub(crate) fn ask_for_placed_files(&mut self, f: &Frame, a: &Node, art: &[Arc<Node>]) {
         if !f.opts.progressive_placed || depth() > 0 || f.doc.images.is_empty() || self.crosses_placed(f) {
@@ -2568,7 +2584,7 @@ impl Renderer {
                 return;
             }
             any_placed_document(f.symbols, n, &mut |p| {
-                unread.retain(|u| u.key != p.key);
+                unread.retain(|u| u.key != p.key || (builds_from_files(a) && drawn_from_preview(&p.key)));
                 unread.is_empty()
             });
         }

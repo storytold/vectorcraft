@@ -675,8 +675,14 @@ fn preview_only_doc(key: &str) -> Document {
 
 /// The image of a placed file of which only a white preview is stored.
 pub(crate) fn white_preview() -> ImageBlob {
-    let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
-        .expect("a 1×1 image");
+    white_preview_of(1, 1)
+}
+
+/// [`white_preview`] with `w`×`h` pixels.
+fn white_preview_of(w: u32, h: u32) -> ImageBlob {
+    let raw = vec![255; (w * h * 4) as usize];
+    let white = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw)
+        .expect("a white image");
     let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
     let mut blob = ImageBlob::new("image/png", png.to_vec());
     blob.proxy = Some(blob.bytes.clone());
@@ -2316,6 +2322,54 @@ fn on_screen_a_file_that_only_an_effect_shows_is_read_in_the_background() {
         assert_eq!(placed_document::scheduled(&key), 1, "{what}: the file is read once");
         let _read = d.with_placed_art();
         assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{what}: as once an export read it");
+    }
+}
+
+/// A document that stores only the preview of a linked file with a 3D effect has the file read by a
+/// worker, once, and the solid shows then. Without an effect, or with one that only moves the object, the
+/// preview is enough. A file that is gone is tried once.
+#[test]
+fn on_screen_a_3d_effect_on_a_stored_preview_has_the_file_read() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let extruded = |placed: Arc<Node>| {
+        let mut n = Arc::unwrap_or_clone(placed);
+        let params = serde_json::json!({"render": {"mode": "rendered", "quality": "low"}});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
+        n
+    };
+    for (key, what, reads) in [
+        ("later-solid-preview", "extrude", 1),
+        ("later-missing-solid", "extrude", 1),
+        ("later-moved-preview", "effect", 0),
+        ("later-plain-preview", "none", 0),
+    ] {
+        let mut d = doc(key);
+        // As many pixels as the 40 by 20 pt file takes at twice its size.
+        d.images.insert(key.into(), white_preview_of(80, 40));
+        let d = remade(d, |_, placed| match what {
+            "extrude" => extruded(placed),
+            "none" => Arc::unwrap_or_clone(placed),
+            made => reshaped(placed, made),
+        });
+        let opts = RenderOptions { background: Some([255; 4]), progressive_placed: true, ..Default::default() };
+        let mut r = Renderer::new();
+        for _ in 0..4 {
+            r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            settle();
+        }
+        let threads = later_reads(key);
+        assert_eq!(threads.len(), reads, "{key}: how often the file is read");
+        assert!(!threads.contains(&std::thread::current().id()), "{key}: a worker reads it");
+        let shown = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        let white = shown.iter().all(|&c| c == 255);
+        assert_eq!(white, key != "later-solid-preview", "{key}: the preview is white and the solid is not");
+        if !white {
+            assert!(
+                shown == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { progressive_placed: false, ..opts }).pixels,
+                "{key}: as in output"
+            );
+        }
     }
 }
 
