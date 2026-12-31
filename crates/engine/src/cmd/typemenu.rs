@@ -2380,7 +2380,7 @@ pub(crate) fn is_word(c: char) -> bool {
 /// Byte ranges of `needle` in run `i` of `runs`: a whole word looks past the run's ends at the
 /// characters next to it, so a change of style inside a word is not a word boundary (#5901).
 /// Matches stay inside the run.
-pub(crate) fn find_in_run(runs: &[TextRun], i: usize, needle: &str, match_case: bool, whole_word: bool) -> Vec<(usize, usize)> {
+fn find_in_run(runs: &[TextRun], i: usize, needle: &str, match_case: bool, whole_word: bool) -> Vec<(usize, usize)> {
     let Some(run) = runs.get(i) else { return vec![] };
     let before = runs.get(..i).and_then(|r| r.iter().rev().find_map(|r| r.text.chars().next_back()));
     let after = runs.get(i + 1..).and_then(|r| r.iter().find_map(|r| r.text.chars().next()));
