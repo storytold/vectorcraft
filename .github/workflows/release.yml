@@ -168,6 +168,33 @@ jobs:
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+
+  # Compares the draft's downloads with those of the release before it. The draft stays when this fails.
+  download-sizes:
+    name: Download sizes
+    if: github.event_name != 'schedule'
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # A token without write access does not see draft releases.
+      contents: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          LIMIT_PERCENT: "10"
+        run: python3 .github/scripts/release_sizes.py
+
   flatpak-oci:
     if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
     permissions:
