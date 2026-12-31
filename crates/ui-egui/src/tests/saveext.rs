@@ -1301,6 +1301,7 @@ fn save_as_suggests_every_part_of_a_name_with_a_dot() {
         ("logo.svg", true, "logo.svg"),
         ("a/project.v2", true, "project.v2"),
         ("drafts/.svg", false, ".svg"),
+        ("drafts/..svg", false, "."),
     ];
     for (title, recovered, name) in rows {
         let (mut app, picker, _) = saving_app();

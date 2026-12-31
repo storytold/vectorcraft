@@ -2209,9 +2209,9 @@ fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value, dis
     Ok(out)
 }
 
-/// Names a copy that opens without its file, or that has no title of its own, as the recovery prompt
-/// named it, not after a title stored inside it, such as the name of the file it was imported from.
-/// That title stays the one File Info shows and exports carry. `file` is the copy's own name.
+/// Names a copy that opens without its original file or has an empty title. Keeps a nonblank
+/// File Info title. If File Info has no title, it can inherit the replaced title ([`fileio::is_own_title`]).
+/// `file` is the copy's name in the store.
 fn name_restored(doc: &mut Document, meta: &mut Meta, file: &str) {
     if meta.path.is_none() || doc.title.is_empty() {
         let name = recovered_name(meta, &doc.title, file);
@@ -2230,8 +2230,8 @@ fn name_restored(doc: &mut Document, meta: &mut Meta, file: &str) {
 
 /// The name a restored document takes: the one its copy's details record. An older copy's details
 /// have only the tab's title, which loses the mark a recovered or converted document's tab had, else
-/// its file extension. A copy whose details are missing keeps `own`, the title stored in it, and one
-/// without any title is named after `file`, the copy itself.
+/// its file extension. A copy whose details are missing uses `own`, the title stored in it, without
+/// a known extension. A copy without any title is named after `file`, the copy itself.
 fn recovered_name(meta: &Meta, own: &str, file: &str) -> String {
     let marked = |title: &str| [RECOVERED_MARK, CONVERTED_MARK].iter().find_map(|mark| title.strip_suffix(mark)).map(str::to_string);
     // A mark the stored title ends in too is part of the name. The tab showed any other marked name
@@ -2241,8 +2241,9 @@ fn recovered_name(meta: &Meta, own: &str, file: &str) -> String {
     [recorded, fileio::title_stem(own)].into_iter().find(|name| !name.is_empty()).unwrap_or_else(|| file.to_string())
 }
 
-/// Open copy `file` as a new document: "<name> [Recovered]", modified, with its original path
-/// (for Save As) and format. An owned copy moves into this session's area; an unmarked one is copied without changing its source.
+/// Opens `file` as a modified document named "<name> [Recovered]". A draft that moves into this
+/// session's area keeps its original path for Save As. A draft left in its source area opens
+/// without that save target.
 fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from: &str, hold: &[Hold]) -> Result<Value> {
     vectorcraft_doc::cancel::check()?;
     let bytes = store.read(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;

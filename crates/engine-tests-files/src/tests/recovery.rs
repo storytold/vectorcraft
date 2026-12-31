@@ -3170,23 +3170,43 @@ fn a_copy_opened_without_its_file_is_named_as_the_prompt_names_it() {
     assert_eq!(third.doc().unwrap().doc.info_title(), "input");
 }
 
-/// Details an older version wrote record no name apart from the tab's title: its mark goes, or else
-/// its file extension. A mark the stored title ends in too is part of the name. Without details, the
-/// copy keeps the title stored in it.
+#[test]
+fn restoring_a_draft_keeps_its_file_info_title() {
+    let (mut s, store) = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.title = "input".into();
+    doc.metadata.title = Some("File Info title".into());
+    let saved = s.execute("file.recovery.save", &json!({})).unwrap();
+    let entry = format!("{}.json", saved["saved"][0]["file"].as_str().unwrap());
+    drop(s);
+    let details = json!({"title": "sample.vectorcraft", "name": "sample", "format": "vectorcraft"});
+    store.write(&entry, details.to_string().as_bytes()).unwrap();
+
+    let mut s = relaunch(&store);
+    assert_eq!(offered(&mut s), ["sample.vectorcraft"]);
+    let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(r["restored"][0]["title"], "sample [Recovered]");
+    assert_eq!(s.doc().unwrap().doc.metadata.title.as_deref(), Some("File Info title"));
+}
+
+/// Older details give only the tab title. Without details, the copy uses its stored title or, if
+/// that is empty, its file name in the store.
 #[test]
 fn older_or_missing_details_still_name_the_recovered_copy() {
     let details = [
-        ("input.v3", Some("sample.vectorcraft"), "sample [Recovered]"),
-        ("input.v3", Some("sample.v2 [Recovered]"), "sample.v2 [Recovered]"),
-        ("input.v3", Some("sample.v2 [Converted]"), "sample.v2 [Recovered]"),
-        ("draft [Converted]", Some("draft [Converted]"), "draft [Converted] [Recovered]"),
-        ("input.v3", None, "input.v3 [Recovered]"),
+        ("input.v3", Some("sample.vectorcraft"), Some("sample")),
+        ("input.v3", Some("sample.v2 [Recovered]"), Some("sample.v2")),
+        ("input.v3", Some("sample.v2 [Converted]"), Some("sample.v2")),
+        ("draft [Converted]", Some("draft [Converted]"), Some("draft [Converted]")),
+        ("input.v3", None, Some("input.v3")),
+        ("", None, None),
     ];
     for (own, title, want) in details {
         let (mut s, store) = session();
         Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = own.into();
         let saved = s.execute("file.recovery.save", &json!({})).unwrap();
-        let entry = format!("{}.json", saved["saved"][0]["file"].as_str().unwrap());
+        let file = saved["saved"][0]["file"].as_str().unwrap();
+        let entry = format!("{file}.json");
         drop(s);
         match title {
             Some(title) => store.write(&entry, json!({"title": title, "format": "vectorcraft"}).to_string().as_bytes()).unwrap(),
@@ -3194,8 +3214,28 @@ fn older_or_missing_details_still_name_the_recovered_copy() {
         }
         let mut s = relaunch(&store);
         let r = s.execute("file.recovery.restore", &json!({})).unwrap();
-        assert_eq!(r["restored"][0]["title"], want, "{title:?}");
+        let name = want.unwrap_or_else(|| file.split_once('/').unwrap().1);
+        assert_eq!(r["restored"][0]["title"], format!("{name} [Recovered]"), "{own:?}, {title:?}");
     }
+}
+
+#[test]
+fn restoring_an_empty_title_keeps_the_original_path() {
+    let dir = vectorcraft_testkit::TempDir::new("recovery-empty-title");
+    let path = dir.join("sample.vectorcraft");
+    let (mut s, store) = session();
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 12, "y": 12, "width": 4, "height": 4})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).title.clear();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+
+    let mut s = relaunch(&store);
+    let r = s.execute("file.recovery.restore", &json!({})).unwrap();
+    assert_eq!(restored(r), 1);
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.title, "sample");
+    assert_eq!(st.path.as_deref(), Some(path.to_str().unwrap()));
 }
 
 /// A document without a file keeps every part of its name through one recovery after another,

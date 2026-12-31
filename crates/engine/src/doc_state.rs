@@ -1688,11 +1688,15 @@ impl DocState {
         }
     }
 
-    /// The name a save suggests for the document, without an extension: [`DocState::name_stem`],
-    /// less a folder its title names, which a file name can't hold.
+    /// The name a save suggests: the file's stem or, without a file, the last component of the
+    /// title. For a title, removes a known file extension unless the document was recovered.
     pub fn save_stem(&self) -> String {
-        let stem = self.name_stem();
-        std::path::Path::new(&stem).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or(stem)
+        if let Some(name) = self.file_name() {
+            return cmd::fileio::file_stem(&name);
+        }
+        let title = self.doc.title.as_str();
+        let name = std::path::Path::new(title).file_name().and_then(|name| name.to_str()).unwrap_or(title);
+        if self.recovered { name.to_string() } else { cmd::fileio::title_stem(name) }
     }
 
     /// The name of the document's file, if it has one.
