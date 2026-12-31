@@ -764,6 +764,8 @@ pub struct DrawSnap {
     held: [bool; 2],
     /// The object the last hover or press landed on; none after a drag.
     object: SnappedObject,
+    /// Where the last snap put its point.
+    landed: Point,
 }
 
 /// The object a point snapped to for Smart Guides › Object Highlighting.
@@ -779,10 +781,7 @@ impl SnappedObject {
     /// The snapped object if the pointer, document revision, and snap settings still match.
     pub(crate) fn at(&self, cx: &ToolContext, p: Point) -> Option<NodeId> {
         let &(from, id, revision, ref settings) = self.0.as_ref()?;
-        if revision != cx.revision || p.distance(from) > cx.tol(0.5) || *settings != SnapSettings::of(cx) {
-            return None;
-        }
-        Some(id)
+        (revision == cx.revision && p.distance(from) <= cx.tol(0.5) && *settings == SnapSettings::of(cx)).then_some(id)
     }
 }
 
@@ -918,6 +917,16 @@ impl DrawSnap {
     /// no object.
     pub(crate) fn hover_object(&self, cx: &ToolContext, p: Point) -> Option<HoverTarget> {
         self.object.at(cx, p).map(HoverTarget::object)
+    }
+
+    /// Where the last snap put its point.
+    pub(crate) fn landed(&self) -> Point {
+        self.landed
+    }
+
+    /// Forget the object the last snap landed on: the tool puts the point elsewhere.
+    pub(crate) fn forget_object(&mut self) {
+        self.object = SnappedObject::default();
     }
 
     /// Snap an end of a measurement at `p` ([`Targets::for_measure`]), reusing the targets while
@@ -1098,6 +1107,7 @@ impl DrawSnap {
         self.guides = guides;
         self.held = held;
         self.object = SnappedObject::default();
+        self.landed = q;
         (q, owner)
     }
 }

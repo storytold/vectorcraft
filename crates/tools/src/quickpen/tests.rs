@@ -533,6 +533,22 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     (d, id, t)
 }
 
+#[test]
+fn quick_pen_names_no_snap_target_while_drawing() {
+    let (mut d, id, mut t) = drawing_line(pt(300.0, 300.0), pt(400.0, 350.0));
+    let target = d.alloc_id();
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0));
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(target, rect, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let cx = cx(&d, &s, &p);
+    assert!(t.active(&cx).is_some());
+    let at = pt(130.0, 100.0);
+    let ev = PointerEvent::new(PointerKind::Move, at.x, at.y);
+    t.pointer(&cx, &ev);
+    assert_eq!(t.snap.hover_object(&cx, at).map(|h| h.id), Some(target));
+    assert!(t.hover_object(&cx, at, Mods::default()).is_none());
+}
+
 /// The next piece's label stays right of and below the pointer in a view turned with Rotate View.
 #[test]
 fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {

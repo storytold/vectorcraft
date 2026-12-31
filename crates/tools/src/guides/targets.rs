@@ -156,6 +156,7 @@ pub struct Targets {
     pub(super) owners: Option<Box<TargetOwners>>,
 }
 
+/// Points are sorted by x. Segments and sides hold ordered index ranges into their target lists.
 #[derive(Clone, Default)]
 pub(super) struct TargetOwners {
     points: Vec<(Point, Kind, NodeId)>,
@@ -1886,6 +1887,31 @@ impl Targets {
         within(&owners.points, |entry| entry.0.x, q.x, 0.0).iter().find_map(|&(at, _, id)| (at == q).then_some(id))
     }
 
+    /// The owner of the path segment at `index`.
+    fn path_owner(&self, index: usize) -> Option<NodeId> {
+        owner_of(&self.owners.as_ref()?.segments, index)
+    }
+
+    /// The owner of the box side (`side`) or path segment at `index` whose middle a point landed on.
+    fn midpoint_owner(&self, index: usize, side: bool) -> Option<NodeId> {
+        let owners = self.owners.as_ref()?;
+        owner_of(if side { &owners.sides } else { &owners.segments }, index)
+    }
+
+    /// The owner of the target that a point slid to `q` sits right on, in the order of
+    /// [`Self::lined_up`]. None for a point only in line with a target.
+    fn owner_on(&self, q: Point) -> Option<NodeId> {
+        let on = |at: Point| at.distance(q) <= PIXEL_ALIGNED;
+        if let Some((at, _)) = self.nearest_point(q, 1e-9) {
+            return self.object_at(at);
+        }
+        if let Some((_, segment)) = self.crossing_source(q, 0.01, self).filter(|(at, _)| on(*at)) {
+            return self.path_owner(segment?);
+        }
+        let (_, index, side) = self.midpoint_source(q, 0.01).filter(|(at, ..)| on(*at))?;
+        self.midpoint_owner(index, side)
+    }
+
     /// Snap to the nearest anchor, box corner or center if one is in reach. Otherwise, try a
     /// crossing, a segment midpoint, the nearest segment, or alignment with targets, in that order.
     /// Returns the snapped point and guide overlays. A line shows only where targets line up
@@ -1924,12 +1950,11 @@ impl Targets {
 
     /// Snap `p` within `tol` and report the winning target's owner. `mark` sizes the corner mark.
     fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> SnapHit {
-        let segment_owner = |index| owner_of(&self.owners.as_ref()?.segments, index);
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
             return match self.slide(f.at, q - f.at, q, tol, true) {
-                Some((q, target)) => (q, self.lined_up(q, target, None), [true; 2], None),
+                Some((q, target)) => (q, self.lined_up(q, target, None), [true; 2], self.owner_on(q)),
                 None => (q, vec![], [false; 2], None),
             };
         }
@@ -1937,19 +1962,18 @@ impl Targets {
             return (q, self.landed_on(q, k.label(), q, None), [true; 2], self.object_at(q));
         }
         if let Some((q, segment)) = self.crossing_source(p, tol, self) {
-            return (q, self.landed_on(q, "intersect", q, None), [true; 2], segment.and_then(segment_owner));
+            return (q, self.landed_on(q, "intersect", q, None), [true; 2], segment.and_then(|i| self.path_owner(i)));
         }
         if let Some(f) = from.filter(|f| f.contact)
             && let Some((q, perpendicular, dir, segment)) = self.touching(f.at, p, tol)
         {
-            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2], segment_owner(segment));
+            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2], self.path_owner(segment));
         }
         if let Some((q, index, side)) = self.midpoint_source(p, tol) {
-            let owner = self.owners.as_ref().and_then(|o| owner_of(if side { &o.sides } else { &o.segments }, index));
-            return (q, self.landed_on(q, "midpoint", q, None), [true; 2], owner);
+            return (q, self.landed_on(q, "midpoint", q, None), [true; 2], self.midpoint_owner(index, side));
         }
         if let Some((index, _, q)) = self.segment_source(p, tol) {
-            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2], segment_owner(index));
+            return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2], self.path_owner(index));
         }
         if let Some(q) = self.on_ruler_line(p, tol) {
             let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
@@ -1967,7 +1991,10 @@ impl Targets {
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
             return match self.slide(at, dir, q, tol, false) {
-                Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target, None)).collect(), [true; 2], None),
+                Some((q, target)) => {
+                    let guides = std::iter::once(construction(q)).chain(self.lined_up(q, target, None)).collect();
+                    (q, guides, [true; 2], self.owner_on(q))
+                }
                 None => (q, vec![construction(q)], [construction_target || !own_construction; 2], None),
             };
         }

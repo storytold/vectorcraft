@@ -169,6 +169,14 @@ impl JoinEnds {
         self.start
     }
 
+    /// The path that a press at `raw`, which the snap puts at `snapped`, would continue ([`Self::press`]).
+    pub fn continues(&self, cx: &ToolContext, raw: Point, snapped: Point) -> Option<NodeId> {
+        if !self.on {
+            return None;
+        }
+        [raw, snapped].into_iter().find_map(|p| end_near(cx, p, None)).map(|end| end.id)
+    }
+
     /// The drawing continues `end`, which the tool found itself.
     pub fn continue_from(&mut self, end: PathEnd) {
         self.start = Some(end);

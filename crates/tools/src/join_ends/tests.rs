@@ -541,6 +541,13 @@ fn an_end_below_one_in_a_turned_key_is_taken() {
         // From the other path's lower end.
         let (v, _) = drag(tool("lineSegment", true).as_mut(), &cx, &[(300.0, 200.0), (200.0, 180.0), (100.0, 100.0)], Mods::default());
         assert_eq!(v["joinEnd"], end, "{v}");
+        // Object Highlighting names the path that the press continues.
+        let cx = crate::testutil::cx(&d, &s, &p);
+        for id in ["lineSegment", "arc"] {
+            let mut t = tool(id, true);
+            send(t.as_mut(), &cx, PointerKind::Move, (100.0, 100.0), Mods::default());
+            assert_eq!(t.hover_object(&cx, (100.0, 100.0).into(), Mods::default()).map(|h| h.id), Some(a), "{id}");
+        }
     }
 }
 

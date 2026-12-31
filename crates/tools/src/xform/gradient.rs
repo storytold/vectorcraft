@@ -835,6 +835,9 @@ impl Tool for GradientTool {
     }
 
     fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        if !cx.selection.is_empty() && cx.selection.objects.iter().all(|id| cx.doc.is_graph_design_art(*id)) {
+            return None;
+        }
         self.snap.hover_object(cx, p)
     }
 

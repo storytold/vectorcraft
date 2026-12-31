@@ -59,6 +59,23 @@ fn near(a: Rect, b: Rect) -> bool {
     [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(p, q)| (p - q).abs() < 1e-9)
 }
 
+#[test]
+fn only_the_first_circle_point_names_its_snap_target() {
+    let (d, id) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut t = CircleTool::default();
+    let mods = Mods::default();
+    let (first, second) = ((100.0, 100.0), (200.0, 100.0));
+    t.pointer(&cx, &ev(PointerKind::Move, first, mods));
+    assert_eq!(t.hover_object(&cx, first.into(), mods).map(|h| h.id), Some(id));
+    assert!(click(&mut t, &cx, first).is_empty());
+
+    t.pointer(&cx, &ev(PointerKind::Move, second, mods));
+    assert_eq!(t.snap.hover_object(&cx, second.into()).map(|h| h.id), Some(id));
+    assert!(t.hover_object(&cx, second.into(), mods).is_none());
+}
+
 /// A drag from one point to another draws the circle with those two as the ends of a diameter.
 #[test]
 fn a_drag_draws_the_circle_on_its_diameter() {

@@ -884,6 +884,25 @@ fn the_hover_object_is_the_one_a_press_acts_on() {
     assert_eq!(named(&selected, edge), None, "an anchor added to the selected path");
 }
 
+/// The rectangle's corner pulls the point within reach of the first anchor of the path being drawn:
+/// the press closes that path, so the hover names no object.
+#[test]
+fn the_hover_object_is_none_where_the_snapped_press_closes_the_path() {
+    let points = [Point::new(96.0, 100.0), Point::new(60.0, 60.0), Point::new(60.0, 150.0)];
+    let (d, _, s) = drawing(craft_geom::SubPath::polyline(&points, false));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let at = Point::new(102.5, 100.0);
+    assert!(at.distance(points[0]) > c.tol(5.0).max(c.point_tol()), "the pointer itself misses the anchor");
+    let mut pen = PenTool { drawing: true, ..PenTool::default() };
+    pen.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+    assert_eq!(pen.snap.landed(), Point::new(100.0, 100.0));
+    assert!(pen.snap.hover_object(&c, at).is_some());
+    assert!(pen.hover_object(&c, at, Mods::default()).is_none());
+    let acts = pen.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert_eq!(acts.first(), Some(&Action::Begin("Close Path".into())));
+}
+
 #[test]
 fn the_hover_object_names_the_path_a_press_joins() {
     let (mut d, _) = doc_with_rect();

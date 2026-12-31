@@ -1598,6 +1598,14 @@ fn transform_tools_outline_the_object_the_click_snaps_to() {
     app.ui.view.snap_to_grid = true;
     assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Snap to Grid");
     app.ui.view.snap_to_grid = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.ui.view.pixel_preview = true;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Pixel Preview");
+    app.ui.view.pixel_preview = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.session.prefs.allow_snapping = false;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Allow Snapping off");
+    app.session.prefs.allow_snapping = true;
     assert!(hover_target(&mut app, "reflect", on_line, NO_KEYS, 1.0, false).is_none(), "a moving view");
     send(&mut app, &[Down, Up], on_line);
     assert!(same_box(hover_box(&mut app, 301.0, 250.0), axis), "the axis waiting for its second point");

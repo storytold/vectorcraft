@@ -54,6 +54,24 @@ fn too_large(o: &[Overlay]) -> bool {
     o.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == TOO_LARGE))
 }
 
+#[test]
+fn only_the_arc_ends_name_their_snap_targets() {
+    let (d, id) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut t = ThreePointArcTool::default();
+    let mods = Mods::default();
+    for at in [(100.0, 100.0), (200.0, 100.0)] {
+        hover(&mut t, &cx, at, mods);
+        assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), Some(id), "{at:?}");
+        assert!(click(&mut t, &cx, at).is_empty());
+    }
+    let third = (200.0, 200.0);
+    hover(&mut t, &cx, third, mods);
+    assert_eq!(t.snap.hover_object(&cx, third.into()).map(|h| h.id), Some(id));
+    assert!(t.hover_object(&cx, third.into(), mods).is_none());
+}
+
 /// A drag places the two ends; a click on a third point then draws the arc through it. Until
 /// then, nothing is drawn.
 #[test]

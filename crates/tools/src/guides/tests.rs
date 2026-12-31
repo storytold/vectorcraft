@@ -3105,6 +3105,8 @@ fn a_drawn_point_names_the_object_it_landed_on() {
     let on_line = Point::new(151.0, 220.0);
     snap.hover(&c, on_line, &[line], None);
     assert_eq!(named(&snap, on_line), Some(line), "a segment of the path being drawn");
+    assert_eq!(named(&snap, Point::new(f64::NAN, on_line.y)), None);
+    assert_eq!(named(&snap, Point::new(on_line.x, f64::NAN)), None);
     let pixels = ToolContext { snap_to_pixel: true, ..c };
     assert!(snap.hover_object(&pixels, on_line).is_none(), "Snap to Pixel turned on");
     let disabled = ToolContext { smart_guides: false, snap_to_point: false, ..c };
@@ -3120,6 +3122,64 @@ fn a_drawn_point_names_the_object_it_landed_on() {
         let (c, mut snap) = (cx(d, &s, &p), DrawSnap::default());
         snap.hover(&c, middle, &[], None);
         assert_eq!(snap.hover_object(&c, middle).map(|h| h.id), Some(id), "{what}");
+    }
+}
+
+#[test]
+fn hiding_a_guide_preserves_the_visible_paths_snap_owners() {
+    let shared = Point::new(300.0, 100.0);
+    let (mut d, path) = with_path(Document::new(500.0, 500.0), craft_geom::shapes::line(shared, Point::new(300.0, 260.0)));
+    let guide = add_guide_object(&mut d, craft_geom::shapes::line(Point::new(180.0, 100.0), shared));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut targets = Targets::for_drawing(&d, &[], None, None).styled(&c);
+    let on_guide = Point::new(210.0, 101.0);
+    let near_shared = Point::new(301.0, 101.0);
+    let hit = |t: &Targets, at| t.drawing_hit(at, None, c.snap_tol());
+    assert_eq!(hit(&targets, on_guide).3, Some(guide));
+    assert_eq!(hit(&targets, near_shared).3, Some(guide));
+
+    targets.forget_hidden_guides(&guides_hidden(&c));
+    let (q, guides, _, owner) = hit(&targets, Point::new(301.0, 140.0));
+    assert!(q.distance(Point::new(300.0, 140.0)) < 1e-9, "{q:?}");
+    assert_eq!((labels(&guides), owner), (vec!["path"], Some(path)));
+    let (q, guides, _, owner) = hit(&targets, near_shared);
+    assert_eq!((q, labels(&guides), owner), (shared, vec!["anchor"], Some(path)));
+    assert_eq!(hit(&targets, on_guide).3, None);
+}
+
+#[test]
+fn a_perpendicular_snap_names_the_path_it_touches() {
+    let (d, path) = with_path(Document::new(500.0, 500.0), craft_geom::shapes::line(Point::new(200.0, 100.0), Point::new(200.0, 220.0)));
+    let (d, nearer) = with_path(d, craft_geom::shapes::line(Point::new(194.0, 100.0), Point::new(209.0, 220.0)));
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let leave = Leave::segment(&c, Point::new(300.0, 175.0), false);
+    let at = Point::new(203.0, 177.0);
+    let mut snap = DrawSnap::default();
+    snap.hover(&c, at, &[], None);
+    assert_eq!(snap.hover_object(&c, at).map(|h| h.id), Some(nearer));
+    let q = snap.hover(&c, at, &[], Some(&leave));
+    assert!(q.distance(Point::new(200.0, 175.0)) < 1e-9, "{q:?}");
+    assert_eq!(labels(snap.guides()), ["perpendicular"]);
+    assert_eq!(snap.hover_object(&c, at).map(|h| h.id), Some(path));
+}
+
+/// A point that Shift keeps on its angle names the object whose anchor it slides onto, and none where
+/// it only lines up with one.
+#[test]
+fn a_shift_constrained_point_names_the_object_it_slides_onto() {
+    let (d, rect) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    for (from, at, landed, want) in [
+        (Point::new(40.0, 100.0), Point::new(98.0, 101.0), Point::new(100.0, 100.0), Some(rect)),
+        (Point::new(40.0, 60.0), Point::new(98.0, 61.0), Point::new(100.0, 60.0), None),
+    ] {
+        let mut snap = DrawSnap::default();
+        let q = snap.hover(&c, at, &[], Some(&Leave::segment(&c, from, true)));
+        assert!(q.distance(landed) < 1e-9, "{q:?}");
+        assert_eq!(snap.hover_object(&c, at).map(|h| h.id), want, "from {from:?}");
     }
 }
 
