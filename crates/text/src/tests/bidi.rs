@@ -556,6 +556,8 @@ fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
     assert_eq!(reading_order(&["a", "(", "ב"]).map(|read| read.turned), Some(vec![false, false, true]));
     let whole = reading_order(&["PDF", " ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
     assert_eq!(whole, Some((vec![2, 1, 0], true)), "a unit moves whole, and all its letters count");
+    let spaced = reading_order(&["PDF ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(spaced, Some((vec![0, 1], false)), "right to left, the space would go before the word");
 }
 
 #[test]

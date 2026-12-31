@@ -3966,7 +3966,8 @@ fn ordered_units(chars: &[(char, usize)], authored: &[bool]) -> Vec<std::ops::Ra
 
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn and its brackets as they are
-/// typed. The replacement text of an ActualText span is `authored`: it moves whole.
+/// typed. The replacement text of an ActualText span is `authored`: it moves whole. A bracket without a
+/// partner is settled last, by where the line as it is read has it.
 fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>, file_glyph_text: &HashMap<usize, String>) {
     let plain = t.plain_text();
     let Some((_, right_to_left)) = vectorcraft_text::logical_order(&plain) else { return };
@@ -3981,19 +3982,21 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
         turned: vec![],
     });
     let mut order: Vec<usize> = read.order.iter().filter_map(|&unit| units.get(unit)).flat_map(Clone::clone).collect();
-    for (unit, turned) in units.iter().zip(read.turned) {
-        if !authored.get(unit.start).copied().unwrap_or(false)
-            && let Some((c, _)) = chars.get_mut(unit.start)
-        {
-            *c = crate::import::turned_bracket(*c, turned);
+    let mut turned = vec![false; chars.len()];
+    for (unit, right_to_left) in units.iter().zip(read.turned) {
+        if let Some(turned) = turned.get_mut(unit.start) {
+            *turned = right_to_left && authored.get(unit.start) != Some(&true);
         }
     }
+    let direction = if read.right_to_left { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight };
+    let mut unpaired = crate::import::type_pairs(&mut chars, &turned, authored);
     if let Some(slots) = slots
         && slots.len() == chars.len()
         && order.len() == chars.len()
     {
-        order = reorder_file_glyphs(slots, order, &mut chars, file_glyph_text);
+        order = reorder_file_glyphs(slots, order, &mut chars, &mut unpaired, file_glyph_text);
     }
+    crate::import::type_unpaired(&mut chars, &order, &unpaired, direction);
     let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
     for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
         match runs.last_mut() {
@@ -4003,14 +4006,16 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
     }
     let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
     t.runs = runs;
-    t.para.direction = Some(if read.right_to_left { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight });
+    t.para.direction = Some(direction);
 }
 
-/// Keep each file glyph together while applying the logical order to its characters.
+/// Keep each file glyph together while applying the logical order to its characters. Those that its character
+/// map gives are typed already, so none of them stays `unpaired`.
 fn reorder_file_glyphs(
     slots: &mut Vec<Option<Slot>>,
     order: Vec<usize>,
     chars: &mut [(char, usize)],
+    unpaired: &mut [bool],
     file_glyph_text: &HashMap<usize, String>,
 ) -> Vec<usize> {
     let mut glyph_start = vec![None; slots.len()];
@@ -4044,6 +4049,7 @@ fn reorder_file_glyphs(
             if let Some(text) = file_glyph_text.get(&slot.glyph) {
                 for (index, character) in (start..start + slot.characters).zip(text.chars()) {
                     chars[index].0 = character;
+                    unpaired[index] = false;
                 }
             } else {
                 indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
@@ -4080,6 +4086,53 @@ mod tests {
         assert_eq!(read(&[("12", true), (" ", false), ("ב", true), ("א", false)]), ("אב 12".into(), right_to_left));
         assert_eq!(read(&[("PDF ", false), ("שלום עולם", true)]), ("שלום עולם PDF".into(), right_to_left), "all its letters count");
         assert_eq!(read(&[("ab א", true), (" c", false)]), ("ab א c".into(), Some(ParaDirection::LeftToRight)));
+    }
+
+    /// `visual` as a line of type is read, its characters at `authored` from an ActualText.
+    fn read(visual: &str, authored: &[usize]) -> String {
+        let mut text = TextObject::point(Point::ORIGIN, visual, CharStyle::default());
+        let flags: Vec<bool> = (0..visual.chars().count()).map(|i| authored.contains(&i)).collect();
+        to_logical(&mut text, &flags, None, &HashMap::new());
+        text.plain_text()
+    }
+
+    /// A bracket without a partner is the one that the layout draws as the file does, in the line as it is
+    /// read: the number moves before the letter, and the bracket between them is set left to right there.
+    #[test]
+    fn an_unpaired_bracket_is_typed_as_the_line_draws_it() {
+        assert_eq!(read("Aא(1", &[]), "A1(א");
+        assert_eq!(read("Aא«1", &[]), "A1«א");
+        assert_eq!(read("(א", &[]), "א)");
+        assert_eq!(read(")א(", &[]), ")א(");
+        assert_eq!(read("A(א", &[0]), "A(א");
+        // On the right of right-to-left authored text it is read first.
+        assert_eq!(read("שלום(", &[0, 1, 2, 3]), ")שלום");
+        // As drawn, the two would make a pair in the line as it is read, and as typed they don't.
+        assert_eq!(read("אA)A(", &[]), ")A)Aא");
+        assert_eq!(read("א)A(A", &[]), "A(A(א");
+    }
+
+    #[test]
+    fn paired_brackets_stay_a_pair() {
+        assert_eq!(read("Aא(1)", &[]), "A(1)א");
+        // The line has more right-to-left letters, so it is read from the right.
+        assert_eq!(read("Aאב «1» 2", &[]), "2 «1» באA");
+        assert_eq!(read("Aאב »1« 2", &[]), "2 »1« באA");
+        assert_eq!(read("A(אbב)", &[0, 3]), "A(אbב)");
+        assert_eq!(read("abc (םולש)", &[0, 1, 2, 3]), "abc (שלום)");
+        // The word between them is authored, and they are drawn around it.
+        assert_eq!(read("(שלום)", &[1, 2, 3, 4]), "(שלום)");
+        // The first one is authored too.
+        assert_eq!(read("A (א) ב", &[0, 1, 2, 3, 6]), "A (א) ב");
+    }
+
+    /// The character map of a glyph gives its bracket as it is typed.
+    #[test]
+    fn a_retained_ligature_keeps_its_unpaired_bracket() {
+        let mut text = TextObject::point(Point::ORIGIN, "(אב", CharStyle::default());
+        let mut slots = vec![Some(Slot { glyph: 0, advance: None, characters: 2 }), None, Some(Slot { glyph: 1, advance: None, characters: 1 })];
+        to_logical(&mut text, &[false; 3], Some(&mut slots), &HashMap::from([(0, "א)".into())]));
+        assert_eq!(text.plain_text(), "בא)");
     }
 
     #[test]

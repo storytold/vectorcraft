@@ -1009,17 +1009,27 @@ impl Interp<'_> {
             if typed.in_place {
                 return it.set_type_part(&typed, at, draw);
             }
-            let moved = it.set_type_part(&typed, at, Draw::No)?;
+            let (t, layout, moved) = it.set_text(&typed, at)?;
             if draw == Draw::No {
                 return Ok(moved);
             }
+            // Each group is outlined alone, where `show` places it: past the joined letters before it.
+            let size = t.runs.first().map_or(1.0, |run| run.style.size);
+            let natural = advances(&typed, &layout, None, size);
+            drop(layout);
+            let (_, f1) = it.font()?;
             let mut pen = at;
+            let mut k = 0;
             let mut chars = codes.text.chars();
             for (range, n) in code_groups(&codes.text, &codes.codes) {
                 let part = take_chars(&mut chars, n);
                 let own = codes.codes.get(range).unwrap_or_default();
-                pen += it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
+                it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
+                let width = natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size;
+                pen += f1 * Point::new(width, 0.0) - f1 * Point::ZERO;
+                k += n;
             }
+            it.g.cur = Some(it.xf() * (at + moved));
             Ok(moved)
         })
     }

@@ -1414,11 +1414,11 @@ pub fn mirrored_char(c: char) -> Option<char> {
     unicode_bidi_mirroring::get_mirrored(c)
 }
 
-/// Which characters of `visual`, text stored in visual order ([`logical_order`]), are set right to
-/// left: there, a bracket is typed as the one that mirrors the one drawn. Empty when nothing in it is
-/// right to left.
-pub fn set_right_to_left(visual: &str) -> Vec<bool> {
-    let Some(bidi) = layout::para_bidi(visual, None) else { return vec![] };
+/// Which characters of paragraph `text` are set right to left, with the paragraph's `direction` (None: from
+/// its first strong character): there, a bracket is drawn as the one that mirrors it. Empty when nothing in
+/// it is right to left.
+pub fn set_right_to_left(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Vec<bool> {
+    let Some(bidi) = layout::para_bidi(text, direction) else { return vec![] };
     let Some(para) = bidi.paragraphs.first() else { return vec![] };
     bidi.reordered_levels_per_char(para, para.range.clone()).iter().map(|level| level.is_rtl()).collect()
 }
@@ -1444,10 +1444,19 @@ pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
     // An empty unit orders like a space.
     let chars: Vec<char> = units.iter().map(|unit| direction_char(unit.as_ref()).unwrap_or(' ')).collect();
     let visual: String = chars.iter().collect();
-    // Next to letters, digits may go another way in a paragraph of the other direction.
+    // Next to letters, digits and the space at the end of a unit may go another way in a paragraph of the
+    // other direction.
     let draws = |read: &ReadingOrder| {
-        let text: String = read.order.iter().filter_map(|&i| chars.get(i)).collect();
-        drawn_order(&text, Some(RightToLeft)).iter().map(|&i| read.order.get(i).copied()).eq((0..chars.len()).map(Some))
+        let mut text = String::new();
+        let mut placed: Vec<Vec<usize>> = vec![vec![]; units.len()];
+        let mut start = 0;
+        for &i in &read.order {
+            let (Some(unit), Some(placed)) = (units.get(i), placed.get_mut(i)) else { return false };
+            *placed = drawn_order(unit.as_ref(), None).into_iter().map(|at| start + at).collect();
+            start += unit.as_ref().chars().count();
+            text.push_str(unit.as_ref());
+        }
+        drawn_order(&text, Some(RightToLeft)) == placed.concat()
     };
     let turned = || reading_order_in(&visual, Some(RightToLeft)).filter(draws);
     let either_way = starts_left_and_ends_right(&visual) && mostly_right_to_left(units);
