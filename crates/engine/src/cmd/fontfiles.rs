@@ -546,9 +546,12 @@ fn copy_one(from: &Path, dir: &Path, total: &mut u64) -> std::result::Result<sup
 }
 
 /// Create `to` as a copy of the open font file `from`, or for a suitcase font, as an empty file whose
-/// resource fork is `fork`; never in place of a file.
+/// resource fork is `fork`; never in place of a file. The folder is the app's own: no root applies, but
+/// the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn create_copy(from: &std::fs::File, to: &Path, fork: Option<&[u8]>) -> std::io::Result<()> {
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(&to.to_string_lossy()))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
     let Some(fork) = fork else { return vectorcraft_format::write_new_with(to, |f| copy_capped(from, f)) };
     vectorcraft_format::write_new_with(to, |_| Ok(()))?;
     std::fs::write(fork_path(to), fork).inspect_err(|_| {

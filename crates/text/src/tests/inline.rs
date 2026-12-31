@@ -181,6 +181,19 @@ fn inline_art_on_a_path_and_in_vertical_type_moves_with_the_text() {
 }
 
 #[test]
+fn vertical_inline_art_turns_with_the_column_and_advances_by_its_width() {
+    let mut t = text("ab", art(1.0), "cd", 20.0);
+    let horizontal = layout(db(), &t).inlines[0].bounds;
+    t.vertical = true;
+    let l = layout(db(), &t);
+    let vertical = l.inlines[0].bounds;
+    let g = inline_glyph(&l);
+    assert!((vertical.width() - horizontal.height()).abs() < 1e-6);
+    assert!((vertical.height() - horizontal.width()).abs() < 1e-6);
+    assert!(!g.upright && (g.advance - horizontal.width()).abs() < 1e-6);
+}
+
+#[test]
 fn snapping_moves_inline_art_with_its_glyph() {
     let mut l = layout(db(), &text("A", art(1.0), "B", 20.0));
     let before = (l.inlines[0].bounds, inline_glyph(&l).origin);

@@ -348,9 +348,10 @@ const GLASS_LIGHT_SPREAD: f64 = 0.445;
 /// Stained Glass: the object as panes of single colors a little over twice `cell_size` apart, leaded
 /// in the foreground color (black) between them and along the object's bounds, 0.8 points wide per
 /// step of `border` (1..20). A light behind its center adds up to `light` (0..10) and fades out
-/// towards the sides. The object keeps its outline.
-pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, cell_size: f64, border: f64, light: f64) {
-    let Some(place) = Place::new(space, w, h) else { return };
+/// towards the sides. `turn` turns the panes, and not the lead along the bounds. The object keeps its
+/// outline.
+pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (cell_size, border, light): (f64, f64, f64), turn: Affine) {
+    let Some((place, laid)) = Place::new(space, w, h).zip(Place::new(&space.carried(turn), w, h)) else { return };
     if !(cell_size.is_finite() && cell_size > 0.0 && border.is_finite()) {
         return;
     }
@@ -358,14 +359,14 @@ pub(super) fn stained_glass(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
     let half = (LEAD * border).clamp(0.0, LEAD_MOST * pitch);
     let light = GLASS_LIGHT * light.clamp(0.0, 10.0);
     let bounds = Some(space.size / 2.0).filter(|s| s.is_finite() && s.x > 0.0 && s.y > 0.0);
-    let mut panes = Panes::new(px, &place, pitch);
+    let mut panes = Panes::new(px, &laid, pitch);
     let mut around = Around::new();
     place.each(px, |x, y, p| {
         if p[3] == 0 {
             return;
         }
-        let q = place.at(x, y);
-        let (u, v) = (q.x / pitch, q.y / pitch);
+        let (q, at) = (place.at(x, y), laid.at(x, y));
+        let (u, v) = (at.x / pitch, at.y / pitch);
         let Some((near, next)) = nearest_two(u, v, &mut around, glass_point) else { return };
         let mut border = edge(u, v, near, next).0 * pitch;
         let mut glow = 0.0;

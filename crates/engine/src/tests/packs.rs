@@ -49,12 +49,11 @@ fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
     assert!(s.execute("proof.removePack", &json!({"locale": "nl"})).is_err(), "no longer installed");
 }
 
-/// Writes a small Portuguese pack into `packs/<locale>` that knows one `word` and has one hyphenation
-/// `pattern`.
-fn write_portuguese_pack(packs: &Path, locale: &str, word: &str, pattern: &str) {
+/// Writes a small pack into `packs/<locale>` that knows one `word` and has one hyphenation `pattern`.
+fn write_pack(packs: &Path, locale: &str, word: &str, pattern: &str) {
     let dir = packs.join(locale);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("pack.toml"), format!("locale = \"{locale}\"\nname = \"Portuguese (test)\"\nlicence = \"MIT\"\n")).unwrap();
+    std::fs::write(dir.join("pack.toml"), format!("locale = \"{locale}\"\nname = \"{locale} (test)\"\nlicence = \"MIT\"\n")).unwrap();
     std::fs::write(dir.join("spelling.aff"), "SET UTF-8\n").unwrap();
     std::fs::write(dir.join("spelling.dic"), format!("1\n{word}\n")).unwrap();
     std::fs::write(dir.join("hyphenation.pat"), format!("{pattern}\n")).unwrap();
@@ -242,15 +241,15 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
     let in_order = without_system(&[("pt", Some("pt-br")), ("qaa", Some("qaa"))]);
     assert_eq!(offered(&["pt", "qaa"]), in_order, "before another language that comes later");
 
-    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    write_pack(&root, "pt-pt", "facto", "com1putador");
     read_packs();
     assert!(offered(&["pt"]).is_empty(), "Portugal's pack installed");
     std::fs::remove_dir_all(root.join("pt-pt")).unwrap();
-    write_portuguese_pack(&root, "pt-br", "fato", "comp1utador");
+    write_pack(&root, "pt-br", "fato", "comp1utador");
     read_packs();
     assert!(offered(&["pt"]).is_empty(), "Brazil's pack installed");
 
-    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    write_pack(&root, "pt-pt", "facto", "com1putador");
     read_packs();
     let open = vectorcraft_doc::HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
     for (tag, known, other, point) in
@@ -261,6 +260,95 @@ fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
         let points = vectorcraft_text::hyphen::hyphen_points_for_language("computador", &open, Some(tag));
         assert_eq!(points, [point], "{tag}: hyphenation");
     }
+}
+
+/// Type that names a region is offered the region's own pack while the installed pack of another one spells
+/// it, and is spelled from its own once that is installed. Nothing is offered for type without a region, or
+/// where the listed pack of the region would not change the spelling.
+#[test]
+fn a_region_is_offered_its_own_pack_beside_the_pack_of_another() {
+    if !crate::tests::in_own_process("tests::packs::a_region_is_offered_its_own_pack_beside_the_pack_of_another") {
+        return;
+    }
+    let root = folder("own-region");
+    let _reset = Reset(root.clone());
+    let german_and_romance = ["de", "de-at", "de-ch", "es", "es-ar", "es-cl", "es-mx", "es-ph", "es-us", "it", "it-ch", "pt-br", "pt-pt"];
+    let index: Vec<Pack> =
+        german_and_romance.into_iter().chain(["sv", "sv-fi", "qaa", "qaa-fi", "qaa-se", "qab", "qab-fi"]).map(listed_pack).collect();
+    let install = |locale: &str, word: &str| {
+        write_pack(&root, locale, word, "a1b");
+        packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.clone() })));
+    };
+    let remove = |locale: &str| std::fs::remove_dir_all(root.join(locale)).unwrap();
+    let offered = |tags: &[&str]| {
+        let missing = packs::missing_of(tags.iter().copied());
+        missing.into_iter().map(|m| (m.tag, m.pack.map(|p| p.locale))).collect::<Vec<_>>()
+    };
+    let offer = |tag: &str, locale: &str| (tag.to_string(), Some(locale.to_string()));
+    let knows = |word: &str, tag: &str| craft_proof::check_spelling_in(word, craft_proof::ProofLang::from_tag(Some(tag))).is_empty();
+
+    // Private-use codes: no system has a dictionary for them.
+    install("qaa-se", "qvorl");
+    assert!(knows("qvorl", "qaa-FI") && !knows("qzarl", "qaa-FI"), "spelled from the other region's pack");
+    assert_eq!(offered(&["qaa", "qaa-SE", "qaa_FI.UTF-8", "qaa-FI"]), [offer("qaa_FI.UTF-8", "qaa-fi")], "once, and only for the region");
+    assert_eq!(offered(&["qaa-NO"]), [offer("qaa-NO", "qaa")], "a region without a pack takes the one of the language");
+    let replaces_pack: Vec<bool> = packs::missing_of(["qaa-FI", "qab-FI"]).iter().map(|m| m.replaces_pack).collect();
+    assert_eq!(replaces_pack, [true, false], "no pack spells qab-FI");
+    install("qaa-fi", "qzarl");
+    assert!(knows("qzarl", "qaa-FI") && !knows("qvorl", "qaa-FI"), "spelled from its own pack");
+    assert_eq!(offered(&["qaa-FI", "qaa-SE"]), [], "both installed");
+    install("qab", "qvorl");
+    assert_eq!(offered(&["qab-FI", "qab-NO", "qab"]), [offer("qab-FI", "qab-fi")], "beside the pack of the language alone");
+
+    // Where the system has a dictionary of the region, that one spells the type and nothing is offered.
+    for (tag, other, own) in [
+        ("pt-PT", "pt-br", "pt-pt"),
+        ("pt-AO", "pt-br", "pt-pt"),
+        ("pt-BR", "pt-pt", "pt-br"),
+        ("de-CH", "de", "de-ch"),
+        ("de-DE", "de-ch", "de"),
+        ("de-AT", "de-ch", "de-at"),
+        ("es-MX", "es", "es-mx"),
+        ("es-ES", "es-mx", "es"),
+        ("es-AR", "es", "es-ar"),
+        ("es-US", "es-ar", "es-us"),
+        ("es-PH", "es-mx", "es"),
+        ("it-CH", "it", "it-ch"),
+        ("sv-SE", "sv-fi", "sv"),
+        // The three-letter code names the same packs.
+        ("swe-SE", "sv-fi", "sv"),
+        ("swe-FI", "sv", "sv-fi"),
+    ] {
+        install(other, "qvorl");
+        let by_other = knows("qvorl", tag);
+        let expected: Vec<_> = by_other.then(|| offer(tag, own)).into_iter().collect();
+        assert_eq!(offered(&[tag]), expected, "{tag} beside {other}");
+        install(own, "qzarl");
+        assert_eq!(offered(&[tag]), [], "{tag} with {own} installed");
+        assert!(!by_other || (knows("qzarl", tag) && !knows("qvorl", tag)), "{tag} is spelled from {own}");
+        remove(other);
+        remove(own);
+    }
+    // A region's own pack, or another Latin American one for Peru, matches better than Germany's `de` or Spain's `es`,
+    // which would replace it.
+    for (tag, used) in [("de-AT", "de-at"), ("es-CL", "es-cl"), ("es-PH", "es-ph"), ("es-PE", "es-cl")] {
+        install(used, "qvorl");
+        assert_eq!(offered(&[tag]), [], "{tag} with only {used} installed");
+        remove(used);
+    }
+    // The pack of the region would leave the type spelled from the installed one.
+    for (tag, used, own) in [("de-AT", "de", "de-at"), ("es-AR", "es-mx", "es-ar"), ("es-PH", "es", "es-ph")] {
+        install(used, "qvorl");
+        assert_eq!(offered(&[tag]), [], "{tag} beside {used}");
+        let by_used = knows("qvorl", tag);
+        install(own, "qzarl");
+        assert_eq!(knows("qvorl", tag), by_used, "{tag} beside {used} and {own}");
+        remove(used);
+        remove(own);
+    }
+    // Portuguese of no region that writes as Brazil or Portugal does is served by either pack.
+    install("pt-pt", "qvorl");
+    assert_eq!(offered(&["pt", "pt-US"]), []);
 }
 
 /// Swedish area type on screen breaks a line at the pack's point once the pack is installed, and stops

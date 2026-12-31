@@ -58,10 +58,12 @@ use super::{
     text_param,
 };
 
+mod contents;
 mod read_room;
 mod relink_files;
 mod update_files;
 
+pub(crate) use contents::{LinkContents, Scanned};
 use read_room::ReadRoom;
 #[cfg(test)]
 pub(crate) use read_room::with_limit;
@@ -752,6 +754,11 @@ impl Found {
         }
     }
 
+    /// Whether the file has the size and the time that `link` keeps.
+    fn is_as_linked(&self, link: &LinkInfo) -> bool {
+        link.size == Some(self.size) && link.modified.is_some() && link.modified == self.modified
+    }
+
     /// Whether the file still has the contents whose size and hash `link` keeps, told without holding
     /// them. `None` when `link` keeps no hash, and when the file can't be read that way: [`Self::read`]
     /// then tells.
@@ -908,7 +915,7 @@ pub(crate) mod test_clock {
 
 /// The web build has no file times.
 #[cfg(target_arch = "wasm32")]
-fn settled(modified: Option<u64>) -> Option<u64> {
+pub(crate) fn settled(modified: Option<u64>) -> Option<u64> {
     modified
 }
 
@@ -1147,17 +1154,26 @@ fn find_file(g: &Group, base: LinkBase) -> Option<Found> {
 
 /// What [`probe`] tells of the file `f` found for group `g`. `scanned`: the images whose plate files the
 /// panel's worker found changed in the same document.
-fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
-    let l = &g.link;
-    if !g.plate_files.is_empty()
-        && (scanned.is_some_and(|ids| g.drawn_ids().any(|id| ids.contains(&id)))
-            || compare_plate_files(&g.plate_files, &f.path, scanned.is_none()) == PlateComparison::Changed)
-    {
+fn compare_file(g: &Group, f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+    if plates_changed(g, &f, scanned) {
         return (Status::Modified, Some(f));
     }
-    if l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified {
+    if f.is_as_linked(&g.link) {
         return (Status::Ok, Some(f));
     }
+    compare_contents(g, f)
+}
+
+/// Whether the plate files of group `g` beside its file `f` changed, with `scanned` as in [`compare_file`].
+fn plates_changed(g: &Group, f: &Found, scanned: Option<&BTreeSet<NodeId>>) -> bool {
+    !g.plate_files.is_empty()
+        && (scanned.is_some_and(|ids| g.drawn_ids().any(|id| ids.contains(&id)))
+            || compare_plate_files(&g.plate_files, &f.path, scanned.is_none()) == PlateComparison::Changed)
+}
+
+/// [`compare_file`] by the contents of the file, whatever its size and time tell.
+fn compare_contents(g: &Group, mut f: Found) -> (Status, Option<Found>) {
+    let l = &g.link;
     if g.document.is_some()
         && let Some(same) = f.has_contents_of(l)
     {
@@ -1173,24 +1189,47 @@ fn compare_file(g: &Group, mut f: Found, scanned: Option<&BTreeSet<NodeId>>) -> 
     (if same { Status::Ok } else { Status::Modified }, Some(f))
 }
 
-/// The status of the file of group `g` of `doc`, for the replies that show it. The Links panel and Preflight
-/// ask every two seconds, so a file is not held in memory where its size and hash tell whether it changed.
-/// One that has never been read is not read either: it is a modified file while it can be opened.
-fn shown_status(doc: &Document, g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+/// The status of the file of group `g` of `doc`, for the replies that show it. A file is not held in memory
+/// where its size and hash tell whether it changed. One that has never been read is not read either: it is a
+/// modified file while it can be opened.
+///
+/// The Links panel and Preflight ask on the UI thread every two seconds, with `scanned`: what a file's size
+/// and time do not tell is then as the link watch's worker found it last. The objects of a file that it has
+/// not compared since its size or time changed are added to `uncompared`. A file never compared counts as unchanged.
+fn shown_status(doc: &Document, g: &Group, base: LinkBase, scanned: Option<Scanned>, uncompared: &mut BTreeSet<NodeId>) -> (Status, Option<Found>) {
     let Some(mut f) = find_file(g, base) else { return (Status::Missing, None) };
     if is_unread(doc, &g.link, &g.key, g.document.is_some()) {
         let there = fileio::read_file_head(&f.path, 0).is_ok();
         return if there { (Status::Modified, Some(f)) } else { (Status::Missing, None) };
     }
     let l = &g.link;
-    let unchanged = l.size == Some(f.size) && l.modified.is_some() && l.modified == f.modified;
+    let plates = scanned.map(|scanned| scanned.plates);
+    if let Some(contents) = scanned.and_then(|scanned| scanned.contents) {
+        if plates_changed(g, &f, plates) {
+            return (Status::Modified, Some(f));
+        }
+        if f.is_as_linked(l) {
+            return (Status::Ok, Some(f));
+        }
+        let resized = l.hash.is_some() && l.size.is_some_and(|size| size != f.size);
+        let status = if resized && fileio::can_read(&f.path, f.size) {
+            Status::Modified
+        } else {
+            let (status, compared) = contents.status(g, &f).unwrap_or((Status::Ok, false));
+            if !compared {
+                uncompared.extend(g.drawn_ids());
+            }
+            status
+        };
+        return (status, (status != Status::Missing).then_some(f));
+    }
     if g.plate_files.is_empty()
-        && !unchanged
+        && !f.is_as_linked(l)
         && let Some(same) = f.has_contents_of(l)
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    compare_file(g, f, scanned)
+    compare_file(g, f, plates)
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -5502,7 +5541,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut missing, mut modified) = (0, 0);
     let mut links = vec![];
     for g in groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |_| true).iter().filter(|g| !g.ids.is_empty()) {
-        let (status, found) = shown_status(&st.doc, g, LinkBase::of(st), None);
+        let (status, found) = shown_status(&st.doc, g, LinkBase::of(st), None, &mut BTreeSet::new());
         missing += usize::from(status == Status::Missing);
         modified += usize::from(status == Status::Modified);
         let doc_path = LinkBase::of(st).doc;
@@ -6250,26 +6289,31 @@ fn linked_param(st: &crate::DocState, doc: &Document, p: &Value, cmd: &str) -> R
 /// variants too): its file's status, where it was found when away from its path, and whether the image
 /// or placed document shows its preview (each file probed once).
 pub(crate) fn statuses(st: &crate::DocState) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
-    statuses_with_plates(st, None)
+    document_statuses(&st.doc, LinkBase::of(st), None, &mut BTreeSet::new())
 }
 
-pub(crate) fn statuses_with_plates(st: &crate::DocState, scanned: Option<&BTreeSet<NodeId>>) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
-    document_statuses(&st.doc, LinkBase::of(st), scanned)
-}
-
+/// [`statuses`] of the linked files of `doc` (a document looking from `base`), with `scanned` and `uncompared`
+/// as [`shown_status`] takes them.
 pub(super) fn document_statuses(
     doc: &Document,
     base: LinkBase<'_>,
-    scanned: Option<&BTreeSet<NodeId>>,
+    scanned: Option<Scanned<'_>>,
+    uncompared: &mut BTreeSet<NodeId>,
 ) -> BTreeMap<NodeId, (Status, Option<String>, bool)> {
     let mut out = BTreeMap::new();
     for g in groups_by_file(doc, None, base, |_| true).iter().filter(|g| g.drawn_ids().next().is_some()) {
-        let (status, found) = shown_status(doc, g, base, scanned);
+        let (status, found) = shown_status(doc, g, base, scanned, uncompared);
         let found = found.map(|f| f.path).filter(|p| *p != g.link.path);
         let preview = previewing(doc, &g.key);
         out.extend(g.drawn_ids().map(|id| (id, (status, found.clone(), preview))));
     }
     out
+}
+
+/// The objects of `doc` whose linked files have never been read ([`is_unread`]).
+pub(super) fn unread_links(doc: &Document) -> BTreeSet<NodeId> {
+    let groups = groups(doc, None);
+    groups.iter().filter(|g| is_unread(doc, &g.link, &g.key, g.document.is_some())).flat_map(Group::drawn_ids).collect()
 }
 
 /// A linked separated image with fingerprints for some of its external plates.
@@ -6496,10 +6540,10 @@ fn dcs_transparency(d: &Document) -> BTreeSet<NodeId> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    list_with_plates(s, p, None)
+    list_scanned(s, p, None)
 }
 
-fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
+fn list_scanned(s: &Session, p: &Value, scanned: Option<Scanned>) -> Result<Value> {
     const C: &str = "links.list";
     let st = s.doc()?;
     let show = recorded_text(p, "show", C)?.unwrap_or("all");
@@ -6511,7 +6555,7 @@ fn list_with_plates(s: &Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) 
         return Err(bad(C, format!("sort `{x}`: name, kind, status or size")));
     }
     let interactions = if switch_or(p, "dcsTransparency", false, C)? { dcs_transparency(&st.doc) } else { BTreeSet::new() };
-    let statuses = statuses_with_plates(st, scanned);
+    let statuses = document_statuses(&st.doc, LinkBase::of(st), scanned, &mut BTreeSet::new());
     // The file size of each listed row's link, read only to sort by size.
     let mut sizes: BTreeMap<u64, u64> = BTreeMap::new();
     // The layer tree's objects, top first as the Layers panel lists them, then the others in the
@@ -7608,7 +7652,7 @@ fn placement_json(o: PlacementOptions) -> Value {
 }
 
 /// Link Info's fields of the linked file `l` (of object `id` of `st`) into `out`.
-fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
+fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, scanned: Option<Scanned>) {
     // Whether the path is shown is judged for the caller asking, before the opener's roots apply.
     let shown = path_shown(&l.path, LinkBase::of(st).doc);
     // A confined caller reads within its own roots; anyone else within what the caller that
@@ -7619,9 +7663,10 @@ fn file_fields(st: &crate::DocState, id: NodeId, l: &LinkInfo, out: &mut Value, 
 
 /// [`file_fields`]; without `shown`, the link's path (`path`, `link`) and folder (`location`)
 /// and the size and date the document keeps of its file are left out.
-fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value, scanned: Option<&BTreeSet<NodeId>>) {
+fn file_fields_here(st: &crate::DocState, id: NodeId, l: &LinkInfo, shown: bool, out: &mut Value, scanned: Option<Scanned>) {
     let base = LinkBase::of(st);
-    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, |g| shown_status(&st.doc, g, base, scanned).0);
+    let status_of = |g: &Group| shown_status(&st.doc, g, base, scanned, &mut BTreeSet::new()).0;
+    let status = groups(&st.doc, Some(&[id])).first().map_or(Status::Missing, status_of);
     let doc_path = base.doc;
     let path = fileio::document_path(&l.path, doc_path).ok();
     let stamp = path.as_deref().and_then(file_stamp);
@@ -7658,7 +7703,7 @@ fn scale_rotation(xf: Affine, (px, py): (f64, f64)) -> (Value, Value) {
 
 /// Link Info of placed document `id` (looked up in `doc`, the document of `st` as
 /// [`with_brush_art`] gives it).
-fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: bool) -> Result<Value> {
+fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: bool, scanned: Option<Scanned>) -> Result<Value> {
     let n = stored(doc, id).ok_or(crate::EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(pl) = &n.kind else { return Err(bad("links.info", format!("object {} is not a placed document", id.0))) };
     let mut out = document_row(doc, pl);
@@ -7686,15 +7731,15 @@ fn placed_info(st: &crate::DocState, doc: &Document, id: NodeId, metadata_only: 
     if let Some(o) = out.as_object_mut() {
         o.extend(fields.into_iter().map(|(k, v)| (k.to_string(), v)));
     }
-    file_fields(st, id, &pl.link, &mut out, None);
+    file_fields(st, id, &pl.link, &mut out, scanned);
     Ok(out)
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
-    info_with_plates(s, p, None)
+    info_scanned(s, p, None)
 }
 
-fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId>>) -> Result<Value> {
+fn info_scanned(s: &mut Session, p: &Value, scanned: Option<Scanned>) -> Result<Value> {
     const C: &str = "links.info";
     let metadata_only = match p.get("metadataOnly") {
         None => false,
@@ -7705,7 +7750,7 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
         let doc = with_brush_art(&st.doc);
         let id = linked_param(st, &doc, p, C)?;
         if image_of(&doc, id).is_none() {
-            return placed_info(st, &doc, id, metadata_only);
+            return placed_info(st, &doc, id, metadata_only, scanned);
         }
         if metadata_only {
             return Err(bad(C, "`metadataOnly` requires a placed document"));
@@ -7810,18 +7855,26 @@ impl Session {
             .is_some_and(|st| as_caller(st, || located_path(link, LinkBase::of(st)).is_some_and(|path| fileio::read_file_head(&path, 1).is_ok())))
     }
 
-    /// List links for a desktop view using the worker’s DCS content checks.
+    /// List links for a desktop view using the link watch worker's content checks. Reads no linked file.
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
-        self.plate_scan_requested = true;
+        self.link_checks_requested = true;
+        let contents = self.link_contents();
         let empty = BTreeSet::new();
-        let scanned = self.plate_checks_for_links().map_or(&empty, |checks| &checks.changed);
-        list_with_plates(self, p, Some(scanned))
+        let plates = self.plate_checks_for_links().map_or(&empty, |checks| &checks.changed);
+        list_scanned(self, p, Some(Scanned { plates, contents: Some(contents.as_ref()) }))
     }
 
-    /// Inspect a link for a desktop view using the worker’s DCS content checks.
+    /// Inspect a link for a desktop view using the link watch worker's content checks. Reads no linked file.
     pub fn links_view_info(&mut self, p: &Value) -> Result<Value> {
-        let scanned = self.plate_checks_for_links().map(|checks| checks.changed.clone()).unwrap_or_default();
-        info_with_plates(self, p, Some(&scanned))
+        self.link_checks_requested = true;
+        let contents = self.link_contents();
+        let plates = self.plate_checks_for_links().map(|checks| checks.changed.clone()).unwrap_or_default();
+        info_scanned(self, p, Some(Scanned { plates: &plates, contents: Some(contents.as_ref()) }))
+    }
+
+    /// What the link watch's worker last found of the active document's linked files.
+    pub(crate) fn link_contents(&self) -> Arc<LinkContents> {
+        self.active().map_or_else(Default::default, |st| Arc::clone(&st.link_contents))
     }
 
     fn plate_checks_for_links(&self) -> Option<&PlateChecks> {

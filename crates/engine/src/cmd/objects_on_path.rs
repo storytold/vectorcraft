@@ -455,6 +455,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("ids").is_some_and(|ids| !ids.is_null()) {
         check_editable(&s.doc()?.doc, &groups, C)?;
     }
+    // test-lint: allow kept-box the group keeps its objects where they are
     s.edit("Expand Objects on Path", |d, sel| {
         for g in &groups {
             d.node_mut(*g).ok_or(EngineError::NoNode(*g))?.extras_mut().objects_on_path = None;

@@ -100,6 +100,9 @@ PYEOF
 # The scripts the workflows run.
 python3 .github/scripts/tests/all.py
 
+# The check that starts the packaged app, against a stand-in app.
+python3 packaging/start-check-tests.py
+
 # The AppImage entry point: POSIX sh, and its CLI and GUI dispatch against stand-in binaries.
 shellcheck -s sh packaging/linux/AppRun
 python3 packaging/linux/apprun-tests.py

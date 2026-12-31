@@ -7914,6 +7914,29 @@ fn layers_reorder_of_an_object_named_like_the_sources_group_keeps_the_live_paint
     assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g), "the object stays where it was drawn");
 }
 
+#[test]
+fn layers_move_below_live_paint_sources_keeps_order_and_redo() {
+    use vectorcraft_tools::builder::{SOURCES_NAME, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let src = sources(&node(&s, g)).unwrap().id;
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    let a = line_across(&mut s, 50.0);
+    s.execute("object.setProps", &json!({"id": a.0, "name": SOURCES_NAME})).unwrap();
+    s.execute("node.move", &json!({"id": a.0, "parent": g.0, "index": 1})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "name": "Line"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let order = |s: &Session| node(s, g).children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    let before = order(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(before[..2], [src, a]);
+    s.execute("layer.move", &json!({"ids": [a.0], "target": src.0, "place": "below"})).unwrap();
+    assert_eq!(order(&s), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(node(&s, a).name.as_deref(), Some("Line"));
+}
+
 /// A path named `Face` that is dragged into a Live Paint group is not one of its faces: the face it
 /// covers keeps its own fill.
 #[test]
@@ -7983,7 +8006,7 @@ fn layers_drag_refuses_type_into_a_live_paint_group() {
     assert!(s.execute("node.move", &json!({"id": text.0, "parent": g.0, "index": 0})).is_err());
     assert!(s.doc().unwrap().doc == before.0, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
-    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "above"})).unwrap();
+    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "below"})).unwrap();
     assert_eq!(undo_label(&s).as_deref(), Some("Move Rows"));
     assert_eq!(s.doc().unwrap().doc.parent_of(text), layer);
     assert_eq!(faces(&node(&s, g)).len(), 3);
