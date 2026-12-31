@@ -145,7 +145,11 @@ fn each_copy_of_a_painted_piece_is_measured_with_its_own_shadow() {
     assert!(dark_at(&drawn, 185.0), "the shadow of the copy is drawn");
     let held = crate::drawn_bounds(&drawn, &plain).unwrap();
     assert!(held.y1 >= 154.9, "the copy ends at 75, and its shadow leaves 80 pt around it: {held:?}");
+    let visual = crate::fx::visual_bounds(&drawn.symbol_boxes(), &plain).unwrap();
+    assert!(visual.y1 >= 154.9, "so do the visual bounds, and the piece's own shadow leaves 40: {visual:?}");
     let d = with(d, brushed.clone());
+    let art = crate::fx::brush_art_bounds(&d.symbol_boxes(), &brushed).unwrap();
+    assert!(art.x1 > 235.0 && art.x1 < 245.0, "the brush art of the copy with its shadow: {art:?}");
     let b = crate::drawn_bounds(&d, &brushed).unwrap();
     assert!(b.x1 > 235.0 && b.x1 < 245.0, "the brush art of the copy ends at 160: {b:?}");
     let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &brushed).unwrap();

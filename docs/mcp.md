@@ -11510,7 +11510,8 @@ already walks Image Trace. Short agent entry points:
   command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
   shape with both a linked opacity mask and Crop Marks, a 3D effect, Vector Halftone, a live-effect plug-in that paints
-  listed after the Transform effect, a perspective, or both Crop Marks and a painted row with geometry effects of its own.
+  listed after the Transform effect or after the last visible Crop Marks effect before it, a perspective, or both
+  Crop Marks and a painted row with geometry effects of its own.
   The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
   is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them

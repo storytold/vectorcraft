@@ -7633,6 +7633,41 @@ fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
     assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(75.0, -25.0, 175.0, 75.0)]), "{boxes:?}");
 }
 
+/// Crop marks listed before a path's own live-effect plug-in that paints go once around the path without the
+/// plug-in, and each copy carries the shadow. Marks on an object whose fill has the plug-in go once around
+/// the object: one shadow then stays around the copies of a path, and each copy of a group carries its own.
+#[test]
+fn crop_marks_beside_a_painting_plugin_go_once_around_the_object() {
+    let id = "test.effects.copies.marks";
+    let piece = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    super::painted::install_painting(id, &json!({"objects": [{"path": shapes::rectangle(piece), "fills": [black]}]}));
+    let plugin = || fx(&format!("plugin.{id}"), json!({}));
+    let copying = || transform(json!({"moveH": 100, "copies": 1}));
+    let marked = || vec![shadow(10.0, 0.0, 0.0), crop_marks(), copying()];
+    let own = square(531, vec![shadow(10.0, 0.0, 0.0), crop_marks(), plugin(), copying()]);
+    let mut filled = group(531, vec![square(532, vec![])], marked());
+    let fill = FillLayer { effects: vec![plugin()], ..FillLayer::new(Paint::solid(Color::BLACK)) };
+    filled.appearance.items.push(AppearanceItem::Fill(fill));
+    for (what, n, around, shadows) in [
+        ("before a path's own plug-in", own, Some(Rect::new(0.0, 0.0, 50.0, 50.0)), 2),
+        ("a path with the plug-in on its fill", one_row(square(531, marked()), false, vec![plugin()]), Some(piece), 1),
+        ("a group with the plug-in on its fill", filled, None, 2),
+    ] {
+        let mut d = Document::new(400.0, 400.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n.clone()).unwrap();
+        let art = crate::crop_marks_art(Some(&d), &n).unwrap();
+        let marks = marks_in(&art);
+        assert_eq!(marks.len(), 1, "{what}: {marks:?}");
+        assert!(around.is_none_or(|r| rects_close(&marks, &[framed(r, 1.0)])), "{what}: {marks:?}");
+        let object = art.children().and_then(|members| members.first()).unwrap();
+        let drawn = shadows_in(&evaluated(object));
+        assert!(near(&drawn, &vec![(10.0, 0.0); shadows]), "{what}: {drawn:?}");
+    }
+    vectorcraft_plugins::registry::remove(id);
+}
+
 /// Each copy of a path or compound path carries the shadow and the crop marks listed before the copies
 /// around the 20 pt square that a live-effect plug-in paints for it: drawn, baked and measured with Use
 /// Preview Bounds. A plug-in on the fill runs in each copy, which carries the shadow too. The plug-in
@@ -7677,8 +7712,6 @@ fn each_copy_of_a_path_with_a_painting_plugin_carries_the_effects_before_it() {
         assert_eq!(crate::outer_effects(&n).len(), 3);
         assert_eq!(shadows_in(&evaluated(&n)), [(10.0, 0.0)]);
     }
-    // Crop marks before the plug-in go around the path without it, once.
-    assert!(crate::has_outer_crop_marks(&square(511, vec![crop_marks(), plugin(), copying()])));
     for (what, effects) in [
         ("marks after the plug-in", vec![plugin(), crop_marks(), copying()]),
         ("marks on both sides of the plug-in", vec![crop_marks(), plugin(), crop_marks(), copying()]),

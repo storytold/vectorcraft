@@ -330,9 +330,10 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// effects and Crop Marks around all the copies that the Transform effect at `t` makes: an effect that
 /// [`works_on_art`], or a live-effect plug-in that paints what it returns ([`painted_plugin`]) after `t` or
 /// after the last visible Crop Marks effect before `t`? The plug-in after `t` takes the copies together.
-/// The last visible Crop Marks effect before `t` goes around the art before any later plug-in.
-/// Marks on a copy go around all that the copy paints
-/// ([`crate::marks::carried_marks`]).
+/// Marks on a copy go around all that the copy paints ([`crate::marks::carried_marks`]), so marks listed
+/// before a plug-in, which go around the art without it, go once around the object. When no plug-in
+/// follows `t`, the copies of the object that [`crate::crop_marks_art`] draws inside those marks carry the
+/// raster effects.
 fn holds_copies(effects: &[Effect], t: usize) -> bool {
     let from = effects.iter().take(t).rposition(crate::marks::draws_marks).unwrap_or(t);
     effects.iter().any(works_on_art) || effects.iter().skip(from).any(|e| painted_plugin(e).is_some())
@@ -413,8 +414,10 @@ fn splits_at_copies(n: &Node) -> bool {
 }
 
 /// `n` without its Crop Marks when only its copies without them carry its raster effects, as those of the
-/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, and for a
-/// live object. `None` for any other object.
+/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, with a
+/// live-effect plug-in that paints what it returns after the marks ([`holds_copies`]), for a group or layer
+/// with a fill or stroke of its own that paints with geometry effects, and for a live object. `None` for any
+/// other object.
 pub(crate) fn carrying_without_marks(n: &Node) -> Option<Node> {
     if !crate::has_crop_marks(n) || splits_at_copies(n) {
         return None;
@@ -8972,9 +8975,11 @@ fn copies_follow(
 /// How many Transform effects of `n` split its effects so that their copies carry the raster effects and
 /// Crop Marks listed before them ([`copied_raster_at`]): `n` with the effects before the last of
 /// those splits again at the one before it. The art of [`copied_raster_art`] is that many groups of
-/// copies, one inside another. Counted in one pass: when the last one splits them, so does each
-/// earlier one that makes copies and has a raster effect that paints or Crop Marks before it, or a
-/// fill or stroke with raster effects that follow it.
+/// copies, one inside another. Counted in one pass: when the last one splits those of a symbol instance or
+/// live object, so does each earlier one that makes copies and has a raster effect that paints or Crop
+/// Marks before it, or a fill or stroke with raster effects that follow it. Only the art of those objects
+/// is told apart by the number. On a path or compound path, a live-effect plug-in between two of them can
+/// hold the copies of the earlier one ([`holds_copies`]), which is counted all the same.
 fn copying_splits(n: &Node) -> usize {
     let Some(last) = copied_raster_at(n) else { return 0 };
     let rows = has_followed_rows(n);
