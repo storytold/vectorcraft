@@ -467,7 +467,7 @@ pub(super) struct TextElement {
     mixed: Option<usize>,
     /// Its paths may have glyphs of several text objects.
     multiple_objects: bool,
-    /// The contours of the last glyph have a positive area.
+    /// The contours of the glyphs filled in the last path have a positive area.
     turns: bool,
     /// They are of a line of type: under a soft mask each path is masked on its own.
     pub(super) line: bool,
@@ -557,7 +557,7 @@ impl KeptGlyphs {
 
     /// Glyph `g` goes into the last element. When what is below it shows (`composites`), it doesn't
     /// share a path with a glyph whose contours turn the opposite way (another font's): the path
-    /// would have a hole where they overlap.
+    /// would have a hole where they overlap. An opaque one is turned round in the path they share.
     pub(super) fn join(&mut self, g: GlyphRun, composites: bool) {
         let shares = self.shares_path(&g, composites);
         let mut at = self.elements.len().saturating_sub(1);
@@ -576,7 +576,7 @@ impl KeptGlyphs {
         if g.stroke.is_some() || g.text.apart {
             self.closed_at = at;
         }
-        e.turns = kurbo::Shape::area(&g.path) > 0.0;
+        let turns = kurbo::Shape::area(&g.path) > 0.0;
         match e.runs.last_mut() {
             Some(r) if shares => {
                 if r.text.object != g.text.object {
@@ -584,10 +584,15 @@ impl KeptGlyphs {
                     e.multiple_objects = true;
                 }
                 r.text = GlyphText { spanned: r.text.spanned || g.text.spanned, replaces: r.text.replaces || g.text.replaces, ..g.text };
-                r.path.extend(g.path.iter());
+                if g.stroke.is_some() || turns == e.turns {
+                    r.path.extend(g.path.iter());
+                } else {
+                    r.path.extend(g.path.reverse_subpaths().iter());
+                }
             }
             _ => {
                 self.paths += 1;
+                e.turns = turns;
                 e.runs.push(g);
             }
         }
@@ -1380,6 +1385,32 @@ mod glyph_run_tests {
         let pair = |ctm: Affine| [0.0, 16.0].map(|x| GlyphRun { ctm, ..glyph(x, Some(line.clone())) });
         assert!(!may_overlap(&pair(Affine::IDENTITY)), "1.4 pt round each, 6 pt apart");
         assert!(may_overlap(&pair(Affine::scale_non_uniform(4.0, 0.25))), "4 pt wide on each side, of mean weight 2");
+    }
+
+    /// Opaque glyphs drawn alike share a path that has no hole where two overlap, whichever way the
+    /// contours of each turn. A third one that turns as the first does is not turned round.
+    #[test]
+    fn opaque_glyphs_that_turn_opposite_ways_fill_the_area_where_they_overlap() {
+        for reversed in [[false, false, false], [false, true, false], [true, false, true], [false, true, true]] {
+            let mut kept = KeptGlyphs::default();
+            for (i, (x, reversed)) in [0.0, 6.0, 12.0].into_iter().zip(reversed).enumerate() {
+                let mut g = glyph(x, None);
+                g.opacity = 1.0;
+                if reversed {
+                    g.path = g.path.reverse_subpaths();
+                }
+                if i == 0 {
+                    kept.start(g, false);
+                } else {
+                    kept.join(g, false);
+                }
+            }
+            assert_eq!(starts(&kept), [vec![(0.0, false)]], "{reversed:?}: one path");
+            let path = &kept.elements[0].runs[0].path;
+            // One glyph is from 0 to 10, the next from 6 to 16 and the last from 12 to 22.
+            let around = [3.0, 8.0, 11.0, 14.0, 20.0, 23.0].map(|x| kurbo::Shape::winding(path, kurbo::Point::new(x, 5.0)).abs());
+            assert_eq!(around, [1, 2, 1, 2, 1, 0], "{reversed:?}");
+        }
     }
 
     /// Two glyphs drawn alike whose contours turn opposite ways would cancel out where they overlap
