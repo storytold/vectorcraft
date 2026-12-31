@@ -2,8 +2,8 @@
 //! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
 //! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
 //! Hex Grid and its Gap (they set Space and Shift until one of those is edited; Match Shape Angle
-//! also sets Angle from the hexagon it repeats), Space, Shift,
-//! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
+//! also sets Rotation from the hexagon it repeats), Space, Shift,
+//! Content, Rotation, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout), Clipped Content and Distorted. The Sources section lists the shapes the
 //! Repeater repeats, chooses which of them each copy shows (Selection), and adds, replaces, removes and moves them
@@ -47,7 +47,10 @@ use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
 #[cfg(test)]
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
-use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless, sources::selection_option};
+use vectorcraft_ui_dialogs::panels::repeater::{
+    MAXIMUM_SCALE, MINIMUM_SCALE, RESIZE_COUNT_TEMPLATE_NOTE, ROTATION, TONE_ROTATION, follows_boundary_path, row, row_unless,
+    sources::selection_option,
+};
 
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
@@ -84,13 +87,10 @@ const RESIZE_COUNT_NOTE: &str = tl_later!(
     "Resizing this Repeater keeps the size of its copies and fits more or fewer of them. Fixed Tile Count fits the spacing to the new boundary. When off, resizing stretches the copies."
 );
 
-/// The reason [`RESIZE_COUNT`] gives while the Repeater has template areas.
-const RESIZE_COUNT_TEMPLATE_NOTE: &str = tl_later!("Resizing a Repeater that has a template always stretches its copies.");
-
 /// The icon and the English description of a flip of alternate grid `rows` (or columns) that is
 /// `horizontal` (or vertical) along the axes of a grid turned by `angle` degrees. The icon draws
 /// the grid rows or columns that the button mirrors as straight bands running across or down the
-/// page, following the direction of those lines at the grid's Angle, and shows the page direction
+/// page, following the direction of those lines at the grid's Rotation, and shows the page direction
 /// of the mirror. When the grid is nearer a quarter turn than upright ([`nearer_quarter_turn`]),
 /// its rows run nearer up and down the page, so the row and column icons swap. When Shift Y for a
 /// row flip or Shift X for a column flip is not a whole multiple of 200% (`staggered`), the mirrored
@@ -195,12 +195,6 @@ fn number_unless(
 
 /// The reason Scaled Path and Rotation give while [`follows_boundary_path`] is true.
 const OWN_PATH_NOTE: &str = tl_later!("Set Shape to Line, Ellipse or Rectangle to use this option.");
-
-/// Whether the copies follow the boundary's own path: Along Path with the Default shape. In Along Path,
-/// Scaled Path and Rotation are enabled for the other shapes.
-fn follows_boundary_path(layout: &str, path: &Value) -> bool {
-    layout == "alongPath" && path["shape"].as_str().unwrap_or("default") == "default"
-}
 
 fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
     // One undo step per patch, which can set several options together.
@@ -594,7 +588,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0).map(|v| json!({ key: v }))));
             }
             row(ui, tl!("Content:"), |ui, name| edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0).map(|v| json!({ "content": v }))));
-            row(ui, tl!("Angle:"), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
+            row(ui, tl!(ROTATION), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
             for (key, label) in [("fixedTileCount", tl!("Fixed Tile Count")), ("verticalFirst", tl!("Vertical First"))] {
                 let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
                 edits.extend(out.events.committed().map(|on| json!({ key: on })));
@@ -613,34 +607,36 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let distorted = flag("distorted");
             let rows_staggered = num("shiftY") % 200.0 != 0.0;
             let columns_staggered = num("shiftX") % 200.0 != 0.0;
-            Row::new().show(ui, |ui, _| {
-                for (key, label, rows, horizontal) in FLIPS {
-                    let label = tl!(label);
-                    let staggered = if rows { rows_staggered } else { columns_staggered };
-                    let (icon, description) = flip_look(rows, horizontal, num("angle"), staggered);
-                    let mut description = tl!(description).to_owned();
-                    if FLIPS.iter().any(|&(other, ..)| other != key && flag(other)) {
-                        description.push('\n');
-                        description.push_str(tl!(FLIP_COMBINE_NOTE));
+            row(ui, tl!("Flip:"), |ui, _| {
+                Row::new().show(ui, |ui, _| {
+                    for (key, label, rows, horizontal) in FLIPS {
+                        let label = tl!(label);
+                        let staggered = if rows { rows_staggered } else { columns_staggered };
+                        let (icon, description) = flip_look(rows, horizontal, num("angle"), staggered);
+                        let mut description = tl!(description).to_owned();
+                        if FLIPS.iter().any(|&(other, ..)| other != key && flag(other)) {
+                            description.push('\n');
+                            description.push_str(tl!(FLIP_COMBINE_NOTE));
+                        }
+                        if toned {
+                            description.push('\n');
+                            description.push_str(tl!(FLIP_TONE_NOTE));
+                        }
+                        if distorted {
+                            description.push('\n');
+                            description.push_str(tl!(FLIP_DISTORTED_NOTE));
+                        }
+                        #[cfg(test)]
+                        SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().push((key, icon)));
+                        let out = ToggleButton::new(label, Bind::given(flag(key)))
+                            .icon(IconId::new(icon))
+                            .icon_only()
+                            .tooltip(format!("{label}\n{description}"))
+                            .description(description)
+                            .show(ui);
+                        edits.extend(out.events.committed().map(|on| json!({ key: on })));
                     }
-                    if toned {
-                        description.push('\n');
-                        description.push_str(tl!(FLIP_TONE_NOTE));
-                    }
-                    if distorted {
-                        description.push('\n');
-                        description.push_str(tl!(FLIP_DISTORTED_NOTE));
-                    }
-                    #[cfg(test)]
-                    SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().push((key, icon)));
-                    let out = ToggleButton::new(label, Bind::given(flag(key)))
-                        .icon(IconId::new(icon))
-                        .icon_only()
-                        .tooltip(format!("{label}\n{description}"))
-                        .description(description)
-                        .show(ui);
-                    edits.extend(out.events.committed().map(|on| json!({ key: on })));
-                }
+                });
             });
         } else {
             let geometry = serde_json::from_value::<vectorcraft_doc::repeater::RepeaterGeometry>(r["geometry"].clone()).unwrap_or_default();
@@ -667,7 +663,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             let own_path = follows_boundary_path(layout, &r["pathOptions"]).then(|| tl!(OWN_PATH_NOTE));
-            row_unless(ui, tl!("Rotation:"), own_path, |ui, name| {
+            row_unless(ui, tl!(ROTATION), own_path, |ui, name| {
                 edits.extend(number_unless(ui, name, num("angle"), "°", -360.0..=360.0, own_path).map(|v| json!({ "angle": v })));
             });
         }
@@ -687,7 +683,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         }
         let unscaled = (r["scaling"] != "backdropContent").then(|| tl!("Set Scaling to Backdrop Content to use this option."));
-        for (key, heading) in [("scaleMin", tl!("Scale Min:")), ("scaleMax", tl!("Scale Max:"))] {
+        for (key, heading) in [("scaleMin", tl!(MINIMUM_SCALE)), ("scaleMax", tl!(MAXIMUM_SCALE))] {
             row_unless(ui, heading, unscaled, |ui, name| {
                 edits.extend(number_unless(ui, name, num(key), "%", 0.0..=1000.0, unscaled).map(|v| json!({ key: v })));
             });
@@ -696,7 +692,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let out = Checkbox::new(Bind::given(rotate)).label(tl!("Rotate by Tone")).show(ui);
         edits.extend(out.events.committed().map(|on| json!({ "rotateByTone": on })));
         let unturned = (!rotate).then(|| tl!("Turn on Rotate by Tone to use this option."));
-        row_unless(ui, tl!("Tone Rotation:"), unturned, |ui, name| {
+        row_unless(ui, tl!(TONE_ROTATION), unturned, |ui, name| {
             edits.extend(number_unless(ui, name, num("toneRotation"), "°", -360.0..=360.0, unturned).map(|v| json!({ "toneRotation": v })));
         });
         let copies = r["copies"].as_u64().unwrap_or(0);
@@ -1865,7 +1861,7 @@ mod tests {
         }
     }
 
-    /// Typing a quarter turn into Angle swaps the icons in the open panel. The description of
+    /// Typing a quarter turn into Rotation swaps the icons in the open panel. The description of
     /// a horizontal row flip still names grid rows and now says the mirror is top to bottom.
     #[test]
     fn the_flip_icons_follow_an_angle_typed_into_the_panel() {
@@ -1881,7 +1877,7 @@ mod tests {
         });
         assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row left to right"));
 
-        panel.type_into("Angle", "90");
+        panel.type_into("Rotation", "90");
         assert_eq!(option(&panel, "angle"), json!(90.0));
         SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
         panel.frame();
@@ -1893,6 +1889,64 @@ mod tests {
             assert!(shown.contains(&("flipColumnsVertical", "dc-flip-rows-left-right")));
         });
         assert_eq!(panel.description("Flip Alternate Rows Horizontally").as_deref(), Some("Mirror every other grid row top to bottom"));
+    }
+
+    /// The flip buttons are on one line, start in the column of the fields and have a label beside them. They fit in a
+    /// panel of the narrowest width.
+    #[test]
+    fn the_flip_buttons_stand_in_the_field_column() {
+        let mut panel = panel();
+        for width in [300.0, crate::panel_docking::PANEL_MIN_WIDTH] {
+            panel.exact_window(egui::vec2(width, 900.0));
+            panel.frame();
+            panel.frame();
+            let field = panel.rect_role("Rotation", Role::SPIN_BUTTON);
+            let buttons = FLIPS.map(|(_, label, ..)| panel.rect(label));
+            assert!(buttons[0].left() >= field.left() - 1.0, "{width}: {buttons:?} start left of {field:?}");
+            assert!(buttons.windows(2).all(|pair| pair[0].right() <= pair[1].left()), "{width}: {buttons:?}");
+            assert!(buttons[1..].iter().all(|button| button.y_range() == buttons[0].y_range()), "{width}: {buttons:?}");
+            assert!(buttons[3].right() <= width, "{width}: {buttons:?}");
+            assert!(panel.painted("Flip").iter().any(|label| label.right() <= buttons[0].left()), "{width}: {:?}", panel.texts());
+        }
+    }
+
+    /// The panel shows the options it shares with Repeat Options in that dialog's order, which
+    /// `the_rows_are_in_the_order_of_the_panel` checks there.
+    #[test]
+    fn the_options_are_in_the_order_of_repeat_options() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({ "hexGrid": "auto" })).unwrap();
+        panel.exact_window(egui::vec2(300.0, 1600.0));
+        panel.frame();
+        panel.frame();
+        let labels = [
+            "Extent W",
+            "Extent H",
+            "Hex Grid",
+            "Gap",
+            "Space X",
+            "Space Y",
+            "Shift X",
+            "Shift Y",
+            "Content",
+            "Rotation",
+            "Fixed Tile Count",
+            "Vertical First",
+            "Resize Changes Copy Count",
+            "Flip",
+            "Copy Rotation",
+            "Colorizer",
+            "Scaling",
+            "Minimum Scale",
+            "Maximum Scale",
+            "Rotate by Tone",
+            "Tone Rotation",
+        ];
+        let tops = labels.map(|label| match panel.painted(label)[..] {
+            [at] => at.top(),
+            ref found => panic!("{label} is painted at {found:?}: {:?}", panel.texts()),
+        });
+        assert!(tops.is_sorted_by(|above, below| above < below), "{:?}", labels.iter().zip(tops).collect::<Vec<_>>());
     }
 
     /// Shift Y can stagger the grid rows, and Shift X can stagger the grid columns. A flip of
@@ -1925,7 +1979,7 @@ mod tests {
                     let shown = shown.borrow();
                     assert!(
                         shown.contains(&(key, expected.as_str())),
-                        "{label} with {shift_key} at {shift}% and Angle {angle} should show {expected}, but shows {shown:?}"
+                        "{label} with {shift_key} at {shift}% and Rotation {angle} should show {expected}, but shows {shown:?}"
                     );
                 });
             }
