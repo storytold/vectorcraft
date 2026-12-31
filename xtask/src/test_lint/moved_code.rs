@@ -404,11 +404,11 @@ struct Scan<'a> {
 }
 
 /// What a declaration is, up to its last byte, with the braces of its body.
-struct Declared {
-    kind: &'static str,
-    name: String,
-    end: usize,
-    body: Option<(usize, usize)>,
+pub(super) struct Declared {
+    pub(super) kind: &'static str,
+    pub(super) name: String,
+    pub(super) end: usize,
+    pub(super) body: Option<(usize, usize)>,
 }
 
 impl Scan<'_> {
@@ -478,17 +478,21 @@ impl Scan<'_> {
 }
 
 /// The `]` of the attribute that starts at `at`.
-fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
+pub(super) fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
     let rest = m.get(at..)?.strip_prefix(b"#")?;
     let inner = usize::from(rest.starts_with(b"!"));
     let open = skip_ws(m, at + 1 + inner);
     (m.get(open) == Some(&b'[')).then(|| matching(m, open)).flatten()
 }
 
-/// The declaration or macro call at `at` of masked code, after its attributes.
-fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
+/// The declaration or macro call at `at` of masked code, after its attributes. The name of a raw identifier such
+/// as `r#type` keeps its `r#`.
+pub(super) fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
     let name_from = |at: usize| {
-        let (start, end) = name_at(m, at);
+        let (start, mut end) = name_at(m, at);
+        if &m[start..end] == b"r" && m.get(end) == Some(&b'#') {
+            end = name_at(m, end + 1).1;
+        }
         (String::from_utf8_lossy(&m[start..end]).into_owned(), end)
     };
     loop {
@@ -515,7 +519,9 @@ fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
             }
             b"static" => return statement(m, "static", name, name_end),
             b"type" => return statement(m, "type", name, name_end),
-            b"use" | b"crate" => return statement(m, "use", String::new(), end),
+            b"use" => return statement(m, "use", String::new(), end),
+            // `extern crate name;`, and not the path of a macro call such as `crate::make! { … }`.
+            b"crate" if !m[after..].starts_with(b"::") => return statement(m, "use", String::new(), end),
             b"fn" => return block(m, "fn", name, name_end),
             b"struct" => return block(m, "struct", name, name_end),
             b"enum" => return block(m, "enum", name, name_end),
@@ -971,7 +977,9 @@ mod tests {
         let c = "crates/c/src/tests.rs";
         assert_eq!(since(&[(A, WAITS)], &[(B, WAITS), (c, WAITS)]), [sleep(c, 4)], "one removal stands for one addition");
         let twice = format!("{WAITS}\n{WAITS}");
-        assert_eq!(since(&[(A, WAITS)], &[(A, &twice)]).len(), 1, "beside the code it copies");
+        // Two tests with one name are a hit of `name-clash` too.
+        let sleeps = since(&[(A, WAITS)], &[(A, &twice)]).into_iter().filter(|(.., rule)| *rule == "sleep").count();
+        assert_eq!(sleeps, 1, "beside the code it copies");
     }
 
     #[test]

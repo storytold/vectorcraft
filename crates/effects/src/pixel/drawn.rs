@@ -15,7 +15,7 @@ use super::brushstrokes::MARGIN;
 use super::patches::{Canvas, FAINT};
 use super::pixelate::{Place, value_noise};
 use super::texture::{Light, Texture, premultiply};
-use super::{Channels, Gauss, PixelSpace, box_plane, near_plane, transpose};
+use super::{Channels, Gauss, PixelSpace, box_plane, near_plane, transpose, turned_back};
 
 const SALT_PENCIL: u64 = 304;
 const SALT_THREAD: u64 = 200;
@@ -46,13 +46,15 @@ const THREAD: f64 = 2.95;
 type Plane = Vec<f32>;
 
 /// A surface that a filter paints on: `texture` scaled by `scaling` (0.5..2), in relief as strong
-/// as `relief` (0..50), lit from `light`, its heights turned over by `invert`.
+/// as `relief` (0..50), lit from `light` on the page, its heights turned over by `invert`. `turn`
+/// turns the surface and what the filter draws along it ([`super::pattern_turn`]).
 pub(super) struct Surface<'a> {
     pub(super) texture: &'a Texture,
     pub(super) scaling: f64,
     pub(super) relief: f64,
     pub(super) light: Light,
     pub(super) invert: bool,
+    pub(super) turn: Affine,
 }
 
 impl Surface<'_> {
@@ -60,12 +62,13 @@ impl Surface<'_> {
         self.scaling.is_finite() && self.scaling > 0.0 && self.relief.is_finite()
     }
 
-    /// How much light (-1..1, 0 for a level surface) each pixel of `place` gets.
+    /// How much light (-1..1, 0 for a level surface) each pixel of `place` gets, which `turn` carries
+    /// ([`Art::carry`]).
     fn shades(&self, place: &Place) -> Plane {
-        let toward = self.light.toward();
-        let turn = if self.invert { -1.0 } else { 1.0 };
+        let toward = turned_back(self.turn, self.light.toward());
+        let side_up = if self.invert { -1.0 } else { 1.0 };
         // Canvas threads finer than two pixels fade instead of aliasing.
-        let fade = (1.5 * self.scaling / place.px).min(1.0) * turn;
+        let fade = (1.5 * self.scaling / place.px).min(1.0) * side_up;
         // Slopes over a quarter point of the surface, or half a pixel where pixels are larger.
         let step = (0.25f64).max(0.5 * place.px / self.scaling);
         let mut out = Vec::with_capacity(place.w * place.h);
@@ -81,7 +84,7 @@ impl Surface<'_> {
                     -(side + upright) * fade
                 } else {
                     let d = toward * step;
-                    (self.texture.height(p - d) - self.texture.height(p + d)) / step * turn
+                    (self.texture.height(p - d) - self.texture.height(p + d)) / step * side_up
                 };
                 out.push(if shade.is_finite() { shade.clamp(-1.0, 1.0) as f32 } else { 0.0 });
             }
@@ -156,7 +159,7 @@ impl Art {
     }
 
     /// Lay out what is drawn from here on in `space` as `turn` carries it ([`PixelSpace::carried`]). The
-    /// object's bounds and its surface lie along the page's axes, so they are read before.
+    /// object's bounds lie along the page's axes, so they are read before.
     fn carry(&mut self, space: &PixelSpace, turn: Affine) {
         if let Some(place) = Place::new(&space.carried(turn), self.w, self.h) {
             self.place = place;
@@ -849,17 +852,9 @@ pub(super) fn rough_pastels_reach(length: f64) -> f64 {
 /// Rough Pastels: the object under strokes that drag its colors up to the right, farther for a
 /// higher `length` (0..40). The `surface` breaks them up: its raised parts keep the object's own
 /// colors. A higher `detail` (1..20) makes each stroke stand out more from those beside it. The
-/// white of the paper within the object's bounds is dragged in as well. `turn` turns the strokes and
-/// not the surface. Coverage is kept.
-pub(super) fn rough_pastels(
-    px: &mut [[u8; 4]],
-    w: usize,
-    h: usize,
-    space: &PixelSpace,
-    (length, detail): (f64, f64),
-    turn: Affine,
-    surface: &Surface,
-) {
+/// white of the paper within the object's bounds is dragged in as well. The strokes turn with the
+/// surface. Coverage is kept.
+pub(super) fn rough_pastels(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (length, detail): (f64, f64), surface: &Surface) {
     if ![length, detail].iter().all(|v| v.is_finite()) || !surface.usable() {
         return;
     }
@@ -871,13 +866,13 @@ pub(super) fn rough_pastels(
             color[k] = continued.map_or(255.0, |k| color[k]);
         }
     }
+    art.carry(space, surface.turn);
     let detail = detail.clamp(1.0, 20.0);
     let long = drag_length(length);
     // How much of a stroke each pixel shows: about two fifths on level ground, and all of it or none
     // where the surface is steep.
     let deep = 0.15 * surface.relief.clamp(0.0, 50.0) as f32;
     let strokes: Plane = surface.shades(&art.place).into_iter().map(|shade| (0.4 - deep * shade).clamp(0.0, 1.0)).collect();
-    art.carry(space, turn);
     // Pastel has more contrast than the art, around a middle gray that keeps its tone. Black ink gets
     // none: with the other inks' it would count twice.
     let (contrast, middle) = (if art.black_ink() { 1.0 } else { 1.4 }, 113.0);
@@ -1013,6 +1008,7 @@ pub(super) fn underpainting(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixe
         art.map(|_, _, k| if cover[k] > 0.0 && hue_total[k] > 0.0 { sum[k] / hue_total[k] } else { hue(k) })
     });
     let strength = (52.0 * (texture_coverage.clamp(0.0, 40.0) / 16.0).powf(0.42) * (surface.relief.clamp(0.0, 50.0) / 4.0).powf(0.7)) as f32;
+    art.carry(space, surface.turn);
     let shades = surface.shades(&art.place);
     // The brush lays on the softened tones, with the light on the surface, where they differ from the
     // plain ones. A fifth of the plain tone always shows, so that shapes keep a faint outline.
