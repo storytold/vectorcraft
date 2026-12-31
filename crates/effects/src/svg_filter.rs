@@ -1688,9 +1688,29 @@ fn in_user_units(xml: &str, region: Rect, b: Rect) -> Option<String> {
     edited(xml, edits)
 }
 
-/// How many boxes `v`, a side of a subregion in units of the object's box, is as usvg reads it: a percentage as
-/// that share of the box, and a length with another unit as its number of user units. `None` when `v` isn't a
-/// length: usvg then ignores the side.
+/// Filter `xml` (a rebuilt one, [`rebuilt`]) whose primitives are in units of the object's box, with each side
+/// that an `feFlood` or `feImage` leaves out set to that of `region`, the filter's region in those units. That is
+/// the default in Filter Effects (<https://www.w3.org/TR/filter-effects-1/#FilterPrimitiveSubRegion>), but some
+/// SVG viewers take the object's box for these two. `None` when a side of `region` isn't finite.
+fn with_region_sides(xml: &str, region: [f64; 4]) -> Option<String> {
+    if !region.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (wrapped, head) = wrap(xml);
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let f = filter_element(&doc).ok()?;
+    let mut edits = vec![];
+    for n in primitives_of(f).into_iter().filter(|n| matches!(n.tag_name().name(), "feFlood" | "feImage")) {
+        let left_out = |k: &str| n.attribute(k).and_then(boxes_of).is_none();
+        let set = SIDES.into_iter().zip(region).filter(|(k, _)| left_out(k)).map(|(k, v)| (k, v.to_string())).collect();
+        set_attributes(n, head, set, &mut edits)?;
+    }
+    edited(xml, edits)
+}
+
+/// How many boxes `v`, a side of a region or a subregion in units of the object's box, is as usvg reads it: a
+/// percentage as that share of the box, and a length with another unit as its number of user units. `None` when
+/// `v` isn't a length: usvg then ignores the side.
 fn boxes_of(v: &str) -> Option<f64> {
     use svgtypes::LengthUnit as Unit;
     let l = <svgtypes::Length as std::str::FromStr>::from_str(v).ok()?;
@@ -2054,9 +2074,8 @@ fn repeat_edges(canvas: &mut tiny_skia::Pixmap, cells: Rect) {
 /// a coarser canvas? `true` when a primitive takes a size from the box
 /// (`primitiveUnits="objectBoundingBox"`) or from the region (an `feImage`, an `feTurbulence` that
 /// stitches its tiles, and one with only one of `x` and `width` or of `y` and `height`, whose other
-/// side comes from the results it reads or the region), and when
-/// usvg can read the region otherwise than [`region_length`] does: a length with a unit in the
-/// object's box, and a value with a space in it.
+/// side comes from the results it reads or the region), and when a side of the region is a length with a
+/// unit in the object's box or has a space in it.
 fn fitted(f: roxmltree::Node, user: bool) -> bool {
     let sized_by_region = |n: roxmltree::Node| {
         let one_of = |at: &str, size: &str| n.has_attribute(at) != n.has_attribute(size);
@@ -2084,14 +2103,16 @@ enum Length {
 }
 
 /// A length of a filter region, whose default is the fraction `default`: in the object's bounding
-/// box (`user` false), a fraction or a percentage of the box, an absolute length as the fraction that its
-/// number of user units is, as usvg reads it, and the default for anything else; in user
+/// box (`user` false), as many boxes as usvg reads ([`boxes_of`]), and the default for anything else; in user
 /// space, a number or an absolute length (px, pt, pc, in, cm, mm) in user units. In user
 /// space a percentage, a length in em or ex, and a missing or unreadable length are measured
 /// against the object's box as well (the effect has no viewport or font of its own): a
 /// percentage as that share of the box, the others as the default.
 fn region_length(v: Option<&str>, default: f64, user: bool) -> Length {
     let Some(v) = v.map(str::trim) else { return Length::Box(default) };
+    if !user {
+        return Length::Box(boxes_of(v).filter(|n| n.is_finite()).unwrap_or(default));
+    }
     // Relative to the font (before the number is read: `e` also starts an exponent).
     if v.ends_with("em") || v.ends_with("ex") {
         return Length::Box(default);
@@ -2109,7 +2130,7 @@ fn region_length(v: Option<&str>, default: f64, user: bool) -> Length {
         "mm" => 96.0 / 25.4,
         _ => return Length::Box(default),
     };
-    if user { Length::User(number * per_unit) } else { Length::Box(number * per_unit) }
+    Length::User(number * per_unit)
 }
 
 /// An SVG filter effect: the filter's XML, how many points one of its units is, where its user
@@ -2430,6 +2451,15 @@ impl SvgFilterFx {
         Rect::new(x0, y0, x0 + len(w, b.width()), y0 + len(h, b.height()))
     }
 
+    /// [`Self::region_in`] in units of the box `b`, as `x`, `y`, `width` and `height`.
+    fn region_in_boxes(&self, b: Rect) -> [f64; 4] {
+        let [x, y, w, h] = self.region;
+        [(x, b.x0, b.width()), (y, b.y0, b.height()), (w, 0.0, b.width()), (h, 0.0, b.height())].map(|(l, from, size)| match l {
+            Length::User(v) => (v - from) / size,
+            Length::Box(k) => k,
+        })
+    }
+
     /// The part of `region` (the filter's, in its user space) that its last primitive's subregion
     /// keeps, without a size when the two don't meet.
     fn cut_in(&self, region: Rect) -> Rect {
@@ -2457,7 +2487,9 @@ impl SvgFilterFx {
 
     /// [`Self::written_xml`] for an object whose box without its strokes, which an SVG viewer measures, is
     /// `viewer_box`. When that is not `user_box`, the lengths of a shadow are in user units also when they are
-    /// past what SVG import reads, and `None` when they can't be written so.
+    /// past what SVG import reads, and `None` when they can't be written so. Lengths of a shadow that stay in
+    /// units of the box come with floods and images that fill the region ([`with_region_sides`]), if those fit
+    /// in the length limit.
     pub fn written_xml_on(&self, user_box: Rect, viewer_box: Option<Rect>) -> Option<String> {
         let form = self.svg11_form()?;
         let (w, h) = (1e-6 * user_box.width(), 1e-6 * user_box.height());
@@ -2476,7 +2508,9 @@ impl SvgFilterFx {
             }
         }
         let out = self.with_region(&form, user_box)?;
-        is_short_enough_written(&out, 0).then_some(out)
+        let short = |out: &String| is_short_enough_written(out, 0);
+        let sized = if self.boxed_shadow && has_size { with_region_sides(&out, self.region_in_boxes(user_box)) } else { None };
+        sized.filter(short).or_else(|| Some(out).filter(short))
     }
 
     /// Can SVG 1.1 output write the filter as a `<filter>` element ([`svg11`]) that SVG import

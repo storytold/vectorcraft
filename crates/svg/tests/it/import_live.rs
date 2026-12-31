@@ -2179,11 +2179,23 @@ fn a_kept_filter_uses_the_viewport_for_percentages_in_a_subregion() {
     // The width of this flood is lost in rounding beside its x, so it paints nothing.
     for (width, opacity) in [("0.0000000001px", "1"), ("0.0000000001px", "0"), ("0.0000000001%", "0")] {
         let thin = format!(r#"<feFlood x="100" y="0" width="{width}" height="50" flood-opacity="{opacity}" result="thin"/>"#);
-        let filter = format!(r#"<filter id="f">{thin}<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="thin"/></feMerge></filter>"#);
-        let (d, warnings) = open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)));
+        let turned = r#"<feColorMatrix in="SourceGraphic" type="hueRotate" values="120" result="art"/>"#;
+        let merged = |primitives: &str, art: &str| {
+            let filter = format!(r#"<filter id="f">{primitives}<feMerge><feMergeNode in="{art}"/><feMergeNode in="thin"/></feMerge></filter>"#);
+            open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)))
+        };
+        let (d, warnings) = merged(&format!("{thin}{turned}"), "art");
         assert!(warnings.is_empty(), "{warnings:?}");
         let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
-        assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{opacity}: {kept:?}");
+        assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{width}, {opacity}: {kept:?}");
+        let canvas = render_artboard(&d);
+        let (beside, over) = (canvas.over_white(80, 40), canvas.over_white(130, 40));
+        assert!(beside == over && over[0] < 200 && over[1] > 0, "{width}, {opacity}: the flood paints nothing: {beside:?}, {over:?}");
+        // Merged with the art alone, it leaves the art as it is, which opens without an effect.
+        let (d, warnings) = merged(&thin, "SourceGraphic");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(effect_ids(&d).is_empty(), "{width}, {opacity}");
+        assert_eq!(render_artboard(&d).over_white(130, 40), [255, 0, 0], "{width}, {opacity}");
     }
 }
 

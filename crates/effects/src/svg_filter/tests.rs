@@ -1207,12 +1207,14 @@ fn outset_is_how_far_the_region_reaches() {
     assert!((filter(json!({ "xml": font })).outset(b) - 10.0).abs() < 1e-9, "relative to the font");
     let default = r#"<filter id="d" filterUnits="userSpaceOnUse"><feOffset/></filter>"#;
     assert!((filter(json!({ "xml": default })).outset(b) - 10.0).abs() < 1e-9);
-    // In the bounding box, an absolute length is as many boxes as it has user units, and one relative to the
-    // font takes the default.
+    // In the bounding box, a length with a unit is as many boxes as it has user units. An em is 12 of them and
+    // an ex is 6. What isn't a length takes the default.
     let unit = r#"<filter id="u" x="-5mm"><feOffset/></filter>"#;
     assert!((filter(json!({ "xml": unit })).outset(b) - 100.0 * 5.0 * 96.0 / 25.4).abs() < 1e-6);
-    let font = r#"<filter id="e" x="-5em"><feOffset/></filter>"#;
-    assert!((filter(json!({ "xml": font })).outset(b) - 10.0).abs() < 1e-9);
+    for (x, reach) in [("-5em", 6000.0), ("-5ex", 3000.0), ("-5 mm", 10.0), ("-5q", 10.0)] {
+        let xml = format!(r#"<filter id="e" x="{x}"><feOffset/></filter>"#);
+        assert!((filter(json!({ "xml": xml })).outset(b) - reach).abs() < 1e-6, "{x}");
+    }
 }
 
 #[test]
@@ -1846,13 +1848,84 @@ fn a_boxed_shadow_keeps_a_subregion_with_units() {
     assert!(f.written_xml(huge).is_some_and(|out| out.contains(r#"primitiveUnits="objectBoundingBox""#)));
 }
 
-/// An absolute length in the region of a filter in units of the object's box counts as that many boxes.
+/// The region that usvg reads for filter `xml` on an object whose box is `b`, and the subregions of its primitives.
+fn read_regions(xml: &str, b: Rect) -> (usvg::NonZeroRect, Vec<usvg::NonZeroRect>) {
+    let id = check(xml).unwrap();
+    let svg = format!(
+        r#"<svg xmlns="{SVG_NS}" width="100" height="100"><defs>{xml}</defs><rect x="{}" y="{}" width="{}" height="{}" filter="url(#{id})"/></svg>"#,
+        b.x0,
+        b.y0,
+        b.width(),
+        b.height()
+    );
+    let tree = usvg::Tree::from_str(&svg, &options()).unwrap();
+    let read = first_filter(tree.root()).unwrap();
+    (read.rect(), read.primitives().iter().map(usvg::filter::Primitive::rect).collect())
+}
+
+/// A length with a unit in the region of a filter in units of the object's box counts as that many boxes, also
+/// one relative to the font. The written region is the one that the filter has when it is read.
 #[test]
 fn a_boxed_shadow_keeps_a_region_with_units() {
-    let xml = r#"<filter id="s" x="-0.5px" y="0" width="2px" height="1" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#;
-    let out = filter(json!({ "xml": xml })).written_xml(Rect::new(100.0, 0.0, 140.0, 20.0)).unwrap();
-    let doc = roxmltree::Document::parse(&out).unwrap();
-    assert_eq!(["x", "y", "width", "height"].map(|k| doc.root_element().attribute(k).unwrap()), ["80", "0", "80", "20"]);
+    let b = Rect::new(100.0, 0.0, 140.0, 20.0);
+    for (x, width, sides) in [("-0.5px", "2px", ["80", "0", "80", "20"]), ("-1em", "3ex", ["-380", "0", "720", "20"])] {
+        let xml = format!(r#"<filter id="s" x="{x}" y="0" width="{width}" height="1" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#);
+        let out = filter(json!({ "xml": xml })).written_xml(b).unwrap();
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        assert_eq!(["x", "y", "width", "height"].map(|k| doc.root_element().attribute(k).unwrap()), sides);
+        assert_eq!(read_regions(&out, b).0, read_regions(&xml, b).0, "{x}");
+    }
+}
+
+/// A shadow whose lengths stay in units of the box has a flood that fills the filter's region, for viewers that
+/// otherwise cut the flood to the object's box. The sides that a flood sets are kept.
+#[test]
+fn a_shadow_left_in_box_units_floods_the_whole_region() {
+    let b = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let regions = [
+        (r#"x="-1em" y="0" width="3em" height="150%""#, [-12.0, 0.0, 36.0, 1.5]),
+        (r#"filterUnits="userSpaceOnUse" x="-20" y="-800" width="80" height="12000""#, [-0.5, -0.1, 2.0, 1.5]),
+        ("", [-0.1, -0.1, 1.2, 1.2]),
+    ];
+    for (region, [x, y, w, h]) in regions {
+        let xml = format!(
+            r#"<filter id="s" {region} primitiveUnits="objectBoundingBox"><feFlood x="25%"/><feDropShadow in="SourceGraphic" stdDeviation="0.125"/></filter>"#
+        );
+        let out = filter(json!({ "xml": xml })).written_xml(b).unwrap();
+        let doc = roxmltree::Document::parse(&out).unwrap();
+        let root = doc.root_element();
+        assert_eq!(root.attribute("primitiveUnits"), Some("objectBoundingBox"), "{out}");
+        let floods: Vec<_> = root.children().filter(|n| n.tag_name().name() == "feFlood").collect();
+        let [own, shadow] = floods.as_slice() else { panic!("{out}") };
+        let sides = |n: &roxmltree::Node| ["x", "y", "width", "height"].map(|k| n.attribute(k).unwrap_or_default().to_string());
+        assert_eq!(sides(shadow), [x, y, w, h].map(|v| v.to_string()));
+        assert_eq!(sides(own), ["25%".to_string(), y.to_string(), w.to_string(), h.to_string()]);
+        // Every primitive of the shadow has the filter's region, which is also the one it is drawn with.
+        let (filled, subregions) = read_regions(&out, b);
+        assert_eq!(filled, read_regions(&xml, b).0);
+        let near = |r: &usvg::NonZeroRect| {
+            let sides = [(r.x(), filled.x()), (r.y(), filled.y()), (r.width(), filled.width()), (r.height(), filled.height())];
+            sides.iter().all(|(a, b)| (a - b).abs() < 0.01)
+        };
+        assert!(subregions.len() == 6 && subregions.iter().skip(1).all(near), "{filled:?}: {subregions:?}");
+    }
+}
+
+/// A shadow in units of the box is written without the sides of its flood when they would make the filter too
+/// long for import.
+#[test]
+fn a_shadow_at_the_size_limit_is_written_without_flood_sides() {
+    let xml = |name: &str| {
+        format!(
+            r#"<filter id="s" primitiveUnits="objectBoundingBox"><feOffset result="{name}"/><feDropShadow in="SourceGraphic" stdDeviation="0.125"/></filter>"#
+        )
+    };
+    let room = MAX_WRITTEN_XML - svg11(&xml("a")).unwrap().len();
+    let b = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let written = |name: String| filter(json!({ "xml": xml(&name) })).written_xml(b).unwrap();
+    let longest = written("a".repeat(room + 1));
+    assert!(longest.len() == MAX_WRITTEN_XML && longest.contains("<feFlood/>"), "{} bytes", longest.len());
+    assert!(written("a".repeat(room / 2)).contains("<feFlood height="));
 }
 
 /// Each input is written as the primitive it reads when drawn: a result name only usvg gives (to
