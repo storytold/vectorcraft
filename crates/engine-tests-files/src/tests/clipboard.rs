@@ -2931,7 +2931,32 @@ fn a_path_pasted_after_a_hidden_one_goes_next_to_the_selected_member() {
             want.insert(place, pasted[1]);
             assert_eq!(members(&s), want, "{command}, hidden compound path: {hidden_compound}");
             assert_eq!(doc(&s).parent_of(pasted[0]), doc(&s).parent_of(compound), "the hidden one goes beside the compound path");
+            let place_of = |id| doc(&s).position(id).expect("a place").1;
+            let behind = place_of(pasted[0]) < place_of(compound);
+            assert_eq!(behind, command == "edit.pasteInBack", "{command}, hidden compound path: {hidden_compound}");
         }
+    }
+}
+
+/// Hidden objects pasted beside a compound path keep their order, on the side the command names.
+#[test]
+fn hidden_objects_pasted_beside_a_compound_path_keep_their_order() {
+    for command in ["edit.pasteInBack", "edit.pasteInFront"] {
+        let mut s = session();
+        let hidden = [100.0, 140.0].map(|x| rect(&mut s, x, 100.0, 20.0, 20.0));
+        copy(&mut s, &hidden);
+        s.clipboard.nodes.iter_mut().for_each(|n| n.visible = false);
+        let made = [10.0, 40.0].map(|x| rect(&mut s, x, 10.0, 20.0, 20.0));
+        sel(&mut s, &made);
+        let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+        let member = doc(&s).node(compound).unwrap().children().unwrap()[0].id;
+        sel(&mut s, &[member]);
+        let pasted = ids_of(&s.execute(command, &json!({})).unwrap());
+        let places = [pasted[0], pasted[1], compound].map(|id| doc(&s).position(id).expect("a place").1);
+        assert!(places[0] < places[1], "{command}: {places:?}");
+        assert_eq!(places[1] < places[2], command == "edit.pasteInBack", "{command}: {places:?}");
+        assert_eq!(places[0] < places[2], command == "edit.pasteInBack", "{command}: {places:?}");
     }
 }
 

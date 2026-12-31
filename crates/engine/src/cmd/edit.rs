@@ -2375,10 +2375,16 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                         }
                         _ => {
                             let outer_par = d.parent_of(par_id);
-                            let beside_idx = d.position(par_id).map(|(_, i, _)| i + 1).unwrap_or(usize::MAX);
-                            let offset = *placed.entry(outer_par).or_default();
-                            *placed.entry(outer_par).or_default() += 1;
-                            let insert_idx = if beside_idx == usize::MAX { usize::MAX } else { beside_idx.saturating_add(offset) };
+                            let above = placed.entry(outer_par).or_default();
+                            let insert_idx = match d.position(par_id) {
+                                // Each object put behind the compound path moves it up by one.
+                                Some((_, i, _)) if back => i,
+                                Some((_, i, _)) => {
+                                    *above += 1;
+                                    i.saturating_add(*above)
+                                }
+                                None => usize::MAX,
+                            };
                             super::object::keep_pixel_aligned(&mut c, sc);
                             new_ids.push(d.insert(outer_par, insert_idx, c)?);
                         }

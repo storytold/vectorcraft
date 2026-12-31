@@ -476,13 +476,14 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
-    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? Vertical type and type on
-    /// a path draw no such bars ([`vectorcraft_text::decorations`]).
+    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
+    /// wider than a line break and has none. Vertical type and type on a path draw no such bars
+    /// ([`vectorcraft_text::decorations`]).
     fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
         let draws_bars = !t.vertical && !matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. });
         t.runs.iter().filter(|r| r.inline.is_none()).any(|r| {
             let barred = draws_bars && (r.style.underline || r.style.strikethrough);
-            !r.text.trim().is_empty() || (barred && r.text.contains(|c: char| !c.is_control()))
+            !r.text.trim().is_empty() || (barred && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'))
         })
     }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
