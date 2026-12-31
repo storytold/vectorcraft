@@ -358,7 +358,7 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     // Measured in the fonts it is placed with, for the center it is placed on.
     let plain = if place == "withoutStyles" {
         let into = &s.doc()?.doc;
-        let plain = PlainType::of(into);
+        let plain = PlainType::of(into).at_document_size();
         strip_styles(&mut t, &plain);
         measure(into, &mut t);
         Some(Arc::new(plain))

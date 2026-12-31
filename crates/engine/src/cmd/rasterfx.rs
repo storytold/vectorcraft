@@ -369,6 +369,11 @@ impl LeftOut {
         if !self.left_incomplete() || shown() {
             return self;
         }
+        self.without_incomplete_effects()
+    }
+
+    /// `self`, with the effects left incomplete so far forgotten.
+    pub(crate) fn without_incomplete_effects(self) -> Self {
         Self { incomplete: effects::incomplete_bakes(), ..self }
     }
 

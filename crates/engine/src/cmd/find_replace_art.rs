@@ -3047,7 +3047,8 @@ mod tests {
             pixels: None,
         };
         assert_eq!(super::image_label(&img, None), "/private/art/photo.png");
-        let roots = crate::file_access::AutomationRoots::new(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR"))], &[]).unwrap().unwrap();
+        let krate = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"));
+        let roots = crate::file_access::AutomationRoots::new(&[krate.as_path()], &[]).unwrap().unwrap();
         assert_eq!(crate::file_access::confine(Some(&roots), || super::image_label(&img, None)), "photo.png");
     }
 }

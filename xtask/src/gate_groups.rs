@@ -135,7 +135,8 @@ fn checked(names: &[&str]) -> Result<(), String> {
             selections.push((group.name, Selection::with_app(crates, &meta)?));
         }
     }
-    shards::check_features(&members, &selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>())
+    let selections = selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>();
+    shards::check_features(None, &members, &selections)
 }
 
 /// The workspace member [`APP`]; `meta` is `cargo metadata`'s output.

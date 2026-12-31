@@ -96,9 +96,16 @@ pub(super) fn warichu_sizes(t: &TextObject) -> std::borrow::Cow<'_, TextObject> 
     }
     let mut out = t.clone();
     for r in out.runs.iter_mut().filter(|r| stacked(&r.style)) {
-        r.style.size *= scale_factor(r.style.warichu_scale);
+        r.style.size = set_size(&r.style, t.vertical);
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// The size characters in style `st` are set at (in `vertical` type or not): a warichu character's
+/// size at its Warichu Settings Scale, any other character's own size. For flowed type, not type on a
+/// path.
+pub(super) fn set_size(st: &CharStyle, vertical: bool) -> f64 {
+    if stacked(st, vertical) { st.size * scale_factor(st.warichu_scale) } else { st.size }
 }
 
 /// The size of the line characters in style `st` sit in, from the styles [`warichu_sizes`] sets

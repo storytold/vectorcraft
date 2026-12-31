@@ -190,7 +190,7 @@ impl UpdateJob {
             let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
             Ok::<_, EngineError>((places, files))
         })?;
-        Ok(UpdateRead { links, places, files, paths, policies })
+        Ok(UpdateRead { links, places, files, paths, policies, left_out: Arc::default() })
     }
 }
 
@@ -201,9 +201,22 @@ pub struct UpdateRead {
     files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
+    /// See [`Self::leave_out`].
+    left_out: Arc<BTreeSet<u64>>,
 }
 
 impl UpdateRead {
+    /// Keeps objects `ids` as they are where the call does not name them: those in symbols, patterns and
+    /// opacity masks otherwise follow a named object that shows the same file.
+    pub fn leave_out(&mut self, ids: BTreeSet<u64>) {
+        self.left_out = Arc::new(ids);
+    }
+
+    /// The objects of [`Self::leave_out`].
+    pub(super) fn left_out(&self) -> Arc<BTreeSet<u64>> {
+        Arc::clone(&self.left_out)
+    }
+
     /// The links the objects named by the call had when the first job was made. `None` when it named none.
     pub fn links(&self) -> Option<&EmbedLinks> {
         self.links.as_ref()

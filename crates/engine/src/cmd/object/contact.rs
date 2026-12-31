@@ -833,28 +833,35 @@ fn holds_graphics_with_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
             continue;
         }
         let Some(symbol) = symbols.symbol(name) else { continue };
-        if symbols.has_effects(name) && has_area_effects(&symbol.art) {
+        // The art is drawn even when its outermost object is hidden.
+        if has_area_effects(&symbol.art, &mut left) {
             return true;
         }
-        left.extend(vectorcraft_doc::art_symbol_references(&symbol.art, true));
     }
     false
 }
 
-/// Does `n` or an object in it have a visible effect that can change its area, its own, one of a fill or stroke,
-/// or one of the frame or path of type? Raster effects, such as a drop shadow, and color adjustments cannot.
-fn has_area_effects(n: &Node) -> bool {
+/// Does `n` or an object drawn in it have a visible effect that can change its area, its own, one of a fill or
+/// stroke, or one of the frame or path of type? Raster effects, such as a drop shadow, and color adjustments
+/// cannot. Adds the symbols of the instances and inline graphics drawn in `n` to `symbols`.
+fn has_area_effects<'a>(n: &'a Node, symbols: &mut Vec<&'a str>) -> bool {
     let changes = |e: &vectorcraft_doc::Effect| e.visible && !effects::is_raster(&e.id) && !effects::is_adjustment(&e.id);
-    let mut found = false;
-    n.walk(&mut |c| {
-        let type_path = match &c.kind {
-            NodeKind::Text(t) => t.type_path_appearance(),
-            _ => None,
-        };
-        let mut looks = std::iter::once(&*c.appearance).chain(type_path);
-        found = found || looks.any(|a| a.effects.iter().chain(a.items.iter().flat_map(|item| item.effects())).any(changes));
-    });
-    found
+    let mut type_path = None;
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.push(symbol),
+        NodeKind::Text(t) => {
+            type_path = t.type_path_appearance();
+            symbols.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| g.symbol.as_str()));
+        }
+        _ => {}
+    }
+    let mut looks = std::iter::once(&*n.appearance).chain(type_path);
+    if looks.any(|a| a.effects.iter().chain(a.items.iter().flat_map(|item| item.effects())).any(changes)) {
+        return true;
+    }
+    // A blend and a compound path draw their hidden members too.
+    let all = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Compound { .. });
+    n.children().into_iter().flatten().filter(|c| all || c.visible).any(|c| has_area_effects(c, symbols))
 }
 
 /// The path segments of `n` itself.
@@ -1129,8 +1136,8 @@ mod tests {
 
     /// Without preview bounds, a compound shape that shows an inline graphic with effects that can change its
     /// area in a clip group is measured by its box, so a Transform effect in the art of the graphic does not
-    /// move its edge. With a graphic without effects or with a drop shadow alone, or in hidden type, it is
-    /// measured by its area, which the front square cuts.
+    /// move its edge. With a graphic without effects or with a drop shadow alone, in hidden type, or with the
+    /// effects on a hidden object in its art, it is measured by its area, which the front square cuts.
     #[test]
     fn a_compound_shape_with_inline_graphics_has_a_geometric_edge_without_their_effects() {
         use std::sync::Arc;
@@ -1155,6 +1162,7 @@ mod tests {
             ("Frame", moved.clone(), true, 150.0),
             ("Square", Some(("pathfinder.subtract", json!({}))), true, 150.0),
             ("Outer", None, true, 50.0),
+            ("Beside hidden", moved.clone(), true, 50.0),
             ("Square", moved, false, 50.0),
             ("Square", shadow.clone(), true, 50.0),
             ("Outer", shadow, true, 50.0),
@@ -1170,8 +1178,11 @@ mod tests {
             framed.kind = TextKind::Area { frame: art.path_data().unwrap().clone() };
             framed.type_path_paint = Some(Box::new((*art.appearance).clone()));
             let framed = Node::new(NodeId(9), NodeKind::Text(Box::new(framed)));
+            let hidden = [art.clone(), with_graphic(10, "Square")].map(|n| Arc::new(Node { visible: false, ..n }));
+            let [moved_art, moved_graphic] = hidden;
+            let beside_hidden = Node::group(NodeId(11), vec![Arc::new(square(12, 0.0, 10.0)), moved_art, moved_graphic]);
             let mut doc = Document::new(100.0, 100.0);
-            for (name, art) in [("Square", art), ("Outer", with_graphic(8, "Square")), ("Frame", framed)] {
+            for (name, art) in [("Square", art), ("Outer", with_graphic(8, "Square")), ("Frame", framed), ("Beside hidden", beside_hidden)] {
                 doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
             }
             let mut text = with_graphic(2, symbol);
