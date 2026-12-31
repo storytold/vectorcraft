@@ -2073,6 +2073,8 @@ while a long call runs (#2165, #2171, #2172):
   Anything else that arrives while a call has already run for two seconds is not queued behind it:
   it is answered with error `-32003` (`data.busy` names the running call, its request id and how
   long it has run) and was **not run**, so the client can retry later or cancel the running call.
+  The server marks a call as finished before it sends the reply, so a request sent after the reply
+  is not refused because of that call.
   Requests that arrive sooner than that queue and are answered in order, as before, so a client
   that sends a few quick calls together sees no difference. At most 64 lines wait; past that the
   server stops reading until the engine catches up.
@@ -2111,6 +2113,7 @@ The older names below remain listed because existing workflows use them.
 | `command_list` | Optional `filter` (or `query`), `menu` (a menu path substring, levels joined with ` > `), `enabled_only`, `brief` (no `params` text, `schema` or `inputSchema`); returns the command array for the backend in use (see [Command catalogue](#command-catalogue-headless-vs-remote)). A command with a parameter schema lists `schema` and `inputSchema` (see [Parameter schemas](#parameter-schemas)). `list_commands` lists the same commands; it takes `enabledOnly` and returns `{count, commands}` |
 | `command_run` | `id`, optional `params`; runs the command through the existing backend. An unknown key in `params` is an error that names it and the nearest key the command takes (`invalid parameters for `file.new`: unknown parameter `widht`; did you mean `width`?`), so a misspelt key no longer runs the command with its default (see [Parameter keys](#parameter-keys)). `run_command` runs a command the same way and takes its id as `command` |
 | `command_batch` | `steps: [{id, params?}]` (at most 256), optional `stop_on_error` (default true), `atomic` and `label`; returns `completed`, `failed`, `results: [{ok, result\|error}]` and `created` (the ids the `draw_path` / `draw_shape` steps made, in order). A step's `id` is a command id, or `draw_path` / `draw_shape` with that tool's arguments as `params` (checked as `tools/call` checks them; the step's result is the tool's, so `"$N.id"` is the new object). Each edit has its own undo step, or with `atomic: true` the batch's edits are one undo step named `label` (else after its first edit; `edit.undoGroup.begin`/`end` underneath), and the edits made in a document that a step opens or creates (`document.open`, `file.new`) are one undo step there, named the same, also when no document was open before the batch. In a document that was open before the batch and that a step switches to (`document.activate`), each edit stays its own undo step; failures set `isError`. A param string `"$N.path"` or `"$last.path"` takes a value from an earlier step's result (see `run` below). Kept step results total at most 8 MiB; past that the batch stops with the reason. This is the MCP tool, not the engine command `command.batch` (that one takes `commands: [{command, params}]` and is what the Actions panel plays); use `command_run` with `command.batch` when replaying a recorded action |
+| `list_documents` | No arguments. Returns `{documents: [{index, title, dirty}], activeIndex}` in the current session's tab order, using zero-based indices for `document.activate`. Titles are the displayed tab titles, not file paths. The list is empty and `activeIndex` is null when no documents are open. Read-only and available headless or connected to the desktop. Also available through the `document.list` command |
 | `doc_inspect` | Optional `depth`, `childLimit`, `ids`, `kind`, `limit`, `offset`; same summary as `inspect_document` |
 | `render_preview` | Optional `max_side` (1–4096, default 1024), `artboard` (0-based, default 0) and `traceViews`; inline PNG of that artboard without editing it, drawn as `export` draws a PNG with `background: "white"` at the scale that fits `max_side` (at most 1). With `traceViews: true`, Image Trace objects draw in the view set with `imageTrace.setView` (outlines, the source image…), as in the app's window; by default they draw their tracing result. Linked images and placed documents are drawn from their files, as the export draws them, the artboard's background color is drawn behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). Artboards too large to render within the allocation bound return a tool error |
 | `ui_inspect`, `ui_screenshot` | Connected desktop state/window capture; tool errors in headless mode. `ui_inspect` is the same call as `inspect_ui`, and `ui_screenshot` is `screenshot` with `window: true`. `ui_inspect`'s `perf` gives timings in milliseconds. `frameMs` is the last presented UI pass, with plug-in event handlers, and `renderMs` and `fps` are the canvas render time and the frame rate. The other fields describe the main window's last finished frame: `inputMs` is the work before its passes (the menu refresh and the commands the frame before fired that its passes did not run, such as those of the in-window menus, buttons, the palette and a floating document window's keys), which `frameMs` leaves out; `dockMs` is the panel area in its last pass (`panel_docking::show`: the docked and floating panels and the canvas group); `canvasMs` is every document canvas drawn in its last pass, with each floating document window counted by its own last pass; `passes` counts its UI passes, `passesMs` adds up the time the UI took in each of them (input handling, layout, the commands of the main window's keys that ran in that pass, and the plug-in event handlers after the pass), discarded passes included, and `discardReasons` lists each request the UI made in those passes to discard a pass as `file:line reason`, a request that egui's pass limit denied included. A pass that dispatched a key press to its command, or a tool key's release or repeat that changed the tool, asks to discard itself with the reason `app commands ran`, also when the command then changed nothing, so that egui draws the pass again with the command's result; when egui's pass limit denies it, the next frame shows the result. A rerun that the interface framework asks for after the UI is counted in `passes` but is not listed. `inputRuns` counts the times the work before a frame ran since the app started, and `accesskit` says whether the frame's last pass built an accessibility tree. `ui_screenshot` takes an optional `max_side` (1–4096), as `screenshot {window: true}` does: a capture whose longer side is larger is scaled down to `max_side` pixels on that side, and the reply's text gives the returned size as `width`/`height` and the capture's as `capturedWidth`/`capturedHeight`. Without `max_side` the full capture comes back. An optional `viewport` names the window to capture: `"main"` (the default), `"preferences"` for the Preferences window, or the id of any panel in a floating panel window (`"swatches"`); a non-string value, a window that is not open, or a floating window hidden by the screen mode, Tab, or Shift+Tab is an error. Shift+Tab keeps floating toolbars available. A floating panel embedded in the main window has no separate window to capture. Newly opened targets wait for their first draw, requesting a UI pass even when the main window is minimized or covered. Captures of floating windows wait for pending changes to screen mode or Tab visibility to reach the shell |
@@ -3670,10 +3673,13 @@ with a gain of 255 needs a recorded gain of exactly 255 to open live. A gain gre
 live when the recorded gain matches the filter's slope.
 
 In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
-If box-unit primitives or document styles make the origin of a step ambiguous, the list uses the fallback.
+A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If
+several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
-any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. If a region cannot be rewritten, a
+any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. When `primitiveUnits` is
+`userSpaceOnUse`, its default, a side of a primitive's subregion that is a percentage or has a unit is written in user
+units too. With `objectBoundingBox`, such a side stays in units of the object's box. If a region cannot be rewritten, a
 list of only `url()` filters keeps it as written, and a list with a CSS function uses the fallback. A list with a CSS
 function also uses the fallback in an alpha mask. SVGs shown as images cannot keep `svg.filter` effects, except those
 of an Inner Glow or a Feather that SVG export wrote from the path of an object, as for a stroked object or a group
@@ -3967,7 +3973,8 @@ while the dialog is open, `ui.dialogReset` returns an error naming it and leaves
 Raster exports default to the document's raster effects resolution. An explicit `scale` sets pixels per
 point (72 times that value in ppi); `options.ppi` wins over either scale option. CLI `run --export` and
 `convert` follow the same rule and accept `--ppi N` (which wins over `--scale N`). Documents at the
-default 72 ppi still use 72 ppi; use `--ppi 300` for print output from those documents.
+default 72 ppi still use 72 ppi; use `--ppi 300` for print output from those documents. A `--scale`, `--ppi`,
+`--width` or `--height` that is not a finite number above 0 is an error, also for formats that do not use it.
 
 Raster exports take more options in `options`: `ppi` (72, 150, 300…; stored in the file, except in GIF, WebP,
 JPEG XL and Targa), `background` (`transparent`, `white`, `black` or `"#rrggbb"`; `#rrggbbaa` and `#rgba` are refused; drawn under the finished art, so blend modes do not read it), `antiAlias` (`none`, `art`, `type`: text
@@ -4070,6 +4077,7 @@ paragraph (`/P`) for each type object that draws content. Everything else is mar
 marks. The reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of
 the stack to the top, and the frames of threaded text on one page together, in thread order, where the first of them
 painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
+have a color glyph that is too large or can't be used (the export warns, and draws its outline if it has one),
 are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
 stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
 or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
@@ -4972,8 +4980,9 @@ across strokes use process colors with a warning. So does an image whose own spo
 forbids the calculator functions used by DeviceN. In opacity mask art and composite print jobs, a Perceptual gradient
 that mixes a spot color with a stop other than paper white that the file writes in RGB or Lab, or with a tint of a spot
 swatch of one of those four names, also uses a process-color image. Along or
-across a stroke, the gradient is written as slices of linear gradients, not as an image. The points a slice needs
-between the gradient's stops are process colors. A slice leaves the spot ink out when it has a color other than paper
+across a stroke, the gradient is written as slices of linear gradients, not as an image. The slices are in the spot and
+process inks of the whole gradient, also between its stops. When one color space can't hold those, each slice is in the
+inks of the stops around its own piece. A slice leaves the spot ink out when one of those stops has a color other than paper
 white that the file writes in RGB or Lab, or mixes a tint of a spot swatch of one of those four names with another ink, and in a PDF/A export when it has any other color than the ink and paper
 white. A legacy `.ai` file gets the colors between a Perceptual gradient's stops as stops
 of their own, in process colors (at most 256, with a warning).
@@ -10388,12 +10397,12 @@ the shape of an earlier merge, also after an original shape has moved.
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
-a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
+a visible Rasterize effect also listed before that Transform effect, and one with
 Vector Halftone, a live-effect plug-in that paints (also one on a fill or stroke of the group's own), a
 perspective, or both Crop Marks and a painted fill or stroke with geometry effects of its own. The copies of the
 solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
-effect also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+effect also listed before that Transform effect or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
 group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
@@ -10420,14 +10429,19 @@ opacity masks and inline graphics in type do not change the areas.
 
 A geometry effect on an Intertwine group itself reshapes the objects and the parts drawn over others together, as it does
 in the plain group Object › Expand makes. The group's raster effects draw around all of that art, but each copy that a
-Transform effect makes carries the ones listed before that effect, unless the group has a linked opacity mask, visible
+Transform effect makes carries the ones listed before that effect, unless the group has visible
 Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that paints, a visible 3D effect listed after that
 Transform effect, or a visible Rasterize effect or
 color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
 exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
-overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
-and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+overlap areas are found before the group's own effects, so `at` and `area` take places on the objects as they are
+without them. The Intertwine tool, its highlight and its right-click menu work where the canvas draws the areas when the
+effects that reshape the group and the groups and layers around it are Transform effects without copies. With another
+geometry effect, a 3D effect or a Transform effect with copies on one of these objects, with Transform effects that
+flatten the art to a line or a point (such as `scaleH` 0), in Outline view and in a layer whose Preview is off, they
+too take places on the objects as they are without the effects. The areas of strokes scale
+with the Transform effect, also when it leaves the stroke widths as they are. A Transform effect with `random` on moves,
+scales and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
@@ -10449,7 +10463,12 @@ opacity and blend mode as the art in it. An image also needs the same changes to
 same stroke scale, Repeater color and changes to the objects in it (their fill, stroke, opacity and blend mode). The clip
 group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
-group like any other.
+group like any other. Inside such an object the clip group adds its shape once it is moved, reshaped or repainted without
+its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
+it draws like is deleted or moved to another object. This also holds when it is in a group without its member and that
+group is moved, reshaped or duplicated or gets a geometry effect. It stays without a shape when an edit changes only its
+member, both of them together, or only the stacking order, and so does the new one when it is duplicated together with
+another object, also in a group.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -11541,7 +11560,7 @@ already walks Image Trace. Short agent entry points:
   path in each copy, except that a painted row with a Transform effect that has Random on becomes the art it draws; the
   command is refused when that row's effects cannot be applied in full. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
-  shape with a linked opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints
+  shape with both a linked opacity mask and Crop Marks, a 3D effect, Vector Halftone, a live-effect plug-in that paints
   (also one on a painted row), a perspective, or both Crop Marks and a painted row with geometry effects of its own.
   The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
@@ -11985,10 +12004,18 @@ already walks Image Trace. Short agent entry points:
   stepIndex, batchStep?, command}]`, the first 1,000 such steps (`step` and `batchStep` count from 1, `actionIndex` and
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
-  characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  characters. An action whose `key` is not a function key, or whose `color` is not a color name, comes in without it. The
+  answer then also has `unknownOptions: [{action, actionIndex, option, value}]`, the first 1,000 of them (`option` is
+  `key` or `color`, and `value` is what the file holds as text, a value that is not text as its JSON, with control
+  characters replaced and cut at 80 characters), and `unknownOptionCount`, how many there are; the status bar
+  names the first such action and the count. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
+  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`,
+  `key` the action's function key as `{"key": 1 to 15, "cmd"?, "shift"?}` and `color` its Button Mode color (`red`, `orange`,
+  `yellow`, `green`, `blue`, `violet` or `gray`; an empty name or `null` is none), each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
-  `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
+  `{message, allowContinue}`. A missing or `null` `key` means no function key. The reader also accepts
+  `[key, cmd, shift]`. A key object with any field besides `key`, `cmd` and `shift` counts as an unknown key.
+  A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
   menu step is the id of a View or Window menu command that the app runs itself (`view.outline`, `view.zoomIn`,
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
@@ -12026,9 +12053,11 @@ already walks Image Trace. Short agent entry points:
   text (`.aia`); see "Action sets from other apps".
   `ui.actionSet.replace {path? | data?}` is the Actions panel menu's Replace Actions…. It reads the file at `path`, else
   a picked one, or the file's text `data`, as `ui.actionSet.load` does, with the same formats (`.vcactions` and `.aia`),
-  limits, errors and reports of left-out steps and unknown commands, and replaces every set in the panel, the built-in
+  limits, errors and reports of left-out steps, unknown commands, and unknown function keys and colors, and replaces every set in the panel, the built-in
   Default Actions set included, with the file's set, which keeps its name. It returns `{changed, set: 0, name,
-  actions}` with `unknownCommands` and `unknownCount`, or `skipped` and `leftOut`, as a load does. The set becomes
+  actions}`. Like a load, it includes `unknownCommands` and `unknownCount` only when there are unknown commands,
+  and `unknownOptions` and `unknownOptionCount` only when there are unknown function keys or colors.
+  It also reports `skipped` and `leftOut` as a load does. The set becomes
   current and selected, the panel's selected action and step and its expanded actions are cleared, and an open Set
   Options, New Action, Batch or step dialog that names a set closes; when the panel already holds only a set that saves
   alike, in that state, nothing changes, the set keeps its ids and `changed` is false. Omitted params count as `{}`.
@@ -13112,9 +13141,12 @@ to RGB colors along or across a stroke and in a composite print job, and to the 
 color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
 After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
 when PDF/X carries the destination's CMYK profile as its output intent.
-A gradient with a spot color along a stroke is written in process colors where the stroke has no
-spot ink of its own, between two stops or around a process stop, and knocks out the process inks below it there, with a
-warning. The parts in other inks than the ones they overlap knock out those parts instead of adding their inks to them.
+A gradient with a spot color along or across a stroke is written in its spot and process inks over the whole stroke.
+Where one color space can't hold them, each part is in the inks of the stops around it. When the stops are not in the order
+of their offsets, the parts don't use the inks of the whole gradient, and an end of a part between two stops, or a midpoint
+off center, is a process color. The parts that can't keep a spot ink are in process colors and knock out the process inks
+below them, with a warning. The parts in other inks than the ones they overlap knock out those parts
+instead of adding their inks to them.
 Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
 colors use all four process inks. In other files, solid colors that are written in RGB or Lab, grays in an RGB document,
 and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
@@ -14947,8 +14979,10 @@ discard overprints too, and with `overprints: "simulate"` the colors are process
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
 gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, and those with
-raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
+than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
+objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
@@ -15257,7 +15291,9 @@ made for the edit, it removes the pattern and every swatch of it, a color group'
 pattern becomes no paint: on art outside the editing layer, in opacity mask art, type runs, symbol definitions, graph
 designs, the series and label paints a graph keeps for its next redraw, other patterns' tiles, graphic and character
 styles and brush art, and in the fill, stroke and appearance new art takes. A pattern that `object.pattern.saveCopy` saved during the edit stays, with those paints cleared in its tile.
-For an existing pattern, Cancel puts the definition back as it was when editing started; when `pattern.options` renamed
+For an existing pattern, Cancel puts the definition back as it was when editing started, except that a tile with `sizeTileToArt`
+on is sized to its art when an edit gave a symbol that it shows another size meanwhile. When its type was measured
+again with other fonts, a tile that fitted its art before is sized to it too. When `pattern.options` renamed
 it during the edit, the old name comes back with its swatches and paints, unless another pattern, swatch or color group
 has taken that name. `pattern.delete {name}` clears the paints of the pattern in the same places and returns
 `{unpainted}`, the number of document paints it cleared; `names: [..]` deletes several patterns in one undo step. A `pattern.options` rename renames the paints in the same
@@ -15274,7 +15310,9 @@ keeps its default. In `pattern.options` and `object.repeat.options`, omitting a 
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` with
 `brickOffset` omitted sets the offset to 0.5; a brick `gridType` in `object.repeat.options` with `brickOffset` omitted
 keeps each selected brick grid's own offset and gives any other grid 0.5. While `sizeTileToArt` is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. The size of the art is that of its geometric bounds: paths
+and `height`, so a new `hSpacing` changes the tile's width. An edit that gives a symbol in the tile another size sizes
+the tile again as part of the same undo step. Measuring type again, for example after the fonts change, sizes it again too
+if it fitted its art before. The size of the art is that of its geometric bounds: paths
 without their strokes, the boxes of type and the frames of images. A symbol instance counts by its symbol's art, also in
 an envelope that draws that art past its own shape. Art too complex to measure that way is measured by the boxes of its
 symbols' art, and when that is too much work as well, an envelope counts by its shape. A side that is shorter than
@@ -16848,16 +16886,18 @@ over the amount a stop has there already, and a gradient of that swatch alone is
 so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
 no ink: a gradient with it is written in the colors its stops store, without the other spot inks. A PDF/A export, opacity mask art and a
 composite print job write a gradient of that swatch alone as a Separation shading, in the swatch's own color, and so is
-each slice of one along or across a stroke that needs no points between the stops. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
+each slice of one along or across a stroke. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
 space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
-draws with more is written in process colors, with a warning. Each slice of a gradient along or across a stroke has a
-space of its own. RGB and Lab stops of a DeviceN shading are written in
+draws with more is written in process colors, with a warning. The slices of a gradient along or across a stroke share one
+space when it holds the inks of the whole gradient. Otherwise each slice has a space for the inks of the stops around it. When
+the stops are not in the order of their offsets, each slice has a space for its own colors, which are process colors at an end
+between two stops and at a midpoint off center. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a
 spot swatch with one of those four names, at a tint above 0 % or with process `plates` above 0, with other inks, also when no stop is RGB or Lab: one from
-`Gold` to `Black` has no Gold ink there. So is each slice with such a color or mix of a
-gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
+`Gold` to `Black` has no Gold ink there. So is each slice of a gradient along or
+across a stroke when a stop around it has such a color or mix. A PDF/A export writes no DeviceN shadings: there
 a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Dithered fills, diamond gradients
 with a translucent stop, and conic gradients with more than 97 stops on their curve can export as images in the spot and
 process inks. Spot gradient images use process colors with a warning in PDF/A, opacity mask art, composite print jobs,
@@ -17417,11 +17457,11 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect,
-Vector Halftone, or a painted fill or stroke with
-geometry effects of its own; when a path, group, layer, blend, envelope, repeat, gradient mesh, Intertwine group or
-placed document has a live-effect plug-in that paints; when an effect that copies
-do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
+object has a 3D effect on a fill or stroke or listed after the Transform effect,
+or Vector Halftone; when an image, a symbol instance, type with inline graphics or in perspective, or a path,
+compound path or type with Crop Marks has a painted fill or stroke with geometry effects of its own; when a path, group, layer, blend, envelope,
+repeat, gradient mesh, Intertwine group or placed document has a live-effect plug-in that paints; when an effect that
+copies do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
 still has its filter, except on a blend, envelope, repeat, gradient mesh, Intertwine group or placed document, where one
 filter runs around the copies); when type or a symbol instance in perspective has Crop Marks listed there; when a blend,
 envelope, repeat, gradient mesh, Intertwine group or placed document has Crop Marks; and on a Shaper Group with a
@@ -17473,8 +17513,14 @@ and members. Scale Strokes & Effects scales
 (and its only raster effect if the region is measured against the object's box) and SVG import can store its user
 space again (`scale` and `axes` together within the import limits below), and when the object has no Rasterize effect
 and no other effect that is drawn as pixels, such as Radial Blur or a second SVG filter, with the object in a
-group that places the filter's user space and such a region written in user units. When `scale` isn't 1 or the effect
-has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
+group that places the filter's user space and such a region written in user units. A filter with an `feDropShadow` and
+`primitiveUnits="objectBoundingBox"` is kept in the same cases as one with such a region, with its lengths in user
+units too. When those are past the import limits below, an object that paints no farther than its shape keeps them in
+units of its box, and the sides that its floods and images leave out are written as those of the filter's region. The
+filter of another one, such as an object with strokes, is still written in user units and is left out with a warning
+when the SVG is opened again. If it can't be written in user units, because it gets longer than the import limit or a
+number is too large, SVG export leaves the filter out with a warning. When `scale` isn't 1
+or the effect has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
 group inside the filter whose transform is the inverse, so its strokes keep their widths; SVG import reads that back
 as the same `scale`, `origin` and `axes`. The filter is written in SVG 1.1
 terms: `feImage`'s reference as `xlink:href`; each `feDropShadow` as the blur, offset, flood, composite and merge that
@@ -17484,7 +17530,7 @@ the inputs `BackgroundImage`, `BackgroundAlpha`, `FillPaint` and `StrokePaint` a
 names no earlier result as the previous primitive's result;
 and an `feComposite` operator SVG 1.1 lacks, or `edgeMode` on a primitive other than `feConvolveMatrix`, left out, as
 the canvas draws them. A filter with an `feBlend` mode SVG 1.1 lacks (`overlay` and the others), an `feDropShadow`
-whose `flood-color` is `currentColor`, with `primitiveUnits="objectBoundingBox"` or of a result whose subregion comes
+whose `flood-color` is `currentColor` or of a result whose subregion comes
 from an `x`, `y`, `width` or `height`, or more than 64 primitives once its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
 one SVG import would not read, such as one longer than 64 KB without its images. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
 becomes an image. SVG import keeps a filter that the live effects (Drop Shadow, the
@@ -23340,17 +23386,19 @@ in the object's own list with it, or its own grid exceeds the size limits, Expan
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
 dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
 uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
-When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image or a
-symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
+When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type, an image, a
+symbol instance, a group, a layer or a live object such as a blend, they move the image that Rasterize makes of the art
+before them. When they make copies, with Random
 on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
 image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
 listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
 that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
-type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
-has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
-or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
+type, images and symbol instances in perspective, for a template layer, for a Shaper
+group, for a group, layer or live object inside a group or layer whose own geometry effects reshape it, and for type
+whose frame has effects, a brush, transparency, more than one fill or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
+frame, without its inline graphics, and a group or layer about the box of its members after their own geometry
+effects, without its ruler guides and, for a layer, without its hidden members, as a Transform effect without Rasterize does. Where the image is moved as described here, what a raster effect of the object's
 fills and strokes paints, such as a Drop Shadow, is part of the image and moves with its pixel grid, on the canvas and
 in PDF export, SVG export and Expand Appearance.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
@@ -24469,9 +24517,16 @@ insert's attribute on such a layer unless its insert names that same layer itsel
 not, whatever layer it takes from its placement). Without `mergeLayers`, each DXF layer holding art becomes a layer
 (off and frozen layers hidden, locked ones locked, non-plotting ones non-printing). Lines, polylines (arc segments from
 bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their size), solids and hatches become paths (solid
-hatches filled; hatches follow their island style (normal, outer, ignore), except that a hatch with too many boundary
-points to sort into islands is filled as if every loop were a boundary, with a warning, so an ignore-style hatch can
-keep its holes; gradient hatches filled with a linear or
+hatches filled. A non-associative solid hatch in the normal island style with straight polyline loops and no source
+entities becomes one filled path with the closed outlines immediately before it if they match its loops in order and
+share its layer, color and transparency. The outlines must take their lineweight and linetype by layer, and the layer
+must have the default lineweight (or the same weight as `$LWDEFAULT`) and a continuous linetype. Art on layer `0` in a
+block takes the looks of the layer each insert is on, so there every layer of the drawing must have them, also when all
+inserts are on such a layer. In a unitless drawing, a hatch that is a regular polygon in a circle or an ellipse
+stays apart from it unless it is as close to it as a flattened curve at the import's scale, or its number of corners is
+a multiple of 11, as in a circle that was imported and then exported. Hatches follow their island style (normal, outer, ignore),
+except that a hatch with too many boundary points to sort into islands is filled as if every loop were a boundary,
+with a warning, so an ignore-style hatch can keep its holes; gradient hatches filled with a linear or
 radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
 and dots and stroked at the lineweight without the linetype; a pattern hatch with no usable pattern lines, with more
 than 20,000 dashes, 200,000 boundary edges or 20,000,000 clipping and dash steps, or past the drawing's budget of
@@ -29014,14 +29069,20 @@ value rejects the edit. The overrides apply to the targeted paragraphs and are s
 `type.mojikumiSets.set {sets: [{name, from?, base, rules?}]}` replaces the active document's custom Mojikumi sets as one
 undo step, and records none when nothing changes. `base` is one of the values above, and `rules` is `{previousClass:
 {nextClass: {minimum, desired, maximum, priority}}}`: the space between two kinds of character in thousandths of an em,
-where a lower priority number is adjusted first. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`,
-`middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
-previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
-use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
-without a rule takes the spacing of `base`. A new set can't take the name of a built-in one. A set the document already
-has under such a name stays: `text.setFormat {mojikumi}` takes a value listed above as the built-in set (`betaGumi`), and
-the name in another case (`BETAGUMI`) as the document's. `from` names the set a renamed one replaces. Paragraphs and
-styles that use an edited set take its new rules and name, and those that use a set left out take its base.
+where a lower priority number is adjusted first. In horizontal type the em is measured at the Desired glyph scaling,
+which vertical type does not use. Between two characters it is the em of the middle dot `・` beside the gap, else of the
+full-width closing bracket, comma or full stop before it, else of the full-width opening bracket after it. Between two `・`
+it is the mean of their ems: with dots of 10 pt and 40 pt, a value of 500 is 12.5 pt. A gap without such a mark, as beside
+the half-width `･`, `､` or `｡`, uses the em of the character before it, or of the character after it where a
+character that is not East Asian comes before an East Asian one. At a line's start or end it is the em of the first or
+last character. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`, `middleDot`, `hiragana`,
+`katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a previous class and `lineEnd` as a next one for a line's ends; the
+other way round is refused. Type on a path does not use the rules, and neither does the line start of a right-to-left
+paragraph use a `lineStart` rule. A pair without a rule takes the spacing of `base`. A new set can't take the name of a
+built-in one. A set the document already has under such a name stays: `text.setFormat {mojikumi}` takes a value listed
+above as the built-in set (`betaGumi`), and the name in another case (`BETAGUMI`) as the document's. `from` names the set
+a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and those that use a set
+left out take its base.
 `type.mojikumiSets.list` returns `{sets}`.
 
 `type.mojikumiSets.export {path?, names?}` writes the document's sets, all or those named, to an `.mjk` file of up to
@@ -32252,7 +32313,8 @@ A command that replaces an object in an envelope by its art keeps the box that t
 place and size that the object had: `symbol.breakLink`, `symbol.delete` when it expands the instances, `links.embed` for placed
 documents (also those in the art of a symbol, graph design, pattern or opacity mask), `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
 `object.mesh.expand`, `object.expand`, `effect.expandAppearance`, `object.path.outlineStroke`, `type.createOutlines`,
-`object.rasterize` and `object.flattenTransparency`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
+`object.rasterize`, `object.flattenTransparency`, `object.expandBrush`, `object.compoundShape.expand`, `livePaint.expand`,
+`imageTrace.expand`, `addon.pathtools.expandDashes` and `effect.expandAsWireframes`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
 and `object.envelope.info` reports it: `[top, bottom, left, right]`, how far the box, which the margins
 then grow, reaches past the content's geometric bounds, along the envelope's own axes. A side past them has points, and a
 side inside them has a negative share of their height or width, as margins have, or points for point-sized bounds.

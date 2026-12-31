@@ -3357,6 +3357,17 @@ pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec
     source_sans_with(family, vec![(Tag::new(b"CBLC"), cblc), (Tag::new(b"CBDT"), cbdt)])
 }
 
+/// A face named `family` that maps [`COLOUR_CHAR`] to a glyph with no outline and `png` as its `sbix`
+/// bitmap, the glyph that shapers also put in place of format characters, and `F` to its letter.
+/// `None` when it can't be built.
+pub fn colour_bitmap_font_without_outline(family: &str, png: &[u8]) -> Option<Vec<u8>> {
+    let bitmaps = sbix_font(family, &[(COLOUR_PPEM, &[(' ', SbixRecord::Png(png, (0, 0)))])])?;
+    let sbix = skrifa::FontRef::new(&bitmaps).ok()?.table_data(skrifa::Tag::new(b"sbix"))?.as_bytes().to_vec();
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let mapped = remapped_source_sans(family, &postscript, &[(COLOUR_CHAR, ' '), (' ', ' '), ('F', 'F')])?;
+    with_tables(&mapped, &[(b"sbix", Some(sbix))])
+}
+
 /// A glyph's record in a strike of [`sbix_font`].
 #[derive(Clone, Copy)]
 pub enum SbixRecord<'a> {
@@ -3640,6 +3651,17 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     let mut colr = Colr::new(0, None, None, 0);
     let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
     colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
+}
+
+/// [`colr_font`] (v1) as `family`, with a [`COLOUR_CHAR`] whose paint graph paints the glyph
+/// itself, so its layers don't read. `None` when it can't be built.
+pub fn colr_loop_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
+    use write_fonts::types::GlyphId16;
+    let base = GlyphId16::new(source_sans_gid(COLOUR_CHAR)?);
+    let mut colr = Colr::new(0, None, None, 0);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(base, Paint::colr_glyph(base))])).into();
     colr_font_with(family, &colr)
 }
 

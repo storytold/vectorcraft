@@ -1622,7 +1622,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
         cap_lines: false,
     };
     let compose = |pen: &breaking::Pen<'_>| {
-        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, pen);
         crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params)
     };
     // One paragraph's search, with room to spare.
@@ -1847,7 +1847,7 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         cap_lines: false,
     };
     let first_line = |para: &ParaStyle| {
-        let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), para, &|_| 0.0, false, false, &pen);
         let state = measure.first();
         measure.line(&state, 0, 1).ok().flatten().map(|(width, _)| width)
     };
@@ -1885,7 +1885,7 @@ fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
     pen.measure_caps(true);
     let para = ParaStyle::default();
     let width = |ends: &[usize]| {
-        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
         let state = measure.first();
         let mut last = None;
         for &end in ends {
@@ -1903,7 +1903,7 @@ fn a_line_grown_by_an_aligned_graphic_has_the_room_for_it() {
     // The larger character last: it raises the graphics already on the line.
     glyphs.swap(0, 2);
     let width = |ends: &[usize]| {
-        let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let mut measure = Shaped::new(&glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
         let state = measure.first();
         ends.iter().fold(None, |_, &end| measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width))
     };
@@ -1941,7 +1941,7 @@ fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
     pen.measure_caps(true);
     let para = ParaStyle::default();
     let line = |glyphs: &[SGlyph], end: usize| {
-        let mut measure = Shaped::new(glyphs, &[], &para, &|_| 0.0, false, false, &pen);
+        let mut measure = Shaped::new(glyphs, (&[], &[]), &para, &|_| 0.0, false, false, &pen);
         let state = measure.first();
         let width = measure.line(&state, 0, end).ok().flatten().map(|(width, _)| width).expect("a line in the frame");
         (width, measure.may_widen(&state, 0, end))
@@ -2764,6 +2764,42 @@ fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
     let lines = |custom: &[CustomSpacing]| compose(&glyphs, &|_| 24.5, &|_| 0.0, &|_| 0.0, &cands, (&flex, custom), &params);
     assert_eq!(lines(&[]), Some(vec![(3, false)]));
     assert_ne!(lines(&custom), Some(vec![(3, false)]));
+}
+
+/// The word that starts a line is measured with the end of a line with one glyph when it has one
+/// glyph, and as any word when it has more.
+#[test]
+fn a_first_word_of_one_glyph_is_measured_with_its_own_end() {
+    let width = |text: &str, second: f64| {
+        let mut glyphs = full_width(text);
+        glyphs[1].adv = second;
+        breaking::first_word_width(&glyphs, 0, (&[3.0, 2.0], &[5.0, 5.0]), breaking::KinsokuRules::BuiltIn(Kinsoku::Hard), Burasagari::None)
+    };
+    assert_eq!(width("一二", 10.0), 5.0);
+    // Kinsoku keeps the full stop with the character before it, also one that tracking leaves no advance.
+    assert_eq!(width("一。", 10.0), 18.0);
+    assert_eq!(width("一。", 0.0), 10.0);
+}
+
+/// The every-line composer measures a glyph alone on its line with the space that the line's end
+/// takes off it there, and a glyph that ends a longer line with the space it takes off it there.
+#[test]
+fn the_composer_measures_a_glyph_alone_on_a_line_with_its_own_end() {
+    use crate::composer::CustomSpacing;
+    let glyphs = synthetic_glyphs(&[(0, 1, 20.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 3.0, 'A')]);
+    let cands = candidates("A A", &glyphs, None, Kinsoku::None);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 1, hyphen_limit: 0, balance: false };
+    let last = CustomSpacing { alone: 5.0, ..CustomSpacing::default() };
+    let custom = [CustomSpacing::default(), CustomSpacing::default(), last];
+    // The last glyph has its 5 pt again at the start of a line, and is 3 pt wide there.
+    let start = |i: usize| if i == 2 { -5.0 } else { 0.0 };
+    let end = |t: usize| if t == 3 { 3.0 } else { 0.0 };
+    let lines = |second: f64| compose(&glyphs, &|k| if k == 0 { 20.0 } else { second }, &start, &end, &cands, (&[], &custom), &params);
+    assert_eq!(lines(4.0), Some(vec![(2, false), (3, false)]));
+    assert_eq!(lines(2.0), None);
+    // At the end of the first line it is 0 pt wide.
+    let wide = compose(&glyphs, &|_| 25.0, &start, &end, &cands, (&[], &custom), &params);
+    assert_eq!(wide, Some(vec![(3, false)]));
 }
 
 #[test]

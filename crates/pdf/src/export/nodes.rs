@@ -20,7 +20,7 @@ use super::exporter::{
     UNDECODED, address, alpha_mask, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path,
     writable, xf,
 };
-use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, NO_INK, opacities, process_ink};
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, NO_INK, SliceSpots, opacities, process_ink};
 use super::parts::{Whole, in_quadrants};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
@@ -4211,25 +4211,31 @@ impl Exporter<'_> {
         paint
     }
 
-    /// Fill the slices of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
-    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, and
-    /// otherwise in the inks of each slice. `shown` is as in [`Self::art_path`].
+    /// Fill the slices `ws` of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
+    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, in the
+    /// inks `spots` of one with a spot ink, and otherwise in the inks of each slice. `shown` is as in
+    /// [`Self::art_path`].
     fn gradient_slices(
         &mut self,
         s: &mut Surface,
-        slices: &[(BezPath, Paint)],
-        (inks, translucent): (Option<[bool; 4]>, bool),
+        ws: &stroke::WrittenSlices,
+        (inks, mut spots, translucent): (Option<[bool; 4]>, Option<SliceSpots>, bool),
         page: Rect,
         shown: Option<Rect>,
     ) {
         let outer = std::mem::replace(&mut self.shown_colors, true);
         self.slice_inks = inks.unwrap_or_default();
-        for (shape, slice) in slices {
+        for ((shape, slice), span) in ws.slices.iter().zip(&ws.spans) {
             let b = shape.bounding_box();
             let Some(p) = self.art_path(s, shape, 0.0, shown) else { continue };
             let outer_overprint = self.tiles_overprint;
-            self.slice_overprint(slice, inks.is_none(), translucent);
-            if let Some(paint) = self.paint(s, slice, b) {
+            let stops = spots.as_mut().and_then(|spots| self.slice_stops(spots, *span));
+            self.slice_overprint(slice, inks.is_none() && stops.is_none(), translucent);
+            let paint = match stops {
+                Some(stops) => self.slice_shading(s, slice, stops),
+                None => self.paint(s, slice, b),
+            };
+            if let Some(paint) = paint {
                 let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                 self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
             } else {
@@ -4318,10 +4324,11 @@ impl Exporter<'_> {
 
     /// Draw stroke `st` of `bp`, whose gradient `g` runs along or across it: slices clipped to its
     /// `outlines`, under the stroke's opacity as a group. Where a gradient of process colors overprints,
-    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]). One with a spot
-    /// ink overprints in the slices that print that ink; its other slices are in process colors and
-    /// knock out the process inks below them, with a warning. `overprints` is whether the stroke does
-    /// ([`Self::overprints_on`]).
+    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]), and so is every
+    /// slice of one with a spot ink ([`Self::slice_spots`]). When one color space can't hold those, each
+    /// slice is written in the inks of its own piece, and one without a spot ink is in process colors and
+    /// knocks out the process inks below it, with a warning. `overprints` is whether the stroke
+    /// overprints ([`Self::overprints_on`]).
     fn stroke_slices(
         &mut self,
         s: &mut Surface,
@@ -4357,6 +4364,7 @@ impl Exporter<'_> {
             if let Some(inks) = &mut inks {
                 self.union_slice_inks(inks, &ws.slices);
             }
+            let mut spots = if inks.is_none() { self.slice_spots(&g.gradient) } else { None };
             let mut masked = false;
             if translucent {
                 let mask_area = opaque_paint(&st.paint).then_some(page);
@@ -4365,14 +4373,19 @@ impl Exporter<'_> {
             let several = ws.slices.len() > 1;
             let mut pushes = if several { self.push_whole(s, page, self.in_overprint()) } else { 0 };
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
-            // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let opaque = overprints && !translucent && inks.is_none() && self.holds_groups() && opaque_paint(&st.paint);
-            if several && (masked || (opaque && self.slices_differ_in_inks(&ws.slices))) {
+            // Opaque slices overlap and would add their inks there, unless they share one color space.
+            let one_space = inks.is_some() || spots.as_ref().is_some_and(SliceSpots::share_a_space);
+            let opaque = overprints && !translucent && !one_space && self.holds_groups() && opaque_paint(&st.paint);
+            let different_inks = several
+                && !masked
+                && opaque
+                && (spots.as_mut().is_some_and(|spots| self.parts_differ(spots, &ws.spans)) || self.slices_differ_in_inks(&ws.slices));
+            if several && (masked || different_inks) {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
                 self.masked = true;
                 pushes += 1;
             }
-            self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
+            self.gradient_slices(s, &ws, (inks, spots, translucent), page, shown);
             for _ in 0..pushes {
                 s.pop();
             }
@@ -5940,8 +5953,8 @@ mod tests {
     }
 
     /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
-    /// the characters under it, of characters with a stroke or with no size text can be written at, and of
-    /// a dashed stroke of the object's own.
+    /// the characters under it, of characters with a stroke or with no size text can be written at, of a run
+    /// with color glyphs in a fading gradient without ink, and of a dashed stroke of the object's own.
     #[test]
     fn type_drawn_as_outlines_counts_toward_the_tiles_limit() {
         use vectorcraft_doc::{CharStyle, Dash, FillLayer, RubySpan, TextObject};
@@ -5982,13 +5995,42 @@ mod tests {
         crate::tests::read_svg_glyphs();
         let (drawn, gid) = ("Pdftiles Svg", test_fonts::source_sans_gid(test_fonts::SVG_CHAR).unwrap());
         fonts.add_font(test_fonts::svg_font(drawn, &[(gid, gid, "<svg/>")]).unwrap());
-        let colored = |family: &str, glyph: char| {
-            let style = CharStyle { fill: red.clone(), font_family: family.into(), ..CharStyle::default() };
+        let colored = |family: &str, glyph: char, fill: &Paint| {
+            let style = CharStyle { fill: fill.clone(), font_family: family.into(), ..CharStyle::default() };
             of(TextObject::point(craft_geom::Point::new(20.0, 50.0), &glyph.to_string(), style))
         };
+        // A gradient without ink whose last stop has `opacity`.
+        let inkless = |opacity: f32| {
+            use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
+            let stop =
+                |offset: f32, opacity: f32| GradientStop { opacity, ..GradientStop::new(offset, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }) };
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0), stop(1.0, opacity)]))))
+        };
+        let mut faded_letters = plain.clone();
+        faded_letters.runs[0].style.fill = inkless(0.0);
+        let fits = |art: &Node, archival: bool, limit: usize| {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art.clone())]) });
+            let mut settings = crate::PdfSettings::default();
+            if archival {
+                settings.standard = crate::Standard::PdfA2b;
+                settings.compatibility = settings.standard.version();
+            }
+            let mut exporter = Exporter::new(&doc, &settings);
+            // An exporter gets the standard of its file from the writer.
+            Arc::get_mut(&mut exporter.out).unwrap().standard = settings.standard;
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
+        };
+        // In PDF/A no soft mask keeps the inks below, so the glyph stays text.
+        assert!(fits(&colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true, 6), "PDF/A");
         for (name, art, outlines) in [
-            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR), false),
-            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR), true),
+            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR, &red), false),
+            ("a glyph of layers in a gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(1.0)), false),
+            ("a glyph of layers in a fading gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true),
+            ("letters in a fading gradient without ink", of(faded_letters), false),
+            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR, &red), true),
             ("see-through", faded(false), false),
             ("see-through and underlined", faded(true), true),
             ("plain", of(plain.clone()), false),
@@ -5998,17 +6040,8 @@ mod tests {
             ("filled and stroked", painted(None), false),
             ("filled and dashed", painted(Some(dash)), true),
         ] {
-            let mut doc = Document::new(100.0, 100.0);
-            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
-            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art)]) });
-            let settings = crate::PdfSettings::default();
-            let fits = |limit: usize| {
-                let mut exporter = Exporter::new(&doc, &settings);
-                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
-                exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
-            };
             // The tile, the type, its three bytes and the group of what is drawn beside it.
-            assert_eq!([fits(6), fits(10_000)], [!outlines, true], "{name}");
+            assert_eq!([6, 10_000].map(|limit| fits(&art, false, limit)), [!outlines, true], "{name}");
         }
     }
 
