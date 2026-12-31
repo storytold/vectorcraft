@@ -397,7 +397,7 @@ pub struct CanvasCache {
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information, for its key.
-    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
+    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, crate::panels::repeater::SelectionInfo)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
     /// The source and symbol chosen in the Repeater panel, for the Repeater it shows.

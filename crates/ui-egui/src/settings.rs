@@ -14,8 +14,9 @@ use crate::{UiState, VectorcraftApp};
 /// What VectorCraft saves between runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppSettings {
-    /// The UI state with the engine preferences (`engine_prefs`).
-    pub ui: UiState,
+    /// The UI state with the engine preferences (`engine_prefs`). Boxed: it takes tens of kilobytes, and the settings
+    /// store passes the settings by value through many calls.
+    pub ui: Box<UiState>,
     /// Whether the file these were read from has a part of an action or of an action set that could not be read, so
     /// that `ui.actions` lacks it. It is not saved. [`from_app`] never sets it, so settings read with it differ from
     /// those of the app and the next sample saves the file.
@@ -54,7 +55,7 @@ pub fn parse_legacy(bytes: &[u8]) -> Result<(AppSettings, Vec<SectionError>), St
     if !read.intact {
         errors.push(SectionError { section: "docking".into(), message: "part of the saved layout could not be read and was reset".into() });
     }
-    Ok((AppSettings { ui: read.ui, unread_actions }, errors))
+    Ok((AppSettings { ui: Box::new(read.ui), unread_actions }, errors))
 }
 
 /// The saved key of [`UiState::actions`].
@@ -168,7 +169,7 @@ fn name_current_action_set(raw: &mut Value) {
 /// The settings `app` would save now. What a start resets (the status line, the popped-out panel,
 /// the palette) is left at its default, so it never makes a change to save.
 pub fn from_app(app: &VectorcraftApp) -> AppSettings {
-    let mut ui = app.ui.clone();
+    let mut ui = Box::new(app.ui.clone());
     ui.palette_open = false;
     ui.palette_query.clear();
     ui.status.clear();
@@ -247,7 +248,7 @@ impl<'de> Deserialize<'de> for AppSettings {
 /// The saved UI state without its [`ACTION_SETS`], and the value saved under that key.
 #[derive(Default)]
 struct SavedUi {
-    ui: UiState,
+    ui: Box<UiState>,
     sets: Option<Value>,
 }
 
@@ -269,7 +270,7 @@ impl<'de> Visitor<'de> for SavedUiVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SavedUi, A::Error> {
         let mut sets = None;
-        let ui = UiState::deserialize(MapAccessDeserializer::new(WithoutSets { map, sets: &mut sets }))?;
+        let ui = Box::<UiState>::deserialize(MapAccessDeserializer::new(WithoutSets { map, sets: &mut sets }))?;
         Ok(SavedUi { ui, sets })
     }
 }

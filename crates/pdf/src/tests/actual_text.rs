@@ -3,7 +3,7 @@
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use std::sync::Arc;
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Node, NodeKind, TextObject};
+use vectorcraft_doc::{Knockout, Node, NodeKind, TextObject};
 use vectorcraft_testkit::pdf::PdfPage;
 
 pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
@@ -412,6 +412,67 @@ fn actual_text_is_divided_over_lines_in_clips_groups_and_blend_modes_of_their_ow
         (format!("{FIRST} /Pattern cs /P scn {SECOND}"), &["one ", "two"]),
     ] {
         assert_eq!(page_art(&open_changing(&content)), want, "{content}");
+    }
+}
+
+/// Alpha becomes shape within a span. In a knockout group each line keeps its part of the replacement, and the
+/// see-through one goes in a group that does not knock out. Outside one the line stays whole.
+#[test]
+fn actual_text_is_divided_where_alpha_becomes_shape_in_a_knockout_group_only() {
+    let states = "/ExtGState << /A << /AIS true >> /H << /ca 0.5 >> >>";
+    let open = |content: &str, form: &str| {
+        let group = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >> /Resources << /Font << /F 3 0 R >> {states} >>"
+        );
+        let bytes = custom_pdf(
+            &format!("ET /Span << /ActualText (one two) >> BDC {content} EMC BT"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &format!("{states} /XObject << /G 6 0 R >>"),
+            &[stream(&group, form.as_bytes())],
+        );
+        import_with_report(&bytes, &ImportOptions::default()).unwrap()
+    };
+    let r = open("/G Do", &format!("{FIRST} q /A gs /H gs {SECOND} Q"));
+    assert_eq!(lines(&r), ["one ", "two"]);
+    let mut apart = vec![];
+    r.document.walk(|n| {
+        if n.knockout == Knockout::Off {
+            apart
+                .extend(n.children().into_iter().flatten().filter_map(|c| if let NodeKind::Text(t) = &c.kind { Some(t.plain_text()) } else { None }));
+        }
+    });
+    assert_eq!(apart, ["two"]);
+    assert_eq!(lines(&open("BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj /A gs (y) Tj ET", "")), ["one two"]);
+}
+
+/// A letter of a Type 3 font drawn again at its place comes in as its art. With alpha as shape that art goes in a
+/// group that does not knock out in a knockout group, also one that starts within the span.
+#[test]
+fn a_type3_letter_drawn_again_with_alpha_as_shape_is_a_group_in_a_knockout_group() {
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /x 7 0 R >> \
+                /Encoding << /Type /Encoding /Differences [120 /x] >> /FirstChar 120 /LastChar 120 /Widths [1000] /Resources << >> >>";
+    let states = "/ExtGState << /A << /AIS true >> /O << /AIS false >> /H << /ca 0.5 >> >>";
+    let span = "/Span << /ActualText (one two) >> BDC";
+    let before = SECOND.replace("(y)", "(x)");
+    for (alpha, groups) in [("/A gs", 1), ("/O gs", 0)] {
+        let letters = format!("q 1 0 0 rg {FIRST} {alpha} /H gs 0 0 1 rg {FIRST} Q");
+        for (page, form) in
+            [("ET /G Do BT".to_string(), format!("{span} {letters} EMC")), (format!("ET {span} {before} /G Do EMC BT"), letters.clone())]
+        {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >>";
+            let group = format!("{dict} /Resources << /Font << /F 3 0 R >> {states} >>");
+            let glyph = stream("", b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
+            let form = stream(&group, format!("{form} 0 1 0 rg 100 100 5 5 re f").as_bytes());
+            let bytes = custom_pdf(&page, font.as_bytes(), &format!("{states} /XObject << /G 6 0 R >>"), &[form, glyph]);
+            let r = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+            let (mut paths, mut apart) = (0, 0);
+            r.document.walk(|n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                let holds_path = n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Path { .. })));
+                apart += usize::from(n.knockout == Knockout::Off && holds_path);
+            });
+            assert_eq!((paths, apart), (2, groups), "{page} {alpha}: the letter and the square");
+        }
     }
 }
 

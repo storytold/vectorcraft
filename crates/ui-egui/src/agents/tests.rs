@@ -2,8 +2,11 @@
 //! the agent folders, and agents can't change the agent settings.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
+use craft::automation::ControlRequest;
 use craft::automation::agents::{AgentSettings, AgentSwitch, CONNECTION_FILE, read_connection};
 use craft::automation::client::ControlClient;
 use serde_json::{Value, json};
@@ -58,7 +61,6 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
 /// thread hands its reply back over a channel, and the app runs passes until that reply arrives. The
 /// client's own call timeout ends a call the app never answers with an error, so the reply always comes.
 fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
-    use std::sync::mpsc::TryRecvError;
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let mut c = client.take().expect("a connected client");
     let sent = method.to_owned();
@@ -236,6 +238,343 @@ fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
     }
     let unexpected = agent_request(&mut app, &mut client, "agent.folders", json!({"unexpected": true}));
     assert!(unexpected.as_ref().is_err_and(|e| e.contains("takes no parameters")), "{unexpected:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `method` with `params` as a session started without folders sends it.
+fn any_file(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
+    agent_request(app, client, file_access::ANY_FILE_METHOD, json!({"method": method, "params": params}))
+}
+
+/// [`app_with_agents`] whose window serves agents, with a client signed in to it.
+fn serving(base: &Path) -> (VectorcraftApp, Option<ControlClient>) {
+    let (mut app, _) = app_with_agents(base, AgentSwitch::fixed(true, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    let token = std::fs::read_to_string(&connection.token_file).unwrap();
+    let client = ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap();
+    (app, Some(client))
+}
+
+fn refused(answer: &Result<Value, String>, why: &str) -> bool {
+    answer.as_ref().is_err_and(|e| e.contains(why))
+}
+
+fn app_with_control_queue(base: &Path) -> (VectorcraftApp, egui::Context, Sender<ControlRequest>) {
+    let (mut app, _) = app_with_agents(base, AgentSwitch::fixed(true, false));
+    let ctx = app.ui_ctx.clone().unwrap();
+    super::sync(&mut app, &ctx);
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    (app.with_control(rx).with_automation_roots(roots), ctx, tx)
+}
+
+// While “Let agents use files outside their folders” is on, a session without folders opens and saves any file and one
+// with folders stays in the agent folders. Turning it off ends the wider access at once; a batch still ends.
+#[test]
+fn the_setting_lets_only_sessions_without_folders_use_any_file() {
+    let base = folders("any-file");
+    let (mut app, mut client) = serving(&base);
+    let outside = json!({"path": s(base.join("outside/b.svg"))});
+    let off = any_file(&mut app, &mut client, "app.open", outside.clone());
+    assert!(refused(&off, file_access::ANY_FILE_OFF), "{off:?}");
+
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    assert!(any_file(&mut app, &mut client, "app.open", outside.clone()).is_ok());
+    let saved = base.join("outside/a.svg");
+    let export = any_file(&mut app, &mut client, "app.export", json!({"path": s(saved.clone()), "format": "svg"}));
+    assert!(export.is_ok() && saved.exists(), "{export:?}");
+    assert_eq!(any_file(&mut app, &mut client, "agent.folders", json!({})).unwrap()["unrestricted"], true);
+
+    let within = agent_request(&mut app, &mut client, "app.open", outside.clone());
+    assert!(refused(&within, "outside the read root"), "{within:?}");
+    assert!(agent_request(&mut app, &mut client, "agent.folders", json!({})).unwrap()["read_folder"].is_string());
+
+    super::set_files_outside_folders(&mut app, false).unwrap();
+    let off = any_file(&mut app, &mut client, "app.open", outside);
+    assert!(refused(&off, file_access::ANY_FILE_OFF), "{off:?}");
+    let end = any_file(&mut app, &mut client, "engine.execute", json!({"command": "edit.undoGroup.end", "params": {}}));
+    assert!(!refused(&end, file_access::ANY_FILE_OFF), "{end:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// Work that a session without folders started loses its access when the setting is turned off, not only its next request.
+#[test]
+fn turning_the_setting_off_ends_the_access_of_running_work() {
+    let base = folders("any-file-running");
+    let (mut app, mut client) = serving(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    any_file(&mut app, &mut client, "agent.folders", json!({})).unwrap();
+    let folders = app.agent_folders().unwrap();
+    assert!(!folders.grants_any_file() && folders.folders(file_access::Access::Read).next().is_some(), "an Apple event keeps the folders");
+    let running = file_access::confine(app.automation_roots.as_ref(), file_access::ScopeHandle::capture);
+    let file = s(base.join("outside/b.svg"));
+    assert_eq!(running.clone().run(|| file_access::check_read(&file)), Ok(()));
+    super::set_files_outside_folders(&mut app, false).unwrap();
+    assert_eq!(running.run(|| file_access::check_read(&file)), Err(file_access::ANY_FILE_TURNED_OFF.into()));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    assert!(app.automation_roots.as_ref().is_some_and(|roots| roots.check(&s(base.join("in/a.svg")), file_access::Access::Read).is_ok()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn turning_the_setting_off_keeps_files_blocked_until_preferences_close() {
+    let base = folders("any-file-open-prefs");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"], true);
+    crate::prefs_dialog::open(&mut app, None);
+    assert!(app.prefs.is_some());
+
+    super::set_files_outside_folders(&mut app, false).unwrap();
+    super::sync(&mut app, &ctx);
+    let (request, reply) = ControlRequest::new(
+        file_access::ANY_FILE_METHOD,
+        json!({"method": "engine.execute", "params": {"command": "edit.undoGroup.end", "params": {}}}),
+    );
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    let end = reply.try_recv().unwrap();
+    assert_ne!(end["error"], file_access::ANY_FILE_OFF, "{end}");
+    let path = s(base.join("in/a.svg"));
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Err(file_access::ANY_FILE_TURNED_OFF.into()));
+
+    crate::prefs_dialog::cancel(&mut app);
+    super::sync(&mut app, &ctx);
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Ok(()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// A folder that a session without folders left in Preferences stays refused after the setting was turned off, also when a
+// request with folders or an Apple event comes in between: that one runs without waiting, in the agent folders. The
+// refusal ends when Preferences closes, and not when the person lets agents in again before that.
+#[test]
+fn another_request_gives_an_open_dialog_no_access_back() {
+    use crate::testing::synthetic::key_frame;
+
+    for between in ["a request", "an Apple event", "agents let in again"] {
+        let base = folders("any-file-left-open");
+        let (mut app, ctx, tx) = app_with_control_queue(&base);
+        super::set_files_outside_folders(&mut app, true).unwrap();
+        key_frame(&mut app, &ctx, vec![]);
+        crate::prefs_dialog::open(&mut app, Some("File Handling"));
+        let before = app.session.prefs.to_json()["templatesFolder"].clone();
+        // The answer to a request, which comes within a few frames while Preferences stays open.
+        let ask = |app: &mut VectorcraftApp, method: &str, params: Value| {
+            let (request, reply) = ControlRequest::new(method, params);
+            tx.send(request).unwrap();
+            let answer = (0..8).find_map(|_| {
+                key_frame(app, &ctx, vec![]);
+                reply.try_recv().ok()
+            });
+            answer.unwrap_or_else(|| panic!("{between}: {method} was not answered"))
+        };
+        let folder = json!({"dialog": "preferences", "field": "templatesFolder", "value": s(base.join("out"))});
+        let set = ask(&mut app, file_access::ANY_FILE_METHOD, json!({"method": "ui.dialog.set", "params": folder}));
+        assert_eq!(set["ok"], true, "{between}: {set}");
+        key_frame(&mut app, &ctx, vec![]);
+        super::set_files_outside_folders(&mut app, false).unwrap();
+
+        let path = s(base.join("in/a.svg"));
+        let read = |roots: Option<Arc<AutomationRoots>>| roots.unwrap().check(&path, file_access::Access::Read);
+        match between {
+            "a request" => {
+                let opened = ask(&mut app, "app.open", json!({"path": path}));
+                assert_eq!(opened["ok"], true, "{opened}");
+            }
+            "an Apple event" => app.use_agent_folders(),
+            _ => {
+                let own = app.agent_folders();
+                app.set_agent_folders(None);
+                app.set_agent_folders(own);
+            }
+        }
+        let off = || Err(file_access::ANY_FILE_TURNED_OFF.to_string());
+        assert_eq!(read(app.agent_folders()), Ok(()), "{between}");
+        assert_eq!(read(app.dialog_roots()), off(), "{between}");
+        let applied = crate::prefs_dialog::apply(&mut app);
+        assert!(applied.as_ref().is_err_and(|e| e.contains(file_access::ANY_FILE_TURNED_OFF)), "{between}: {applied:?}");
+        assert_eq!(app.session.prefs.to_json()["templatesFolder"], before, "{between}");
+
+        crate::prefs_dialog::cancel(&mut app);
+        app.run_control(&ctx);
+        assert_eq!(read(app.dialog_roots()), Ok(()), "{between}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// The access ends as soon as another window has saved the setting as off, before this window's next pass reads it, and
+// when turning it off here couldn't be saved. The setting then still shows as on, so it can be turned off again.
+#[test]
+fn the_access_ends_with_the_saved_setting_and_when_off_is_not_saved() {
+    let (saved, fails) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+    let (file, failing) = (Arc::clone(&saved), Arc::clone(&fails));
+    let read = Arc::clone(&saved);
+    let save: super::SaveOutsideFn = Box::new(move |on| {
+        if failing.load(Ordering::SeqCst) {
+            return Err("the disk is full".into());
+        }
+        file.store(on, Ordering::SeqCst);
+        Ok(on)
+    });
+    let agents = Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, true), AgentSettings::default(), Box::new(|_, _| Ok(())))
+        .with_files_outside_folders(true, save, Box::new(|| None), move || read.load(Ordering::SeqCst));
+    let any = agents.any_file();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_agents(agents);
+    assert!(any.grants_any_file());
+    saved.store(false, Ordering::SeqCst);
+    assert!(!any.grants_any_file(), "another window turned it off");
+
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    assert!(any.grants_any_file());
+    fails.store(true, Ordering::SeqCst);
+    let off = super::set_files_outside_folders(&mut app, false);
+    assert_eq!(off, Err(format!("the disk is full. {}", super::STILL_ON_ELSEWHERE)));
+    assert!(!any.grants_any_file() && app.files_outside_folders());
+    fails.store(false, Ordering::SeqCst);
+    super::set_files_outside_folders(&mut app, false).unwrap();
+    assert!(!any.grants_any_file() && !app.files_outside_folders());
+}
+
+// No request changes the setting, also while it is on, and an agent without folders changes no agent setting.
+#[test]
+fn no_request_turns_the_setting_on() {
+    let base = folders("any-file-set");
+    let (mut app, mut client) = serving(&base);
+    let on = json!({"command": "prefs.agents", "params": {"filesOutsideFolders": true}});
+    let asked = agent_request(&mut app, &mut client, "engine.execute", on);
+    assert!(refused(&asked, super::ONLY_A_PERSON), "{asked:?}");
+    assert_eq!(app.run("prefs.agents", json!({"filesOutsideFolders": true})), Err(super::ONLY_A_PERSON.into()), "a script or a plug-in");
+    assert!(!app.files_outside_folders());
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    assert_eq!(app.run("prefs.agents", json!({})).unwrap()["filesOutsideFolders"], true);
+    let widened = any_file(&mut app, &mut client, "engine.execute", json!({"command": "prefs.agents", "params": {"readRoot": s(base.clone())}}));
+    assert!(refused(&widened, "can't change the agent settings"), "{widened:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// What an agent with folders left in an open dialog is not used with any file: the session without folders waits for
+// the person to close it.
+#[test]
+fn a_dialog_from_an_agent_with_folders_keeps_any_file_out() {
+    let base = folders("any-file-dialog");
+    let (mut app, mut client) = serving(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    crate::prefs_dialog::open(&mut app, None);
+    agent_request(&mut app, &mut client, "agent.folders", json!({})).unwrap();
+    let held = any_file(&mut app, &mut client, "agent.folders", json!({}));
+    assert!(refused(&held, crate::control::ANY_FILE_HELD), "{held:?}");
+    crate::prefs_dialog::cancel(&mut app);
+    assert!(any_file(&mut app, &mut client, "agent.folders", json!({})).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn folder_access_used_before_preferences_open_keeps_any_file_out() {
+    let base = folders("folder-access-open-prefs");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    app.run_control(&ctx);
+    app.use_agent_folders();
+    crate::prefs_dialog::open(&mut app, None);
+    assert!(app.prefs.is_some());
+
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["error"], crate::control::ANY_FILE_HELD);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// A request that isn't wrapped as `{method, params?}` runs nothing.
+#[test]
+fn a_wrong_any_file_request_stays_wrapped() {
+    for (params, taken) in [
+        (json!({"method": "agent.folders", "params": {}}), true),
+        (json!({"method": "agent.folders"}), true),
+        (json!({"method": "agent.folders", "params": "all"}), false),
+        (json!({"method": "agent.folders", "other": 1}), false),
+        (json!({"method": file_access::ANY_FILE_METHOD, "params": {}}), false),
+        (json!({"params": {}}), false),
+        (json!([]), false),
+    ] {
+        let (mut request, _reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, params.clone());
+        assert_eq!(crate::control::take_any_file(&mut request), taken, "{params}");
+        let (method, inner) = if taken { ("agent.folders", json!({})) } else { (file_access::ANY_FILE_METHOD, params) };
+        assert_eq!((request.method.as_str(), &request.params), (method, &inner));
+    }
+}
+
+#[test]
+fn switching_file_access_waits_for_queued_input() {
+    use crate::testing::synthetic::key_frame;
+
+    let base = folders("access-switch-queued-input");
+    let (mut app, ctx, tx) = app_with_control_queue(&base);
+    super::set_files_outside_folders(&mut app, true).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    let path = s(base.join("outside/b.svg"));
+    let (key, key_reply) = ControlRequest::new("ui.key", json!({"key": "c"}));
+    let (request, reply) = ControlRequest::new(file_access::ANY_FILE_METHOD, json!({"method": "agent.folders", "params": {}}));
+    tx.send(key).unwrap();
+    tx.send(request).unwrap();
+    app.run_control(&ctx);
+
+    assert_eq!(app.deferred_control.as_ref().map(|req| req.method.as_str()), Some("agent.folders"));
+    assert!(matches!(key_reply.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(reply.try_recv(), Err(TryRecvError::Empty)));
+    assert!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read).is_err());
+
+    let answer = (0..8).find_map(|_| {
+        key_frame(&mut app, &ctx, vec![]);
+        reply.try_recv().ok()
+    });
+    assert_eq!(key_reply.try_recv().unwrap()["ok"], true);
+    assert_eq!(answer.expect("the second request ran")["result"]["unrestricted"], true);
+    assert_eq!(app.automation_roots.as_ref().unwrap().check(&path, file_access::Access::Read), Ok(()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// An app started with `--control` keeps the folders it was started with, or none, for a session without folders too,
+// and serves it only while the setting is on.
+#[test]
+fn an_app_started_with_control_keeps_its_own_folders() {
+    let base = folders("any-file-control");
+    let own = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap();
+    for (roots, opens) in [(None, true), (own, false)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots);
+        let save: super::SaveFn = Box::new(|_, _| Ok(()));
+        let agents = Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, true), AgentSettings::default(), save);
+        app = crate::testing::windowed(app.with_agents(agents.launched_with_control(Some(1))));
+        let ctx = app.ui_ctx.clone().unwrap_or_default();
+        let request = |app: &mut VectorcraftApp| {
+            let params = json!({"method": "agent.folders", "params": {}});
+            let (req, reply) = craft::automation::ControlRequest::new(file_access::ANY_FILE_METHOD, params);
+            tx.send(req).unwrap();
+            app.run_control(&ctx);
+            reply.try_recv().unwrap()
+        };
+        assert_eq!(request(&mut app)["error"], file_access::ANY_FILE_OFF);
+        super::set_files_outside_folders(&mut app, true).unwrap();
+        let answer = request(&mut app);
+        assert_eq!(answer["result"]["unrestricted"] == true, opens, "{answer}");
+        assert_eq!(answer["result"]["read_folder"].is_null(), opens, "{answer}");
+        // Work it started ends with the setting, and another request has the folders of the launch options again.
+        let running = file_access::confine(app.automation_roots.as_ref(), file_access::ScopeHandle::capture);
+        super::set_files_outside_folders(&mut app, false).unwrap();
+        let refused = Err(file_access::ANY_FILE_TURNED_OFF.into());
+        assert_eq!(running.run(|| file_access::check_read(&s(base.join("in/a.svg")))), refused);
+        let (req, reply) = craft::automation::ControlRequest::new("agent.folders", json!({}));
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"] == true, opens);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

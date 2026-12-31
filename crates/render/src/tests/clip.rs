@@ -22,6 +22,193 @@ fn rect(r: Rect) -> PathData {
     shapes::rectangle(r)
 }
 
+/// The frame that [`clip_of_hidden_art`] clips to.
+const EMPTY_FRAME: Rect = Rect::new(60.0, 60.0, 90.0, 90.0);
+
+fn black_square(d: &mut Document, r: Rect) -> Node {
+    Node::path(d.alloc_id(), rect(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+}
+
+/// A hidden square in a clip group with an unpainted frame.
+fn clip_of_hidden_art(d: &mut Document) -> Node {
+    let mut art = black_square(d, EMPTY_FRAME);
+    art.visible = false;
+    let children = vec![path(d, rect(EMPTY_FRAME), FillRule::NonZero), Arc::new(art)];
+    Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+}
+
+fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+    n
+}
+
+/// A clip group or clipping layer that draws nothing adds no space to an export, at any depth and beside
+/// art in a group with a shadow. An artboard over its frame alone has no art to fit.
+#[test]
+fn export_bounds_leave_out_clips_that_draw_nothing() {
+    let shown = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let doc = |add: &dyn Fn(&mut Document) -> Vec<Node>| {
+        let mut d = Document::new(100.0, 100.0);
+        let nodes = add(&mut d);
+        let layer = d.layers[0].id;
+        for n in nodes {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        d
+    };
+    let grouped = |d: &mut Document, extra: Vec<Node>| {
+        let children = std::iter::once(black_square(d, shown)).chain(extra).map(Arc::new).collect();
+        Node::group(d.alloc_id(), children)
+    };
+    let shadowed = |n: Node| with_effect(n, "stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 0}));
+    let adjusted = |n: Node| with_effect(n, "adjust.levels", serde_json::json!({}));
+    let square = doc(&|d| vec![black_square(d, shown)]);
+    let shadow = doc(&|d| vec![shadowed(grouped(d, vec![]))]);
+    let levels = doc(&|d| vec![adjusted(grouped(d, vec![]))]);
+    let mut layered = doc(&|d| vec![black_square(d, shown)]);
+    let id = layered.add_layer(None);
+    let mut group = clip_of_hidden_art(&mut layered);
+    let layer = Arc::make_mut(layered.layers.iter_mut().find(|l| l.id == id).unwrap());
+    layer.children_mut().unwrap().append(group.children_mut().unwrap());
+    layer.set_clips(true);
+    let cases = [
+        ("a clip group", &square, doc(&|d| vec![black_square(d, shown), clip_of_hidden_art(d)])),
+        ("a clipping layer", &square, layered),
+        (
+            "a clip group in groups",
+            &square,
+            doc(&|d| {
+                let inner = Node::group(d.alloc_id(), vec![Arc::new(clip_of_hidden_art(d))]);
+                vec![black_square(d, shown), Node::group(d.alloc_id(), vec![Arc::new(inner)])]
+            }),
+        ),
+        (
+            "a clip group in a clip group",
+            &square,
+            doc(&|d| {
+                let children = vec![path(d, rect(EMPTY_FRAME), FillRule::NonZero), Arc::new(clip_of_hidden_art(d))];
+                vec![black_square(d, shown), Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })]
+            }),
+        ),
+        (
+            "a clip group in a group with a shadow",
+            &shadow,
+            doc(&|d| {
+                let inner = Node::group(d.alloc_id(), vec![Arc::new(clip_of_hidden_art(d))]);
+                vec![shadowed(grouped(d, vec![inner]))]
+            }),
+        ),
+        (
+            "a clip group in a group with a color adjustment",
+            &levels,
+            doc(&|d| {
+                let empty = clip_of_hidden_art(d);
+                vec![adjusted(grouped(d, vec![empty]))]
+            }),
+        ),
+    ];
+    for (what, plain, d) in cases {
+        let bounds = crate::encode::art_bounds(&d);
+        assert!(bounds.is_some_and(|b| b.inflate(1e-6, 1e-6).contains_rect(shown)), "{what}: the shown square counts: {bounds:?}");
+        assert_eq!(bounds, crate::encode::art_bounds(plain), "{what}");
+        for on in [crate::encode::art_bounds_on(&d, EMPTY_FRAME), Renderer::new().art_bounds_on(&d, EMPTY_FRAME)] {
+            assert_eq!(on, None, "{what}: an artboard over the frame");
+        }
+    }
+}
+
+/// The frame of a clip around hidden art counts when something draws along or around it. The frame of a
+/// placed file keeps the clips that draw nothing, so that the file keeps its scale.
+#[test]
+fn export_bounds_keep_clips_that_draw_without_shown_art() {
+    let none = || serde_json::json!({});
+    let mut d = Document::new(100.0, 100.0);
+    let empty = clip_of_hidden_art(&mut d);
+
+    let mut stroked = empty.clone();
+    let frame = Arc::make_mut(&mut stroked.children_mut().unwrap()[0]);
+    *frame.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+
+    // The marks around the small square lie in the frame.
+    let mut hidden = black_square(&mut d, Rect::new(73.0, 73.0, 77.0, 77.0));
+    hidden.visible = false;
+    let member = with_effect(Node::group(d.alloc_id(), vec![Arc::new(hidden)]), "cropMarks", none());
+    let children = vec![path(&mut d, rect(EMPTY_FRAME), FillRule::NonZero), Arc::new(member)];
+    let marked_member = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    let mut unmarked_member = marked_member.clone();
+    Arc::make_mut(&mut unmarked_member.children_mut().unwrap()[1]).appearance.effects[0].visible = false;
+    let mut adjusted_member = marked_member.clone();
+    Arc::make_mut(&mut adjusted_member.children_mut().unwrap()[1]).appearance.effects[0].id = "adjust.levels".into();
+
+    let children = vec![path(&mut d, rect(EMPTY_FRAME), FillRule::NonZero), path(&mut d, rect(EMPTY_FRAME), FillRule::NonZero)];
+    let unpainted_member = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+
+    let around = |d: &mut Document| {
+        let inner = Node::group(d.alloc_id(), vec![Arc::new(empty.clone())]);
+        Node::group(d.alloc_id(), vec![Arc::new(inner)])
+    };
+    let plain = around(&mut d);
+    let mut filled = around(&mut d);
+    *filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let white = with_effect(around(&mut d), "rasterize", serde_json::json!({"background": "white"}));
+    let transparent = with_effect(around(&mut d), "rasterize", serde_json::json!({"background": "transparent"}));
+    let glowing = with_effect(around(&mut d), "stylize.innerGlow", serde_json::json!({"source": "center"}));
+
+    let symbols = d.symbol_boxes();
+    for (what, n) in [
+        ("a stroke on the frame", stroked),
+        ("Crop Marks around the clip", with_effect(empty.clone(), "cropMarks", none())),
+        ("a shadow on the clip", with_effect(empty.clone(), "stylize.dropShadow", none())),
+        ("Crop Marks around a member with hidden art", marked_member),
+        ("a shown member without paint", unpainted_member),
+        ("a fill of a group around the clip", filled),
+        ("a white background of a group around the clip", white),
+        ("an inner glow of a group around the clip", glowing),
+    ] {
+        let bounds = crate::encode::drawn_bounds(&symbols, &n);
+        assert!(bounds.is_some_and(|b| b.inflate(1e-6, 1e-6).contains_rect(EMPTY_FRAME)), "{what}: {bounds:?}");
+    }
+    for (what, n) in [
+        ("hidden Crop Marks", unmarked_member),
+        ("a color adjustment of a member with hidden art", adjusted_member),
+        ("a transparent background of a group around the clip", transparent),
+    ] {
+        assert_eq!(crate::encode::drawn_bounds(&symbols, &n), None, "{what}");
+    }
+    for n in [&empty, &plain] {
+        assert_eq!(crate::encode::drawn_bounds(&symbols, n), None);
+        let bounds = crate::encode::drawn_layout_bounds(&symbols, n);
+        assert!(bounds.is_some_and(|b| b.inflate(1e-6, 1e-6).contains_rect(EMPTY_FRAME)), "the frame of a placed file: {bounds:?}");
+    }
+}
+
+/// An artboard fits the frame of an empty clip in a layer that paints a white background around its members
+/// or fills their shapes, and finds no art in a layer without either.
+#[test]
+fn artboard_bounds_keep_empty_clips_in_a_layer_that_draws_by_them() {
+    let layer_with = |edit: &dyn Fn(&mut Node)| {
+        let mut d = Document::new(100.0, 100.0);
+        let empty = clip_of_hidden_art(&mut d);
+        let inner = Node::group(d.alloc_id(), vec![Arc::new(empty)]);
+        d.insert(Some(d.layers[0].id), 0, inner).unwrap();
+        edit(Arc::make_mut(&mut d.layers[0]));
+        d
+    };
+    let white = |n: &mut Node| {
+        let params = serde_json::json!({"background": "white"});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    };
+    let filled = |n: &mut Node| *n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    for (what, d, counts) in
+        [("a white background", layer_with(&white), true), ("a fill", layer_with(&filled), true), ("no appearance", layer_with(&|_| {}), false)]
+    {
+        for on in [crate::encode::art_bounds_on(&d, EMPTY_FRAME), Renderer::new().art_bounds_on(&d, EMPTY_FRAME)] {
+            let holds = on.is_some_and(|b| b.inflate(1e-6, 1e-6).contains_rect(EMPTY_FRAME));
+            assert_eq!((on.is_some(), holds), (counts, counts), "{what}: {on:?}");
+        }
+    }
+}
+
 /// `clip` clipping a black square over the whole 100×100 canvas, rendered transparent.
 fn clipped(mut d: Document, clip: Arc<Node>) -> Rendered {
     let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
