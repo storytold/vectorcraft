@@ -23,7 +23,7 @@ import json, os, pathlib, signal, socket, sys, tomllib
 here = pathlib.Path(__file__).parent
 fault = (here / "fault").read_text()
 settings = pathlib.Path(os.environ["VECTORCRAFT_CONFIG_DIR"]) / "config.toml"
-(here / "seen.json").write_text(json.dumps({"env": dict(os.environ), "settings": settings.exists()}))
+(here / "seen.json").write_text(json.dumps({"pid": os.getpid(), "env": dict(os.environ), "settings": settings.exists()}))
 print("stand-in: " + fault, flush=True)
 if fault == "crash-at-start":
     sys.exit(7)
@@ -51,9 +51,14 @@ for line in stream:
         # The first look with a document finds it open; the fault follows on the third.
         if looks == 3 and fault == "crash-later":
             os.kill(os.getpid(), signal.SIGKILL)
+        if looks == 3 and fault == "answer-nonsense":
+            stream.write(b"nonsense\n")
         if looks == 3 and fault == "close-document":
             titles.clear()
         reply["result"] = {"ui": ui, "opening": [], "documents": [{"title": t} for t in titles]}
+    elif method == "app.quit" and fault == "never-quit":
+        stream.close()
+        signal.pause()
     elif method == "app.quit":
         settings.write_text(settings.read_text() if settings.exists() else "recent = " + json.dumps(str(settings.parent.parent / titles[0])) + "\n")
         sys.exit(9 if fault == "fail-to-quit" else 0)
@@ -124,6 +129,39 @@ class StartCheck(unittest.TestCase):
                 self.assertRaisesRegex(start_check.Failed, "did not answer 0 seconds after its start: refused"):
             self.check()
 
+    def test_an_app_that_hangs_is_reported_and_stopped(self):
+        with patch.object(start_check, "END_SECONDS", 0), patch.object(start_check, "QUIT_SECONDS", 0):
+            for fault, message in (
+                ("answer-nonsense", "the app stopped answering 2 s after a document opened"),
+                ("never-quit", "the app did not quit within 0 seconds"),
+            ):
+                with self.subTest(fault=fault):
+                    self.assertIn(message, self.failure(fault))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(json.loads((self.folder / "seen.json").read_text())["pid"], 0)
+
+    def test_a_linux_display_leads_the_app_to_xvfb_until_the_check_ends(self):
+        xvfb = self.folder / "Xvfb"
+        env = {}
+        with patch.object(start_check.sys, "platform", "linux"), patch.object(start_check.ctypes, "CDLL"), \
+                patch.dict(os.environ, {"PATH": f"{self.folder}{os.pathsep}{os.environ['PATH']}"}):
+            xvfb.write_text(f'#!/bin/sh\necho $$ > "{self.folder}/pid"\neval "echo 7 >&$2"\nexec sleep 600\n')
+            xvfb.chmod(0o755)
+            with DISPLAY(self.folder, env):
+                self.assertEqual(env, {"DISPLAY": ":7", "XDG_RUNTIME_DIR": str(self.folder / "runtime"), "LIBGL_ALWAYS_SOFTWARE": "1"})
+                pid = int((self.folder / "pid").read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            (self.folder / "runtime").rmdir()
+            xvfb.write_text("#!/bin/sh\necho no screens >&2\n")
+            with self.assertRaisesRegex(start_check.Failed, "Xvfb did not start:\nno screens"), DISPLAY(self.folder, env):
+                self.fail("no display")
+
+    def test_the_message_holds_the_end_of_a_long_log(self):
+        log = self.folder / "log"
+        log.write_text("first\n" + "x" * 100_000 + "\nlast\n")
+        self.assertEqual(start_check.tail(log), "x" * (16384 - len("\nlast\n")) + "\nlast")
+
     def test_save_settings_starts_without_settings_and_writes_the_new_ones(self):
         saved = self.folder / "saved.toml"
         self.check(save_settings=saved)
@@ -138,7 +176,10 @@ class StartCheck(unittest.TestCase):
                 patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             start_check.main()
-        self.assertRegex(output.getvalue(), "^::warning::skipped the start check of .*Xvfb and libXcursor")
+            self.assertRegex(output.getvalue(), "^::warning::skipped the start check of .*Xvfb and libXcursor")
+            start_check.sys.argv += ["--save-settings", str(self.folder / "saved.toml")]
+            with self.assertRaisesRegex(SystemExit, "no settings saved: Xvfb"):
+                start_check.main()
         self.assertFalse((self.folder / "seen.json").exists(), "the app did not start")
 
 

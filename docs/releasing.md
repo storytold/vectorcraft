@@ -103,8 +103,9 @@ The build option is in
 
 ### Start check
 
-At its end, a packaging script runs `packaging/start-check.py` on the app it packaged, when the
-machine can run that architecture. The app starts in a settings folder of its own that holds
+At their end, `packaging/windows/package.ps1`, `packaging/macos/package.sh` and
+`packaging/linux/package.sh` run `packaging/start-check.py` on the app they packaged, when the machine
+can run that architecture. They do not install the packages first. The app starts in a settings folder of its own that holds
 `packaging/start-check-config.toml`, the settings VectorCraft 0.27.0 saved, and without
 `VECTORCRAFT_NO_PREFS`. The check opens a document over the control channel, waits until the app has
 answered for 10 more seconds, and quits it. The packaging fails when the app ends before that, does

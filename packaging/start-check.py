@@ -42,6 +42,8 @@ START_SECONDS = 180
 OPEN_SECONDS = 90
 KEEP_OPEN_SECONDS = 10
 QUIT_SECONDS = 60
+# How long an app that closed the channel takes to end.
+END_SECONDS = 10
 # A reply takes at most 60 seconds: the app then answers with an error.
 REPLY_SECONDS = 90
 NOT_RUN = "timeout: not run"
@@ -85,7 +87,7 @@ class Channel:
         while True:
             reply = self.exchange(method, params)
             if reply.get("ok") is True:
-                return reply.get("result") or {}
+                return reply.get("result")
             error = str(reply.get("error", reply))
             if not error.startswith(NOT_RUN) or time.monotonic() >= deadline:
                 raise Failed(f"{method} failed: {error}")
@@ -99,7 +101,7 @@ class Channel:
         if not line:
             raise ConnectionError(f"the control channel closed during {method}")
         reply = json.loads(line)
-        if reply.get("id") != self.sent:
+        if not isinstance(reply, dict) or reply.get("id") != self.sent:
             raise Failed(f"{method} got the reply to another request: {reply}")
         return reply
 
@@ -125,7 +127,7 @@ def ask(app, channel, method, when, **params):
     except (OSError, ValueError) as error:
         # An app that ends closes the channel first.
         with contextlib.suppress(subprocess.TimeoutExpired):
-            app.wait(timeout=10)
+            app.wait(timeout=END_SECONDS)
         still_running(app, when)
         raise Failed(f"the app stopped answering {when}: {error}") from error
 
@@ -236,8 +238,11 @@ def stop(process):
 
 
 def tail(path):
+    """The last lines of a log, from its last 16 KiB."""
     try:
-        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:])
+        with path.open("rb") as log:
+            log.seek(max(0, path.stat().st_size - 16384))
+            return "\n".join(log.read().decode(errors="replace").splitlines()[-40:])
     except OSError as error:
         return f"({error})"
 
@@ -248,6 +253,7 @@ def free_port():
 
 
 def check(program, save_settings=None):
+    """Start `program`, an absolute path, in a folder that is removed afterward, and raise Failed or Skipped."""
     # The user's temporary folder is private on every system: the token and the settings are in it.
     folder = Path(tempfile.mkdtemp(prefix="vectorcraft-start-")).resolve()
     try:
@@ -286,6 +292,8 @@ def main():
     try:
         check(args.program.resolve(strict=True), args.save_settings)
     except Skipped as reason:
+        if args.save_settings is not None:
+            sys.exit(f"error: no settings saved: {reason}")
         mark = "::warning::" if os.environ.get("GITHUB_ACTIONS") else "warning: "
         print(f"{mark}skipped the start check of {args.program}: {reason}")
         return
