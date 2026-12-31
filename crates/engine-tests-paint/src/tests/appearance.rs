@@ -2191,6 +2191,9 @@ fn a_replaced_appearance_does_not_keep_the_copies_together() {
         ("appearance.copyFrom", json!({"source": a.0, "ids": [b.0]})),
         ("appearance.clear", json!({})),
         ("graphicStyle.apply", json!({ "name": name })),
+        ("paint.default", json!({})),
+        ("appearance.clear", json!({})),
+        ("appearance.transfer", json!({"source": a.0, "target": b.0, "copy": true})),
     ] {
         let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
         n.extras_mut().copies_together = true;

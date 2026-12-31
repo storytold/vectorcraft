@@ -2753,7 +2753,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                 for (ids, look) in [(faces, &face), (edges, &edge)] {
                     for id in ids {
                         if let Some(n) = d.node_mut(*id) {
-                            n.appearance = look.clone().into();
+                            n.replace_look(look.clone());
                         }
                     }
                 }
@@ -2769,10 +2769,11 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     _ => {
-                        n.appearance = match &style {
-                            Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => basic.clone().into(),
-                        }
+                        let look = match &style {
+                            Some(g) => g.appearance_on(n).into_owned(),
+                            None => basic.clone(),
+                        };
+                        n.replace_look(look);
                     }
                 }
             }
