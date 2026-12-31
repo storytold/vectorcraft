@@ -22,7 +22,7 @@ use crate::inspect::char_stroke_scale;
 use super::colorcmds::keeping_series_paint;
 use super::gradient::run_stroke_weight;
 use super::object::transform_node;
-use super::select::{on_artboard, walk_selectable};
+use super::select::{on_artboard, select_whole, walk_selectable};
 use super::stroke::STROKE_WEIGHTS;
 use super::typecmd::{TYPE_SIZES, change_font, local_type_value, refresh_bounds};
 use super::typemenu::{is_word, replace_match};
@@ -550,7 +550,11 @@ pub fn validate_text_regex(pattern: &str, match_case: bool, whole_word: bool) ->
         return Ok(());
     }
     let expr = if whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.to_string() };
-    RegexBuilder::new(&expr).case_insensitive(!match_case).build().map(|_| ()).map_err(|e| format!("Invalid regex: {e}"))
+    let re = RegexBuilder::new(&expr).case_insensitive(!match_case).build().map_err(|e| format!("Invalid regex: {e}"))?;
+    if re.find("").is_some_and(|m| m.is_empty()) {
+        return Err("Regex must not match an empty string".to_string());
+    }
+    Ok(())
 }
 
 fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> {
@@ -559,9 +563,11 @@ fn compile_condition(cond: &SearchCondition, cmd: &str) -> Result<CompiledCond> 
         (ConditionField::Text, ConditionValue::Text { pattern, match_case, whole_word }) => {
             let regex = if cond.op == ConditionOp::Regex && !pattern.is_empty() {
                 let expr = if *whole_word { format!(r"\b(?:{pattern})\b") } else { pattern.clone() };
-                let compiled =
-                    RegexBuilder::new(&expr).case_insensitive(!*match_case).build().map_err(|e| bad(cmd, format!("invalid regex: {e}")))?;
-                Some(compiled)
+                let re = RegexBuilder::new(&expr).case_insensitive(!*match_case).build().map_err(|e| bad(cmd, format!("invalid regex: {e}")))?;
+                if re.find("").is_some_and(|m| m.is_empty()) {
+                    return Err(bad(cmd, "regex must not match an empty string"));
+                }
+                Some(re)
             } else {
                 None
             };
@@ -970,7 +976,7 @@ fn collect_candidates(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
     };
 
     let is_locked = |n: &Node, locks: &LockedArtboards<'_>| -> bool {
-        n.locked || n.is_template() || (guides_locked && n.is_ruler_guide()) || (!n.is_container() && locks.holds_id(n.id))
+        n.locked || n.is_template() || (guides_locked && matches!(n.kind, NodeKind::Path { guide: true, .. })) || locks.holds_id(n.id)
     };
 
     let mut out = Vec::new();
@@ -1017,7 +1023,7 @@ fn collect_candidates(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
             };
             if !query.include_locked_hidden {
                 walk_selectable(doc, iso, |n| {
-                    if is_art_node(n) && !(guides_locked && n.is_ruler_guide()) && in_scope(n) {
+                    if is_art_node(n) && in_scope(n) {
                         out.push(n.id);
                     }
                     !matches!(n.kind, NodeKind::Compound { .. })
@@ -1387,18 +1393,6 @@ fn fit_transform(from: craft_geom::Rect, to: craft_geom::Rect) -> Option<craft_g
     Some(craft_geom::Affine::translate((tc.x, tc.y)) * craft_geom::Affine::scale(s) * craft_geom::Affine::translate((-fc.x, -fc.y)))
 }
 
-fn reassign_descendant_ids(node: &mut Node, d: &mut Document, renamed: &mut HashMap<NodeId, NodeId>) {
-    if let Some(children) = node.children_mut() {
-        for child in children {
-            let child_mut = std::sync::Arc::make_mut(child);
-            let old_id = child_mut.id;
-            child_mut.id = d.alloc_id();
-            renamed.insert(old_id, child_mut.id);
-            reassign_descendant_ids(child_mut, d, renamed);
-        }
-    }
-}
-
 /// Points a copied tree's id references at the copies: an Objects on Path record names its path
 /// and members by id, and fitted text names the path it follows. References to objects outside
 /// the copied tree keep their ids.
@@ -1424,19 +1418,47 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
     }
 }
 
+fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>) -> bool {
+    node.children()
+        .into_iter()
+        .flatten()
+        .any(|child| !child.visible || child.locked || child.is_template() || locks.holds_id(child.id) || has_protected_descendant(child, locks))
+}
+
+fn reuse_replacement_ids(source: &Node, replacement: &mut Node, target: &Node, renamed: &mut HashMap<NodeId, NodeId>) {
+    renamed.insert(source.id, target.id);
+    replacement.id = target.id;
+    if std::mem::discriminant(&source.kind) != std::mem::discriminant(&target.kind) {
+        return;
+    }
+    if let (Some(source_children), Some(replacement_children), Some(target_children)) =
+        (source.children(), replacement.children_mut(), target.children())
+    {
+        if source_children.len() == replacement_children.len() && source_children.len() == target_children.len() {
+            for ((source, replacement), target) in source_children.iter().zip(replacement_children).zip(target_children) {
+                reuse_replacement_ids(source, std::sync::Arc::make_mut(replacement), target, renamed);
+            }
+        }
+    }
+}
+
 fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], template_id: u64, cmd: &str) -> Result<SearchReplaceResult> {
     let (template, template_bounds) = {
         let doc = &s.doc()?.doc;
+        let symbols = doc.symbol_boxes();
         let node = doc.node(NodeId(template_id)).ok_or_else(|| bad(cmd, format!("template object {template_id} not found")))?;
         if !is_art_node(node) {
             return Err(bad(cmd, "template object must be an art object"));
         }
-        let bounds = node.geometric_bounds().ok_or_else(|| bad(cmd, "template object has no bounds"))?;
+        let bounds = node.geometric_bounds_with(&symbols).ok_or_else(|| bad(cmd, "template object has no bounds"))?;
         (node.clone(), bounds)
     };
     let is_plain_path_template = matches!(template.kind, NodeKind::Path { guide: false, .. });
 
     let matched = matches.len();
+    if template.count_with_masks().saturating_mul(matched) > 250_000 {
+        return Err(bad(cmd, "the replacements would hold more than 250000 objects"));
+    }
     let mut updated = 0usize;
     let mut skipped = 0usize;
     super::overprint::edit_counted(s, "Search & Replace", |d: &mut Document| {
@@ -1459,7 +1481,22 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             }
-            let Some(target_bounds) = d.node(info.id).and_then(|n| n.geometric_bounds()) else {
+            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards()));
+            if protected {
+                skipped += 1;
+                continue;
+            }
+            let graph_owned = d
+                .ancestry(info.id)
+                .into_iter()
+                .flatten()
+                .any(|id| d.node(id).is_some_and(|n| n.extras().graph.is_some() || n.extras().graph_design_art || n.extras().graph_axes));
+            if graph_owned {
+                skipped += 1;
+                continue;
+            }
+            let symbols = d.symbol_boxes();
+            let Some(target_bounds) = d.node(info.id).and_then(|n| n.geometric_bounds_with(&symbols)) else {
                 skipped += 1;
                 continue;
             };
@@ -1467,17 +1504,22 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             };
-            let mut replacement = template.clone();
+            let fitted_link = match &template.kind {
+                NodeKind::Text(t) => t.fitted.clone(),
+                _ => None,
+            };
+            let mut replacement = d.reid_with_connectors(&template);
             let mut masks = TransformedMasks::default();
             transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
-            let mut renamed = HashMap::new();
-            reassign_descendant_ids(&mut replacement, d, &mut renamed);
             if let Some(target) = d.node_mut(info.id) {
-                replacement.id = target.id;
+                let mut renamed = HashMap::new();
+                reuse_replacement_ids(&template, &mut replacement, target, &mut renamed);
                 replacement.visible = target.visible;
                 replacement.locked = target.locked;
                 replacement.set_clipping_path(target.is_clipping_path());
-                renamed.insert(template.id, target.id);
+                if let (NodeKind::Text(t), Some(fitted)) = (&mut replacement.kind, fitted_link) {
+                    t.fitted = Some(fitted);
+                }
                 remap_copied_refs(&mut replacement, &renamed);
                 // An identical replacement changes nothing: leave the object and the undo
                 // history alone instead of counting an update.
@@ -1602,18 +1644,23 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if matched == 0 {
         if index.is_none() {
-            s.select(|_, sel| sel.set([]))?;
+            select_whole(s, [])?;
         }
         return Ok(json!({ "matched": 0, "ids": [], "selectedId": Value::Null }));
     }
     if let Some(i) = index {
         let target = ids[(i % matched as u64) as usize];
-        s.select(|_, sel| sel.set([target]))?;
+        select_whole(s, [target])?;
         // Selection protection drops art on a locked artboard, so report the target only if it stayed selected.
         let selected = s.doc()?.selection.objects.contains(&target);
         let selected_id = selected.then_some(target.0);
-        let bounds =
-            if selected { s.doc()?.doc.node(target).and_then(|n| n.geometric_bounds()).map(|r| json!([r.x0, r.y0, r.x1, r.y1])) } else { None };
+        let bounds = if selected {
+            let st = s.doc()?;
+            let symbols = st.doc.symbol_boxes();
+            st.doc.node(target).and_then(|n| n.geometric_bounds_with(&symbols)).map(|r| json!([r.x0, r.y0, r.x1, r.y1]))
+        } else {
+            None
+        };
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
@@ -1621,7 +1668,7 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
             "bounds": bounds,
         }))
     } else {
-        s.select(|_, sel| sel.set(ids.iter().copied()))?;
+        select_whole(s, ids.iter().copied())?;
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
@@ -2372,6 +2419,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_regexes_that_match_empty_text() {
+        assert!(validate_text_regex("^", true, false).is_err());
+        assert!(validate_text_regex("a*", true, false).is_err());
+        assert!(validate_text_regex("cat", true, false).is_ok());
+    }
+
+    #[test]
     fn select_all_clears_on_no_match_and_locked_artboard_reports_null() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -2554,6 +2608,51 @@ mod tests {
         assert!(doc.node(clipped_target).unwrap().is_clipping_path());
         assert!(!doc.node(plain_target).unwrap().is_clipping_path());
         assert!(doc.node(template).unwrap().is_clipping_path());
+    }
+
+    #[test]
+    fn shape_replacement_skips_groups_with_hidden_descendants_and_repeated_groups_are_noops() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let template_child =
+            NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        let template = NodeId(s.execute("object.group", &json!({"ids": [template_child.0]})).unwrap()["id"].as_u64().unwrap());
+        let target_child =
+            NodeId(s.execute("shape.rectangle", &json!({"x": 80, "y": 10, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let target = NodeId(s.execute("object.group", &json!({"ids": [target_child.0]})).unwrap()["id"].as_u64().unwrap());
+        let protected_child =
+            NodeId(s.execute("shape.rectangle", &json!({"x": 150, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap());
+        let protected = NodeId(s.execute("object.group", &json!({"ids": [protected_child.0]})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Hide group child", |d, _| {
+            d.node_mut(protected_child).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("paint.setFill", &json!({"ids": [target.0, protected.0], "color": "#ff0000"})).unwrap();
+        let query = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::FillColor,
+                op: ConditionOp::Is,
+                value: ConditionValue::Color { color: Some(Color::from_hex("#ff0000").unwrap()), tolerance: 0.0 },
+            }],
+            ..Default::default()
+        };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(result, SearchReplaceResult { matched: 2, updated: 1, skipped: 1 });
+        assert_eq!(s.doc().unwrap().doc.node(protected_child).unwrap().visible, false);
+
+        let all_groups = SearchQuery {
+            conditions: vec![SearchCondition {
+                field: ConditionField::Type,
+                op: ConditionOp::Is,
+                value: ConditionValue::ObjectType { value: ObjectKind::Group },
+            }],
+            ..Default::default()
+        };
+        let undo_before_repeat = s.doc().unwrap().history.undo.len();
+        let repeated = execute_search_replace(&mut s, &all_groups, &ReplaceAction::Shape(template.0)).unwrap();
+        assert_eq!(repeated.updated, 0);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo_before_repeat);
     }
 
     #[test]

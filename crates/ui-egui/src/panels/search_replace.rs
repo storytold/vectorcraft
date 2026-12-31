@@ -267,7 +267,7 @@ impl ConditionRow {
                 ConditionValue::Color { color: self.color, tolerance: self.tolerance.max(0.0) }
             }
             ConditionField::StrokeWeight | ConditionField::Opacity | ConditionField::FontSize => {
-                ConditionValue::Number { value: self.number.unwrap_or_else(|| default_number_for(self.field)) }
+                ConditionValue::Number { value: self.number.ok_or_else(|| tl!("Enter a number for this condition").to_string())? }
             }
             ConditionField::Font => ConditionValue::Font { value: self.font.clone() },
             ConditionField::Type => {
@@ -689,10 +689,12 @@ impl SearchReplaceUi {
             ReplaceField::Text => ReplaceAction::Text(self.replace_text.clone()),
             ReplaceField::FillColor => ReplaceAction::FillColor(self.replace_color),
             ReplaceField::StrokeColor => ReplaceAction::StrokeColor(self.replace_color),
-            ReplaceField::StrokeWeight => ReplaceAction::StrokeWeight(self.replace_number.unwrap_or(1.0)),
-            ReplaceField::Opacity => ReplaceAction::Opacity(self.replace_number.unwrap_or(100.0)),
+            ReplaceField::StrokeWeight => {
+                ReplaceAction::StrokeWeight(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?)
+            }
+            ReplaceField::Opacity => ReplaceAction::Opacity(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?),
             ReplaceField::Font => ReplaceAction::Font(self.replace_font.clone()),
-            ReplaceField::FontSize => ReplaceAction::FontSize(self.replace_number.unwrap_or(12.0)),
+            ReplaceField::FontSize => ReplaceAction::FontSize(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?),
             ReplaceField::Name => ReplaceAction::Name(self.replace_name.clone()),
             ReplaceField::Shape => {
                 let id = self.replace_shape_id.ok_or_else(|| tl!("Capture a shape from the selection first").to_string())?;
@@ -1331,9 +1333,7 @@ fn show_replace_section(ui: &mut Ui, panel: &mut SearchReplaceUi, ctx: ReplaceSe
     let replace_entries: Vec<Entry<ReplaceField>> = ReplaceField::ALL.into_iter().map(|f| Entry::new(f, tl!(f.label()))).collect();
     let mut selected_replace = panel.replace_field;
     let mut changed = None;
-    let accent = Env::of(ui).tokens.tokens().color.line.focus;
-    let label_color = egui::Color32::from_rgb(accent.0[0].saturating_add(45), accent.0[1].saturating_add(45), accent.0[2].saturating_add(25));
-    ui.label(egui::RichText::new(tl!("Replace with")).strong().color(label_color));
+    Text::new(tl!("Replace with")).role(TypeRole::Caption).show(ui);
     Row::new().fill_width().wrap(false).id_salt("sr-rep-row").show(ui, |ui, _| {
         Select::new(tl!("Replace with"), Bind::bound(&mut selected_replace), &replace_entries)
             .look(SelectLook::Caption)
@@ -2044,6 +2044,22 @@ mod tests {
         row.path_len_max = None;
         assert_eq!(row.to_condition().unwrap().value, ConditionValue::Path { value: PathSubFilter::Length { min: Some(50.0), max: None } });
         assert_eq!(row.summary(), "Path (>= 50 pt)");
+    }
+
+    #[test]
+    fn empty_numeric_fields_are_validation_errors() {
+        let mut row = ConditionRow::new(1, ConditionField::StrokeWeight);
+        row.number = None;
+        assert!(row.to_condition().unwrap_err().contains("number"));
+
+        let mut panel = SearchReplaceUi::default();
+        panel.replace_field = ReplaceField::StrokeWeight;
+        panel.replace_number = None;
+        assert!(panel.build_replace().unwrap_err().contains("number"));
+        panel.replace_field = ReplaceField::Opacity;
+        assert!(panel.build_replace().unwrap_err().contains("number"));
+        panel.replace_field = ReplaceField::FontSize;
+        assert!(panel.build_replace().unwrap_err().contains("number"));
     }
 
     #[test]

@@ -28698,7 +28698,8 @@ recorded for undo.
   first selected type object, and with no type selected, or with `from: null`, it starts at the first match. The Find
   and Replace dialog sends `from: null` when it has no place to go on from, as when its Find text or a switch changed
   since its last match. A match on a hidden or locked layer comes back with `selected: false` and the selection stays
-  as it is. A match stays inside one style run.
+  as it is. These legacy single-match commands keep each match inside one style run. The structured search can match
+  text across runs; when a style condition is joined with text, both conditions must match the same run.
 
 `edit.replaceMatch {find, replace?, matchCase?, wholeWord?, id, start, end}` replaces that one match with `replace`
 as one undo step and returns `{id, start, end, replaced}`, with `start` and `end` the replacement's bytes. Bytes that
@@ -28723,7 +28724,14 @@ object is not accepted, so give RGB as a hex string, an array or a tagged `{"mod
 `{kind: "text"|"fillColor"|"strokeColor"|"strokeWeight"|"opacity"|"font"|"fontSize"|"name"|"shape", value}` (`shape`
 takes a template node id and fits a copy into each matched object's bounds; the template itself is left
 unchanged and does not count as skipped, matched objects without usable bounds are skipped, and children of
-a compound path are skipped when the template is not a plain path).
+a compound path are skipped when the template is not a plain path; groups with locked or hidden descendants and
+graph-owned marks are skipped, and copies preserve their internal connector, clipping, mask and fitted-type links).
+Condition fields are `text`, `fillColor`, `strokeColor`, `strokeWeight`, `opacity`, `font`, `fontSize`, `name` and
+`type`; operators are `contains`, `equals`, `startsWith`, `regex`, `is`, `isNot`, `gt`, `lt`, `atLeast`, `atMost` and
+`between` where supported by that field. Type values include paths, compounds, groups, text, images, symbols and live
+objects; path values can test open/closed state, compound membership, point-count range or path-length range. A regex
+that can match an empty string is rejected. Empty numeric condition and replacement fields are errors; the panel shows
+the error and disables Replace All until a number is entered.
 
 ```json
 {"name":"run_command","arguments":{"command":"edit.findNext","params":{"find":"colour","wholeWord":true}}}
