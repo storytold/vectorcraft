@@ -85,7 +85,17 @@ fn the_look_compares_a_file_outside_the_folders_of_the_opener_for_the_links_pane
     assert_eq!(status(&mut s), "modified");
 }
 
-/// Preflight counts a changed file as not checked until the look has read it.
+/// The status of the Preflight panel's links check and how many links it left unchecked, for Screen and Print.
+fn preflight_links(s: &mut Session) -> [String; 2] {
+    ["screen", "print"].map(|output| {
+        let report = s.preflight_panel_report(&json!({"output": output})).unwrap();
+        let check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
+        format!("{} {}", check["status"].as_str().unwrap(), check["notChecked"])
+    })
+}
+
+/// Preflight counts a changed file as not checked until the look has read it. A file found changed stays
+/// changed until the next look.
 #[test]
 fn the_preflight_panel_leaves_a_changed_file_unchecked_until_the_look_read_it() {
     let dir = Folder::new("watch-preflight-contents");
@@ -96,26 +106,19 @@ fn the_preflight_panel_leaves_a_changed_file_unchecked_until_the_look_read_it() 
     let mut s = session();
     s.prefs.update_links = "manually".into();
     place(&mut s, &path);
-    // The status of the links check and how many links it left unchecked, for Screen and Print.
-    let links = |s: &mut Session| {
-        ["screen", "print"].map(|output| {
-            let report = s.preflight_panel_report(&json!({"output": output})).unwrap();
-            let check = report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").unwrap();
-            format!("{} {}", check["status"].as_str().unwrap(), check["notChecked"])
-        })
-    };
-    assert_eq!(links(&mut s), ["passed 0", "passed 0"]);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"]);
     save(&path, &same_size_as(&bytes));
-    assert_eq!(links(&mut s), ["notChecked 1", "notChecked 1"]);
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
     look(&mut s);
-    assert_eq!(links(&mut s), ["failed 0", "failed 0"]);
+    assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"]);
 
-    // A file that changes again after the look is unchecked again.
     save(&path, &bytes);
+    assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"], "found changed, and not compared since");
     look(&mut s);
-    assert_eq!(links(&mut s), ["passed 0", "passed 0"]);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"]);
+    // A file found unchanged that changes again after the look is unchecked again.
     save(&path, &same_size_as(&bytes));
-    assert_eq!(links(&mut s), ["notChecked 1", "notChecked 1"]);
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
 }
 
 /// A link that keeps no hash of its file is compared by the image that the file decodes to, also by the look.
@@ -130,8 +133,9 @@ fn the_look_compares_the_file_of_a_link_without_a_hash() {
     s.prefs.update_links = "manually".into();
     let id = place(&mut s, &path);
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).update_links(|link| (link.hash, link.modified) = (None, None));
-    panel_statuses(&mut s, id);
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
     look(&mut s);
+    assert_eq!(preflight_links(&mut s), ["passed 0", "passed 0"], "compared by the look");
     assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"]);
     save(&path, &png(40, 40, BLUE));
     assert_eq!(panel_statuses(&mut s, id), ["ok", "ok"], "the panel does not read the file");

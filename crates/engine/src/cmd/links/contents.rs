@@ -141,4 +141,40 @@ mod tests {
         (f.size, f.modified) = (f.size + 1, same.modified);
         assert!(!same.counts_for(&f, soon), "another size");
     }
+
+    /// A file that the link watch has no hash of is not read again while its last comparison counts.
+    #[test]
+    fn the_next_look_keeps_a_comparison_that_counts() {
+        use crate::tests_links::{BLUE, Folder, RED, place, png, session, settle, write};
+        let dir = Folder::new("link-comparison-kept");
+        let path = dir.file("art.png");
+        let (linked, mut other) = (png(40, 40, RED), png(40, 40, BLUE));
+        other.resize(linked.len(), 0);
+        write(&path, &linked);
+        settle(&path);
+        let mut s = session();
+        place(&mut s, &path);
+        // Every rewrite has the size of the link and the same time, which is not the one the link keeps.
+        let rewrite = |bytes: &[u8]| {
+            write(&path, bytes);
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        let look = |hash: Option<&str>, before: &LinkContents| {
+            let st = s.doc().unwrap();
+            LinkContents::read(&st.doc, LinkBase::of(st), |_, _, _| hash.map(str::to_owned), before)
+        };
+        let statuses = |found: &LinkContents| found.0.values().map(|c| c.status).collect::<Vec<_>>();
+
+        rewrite(&linked);
+        let mut before = look(None, &LinkContents::default());
+        assert_eq!(statuses(&before), [Status::Ok]);
+        // As if the file took an hour to read, so that the comparison counts however long this test runs.
+        before.0.values_mut().for_each(|c| c.took = Duration::from_secs(3600));
+
+        rewrite(&other);
+        assert_eq!(statuses(&look(None, &before)), [Status::Ok], "not read again");
+        assert_eq!(statuses(&look(Some("img0000000000000001"), &before)), [Status::Modified], "a hash of the link watch");
+        assert_eq!(statuses(&look(None, &LinkContents::default())), [Status::Modified], "read without a comparison before");
+    }
 }

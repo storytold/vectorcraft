@@ -768,6 +768,8 @@ pub struct Session {
     pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The contents of linked files being compared with their links on a look's worker thread.
+    pub(crate) link_comparison: Option<link_watch::LinkComparison>,
     /// The documents whose changed linked files the next look reads again whatever Update Links says
     /// ([`Session::ask_link_update`]).
     pub(crate) link_update_asked: std::collections::BTreeSet<u64>,

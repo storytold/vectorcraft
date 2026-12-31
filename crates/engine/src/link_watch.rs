@@ -171,10 +171,41 @@ pub struct LinkScanResult {
     stamps: Vec<(WatchedFile, Option<Stamp>)>,
     markers: Option<(Arc<vectorcraft_doc::Document>, Vec<vectorcraft_doc::NodeId>)>,
     plates: Option<PlateScan>,
-    /// How the contents of the linked files compared with their links, for the desktop views.
-    contents: Option<LinkContents>,
     /// Whether the changed files are read again whatever Update Links says ([`Session::ask_link_update`]).
     asked: bool,
+}
+
+/// The comparison of the contents of a document's linked files with their links, for the desktop views. The
+/// worker of a look makes it after it has stored the stamps, so a file that takes long to read holds up
+/// neither those nor the next look.
+pub(crate) struct LinkComparison {
+    /// The document ([`crate::DocState::uid`]).
+    uid: u64,
+    /// The look, which ends after the comparison.
+    look: LinkScan,
+    found: Arc<Mutex<Option<LinkContents>>>,
+}
+
+/// What a look's worker needs for a [`LinkComparison`].
+struct ComparisonJob {
+    doc: Arc<vectorcraft_doc::Document>,
+    /// What the last comparison found.
+    before: Arc<LinkContents>,
+    found: Arc<Mutex<Option<LinkContents>>>,
+}
+
+impl ComparisonJob {
+    /// Compares the linked files (of a document looking from `base`) with their links by the hashes in
+    /// `stamps`, those of the look by path. A file without one there is read, unless `before` tells of it
+    /// as it is.
+    fn run(&self, base: LinkBase, stamps: &HashMap<String, Stamp>) {
+        let hashed = |path: &str, size: u64, modified: Option<u64>| {
+            let stamp = stamps.get(path).filter(|s| s.size == size && modified == Some((s.modified / 1_000_000) as u64))?;
+            stamp.content.map(|hash| format!("img{hash:016x}"))
+        };
+        let contents = LinkContents::read(&self.doc, base, hashed, &self.before);
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(contents);
+    }
 }
 
 /// What a finished look found ([`Session::poll_link_look`]).
@@ -363,7 +394,7 @@ impl PlateContent {
 impl LinkScanResult {
     /// A look's stamps of document `uid`'s linked files, with no missing-link scan.
     pub(crate) fn stamps(uid: u64, stamps: Vec<(WatchedFile, Option<Stamp>)>) -> Self {
-        Self { uid, stamps, markers: None, plates: None, contents: None, asked: false }
+        Self { uid, stamps, markers: None, plates: None, asked: false }
     }
 }
 
@@ -482,17 +513,6 @@ fn collect_stamps(links: &[WatchedLink], base: LinkBase, previous: &HashMap<Watc
     found.chain(passed).collect()
 }
 
-/// Compares the linked files of `doc` (a document looking from `base`) with their links by the hashes that
-/// `stamps` hold of them. A file without one there is read, unless `before` tells of it as it is.
-fn compare_contents(doc: &vectorcraft_doc::Document, base: LinkBase, stamps: &[(WatchedFile, Option<Stamp>)], before: &LinkContents) -> LinkContents {
-    let stamps: HashMap<&str, Stamp> = stamps.iter().filter_map(|(file, stamp)| Some((file.place.path.as_str(), (*stamp)?))).collect();
-    let hashed = |path: &str, size: u64, modified: Option<u64>| {
-        let stamp = stamps.get(path).filter(|s| s.size == size && modified == Some((s.modified / 1_000_000) as u64))?;
-        stamp.content.map(|hash| format!("img{hash:016x}"))
-    };
-    LinkContents::read(doc, base, hashed, before)
-}
-
 /// The objects of `links` (of a document looking from `base`) by the file their link leads to now.
 fn objects_by_file(links: &[WatchedLink], base: LinkBase) -> HashMap<String, HashSet<u64>> {
     let mut out: HashMap<String, HashSet<u64>> = HashMap::new();
@@ -532,6 +552,7 @@ impl Session {
         if self.link_scan.is_some() || self.script_key.is_some() || cfg!(target_arch = "wasm32") {
             return;
         }
+        self.take_link_comparison();
         let Some(st) = self.active() else { return };
         let (uid, links, doc_path) = (st.uid, watched_links(&st.doc), st.path.clone());
         let asked = self.link_update_asked.contains(&uid);
@@ -541,7 +562,11 @@ impl Session {
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
         let requested = self.link_checks_requested;
-        let content_doc = requested.then(|| (Arc::clone(&st.doc), Arc::clone(&st.link_contents)));
+        let comparison = (requested && self.link_comparison.is_none()).then(|| ComparisonJob {
+            doc: Arc::clone(&st.doc),
+            before: Arc::clone(&st.link_contents),
+            found: Arc::default(),
+        });
         let plate_doc = (requested && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
             .then(|| {
                 let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
@@ -560,12 +585,13 @@ impl Session {
         }
         let slot: LinkScan = Arc::default();
         let out = slot.clone();
+        let comparing = comparison.as_ref().map(|job| LinkComparison { uid, look: Arc::clone(&slot), found: Arc::clone(&job.found) });
         let scope = crate::file_access::ScopeHandle::capture();
         let spawned = std::thread::Builder::new().name("link-watch".into()).spawn(move || {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
-            let result = scope.run(|| {
-                let mut result = crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
+            scope.run(|| {
+                let result = crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
                     let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                     let stamps = collect_stamps(&links, base, &previous, asked);
                     let markers = marker_doc.map(|doc| {
@@ -594,18 +620,23 @@ impl Session {
                             content,
                         }
                     });
-                    LinkScanResult { uid, stamps, markers, plates, contents: None, asked }
+                    LinkScanResult { uid, stamps, markers, plates, asked }
                 });
-                // The views that show these look for the files with the access of whoever asks, not of the
-                // caller that opened the document.
-                result.contents = content_doc.map(|(doc, before)| {
-                    let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
-                    compare_contents(&doc, base, &result.stamps, &before)
+                let comparison = comparison.map(|job| {
+                    let stamps = result.stamps.iter().filter_map(|(file, stamp)| Some((file.place.path.clone(), (*stamp)?)));
+                    (job, stamps.collect::<HashMap<_, _>>())
                 });
-                result
+                *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                // The views that show the comparison look for the files with the access of whoever asks, not of
+                // the caller that opened the document.
+                if let Some((job, stamps)) = comparison {
+                    job.run(LinkBase::of_files(doc_path.as_deref(), links_from.as_deref()), &stamps);
+                }
             });
-            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
         });
+        if spawned.is_ok() && comparing.is_some() {
+            self.link_comparison = comparing;
+        }
         self.scan_started(uid, spawned.is_ok().then_some(slot), asked, requested);
     }
 
@@ -620,6 +651,18 @@ impl Session {
             self.link_checks_requested |= checks_requested;
         }
         self.link_scan = slot;
+    }
+
+    /// Gives a comparison that ended to its document, for the desktop views. One whose worker stopped without
+    /// a result is cleared, so the next look can start another.
+    fn take_link_comparison(&mut self) {
+        let Some(ended) = self.link_comparison.take_if(|comparison| comparison.look.2.load(Ordering::SeqCst)) else { return };
+        let found = ended.found.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(contents) = found
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == ended.uid)
+        {
+            st.link_contents = Arc::new(contents);
+        }
     }
 
     /// Apply a finished look (`None` while there is none, it is still running, or a script is
@@ -654,15 +697,11 @@ impl Session {
         if self.script_key.is_some() {
             return None;
         }
+        self.take_link_comparison();
         self.link_scan.take_if(|scan| ended_without_stamps(scan, |ended| ended.load(Ordering::SeqCst)));
         let result = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let LinkScanResult { uid, stamps, markers, plates, contents, asked } = result;
+        let LinkScanResult { uid, stamps, markers, plates, asked } = result;
         self.link_scan = None;
-        if let Some(contents) = contents
-            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
-        {
-            st.link_contents = Arc::new(contents);
-        }
         if let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
             && st.show_missing_links
             && let Some((doc, ids)) = markers
@@ -811,14 +850,15 @@ impl Session {
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next
-    /// [`Session::poll_link_scan`] applies its stamps. A look whose worker stopped without stamps
+    /// [`Session::poll_link_scan`] applies its stamps and what it compared. A look whose stamps were applied
+    /// is still in flight while it compares. A look whose worker stopped without stamps
     /// ends too, and the poll then clears it and returns `None`. For tests that drive the look step
     /// by step.
     pub fn wait_link_scan(&self) {
-        let Some(scan) = &self.link_scan else { return };
+        let Some(scan) = self.link_scan.as_ref().or(self.link_comparison.as_ref().map(|comparison| &comparison.look)) else { return };
         let (done, finished, ended) = &**scan;
         let guard = done.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(finished.wait_while(guard, |stamps| stamps.is_none() && !ended.load(Ordering::SeqCst)).unwrap_or_else(PoisonError::into_inner));
+        drop(finished.wait_while(guard, |_| !ended.load(Ordering::SeqCst)).unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Compare the stamps of document `uid`'s linked files with the ones last seen and act on

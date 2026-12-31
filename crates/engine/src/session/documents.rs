@@ -318,6 +318,7 @@ impl Session {
             link_stamps: Default::default(),
             newer_link_updates: Default::default(),
             link_scan: None,
+            link_comparison: None,
             link_update_asked: Default::default(),
             plate_scan: None,
             link_checks_requested: false,
