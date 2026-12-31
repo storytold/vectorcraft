@@ -399,8 +399,12 @@ fn clips_of_a_lone_group_keep_their_layers(art: &str) {
             let (knockout, plain) = (form("/K true", &format!("{outer} {beside}")), form("", &inner));
             let page = PdfPage { resources: format!("/XObject << /X0 {form_no} 0 R >>"), ..PdfPage::new(100.0, 100.0, "/X0 Do") };
             let layers = [ocg("Under", ""), ocg("Over", "")];
-            let d = import(&pdf_with_catalog(&[page], &[&layers[0], &layers[1], &knockout, &plain], &catalog, None)).unwrap();
+            let bytes = pdf_with_catalog(&[page], &[&layers[0], &layers[1], &knockout, &plain], &catalog, None);
+            let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+            let (d, off) = (r.document, !config.is_empty());
             let what = format!("{outer} | {inner} | {beside} | {config}");
+            let left_out = r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
+            assert_eq!(left_out, off && !beside.is_empty(), "{what}: {:?}", r.warnings);
             // The colors on the layer with this name, in the order drawn.
             let on = |name: &str| {
                 let mut art = vec![];
@@ -419,6 +423,9 @@ fn clips_of_a_lone_group_keep_their_layers(art: &str) {
             } else {
                 assert_eq!(on("Under").first(), Some(&red), "{what}");
                 assert_eq!(on("Over").len(), 0, "the art is in one knockout group: {what}");
+                let mut art = vec![];
+                colors_where(&d.layers, |_| true, true, &mut art);
+                assert_eq!(art.iter().any(|(color, _)| *color == blue), !off, "{what}: {art:?}");
             }
         }
     }
