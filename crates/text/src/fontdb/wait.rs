@@ -373,11 +373,13 @@ mod tests {
     #[test]
     fn a_canceled_lookup_stops_waiting_and_keeps_nothing() {
         type Lookup = fn(&FontDb);
-        let lookups: [(&str, Lookup); 4] = [
+        let lookups: [(&str, Lookup); 6] = [
             ("canceled-name", |db| assert_eq!(db.canonical(POSTSCRIPT, "Regular").0, POSTSCRIPT)),
             ("canceled-family", |db| assert!(!db.has_family(FAMILY))),
             ("canceled-versions", |db| db.load_family_files(FAMILY)),
             ("canceled-character", |db| assert!(!db.system_fallback('\u{10FFF0}'))),
+            ("canceled-shaping", |db| assert!(!db.search_installed('\u{915}', &|_| true, Some(unicode_script::Script::Devanagari)))),
+            ("canceled-candidates", |db| assert!(!db.postscript_candidates(POSTSCRIPT).is_complete(db))),
         ];
         for (name, look_up) in lookups {
             let (tell, told) = std::sync::mpsc::channel();
@@ -406,6 +408,8 @@ mod tests {
             });
             assert!(!db.installed_fonts_ready() && !loading.load(Ordering::Acquire), "{name}");
             assert!(db.version_scanned.read().unwrap().is_empty() && db.sys.lock().unwrap().misses.is_empty(), "{name}: a font is given up");
+            let kept = |sys: &super::super::names::SysFallback| (sys.unshaped_scripts.len(), sys.unshaped.len(), sys.shaping_searches);
+            assert_eq!(kept(&db.sys.lock().unwrap()), (0, 0, 0), "{name}: a script is given up");
             assert!(db.canonical_cache.lock().unwrap().is_empty(), "{name}: a name is kept");
             drop(held);
             assert_eq!(db.canonical(POSTSCRIPT, "Regular"), (FAMILY.to_string(), "Regular".to_string()), "{name}");

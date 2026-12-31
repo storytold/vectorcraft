@@ -1192,6 +1192,23 @@ fn a_canceled_search_stops_before_reading_a_file() {
     assert!(unloaded(&db, "Retype Copy J"), "nothing was loaded");
 }
 
+/// Before the first font scan ends, canceled work is given no installed fonts. A search ends as
+/// canceled then, and not as one that found nothing.
+#[test]
+fn a_search_canceled_before_the_font_scan_ends_is_canceled() {
+    let shapes = glyphs(&FontDb::with_font_dirs(vec![]), "z");
+    let refs: Vec<&BezPath> = shapes.iter().collect();
+    let (db, _held) = vectorcraft_text::test_fonts::held_scan(vec![vectorcraft_testkit::temp_dir("retype-installed-held")]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    vectorcraft_doc::cancel::scope(&token, None, || {
+        assert!(matches!(search(&db, &refs, false), Err(crate::EngineError::Cancelled)));
+        // The count of the fonts a full list leaves out.
+        assert!(matches!(super::unloaded(&db, None), Err(crate::EngineError::Cancelled)));
+    });
+    assert!(!db.installed_fonts_ready());
+}
+
 /// The shapes of `text` set in Source Sans 3 and outlined, as `type.retype` collects them.
 fn pieces(text: &str) -> Vec<super::super::Piece> {
     let mut s = Session::new();
