@@ -9873,7 +9873,8 @@ opacity masks. Changed line endings and changes in `<metadata>` do not count, un
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
-then composite against the art below it). SVG isolates a group with any of these. SVG export writes a knockout group as
+then composite against the art below it). This holds for the fills and strokes of the group itself and their brush art
+too. SVG isolates a group with any of these. SVG export writes a knockout group as
 a plain group with masks, so that its elements blend with the art below it, when all of these are true:
 
 - the group is at full opacity in the Normal blend mode, and Isolate Blending is off;
@@ -26631,7 +26632,8 @@ A layer also stays one pixel layer when PSD layers can't hold the blending in it
 the art of a symbol, of a placed document or of a brush, in the tiles that an opaque stroke in Normal mode draws; one
 inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside an object with a
 blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
-file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
+file splits out of its layers. A translucent brushed stroke of a group or layer itself counts too when it paints several
+shapes. A brush tile that the path is too short for counts too, and every tile of the brush counts
 for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
 path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
 symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
