@@ -1864,6 +1864,15 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
     Ok(())
 }
 
+/// [`write_to`] for a file that holds something else than the drawing: a set of shortcuts or actions, a
+/// library, a report. It does not replace the file of an open document ([`fileio::check_data_file`]).
+pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) -> Result<(), String> {
+    if !is_web(app) {
+        fileio::check_data_file(&app.session, path)?;
+    }
+    write_to(&mut app.services, path, bytes)
+}
+
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that
 /// another program has put a file at a name that was free ([`fileio::expect_new`]), that file is kept, and
 /// a question asks before replacing it: `write` runs again on its OK (the reply is `{pending: "replaceFile"}`).
@@ -2006,7 +2015,7 @@ pub(crate) fn write_named_in(
         |_| false,
         move |app, path| {
             let write = move |app: &mut VectorcraftApp, path: &str| {
-                write_to(&mut app.services, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
+                write_data_to(app, path, &bytes).inspect_err(|e| report_write_error_over(app, over, false, path, e))
             };
             write_asking(app, path, write, move |app, path, ()| then(app, path))
         },

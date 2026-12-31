@@ -1766,7 +1766,7 @@ fn save_color_table(s: &mut Session, p: &Value) -> Result<Value> {
     });
     match path {
         Some(path) => {
-            super::fileio::write_file(&path, &bytes)?;
+            super::fileio::write_data_file(s, &path, &bytes, P)?;
             out["path"] = json!(path);
         }
         None => out["dataBase64"] = json!(vectorcraft_format::base64_encode(&bytes)),

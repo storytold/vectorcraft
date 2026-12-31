@@ -5746,6 +5746,13 @@ may be written, and so may the file's own path. PNG-8 and PNG-24 count as PNG. F
 that Save does not write back to, such as an image, a link is refused in every format. The file the document was opened
 from is covered only until a save gives the document a file of its own; after that, this check covers only the saved
 file.
+The commands that write something else than the drawing refuse a link to the file of any open document, whatever its
+extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
+composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
+that an open document was read from when reading it left things out, for the last 100 such files of a document, and they
+do not take `acknowledgeLoss`. The own path of a document that was read whole may be written. The font exports refuse the
+file of an open document by any path, also when a link to it appears while the font is made. They take `acknowledgeLoss`
+for another file whose reading left things out.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.

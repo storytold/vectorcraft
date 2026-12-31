@@ -61,6 +61,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::fileio::check_data_file;
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{PointerEvent, PointerKind};
@@ -1821,7 +1822,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(w(path, &png).map(|_| {
+                    Some(w) => wrap(check_data_file(&app.session, path).and_then(|()| w(path, &png)).map(|_| {
                         out["path"] = json!(path);
                         with_data(out, data.then_some(png.as_slice()))
                     })),

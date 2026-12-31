@@ -941,6 +941,12 @@ The rule follows the imports of the file and takes a scope from the closure of `
 
 A call that changes the disk, such as `std::fs::write` or `File::create`, needs a check for writing, also where the function is passed on as a value (`map(std::fs::create_dir_all)`). Otherwise the rule accepts any check that comes earlier in the same function and in the same builds, so see for yourself that it checks the path that is opened and that a refusal stops the function. The rule does not tell whether `OpenOptions` or `File::options` opens a file for writing, so a write opened that way passes after a check for reading. It does not find `is_file()`, `is_dir()` and `metadata()` of a path, a function imported by name (`use std::fs::read;`), or a call through a library.
 
+### Files written over an open drawing
+
+A path from a command's params can be a link to the file of an open document. In a command that writes something else than the drawing, write such a path with `fileio::write_data_file`, or with `fileio::DataFiles` when the session changes while it writes. Both refuse the link. The interface calls `fileio::check_data_file` before it writes.
+
+`cargo xtask test-lint` fails when code that ships in `crates/engine` calls `write_file`, `write_file_leaving`, `write_file_with` or `write_or_return` of `fileio`, unless the call is inside `file_access::unconfined` or its function is in `CHECKED` in `xtask/src/test_lint/drawing_write.rs`, with the number of its calls and what keeps the drawing there. When a call goes, lower its number or take the function off the list. The rule reads all of the engine on every run. It does not find a writer that is passed on as a value or imported under another name.
+
 ### Random values
 
 A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.

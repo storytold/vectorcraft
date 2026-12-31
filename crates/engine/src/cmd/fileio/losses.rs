@@ -24,6 +24,10 @@ pub const MAX_ACKNOWLEDGED: usize = MAX_REPLACED;
 /// What a write over a file that is there may lose once [`OtherLosses`] no longer lists every file.
 const UNLISTED: &str = "this document was read from more files than are listed, so this file may hold something it lacks";
 
+/// The written format of a file that holds something else than a drawing ([`LossySource::writing`]). No
+/// drawing has it.
+const DATA_FILE: &str = "data file";
+
 /// A file and what reading it left out of the document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +191,15 @@ impl LossySource {
             written: None,
         };
         (source.has_losses() || source.drawing.is_some()).then_some(source)
+    }
+
+    /// The protected files of `st` for a write of something else than the drawing, which has no
+    /// `acknowledgeLoss`. Only the listed files count: with files no longer listed, every file that is
+    /// there would be refused.
+    pub(super) fn for_data_file(st: &DocState) -> Option<Self> {
+        let mut source = Self::of(st, &Value::Null, false)?.writing(Some(DATA_FILE));
+        source.unlisted.clear();
+        Some(source)
     }
 
     /// These, for a write in the format with the id `format`. With None, the target's name gives the
@@ -403,6 +416,11 @@ mod tests {
             assert_eq!(document_losses(st, &path(name), &none), lost.as_deref(), "{name}");
             assert_eq!(source.losses(&path(name)), lost.as_deref(), "{name}, checked later");
         }
+        // A data file can't be acknowledged, so only the listed files refuse one.
+        let source = LossySource::for_data_file(st).unwrap();
+        assert_eq!(source.losses(&path("unrelated.svg")), None);
+        assert_eq!(source.losses(&path("1.svg")), Some(&["art 1".to_string()][..]));
+        let source = crate::cmd::fileio::lossy_source(st, &none).unwrap();
         // The path it names answers for that file alone.
         let answer = json!({"acknowledgeLoss": [source.lost(&path("0.svg")).unwrap().file]});
         assert_eq!(document_losses(st, &path("0.svg"), &answer), None);
