@@ -895,13 +895,8 @@ fn a_long_stroke_along_a_glyph_counts_for_its_points() {
         let r = r.unwrap();
         assert_eq!(plain(&texts(&r.document)), ["H"], "{limit}: {:?}", r.warnings);
         let mut has_stroke = false;
-        r.document.walk(|n| {
-            has_stroke |= match &n.kind {
-                NodeKind::Text(text) => text.runs.iter().any(|run| !run.style.stroke.is_none()),
-                NodeKind::Path { .. } => n.appearance.stroke().is_some(),
-                _ => false,
-            };
-        });
+        // The stroke of the glyph's outline is the type object's own.
+        r.document.walk(|n| has_stroke |= n.appearance.stroke().is_some());
         assert_eq!(has_stroke, !left_out, "{limit}");
         assert_eq!(r.warnings.iter().any(|w| w == crate::import::TOO_MANY_OBJECTS), left_out, "{limit}: {:?}", r.warnings);
     }
