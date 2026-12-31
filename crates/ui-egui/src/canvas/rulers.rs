@@ -46,7 +46,7 @@ pub(crate) fn units() -> &'static [UnitKind] {
 
 /// The same choices on W and H, named as in the document's Units list.
 pub(crate) fn size_units() -> Vec<Entry<UnitKind>> {
-    units().iter().filter_map(|&kind| unit_of(kind).map(|unit| Entry::new(kind, tl!(unit.label())))).collect()
+    Unit::ALL.into_iter().map(|unit| Entry::new(unit_kind(unit), tl!(unit.label()))).collect()
 }
 
 /// The Units ▸ Type unit as the lengths type fields show.

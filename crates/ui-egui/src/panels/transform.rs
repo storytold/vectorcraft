@@ -527,7 +527,9 @@ pub(crate) fn show_fields(
 /// Identifies which fields share a picked size unit.
 #[derive(Clone, Copy)]
 pub(crate) enum SizeScope {
+    /// The document's selection, shared by the Transform and Properties panels, the Control bar, and Crop Image.
     Selection,
+    /// The document and the artboards that a size edit changes.
     Artboards(IdSalt),
 }
 

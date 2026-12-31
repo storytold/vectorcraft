@@ -343,7 +343,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "sizeUnitMenu",
-        "Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick until you select something else. The document's units do not change.",
+        "Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick. The choice ends when you select something else, pick the General unit, change the General unit, or turn this off. The document's units do not change.",
     ),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid

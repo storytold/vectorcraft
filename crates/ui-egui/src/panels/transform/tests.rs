@@ -1934,6 +1934,23 @@ fn a_unit_picked_for_w_and_h_lasts_with_the_selection_in_the_panel_and_control_b
     }
 }
 
+/// The panel and the bar share one choice. The app's Control bar setting picks which of the two is drawn.
+#[test]
+fn the_control_bar_shows_the_unit_picked_in_the_transform_panel() {
+    let mut app = new_app();
+    app.ui.control_bar = false;
+    set_pref(&mut app, "sizeUnitMenu", true);
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+    let mut p = Panel::new(app, |app, ui| if app.ui.control_bar { bar(app, ui) } else { show(app, ui) });
+    p.room(egui::vec2(1600.0, 500.0));
+
+    pick_size_unit(&mut p, Unit::Inches);
+    p.app().ui.control_bar = true;
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)));
+    assert_eq!(p.value("Height"), Some(Unit::Inches.format(72.0)));
+}
+
 /// A frame without size fields ends the choice when its selection, preference, or General unit changes.
 #[test]
 fn a_hidden_control_bar_size_choice_expires_between_draws() {

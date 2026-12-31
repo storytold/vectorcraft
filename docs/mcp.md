@@ -21867,8 +21867,9 @@ ruler guides and the length fields in the Artboard Options dialog use the displa
 on or off. They step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
 With `sizeUnitMenu` on (Units › Right-Click W or H to Choose a Unit, off by default), the context menu of W and H in
 the Transform panel, the Properties panel, the Control bar, the Artboard tool's fields and Crop Image's box lists the
-units in place of the text editing commands. Both fields show in the unit picked there until the selection or the
-General unit changes. The pick makes no undo step and is not saved.
+units in place of the text editing commands. Both fields show in the unit you pick until you select something else,
+pick the General unit, change the General unit, or turn this preference off. Artboards keep a choice of their own.
+The pick makes no undo step and is not saved.
 Command params are in points either way. `identifyObjectsBy` (`objectName` by default, or `xmlId`) sets how Layers,
 Variables and Layer Options show and edit object names: Object Name keeps free text; XML ID shows AI-style XML ids
 (`My Rect #2` as `My_Rect__x23_2`) and `layer.setProps` / rename require a valid XML ID (letter, underscore or colon
