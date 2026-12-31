@@ -791,7 +791,7 @@ fn write_thumbnail(input: &str, output: &str, png: &[u8]) -> Result<(), String> 
         refuse_input_as_thumbnail(input, output).map_err(std::io::Error::other)?;
         replace(tmp, out)
     };
-    write_whole(Path::new(output), png, checked_replace,&mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+    write_whole(Path::new(output), png, checked_replace, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
 }
 
 /// An error when `output` is the file `input`, under any name: a thumbnail would replace the drawing.

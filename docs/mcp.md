@@ -29161,8 +29161,12 @@ value rejects the edit. The overrides apply to the targeted paragraphs and are s
 undo step, and records none when nothing changes. `base` is one of the values above, and `rules` is `{previousClass:
 {nextClass: {minimum, desired, maximum, priority}}}`: the space between two kinds of character in thousandths of an em,
 where a lower priority number is adjusted first. In horizontal type the em is measured at the Desired glyph scaling,
-which vertical type does not use. The space of a middle dot, a bracket, a comma or a full stop is measured in that
-mark's em. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`, `middleDot`, `hiragana`,
+which vertical type does not use. Between two characters it is the em of the middle dot `・` beside the gap, else of the
+full-width closing bracket, comma or full stop before it, else of the full-width opening bracket after it. Between two `・`
+it is the mean of their ems: with dots of 10 pt and 40 pt, a value of 500 is 12.5 pt. A gap without such a mark, as beside
+the half-width `･`, `､` or `｡`, uses the em of the character before it, or of the character after it where a
+character that is not East Asian comes before an East Asian one. At a line's start or end it is the em of the first or
+last character. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`, `middleDot`, `hiragana`,
 `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a previous class and `lineEnd` as a next one for a line's ends; the
 other way round is refused. Type on a path does not use the rules, and neither does the line start of a right-to-left
 paragraph use a `lineStart` rule. A pair without a rule takes the spacing of `base`. A new set can't take the name of a
