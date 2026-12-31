@@ -301,7 +301,9 @@ pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// measure reads and its limits, as the members of one group do.
 pub fn output_bounds_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
     let _brushes = BrushOwners::name();
-    fx::brush_art_bounds_each(symbols, |brush_art| export_bounds_each(symbols, |bounds| f(&|n| craft_geom::union_opt(bounds(n), brush_art(n)))))
+    fx::brush_art_bounds_each(symbols, |brush_art| {
+        export_bounds_each(symbols, |bounds| f(&|n| fx::keeping_live_brush_art([n], || craft_geom::union_opt(bounds(n), brush_art(n)))))
+    })
 }
 
 impl crate::Renderer {

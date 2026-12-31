@@ -1,6 +1,6 @@
 use super::brush_reach::{
-    BrushWork, PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds_with,
-    path_brush_bounds, stroke_outline,
+    BrushWork, PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, keep_live_brush_art,
+    made_brush_art_bounds_with, path_brush_bounds, stroke_outline,
 };
 use super::predicates::{
     as_layers_draw, draws_type_rows, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects,
@@ -2234,6 +2234,16 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
     }
 }
 
+/// Does [`live_brush_bounds`] measure `n` as one: is it a live object, or a group, layer or symbol instance
+/// with effects of its own?
+pub(super) fn draws_as_live(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
+        _ => false,
+    }
+}
+
 /// The bounds of `n`, a live object with brushed strokes or an object whose own effects draw one
 /// ([`draws_live_brushes`]), when `work` asks for its letters: what `n` paints with each brushed
 /// stroke measured by its width, and the brush art of those strokes. `None` for other objects, and
@@ -2241,15 +2251,11 @@ fn draws_live_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
 /// of a box that has that room ([`sizes_image`]), around placed documents, and when some of the brush
 /// art is not made ([`made_brush_art_bounds_with`]).
 fn live_brush_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
-    let whole = match &n.kind {
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => true,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. } => has_object_fx(n),
-        _ => false,
-    };
-    if !whole || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
+    if !draws_as_live(n) || !work.letters.get() || framed(n) || !draws_live_brushes(symbols, n) {
         return None;
     }
     let art = counted_brush_art(symbols, &Default::default(), n)?;
+    keep_live_brush_art(n, art);
     // `symbols` keep the measures of symbol art they made with room for brush art.
     let symbols = symbols.unmeasured();
     let bare = crate::brush_fx::without_brush_art(|| cull_bounds_in(&symbols, n, after_reshape, false, painted_results, work));

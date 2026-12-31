@@ -475,12 +475,15 @@ pub fn output_bounds(doc: &Document) -> Option<Rect> {
 }
 
 /// [`output_bounds`] of `doc` with the art of its template sublayers, as [`art_bounds_as_held`]
-/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]).
+/// measures it. The layers count as one measurement ([`fx::brush_art_bounds_each`]), which makes the brush
+/// art of a live object once ([`fx::keeping_live_brush_art`]).
 pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     let drawn = sized_document(doc);
     let symbols = drawn.symbol_boxes();
     fx::brush_art_bounds_each(&symbols, |brush_art| {
-        drawn.layers.iter().fold(shown_art_bounds(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+        fx::keeping_live_brush_art(drawn.layers.iter().map(Arc::as_ref), || {
+            drawn.layers.iter().fold(shown_art_bounds(&drawn), |acc, l| craft_geom::union_opt(acc, brush_art(l)))
+        })
     })
 }
 
@@ -591,7 +594,8 @@ fn measured_for_slices(doc: &Document, measure: impl FnOnce(&Document) -> Option
 pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<Rect> {
     fx::brush_art_bounds_each(symbols, |brush_art| {
         let measured = |n: &Arc<Node>| craft_geom::union_opt(drawn_bounds(symbols, n), brush_art(n));
-        fx::sharing_live_brushes(|| objects.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured(n))))
+        let all = || objects.iter().fold(None, |acc, n| craft_geom::union_opt(acc, measured(n)));
+        fx::keeping_live_brush_art(objects.iter().map(Arc::as_ref), || fx::sharing_live_brushes(all))
     })
 }
 
@@ -1390,7 +1394,7 @@ fn drawn_bounds_as(
             // cull by. An export's box ends where the letters and their strokes do, and that brush art.
             let letters = letters && fx::export_measures_paint(symbols, kept.as_ref().unwrap_or(n));
             let measure = |kept: Option<&Node>, held: Option<&Arc<Node>>, renderer: Option<&mut crate::Renderer>| match kept.unwrap_or(n) {
-                drawn if letters => fx::export_cull_bounds(symbols, drawn),
+                drawn if letters => fx::keeping_brush_art_for(n, drawn, || fx::export_cull_bounds(symbols, drawn)),
                 drawn => crate::bounds::effect_bounds_with(symbols, drawn, held.filter(|_| kept.is_none()), renderer),
             };
             // A new object, type and brushed live art, measured once a pass by the object held in the

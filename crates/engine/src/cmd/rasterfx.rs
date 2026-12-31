@@ -1793,10 +1793,10 @@ fn own_below(n: &Node) -> bool {
 /// Do the fills and strokes of `n`, a path, a compound path or type, become objects of their own so
 /// that they keep the blend modes that one image of them all loses ([`loses_blend`])? A path needs
 /// something to take apart: several fills and strokes, or one under a shadow of the object or with a
-/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). A stroke of no weight
-/// whose raster effects draw becomes no object, so what has one stays whole, and so does an object
-/// whose own effects draw its content as pixels, or with a fill or stroke whose image would mix blend
-/// modes ([`mixes_blends`]).
+/// blend mode that goes on the object it becomes ([`effects::hoists_blend`]). Not for an object with a
+/// stroke of no weight whose raster effects draw, which an export can still take apart
+/// ([`splits_items`]), for one whose own effects draw its content as pixels, or for one with a fill or
+/// stroke whose image would mix blend modes ([`mixes_blends`]).
 pub(crate) fn splits_for_blends(n: &Node) -> bool {
     let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
     let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
@@ -1889,22 +1889,28 @@ pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
 /// group of one path per fill and stroke (each keeping its own effects, so each gets an image of
 /// its own) under the object's transparency and effects. Also one with a single fill or stroke, and
 /// type ([`effects::split_type_rows`]), where that keeps their blend modes ([`splits_for_blends`]).
-/// `None` for other objects.
+/// Knockout Group is off on the group, whatever it is on `n`: the canvas draws the object as one element,
+/// whose fills and strokes never knock each other out. `None` for other objects.
 fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let blends = splits_for_blends(n);
-    if matches!(n.kind, NodeKind::Text(_)) {
-        return if blends { effects::split_type_rows(out, n) } else { None };
+    let mut split = if matches!(n.kind, NodeKind::Text(_)) {
+        if blends { effects::split_type_rows(out, n) } else { None }
+    } else if blends || splits_items(n) {
+        expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
+    } else {
+        None
+    }?;
+    if matches!(split.kind, NodeKind::Group { .. }) {
+        split.knockout = Knockout::Off;
     }
-    if !blends && !splits_items(n) {
-        return None;
-    }
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
+    Some(split)
 }
 
-pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool, rows_only: bool) -> Option<Node> {
+/// The group of one path per fill and stroke of `n`. With `one_element` they composite as one element in
+/// an enclosing knockout group.
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, one_element: bool, rows_only: bool) -> Option<Node> {
     let mut expanded = if rows_only { effects::expand_leaf_rows(d, n, stroke_art) } else { effects::expand_leaf(d, n, stroke_art) }?;
-    // The split rows composite as one element in an enclosing knockout group.
-    if blends
+    if one_element
         && n.knockout == Knockout::Neutral
         && matches!(expanded.kind, NodeKind::Group { clip: false, .. })
         && !effects::has_solid(n)
@@ -1915,12 +1921,13 @@ pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects:
     Some(expanded)
 }
 
-/// Whether [`split_items`] makes a path of each fill and stroke of `n`.
+/// Whether [`split_items`] makes a path of each fill and stroke of `n` that draws ([`effects::draws`]): of a
+/// stroke of no weight too, when its raster effects draw without paint.
 pub(super) fn splits_items(n: &Node) -> bool {
-    let items = &n.appearance.items;
+    let drawn = || n.appearance.items.iter().filter(|i| effects::draws(i));
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-        && items.iter().filter(|i| effects::paints(i)).count() >= 2
-        && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
+        && drawn().count() >= 2
+        && drawn().any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
 /// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
