@@ -1377,10 +1377,11 @@ impl Session {
         self.restore_selection_impl(uid, selection, false)
     }
 
-    /// A tool can finish inside a top-level command, before it switches documents. Record the
-    /// restored selection while the departing document is still active, just as a tool commit
-    /// records its edit before the command.
-    pub(crate) fn restore_tool_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+    /// [`Session::restore_selection`] after a tool or its dialog drew. A tool can finish inside a
+    /// top-level command, before it switches documents. Record the restored selection while the
+    /// departing document is still active, just as a tool commit records its edit before the command.
+    /// The journal marks it as a restored selection, which playback skips when its objects are gone.
+    pub fn restore_tool_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
         self.restore_selection_impl(uid, selection, true)
     }
 
