@@ -15,10 +15,11 @@
 //! - a response that the function returns, stores or passes on, because other code can name it.
 //!
 //! The rule does not follow a response that is the result of a block, an `if` or a `match`. It does not read the name.
-//! The rule does not check that the naming call runs on every path of the function.
+//! The rule does not check that the naming call runs on every path of the function. A `set_label` counts only on the
+//! node that the closure in `accesskit_node_builder` gets, or on a local that holds it.
 
 use super::flow::{
-    Callable, Source, Span, arguments, binding, binds, callables, holder, locals, path_start, plain_let, receiver, source, std_drop, unborrowed,
+    Callable, Source, Span, arguments, bare, binding, binds, callables, holder, locals, path_start, plain_let, receiver, source, std_drop, unborrowed,
 };
 use super::loops::shipped;
 use super::unknown_command::{in_app, statement};
@@ -80,6 +81,9 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// The text of an id, and where the local that it starts with is bound or last given another value.
 type Id = (String, Option<usize>);
 
+/// Tells whether the use of a local at an offset, whose name has a length, can keep the value of the local.
+type Keeps = fn(&[u8], usize, usize) -> bool;
+
 /// What the code of the function tells about an area.
 struct Area {
     /// The ids that its node has in the code.
@@ -113,7 +117,7 @@ impl Code<'_> {
         let first = m[start..].starts_with(b"let").then(|| plain_let(m, start)).flatten().filter(|(own, _)| own == name);
         let mut values: Vec<Span> = first.map(|(_, value)| value).into_iter().collect();
         for (at, value) in self.writes(name, start, (start, pos)) {
-            if self.replaces(name, at, value, pos) {
+            if self.replaces(name, at, value, pos, keeps_value) {
                 values.clear();
             }
             values.push(value);
@@ -136,25 +140,25 @@ impl Code<'_> {
     }
 
     /// Whether the assignment at `at` runs before all code at `pos` in its block, and its `value` leaves nothing of the
-    /// value before it.
-    fn replaces(&self, name: &str, at: usize, (from, to): Span, pos: usize) -> bool {
+    /// value before it, as `keeps` tells of each use of the local in `value`.
+    fn replaces(&self, name: &str, at: usize, (from, to): Span, pos: usize, keeps: Keeps) -> bool {
         let m = self.m;
         let around = enclosing_open(m, at).and_then(|open| matching(m, open)).is_some_and(|close| pos < close);
         let whole = m[..at].trim_ascii_end().last().is_some_and(|c| b";{}".contains(c)) && m.get(skip_ws(m, at + name.len())) == Some(&b'=');
-        around && whole && to <= pos && !words(m, name.as_bytes(), from, to).into_iter().any(|used| keeps_value(m, used, name.len()))
+        around && whole && to <= pos && !words(m, name.as_bytes(), from, to).into_iter().any(|used| keeps(m, used, name.len()))
     }
 
     /// The last assignment in the range that replaces the value of the local before the read at its end.
-    fn replacement(&self, name: &str, start: usize, (from, to): Span) -> Option<usize> {
-        self.writes(name, start, (from, to)).into_iter().rev().find_map(|(at, value)| self.replaces(name, at, value, to).then_some(at))
+    fn replacement(&self, name: &str, start: usize, (from, to): Span, keeps: Keeps) -> Option<usize> {
+        self.writes(name, start, (from, to)).into_iter().rev().find_map(|(at, value)| self.replaces(name, at, value, to, keeps).then_some(at))
     }
 
-    /// The id that an expression gives, itself or in the local that it names. A read of `next_auto_id` can give
-    /// another id after an allocation, so the rule treats each read as a new id.
-    /// A local with the result of that call stands for itself.
+    /// The id that an expression gives, itself or in the local that it names. A read of `next_auto_id` or
+    /// `auto_id_with` can give another id after an allocation, so the rule treats each read as a new id.
+    /// A local with the result of such a call stands for itself.
     fn id(&self, span: Span) -> Option<Id> {
         let (from, to) = unborrowed(self.m, span);
-        if calls_at(self.m, from, to).into_iter().any(|(_, name, _)| name == "next_auto_id") {
+        if calls_at(self.m, from, to).into_iter().any(|(_, name, _)| name == "next_auto_id" || name == "auto_id_with") {
             return None;
         }
         let first = std::str::from_utf8(&self.m[from..from + ident_len(&self.m[from..to])]).unwrap_or_default();
@@ -164,7 +168,9 @@ impl Code<'_> {
         {
             return self.id(value);
         }
-        let bound = binding(self.m, self.all, first, from).map(|(start, _)| self.replacement(first, start, (start, from)).unwrap_or(start));
+        // In `r.id` the local is a response, and `r = r.on_hover_text(…)` leaves its id. In `id` it is the id.
+        let keeps: Keeps = if keeps_value(self.m, from, first.len()) { keeps_id } else { keeps_value };
+        let bound = binding(self.m, self.all, first, from).map(|(start, _)| self.replacement(first, start, (start, from), keeps).unwrap_or(start));
         Some((self.file.src_norm((from, to)), bound))
     }
 
@@ -253,7 +259,7 @@ impl Code<'_> {
             let read = !member(m, used) && !label && !is_assignment(m, after) && !binds(m, used);
             // After `response = other;` the local holds another response.
             read && binding(m, self.all, name, used).is_some_and(|(at, _)| at == start)
-                && self.replacement(name, start, (end, used)).is_none()
+                && self.replacement(name, start, (end, used), keeps_value).is_none()
                 && self.is_named(used, used + name.len(), part, area)
         })
     }
@@ -265,10 +271,59 @@ impl Code<'_> {
         calls_at(self.m, from, to).into_iter().filter(|(_, name, _)| name == "accesskit_node_builder").any(|(call, ..)| {
             let args = arguments(self.m, call);
             let &[id, (from, to), ..] = args.as_slice() else { return false };
-            let labels = calls_at(self.m, from, to).into_iter().any(|(_, name, method)| method && name == "set_label");
+            let pipe = closure_start(self.m, (from, to));
+            let labels = calls_at(self.m, from, to)
+                .into_iter()
+                .any(|(at, name, method)| method && name == "set_label" && self.is_node(receiver(self.m, at), pipe));
             labels && self.id(id).is_some_and(|id| ids.contains(&id))
         })
     }
+
+    /// Whether the expression is the node that the closure at `pipe` gets, itself or in the local that it names.
+    fn is_node(&self, span: Span, pipe: usize) -> bool {
+        let m = self.m;
+        let (mut from, mut to) = bare(m, span);
+        while from < to && m[from] == b'*' {
+            (from, to) = bare(m, (from + 1, to));
+        }
+        let name = std::str::from_utf8(&m[from..from + ident_len(&m[from..to])]).unwrap_or_default();
+        if name.is_empty() || name.len() != to - from {
+            return false;
+        }
+        match binding(m, self.all, name, from) {
+            Some((start, _)) if start == pipe => self.replacement(name, start, (start, from), keeps_value).is_none(),
+            Some((_, Some(Source::Let(value)))) => self.is_node(value, pipe),
+            _ => false,
+        }
+    }
+}
+
+/// Where the parameters of the closure start that the expression gives, itself or at the end of a block.
+fn closure_start(m: &[u8], span: Span) -> usize {
+    let (mut from, to) = bare(m, span);
+    let block = from < to && m[from] == b'{';
+    from += usize::from(block);
+    loop {
+        let start = skip_ws(m, from);
+        let pipe = if m[start..].starts_with(b"move") { skip_ws(m, start + "move".len()) } else { start };
+        if !block || pipe >= to || m[pipe] == b'|' {
+            return pipe;
+        }
+        from = part_end(m, (start, to));
+    }
+}
+
+/// The end of the first `;` or `{…}` in the span, outside `(…)` and `[…]`. A statement such as `if on { … }` has no `;`.
+fn part_end(m: &[u8], (from, to): Span) -> usize {
+    let mut at = from;
+    while at < to {
+        let end = matching(m, at).map_or(at + 1, |close| close + 1);
+        if matches!(m[at], b';' | b'{') {
+            return end;
+        }
+        at = end;
+    }
+    to
 }
 
 /// Whether the word at `at` names a member or part of a path.
@@ -289,6 +344,15 @@ fn keeps_value(m: &[u8], at: usize, len: usize) -> bool {
     let name = skip_ws(m, dot + 1);
     let end = skip_ws(m, name + ident_len(&m[name..]));
     m.get(skip_turbofish(m, end)) == Some(&b'(')
+}
+
+/// [`keeps_value`] for a local that holds an id. A method such as `id.with("a")` and a call that takes the id give
+/// another id. `other.unwrap_or(id)` can give the id itself.
+fn keeps_id(m: &[u8], at: usize, len: usize) -> bool {
+    let method = m.get(skip_ws(m, at + len)) == Some(&b'.');
+    let fallback = |open: usize| [&b".unwrap_or"[..], b".unwrap_or_else", b".map_or"].iter().any(|name| m[..open].ends_with(name));
+    let argument = enclosing_open(m, at).is_some_and(|open| m[open] != b'{' && !fallback(open));
+    keeps_value(m, at, len) && !method && !argument
 }
 
 /// How long the name at the start of `m` is.
@@ -351,6 +415,33 @@ mod tests {
                 "ui.interact(rect, ui.next_auto_id(), Sense::click());\nui.skip_ahead_auto_ids(1);\nui.ctx().accesskit_node_builder(ui.next_auto_id(), |node| node.set_label(name));",
                 1,
             ),
+            (
+                "ui.interact(rect, ui.auto_id_with(\"a\"), Sense::click());\nui.skip_ahead_auto_ids(1);\nui.ctx().accesskit_node_builder(ui.auto_id_with(\"a\"), |node| node.set_label(name));",
+                1,
+            ),
+            // The local holds another id at the label.
+            (
+                "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = id.with(\"b\");\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+                2,
+            ),
+            (
+                "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = child_of(id);\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+                2,
+            ),
+            // The label goes to a node that is not the one of the callback.
+            ("ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |_node| {\n    other_node.set_label(name);\n});", 1),
+            (
+                "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| {\n    let node = other_node;\n    node.set_label(name);\n});",
+                1,
+            ),
+            (
+                "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |mut node| {\n    node = other_node;\n    node.set_label(name);\n});",
+                1,
+            ),
+            (
+                "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| {\n    node.set_read_only();\n    ctx.accesskit_node_builder(child, |node| node.set_label(name));\n});",
+                1,
+            ),
             // Another response has the name.
             (
                 "let r = ui.interact(rect, id, Sense::click());\nlet other = ui.interact(rect, id2, Sense::click());\nother.widget_info(info);\nif r.clicked() {\n    pick(app);\n}",
@@ -399,6 +490,19 @@ mod tests {
             "let mut r = ui.interact(rect, id, Sense::click());\nlet node = r.id;\nr = Button::new(\"a\").show(ui);\nui.ctx().accesskit_node_builder(node, |node| node.set_label(name));",
             "let r = ui.allocate_rect(rect, Sense::hover());\nlet r = r.interact(Sense::click());\nr.widget_info(info);",
             "let id = ui.id().with(\"a\");\nui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| {\n    node.set_label(name);\n});",
+            "let own = ui.auto_id_with(\"a\");\nui.interact(rect, own, Sense::click());\nui.skip_ahead_auto_ids(1);\nui.ctx().accesskit_node_builder(own, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nlet own = id;\nui.interact(rect, id, Sense::click());\nid = id.with(\"b\");\nui.ctx().accesskit_node_builder(own, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nid = id.with(\"b\");\nui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = if on { id.with(\"b\") } else { id };\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = other.unwrap_or(id);\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = other.unwrap_or_else(|| id);\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+            "let mut id = ui.make_persistent_id(\"a\");\nui.interact(rect, id, Sense::click());\nid = other.map_or(id, child_of);\nui.ctx().accesskit_node_builder(id, |node| node.set_label(name));",
+            "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, {\n    if on {\n        prepare();\n    }\n    move |node| if on { node.set_label(name) } else { node.set_label(other) }\n});",
+            "let mut r = ui.interact(rect, id, Sense::click());\nr = r.on_hover_text(\"a\");\nui.ctx().accesskit_node_builder(r.id, |node| node.set_label(name));",
+            "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node: &mut Node| {\n    let own = &mut *node;\n    own.set_label(name);\n});",
+            "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, move |node| (*node).set_label(name));",
+            "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, |node| {\n    name.iter().for_each(|name| node.set_label(name));\n});",
+            "ui.interact(rect, id, Sense::click());\nui.ctx().accesskit_node_builder(id, {\n    let name = name.clone();\n    move |node| node.set_label(name)\n});",
         ] {
             assert_eq!(in_panel(body), Vec::<usize>::new(), "{body}");
         }
