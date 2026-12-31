@@ -2837,16 +2837,6 @@ fn refines_aligned(p: &SubPath, q: &SubPath) -> bool {
     !(0..p.anchors.len()).any(|i| turns_at(p, i)) && !(0..q.anchors.len()).any(|i| turns_at(q, i))
 }
 
-/// Whether aligning both contours to `stations` makes them one curve shifted by a constant, which
-/// [`pair_open_anchors`] then keeps unrefined; the growth estimate charges no refinement for such a
-/// pair either.
-fn same_curve_at_stations(a: &SubPath, b: &SubPath, stations: &[f64]) -> bool {
-    let (mut x, mut y) = (a.clone(), b.clone());
-    align_anchors(&mut x, stations);
-    align_anchors(&mut y, stations);
-    same_curve_shifted(&x, &y)
-}
-
 /// How far the canonical Hermite reconstruction of a key may stray from it, as a fraction of its
 /// bounding box, before its station intervals are split. A segment's own control offset tends to
 /// `len/3·T` as its interval shrinks, which is exactly the canonical handle [`lerp_hermite`] uses,
@@ -2859,12 +2849,16 @@ const REFINE_ROUNDS: usize = 5;
 const REFINE_GROWTH: usize = 32;
 
 /// The most anchors a step between two open contours can hold. Equal counts never align, so the
-/// step keeps that count. Different counts that align by station hold either the refined station
-/// union ([`REFINE_GROWTH`] rounds, always within the contour budget) for a pair whose steps take the
+/// step keeps that count. Different counts that align by station hold the refined station union
+/// ([`REFINE_GROWTH`] rounds, always within the contour budget) for a pair whose steps take the
 /// arc-length Hermite, or the station union itself for a pair that takes the plain blend — a true
-/// corner, or one curve split at another anchor count. Any other pair grows to the larger count.
-/// [`most_step_anchors`] and [`PairGrowth`] share it, so the clipboard budget and the sharing
-/// estimate agree.
+/// corner. Any other pair grows to the larger count. [`most_step_anchors`] and [`PairGrowth`]
+/// share it, so the clipboard budget and the sharing estimate agree.
+///
+/// A pair that is one curve split at another anchor count is not singled out: preparation may still
+/// reverse one key (a picked start, or the chord check in [`open_key_turns`]), after which the pair
+/// no longer compares equal anchor by anchor and [`pair_open_anchors`] refines it. An estimate that
+/// cannot see the starts must charge the refined bound for it.
 fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
     let (m, n) = (p.anchors.len(), q.anchors.len());
     let longer = m.max(n);
@@ -2874,9 +2868,9 @@ fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
     let Some(stations) = open_pair_stations(p, q) else {
         return longer;
     };
-    // Only a pair whose steps take the arc-length Hermite grows past its station union; a corner or
-    // one curve split at another count takes the plain blend instead.
-    let refines = (has_curve(p) || has_curve(q)) && refines_aligned(p, q) && !same_curve_at_stations(p, q, &stations);
+    // Only a pair whose steps take the arc-length Hermite grows past its station union; a corner
+    // takes the plain blend instead.
+    let refines = (has_curve(p) || has_curve(q)) && refines_aligned(p, q);
     if !refines {
         return stations.len();
     }
@@ -24001,23 +23995,37 @@ mod tests {
     }
 
     /// A pair that is one curve split at another anchor count takes the plain blend, so its growth
-    /// estimate charges no refinement (#12166 review).
+    /// A pair that is one curve split at another anchor count takes the plain blend as drawn, but
+    /// preparation may reverse one key (a picked start), after which it refines: an estimate that
+    /// cannot see the starts must charge the refined bound (#12166 review).
     #[test]
-    fn a_same_curve_pair_charges_no_refinement_growth() {
+    fn a_turned_same_curve_pair_is_bounded_by_the_refined_bound() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
         let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
-        let arc = |anchors: Vec<Anchor>| {
-            Node::path(NodeId(2), PathData::single(SubPath::new(anchors, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
-        };
-        let cubic = arc(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))]);
-        let sub = arc(vec![
-            anc((0.0, 0.0), (0.0, 0.0), (0.0, 50.0)),
-            anc((50.0, 75.0), (25.0, 75.0), (75.0, 75.0)),
-            anc((100.0, 0.0), (100.0, 50.0), (100.0, 0.0)),
-        ]);
+        let cubic =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false));
+        let sub = PathData::single(SubPath::new(
+            vec![
+                anc((0.0, 0.0), (0.0, 0.0), (0.0, 50.0)),
+                anc((50.0, 75.0), (25.0, 75.0), (75.0, 75.0)),
+                anc((100.0, 0.0), (100.0, 50.0), (100.0, 0.0)),
+            ],
+            false,
+        ));
+        let union = common_stations(&cubic.subpaths[0], &sub.subpaths[0]).expect("the pair aligns").len();
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&cubic), key(&sub));
+        let most = most_step_anchors(&a, &b);
+        assert!(most > union, "the bound is the station union {union}, not the refined {most}");
+        let pair = PathPair::new(&cubic, &sub, (Some(1), Some(0)));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
+            assert!(step.anchors.len() >= union, "the turned pair held fewer than the station union: {}", step.anchors.len());
+        }
         let mut growth = PairGrowth::default();
-        growth.add(&cubic, &sub);
-        assert_eq!(growth.anchors, 0, "a same-curve pair was charged refinement growth");
+        growth.add(&a, &b);
+        assert!(growth.anchors > 0, "the estimate did not charge the refinement a turned pair makes");
     }
 
     /// A two-anchor open curve blended with a group of 100 three-anchor members pairs member by
@@ -24025,7 +24033,7 @@ mod tests {
     /// which refine: the growth estimate counts refinement only for the pairs that refine, so neither
     /// group is refused (#12166 review).
     #[test]
-    fn open_pairs_stay_shared_with_forty_members() {
+    fn open_pairs_stay_shared_with_a_hundred_members() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
         let smooth = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
         let corner = |p: (f64, f64)| Anchor { p: at(p), h_in: at(p), h_out: at(p), kind: AnchorKind::Corner };
