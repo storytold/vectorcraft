@@ -299,6 +299,12 @@ pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
     (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
 }
 
+/// Reports brush strokes whose art stopped at the limit of a stroke since the count
+/// ([`vectorcraft_brush::strokes_cut`]) was `before`.
+pub(crate) fn cut_brush_warning(before: u64) -> Option<&'static str> {
+    (vectorcraft_brush::strokes_cut() != before).then_some(vectorcraft_brush::STROKE_CUT)
+}
+
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
 pub(crate) const RASTERIZE_BAND_FALLBACK: &str =
     "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it";
@@ -447,8 +453,10 @@ pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Op
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
-/// their first stop or at a lower resolution, then white strokes left in halftone dots.
+/// their first stop or at a lower resolution, then white strokes left in halftone dots, then brush
+/// strokes cut at their limit.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
+    let cut_before = vectorcraft_brush::strokes_cut();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let contours = contour_counts();
@@ -458,7 +466,8 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
         .into_iter()
         .chain(rasterize_band_warning(band_fallbacks))
         .chain(contour_warnings(contours))
-        .chain(uncut_strokes_warning(uncut_before));
+        .chain(uncut_strokes_warning(uncut_before))
+        .chain(cut_brush_warning(cut_before));
     (drawn, warnings.collect())
 }
 

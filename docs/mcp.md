@@ -11552,6 +11552,11 @@ already walks Image Trace. Short agent entry points:
   subpaths and is larger than the object's, or type below would take too much work to wrap around it. A negative offset and an
   inverted wrap also need pieces with at most 800 anchors and subpaths together, or one piece alone. The reply has the Text Wrap warning in
   `warning` and `warningDetails` when a group goes without the options. These limits are VectorCraft's own.
+  The brush art of one stroke stops at 2,000,000 anchors, or objects where the art has more of those. The last piece of
+  art is made whole: a copy or tile of the art, a bristle strand, or a subpath's Calligraphic outline. When a stroke is cut
+  there, the `warning` of the commands that turn it into paths or pixels, such as `object.expandBrush`, `object.expand`,
+  `object.path.outlineStroke`, `effect.expandAppearance`, `object.rasterize`, `object.flattenTransparency` and
+  `brush.delete` with `expandStrokes`, and the `warnings` of exports and prints, say so. This limit is VectorCraft's own.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a visible raster effect such as Drop Shadow is listed before a

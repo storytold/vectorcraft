@@ -1228,7 +1228,7 @@ pub(super) fn editor_data(
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
-/// writing, warning about art that stops short of the bleed when `bleed_check` is true.
+/// writing. Reports cuts in drawn brush strokes and checks the bleed when `bleed_check` is true.
 fn encode_carrying_at(
     cmd: &str,
     doc: &Document,
@@ -1238,6 +1238,7 @@ fn encode_carrying_at(
     native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    let cut_before = vectorcraft_brush::strokes_cut();
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
     // native document keeps it.
     let hidden = doc.with_open_fills_hidden();
@@ -1396,6 +1397,9 @@ fn encode_carrying_at(
         super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
+    if let Some(w) = super::super::rasterfx::cut_brush_warning(cut_before) {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));

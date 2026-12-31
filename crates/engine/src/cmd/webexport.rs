@@ -1445,10 +1445,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
-    warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
+    warnings.extend(written_art_warnings(&st.doc, &settings, rich, drawn, &shown, counts));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
     let warnings: Vec<String> = warnings.into_iter().map(str::to_string).chain(page_warnings).collect();
@@ -1514,22 +1514,30 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
-/// The warnings for contour gradients drawn with their first stop or at a lower resolution since the
-/// counts were `before`, in the `written` areas of `doc` that the images show. The whole image was
-/// drawn over the region and at the scale `drawn`: where the images show only parts of it, the art
-/// that reaches them is drawn again to tell. Without an image there is none.
-fn written_contour_warnings(
+/// The counts [`written_art_warnings`] compares: contour gradients, then brush strokes cut at their limit.
+fn art_counts() -> ((usize, usize), u64) {
+    (super::rasterfx::contour_counts(), vectorcraft_brush::strokes_cut())
+}
+
+/// The warnings for contour gradients drawn with their first stop or at a lower resolution and for brush
+/// strokes cut at their limit since the counts ([`art_counts`]) were `before`, in the `written` areas of
+/// `doc` that the images show. The whole image was drawn over the region and at the scale `drawn`:
+/// where the images show only parts of it, the art that reaches them is drawn again to tell. Without an
+/// image there is none.
+fn written_art_warnings(
     doc: &Document,
     s: &WebSettings,
     rich_black: bool,
     drawn: (Rect, f64),
     written: &[Rect],
-    before: (usize, usize),
+    (contours, cut_before): ((usize, usize), u64),
 ) -> Vec<&'static str> {
+    use super::rasterfx::{contour_warnings, cut_brush_warning};
+
     if written.is_empty() {
         return vec![];
     }
-    let found: Vec<_> = super::rasterfx::contour_warnings(before).collect();
+    let found: Vec<_> = contour_warnings(contours).chain(cut_brush_warning(cut_before)).collect();
     let (region, scale) = drawn;
     // Slices do not overlap: together they can show all of the image.
     let covered: f64 = written.iter().map(|r| r.intersect(region).area()).sum();
@@ -1539,14 +1547,35 @@ fn written_contour_warnings(
     // A slice ends on a whole pixel.
     let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
     let doc = doc.without_edit_modes();
-    super::fileio::contour_warnings_over(&doc.without_template_sublayers(), &areas, super::fileio::HiddenArtwork::Omitted, |art| {
-        draw_area(art, s, rich_black, drawn);
-        None
-    })
+    let mut cut = None;
+    let mut warnings =
+        super::fileio::contour_warnings_over(&doc.without_template_sublayers(), &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+            let before = vectorcraft_brush::strokes_cut();
+            draw_area(art, s, rich_black, drawn);
+            cut = cut_brush_warning(before);
+            None
+        });
+    warnings.extend(cut);
+    warnings
+}
+
+/// A brush stroke cut at its limit is reported for the images that show it: not without an image, and not
+/// for a slice its art does not reach.
+#[cfg(test)]
+#[test]
+fn a_cut_brush_stroke_is_reported_for_the_images_that_show_it() {
+    let doc = Document::new(100.0, 100.0);
+    let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let before = art_counts();
+    vectorcraft_brush::restore_strokes_cut(before.1 + 1);
+    let warnings = |written: &[Rect]| written_art_warnings(&doc, &WebSettings::default(), false, (region, 1.0), written, before);
+    assert_eq!(warnings(&[region]), [vectorcraft_brush::STROKE_CUT]);
+    assert_eq!(warnings(&[]), [""; 0]);
+    assert_eq!(warnings(&[Rect::new(0.0, 0.0, 10.0, 10.0)]), [""; 0]);
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour
-/// gradients and halftone strokes, which depend on the slices it writes.
+/// gradients, halftone strokes and brush strokes cut at their limit, which depend on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -1615,7 +1644,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
     let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
@@ -1646,7 +1675,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         None => optimize(doc, &r.rgba, r.width, r.height, settings),
     }
     .map_err(|e| bad(cmd, e))?;
-    warnings.extend(written_contour_warnings(doc, settings, rich, (r.region, r.scale), &[written], contours));
+    warnings.extend(written_art_warnings(doc, settings, rich, (r.region, r.scale), &[written], counts));
     warnings.extend(written_strokes_warning(doc, &[written], uncut_before));
     warnings.extend(long_packet_warning(doc, settings));
     Ok(Shown { o, images, warnings })
@@ -2060,7 +2089,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let contours = super::rasterfx::contour_counts();
+    let counts = art_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);
@@ -2078,7 +2107,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     };
     warnings.extend(r.region_warning.or(slice_warning.filter(|_| picked.iter().any(|c| c.area.id.is_none()))));
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
-    warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
+    warnings.extend(written_art_warnings(doc, &settings, rich, (r.region, r.scale), &written, counts));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;

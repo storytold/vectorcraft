@@ -6802,12 +6802,12 @@ fn copies_of_brush_art_stop_at_their_own_limit() {
         assert_eq!(within(&brush, 34), (3, 6, 0), "{name}");
         assert_eq!(within(&brush, 33), (2, 4, 0), "{name}");
     }
-    // A piece of more nodes than the anchor count of a stroke looks at takes only its own four anchors.
+    // A piece of thousands of nodes takes only its own four anchors.
     let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
     members.extend(std::iter::repeat_n(instance("Brushed"), 10_001));
     let [_, (_, many), _] = brushes_of(&Node::group(NodeId(0), members));
     let mut left = AMPLE;
-    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), &mut left, &mut Known::new());
+    let made = stroke_pieces_within_objects(&doc, &many, &line(0.0, 0.0, 10.0, 0.0), &stroke(1.0), &mut left, &mut Known::new());
     assert_eq!((made.len(), left), (1, PieceRoom { objects: AMPLE.objects - 2, copied: AMPLE.copied - 10_003, points: AMPLE.points - 4 }));
     // Instances don't bend, so these brushes make no piece. Each try still copies the art.
     for (name, brush) in brushes_of(&Node::group(NodeId(0), vec![instance("Plain")])).into_iter().filter(|(name, _)| *name != "scatter") {
@@ -7055,11 +7055,157 @@ fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
     let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
     let mut whole = BezPath::new();
     whole.extend(contours.iter().flatten());
-    for brush in [scatter_brush(100.0), scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)] {
+    let bristle = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for brush in [
+        scatter_brush(100.0),
+        scaled_pattern(PatternFit::Stretch, false, 100.0, None, None),
+        art_brush(rect_art(10.0, 4.0), ArtScale::Stretch),
+        calli(0.0, 50.0, 12.0),
+        bristle,
+    ] {
+        let draw = |anchors: usize| {
+            let mut values = ContourValues { anchors, ..Default::default() };
+            let before = strokes_cut();
+            let drawn = contours.each_ref().map(|contour| contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values).len());
+            (drawn, strokes_cut() != before)
+        };
+        let (all, cut) = draw(0);
+        assert!(all[0] >= 1 && all[1] >= 1 && !cut, "{}: {all:?}, cut: {cut}", brush.name);
         // Room for one more piece.
-        let mut values = ContourValues { anchors: 1_999_999, ..Default::default() };
-        let drawn = contours.each_ref().map(|contour| contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values).len());
-        assert_eq!(drawn, [1, 0], "{}", brush.name);
+        assert_eq!(draw(1_999_999), ([1, 0], true), "{}", brush.name);
+        assert_eq!(with_placement_scale(8.0, || draw(1_999_999)), ([1, 0], true), "{}, enlarged", brush.name);
+    }
+}
+
+/// An outline refined for an enlarged placement counts toward the limit of the stroke as others do.
+#[test]
+fn refined_outlines_count_their_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 50.0, 0.0);
+    for brush in [calli(0.0, 50.0, 12.0), Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) }] {
+        let mut values = ContourValues { anchors: 7, ..Default::default() };
+        let art = with_placement_scale(8.0, || contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values));
+        assert!(!art.is_empty(), "{}", brush.name);
+        assert_eq!(values.anchors, 7 + anchors(&art), "{}", brush.name);
+    }
+}
+
+/// A pattern whose last corner tile reaches the limit is cut only when the path has room for more tiles.
+#[test]
+fn a_corner_tile_that_covers_the_path_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = pattern_brush(PatternFit::Stretch, true);
+    // The corner tile is 6 pt wide.
+    let draw = |leg: f64, anchors: usize| {
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.line_to((leg, 0.0));
+        bp.line_to((leg, leg));
+        let mut values = ContourValues { anchors, ..Default::default() };
+        let before = strokes_cut();
+        (contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).len(), strokes_cut() != before)
+    };
+    assert_eq!([draw(2.0, 0), draw(2.0, 1_999_999)], [(1, false); 2]);
+    assert_eq!([draw(13.0, 0), draw(13.0, 1_999_999)], [(3, false), (1, true)]);
+}
+
+/// A stroke at its limit is cut only where a copy would have been placed.
+#[test]
+fn a_contour_too_short_for_a_copy_cuts_no_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = scatter_brush(100.0);
+    let cut = |length: f64| {
+        let bp = line(0.0, 0.0, length, 0.0);
+        let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+        let before = strokes_cut();
+        assert_eq!(contour_pieces(&doc, &brush, &bp, &bp, &stroke(1.0), &mut values).len(), 0);
+        strokes_cut() != before
+    };
+    assert_eq!([cut(0.01), cut(50.0)], [false, true]);
+}
+
+/// Scatter stops at the first refused copy across all tracks.
+#[test]
+fn scatter_stops_after_the_first_refused_copy() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = scatter_brush(100.0);
+    let mut path = line(0.0, 0.0, 0.01, 0.0);
+    for y in [10.0, 20.0, 30.0] {
+        path.move_to((0.0, y));
+        path.line_to((50.0, y));
+    }
+    let mut values = ContourValues { anchors: 2_000_000, ..Default::default() };
+    let before = strokes_cut();
+    assert!(contour_pieces(&doc, &brush, &path, &path, &stroke(1.0), &mut values).is_empty());
+    assert_eq!(strokes_cut() - before, 1);
+}
+
+/// A calligraphic stroke of more subpaths than the limit has room for stops there and is counted. One
+/// within the limit is made whole.
+#[test]
+fn a_calligraphic_stroke_stops_at_the_limit_on_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let brush = calli(30.0, 50.0, 4.0);
+    let draw = |subpaths: usize| {
+        let mut bp = BezPath::new();
+        for i in 0..subpaths {
+            let y = i as f64 * 10.0;
+            bp.move_to((0.0, y));
+            bp.line_to((100.0, y));
+        }
+        let before = strokes_cut();
+        (anchors(&stroke_pieces(&doc, &brush, &bp, &stroke(1.0))), strokes_cut() != before)
+    };
+    let (each, _) = draw(1);
+    assert_eq!(draw(50), (50 * each, false));
+    let fitting = 2_000_000_usize.div_ceil(each);
+    assert_eq!(draw(fitting), (fitting * each, false), "the last subpath is made whole");
+    assert_eq!(draw(fitting + 3), (fitting * each, true));
+}
+
+/// Art of more than 10,000 objects is placed as often as the path asks for while it fits the limit.
+#[test]
+fn art_of_many_objects_is_placed_on_the_whole_path() {
+    let doc = Document::new(1.0, 1.0);
+    let many = Node::group(NodeId(0), (0..10_001).map(|_| Arc::new(rect_art(10.0, 4.0))).collect());
+    let (few, many) = (brushes_of(&rect_art(10.0, 4.0)), brushes_of(&many));
+    let bp = five_lines();
+    let short = line(0.0, 0.0, 50.0, 0.0);
+    for ((name, few), (_, many)) in few.into_iter().zip(many) {
+        let path = if name == "art" { &bp } else { &short };
+        let before = strokes_cut();
+        let wanted = stroke_pieces(&doc, &few, path, &stroke(1.0)).len();
+        assert_eq!((wanted, stroke_pieces(&doc, &many, path, &stroke(1.0)).len()), (5, 5), "{name}");
+        assert_eq!(strokes_cut(), before, "{name}: nothing is cut");
+    }
+}
+
+/// Copies of art with fewer anchors than objects take their objects off the limit.
+#[test]
+fn objects_without_anchors_count_toward_the_limit_of_a_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    let instance = || Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Gone".into(), xf: Affine::IDENTITY }));
+    let mut members = vec![Arc::new(rect_art(10.0, 4.0))];
+    members.extend((0..20).map(|_| instance()));
+    let [_, (_, brush), _] = brushes_of(&Node::group(NodeId(0), members));
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let copies = |anchors: usize| {
+        let mut values = ContourValues { anchors, ..Default::default() };
+        contour_pieces(&doc, &brush, &path, &path, &stroke(1.0), &mut values).len()
+    };
+    // 22 objects and 4 anchors a copy.
+    assert_eq!([copies(0), copies(2_000_000 - 44), copies(2_000_000 - 45)], [10, 2, 3]);
+}
+
+/// A stroke that stops at its caller's own limit is not counted as cut.
+#[test]
+fn a_callers_limit_counts_no_cut_stroke() {
+    let doc = Document::new(1.0, 1.0);
+    for (name, brush) in brushes_of(&rect_art(10.0, 4.0)) {
+        let before = strokes_cut();
+        let mut left = 1;
+        assert_eq!(stroke_pieces_within(&doc, &brush, &five_lines(), &stroke(1.0), &mut left).len(), 1, "{name}");
+        assert_eq!((left, strokes_cut()), (0, before), "{name}");
     }
 }
 

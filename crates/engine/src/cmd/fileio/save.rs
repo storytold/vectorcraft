@@ -1253,10 +1253,13 @@ pub(super) fn encode_ai_art_page(cmd: &str, f: &Format, doc: &Document, p: &Valu
 /// PDF-compatible by default (with an older version's editing data for `aiVersion: "14"`, `"15"` or
 /// `"16"`), without PDF
 /// content (`pdfCompatible: false`), or legacy version 7 `.ai` files (`aiVersion: "7"`). The
-/// document's links are looked for from `base`.
+/// document's links are looked for from `base`. Reports cuts in drawn brush strokes.
 pub(super) fn encode_ai(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     if super::legacy_ai::wanted(cmd, f, p)? {
-        return super::legacy_ai::encode(cmd, f, doc, p, base);
+        let cut_before = vectorcraft_brush::strokes_cut();
+        let mut enc = super::legacy_ai::encode(cmd, f, doc, p, base)?;
+        enc.add_warnings(crate::cmd::rasterfx::cut_brush_warning(cut_before));
+        return Ok(enc);
     }
     encode_ai_pages(cmd, f, doc, p, base, true)
 }
@@ -2343,6 +2346,37 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             format_options
         ),
     ]
+}
+
+/// Saving AI or AIT reports a cut on the PDF pages once, as PDF and AI export do.
+#[cfg(test)]
+#[test]
+fn ai_and_ait_saves_report_brush_cuts_on_pdf_pages() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap();
+    session.execute("brush.apply", &json!({"name": "6 pt. Flat"})).unwrap();
+    let cut: ProgressSink = std::rc::Rc::new(|_, _, step| {
+        if step.starts_with("Writing page ") {
+            restore_strokes_cut(strokes_cut() + 1);
+        }
+    });
+    let token = CancelToken::new();
+    for (format, mode) in [("ai", SaveMode::SaveAs), ("ait", SaveMode::Template)] {
+        let params = json!({"format": format, "thumbnails": false});
+        let plan = save_plan(&session, mode, &params).unwrap();
+        let job = save_job(&mut session, plan).unwrap();
+        let out = scope(&token, Some(cut.clone()), || job.encode()).unwrap();
+        assert_eq!(out.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "save {format}");
+    }
+    let doc = &session.active().unwrap().doc;
+    for format in ["pdf", "ai"] {
+        let out = scope(&token, Some(cut.clone()), || super::encode::encode_all(doc, format, &json!({"thumbnails": false}))).unwrap();
+        assert_eq!(out.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "export {format}");
+    }
 }
 
 #[cfg(all(test, unix))]

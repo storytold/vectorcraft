@@ -513,6 +513,28 @@ fn new_brushes_from_params_and_selection() {
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
 }
 
+/// Expanding a brush stroke whose art stops at the limit of a stroke says so, and expanding one that is
+/// made whole does not.
+#[test]
+fn expanding_a_brush_stroke_past_its_limit_warns() {
+    let mut s = session();
+    let ids = [60_000, 10].map(|subpaths| {
+        let id = line(&mut s);
+        s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": [id.0]})).unwrap();
+        let mut lines = craft_geom::BezPath::new();
+        for i in 0..subpaths {
+            let y = f64::from(i) * 5.0;
+            lines.move_to((50.0, y));
+            lines.line_to((250.0, y));
+        }
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        *d.node_mut(id).unwrap().path_data_mut().unwrap() = craft_geom::PathData::from_bezpath(&lines);
+        id
+    });
+    let [cut, whole] = ids.map(|id| s.execute("object.expandBrush", &json!({"ids": [id.0]})).unwrap());
+    assert_eq!((&cut["warning"], &whole["warning"]), (&json!(vectorcraft_brush::STROKE_CUT), &Value::Null));
+}
+
 /// The brush of every stroke in symbol "Mark", graph design "Bar", pattern `pattern`, graphic style
 /// "Linked", the opacity mask in the layers and the art of brush "Holder", each as "<place>:
 /// <brush>" ("-" for a stroke without one).

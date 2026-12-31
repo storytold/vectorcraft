@@ -1,0 +1,17 @@
+# Limit on the art of one brush stroke
+
+Art, Calligraphic and Bristle brush strokes stop at 2,000,000 anchors, as Scatter and Pattern brush strokes do, or at as
+many objects where the art has more objects than anchors. The last piece is made whole. Art of more than 10,000 objects is
+placed on the whole path while it fits the limit. The commands that expand or rasterize art, exports and prints warn when a
+stroke is cut there. AI, AIT and EPS saves report cuts in drawn brush art. SVG reports cuts in the artwork it writes.
+Cached raster effects repeat their drawing warnings. The canvas draws the cut stroke without a message.
+
+Tests include
+`a_calligraphic_stroke_stops_at_the_limit_on_anchors`, `contours_drawn_one_by_one_share_the_limit_on_anchors`,
+`art_of_many_objects_is_placed_on_the_whole_path`, `objects_without_anchors_count_toward_the_limit_of_a_stroke`,
+`a_callers_limit_counts_no_cut_stroke`, `refined_outlines_count_their_anchors`,
+`a_corner_tile_that_covers_the_path_cuts_no_stroke`, `a_contour_too_short_for_a_copy_cuts_no_stroke`, `print_reports_a_cut_brush_stroke`,
+`commands_that_outline_strokes_report_a_cut_brush_stroke`, `a_cut_brush_stroke_is_reported_for_the_images_that_show_it`,
+`expanding_a_brush_stroke_past_its_limit_warns`, `ai_and_ait_saves_report_brush_cuts_on_pdf_pages`,
+`eps_saves_and_exports_report_brush_cuts_once`, `cached_pixel_effects_replay_brush_cuts`,
+`selected_svg_artboards_report_only_their_cut_brush_strokes` and `scatter_stops_after_the_first_refused_copy`.

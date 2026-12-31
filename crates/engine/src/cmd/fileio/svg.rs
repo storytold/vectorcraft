@@ -303,6 +303,7 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
+/// Encode SVG files with prepared raster effects and warnings for the artwork they contain.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
@@ -345,7 +346,7 @@ fn encode_flattening(
     // Inspect the original text that the file holds before effects are flattened. Some SVG export
     // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
     let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
-    use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
+    use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, cut_brush_warning, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 
@@ -364,36 +365,47 @@ fn encode_flattening(
     let prepare = |source: &Document| {
         without_rasterize_band_fallbacks(|| {
             let before = rasterize_band_fallbacks();
+            let cut_before = vectorcraft_brush::strokes_cut();
             let (prepared, outline) = with_lobe_fallback(|| flatten(source));
-            (prepared, outline, rasterize_band_warning(before))
+            let cut = cut_brush_warning(cut_before);
+            if cut.is_some() {
+                vectorcraft_brush::restore_strokes_cut(cut_before);
+            }
+            (prepared, outline, rasterize_band_warning(before), cut)
         })
     };
     let contours = contour_counts();
-    let ((flat, previews, lost, blends_lost), outline, band) = without_lobe_fallback(|| prepare(doc));
+    let ((flat, previews, lost, blends_lost), outline, band, cut) = without_lobe_fallback(|| prepare(doc));
     let drew_contours = contour_warnings(contours).next().is_some();
     let native = native.and_then(|saved| super::encode::editing_attachment(saved, |warning| warnings.push(warning)));
     opts.preserve_editing = native.is_some();
     let mut enc = Encoded { warnings, ..Encoded::default() };
-    if outline {
+    if outline || cut.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
-        let written_outline = without_lobe_fallback(|| {
+        let (written_outline, written_cut) = without_lobe_fallback(|| {
             let artwork = warning_art(doc, regions, &opts);
-            let (_, written_outline, _) = prepare(&artwork);
-            written_outline
-                || (!regions.is_empty()
-                    && padding_sources_report_outline(doc, regions, &opts, |source| {
-                        let ((prepared, ..), fallback, _) = prepare(source);
-                        fallback
+            let (_, written_outline, _, written_cut) = prepare(&artwork);
+            let padding_reports = |reports: fn(bool, Option<&'static str>) -> bool| {
+                !regions.is_empty()
+                    && padding_sources_report_warning(doc, regions, &opts, |source| {
+                        let ((prepared, ..), outline, _, cut) = prepare(source);
+                        reports(outline, cut)
                             && super::export::art_over_any(prepared.as_ref().unwrap_or(source), regions)
                                 .layers
                                 .iter()
                                 .any(|layer| holds_artwork(layer))
-                    }))
+                    })
+            };
+            (
+                outline && (written_outline || padding_reports(|outline, _| outline)),
+                cut.filter(|_| written_cut.is_some() || padding_reports(|_, cut| cut.is_some())),
+            )
         });
         if written_outline {
             note_lobe_fallback();
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
+        enc.add_warnings(written_cut);
     }
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
@@ -447,6 +459,7 @@ fn encode_flattening(
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
         let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(measured, opts.hidden_layers)) } else { None };
         let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
+        let cut_before = vectorcraft_brush::strokes_cut();
         let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
         for l in out.linked {
@@ -459,6 +472,7 @@ fn encode_flattening(
                 enc.warnings.push(w);
             }
         }
+        enc.add_warnings(cut_brush_warning(cut_before));
         enc.add_setting_notes(out.setting_notes);
         written_type.add(out.written_type);
         enc.files.push((artboard, if compressed { vectorcraft_svg::compress_bytes(&bytes) } else { bytes }));
@@ -1067,7 +1081,7 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 
 /// Match the SVG writer's artwork and resource reach when checking a preparation warning. The
 /// sources that reach `regions` only through raster padding are checked by
-/// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
+/// [`padding_sources_report_warning`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
@@ -1098,7 +1112,7 @@ fn holds_artwork(n: &Node) -> bool {
 /// first and one at a time only when `reports` holds for all of them together, so sources whose
 /// images all miss `regions`, or that report nothing, take one preparation and the rest at most
 /// one more for each source.
-fn padding_sources_report_outline(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, reports: impl Fn(&Document) -> bool) -> bool {
+fn padding_sources_report_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, reports: impl Fn(&Document) -> bool) -> bool {
     fn padding_only(n: &Node, artwork: &Document, out: &mut Vec<NodeId>) {
         let plain = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
             && n.appearance.items.is_empty()
@@ -1124,6 +1138,45 @@ fn padding_sources_report_outline(doc: &Document, regions: &[craft_geom::Rect], 
         reports(&warning_art(&source, &[], opts))
     };
     !ids.is_empty() && check(&ids) && (ids.len() == 1 || ids.iter().any(|id| check(std::slice::from_ref(id))))
+}
+
+/// SVG reports cuts in raster effects only when their artwork is written.
+#[cfg(test)]
+#[test]
+fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+    use vectorcraft_doc::Appearance;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut second = doc.artboards[0].clone();
+    second.id += 1;
+    second.rect = Rect::new(700.0, 0.0, 800.0, 100.0);
+    doc.artboards.push(second);
+    let id = doc.alloc_id();
+    let art = Node::path(id, shapes::rectangle(Rect::new(720.0, 20.0, 750.0, 50.0)), Appearance::default_art());
+    doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+
+    let flatten = |d: &Document, _| {
+        if d.node(id).is_some() {
+            restore_strokes_cut(strokes_cut() + 1);
+        }
+        (None, LostImages::default(), Default::default())
+    };
+    for (params, count) in [(json!({"artboard": 0}), 0), (json!({"artboard": 1}), 1), (json!({"artboards": [0, 1]}), 1)] {
+        let svg = encode_flattening(&doc, &params, false, LinkBase::default(), flatten).unwrap();
+        assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), count, "{params}");
+    }
+
+    let preparations = std::cell::Cell::new(0);
+    let svg = encode_flattening(&doc, &json!({"artboard": 1}), false, LinkBase::default(), |_, _| {
+        preparations.set(preparations.get() + 1);
+        (None, LostImages::default(), Default::default())
+    })
+    .unwrap();
+    assert!(!svg.warnings.iter().any(|w| w == STROKE_CUT));
+    assert_eq!(preparations.get(), 1);
 }
 
 /// A raster preparation fallback belongs only to an export whose art includes the affected node.

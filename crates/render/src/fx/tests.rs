@@ -3684,6 +3684,48 @@ fn cached_effect_rasters_count_the_images_they_could_not_decode() {
     assert_eq!(r.pixel_fx.len(), 1, "the later frames draw from the raster kept");
 }
 
+/// A cached pixel effect reports the cuts made when its source was drawn.
+#[test]
+fn cached_pixel_effects_replay_brush_cuts() {
+    use super::entries::Content;
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+    with_small_banded_rasterize(|f, _| {
+        let rect = Rect::new(3.0, 3.0, 9.0, 9.0);
+        let node = Node::path(f.doc.layers[0].id, shapes::rectangle(rect), Appearance::default_art());
+        let content = Content {
+            node: &node,
+            owner: None,
+            instance: None,
+            cache: Some(0),
+            reach: rect,
+            object: rect,
+            outline: None,
+            letters: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+            blend: Default::default(),
+            part: Default::default(),
+        };
+        let opts = RenderOptions { rasterize_bands: false, ..f.opts.clone() };
+        let f = &crate::Frame { opts: &opts, ..*f };
+        let blur = [vectorcraft_effects::RasterFx::GaussianBlur { radius: 1.0, linear: false }];
+        let mut renderer = Renderer::new();
+        let mut draws = 0;
+        for _ in 0..2 {
+            let before = strokes_cut();
+            renderer.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &blur, &mut |_, _, _| {
+                draws += 1;
+                restore_strokes_cut(strokes_cut() + 1);
+            });
+            assert_eq!(strokes_cut() - before, 1);
+        }
+        assert_eq!(draws, 1);
+    });
+}
+
 /// An image that can't be decoded, with Rasterize, a drop shadow and a blur: the shadow draws
 /// the Rasterize image first, and the blurred content draws the image kept from that draw
 /// ([`super::Kept`]). Every frame counts the failure, also when the shadow and the blurred

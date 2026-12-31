@@ -2041,6 +2041,27 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 
 thread_local! {
     static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+    static STROKES_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The warning for a stroke whose brush art stops at the limit of a stroke ([`strokes_cut`]).
+pub const STROKE_CUT: &str = "a brush stroke is missing art on part of its path because it reached the limit of 2,000,000 anchors or objects";
+
+/// A count that goes up on this thread each time brush art for a stroke stops at the limit of a stroke
+/// with more of it to make. A command compares the count before and after it makes art ([`STROKE_CUT`]).
+/// Art that stops at a caller's own limit ([`stroke_pieces_within`]) does not count.
+pub fn strokes_cut() -> u64 {
+    STROKES_CUT.get()
+}
+
+/// Puts [`strokes_cut`] back to an earlier `count`, for art that is only measured.
+pub fn restore_strokes_cut(count: u64) {
+    STROKES_CUT.set(count);
+}
+
+/// Counts a stroke whose art stops at its limit ([`strokes_cut`]).
+fn note_cut_stroke() {
+    STROKES_CUT.set(STROKES_CUT.get().wrapping_add(1));
 }
 
 /// Maximum magnification used to refine brush geometry.
@@ -2476,9 +2497,12 @@ fn pieces_along(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get(), anchors),
+        BrushKind::Bristle(b) => {
+            let rng = rng.get_or_insert_with(|| track::Rng::new(stroke_seed()));
+            calli::bristle(b, bp, w, stroke, rng, PLACEMENT_SCALE.get(), anchors)
+        }
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, anchors, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
     };

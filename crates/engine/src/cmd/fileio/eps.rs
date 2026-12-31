@@ -458,24 +458,29 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
     Ok(())
 }
 
+/// Encode the EPS artwork and collect drawing warnings for Save and Export.
 fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
+    encode_with_drawing_warnings(|| encode_document_inner(doc, p, base, saving))
+}
+
+/// Return the encoded EPS with its outline and raster drawing warnings.
+fn encode_with_drawing_warnings(encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+    use crate::cmd::rasterfx::{cut_brush_warning, rasterize_band_warning, uncut_strokes_warning};
 
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, base, saving));
+    let cut_before = vectorcraft_brush::strokes_cut();
+    let (out, fallback) = with_lobe_fallback(encode);
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
-        if !out.warnings.iter().any(|note| note == w) {
-            out.warnings.push(w.into());
-        }
-    }
+    out.add_warnings(
+        rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)).chain(cut_brush_warning(cut_before)),
+    );
     Ok(out)
 }
 
@@ -696,6 +701,24 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared EPS encoder reports a cut stroke once for Save and Export.
+    #[test]
+    fn eps_saves_and_exports_report_brush_cuts_once() {
+        use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+
+        let doc = Document::new(100.0, 100.0);
+        let params = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+        for saving in [true, false] {
+            let out = encode_with_drawing_warnings(|| {
+                let out = encode_document_inner(&doc, &params, LinkBase::default(), saving)?;
+                restore_strokes_cut(strokes_cut() + 1);
+                Ok(out)
+            })
+            .unwrap();
+            assert_eq!(out.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "saving={saving}");
+        }
+    }
 
     /// An RGB fill of a CMYK document is separated in that document's own CMYK space, whichever
     /// document is in front while the file is written.
