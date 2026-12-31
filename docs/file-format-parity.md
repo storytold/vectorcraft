@@ -424,10 +424,10 @@ private editing data. VectorCraft:
   is left out with that copy, but for type whose own Transform makes the copies in an instance on the layers: that type
   keeps the Transform, its drawn look is written without the copies, with a warning, and the rest of the instance's art
   stays. Later objects keep the room that is left.
-  The notes, URLs, tags, fold angles, Show Center settings and other data of objects are left out, with a warning.
-  Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
+  Each object left out counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
+  The notes, URLs, tags, fold angles, Show Center settings and other data of objects are left out, with a warning.
   The copies made while effects are applied, before the art is written, and those made as it is written are added up
   apart, so copies left out in the first stage don't stop the second. What is written in both counts toward one limit.
   The copies of a layer or group whose template sublayers don't fit with them are tried again without these sublayers,
