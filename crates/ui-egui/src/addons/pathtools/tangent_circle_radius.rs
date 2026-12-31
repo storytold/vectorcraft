@@ -2,9 +2,10 @@
 //! circle and Ask For Circle Radius is on. Its Diameter and Radius, each of which updates the
 //! other, start at the size of the circle the click found, and each radius previews on the canvas
 //! the circle of that radius touching the two segments nearest the click
-//! ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
-//! the circle with `shape.circleThroughPoints` in one undo step, and with Auto-Update Default on
-//! also sets the tool's `radius` to the one given when it is in the tool's range; Cancel draws nothing.
+//! ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows the tool's note
+//! and leaves OK off, as does an edit to either segment after the click. OK draws the circle with
+//! `shape.circleThroughPoints` in one undo step. With Auto-Update Default on, OK also sets the
+//! tool's `radius` if the given radius is in the tool's range. Cancel draws nothing.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -228,6 +229,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use craft::ui::contract::Role;
     use serde_json::{Value, json};
     use vectorcraft_engine::{Session, ViewInfo};
     use vectorcraft_tools::addons::tangent_circle as tool;
@@ -357,11 +359,14 @@ mod tests {
             ("radius", json!(-20)),
             ("radius", json!(2e6)),
             ("radius", json!(f64::MAX)),
+            ("radius", json!(f64::MIN)),
             ("diameter", json!(0.01)),
             ("diameter", json!(2_000_002)),
         ] {
             set(&app, id, key, bad.clone());
-            assert_eq!(read(&app, id, |f| f.number("diameter").map(f64::is_finite)), Some(true), "{bad}");
+            let diameter = read(&app, id, |f| f.number("diameter")).unwrap();
+            assert!(diameter.is_finite(), "{bad}");
+            assert_eq!(diameter.is_sign_negative(), bad.as_f64().unwrap().is_sign_negative(), "{bad}");
             frame(&mut app);
             assert_eq!(note(&app).as_deref(), Some(super::RADIUS_RANGE), "{bad}");
             press_ok_while_off(&mut app);
@@ -414,20 +419,30 @@ mod tests {
     fn the_radius_dialog_shows_both_ranges_until_the_diameter_is_corrected() {
         let mut panel = Panel::new(app_with_lines(&[100, 140]), crate::testing::picks::dialogs);
         panel.room(egui::vec2(800.0, 600.0));
+        let paths = count(&panel.app());
         click(&mut panel.app(), 150.0, 100.0, false);
         click(&mut panel.app(), 200.0, 140.0, false);
         panel.frame();
         let id = dialog_id(&panel.app());
-        set(&panel.app(), id, "diameter", json!(2_000_002));
-        panel.frame();
-        panel.frame();
+        assert_eq!(count(&panel.app()), paths + 1);
+
+        let type_diameter = |panel: &mut Panel, text: &str| {
+            panel.click_role("Diameter", Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+            panel.frame();
+        };
+        type_diameter(&mut panel, "2000002 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(2_000_002.0));
+        assert_eq!(count(&panel.app()), paths);
         for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown) {
             assert!(!panel.painted(&reason).is_empty(), "missing dialog note {reason}");
         }
         assert!(!panel.enabled("OK"));
-        set(&panel.app(), id, "diameter", json!(40));
-        panel.frame();
-        panel.frame();
+        type_diameter(&mut panel, "40 pt");
+        assert_eq!(read(&panel.app(), id, |f| f.number("diameter")), Some(40.0));
+        assert_eq!(count(&panel.app()), paths + 1);
         assert!(panel.enabled("OK"));
     }
 

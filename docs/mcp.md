@@ -33680,9 +33680,9 @@ Tools:
   cannot take (locked or hidden) shows why and leaves OK off; a radius outside 0.01 to
   1000000 pt, typed or set, shows the range of each field and leaves OK off, except the radius the dialog opened with.
   `ui.dialog.set` gives an error for a diameter or radius that is not a number. OK draws the circle in one undo
-  step, with `shape.circleThroughPoints`, and with `autoUpdateDefault` on also sets `radius` to the radius given when
-  it is in that range. Cancel draws nothing, leaves no undo step and
-  keeps the first segment picked.
+  step with `shape.circleThroughPoints` and adds no anchor points, even with Add Points to Existing Paths on.
+  With `autoUpdateDefault` on, OK also sets `radius` to the given radius if it is in that range.
+  Cancel draws nothing, leaves no undo step and keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
   screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
