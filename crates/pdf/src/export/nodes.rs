@@ -5950,8 +5950,8 @@ mod tests {
     }
 
     /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
-    /// the characters under it, of characters with a stroke or with no size text can be written at, and of
-    /// a dashed stroke of the object's own.
+    /// the characters under it, of characters with a stroke or with no size text can be written at, of a run
+    /// with color glyphs in a fading gradient without ink, and of a dashed stroke of the object's own.
     #[test]
     fn type_drawn_as_outlines_counts_toward_the_tiles_limit() {
         use vectorcraft_doc::{CharStyle, Dash, FillLayer, RubySpan, TextObject};
@@ -5992,13 +5992,40 @@ mod tests {
         crate::tests::read_svg_glyphs();
         let (drawn, gid) = ("Pdftiles Svg", test_fonts::source_sans_gid(test_fonts::SVG_CHAR).unwrap());
         fonts.add_font(test_fonts::svg_font(drawn, &[(gid, gid, "<svg/>")]).unwrap());
-        let colored = |family: &str, glyph: char| {
-            let style = CharStyle { fill: red.clone(), font_family: family.into(), ..CharStyle::default() };
+        let colored = |family: &str, glyph: char, fill: &Paint| {
+            let style = CharStyle { fill: fill.clone(), font_family: family.into(), ..CharStyle::default() };
             of(TextObject::point(craft_geom::Point::new(20.0, 50.0), &glyph.to_string(), style))
         };
+        // A gradient without ink whose last stop has `opacity`.
+        let inkless = |opacity: f32| {
+            use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
+            let stop =
+                |offset: f32, opacity: f32| GradientStop { opacity, ..GradientStop::new(offset, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }) };
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0), stop(1.0, opacity)]))))
+        };
+        let mut faded_letters = plain.clone();
+        faded_letters.runs[0].style.fill = inkless(0.0);
+        let fits = |art: &Node, archival: bool, limit: usize| {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art.clone())]) });
+            let mut settings = crate::PdfSettings::default();
+            if archival {
+                settings.standard = crate::Standard::PdfA2b;
+                settings.compatibility = settings.standard.version();
+            }
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
+        };
+        // In PDF/A no soft mask keeps the inks below, so the glyph stays text.
+        assert!(fits(&colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true, 6), "PDF/A");
         for (name, art, outlines) in [
-            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR), false),
-            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR), true),
+            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR, &red), false),
+            ("a glyph of layers in a gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(1.0)), false),
+            ("a glyph of layers in a fading gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true),
+            ("letters in a fading gradient without ink", of(faded_letters), false),
+            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR, &red), true),
             ("see-through", faded(false), false),
             ("see-through and underlined", faded(true), true),
             ("plain", of(plain.clone()), false),
@@ -6008,17 +6035,8 @@ mod tests {
             ("filled and stroked", painted(None), false),
             ("filled and dashed", painted(Some(dash)), true),
         ] {
-            let mut doc = Document::new(100.0, 100.0);
-            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
-            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art)]) });
-            let settings = crate::PdfSettings::default();
-            let fits = |limit: usize| {
-                let mut exporter = Exporter::new(&doc, &settings);
-                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
-                exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
-            };
             // The tile, the type, its three bytes and the group of what is drawn beside it.
-            assert_eq!([fits(6), fits(10_000)], [!outlines, true], "{name}");
+            assert_eq!([6, 10_000].map(|limit| fits(&art, false, limit)), [!outlines, true], "{name}");
         }
     }
 

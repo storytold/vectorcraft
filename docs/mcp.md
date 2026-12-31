@@ -13070,9 +13070,11 @@ color space (8 inks up to PDF 1.4, with the four process inks) or image holds.
 After conversion to a CMYK destination, PDF export uses DeviceCMYK when colors are written without profile tags or
 when PDF/X carries the destination's CMYK profile as its output intent.
 A gradient with a spot color along or across a stroke is written in its spot and process inks over the whole stroke.
-Where one color space can't hold them, each part is in the inks of the stops around it. The parts that can't keep a spot
-ink are in process colors and knock out the process inks below them, with a warning. The parts in other inks than the
-ones they overlap knock out those parts instead of adding their inks to them.
+Where one color space can't hold them, each part is in the inks of the stops around it. When the stops are not in the order
+of their offsets, the parts don't use the inks of the whole gradient, and an end of a part between two stops, or a midpoint
+off center, is a process color. The parts that can't keep a spot ink are in process colors and knock out the process inks
+below them, with a warning. The parts in other inks than the ones they overlap knock out those parts
+instead of adding their inks to them.
 Process color fills, strokes and gradients in a PDF/A file also knock out, with a warning unless their CMYK
 colors use all four process inks. In other files, solid colors that are written in RGB or Lab, grays in an RGB document,
 and CMYK colors and grays that are written with a color profile (`output.profiles: "all"`) knock out the process inks
@@ -16794,7 +16796,9 @@ composite print job write a gradient of that swatch alone as a Separation shadin
 each slice of one along or across a stroke. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
 space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
 draws with more is written in process colors, with a warning. The slices of a gradient along or across a stroke share one
-space when it holds the inks of the whole gradient. Otherwise each slice has a space for the inks of the stops around it. RGB and Lab stops of a DeviceN shading are written in
+space when it holds the inks of the whole gradient. Otherwise each slice has a space for the inks of the stops around it. When
+the stops are not in the order of their offsets, each slice has a space for its own colors, which are process colors at an end
+between two stops and at a midpoint off center. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
 the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a

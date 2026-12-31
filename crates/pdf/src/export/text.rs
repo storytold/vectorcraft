@@ -287,13 +287,16 @@ impl Exporter<'_> {
     /// invisible text: an area paint ([`Self::area_paint`]), or a gradient without ink drawn through a soft
     /// mask ([`Self::without_ink`]) in a run with color glyphs. Those paint themselves, whatever the fill, so
     /// they are drawn after the outlines and not as text in that mask.
+    /// [`Self::may_fill_outlines`] is the part of this that does not depend on the art around the type.
     fn fills_outlines<'g>(&mut self, fill: &Paint, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
         if self.area_paint(fill, true) {
             return true;
         }
+        if !self.may_fill_outlines(fill, glyphs.any(paints_itself)) {
+            return false;
+        }
         let Paint::Gradient(g) = fill else { return false };
-        let masked = self.holds_groups() && self.inkless_blend(g) == Some(true);
-        if !masked || !glyphs.any(|g| g.image.is_some() || g.colour.is_some()) {
+        if self.inkless_blend(g) != Some(true) {
             return false;
         }
         // Invisible text skips color glyphs.
@@ -301,6 +304,13 @@ impl Exporter<'_> {
             tag.written = false;
         }
         true
+    }
+
+    /// Whether [`Self::fills_outlines`] can be true for `fill` in a run, with color glyphs or not
+    /// (`colored`), whatever the overprint and blend mode it is drawn in.
+    fn may_fill_outlines(&self, fill: &Paint, colored: bool) -> bool {
+        let masks = colored && self.holds_groups() && self.file_images_keep_inks();
+        self.area_paint(fill, true) || (masks && matches!(fill, Paint::Gradient(g) if self.gradient_without_ink(g) == Some(true)))
     }
 
     /// Start the type object `n` (`t` laid out as `layout`) in the structure tree, for
@@ -816,9 +826,11 @@ impl Exporter<'_> {
         };
         let filled = own.map(|fill| filled_with(t, &fill.paint));
         let t = filled.as_ref().unwrap_or(t);
-        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
-            plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
-        })
+        // The runs whose fill can be drawn on the characters' outlines.
+        let colored: HashSet<usize> = layout.glyphs.iter().filter(|g| paints_itself(g)).map(|g| g.run).collect();
+        let outlined: HashSet<usize> =
+            t.runs.iter().enumerate().filter(|(i, run)| self.may_fill_outlines(&run.style.fill, colored.contains(i))).map(|(i, _)| i).collect();
+        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |_, gi, g| plain && !outlined.contains(&g.run) && as_text(gi, g))
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -1121,6 +1133,11 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout, placed
     // the outline route strokes the type.
     let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along_placed(&(t.xf * g.outline.clone()), st, placed));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
+}
+
+/// Is `g` a color glyph, which paints itself whatever the fill of its characters?
+fn paints_itself(g: &PositionedGlyph) -> bool {
+    g.image.is_some() || g.colour.is_some()
 }
 
 /// `t` with all of its characters filled with `paint`, without overprint.

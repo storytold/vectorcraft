@@ -914,7 +914,18 @@ impl Exporter<'_> {
     /// color space sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image
     /// knocks out.
     pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
-        if !self.inkless_blends || !self.image_keeps_inks_below() || g.contour().is_some() || self.prints_spot(&g.gradient) {
+        if !self.inkless_blends || !self.image_keeps_inks_below() {
+            return None;
+        }
+        let fades = self.gradient_without_ink(g)?;
+        (self.process_inks([NO_INK]) == Some([false; 4])).then_some(fades)
+    }
+
+    /// Whether gradient `g` puts down no ink, wherever it is drawn: `Some(true)` when stops or points of it
+    /// are see-through. `None` for one with ink, a contour gradient, and one that the document's mode writes
+    /// in RGB.
+    pub(super) fn gradient_without_ink(&self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
+        if g.contour().is_some() || self.prints_spot(&g.gradient) {
             return None;
         }
         let cmyk = |c: &Color| matches!(c, Color::Cmyk { .. });
@@ -932,7 +943,7 @@ impl Exporter<'_> {
         // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
         // white ink.
         let written_in_inks = inks || self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        (inkless && written_in_inks && self.process_inks([NO_INK]) == Some([false; 4])).then_some(fades)
+        (inkless && written_in_inks).then_some(fades)
     }
 
     /// The stops of an inkless gradient that covers earlier art and fades: paper white with the opacity
@@ -1243,9 +1254,13 @@ impl Exporter<'_> {
     /// ([`process_image`]): not in PDF/A, in art that covers other art or is in the group of an
     /// opacity ([`Self::art_knocks_out`]), or when CMYK images are converted to RGB.
     fn image_keeps_inks_below(&self) -> bool {
-        self.keeps_inks_below()
+        self.keeps_inks_below() && self.file_images_keep_inks() && !self.art_knocks_out()
+    }
+
+    /// Whether [`Self::image_keeps_inks_below`] can be true for some art in this file.
+    pub(super) fn file_images_keep_inks(&self) -> bool {
+        !self.plain_rgb
             && self.out.standard != Standard::PdfA2b
-            && !self.art_knocks_out()
             && !(self.convert && self.out.cmyk_pixels().is_some_and(|pixels| !pixels.keeps_inks()))
     }
 
