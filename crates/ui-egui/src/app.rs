@@ -175,6 +175,7 @@ impl VectorcraftApp {
                 rotate_view_tool: None,
                 rotate_view_ran: false,
                 selection_box: None,
+                key_object_box: None,
                 selection_angle: None,
                 selection_page_bounds: None,
                 selection_bounds: None,

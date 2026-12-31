@@ -1083,14 +1083,15 @@ impl Rules<'_> {
         let len = |v: f64| self.len(v);
         art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
-            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, 1.0))),
+            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, st.fill_opacity))),
             Paint::None => art.props.push(("color", "transparent".into())),
             _ => art.unsupported("type painted with a gradient or a pattern"),
         }
         if st.has_stroke() {
             match &st.stroke {
                 Paint::Solid { color, .. } => {
-                    art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), self.solid(color, 1.0))))
+                    let color = self.solid(color, st.stroke_opacity);
+                    art.props.push(("-webkit-text-stroke", format!("{} {color}", self.len(st.stroke_width))));
                 }
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }

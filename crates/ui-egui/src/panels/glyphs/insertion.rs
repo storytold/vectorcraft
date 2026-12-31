@@ -145,7 +145,7 @@ pub(super) fn insert_glyph(app: &mut VectorcraftApp, face: &FontFace, gid: u32, 
         Ok(Some((text, style))) if marked.is_some() => commit_marked(app, &text, &style),
         Ok(Some((text, style))) => put_run(app, edit(&text, &style), (id, at), &text),
         Ok(None) => app.status(crate::i18n::fmt(
-            tl!("{glyph} is not drawn here: the characters around it or their style give other glyphs."),
+            "{glyph} is not drawn here: the characters around it or their style give other glyphs.",
             &[("glyph", &glyph_label(face, gid))],
         )),
         Err(e) => app.status(e),

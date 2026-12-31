@@ -76,6 +76,7 @@ fn includes_are_read_from_the_scripts_folder_only_when_asked() {
     assert_eq!(r["needs"], json!(["language"]));
     let r = check(json!({"path": path, "includes": true}));
     assert_eq!(statuses(&r), ["checked", "notFollowed", "missing"]);
+    assert_eq!(r["includesLimited"], json!(0));
     assert_eq!(r["includes"][0]["path"], "lib/net.jsxinc");
     assert_eq!(r["needs"], json!(["language", "hostOnly"]));
     assert_eq!(r["outside"], json!([{"id": "network", "count": 1, "lines": []}]), "an included file's lines aren't the script's");

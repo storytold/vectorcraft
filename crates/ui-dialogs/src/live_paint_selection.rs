@@ -27,6 +27,7 @@ const KEYS: [&str; 4] = ["selectFills", "selectStrokes", "color", "width"];
 pub(crate) static SPEC: OptionSpec = OptionSpec {
     key: KIND,
     title: || option_form::tool_title(TOOL),
+    tool: Some(TOOL),
     keys: &KEYS,
     colors: &["color"],
     preview: false,

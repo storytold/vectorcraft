@@ -496,59 +496,82 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     if adds_no_shape(n) {
         return;
     }
-    let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
-    // the art it draws.
+    // the art it draws. The operations of groups in one another run in here, each inside the one around it,
+    // so what follows is in functions of its own, which are not on the stack then.
     let refusals = generation_refusals();
-    let shaped = match shape_art_or_apart(doc, n, hook, nodes) {
-        Ok(shaped) => shaped,
+    match shape_art_or_apart(doc, n, hook, nodes) {
+        Ok(Some(art)) => leaves_of_shaped(doc, n, hook, nodes, paint, out, (art, refusals)),
+        Ok(None) => leaves_as_it_is(doc, n, hook, nodes, paint, out),
         // The members of a refused operation take part by the rules of the operation around the group.
-        Err(LeftApart(group)) => return leaves_inside(doc, &group, hook, nodes, paint, out),
-    };
-    if let Some(mut art) = shaped {
-        if is_instance_art {
-            // The reshaped paths receive the instance's transparency below.
-            art.extras_mut().instance_art = false;
-        }
-        // Is `art` the pieces that the live-effect plug-in of a path or compound shape paints? A compound
-        // shape past the budget is still one, with its members.
-        let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
-        let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
-        // Every path of a live object's, type's or symbol instance's art, and every piece of a path
-        // or compound shape whose live-effect plug-in paints its pieces, is drawn inside the object's
-        // opacity and blend mode.
-        let inside = crate::needs_outline(n) || pieces || is_instance_art;
-        if inside {
-            without_transparency(&mut art);
-        }
-        settle_graphics(paint, nodes, &mut art);
-        let first = out.len();
-        in_symbol_of(n, || operand_leaves(doc, &art, hook, nodes, paint, out));
-        // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
-        // plug-in returns no pieces for it. A placement was charged for the art above, and is not charged
-        // again for the look at it.
-        let drawn = out.get(first..).unwrap_or_default();
-        let supplies = || (pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false);
-        let takes_part = || supplies() || holds_operation(doc, n, hook, nodes);
-        if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
-            out.truncate(first);
-            if let Some(paint) = paint {
-                paint.order.set(paint.take_order(first));
-            }
-            out.push(empty_operand(n));
-        }
-        if inside {
-            for l in out.iter_mut().skip(first) {
-                within(l, n);
-            }
-        }
-        return;
+        Err(LeftApart(group)) => leaves_inside(doc, &group, hook, nodes, paint, out),
     }
+}
+
+/// Is `n` the art of a symbol instance, which is drawn inside the instance's opacity and blend mode?
+fn is_instance_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape()
+}
+
+/// The [`leaves_inside`] of `n`, which takes part as `art` ([`shape_art_or_apart`]). `refusals`: the
+/// [`generation_refusals`] before that art was made.
+#[inline(never)]
+fn leaves_of_shaped(
+    doc: Option<&Document>,
+    n: &Node,
+    hook: Option<OutlineHook>,
+    nodes: &SymbolNodes,
+    paint: Option<&OwnPaint>,
+    out: &mut Vec<Node>,
+    (mut art, refusals): (Node, u64),
+) {
+    let is_instance_art = is_instance_art(n);
+    if is_instance_art {
+        // The reshaped paths receive the instance's transparency below.
+        art.extras_mut().instance_art = false;
+    }
+    // Is `art` the pieces that the live-effect plug-in of a path or compound shape paints? A compound
+    // shape past the budget is still one, with its members.
+    let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
+    let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
+    // Every path of a live object's, type's or symbol instance's art, and every piece of a path
+    // or compound shape whose live-effect plug-in paints its pieces, is drawn inside the object's
+    // opacity and blend mode.
+    let inside = crate::needs_outline(n) || pieces || is_instance_art;
+    if inside {
+        without_transparency(&mut art);
+    }
+    settle_graphics(paint, nodes, &mut art);
+    let first = out.len();
+    in_symbol_of(n, || operand_leaves(doc, &art, hook, nodes, paint, out));
+    // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
+    // plug-in returns no pieces for it. A placement was charged for the art above, and is not charged
+    // again for the look at it.
+    let drawn = out.get(first..).unwrap_or_default();
+    let supplies = || (pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false);
+    let takes_part = || supplies() || holds_operation(doc, n, hook, nodes);
+    if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
+        out.truncate(first);
+        if let Some(paint) = paint {
+            paint.order.set(paint.take_order(first));
+        }
+        out.push(empty_operand(n));
+    }
+    if inside {
+        for l in out.iter_mut().skip(first) {
+            within(l, n);
+        }
+    }
+}
+
+/// The [`leaves_inside`] of `n`, which has no other art to take part as ([`shape_art_or_apart`]).
+#[inline(never)]
+fn leaves_as_it_is(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, paint: Option<&OwnPaint>, out: &mut Vec<Node>) {
     match &n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => out.push(n.clone()),
         // The art of a symbol instance is drawn as the instance's art below. One that clips is cut to
         // what it shows as a clip group is.
-        NodeKind::Group { children, .. } if is_instance_art && !(n.clips() && paint.is_some_and(|p| p.shown)) => {
+        NodeKind::Group { children, .. } if is_instance_art(n) && !(n.clips() && paint.is_some_and(|p| p.shown)) => {
             let first = out.len();
             leaves_of_each(doc, children, hook, nodes, paint, out);
             stack_own_paint(doc, n, first, nodes, paint, out);
@@ -3258,10 +3281,22 @@ fn operand_shapes(
 }
 
 /// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
-/// Unite is refused by the path operations. The other operations leave nothing then.
+/// the path operations refuse `op`. A refused Divide leaves nothing instead ([`refused_divide`]). When the
+/// sweep cannot outline some of the pieces, the others stand and the effect is incomplete.
 fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
-    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+    if op == PathfinderOp::Divide {
         return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
+    }
+    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+        let pieces = po::try_pathfinder_woven(op, shapes, weaves, precision);
+        if matches!(pieces, Err(po::PathOpsError::Degenerate)) {
+            let found = po::pathfinder_woven(op, shapes, weaves, precision);
+            if !found.is_empty() {
+                crate::note_incomplete_effect();
+                return Ok(found);
+            }
+        }
+        return pieces;
     };
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
     let (united, used) = unite_usable(&refs, precision)?;
@@ -3549,7 +3584,7 @@ pub(crate) fn within_budget_anywhere(leaves: impl IntoIterator<Item = Node>, pie
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect), or when the path operations refuse to unite its shapes, it returns the children as
+/// each effect), or when the path operations refuse to combine its shapes, it returns the children as
 /// they are ([`leaves_members_apart`]), and a Trap effect with too many shapes near each
 /// other or too complex ones ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
 /// effects ([`crate::try_whole_effects`]). The geometry effects that all the fills and strokes of a
@@ -3699,14 +3734,14 @@ impl Drop for Mixing {
 }
 
 /// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
-/// past the budget of [`pathfinder_children`] or when the path operations refuse to unite its shapes.
+/// past the budget of [`pathfinder_children`] or when the path operations refuse to combine its shapes.
 pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
     let _refused = RefusedScope::enter(None);
     pathfinder_pieces(None, group, None, None)
 }
 
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]). `None` past the
-/// budget or when the path operations refuse to unite the shapes. With `shared`, the symbol art is counted
+/// budget or when the path operations refuse to combine the shapes. With `shared`, the symbol art is counted
 /// there instead of afresh for each effect. A refused group is kept for [`refused_before`], which finds it
 /// when its members are drawn or take part in an operation around it.
 fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>, shared: Option<&SymbolNodes>) -> Option<Vec<Arc<Node>>> {
@@ -3761,39 +3796,11 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
         if e.id == crate::trap::TRAP {
-            let (mut lv, own) = (vec![], SymbolNodes::default());
+            let own = SymbolNodes::default();
             let nodes = shared.unwrap_or(&own);
-            // The live objects among the members stay live under the traps.
-            let charges = RepeaterCharges::now();
-            let paint = OwnPaint::default();
-            leaves_of_each(doc, &stack, hook, nodes, Some(&paint), &mut lv);
-            let lv = shaped_leaves(doc, lv, &mut 0);
-            charges.take_back();
-            let Some(raised) = fitting_raised(lv.iter(), paint.take_raised(), nodes) else {
-                return past_budget(nodes, taken_in);
-            };
+            let Some(traps) = traps_over(doc, &stack, hook, nodes, e) else { return past_budget(nodes, taken_in) };
             taken_in = true;
-            // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
-            // mode in one that isolates it ([`within`]).
-            let mut covers = HashMap::new();
-            stack.iter().for_each(|n| crate::trap::add_covers(n, crate::trap::Cover::Opaque, &mut covers));
-            let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
-                .iter()
-                .filter_map(|l| {
-                    let (path, rule) = geometry(l)?;
-                    let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
-                    let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
-                    Some((l, crate::trap::TrapSource { cover, ..source }))
-                })
-                .unzip();
-            let options = crate::trap::TrapOptions::from_params(&e.params);
-            let weaves = |taken: &[usize]| weaves_of(&raised, true, taken.iter().filter_map(|&i| from.get(i).copied()));
-            let Some(made) = crate::trap::try_woven_traps(&srcs, &weaves, &options) else {
-                crate::note_incomplete_effect();
-                continue;
-            };
-            let id = |source: usize| from.get(source).map_or(NodeId(0), |l| l.id);
-            stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(id(p.from), p))));
+            stack.extend(traps);
             continue;
         }
         let Some(op) = op_of(&e.id) else { continue };
@@ -3856,8 +3863,7 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         if removes_strokes(op) {
             remove_member_strokes(&mut all, front);
         }
-        // Remove Redundant Points: each result loses the anchors that don't change its shape.
-        let tidy = |path: PathData| if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path };
+        let tidy = |path: PathData| tidied(path, &options);
         if after_paint && front_is_object {
             let kept = front.and_then(|i| all.get(i)).map(|lv| filled_front_object(lv, style_of, tidy)).unwrap_or_default();
             if !kept.is_empty() {
@@ -3868,60 +3874,111 @@ fn pathfinder_pieces(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
         let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
             return past_budget(nodes, taken_in);
         };
-        let Some(OperandShapes { mut shapes, sources }) = taken else { return Some(vec![]) };
-        let weaves = weaves_of_shapes(op, &raised, by_paint, &shapes, &sources);
-        stack = if op == PathfinderOp::SoftMix {
-            let rate = mixing_rate(&e.params);
-            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Order)
-                .into_iter()
-                .filter(|r| !r.path.is_empty())
-                .map(|r| Arc::new(soft_mix_face(tidy(r.path), &r.sources, rate, &shapes, &sources)))
-                .collect()
-        } else if op == PathfinderOp::HardMix {
-            po::regions_woven(&shapes, &weaves, options.precision, po::WovenSplit::Front)
-                .into_iter()
-                .filter(|r| !r.path.is_empty())
-                .map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)))
-                .collect()
-        } else {
-            let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
-            // Combine the original shapes if gap closing stops, and report the effect as incomplete.
-            if close_shape_gaps(op, &mut shapes, options.precision).is_err() {
-                crate::note_incomplete_effect();
-            }
-            let Ok(faces) = combine_shapes(op, &shapes, &weaves, options.precision) else {
-                return past_budget(nodes, taken_in);
-            };
-            if refused_divide(op, &shapes, &faces, options.precision) {
-                return past_budget(nodes, taken_in);
-            }
-            // Divide and Outline Will Remove Unpainted Artwork: the pieces of members with no
-            // visible fill go.
-            let unpainted = options.remove_unpainted
-                && match op {
-                    PathfinderOp::Divide => !own_fill,
-                    PathfinderOp::Outline => true,
-                    _ => false,
-                };
-            let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
-            let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
-            faces
-                .into_iter()
-                .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
-                .map(|r| {
-                    let outline = op == PathfinderOp::Outline;
-                    let src = if outline { fill_source(r.key) } else { &sources[r.key as usize] };
-                    let shown = joined.get(&r.key).and_then(|j| sources.get(shown_source(&r.path, j)?));
-                    let mut piece = styled(shown.unwrap_or(src), tidy(r.path), outline);
-                    // A stroke that Divide cuts up stays one for a later effect that removes strokes.
-                    let stroke = op == PathfinderOp::Divide && src.extras().shape_source.is_some_and(|s| s.stroke);
-                    crate::reshape::keep_source(&mut piece, None, stroke);
-                    Arc::new(piece)
-                })
-                .collect()
-        };
+        let Some(taken) = taken else { return Some(vec![]) };
+        let weaves = weaves_of_shapes(op, &raised, by_paint, &taken.shapes, &taken.sources);
+        let Some(faces) = faces_of(e, op, taken, &weaves, own_fill, &style_of) else { return past_budget(nodes, taken_in) };
+        stack = faces;
     }
     Some(stack)
+}
+
+/// The traps that Trap effect `e` lays over `members`, for [`pathfinder_pieces`]. Empty when the effect cannot be
+/// made whole, which is reported, and `None` past the budget.
+#[inline(never)]
+fn traps_over(doc: Option<&Document>, members: &[Arc<Node>], hook: Option<OutlineHook>, nodes: &SymbolNodes, e: &Effect) -> Option<Vec<Arc<Node>>> {
+    let mut lv = vec![];
+    // The live objects among the members stay live under the traps.
+    let charges = RepeaterCharges::now();
+    let paint = OwnPaint::default();
+    leaves_of_each(doc, members, hook, nodes, Some(&paint), &mut lv);
+    let lv = shaped_leaves(doc, lv, &mut 0);
+    charges.take_back();
+    let raised = fitting_raised(lv.iter(), paint.take_raised(), nodes)?;
+    // The shapes have the opacity of the groups around them, but not their masks, and lose their own blend
+    // mode in one that isolates it ([`within`]).
+    let mut covers = HashMap::new();
+    members.iter().for_each(|n| crate::trap::add_covers(n, crate::trap::Cover::Opaque, &mut covers));
+    let (from, srcs): (Vec<&Node>, Vec<crate::trap::TrapSource>) = lv
+        .iter()
+        .filter_map(|l| {
+            let (path, rule) = geometry(l)?;
+            let source = crate::trap::TrapSource::of(path, rule, l, &l.appearance, doc);
+            let cover = source.cover.max(covers.get(&l.id).copied().unwrap_or_default());
+            Some((l, crate::trap::TrapSource { cover, ..source }))
+        })
+        .unzip();
+    let options = crate::trap::TrapOptions::from_params(&e.params);
+    let weaves = |taken: &[usize]| weaves_of(&raised, true, taken.iter().filter_map(|&i| from.get(i).copied()));
+    let Some(made) = crate::trap::try_woven_traps(&srcs, &weaves, &options) else {
+        crate::note_incomplete_effect();
+        return Some(vec![]);
+    };
+    let id = |source: usize| from.get(source).map_or(NodeId(0), |l| l.id);
+    Some(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(id(p.from), p))).collect())
+}
+
+/// The faces that Pathfinder effect `e`, operation `op`, makes of `taken`, woven by `weaves`, for
+/// [`pathfinder_pieces`]. `own_fill`: the group has a visible fill of its own. `style_of` gives the look of the
+/// area of a compound shape. `None` when the path operations refuse the shapes.
+#[inline(never)]
+fn faces_of(
+    e: &Effect,
+    op: PathfinderOp,
+    taken: OperandShapes,
+    weaves: &[po::Weave],
+    own_fill: bool,
+    style_of: &dyn Fn(&Node) -> Option<Node>,
+) -> Option<Vec<Arc<Node>>> {
+    let options = PathfinderEffectOptions::from_params(&e.params);
+    let tidy = |path: PathData| tidied(path, &options);
+    let OperandShapes { mut shapes, sources } = taken;
+    if op == PathfinderOp::SoftMix {
+        let rate = mixing_rate(&e.params);
+        let regions = po::regions_woven(&shapes, weaves, options.precision, po::WovenSplit::Order).into_iter();
+        let faces = regions.filter(|r| !r.path.is_empty()).map(|r| Arc::new(soft_mix_face(tidy(r.path), &r.sources, rate, &shapes, &sources)));
+        return Some(faces.collect());
+    }
+    if op == PathfinderOp::HardMix {
+        let regions = po::regions_woven(&shapes, weaves, options.precision, po::WovenSplit::Front).into_iter();
+        let faces = regions.filter(|r| !r.path.is_empty()).map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)));
+        return Some(faces.collect());
+    }
+    let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
+    // Combine the original shapes if gap closing stops, and report the effect as incomplete.
+    if close_shape_gaps(op, &mut shapes, options.precision).is_err() {
+        crate::note_incomplete_effect();
+    }
+    let faces = combine_shapes(op, &shapes, weaves, options.precision).ok()?;
+    if refused_divide(op, &shapes, &faces, options.precision) {
+        return None;
+    }
+    // Divide and Outline Will Remove Unpainted Artwork: the pieces of members with no visible fill go.
+    let unpainted = options.remove_unpainted
+        && match op {
+            PathfinderOp::Divide => !own_fill,
+            PathfinderOp::Outline => true,
+            _ => false,
+        };
+    let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
+    let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
+    let kept = faces.into_iter().filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))));
+    let pieces = kept.map(|r| {
+        let outline = op == PathfinderOp::Outline;
+        let src = if outline { fill_source(r.key) } else { &sources[r.key as usize] };
+        let shown = joined.get(&r.key).and_then(|j| sources.get(shown_source(&r.path, j)?));
+        let mut piece = styled(shown.unwrap_or(src), tidy(r.path), outline);
+        // A stroke that Divide cuts up stays one for a later effect that removes strokes.
+        let stroke = op == PathfinderOp::Divide && src.extras().shape_source.is_some_and(|s| s.stroke);
+        crate::reshape::keep_source(&mut piece, None, stroke);
+        Arc::new(piece)
+    });
+    Some(pieces.collect())
+}
+
+/// `path`, a result of a Pathfinder effect with `options`. With Remove Redundant Points it loses the anchors
+/// that don't change its shape.
+fn tidied(path: PathData, options: &PathfinderEffectOptions) -> PathData {
+    if options.remove_redundant_points { po::remove_redundant_points(&path, options.precision) } else { path }
 }
 
 fn mixing_rate(params: &Value) -> f64 {
