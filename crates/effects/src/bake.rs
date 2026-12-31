@@ -1754,6 +1754,9 @@ struct MaskKey {
     /// What the export writes in the layer it is in ([`Placing::layers`]), which decides whether its
     /// objects count as written or omitted art ([`made::Counts`]).
     layers: Option<WrittenLayers>,
+    /// Whether it is in the art of an opacity mask that the export leaves out ([`UnwrittenMask`]), whose
+    /// objects count as omitted art.
+    unwritten_mask: bool,
 }
 
 impl MaskKey {
@@ -1767,6 +1770,7 @@ impl MaskKey {
             undrawn: PLACE.get() == Place::Undrawn,
             shows: SHOWS.get(),
             layers: PLACING.with(|p| p.borrow().as_ref().map(|p| p.layers.get())),
+            unwritten_mask: IN_UNWRITTEN_MASK.get(),
         }
     }
 }

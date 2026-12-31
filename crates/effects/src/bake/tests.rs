@@ -12098,6 +12098,32 @@ fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
     assert_eq!(show(&mut d, 1.0), kept);
 }
 
+/// The copies in an inline graphic that is in written art and in the art of an opacity mask that the export
+/// leaves out count as written art and as omitted art, whichever is baked first.
+#[test]
+fn an_inline_graphic_counts_as_omitted_art_in_an_omitted_mask() {
+    use vectorcraft_doc::InlineArt;
+
+    for mask_first in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        add_symbol(&mut d, "S", copied_square(800, 50));
+        let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+        let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+        let room = UNWRITTEN_MASKS_LEFT.replace(Some(1_000));
+        made::Counts::default().put_back();
+        let text = showing_inline(900, vec![InlineArt::new("S")]);
+        for in_mask in [mask_first, !mask_first] {
+            let _mask = in_mask.then(|| UnwrittenMask::enter().unwrap());
+            assert!(graphics::bake_inline_graphics(&mut d, &text).is_some());
+        }
+        let made::Counts { instances: (written, omitted), .. } = made::Counts::now();
+        made::Counts::default().put_back();
+        UNWRITTEN_MASKS_LEFT.set(room);
+        assert!(written > 0, "mask first: {mask_first}");
+        assert_eq!(written, omitted, "mask first: {mask_first}");
+    }
+}
+
 /// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they
 /// show baked art. Those of type without a paint, or in a clip group that is a clipping path itself, draw
 /// nothing and keep their symbol.
