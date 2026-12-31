@@ -147,9 +147,10 @@ pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result
     {
         // Replacing a file: its staging copy starts owner-only, so a private document is never readable
         // beside the target before `keep_permissions` has run (#1712). A new file keeps the default mode.
-        let replacing = path.exists();
+        let resolved = resolve_link(path)?;
+        let replacing = resolved.target.exists();
         let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-        write_atomic_stepping(path, fill, create, |tmp, target| std::fs::rename(tmp, target))
+        write_atomic_staged(path, &resolved, fill, create, || Ok(()), |tmp, target| std::fs::rename(tmp, target))
     }
 }
 
@@ -157,11 +158,12 @@ pub fn write_atomic_with(path: &Path, fill: impl FnOnce(&mut File) -> io::Result
 /// attributes and streams from the start. [`create_like`] clears the zone mark until replacement.
 #[cfg(windows)]
 fn write_keeping(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    let target = resolve_link(path)?.target;
-    writable(&target)?;
+    let resolved = resolve_link(path)?;
+    let target = &resolved.target;
+    writable(target)?;
     let replacing = target.exists();
-    let create = |tmp: &Path| if replacing { create_like(tmp, &target) } else { create_new(tmp) };
-    write_atomic_staged(path, fill, create, check, put)
+    let create = |tmp: &Path| if replacing { create_like(tmp, target) } else { create_new(tmp) };
+    write_atomic_staged(path, &resolved, fill, create, check, put)
 }
 
 fn create_new(path: &Path) -> io::Result<File> {
@@ -492,9 +494,10 @@ pub fn write_atomic_checked(
     }
     #[cfg(not(windows))]
     {
-        let replacing = path.exists();
+        let resolved = resolve_link(path)?;
+        let replacing = resolved.target.exists();
         let create = |tmp: &Path| if replacing { create_private(tmp) } else { create_new(tmp) };
-        write_atomic_staged(path, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
+        write_atomic_staged(path, &resolved, fill, create, || allowed(path), |tmp, target| std::fs::rename(tmp, target))
     }
 }
 
@@ -636,28 +639,35 @@ fn keep_acl_at(_: &std::os::fd::OwnedFd, _: &std::ffi::OsStr, _: &rustix::fs::St
 
 /// [`write_atomic_with`], with `create` making the temporary file beside the target and `rename`
 /// moving it over the target.
-#[cfg(any(test, not(windows)))]
+#[cfg(test)]
 fn write_atomic_stepping(
     path: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_atomic_staged(path, fill, create, || Ok(()), rename)
+    write_atomic_staged(path, &resolve_link(path)?, fill, create, || Ok(()), rename)
 }
 
-/// [`write_atomic_stepping`], with `check` run after the temporary file is filled and right before
-/// it is put in place. An error from `check` removes the temporary file and leaves `path` unchanged.
+/// [`write_atomic_with`], with `create` making the temporary file beside the target, `rename` moving
+/// it over the target, and `check` run after the temporary file is filled and right before it is put
+/// in place. An error from `check` removes the temporary file and leaves `path` unchanged. `resolved`
+/// is the file that `path` led to when the caller looked at it ([`resolve_link`]). The link is not
+/// followed again for another target: one that leads elsewhere by then fails the write.
 fn write_atomic_staged(
     path: &Path,
+    resolved: &Resolved,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
     create: impl FnOnce(&Path) -> io::Result<File>,
     check: impl Fn() -> io::Result<()>,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let resolved = resolve_link(path)?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_STAGING.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
     let target = &resolved.target;
-    let check = || still_leads_to(path, &resolved).and_then(|()| check());
+    let check = || still_leads_to(path, resolved).and_then(|()| check());
     let beside = temp_path(target)?;
     // `refused`: why the folder takes no temporary file (it is in the system's folder then).
     let (tmp, mut f, refused) = match create(&beside) {
@@ -1366,6 +1376,8 @@ thread_local! {
     /// Tests: the folder refuses [`write_atomic_checked`]'s rename, and the volume has no rename that
     /// replaces nothing ([`rename_no_replace`]).
     static RENAME_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: run once after the caller of [`write_atomic_staged`] has looked at the file it replaces.
+    static BEFORE_STAGING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: run once right before a new file is renamed to its name.
     static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Tests: run once right before [`write_atomic_checked`] opens its target for writing.
@@ -1928,6 +1940,34 @@ mod tests {
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5, "{case}: no other file is left");
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    /// A link that comes to lead to another file after the write looked at the file it replaces, and
+    /// before the temporary file is made, fails the write and leaves both files as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_changed_before_the_temporary_file_is_made_replaces_no_file() {
+        use std::os::unix::fs::symlink;
+
+        let (d, root, _) = checked_folders("changed-early-link");
+        let (link, first, second) = (root.join("link.txt"), root.join("first.txt"), root.join("second.txt"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        symlink("first.txt", &link).unwrap();
+        let moved = link.clone();
+        BEFORE_STAGING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_file(&moved).unwrap();
+                symlink("second.txt", &moved).unwrap();
+            }));
+        });
+        let r = write_atomic(&link, b"new");
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("the link changed")), "{r:?}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("second.txt"));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4, "no other file is left");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A link whose file is removed, and which comes to name another missing file while the new content
@@ -3062,9 +3102,10 @@ mod tests {
             renamed.set(true);
             Ok(())
         };
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), rename);
+        let resolved = resolve_link(&path).unwrap();
+        let r = write_atomic_staged(&path, &resolved, |f| f.write_all(b"new"), create_new, || Err(io::Error::other("moved away")), rename);
         assert_eq!(r.unwrap_err().to_string(), "moved away");
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), rename);
+        let r = write_atomic_staged(&path, &resolved, |f| f.write_all(b"new"), |_| denied(), || Err(io::Error::other("moved away")), rename);
         assert_eq!(r.unwrap_err().to_string(), "moved away");
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert!(!renamed.get() && leftovers(&d, "staged-check.vectorcraft").is_empty());
@@ -3074,7 +3115,7 @@ mod tests {
             calls.set(calls.get() + 1);
             if calls.get() > 1 { Err(io::Error::other("moved away")) } else { Ok(()) }
         };
-        let r = write_atomic_staged(&path, |f| f.write_all(b"new"), create_new, check, |_, _| denied());
+        let r = write_atomic_staged(&path, &resolved, |f| f.write_all(b"new"), create_new, check, |_, _| denied());
         assert!(r.is_err_and(|e| e.to_string().contains("moved away")));
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
         assert!(leftovers(&d, "staged-check.vectorcraft").is_empty());
