@@ -1880,6 +1880,51 @@ mod tests {
         keeps_fill(&d.with_open_fills_hidden_in(n).children().unwrap()[1])
     }
 
+    /// A live object with more objects than the 3D effect takes draws flat, so its Pathfinder effect has no
+    /// faces to join and the open path loses its fill. At the limit the effect still builds faces. Hidden
+    /// members and those without paint are not counted.
+    #[test]
+    fn more_objects_than_a_3d_effect_takes_leave_no_faces_to_join() {
+        use crate::{BlendSpacing, BlendSpec, MAX_THREE_D_MEMBERS, RepeatSpec};
+        let member = |count: usize, change: &dyn Fn(&mut Node)| {
+            let mut one = path(21, &[true], filled());
+            change(&mut one);
+            Arc::new(Node::group(NodeId(20), std::iter::repeat_n(Arc::new(one), count).collect()))
+        };
+        let with_member = |count: usize, change: &dyn Fn(&mut Node)| {
+            let mut children = closed_and_open();
+            children.push(member(count, change));
+            children
+        };
+        let keep = |_: &mut Node| {};
+        let intertwine = |children| NodeKind::Intertwine { children };
+        // `keys` paths and the two before them, with 1,000 steps between each two neighbors.
+        let blend = |keys: usize| {
+            let mut children = closed_and_open();
+            children.extend(std::iter::repeat_n(Arc::new(path(21, &[true], filled())), keys));
+            NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() }) }
+        };
+        // Eight copies of `count` paths and the two before them.
+        let repeat = |count| NodeKind::Repeat(RepeatSpec::radial(with_member(count, &keep), 8, None));
+        let most = MAX_THREE_D_MEMBERS;
+        let cases = [
+            ("an Intertwine at the limit", intertwine(with_member(most - 2, &keep)), true),
+            ("an Intertwine past the limit", intertwine(with_member(most - 1, &keep)), false),
+            ("hidden members", intertwine(with_member(most, &|n| n.visible = false)), true),
+            ("members without paint", intertwine(with_member(most, &|n| n.appearance = Appearance::default().into())), true),
+            ("a repeat at the limit", repeat(most / 8 - 2), true),
+            ("a repeat past the limit", repeat(most / 8 - 1), false),
+            ("a blend of 3,004 objects", blend(2), true),
+            ("a blend of 5,006 objects", blend(4), false),
+        ];
+        let d = doc(vec![]);
+        for (what, kind, joined) in cases {
+            let mut n = Node::new(NodeId(10), kind);
+            n.appearance.effects = vec![effect("threeD.extrude"), effect("pathfinder.add")];
+            assert_eq!(open_member_keeps(&d, &n), joined, "{what}");
+        }
+    }
+
     /// The art of a symbol instance counts as the instance shows it: an image in it leaves the 3D effect
     /// without faces, so the open path loses its fill.
     #[test]
@@ -2035,6 +2080,34 @@ mod tests {
             let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
             assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
             assert!(Arc::ptr_eq(&group, &d.layers[0].children().unwrap()[0]), "{what}: the object is unchanged");
+        }
+    }
+
+    /// The copies of a Repeat in the opacity mask of a repeated object count toward the limit on the copies of the
+    /// Repeat around it. An edit of a symbol in that mask can take the outer Repeat past the most objects that a 3D
+    /// effect takes or below it, so it changes what the unchanged Repeat draws.
+    #[test]
+    fn an_edited_symbol_in_an_opacity_mask_changes_the_fills_of_the_repeat_around_it() {
+        use crate::{OpacityMask, RepeatKind, RepeatSpec};
+        let plain = || path(30, &[true], filled());
+        let ring = || Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(plain())], 100, None)));
+        let mut open = path(12, &[false], filled());
+        open.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(20, "Art", Affine::IDENTITY), true)));
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(open)], 2.0, 2.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (100, 100);
+        let mut n = Node::new(NodeId(10), NodeKind::Repeat(repeat));
+        n.appearance.effects = vec![effect("threeD.extrude"), effect("pathfinder.add")];
+        let mut d = with_symbols(doc(vec![Node::group(NodeId(9), vec![Arc::new(n)])]), vec![("Art", plain())]);
+        for (what, art, copies, joined) in
+            [("a path", plain(), 10_000, false), ("a repeat of 100 copies", ring(), 2_500, true), ("a path again", plain(), 10_000, false)]
+        {
+            d.symbols[0].art = Arc::new(art);
+            let NodeKind::Repeat(repeat) = &d.layers[0].children().unwrap()[0].children().unwrap()[0].kind else { panic!("a repeat") };
+            assert_eq!(repeat.instances(Some(&d)), copies, "{what}");
+            let drawn = d.with_open_fills_hidden();
+            let repeat = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&repeat.children().unwrap()[0]), joined, "{what}");
         }
     }
 

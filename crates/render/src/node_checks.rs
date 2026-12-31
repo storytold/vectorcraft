@@ -274,16 +274,20 @@ pub(crate) fn holds_brush(n: &Node) -> bool {
 }
 
 /// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
-/// ([`holds_instance`]), or type with an inline graphic, whose art can hold type that paints past
-/// the graphic, or a Repeat whose number of copies depends on symbol art ([`counts_masked_instance`])?
+/// ([`holds_instance`]), type with an inline graphic, whose art can hold type that paints past
+/// the graphic, a 3D effect that maps symbols onto its faces ([`crate::live::mapped_symbols`]),
+/// whose art can be all that the effect draws, or a Repeat whose number of copies depends on symbol
+/// art ([`counts_masked_instance`])?
 pub(crate) fn measures_symbol_art(n: &Node) -> bool {
     let mut measures = false;
     n.walk(&mut |c| {
-        measures |= match &c.kind {
-            NodeKind::SymbolInstance { .. } => true,
-            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-            _ => false,
-        }
+        measures = measures
+            || match &c.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            }
+            || !crate::live::mapped_symbols(c).is_empty();
     });
     measures || counts_masked_instance(n, false, &mut HashSet::new())
 }
