@@ -1078,7 +1078,11 @@ fn evaluate_query_for(s: &Session, query: &SearchQuery, cmd: &str) -> Result<Vec
         for cond in &compiled {
             flags.push(cond.matches(node, mode, in_compound));
         }
-        if eval_precedence(&flags, &query.joiners) {
+        let mut slices = matching_slices(&flags, &query.joiners);
+        if let NodeKind::Text(t) = &node.kind {
+            slices = matching_text_slices(t, &compiled, slices, mode);
+        }
+        if !slices.is_empty() {
             matches.push(id);
         }
     }
@@ -1422,7 +1426,19 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
         }
     }
     if let Some(made) = node.trace_made() {
-        node.set_trace_made(&TraceMade::of(renamed.iter().filter_map(|(from, to)| made.contains(*from).then_some(*to))));
+        let mut ids = Vec::new();
+        for range in made.to_json().as_array().into_iter().flatten() {
+            if let Some(pair) = range.as_array()
+                && let [first, last] = pair.as_slice()
+                && let (Some(first), Some(last)) = (first.as_u64(), last.as_u64())
+            {
+                for raw in first..=last {
+                    let id = NodeId(raw);
+                    ids.push(renamed.get(&id).copied().unwrap_or(id));
+                }
+            }
+        }
+        node.set_trace_made(&TraceMade::of(ids));
     }
     if let NodeKind::Text(t) = &mut node.kind
         && let Some(fitted) = &mut t.fitted
@@ -1440,11 +1456,15 @@ fn remap_copied_refs(node: &mut Node, renamed: &HashMap<NodeId, NodeId>) {
     }
 }
 
-fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>) -> bool {
-    node.children()
-        .into_iter()
-        .flatten()
-        .any(|child| !child.visible || child.locked || child.is_template() || locks.holds_id(child.id) || has_protected_descendant(child, locks))
+fn has_protected_descendant(node: &Node, locks: &LockedArtboards<'_>, guides_locked: bool) -> bool {
+    node.children().into_iter().flatten().any(|child| {
+        !child.visible
+            || child.locked
+            || child.is_template()
+            || (guides_locked && matches!(child.kind, NodeKind::Path { guide: true, .. }))
+            || locks.holds_id(child.id)
+            || has_protected_descendant(child, locks, guides_locked)
+    })
 }
 
 fn is_clipping_target(doc: &Document, id: NodeId) -> bool {
@@ -1485,16 +1505,6 @@ fn restore_fitted_links(source: &Node, replacement: &mut Node, source_ids: &Hash
             }
             fitted
         });
-    }
-    if let (Some(source_children), Some(replacement_children)) = (source.children(), replacement.children_mut()) {
-        for (source, replacement) in source_children.iter().zip(replacement_children) {
-            restore_fitted_links(source, std::sync::Arc::make_mut(replacement), source_ids);
-        }
-    }
-    if let Some(mask) = replacement.extras_if_any().and_then(|e| e.mask.as_deref_mut())
-        && let Some(source_mask) = source.extras().mask.as_deref()
-    {
-        restore_fitted_links(&source_mask.art, std::sync::Arc::make_mut(&mut mask.art), source_ids);
     }
 }
 
@@ -1545,7 +1555,7 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             }
-            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards()));
+            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards(), true));
             if protected {
                 skipped += 1;
                 continue;
@@ -1583,13 +1593,15 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 replacement.locked = target.locked;
                 replacement.set_clipping_path(target.is_clipping_path());
                 remap_copied_refs(&mut replacement, &copied_ids);
-                restore_fitted_links(&template, &mut replacement, &source_ids);
+                if matches!(template.kind, NodeKind::Text(_)) {
+                    restore_fitted_links(&template, &mut replacement, &source_ids);
+                }
+                replaced_ancestors.insert(info.id);
                 // An identical replacement changes nothing: leave the object and the undo
                 // history alone instead of counting an update.
                 if *target != replacement {
                     *target = replacement;
                     updated += 1;
-                    replaced_ancestors.insert(info.id);
                 }
             }
         }
@@ -1640,6 +1652,15 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
                             }
                         }
                     }
+                    ranges.retain(|(start, end)| {
+                        let mut offset = 0usize;
+                        t.runs.iter().enumerate().any(|(index, run)| {
+                            let run_end = offset + run.text.len();
+                            let contained = *start >= offset && *end <= run_end && mask.get(index).copied().unwrap_or(false);
+                            offset = run_end;
+                            contained
+                        })
+                    });
                     (mask, saw_text_cond.then_some(ranges))
                 }
                 _ => (Vec::new(), None),
@@ -1710,7 +1731,7 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
         if index.is_none() {
             select_whole(s, [])?;
         }
-        return Ok(json!({ "matched": 0, "ids": [], "selectedId": Value::Null }));
+        return Ok(json!({ "matched": 0, "ids": [], "selectedIds": [], "selectedId": Value::Null }));
     }
     if let Some(i) = index {
         let target = ids[(i % matched as u64) as usize];
@@ -1728,14 +1749,17 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "selectedIds": selected.then_some(target.0).into_iter().collect::<Vec<_>>(),
             "selectedId": selected_id,
             "bounds": bounds,
         }))
     } else {
         select_whole(s, ids.iter().copied())?;
+        let selected_ids: Vec<u64> = s.doc()?.selection.objects.iter().copied().collect();
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "selectedIds": selected_ids,
         }))
     }
 }

@@ -385,7 +385,7 @@ fn default_number_for(field: ConditionField) -> f64 {
 }
 
 fn fmt_num(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-6 { format!("{}", v.round() as i64) } else { format!("{v:.1}") }
+    if (v - v.round()).abs() < 1e-6 { format!("{}", v.round() as i64) } else { v.to_string() }
 }
 
 fn format_color_hex(c: Color) -> String {
@@ -505,7 +505,7 @@ impl SearchReplaceUi {
         }
         self.conditions.remove(idx);
         if !self.joiners.is_empty() {
-            let joiner_idx = if idx == 0 { 0 } else { (idx - 1).min(self.joiners.len() - 1) };
+            let joiner_idx = if idx == 0 || idx < self.joiners.len() { idx } else { self.joiners.len() - 1 };
             self.joiners.remove(joiner_idx);
         }
         self.sync_replace_default();
@@ -1813,31 +1813,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adding_and_removing_conditions_caps_at_5_and_trims_joiners() {
+    fn adding_and_removing_conditions_caps_at_3_and_trims_joiners() {
         let mut ui = SearchReplaceUi::default();
         assert_eq!(ui.conditions.len(), 1);
         assert!(ui.joiners.is_empty());
         assert!(ui.can_add_condition());
 
-        for expected_len in 2..=5 {
+        for expected_len in 2..=3 {
             ui.add_condition();
             assert_eq!(ui.conditions.len(), expected_len);
             assert_eq!(ui.joiners.len(), expected_len - 1);
         }
         assert!(!ui.can_add_condition());
 
-        // Hard cap = 5.
+        // Hard cap = 3.
         ui.add_condition();
-        assert_eq!(ui.conditions.len(), 5);
-        assert_eq!(ui.joiners.len(), 4);
+        assert_eq!(ui.conditions.len(), 3);
+        assert_eq!(ui.joiners.len(), 2);
 
         // Removing Row 0 shifts Row 1 into Row 0 and trims joiner 0, keeping Replace as None by default.
-        ui.joiners = vec![LogicOp::Or, LogicOp::And, LogicOp::Or, LogicOp::And];
+        ui.joiners = vec![LogicOp::Or, LogicOp::And];
         let second_field = ui.conditions[1].field;
         ui.remove_condition(0);
-        assert_eq!(ui.conditions.len(), 4);
+        assert_eq!(ui.conditions.len(), 2);
         assert_eq!(ui.conditions[0].field, second_field);
-        assert_eq!(ui.joiners, vec![LogicOp::And, LogicOp::Or, LogicOp::And]);
+        assert_eq!(ui.joiners, vec![LogicOp::And]);
         assert_eq!(ui.replace_field, ReplaceField::None);
 
         // Removing down to 1 keeps the last row intact.
@@ -2067,17 +2067,13 @@ mod tests {
     }
 
     #[test]
-    fn panel_caps_conditions_at_three() {
-        let mut panel = SearchReplaceUi::default();
-        assert!(panel.can_add_condition());
-        panel.add_condition();
-        panel.add_condition();
-        assert_eq!(panel.conditions.len(), 3);
-        assert!(!panel.can_add_condition());
-        panel.add_condition();
-        assert_eq!(panel.conditions.len(), 3);
+    fn stroke_weight_summary_keeps_fractional_precision() {
+        let mut row = ConditionRow::new(1, ConditionField::StrokeWeight);
+        row.number = Some(0.25);
+        assert_eq!(row.summary(), "Stroke = 0.25 pt");
     }
 
+    #[test]
     #[test]
     fn captured_shape_is_cleared_after_document_switch() {
         use crate::tests::panel_harness::Panel;
