@@ -1,26 +1,23 @@
-use crate::{Depth, FormatError, Result, guard};
-use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format, Limits as CodecLimits, SampleType};
-use craft_texture::{Image, Kind, Limits, MAX_SIDE, linear_to_srgb, srgb_to_linear};
+use crate::{FormatError, Result, guard};
+use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, Format, Limits as CodecLimits, SampleType};
+use craft_texture::{Image, Kind, Limits, MAX_SIDE, srgb_to_linear};
 use materialcraft_nodes::BitmapColorSpace;
 
 const MAX_DECODE_BYTES: u64 = 1 << 30;
 
-/// Decode image file bytes into a linear float image (8-bit color is sRGB-decoded; grayscale files stay grayscale)
-pub fn decode(bytes: &[u8], linear: bool) -> Result<Image> {
-    decode_with_color_space(bytes, if linear { BitmapColorSpace::Linear } else { BitmapColorSpace::Srgb })
-}
-
-/// Decode a bitmap using its file transfer or an explicit interpretation of its stored channels.
-pub fn decode_with_color_space(bytes: &[u8], space: BitmapColorSpace) -> Result<Image> {
+/// Decode a bitmap using its file transfer or an explicit interpretation of its stored channels. A picture of more than
+/// `max_pixels` is refused before its pixels are read.
+pub(crate) fn decode(bytes: &[u8], space: BitmapColorSpace, max_pixels: u64) -> Result<Image> {
     if bytes.starts_with(b"DDS ") {
-        return guard(|| crate::dds_image::decode(bytes, space == BitmapColorSpace::Linear), || FormatError::Image("DDS decoder failed".into()));
+        let linear = space == BitmapColorSpace::Linear;
+        return guard(|| crate::dds_image::decode(bytes, linear, max_pixels), || FormatError::Image("DDS decoder failed".into()));
     }
 
     if is_svg(bytes) {
-        return guard(|| crate::svg::decode(bytes), || FormatError::Image("SVG decoder failed".into()));
+        return guard(|| crate::svg::decode(bytes, max_pixels), || FormatError::Image("SVG decoder failed".into()));
     }
 
-    let (format, decoded, limits) = read_pixels(bytes)?;
+    let (format, decoded, limits) = read_pixels(bytes, max_pixels)?;
     let (w, h) = decoded.dimensions();
     if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
         return Err(FormatError::Image(format!("{w}x{h} is outside 1..={MAX_SIDE} pixels")));
@@ -44,41 +41,63 @@ pub fn decode_with_color_space(bytes: &[u8], space: BitmapColorSpace) -> Result<
                 *value = mapped_channel(table, *value);
             }
         }
-        return Image::from_data(w, h, Kind::Gray, data, &Limits::default())
-            .map(|image| image.with_integer_sampling(!float))
-            .map_err(|error| FormatError::Image(error.to_string()));
+        return finish(w, h, Kind::Gray, data, !float);
     }
     let mut data = decoded.to_rgba_f32(&limits).map_err(codec_error)?;
     if let Some(table) = table {
-        for pixel in data.as_chunks_mut::<4>().0 {
-            for channel in &mut pixel[..3] {
-                *channel = mapped_channel(&table, *channel);
-            }
-        }
+        map_colors(&mut data, |channel| mapped_channel(&table, channel));
     } else if !(float || stored) {
-        for pixel in data.as_chunks_mut::<4>().0 {
-            for channel in &mut pixel[..3] {
-                *channel = srgb_to_linear(*channel);
-            }
-        }
+        map_colors(&mut data, srgb_to_linear);
     }
-    Image::from_data(w, h, Kind::Color, data, &Limits::default())
-        .map(|image| image.with_integer_sampling(stored && !float))
+    finish(w, h, Kind::Color, data, stored && !float)
+}
+
+fn finish(w: u32, h: u32, kind: Kind, data: Vec<f32>, integer_sampling: bool) -> Result<Image> {
+    Image::from_data(w, h, kind, data, &Limits::default())
+        .map(|image| image.with_integer_sampling(integer_sampling))
         .map_err(|error| FormatError::Image(error.to_string()))
 }
 
-pub(crate) fn is_svg(bytes: &[u8]) -> bool {
+/// Change the color channels of RGBA pixels and leave alpha.
+fn map_colors(data: &mut [f32], change: impl Fn(f32) -> f32) {
+    for pixel in data.as_chunks_mut::<4>().0 {
+        for channel in &mut pixel[..3] {
+            *channel = change(*channel);
+        }
+    }
+}
+
+fn is_svg(bytes: &[u8]) -> bool {
     const SVG_SNIFF_BYTES: usize = 4096;
     std::str::from_utf8(bytes.get(..bytes.len().min(SVG_SNIFF_BYTES)).unwrap_or_default()).is_ok_and(|text| text.contains("<svg"))
 }
 
-pub(crate) fn read_pixels(bytes: &[u8]) -> Result<(Format, craft_image_codecs::Image, CodecLimits)> {
-    let limits = CodecLimits::new(MAX_SIDE, MAX_SIDE, u64::from(MAX_SIDE) * u64::from(MAX_SIDE), MAX_DECODE_BYTES);
+fn read_pixels(bytes: &[u8], max_pixels: u64) -> Result<(Format, craft_image_codecs::Image, CodecLimits)> {
+    const LARGEST: u64 = MAX_SIDE as u64 * MAX_SIDE as u64;
+    let limits = CodecLimits::new(MAX_SIDE, MAX_SIDE, LARGEST.min(max_pixels), MAX_DECODE_BYTES);
     let opts = DecodeOptions { limits, keep_orientation: true };
     let format = craft_image_codecs::detect(bytes).unwrap_or(Format::Tga);
     let failed = || FormatError::Image("the decoder failed on this file".into());
-    let decoded = guard(|| craft_image_codecs::decode_as_with(format, bytes, &opts).map_err(codec_error), failed)?;
+    let over = |error| match error {
+        CodecError::LimitExceeded(ref message) if max_pixels < LARGEST && (pixel_limit(message, max_pixels) || over_pixels(bytes, max_pixels)) => {
+            FormatError::TooManyPixels
+        }
+        error => codec_error(error),
+    };
+    let decoded = guard(|| craft_image_codecs::decode_as_with(format, bytes, &opts).map_err(over), failed)?;
     Ok((format, decoded, limits))
+}
+
+/// Whether the codec's size check refused the pixel count.
+fn pixel_limit(message: &str, max_pixels: u64) -> bool {
+    message
+        .split_once(" pixels exceed max ")
+        .is_some_and(|(pixels, limit)| limit.parse::<u64>() == Ok(max_pixels) && pixels.parse::<u64>().is_ok_and(|pixels| pixels > max_pixels))
+}
+
+/// Whether the file states an allowed size that has more pixels than are left.
+fn over_pixels(bytes: &[u8], max_pixels: u64) -> bool {
+    craft_image_codecs::probe_size(bytes).is_ok_and(|(w, h)| w <= MAX_SIDE && h <= MAX_SIDE && u64::from(w) * u64::from(h) > max_pixels)
 }
 
 fn codec_error(error: CodecError) -> FormatError {
@@ -109,136 +128,6 @@ fn mapped_channel(table: &[f32], value: f32) -> f32 {
     table.get((value * last).round() as usize).copied().unwrap_or(value)
 }
 
-/// Encode `image` as `ext` (see [`EXPORT_FORMATS`]). `srgb`: color values are written through the sRGB curve (base color); data maps (normal, roughness…) are written linear
-pub fn encode(image: &Image, ext: &str, depth: Depth, srgb: bool) -> Result<Vec<u8>> {
-    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let format = match ext.as_str() {
-        "png" => Format::Png,
-        "jpg" | "jpeg" => Format::Jpeg,
-        "tga" => Format::Tga,
-        "bmp" => Format::Bmp,
-        "webp" => Format::WebP,
-        "exr" => Format::OpenExr,
-        "hdr" => Format::Hdr,
-        "dds" => return crate::DdsExport::new(image, depth.output_format()).encode(srgb),
-        other => return Err(FormatError::Image(format!("unsupported export format `{other}`"))),
-    };
-
-    let encode_channel = |v: f32| if srgb { linear_to_srgb(v) } else { v };
-    let (w, h) = (image.width(), image.height());
-
-    // Store sRGB grayscale colors as RGB so readers apply the transfer
-    // Preserve single-channel storage for raw grayscale data
-    let source_color = image.kind() == Kind::Color;
-    let color = source_color || srgb;
-    let samples = image.data();
-    let pixel = |i: usize| -> [f32; 4] {
-        if source_color {
-            let s = samples.get(i * 4..i * 4 + 4).unwrap_or(&[0.0, 0.0, 0.0, 1.0]);
-            [encode_channel(s[0]), encode_channel(s[1]), encode_channel(s[2]), s[3]]
-        } else {
-            let v = encode_channel(samples.get(i).copied().unwrap_or(0.0));
-            [v, v, v, 1.0]
-        }
-    };
-
-    let pixel_count = (w * h) as usize;
-    let float_only = matches!(format, Format::OpenExr | Format::Hdr);
-    let sixteen_ok = format == Format::Png;
-    let quantize_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-    let quantize_u16 = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-    let codec_image = if float_only {
-        let mut bytes = Vec::with_capacity(pixel_count * 12);
-        for i in 0..pixel_count {
-            let [r, g, b, _] = pixel(i);
-            for value in [r, g, b] {
-                bytes.extend_from_slice(&value.to_ne_bytes());
-            }
-        }
-        craft_image_codecs::Image::from_raw(w, h, ChannelLayout::Rgb, SampleType::F32, bytes)
-    } else if depth != Depth::U8 && sixteen_ok {
-        let (layout, channels) = if color { (ChannelLayout::Rgba, 4) } else { (ChannelLayout::Gray, 1) };
-        let mut bytes = Vec::with_capacity(pixel_count * channels * 2);
-        for i in 0..pixel_count {
-            for &value in &pixel(i)[..channels] {
-                bytes.extend_from_slice(&quantize_u16(value).to_ne_bytes());
-            }
-        }
-        craft_image_codecs::Image::from_raw(w, h, layout, SampleType::U16, bytes)
-    } else if color && format != Format::Jpeg {
-        let data: Vec<u8> = (0..pixel_count).flat_map(|i| pixel(i).map(quantize_u8)).collect();
-        craft_image_codecs::Image::from_u8(w, h, ChannelLayout::Rgba, data)
-    } else if color {
-        let data: Vec<u8> = (0..pixel_count)
-            .flat_map(|i| {
-                let p = pixel(i);
-                [quantize_u8(p[0]), quantize_u8(p[1]), quantize_u8(p[2])]
-            })
-            .collect();
-        craft_image_codecs::Image::from_u8(w, h, ChannelLayout::Rgb, data)
-    } else {
-        let data: Vec<u8> = (0..pixel_count).map(|i| quantize_u8(pixel(i)[0])).collect();
-        craft_image_codecs::Image::from_u8(w, h, ChannelLayout::Gray, data)
-    }
-    .map_err(|e| FormatError::Image(e.to_string()))?;
-
-    // Match the JPEG quality and RGB sampling used before the shared encoder cutover.
-    let opts = EncodeOptions { jpeg_quality: 75, jpeg_chroma_subsampling: false, embed_icc: false, embed_metadata: false, ..EncodeOptions::default() };
-    craft_image_codecs::encode(&codec_image, format, &opts).map_err(|e| FormatError::Image(e.to_string()))
-}
-
 #[cfg(test)]
-mod transfer_tests {
-    use super::*;
-
-    #[test]
-    fn jpeg_export_keeps_quality_and_full_chroma_defaults() {
-        let texture = Image::filled(16, 16, Kind::Color, [0.5, 0.25, 0.75, 1.0]);
-        for extension in ["jpg", "jpeg"] {
-            let jpeg = encode(&texture, extension, Depth::U8, true).unwrap();
-
-            // SOF0 for a 16 × 16, 8-bit, three-component baseline JPEG.
-            let prefix = [0xff, 0xc0, 0, 17, 8, 0, 16, 0, 16, 3];
-            let frame = jpeg.windows(19).find(|segment| segment.starts_with(&prefix)).unwrap();
-            let sampling = [frame[11], frame[14], frame[17]];
-            assert_eq!((craft_image_codecs::jpeg_quality(&jpeg), sampling), (Some(75), [0x11; 3]), "{extension}");
-        }
-    }
-
-    #[test]
-    fn grayscale_png_round_trips_selected_transfer() {
-        let image = Image::filled(2, 2, Kind::Gray, [0.25; 4]);
-        for depth in [Depth::U8, Depth::U16] {
-            for srgb in [false, true] {
-                let bytes = encode(&image, "png", depth, srgb).unwrap();
-                let decoded = decode(&bytes, !srgb).unwrap();
-                assert_eq!(decoded.kind(), if srgb { Kind::Color } else { Kind::Gray });
-                assert!((decoded.data()[0] - 0.25).abs() < 0.003);
-                if !srgb {
-                    // Existing grayscale data imports stay linear even at the default setting
-                    assert!((decode(&bytes, false).unwrap().data()[0] - 0.25).abs() < 0.003);
-                }
-                let stored = decode(&bytes, true).unwrap();
-                let expected = if srgb { linear_to_srgb(0.25) } else { 0.25 };
-                assert!((stored.data()[0] - expected).abs() < 0.003);
-            }
-        }
-    }
-
-    #[test]
-    fn raster_encode_preserves_defaults_and_rejects_invalid_inputs() {
-        let color = Image::filled(2, 2, Kind::Color, [0.5, 0.25, 0.75, 1.0]);
-        let png = encode(&color, "png", Depth::U8, true).unwrap();
-        for chunk in [b"iCCP", b"eXIf", b"tEXt", b"iTXt", b"zTXt"] {
-            assert!(!png.windows(4).any(|w| w == chunk), "unexpected PNG metadata chunk {chunk:?}");
-        }
-
-        let jpeg = encode(&color, "jpg", Depth::U8, true).unwrap();
-        assert!(!jpeg.windows(4).any(|w| w == b"Exif" || w == b"ICC_"));
-        let decoded = decode(&jpeg, false).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (2, 2));
-
-        assert!(encode(&color, "psd", Depth::U8, true).is_err());
-        assert!(decode(b"not an image", false).is_err());
-    }
-}
+#[path = "image.test.rs"]
+mod tests;

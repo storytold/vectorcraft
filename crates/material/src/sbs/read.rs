@@ -1,28 +1,38 @@
 use super::{placeholder::report_placeholders, sbs_read::SbsRead, sbs_reader::SbsReader, warnings::Warnings, xml::child_value};
-use crate::Result;
+use crate::{FormatError, Result};
 use materialcraft_core::Package;
 use roxmltree::Node as XmlNode;
 use std::collections::{HashMap, HashSet};
 
-pub fn read_sbs(bytes: &[u8], name: &str, linked: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<SbsRead> {
-    super::SbsDocument::parse(bytes)?.read(name, linked)
-}
-
-pub(super) fn read_document(
-    doc: &craft_sbs::PackageDocument<'_>,
+/// Read an SBS document. `linked` returns the bytes of a file that the document names, and `resource_budget` holds the
+/// bytes of pictures inside the document that can still be unpacked.
+pub(crate) fn read_sbs(
+    bytes: &[u8],
     name: &str,
     linked: &dyn Fn(&str) -> Option<Vec<u8>>,
-    resource_budget: Option<&std::cell::Cell<u64>>,
+    resource_budget: &std::cell::Cell<u64>,
 ) -> Result<SbsRead> {
+    read_with_pattern_limit(bytes, name, linked, resource_budget, super::constant::MAX_CLONED_PATTERN_FUNCTION_NODES)
+}
+
+pub(super) fn read_with_pattern_limit(
+    bytes: &[u8],
+    name: &str,
+    linked: &dyn Fn(&str) -> Option<Vec<u8>>,
+    resource_budget: &std::cell::Cell<u64>,
+    pattern_function_nodes_left: usize,
+) -> Result<SbsRead> {
+    let doc = craft_sbs::PackageDocument::parse(bytes).map_err(|error| FormatError::BadPackage(error.to_string()))?;
     let text = doc.text();
     let mut warnings = Warnings::default();
     let package_name = doc.package_name(name);
 
     // Include one probe byte so a valid inline asset can use the exact retained limit
-    let inflation_work = std::cell::Cell::new(resource_budget.map_or(0, |budget| budget.get().saturating_add(1)));
+    let inflation_work = std::cell::Cell::new(resource_budget.get().saturating_add(1));
     let mut reader = SbsReader {
         inflation_work,
         resource_budget,
+        pattern_function_nodes_left,
         text,
         warnings: &mut warnings,
         dependencies: HashMap::new(),
@@ -70,9 +80,6 @@ pub(super) fn read_document(
     }
 
     report_placeholders(&pkg, reader.warnings);
+    super::sbs_value::warn_invalid_values(doc.root(), &mut warnings);
     Ok(SbsRead { pkg, warnings: warnings.finish() })
-}
-
-pub fn is_sbs(bytes: &[u8]) -> bool {
-    craft_sbs::is_sbs(bytes)
 }

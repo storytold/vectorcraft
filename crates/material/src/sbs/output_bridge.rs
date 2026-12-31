@@ -2,12 +2,12 @@ use materialcraft_core::GraphPortMetadata;
 
 #[derive(Clone)]
 pub(super) struct OutputBridge {
-    pub identifier: String,
-    pub metadata: std::sync::Arc<GraphPortMetadata>,
-    pub channels: u32,
-    pub texts: [String; 4],
-    pub format: u32,
-    pub mipmaps: u32,
+    pub(super) identifier: String,
+    pub(super) metadata: std::sync::Arc<GraphPortMetadata>,
+    pub(super) channels: u32,
+    pub(super) texts: [String; 4],
+    pub(super) format: u32,
+    pub(super) mipmaps: u32,
 }
 
 impl Default for OutputBridge {

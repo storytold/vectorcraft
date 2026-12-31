@@ -1,6 +1,5 @@
-//! Map unsupported resource containers and missing fonts to shared library assets.
+//! Read the pictures and fonts that a node names directly, and map unsupported resource containers to library assets.
 use super::{
-    library,
     sbs_reader::{SbsReader, unique_name},
     xml::{child_element, child_value},
 };
@@ -13,13 +12,16 @@ pub(super) fn target(reference: &str) -> Option<String> {
     extension.eq_ignore_ascii_case("surface").then(|| format!("sbs://resources/{stem}.exr"))
 }
 
-pub(crate) fn is_font(reference: &str) -> bool {
-    reference.rsplit_once('.').is_some_and(|(_, extension)| matches!(extension.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2"))
+pub(super) fn is_font(reference: &str) -> bool {
+    reference
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| matches!(extension.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2"))
 }
 
 fn store(reader: &mut SbsReader<'_, '_>, pkg: &mut Package, identifier: &str, path: &str, source: &str, bytes: Vec<u8>) -> String {
     let name = unique_name(&mut reader.used_resource_names, if identifier.is_empty() { "resource" } else { identifier });
-    let mut resource = Resource::new(name.clone(), crate::safe_file_name(source.rsplit(['/', '\\']).next().unwrap_or("resource")), ResourceBytes::new(bytes));
+    let mut resource =
+        Resource::new(name.clone(), crate::safe_file_name(source.rsplit(['/', '\\']).next().unwrap_or("resource")), ResourceBytes::new(bytes));
     resource.source = source.into();
     resource.folder = path.rsplit_once('/').map_or("", |(folder, _)| folder).into();
     pkg.resources.push(resource);
@@ -35,32 +37,23 @@ pub(super) fn load(
     linked: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> String {
     // A missing replacement must never fall back to the old container or embedded payload
-    let bytes =
-        library::relative_path(target).ok().and_then(|_| linked(target)).filter(|bytes| bytes.len() as u64 <= crate::MAX_RESOURCE).unwrap_or_else(|| {
+    let bytes = craft_sbs::uri::relative_path(target)
+        .ok()
+        .and_then(|_| linked(target))
+        .filter(|bytes| bytes.len() as u64 <= crate::MAX_RESOURCE)
+        .unwrap_or_else(|| {
             reader.warnings.add(format!("resource `{path}` could not be loaded: replacement `{target}` is invalid, missing or exceeds 256 MiB"));
             Vec::new()
         });
     store(reader, pkg, identifier, path, target, bytes)
 }
 
-pub(super) fn load_font(
-    reader: &mut SbsReader<'_, '_>,
-    pkg: &mut Package,
-    identifier: &str,
-    path: &str,
-    linked: &dyn Fn(&str) -> Option<Vec<u8>>,
-) -> Option<String> {
-    let bytes = linked(library::FALLBACK_FONT).filter(|bytes| !bytes.is_empty() && bytes.len() as u64 <= crate::MAX_RESOURCE)?;
-    Some(store(reader, pkg, identifier, path, library::FALLBACK_FONT, bytes))
-}
-
 pub(super) fn read_direct(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>, pkg: &mut Package, linked: &dyn Fn(&str) -> Option<Vec<u8>>) {
     let mut remaining = crate::MAX_RESOURCE as usize;
     let mut targets = std::collections::HashMap::<String, String>::new();
-    for parameter in content
-        .descendants()
-        .filter(|node| node.has_tag_name("parameter") && matches!(child_value(*node, "name"), Some("fontdata" | "bitmapresourcepath" | "vectorresourcepath")))
-    {
+    for parameter in content.descendants().filter(|node| {
+        node.has_tag_name("parameter") && matches!(child_value(*node, "name"), Some("fontdata" | "bitmapresourcepath" | "vectorresourcepath"))
+    }) {
         let Some(reference) = child_element(parameter, "paramValue").and_then(|value| child_value(value, "constantValueString")) else { continue };
         if reference.trim().is_empty() || reader.direct_resource_names.contains_key(reference) {
             continue;
@@ -85,10 +78,8 @@ pub(super) fn read_direct(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>,
             let supplied = if package_reference { None } else { linked(reference).filter(|bytes| !bytes.is_empty() && bytes.len() <= remaining) };
             let name = if let Some(bytes) = supplied {
                 store(reader, pkg, identifier, &path, reference, bytes)
-            } else if let Some(name) = load_font(reader, pkg, identifier, &path, &|path| linked(path).filter(|bytes| bytes.len() <= remaining)) {
-                name
             } else {
-                reader.warnings.add(format!("font `{reference}` and fallback `{}` are unavailable", library::FALLBACK_FONT));
+                reader.warnings.add(format!("font `{reference}` is unavailable"));
 
                 // Without a declaration there is no filename to invent: keep the unresolved SBS reference
                 if package_reference {

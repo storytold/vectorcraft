@@ -1,5 +1,4 @@
 use super::type_code;
-use super::xml::{format_float, xml_escape};
 pub(super) use craft_sbs::value::{SbsValue, sbs_constant, sbs_constant_element};
 use materialcraft_core::Value;
 
@@ -59,7 +58,7 @@ pub(super) fn to_natural_value(value: &SbsValue) -> Value {
 }
 
 pub(super) fn exposed_default(code: i64, value: Option<&SbsValue>) -> Value {
-    use type_code::*;
+    use type_code::{BOOL, FLOAT1, FLOAT2, FLOAT3, FLOAT4, INT1, INT2, INT3, INT4, STRING};
 
     let value = value.cloned().unwrap_or(SbsValue::Floats(vec![0.0]));
     let f = |i| value.float(i);
@@ -81,36 +80,29 @@ pub(super) fn exposed_default(code: i64, value: Option<&SbsValue>) -> Value {
     }
 }
 
-pub(super) fn exposed_type_code(value: &Value) -> i64 {
-    materialcraft_core::ValueType::of(value).map_or(type_code::FLOAT1, |kind| i64::from(kind as u32))
+/// Report fallbacks once per XML element, including constants inside functions and arrays.
+pub(super) fn warn_invalid_values(root: roxmltree::Node, warnings: &mut super::warnings::Warnings) {
+    for element in root.descendants().filter(roxmltree::Node::is_element) {
+        let tag = element.tag_name().name();
+        let raw = element.attribute("v").unwrap_or_default();
+        if tag == "relativeTo" && element.parent_element().is_some_and(|parent| parent.has_tag_name("parameter")) && !matches!(raw, "0" | "1" | "2") {
+            warnings.add(format!("Unknown relativeTo value `{raw}`."));
+        } else if invalid_number(tag, raw) {
+            warnings.add(format!("Invalid numeric constant `{tag}`. The fallback value is used."));
+        }
+    }
 }
 
-pub(super) fn input_default_xml(value: &Value) -> Option<String> {
-    // Graph input declarations use the one-lane tag to expose a scalar integer default.
-    constant_with_integer_tag(value, "constantValueInt1")
-}
-
-pub(super) fn constant_xml(value: &Value) -> Option<String> {
-    constant_with_integer_tag(value, "constantValueInt32")
-}
-
-fn constant_with_integer_tag(value: &Value, integer_tag: &str) -> Option<String> {
-    let join = |xs: &[f32]| xs.iter().map(|x| format_float(*x)).collect::<Vec<_>>().join(" ");
-    let (tag, text) = match value {
-        Value::Float(x) => ("constantValueFloat1", format_float(*x)),
-        Value::Float2(x) => ("constantValueFloat2", join(x)),
-        Value::Float3(x) => ("constantValueFloat3", join(x)),
-        Value::Float4(x) => ("constantValueFloat4", join(x)),
-        Value::Color(c) => ("constantValueFloat4", join(c)),
-        Value::Int(i) => (integer_tag, i.to_string()),
-        Value::Int2(i) => ("constantValueInt2", format!("{} {}", i[0], i[1])),
-        Value::Int3(i) => ("constantValueInt3", format!("{} {} {}", i[0], i[1], i[2])),
-        Value::Int4(i) => ("constantValueInt4", format!("{} {} {} {}", i[0], i[1], i[2], i[3])),
-        Value::Enum(e) => (integer_tag, e.to_string()),
-        Value::Bool(b) => ("constantValueBool", u8::from(*b).to_string()),
-        Value::Text(s) => ("constantValueString", s.clone()),
-        Value::Curve(_) | Value::Gradient(_) | Value::Function(_) | Value::PatternGraph(_) => return None,
-    };
-
-    Some(format!("<{tag} v=\"{}\"/>", xml_escape(&text)))
+fn invalid_number(tag: &str, raw: &str) -> bool {
+    let mut parts = raw.split_whitespace().take(16).peekable();
+    if tag.starts_with("constantValueFloat") {
+        parts.peek().is_none() || parts.any(|part| !part.parse::<f32>().is_ok_and(f32::is_finite))
+    } else if tag.starts_with("constantValueInt") || tag == "constantValueBool" {
+        if tag == "constantValueBool" && ["true", "false"].iter().any(|value| raw.trim().eq_ignore_ascii_case(value)) {
+            return false;
+        }
+        parts.peek().is_none() || parts.any(|part| !part.parse::<f64>().is_ok_and(f64::is_finite))
+    } else {
+        false
+    }
 }

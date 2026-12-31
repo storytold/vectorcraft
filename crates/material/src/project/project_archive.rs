@@ -4,7 +4,6 @@ use materialcraft_core::ResourceBytes;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_ENTRIES: u64 = 100_000;
-const MAX_ENTRY_BYTES: u64 = 256 << 20;
 
 /// Validated member names with bounded, on-demand reads from the package ZIP.
 pub(crate) struct ProjectArchive<'a> {
@@ -15,8 +14,8 @@ pub(crate) struct ProjectArchive<'a> {
 
 impl<'a> ProjectArchive<'a> {
     pub(crate) fn open(bytes: &'a [u8], max_total_bytes: u64) -> Result<Self> {
-        let mut archive =
-            craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: MAX_ENTRIES, max_total_bytes }).map_err(|error| bad(error.to_string()))?;
+        let mut archive = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: MAX_ENTRIES, max_total_bytes })
+            .map_err(|error| bad(error.to_string()))?;
         if archive.has_duplicate_names() {
             return Err(bad("Invalid or duplicate archive entry"));
         }
@@ -43,13 +42,13 @@ impl<'a> ProjectArchive<'a> {
             }
 
             if root_sbs && entry.replace(name.clone()).is_some() {
-                return Err(bad("A MaterialCraft archive must contain exactly one SBS file at its root"));
+                return Err(bad("The archive must contain exactly one SBS file at its root"));
             }
 
             members.insert(name, index);
         }
 
-        let entry = entry.ok_or_else(|| bad("A MaterialCraft archive must contain exactly one SBS file at its root"))?;
+        let entry = entry.ok_or_else(|| bad("The archive must contain exactly one SBS file at its root"))?;
         Ok(Self { archive, entry, members })
     }
 
@@ -66,14 +65,14 @@ impl<'a> ProjectArchive<'a> {
     pub(super) fn unpack(mut self) -> Result<ProjectFiles> {
         let mut files = BTreeMap::new();
         for (name, index) in self.members {
-            let bytes = read_member(&mut self.archive, index, MAX_ENTRY_BYTES)?;
+            let bytes = read_member(&mut self.archive, index, crate::MAX_RESOURCE)?;
             files.insert(name, ResourceBytes::new(bytes));
         }
 
-        Ok(ProjectFiles { entry: self.entry, files, sidecars: BTreeMap::new() })
+        Ok(ProjectFiles { entry: self.entry, files })
     }
 }
 
 fn read_member(archive: &mut craft_zip::Archive<'_>, index: usize, max_bytes: u64) -> Result<Vec<u8>> {
-    archive.read_index(index, max_bytes.min(MAX_ENTRY_BYTES)).map_err(|error| bad(error.to_string()))?.ok_or_else(|| bad("Missing archive entry"))
+    archive.read_index(index, max_bytes.min(crate::MAX_RESOURCE)).map_err(|error| bad(error.to_string()))?.ok_or_else(|| bad("Missing archive entry"))
 }

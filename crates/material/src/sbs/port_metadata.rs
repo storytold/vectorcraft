@@ -1,8 +1,7 @@
 use materialcraft_core::{ComponentUsage, GraphPortMetadata, Node, UsageBinding, Value};
 use roxmltree::Node as XmlNode;
-use std::fmt::Write as _;
 
-use super::xml::{child_element, child_value, children_named, xml_escape};
+use super::xml::{child_element, child_value, children_named};
 
 pub(super) fn read(element: XmlNode, dependencies: &std::collections::HashMap<String, String>) -> GraphPortMetadata {
     let usages = child_element(element, "usages")
@@ -53,53 +52,4 @@ pub(super) fn apply(node: &mut Node, metadata: std::sync::Arc<GraphPortMetadata>
         node.params.insert("usage_color_space".into(), Value::Text(space.clone()));
     }
     node.port_metadata = Some(metadata);
-}
-
-pub(super) fn write(out: &mut String, node: &Node, writer: &mut super::sbs_writer::SbsWriter) {
-    if let Some(metadata) = &node.port_metadata {
-        write_entries(out, &metadata.entries, writer);
-    }
-    let rows = node.usage_bindings();
-    if !rows.is_empty() {
-        out.push_str("<usages>");
-        for row in &rows {
-            write_row(out, &row.name, row.components.as_deref(), row.color_space.as_deref());
-        }
-        out.push_str("</usages>");
-    }
-    if let Some(condition) = node.port_metadata.as_ref().map(|data| &data.visible_if).filter(|value| !value.is_empty()) {
-        let _ = write!(out, "<visibleIf v=\"{}\"/>", xml_escape(condition));
-    }
-}
-
-pub(super) fn write_entries(out: &mut String, entries: &[materialcraft_core::MetadataEntry], writer: &mut super::sbs_writer::SbsWriter) {
-    if !entries.is_empty() {
-        out.push_str("<metadata>");
-        for entry in entries {
-            let tag = match entry.kind {
-                materialcraft_core::MetadataKind::String => "treestr",
-                materialcraft_core::MetadataKind::Url => "treeurl",
-            };
-            let value = if let Some(path) = materialcraft_core::metadata_resource_path(entry) {
-                let uid = entry.dependency().map_or(super::constant::SELF_DEPENDENCY_UID, |path| writer.external_package_uid(path));
-                format!("pkg:///{path}?dependency={uid}")
-            } else {
-                entry.value.clone()
-            };
-            let _ = write!(out, "<{tag}><name v=\"{}\"/><value v=\"{}\"/></{tag}>", xml_escape(&entry.key), xml_escape(&value));
-        }
-        out.push_str("</metadata>");
-    }
-}
-
-fn write_row(out: &mut String, name: &str, components: Option<&str>, space: Option<&str>) {
-    out.push_str("<usage>");
-    if let Some(components) = components {
-        let _ = write!(out, "<components v=\"{}\"/>", xml_escape(components));
-    }
-    let _ = write!(out, "<name v=\"{}\"/>", xml_escape(name));
-    if let Some(space) = space {
-        let _ = write!(out, "<colorspace v=\"{}\"/>", xml_escape(space));
-    }
-    out.push_str("</usage>");
 }

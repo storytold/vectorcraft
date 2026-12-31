@@ -23,7 +23,8 @@ fn relative_to(owner: &str, file: &str) -> String {
 }
 
 fn resource_path(resource: Node<'_, '_>) -> String {
-    let mut parts: Vec<_> = resource.ancestors().skip(1).filter(|node| node.has_tag_name("group")).filter_map(|node| child_value(node, "identifier")).collect();
+    let mut parts: Vec<_> =
+        resource.ancestors().skip(1).filter(|node| node.has_tag_name("group")).filter_map(|node| child_value(node, "identifier")).collect();
     parts.reverse();
     parts.push(child_value(resource, "identifier").unwrap_or(""));
     parts.join("/")
@@ -35,10 +36,9 @@ pub(super) fn read(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>, pkg: &
     const MAX_IMPORTED_RESOURCES: usize = 1024;
 
     let mut needed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for parameter in content
-        .descendants()
-        .filter(|node| node.has_tag_name("parameter") && matches!(child_value(*node, "name"), Some("bitmapresourcepath" | "vectorresourcepath" | "fontdata")))
-    {
+    for parameter in content.descendants().filter(|node| {
+        node.has_tag_name("parameter") && matches!(child_value(*node, "name"), Some("bitmapresourcepath" | "vectorresourcepath" | "fontdata"))
+    }) {
         let Some(url) = child_element(parameter, "paramValue").and_then(|value| child_value(value, "constantValueString")) else { continue };
         let (path, dependency) = reader.resolve_reference(url);
         if let Some(file) = dependency.filter(|file| file != SELF_DEPENDENCY) {
@@ -47,6 +47,8 @@ pub(super) fn read(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>, pkg: &
     }
 
     // Dependency resources cannot trigger recursive graph loads or unbounded XML work
+    // What an archive unpacks also counts against the budget of the whole file
+    let budget = reader.resource_budget;
     let mut remaining = MAX_SOURCE_BYTES;
     let mut remaining_data = crate::MAX_RESOURCE as usize;
     if needed.len() > MAX_SOURCE_PACKAGES {
@@ -59,19 +61,22 @@ pub(super) fn read(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>, pkg: &
 
             // Apply separate XML and resource budgets without inflating unrelated members
             let (xml, archive) = if crate::project::is_archive(&bytes) {
-                let mut archive = crate::project::ProjectArchive::open(&bytes, (remaining + remaining_data) as u64).map_err(|error| error.to_string())?;
-                let xml = archive.root_xml(remaining as u64).map_err(|error| error.to_string())?;
+                let mut archive =
+                    crate::project::ProjectArchive::open(&bytes, (remaining + remaining_data) as u64).map_err(|error| error.to_string())?;
+                let xml = archive.root_xml(budget.get().min(remaining as u64)).map_err(|error| error.to_string())?;
+                budget.set(budget.get().saturating_sub(xml.len() as u64));
                 (Cow::Owned(xml), Some(RefCell::new(archive)))
             } else {
                 (Cow::Borrowed(bytes.as_slice()), None)
             };
             remaining = remaining.checked_sub(xml.len()).ok_or("linked resource XML exceeds 64 MiB")?;
 
-            let package_doc = craft_sbs::PackageDocument::parse_with_limits(&xml, MAX_SOURCE_BYTES as u64, MAX_XML_NODES).map_err(|err| match err {
-                craft_sbs::Error::InvalidUtf8(_) => "source package is not UTF-8",
-                craft_sbs::Error::NotPackage => "source is not an SBS package",
-                _ => "source package is not valid XML",
-            })?;
+            let package_doc =
+                craft_sbs::PackageDocument::parse_with_limits(&xml, MAX_SOURCE_BYTES as u64, MAX_XML_NODES).map_err(|err| match err {
+                    craft_sbs::Error::InvalidUtf8(_) => "source package is not UTF-8",
+                    craft_sbs::Error::NotPackage => "source is not an SBS package",
+                    _ => "source package is not valid XML",
+                })?;
             let document = package_doc.document();
 
             for resource in document.descendants().filter(|node| node.has_tag_name("resource")) {
@@ -90,7 +95,9 @@ pub(super) fn read(reader: &mut SbsReader<'_, '_>, content: Node<'_, '_>, pkg: &
                     if let Some(archive) = &archive
                         && !reference.starts_with("sbs://")
                     {
-                        return archive.borrow_mut().read_root_resource(reference, remaining_data as u64).ok().flatten();
+                        let bytes = archive.borrow_mut().read_root_resource(reference, budget.get().min(remaining_data as u64)).ok().flatten()?;
+                        budget.set(budget.get().saturating_sub(bytes.len() as u64));
+                        return Some(bytes);
                     }
 
                     linked(&relative_to(&file, reference)).filter(|bytes| bytes.len() <= remaining_data)

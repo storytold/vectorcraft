@@ -7,6 +7,10 @@
 use crate::{FormatError, Result};
 use craft_svg::tree::{self, ImageResolver, Limits, draw, usvg};
 use craft_texture::{Image, Kind, MAX_SIDE, srgb_to_linear};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+};
 
 /// Largest SVG file (unpacked when SVGZ).
 const MAX_BYTES: usize = 16 << 20;
@@ -27,30 +31,86 @@ fn limits() -> Limits {
 /// The embedded-image resolver. It counts the levels of every embedded SVG on top of the
 /// document's, seeded with the most the document may use, so the total stays within
 /// [`MAX_TOTAL_DEPTH`] however deep the document or the embedding chain is.
-fn image_resolver() -> ImageResolver {
-    let resolver = ImageResolver::new(Limits { tree_depth: MAX_TOTAL_DEPTH, depth: MAX_TOTAL_DEPTH, ..limits() });
+fn image_resolver(limits: Limits) -> ImageResolver {
+    let resolver = ImageResolver::new(Limits { tree_depth: MAX_TOTAL_DEPTH, depth: MAX_TOTAL_DEPTH, ..limits });
     resolver.set_document_depth(MAX_TREE_DEPTH);
 
     resolver
 }
 
-pub(crate) fn parse(bytes: &[u8]) -> Result<usvg::Tree> {
-    let limits = limits();
-    let resolver = image_resolver();
-    let options = usvg::Options { image_href_resolver: resolver.resolver(), ..usvg::Options::default() };
+type RasterKind = fn(Arc<Vec<u8>>) -> usvg::ImageKind;
 
-    // Bitmap imports do not use the resolver's optional omission counts
-    tree::parse(bytes, &limits, &options).map_err(svg_error)
+/// Match the raster data accepted by the shared resolver.
+fn raster_kind(mime: &str, data: &[u8]) -> Option<RasterKind> {
+    use craft_image_codecs::Format;
+    match (mime, craft_image_codecs::detect(data)?) {
+        ("image/png" | "text/plain", Format::Png) => Some(usvg::ImageKind::PNG),
+        ("image/jpg" | "image/jpeg" | "text/plain", Format::Jpeg) => Some(usvg::ImageKind::JPEG),
+        ("image/gif" | "text/plain", Format::Gif) => Some(usvg::ImageKind::GIF),
+        ("image/webp" | "text/plain", Format::WebP) => Some(usvg::ImageKind::WEBP),
+        _ => None,
+    }
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<Image> {
-    let tree = parse(bytes)?;
+/// Read raster headers for sizing. An image can determine the canvas when it has no fixed viewport.
+fn measure(bytes: &[u8], limits: Limits) -> Result<(usvg::Tree, bool)> {
+    let found_raster = AtomicBool::new(false);
+    let pixels_left = AtomicU64::new(limits.embedded_raster_pixels);
+    let resolver = image_resolver(limits).resolver();
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|mime, data, options| {
+                let Some(kind) = raster_kind(mime, &data) else {
+                    return (resolver.resolve_data)(mime, data, options);
+                };
+                found_raster.store(true, Relaxed);
+                let (width, height) = craft_image_codecs::probe_allocation_size(&data).ok()?;
+                let pixels = u64::from(width) * u64::from(height);
+                pixels_left.try_update(Relaxed, Relaxed, |left| left.checked_sub(pixels)).ok()?;
+                Some(kind(data))
+            }),
+            resolve_string: resolver.resolve_string,
+        },
+        ..usvg::Options::default()
+    };
+    let tree = tree::parse(bytes, &limits, &options).map_err(svg_error)?;
+    Ok((tree, found_raster.load(Relaxed)))
+}
+
+fn canvas(tree: &usvg::Tree, max_pixels: u64) -> Result<(u32, u32, u64)> {
     let size = tree.size().to_int_size();
     let (width, height) = (size.width(), size.height());
 
     if width > MAX_SIDE || height > MAX_SIDE {
         return Err(FormatError::Image(format!("SVG exceeds {MAX_SIDE} pixels")));
     }
+    let left = max_pixels.checked_sub(u64::from(width) * u64::from(height)).ok_or(FormatError::TooManyPixels)?;
+    Ok((width, height, left))
+}
+
+fn parse(bytes: &[u8], max_pixels: u64) -> Result<(usvg::Tree, u32, u32)> {
+    let limits = limits();
+    let (measured, has_rasters) = measure(bytes, limits)?;
+    let (width, height, left) = canvas(&measured, max_pixels)?;
+    if !has_rasters {
+        return Ok((measured, width, height));
+    }
+    drop(measured);
+
+    let raster_limit = left.min(limits.embedded_raster_pixels);
+    let resolver = image_resolver(Limits { embedded_raster_pixels: raster_limit, ..limits });
+    let options = usvg::Options { image_href_resolver: resolver.resolver(), ..usvg::Options::default() };
+    let tree = tree::parse(bytes, &limits, &options).map_err(svg_error)?;
+    let usage = resolver.usage();
+    let (width, height, actual_left) = canvas(&tree, max_pixels)?;
+    if usage.raster_pixels > actual_left || (left < limits.embedded_raster_pixels && usage.raster_limit_images != 0) {
+        return Err(FormatError::TooManyPixels);
+    }
+    Ok((tree, width, height))
+}
+
+pub(crate) fn decode(bytes: &[u8], max_pixels: u64) -> Result<Image> {
+    let (tree, width, height) = parse(bytes, max_pixels)?;
 
     let pixels = draw::render(&tree, usvg::Transform::identity(), width, height, 0, DRAW_BUDGET)
         .map_err(|refusal| FormatError::Image(format!("SVG not drawn: {}", refusal.message)))?;
@@ -79,8 +139,40 @@ fn svg_error(error: tree::Error) -> FormatError {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::decode;
-    use crate::FormatError;
+    use crate::{FormatError, Result};
+    use craft_texture::Image;
+
+    fn decode(bytes: &[u8]) -> Result<Image> {
+        super::decode(bytes, u64::MAX)
+    }
+
+    #[test]
+    fn a_drawing_over_the_pixels_left_is_refused() {
+        assert!(super::decode(&svg(""), 8).is_ok());
+        assert!(matches!(super::decode(&svg(""), 7), Err(FormatError::TooManyPixels)));
+    }
+
+    #[test]
+    fn an_embedded_png_shares_the_canvas_pixel_budget() {
+        use base64::Engine as _;
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, encode};
+
+        let image = craft_image_codecs::Image::from_u8(2, 2, ChannelLayout::Rgb, [255, 0, 0].repeat(4)).unwrap();
+        let png = encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let drawing = svg(&format!(r#"<image href="data:image/png;base64,{data}" width="4" height="2"/>"#));
+
+        let image = super::decode(&drawing, 12).unwrap();
+        assert_eq!((image.width(), image.height()), (4, 2));
+        let pixel = image.get(1, 1, false);
+        assert!(pixel[0] > 0.99 && pixel[1] < 0.01 && pixel[3] > 0.99, "{pixel:?}");
+        assert!(matches!(super::decode(&drawing, 11), Err(FormatError::TooManyPixels)));
+
+        let implicit = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,{data}"/></svg>"#);
+        let image = super::decode(implicit.as_bytes(), 8).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 2));
+        assert!(matches!(super::decode(implicit.as_bytes(), 7), Err(FormatError::TooManyPixels)));
+    }
 
     fn svg(body: &str) -> Vec<u8> {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="2">{body}</svg>"#).into_bytes()
@@ -113,7 +205,7 @@ mod tests {
         // Nesting deeper than the tree depth
         let deep = format!("{}{}", "<g>".repeat(200), "</g>".repeat(200));
 
-        assert!(decode(&svg(&deep)).is_err());
+        std::thread::Builder::new().stack_size(1 << 20).spawn(move || assert!(decode(&svg(&deep)).is_err())).unwrap().join().unwrap();
 
         // Larger than the image side limit
         let huge = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="1"/>"#;
@@ -133,7 +225,7 @@ mod tests {
             r#"<!DOCTYPE svg [<!ENTITY bait "<!--"><!ENTITY large "{large_value}">]><svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" id="{references}"/>"#
         );
 
-        let result = crate::decode(document.as_bytes(), false);
+        let result = crate::image::decode(document.as_bytes(), materialcraft_nodes::BitmapColorSpace::Srgb, u64::MAX);
 
         assert!(matches!(result, Err(FormatError::Image(ref message)) if message.contains("entities expand to too much text")), "{result:?}");
     }

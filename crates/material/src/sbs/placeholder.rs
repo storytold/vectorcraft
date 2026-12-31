@@ -15,7 +15,7 @@ pub(super) fn report_placeholders(pkg: &Package, warnings: &mut Warnings) {
 
         for (name, count) in counts {
             let times = if count > 1 { format!(" ×{count}") } else { String::new() };
-            warnings.add(format!("graph `{}`: missing node `{name}`{times} is not in MaterialCraft's library yet; kept as a placeholder", graph.name));
+            warnings.add(format!("graph `{}`: node `{name}`{times} is not supported and draws nothing", graph.name));
         }
     }
 }
@@ -55,8 +55,9 @@ pub(super) fn placeholder_outputs(output_uids: &[(String, bool)], bridgings: Opt
         .map(|(i, (uid, _))| (uid.clone(), bridged(uid).unwrap_or_else(|| if i == 0 { "output".to_string() } else { format!("output_{}", i + 1) })))
         .collect();
 
+    let mut seen: BTreeSet<_> = output_uids.iter().map(|(uid, _)| uid.as_str()).collect();
     for (uid, identifier) in bridgings.unwrap_or_default() {
-        if !outputs.iter().any(|(u, _)| u == uid) {
+        if seen.insert(uid.as_str()) {
             outputs.push((uid.clone(), identifier.clone()));
         }
     }
@@ -65,7 +66,8 @@ pub(super) fn placeholder_outputs(output_uids: &[(String, bool)], bridgings: Opt
 pub(super) fn add_placeholder_inputs(node: &mut Node, ports: &[&str]) {
     let (mut inputs, _) = missing_ports(node);
     let mut known: std::collections::HashSet<_> = inputs.iter().map(String::as_str).collect();
-    let added: Vec<_> = ports.iter().copied().filter(|port| !port.is_empty() && !port.contains(',') && known.insert(port)).map(str::to_string).collect();
+    let added: Vec<_> =
+        ports.iter().copied().filter(|port| !port.is_empty() && !port.contains(',') && known.insert(port)).map(str::to_string).collect();
     if !added.is_empty() {
         inputs.extend(added);
         node.params.insert("inputs".into(), Value::Text(inputs.join(",")));

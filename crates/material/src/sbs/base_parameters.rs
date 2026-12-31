@@ -1,14 +1,12 @@
-use super::node_parameter::{dynamic_parameter_xml, fallback};
+use super::node_parameter::fallback;
 use super::xml::{child_element, child_value, children_named};
 use super::{
     function_graph,
-    sbs_value::{constant_xml, sbs_constant, to_natural_value},
-    sbs_writer::SbsWriter,
+    sbs_value::{sbs_constant, to_natural_value},
     warnings::Warnings,
 };
 use materialcraft_core::{BaseParameter, BaseParameters, ParameterInheritance};
 use roxmltree::Node as XmlNode;
-use std::fmt::Write as _;
 
 pub(super) fn base_parameter(element: XmlNode) -> Option<BaseParameter> {
     let parameter = child_value(element, "name").and_then(BaseParameter::named)?;
@@ -55,38 +53,4 @@ pub(super) fn read_base_params(params: Option<XmlNode>, warnings: &mut Warnings)
     }
 
     base
-}
-
-pub(super) fn base_params_xml(base: &BaseParameters, writer: &mut SbsWriter, include_default_format: bool) -> Result<String, String> {
-    let mut output = String::new();
-    let defaults = BaseParameters::default();
-
-    for parameter in BaseParameter::ALL {
-        let function = base.functions.get(&parameter);
-        let value = parameter.value(base);
-        let inheritance = parameter.inheritance(base);
-        if function.is_none()
-            && value == parameter.value(&defaults)
-            && inheritance == parameter.inheritance(&defaults)
-            && !(include_default_format && parameter == BaseParameter::Format)
-        {
-            continue;
-        }
-
-        let relative_to = match inheritance {
-            ParameterInheritance::Absolute => 0,
-            ParameterInheritance::RelativeToInput => 2,
-            ParameterInheritance::RelativeToParent => 1,
-        };
-        if let Some(function) = function {
-            output.push_str(&dynamic_parameter_xml(parameter.identifier(), relative_to, function, Some(&value), writer)?);
-            continue;
-        }
-
-        let body = constant_xml(&value).ok_or("invalid base parameter value")?;
-        let _ =
-            write!(output, "<parameter><name v=\"{}\"/><relativeTo v=\"{relative_to}\"/><paramValue>{body}</paramValue></parameter>", parameter.identifier());
-    }
-
-    Ok(output)
 }

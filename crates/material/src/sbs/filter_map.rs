@@ -28,7 +28,12 @@ pub(super) const FILTERS: &[FilterMap] = &[
         params: &[("channelred", "red"), ("channelgreen", "green"), ("channelblue", "blue"), ("channelalpha", "alpha")],
     },
     FilterMap { sbs: "curve", def: "curve", inputs: &[("input1", "input")], params: &[("exposecurve", "expose"), ("addressingrepeat", "repeat")] },
-    FilterMap { sbs: "dirmotionblur", def: "directional_blur", inputs: &[("input1", "input")], params: &[("intensity", "intensity"), ("mblurangle", "angle")] },
+    FilterMap {
+        sbs: "dirmotionblur",
+        def: "directional_blur",
+        inputs: &[("input1", "input")],
+        params: &[("intensity", "intensity"), ("mblurangle", "angle")],
+    },
     FilterMap {
         sbs: "directionalwarp",
         def: "directional_warp",
@@ -65,7 +70,12 @@ pub(super) const FILTERS: &[FilterMap] = &[
         inputs: &[("input1", "input")],
         params: &[("alphamult", "flatten_alpha"), ("mattelevel", "matte"), ("channelsweights", "weights")],
     },
-    FilterMap { sbs: "hsl", def: "hsl", inputs: &[("input1", "input")], params: &[("hue", "hue"), ("saturation", "saturation"), ("luminosity", "lightness")] },
+    FilterMap {
+        sbs: "hsl",
+        def: "hsl",
+        inputs: &[("input1", "input")],
+        params: &[("hue", "hue"), ("saturation", "saturation"), ("luminosity", "lightness")],
+    },
     FilterMap {
         sbs: "bitmap",
         def: "bitmap",
@@ -105,7 +115,12 @@ pub(super) const FILTERS: &[FilterMap] = &[
         params: &[("perpixel", "function"), ("colorswitch", "color_mode")],
     },
     FilterMap { sbs: "valueprocessor", def: "value_processor", inputs: &[("input", "input0")], params: &[("function", "function")] },
-    FilterMap { sbs: "sharpen", def: "sharpen", inputs: &[("input1", "input")], params: &[("intensity", "intensity"), ("punchthrough", "keep_alpha")] },
+    FilterMap {
+        sbs: "sharpen",
+        def: "sharpen",
+        inputs: &[("input1", "input")],
+        params: &[("intensity", "intensity"), ("punchthrough", "keep_alpha")],
+    },
     FilterMap {
         sbs: "transformation",
         def: "transformation",
@@ -142,7 +157,12 @@ pub(super) const FILTERS: &[FilterMap] = &[
             ("matrix22", "matrix"),
         ],
     },
-    FilterMap { sbs: "svg", def: "svg", inputs: &[("background", "background")], params: &[("colorswitch", "color_mode"), ("background", "background")] },
+    FilterMap {
+        sbs: "svg",
+        def: "svg",
+        inputs: &[("background", "background")],
+        params: &[("colorswitch", "color_mode"), ("background", "background")],
+    },
     FilterMap {
         sbs: "fxmaps",
         def: "fx_map",
@@ -163,8 +183,4 @@ pub(super) const HANDLED_PARAMS: &[(&str, &str)] = &[("bitmap", "bitmapresourcep
 
 pub(super) fn filter_by_sbs_name(name: &str) -> Option<&'static FilterMap> {
     FILTERS.iter().find(|f| f.sbs == name)
-}
-
-pub(super) fn filter_by_def(def: &str) -> Option<&'static FilterMap> {
-    FILTERS.iter().find(|f| f.def == def)
 }

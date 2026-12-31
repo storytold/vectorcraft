@@ -1,0 +1,27 @@
+[package]
+name = "vectorcraft-material"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reads .sbs and .mcraft material graph files and draws the maps of a graph"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The names these crates have in MaterialCraft, which the sources are copied from (NOTICE).
+materialcraft-core = { package = "vectorcraft-material-core", path = "../material-core" }
+materialcraft-nodes = { package = "vectorcraft-material-nodes", path = "../material-nodes" }
+materialcraft-eval = { package = "vectorcraft-material-eval", path = "../material-eval" }
+craft-image-codecs = { workspace = true }
+craft-sbs = { workspace = true }
+craft-svg = { workspace = true, features = ["tree-render"] }
+craft-texture = { workspace = true, features = ["dds"] }
+craft-zip = { workspace = true }
+roxmltree = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+base64 = "0.23"
+flate2 = { workspace = true }

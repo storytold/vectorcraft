@@ -1,22 +1,9 @@
-use super::xml::{child_value, xml_escape};
+use super::xml::child_value;
 use materialcraft_core::Graph;
 use roxmltree::Node as XmlNode;
-use std::fmt::Write as _;
 
 const IMAGE_PREFIX: &str = "materialcraft.previewImage.";
 const LINEAR_PREFIX: &str = "materialcraft.previewLinear.";
-
-pub(super) fn write(out: &mut String, graph: &Graph) {
-    for (identifier, resource) in &graph.input_images {
-        if graph.input_images_from_file.contains(identifier) {
-            continue;
-        }
-        let _ = write!(out, "<option><name v=\"{IMAGE_PREFIX}{}\"/><value v=\"{}\"/></option>", xml_escape(identifier), xml_escape(resource));
-        if graph.input_images_linear.contains(identifier) {
-            let _ = write!(out, "<option><name v=\"{LINEAR_PREFIX}{}\"/><value v=\"1\"/></option>", xml_escape(identifier));
-        }
-    }
-}
 
 pub(super) fn read_resource(graph: &mut Graph, identifier: &str, resource: Option<String>) {
     // A matching preview option retains the interpretation explicitly chosen for this resource.
@@ -48,46 +35,8 @@ pub(super) fn read(option: XmlNode, graph: &mut Graph) {
 
 #[cfg(test)]
 mod tests {
-    use crate::sbs::{read_sbs, write_sbs};
-    use materialcraft_core::{Graph, Package, Resource, ResourceBytes, Value};
-
-    #[test]
-    fn image_bridges_write_the_bound_package_resource() {
-        let mut package = Package::new("Input images");
-        let mut resource = Resource::new("grain", "grain.png", ResourceBytes::default());
-        resource.folder = "Inputs/Maps".into();
-        resource.source = "grain.png".into();
-        package.resources.push(resource);
-        let mut graph = Graph::new("Paint");
-        for (definition, identifier) in [("input_grayscale", "height"), ("input_color", "paint"), ("input_color", "open")] {
-            let id = graph.add_node(definition, [0.0; 2]);
-            graph.node_mut(id).unwrap().params.insert("identifier".into(), Value::Text(identifier.into()));
-        }
-        for identifier in ["height", "paint"] {
-            graph.input_images.insert(identifier.into(), "grain".into());
-        }
-        package.graphs.push(graph);
-
-        let bytes = write_sbs(&package).unwrap();
-        let doc = roxmltree::Document::parse(std::str::from_utf8(&bytes).unwrap()).unwrap();
-        let own = doc.descendants().find(|node| node.has_tag_name("dependency") && super::child_value(*node, "filename") == Some("?himself")).unwrap();
-        let url = format!("pkg:///Inputs/Maps/grain?dependency={}", super::child_value(own, "uid").unwrap());
-        let bindings: Vec<_> = doc
-            .descendants()
-            .filter(|node| node.has_tag_name("compInputBridge"))
-            .map(|bridge| {
-                bridge
-                    .descendants()
-                    .find(|p| p.has_tag_name("parameter") && super::child_value(*p, "name") == Some("bitmapresourcepath"))
-                    .and_then(|p| p.descendants().find(|v| v.has_tag_name("constantValueString")))
-                    .and_then(|v| v.attribute("v"))
-            })
-            .collect();
-        assert_eq!(bindings, [Some(url.as_str()), Some(url.as_str()), None]);
-        let reopened = read_sbs(&bytes, "input.sbs", &|_| None).unwrap().pkg;
-        assert_eq!(reopened.graphs[0].input_images, package.graphs[0].input_images);
-        assert!(reopened.graphs[0].input_images_from_file.is_empty());
-    }
+    use crate::sbs::tests::read;
+    use materialcraft_core::Graph;
 
     #[test]
     fn image_bridge_binding_takes_precedence_over_a_legacy_preview_name() {
@@ -99,11 +48,9 @@ mod tests {
             <compNodes><compNode><uid v="13"/><compImplementation><compInputBridge><entry v="12"/><parameters>
             <parameter><name v="bitmapresourcepath"/><relativeTo v="0"/><paramValue><constantValueString v="pkg:///Masks/grain?dependency=1"/>
             </paramValue></parameter></parameters></compInputBridge></compImplementation></compNode></compNodes></graph></content></package>"#;
-        let package = read_sbs(xml, "paint.sbs", &|_| None).unwrap().pkg;
+        let package = read(xml).pkg;
         assert_eq!(package.graphs[0].input_images.get("height").map(String::as_str), Some("grain"));
         assert!(package.graphs[0].input_images_from_file.contains("height"));
-        let reopened = read_sbs(&write_sbs(&package).unwrap(), "again.sbs", &|_| None).unwrap().pkg;
-        assert_eq!(package.graphs[0].input_images_from_file, reopened.graphs[0].input_images_from_file);
     }
 
     #[test]

@@ -1,11 +1,9 @@
 use super::{
-    constant::{SELF_DEPENDENCY, SELF_DEPENDENCY_UID},
-    sbs_writer::SbsWriter,
-    xml::{child_element, child_value, children_named, xml_escape},
+    constant::SELF_DEPENDENCY,
+    xml::{child_element, child_value, children_named},
 };
 use materialcraft_core::{GraphInstance, GraphPort, Value};
 use roxmltree::Node as XmlNode;
-use std::fmt::Write;
 
 pub(super) fn read(element: XmlNode<'_, '_>, value: Option<&Value>, type_code: u32) -> Result<GraphInstance, String> {
     let Some(Value::Text(reference)) = value else { return Err("function instance has no source reference".into()) };
@@ -57,21 +55,4 @@ fn source_reference(element: XmlNode<'_, '_>, reference: &str) -> Result<(String
     }
 
     Err("invalid function source reference".into())
-}
-
-pub(super) fn write(instance: &GraphInstance, writer: &mut SbsWriter) -> String {
-    // Another open package can contain a function with the same path.
-    let dependency = if instance.package.is_empty() { SELF_DEPENDENCY_UID } else { writer.external_package_uid(&instance.package) };
-    let reference = format!("pkg:///{}?dependency={dependency}", instance.graph);
-    let mut xml = format!(
-        "<funcDatas><funcData><name v=\"instance\"/><constantValue><constantValueString v=\"{}\"/></constantValue></funcData></funcDatas>",
-        xml_escape(&reference)
-    );
-    // Cache the editable interface so a missing source cannot erase unconnected pins
-    xml.push_str("<materialcraftInterface>");
-    for port in &instance.inputs {
-        let _ = write!(xml, "<input><identifier v=\"{}\"/><type v=\"{}\"/></input>", xml_escape(&port.identifier), port.type_code);
-    }
-    xml.push_str("</materialcraftInterface>");
-    xml
 }

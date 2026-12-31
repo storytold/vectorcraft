@@ -1,33 +1,25 @@
-//! SBS XML and its adjacent resources, either as files or a MaterialCraft ZIP.
-//! Both representations use the same clean-room SBS reader and writer.
+//! A `.mcraft` file: a ZIP with one SBS document at its root, and the pictures and packages the document uses.
 
-pub mod link_recovery;
+mod link_recovery;
 mod members;
 mod project_archive;
-mod project_files;
 pub(crate) use project_archive::ProjectArchive;
-pub use project_files::ProjectFiles;
 
 use crate::{FormatError, Result, sbs};
-use materialcraft_core::{Package, Resource, Value};
+use materialcraft_core::{Package, Resource, ResourceBytes, Value};
+use std::cell::Cell;
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write;
 
-pub const EXT: &str = "mcraft";
-pub const SBS_ENTRY: &str = "package.sbs";
+pub(crate) const EXT: &str = "mcraft";
 // Only new projects opt into resolving package paths relative to the archive on disk
 // Unmarked archives can have missing private members with exactly the same names
 const EXTERNAL_PACKAGES: &[u8] = b"<?materialcraft external-packages=\"1\"?>";
-/// Most bytes all members may expand to together. Without a total, many individually allowed
-/// members could expand far past what one open should spend (audit: MaterialCraft #1).
-const MAX_TOTAL_EXPANDED_BYTES: u64 = 1 << 30;
 
 fn bad(message: impl Into<String>) -> FormatError {
     FormatError::BadPackage(message.into())
 }
 
-pub fn is_archive(bytes: &[u8]) -> bool {
+pub(crate) fn is_archive(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
 }
 
@@ -51,28 +43,21 @@ fn graph_references(graph: &materialcraft_core::Graph) -> impl Iterator<Item = &
 }
 
 fn references(package: &Package) -> Vec<String> {
-    let metadata =
-        package.metadata.iter().chain(package.graphs.iter().flat_map(|graph| &graph.metadata)).filter_map(materialcraft_core::MetadataEntry::dependency);
+    let metadata = package
+        .metadata
+        .iter()
+        .chain(package.graphs.iter().flat_map(|graph| &graph.metadata))
+        .filter_map(materialcraft_core::MetadataEntry::dependency);
     package.graphs.iter().flat_map(graph_references).chain(metadata).map(str::to_owned).collect()
 }
 
-/// Rewrite package references to their new runtime identities using the writer's dependency mapping.
-pub fn remap_package_references(package: &mut Package, names: &BTreeMap<String, String>) {
-    remap(package, names, "");
-}
-
-fn remap(package: &mut Package, names: &BTreeMap<String, String>, folder: &str) {
+/// Rewrite package references to the names the packages have in `Package::dependencies`.
+fn remap(package: &mut Package, names: &BTreeMap<String, String>) {
     if names.is_empty() {
         return;
     }
 
-    // Only bundled siblings share a directory with their owner
-    let replacement = |source: &str| {
-        let path = names.get(source)?;
-        let relative = path.strip_prefix(folder).and_then(|rest| rest.strip_prefix('/'));
-        Some(if folder.is_empty() { path.clone() } else { relative.unwrap_or(path).to_owned() })
-    };
-
+    let replacement = |source: &str| names.get(source).cloned();
     package.remap_header_dependencies(replacement);
     for graph in &mut package.graphs {
         // Mutable access would copy every node of a shared graph
@@ -119,43 +104,18 @@ fn resolve(owner: &str, reference: &str) -> Result<String> {
     Ok(components.join("/"))
 }
 
-/// Validate and unpack the archive once, including when the catalog needs the layout XML.
-pub fn unpack(bytes: &[u8]) -> Result<ProjectFiles> {
-    ProjectArchive::open(bytes, MAX_TOTAL_EXPANDED_BYTES)?.unpack()
-}
-
-pub fn read(bytes: &[u8], identity: &str) -> Result<sbs::SbsRead> {
-    read_files(&unpack(bytes)?, identity, None, &|reference| sbs::library::read(reference).ok())
+/// Read the document of an archive and the packages inside the archive that it uses. The unpacked members and the
+/// pictures inside the documents are charged to `budget`.
+pub(crate) fn read(bytes: &[u8], identity: &str, budget: &Cell<u64>) -> Result<sbs::SbsRead> {
+    let archive = ProjectArchive::open(bytes, budget.get())?.unpack()?;
+    let unpacked = archive.files.values().map(|bytes| bytes.len() as u64).sum();
+    budget.set(budget.get().checked_sub(unpacked).ok_or_else(|| bad("The archive unpacks to too many bytes"))?);
+    ArchiveReader::new(&archive, identity, budget)?.read()
 }
 
 /// The namespace for dependencies private to this archive identity.
-pub fn dependency_prefix(identity: &str) -> String {
+fn dependency_prefix(identity: &str) -> String {
     format!("mcraft://{identity}!/")
-}
-
-/// Move a recovered archive into its own namespace, including unresolved references.
-pub fn rebase_archive_members(package: &mut Package, old_identity: &str, new_identity: &str) {
-    let old_prefix = dependency_prefix(old_identity);
-    let new_prefix = dependency_prefix(new_identity);
-    let names: BTreeMap<_, _> = references(package)
-        .into_iter()
-        .chain(package.dependencies.keys().cloned())
-        .chain(package.dependencies.values().flat_map(|source| references(source)))
-        .filter_map(|name| {
-            let member = name.strip_prefix(&old_prefix)?;
-            let destination = format!("{new_prefix}{member}");
-            Some((name, destination))
-        })
-        .collect();
-
-    remap_package_references(package, &names);
-    package.dependencies = std::mem::take(&mut package.dependencies)
-        .into_iter()
-        .map(|(name, mut source)| {
-            remap_package_references(std::sync::Arc::make_mut(&mut source), &names);
-            (names.get(&name).cloned().unwrap_or(name), source)
-        })
-        .collect();
 }
 
 pub(crate) fn detach_archive_member(resource: &mut Resource) {
@@ -165,189 +125,144 @@ pub(crate) fn detach_archive_member(resource: &mut Resource) {
     }
 }
 
-/// The catalog has already parsed the root to inspect its layout. Use the same document for
-/// the graph and record external reads through the catalog's resource tracker.
-pub fn read_files(
-    archive: &ProjectFiles,
-    identity: &str,
-    catalog_document: Option<&sbs::SbsDocument<'_>>,
-    linked: &dyn Fn(&str) -> Option<Vec<u8>>,
-) -> Result<sbs::SbsRead> {
-    let root = &archive.entry;
-    let external_packages = archive.xml()?.trim_ascii_end().ends_with(EXTERNAL_PACKAGES);
-    let prefix = dependency_prefix(identity);
-    let members = members::Members::new(archive, linked);
-    let initial = members.read(root, identity, catalog_document)?;
-    let mut pending = BTreeMap::from([(root.clone(), initial)]);
-    let mut packages = BTreeMap::new();
-    let mut warnings = Vec::new();
-    let mut root_referenced = false;
+/// The unpacked members of an archive, by path, and the path of its document.
+pub(crate) struct ProjectFiles {
+    entry: String,
+    files: BTreeMap<String, ResourceBytes>,
+}
 
-    // Another caller may need a graph in a previously rejected candidate
-    let mut candidates = BTreeMap::new();
-    while let Some((file, mut read)) = pending.pop_first() {
-        warnings.append(&mut read.warnings);
+struct ArchiveReader<'a> {
+    archive: &'a ProjectFiles,
+    prefix: String,
+    external_packages: bool,
+    members: members::Members<'a>,
+    /// Packages that are used and whose own references were not followed yet
+    pending: BTreeMap<String, sbs::SbsRead>,
+    packages: BTreeMap<String, Package>,
+    /// Another caller may need a graph in a previously rejected candidate
+    candidates: BTreeMap<&'a str, Result<sbs::SbsRead>>,
+    warnings: Vec<String>,
+    root_referenced: bool,
+}
+
+impl<'a> ArchiveReader<'a> {
+    fn new(archive: &'a ProjectFiles, identity: &str, budget: &'a Cell<u64>) -> Result<Self> {
+        let xml = archive.files.get(&archive.entry).ok_or_else(|| bad("Missing SBS entry"))?;
+        let members = members::Members::new(archive, budget);
+        let initial = members.read(&archive.entry, identity)?;
+        Ok(Self {
+            archive,
+            prefix: dependency_prefix(identity),
+            external_packages: xml.as_slice().trim_ascii_end().ends_with(EXTERNAL_PACKAGES),
+            members,
+            pending: BTreeMap::from([(archive.entry.clone(), initial)]),
+            packages: BTreeMap::new(),
+            candidates: BTreeMap::new(),
+            warnings: Vec::new(),
+            root_referenced: false,
+        })
+    }
+
+    fn read(mut self) -> Result<sbs::SbsRead> {
+        while let Some((file, mut read)) = self.pending.pop_first() {
+            self.warnings.append(&mut read.warnings);
+            let names = self.follow(&file, &read.pkg);
+            remap(&mut read.pkg, &names);
+            self.packages.insert(file, read.pkg);
+        }
+        self.repair_moved_graphs();
+
+        // Keep the root alias when a graph refers to its archive member by filename
+        let root = &self.archive.entry;
+        let mut package = if self.root_referenced { self.packages.get(root).cloned() } else { self.packages.remove(root) }
+            .ok_or_else(|| bad("Missing SBS package"))?;
+        package.dependencies =
+            self.packages.into_iter().map(|(path, package)| (format!("{}{path}", self.prefix), std::sync::Arc::new(package))).collect();
+        Ok(sbs::SbsRead { pkg: package, warnings: self.warnings })
+    }
+
+    /// Load the archived packages that `package` uses, and return the names its references get.
+    fn follow(&mut self, file: &str, package: &Package) -> BTreeMap<String, String> {
         let mut names = BTreeMap::new();
-        for reference in references(&read.pkg) {
+        for reference in references(package) {
             if reference.starts_with("sbs://") || names.contains_key(&reference) {
                 continue;
             }
 
-            // The engine resolves these links under the caller's file access rules
-            // Assets and older archives still use the private member resolver below
-            if external_packages && file == *root && !reference.contains("://") && package_path(&reference) {
+            // These packages are files outside the archive, which are not read
+            if self.external_packages && file == self.archive.entry && !reference.contains("://") && package_path(&reference) {
+                self.warnings.push(format!("The package `{reference}` is outside the file and was not read"));
                 continue;
             }
 
-            let Ok(original) = resolve(&file, &reference) else {
+            let Ok(original) = resolve(file, &reference) else {
                 // Isolate invalid references after ZIP entries have been validated
-                warnings.push(format!("Ignored invalid archived dependency `{reference}` in `{file}`"));
-                names.insert(reference.clone(), format!("{prefix}{reference}"));
+                self.warnings.push(format!("Ignored invalid archived dependency `{reference}` in `{file}`"));
+                names.insert(reference.clone(), format!("{}{reference}", self.prefix));
                 continue;
             };
 
             // Keep even a missing reference private to this archive
-            names.insert(reference.clone(), format!("{prefix}{original}"));
-            let Some(target) = members.find(&original, &file) else {
-                warnings.push(format!("Could not resolve archived dependency `{original}` in `{file}`"));
+            names.insert(reference.clone(), format!("{}{original}", self.prefix));
+            let Some(target) = self.members.find(&original, file) else {
+                self.warnings.push(format!("Could not resolve archived dependency `{original}` in `{file}`"));
                 continue;
             };
-
-            if target != file {
-                let loaded = packages.get(target).or_else(|| pending.get(target).map(|read| &read.pkg));
-                let source = match loaded {
-                    Some(source) => source,
-                    None => match candidates.entry(target).or_insert_with(|| members.read(target, target, None)) {
-                        Ok(read) => &read.pkg,
-                        Err(error) => {
-                            warnings.push(format!("Could not read archived dependency `{original}` in `{file}`: {error}"));
-                            continue;
-                        }
-                    },
-                };
-
-                if target != original && !link_recovery::accepts(&read.pkg, &reference, source) {
-                    warnings.push(format!("Could not resolve `{original}` in `{file}`: `{target}` lacks a unique matching graph"));
-                    continue;
-                }
-
-                if let Some(Ok(next)) = candidates.remove(target) {
-                    pending.insert(target.to_owned(), next);
-                }
+            if target != file && !self.load(target, &original, &reference, file, package) {
+                continue;
             }
 
-            root_referenced |= target == root;
+            self.root_referenced |= target == self.archive.entry;
             if target != original {
-                names.insert(reference, format!("{prefix}{target}"));
+                names.insert(reference, format!("{}{target}", self.prefix));
             }
         }
-
-        remap(&mut read.pkg, &names, "");
-        packages.insert(file, read.pkg);
+        names
     }
 
-    // Resolve graph moves after all members are available, including forward references and cycles
-    if packages.len() > 1 || root_referenced {
-        let unchanged = BTreeMap::new();
+    /// Load the archive member `target` for `reference`, unless it is loaded already. `false` when it cannot be used.
+    fn load(&mut self, target: &'a str, original: &str, reference: &str, file: &str, caller: &Package) -> bool {
+        let loaded = self.packages.get(target).or_else(|| self.pending.get(target).map(|read| &read.pkg));
+        let source = match loaded {
+            Some(source) => source,
+            None => match self.candidates.entry(target).or_insert_with(|| self.members.read(target, target)) {
+                Ok(read) => &read.pkg,
+                Err(error) => {
+                    self.warnings.push(format!("Could not read archived dependency `{original}` in `{file}`: {error}"));
+                    return false;
+                }
+            },
+        };
+
+        if target != original && !link_recovery::accepts(caller, reference, source) {
+            self.warnings.push(format!("Could not resolve `{original}` in `{file}`: `{target}` lacks a unique matching graph"));
+            return false;
+        }
+
+        if let Some(Ok(next)) = self.candidates.remove(target) {
+            self.pending.insert(target.to_owned(), next);
+        }
+        true
+    }
+
+    /// Resolve graph moves after all members are available, including forward references and cycles.
+    fn repair_moved_graphs(&mut self) {
+        if self.packages.len() < 2 && !self.root_referenced {
+            return;
+        }
+
+        let (packages, warnings) = (&self.packages, &mut self.warnings);
         let repairs: Vec<_> = packages
             .iter()
             .filter_map(|(path, package)| {
-                let repaired = link_recovery::reconnect(package, &unchanged, |file| packages.get(file.strip_prefix(&prefix)?), &mut warnings)?;
+                let repaired = link_recovery::reconnect(package, |file| packages.get(file.strip_prefix(&self.prefix)?), warnings)?;
                 Some((path.clone(), repaired))
             })
             .collect();
-        packages.extend(repairs);
+        self.packages.extend(repairs);
     }
-
-    // Keep the root alias when a graph refers to its archive member by filename
-    let mut root_package =
-        if catalog_document.is_some() && packages.len() == 1 && !root_referenced { packages.remove(root) } else { packages.get(root).cloned() }
-            .ok_or_else(|| bad("Missing SBS package"))?;
-    root_package.dependencies = packages.into_iter().map(|(path, package)| (format!("{prefix}{path}"), std::sync::Arc::new(package))).collect();
-    Ok(sbs::SbsRead { pkg: root_package, warnings })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn write_files(path: &std::path::Path, files: &ProjectFiles) -> Result<()> {
-    write_resources(path, &files.files, &files.entry, craft_atomic::NewFilePermissions::PlatformDefault)?;
-    crate::write_atomic(path, files.xml()?)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_resources(
-    path: &std::path::Path,
-    files: &BTreeMap<String, materialcraft_core::ResourceBytes>,
-    entry: &str,
-    permissions: craft_atomic::NewFilePermissions,
-) -> Result<()> {
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let root = std::fs::canonicalize(parent).map_err(|error| bad(error.to_string()))?;
-    ensure_directory(&root, "resources")?;
-    for (name, bytes) in files {
-        if name == entry {
-            continue;
-        }
-
-        if !name.starts_with("resources/") || resolve("", name)? != *name {
-            return Err(bad(format!("Invalid resource path `{name}`")));
-        }
-
-        if let Some((folder, _)) = name.rsplit_once('/') {
-            ensure_directory(&root, folder)?;
-        }
-        let target = root.join(name);
-
-        // Existing assets are immutable: they may be used by another SBS in this directory
-        match craft_atomic::AtomicFs::create_new(&craft_atomic::RealFs, &target, permissions) {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes.as_slice()).and_then(|_| file.sync_all()) {
-                    let _ = std::fs::remove_file(&target);
-                    return Err(bad(error.to_string()));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::symlink_metadata(&target).map_err(|error| bad(error.to_string()))?.file_type().is_symlink()
-                    || std::fs::metadata(&target).map_err(|error| bad(error.to_string()))?.len() != bytes.len() as u64
-                    || std::fs::read(&target).map_err(|error| bad(error.to_string()))? != bytes.as_slice()
-                {
-                    return Err(bad(format!("Refusing to overwrite a different resource: {}", target.display())));
-                }
-            }
-            Err(error) => return Err(bad(error.to_string())),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn ensure_directory(root: &std::path::Path, relative: &str) -> Result<()> {
-    let mut path = root.to_path_buf();
-    for component in relative.split('/') {
-        path.push(component);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
-            Ok(_) => return Err(bad(format!("Resource directory is not a regular directory: {}", path.display()))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&path).map_err(|error| bad(error.to_string()))?,
-            Err(error) => return Err(bad(error.to_string())),
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn remapping_without_links_preserves_shared_graphs() {
-    let mut document = Package::new("Material");
-    let mut graph = materialcraft_core::Graph::new("Surface");
-    graph.add_node("uniform", [0.0; 2]);
-    document.graphs.push(graph);
-    let mut snapshot = document.clone();
-
-    remap(&mut snapshot, &BTreeMap::new(), "");
-
-    assert!(document.graphs[0].weak_snapshot().ptr_eq(&snapshot.graphs[0].weak_snapshot()));
-
-    let unrelated = BTreeMap::from([("external.sbs".into(), "resources/1.sbs".into())]);
-    remap(&mut snapshot, &unrelated, "resources");
-
-    assert!(document.graphs[0].weak_snapshot().ptr_eq(&snapshot.graphs[0].weak_snapshot()));
-}
+#[cfg(test)]
+#[path = "project.test.rs"]
+mod tests;

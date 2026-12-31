@@ -5,7 +5,7 @@ use std::collections::HashMap;
 pub(super) struct Warnings {
     pub(super) lines: Vec<(String, usize)>,
     pub(super) line_index: HashMap<String, usize>,
-    /// Messages over the limit: they are counted but never stored (audit: MaterialCraft #2).
+    /// Messages over the limit: they are counted but never stored.
     dropped: usize,
 }
 

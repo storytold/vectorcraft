@@ -1,7 +1,7 @@
 use materialcraft_core::Package;
 
 #[derive(Debug)]
-pub struct SbsRead {
-    pub pkg: Package,
-    pub warnings: Vec<String>,
+pub(crate) struct SbsRead {
+    pub(crate) pkg: Package,
+    pub(crate) warnings: Vec<String>,
 }

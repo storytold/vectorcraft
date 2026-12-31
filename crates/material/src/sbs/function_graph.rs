@@ -1,17 +1,15 @@
-use super::sbs_value::{constant_xml, sbs_constant, sbs_constant_element, to_natural_value};
-use super::sbs_writer::SbsWriter;
-use super::xml::{child_element, child_value, children_named, parse_floats, xml_escape};
+use super::sbs_value::{sbs_constant, sbs_constant_element, to_natural_value};
+use super::xml::{child_element, child_value, children_named, parse_floats};
 use materialcraft_core::{FunctionGraph, FunctionNode, Value};
 use materialcraft_nodes::function;
 use roxmltree::Node as XmlNode;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
+use std::collections::BTreeSet;
 
 pub(super) fn read(element: XmlNode<'_, '_>) -> Result<FunctionGraph, String> {
     let mut graph = FunctionGraph {
         output: child_value(element, "rootnode").and_then(|value| value.parse().ok()),
         nodes: Vec::new(),
-        annotations: super::canvas::read_embedded(element),
+        annotations: Default::default(),
     };
     let mut ids = BTreeSet::new();
     for element in child_element(element, "paramNodes").into_iter().flat_map(|nodes| children_named(nodes, "paramNode")) {
@@ -25,7 +23,9 @@ pub(super) fn read(element: XmlNode<'_, '_>) -> Result<FunctionGraph, String> {
             .into_iter()
             .flat_map(|data| children_named(data, "funcData"))
             .find(|data| child_value(*data, "name") == Some(op))
-            .and_then(|data| data.children().filter(|child| child.is_element()).find_map(|child| sbs_constant_element(child).or_else(|| sbs_constant(child))))
+            .and_then(|data| {
+                data.children().filter(|child| child.is_element()).find_map(|child| sbs_constant_element(child).or_else(|| sbs_constant(child)))
+            })
             .map(|value| to_natural_value(&value));
         let type_code = child_value(element, "type").and_then(|value| value.parse().ok()).unwrap_or(0);
         let mut instance = if op == "instance" { Some(super::function_instance::read(element, value.as_ref(), type_code)?) } else { None };
@@ -110,72 +110,4 @@ fn native_default(op: &str) -> Option<Value> {
         "const_float4" => Value::Float4([0.0; 4]),
         _ => return function::default_value(op),
     })
-}
-
-pub(super) fn write(graph: &FunctionGraph, writer: &mut SbsWriter) -> Result<String, String> {
-    let types = function::node_types(graph)?;
-    let identifiers: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, writer.next_uid())).collect();
-    let mut output = String::from("<dynamicValue>");
-    if let Some(root) = function::output_node(graph).and_then(|root| identifiers.get(&root.id)) {
-        let _ = write!(output, "<rootnode v=\"{root}\"/>");
-    }
-    output.push_str("<paramNodes>");
-    for node in &graph.nodes {
-        let inputs = function::input_identifiers(node);
-        let inferred = types.get(&node.id).copied().unwrap_or(256);
-        let code = if node.type_code == 0 { inferred } else { node.type_code };
-        let _ = write!(
-            output,
-            "<paramNode><uid v=\"{}\"/><function v=\"{}\"/><type v=\"{code}\"/><GUILayout><gpos v=\"{} {} 0\"/></GUILayout><connections>",
-            identifiers.get(&node.id).copied().ok_or("missing function uid")?,
-            xml_escape(&node.op),
-            node.pos[0],
-            node.pos[1]
-        );
-        for (input, source) in inputs.zip(&node.inputs) {
-            if let Some(source) = source.and_then(|source| identifiers.get(&source)) {
-                let _ = write!(
-                    output,
-                    "<connection><identifier v=\"{}\"/><connRef v=\"{source}\"/>{}</connection>",
-                    xml_escape(input),
-                    if node.portal.as_deref().is_some_and(|p| p.linked) { "<displayType v=\"1\"/>" } else { "" }
-                );
-            }
-        }
-        output.push_str("</connections>");
-        if let Some(portal) = node.portal.as_deref().filter(|p| !p.name.is_empty()) {
-            let _ = write!(output, "<userId v=\"{}\"/>", xml_escape(&portal.name));
-        }
-        if node.missing.is_some() && !node.missing_data.is_empty() {
-            // Only a bounded data element may be emitted; command input must not inject package XML
-            let preserved =
-                craft_sbs::xml::validate_preserved_element(&node.missing_data, "funcDatas", 1 << 20, 100_000).ok_or("invalid preserved function data")?;
-            output.push_str(preserved);
-        } else if let Some(instance) = &node.instance {
-            output.push_str(&super::function_instance::write(instance, writer));
-        } else if let Some(value) = &node.value {
-            // Loop limits require scalar integer data rather than an enum-style integer tag
-            let constant = if let ("while", Value::Int(limit)) = (node.op.as_str(), value) {
-                format!("<constantValueInt1 v=\"{limit}\"/>")
-            } else {
-                constant_xml(value).ok_or("function data must be a scalar or vector constant")?
-            };
-            let _ =
-                write!(output, "<funcDatas><funcData><name v=\"{}\"/><constantValue>{constant}</constantValue></funcData></funcDatas>", xml_escape(&node.op));
-        }
-        output.push_str("</paramNode>");
-    }
-    output.push_str("</paramNodes>");
-    if !graph.annotations.is_empty() {
-        super::canvas::write_items(&mut output, &graph.annotations.frames, &graph.annotations.comments, &graph.annotations.pins, writer);
-    }
-    output.push_str("</dynamicValue>");
-
-    Ok(output)
-}
-
-pub(super) fn binding(identifier: &str, value: &Value) -> Result<FunctionGraph, String> {
-    let value_type = materialcraft_core::ValueType::of(value).ok_or("only scalar and vector parameters can be exposed")?;
-
-    Ok(FunctionGraph::input(identifier, value_type))
 }

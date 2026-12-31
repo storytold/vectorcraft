@@ -1,7 +1,7 @@
 use super::base_parameters::read_base_params;
 use super::connection::connect_all;
 use super::constant::{NODE_HALF_SIZE, SELF_DEPENDENCY};
-use super::embedded::{decode_embedded, decode_embedded_bounded};
+use super::embedded::decode_embedded_bounded;
 use super::embedded_error::EmbeddedError;
 use super::filter_map::{BASE_PARAMS, FilterMap, HANDLED_PARAMS, filter_by_sbs_name};
 use super::function_graph;
@@ -16,8 +16,8 @@ use super::type_code;
 use super::warnings::Warnings;
 use super::xml::{child_element, child_value, children_named, parse_floats, string_parameter};
 use materialcraft_core::{
-    BaseParameter, ComponentUsage, Connection, ExposedParameter, Graph, MAX_SIZE_LOG2, MIN_SIZE_LOG2, MISSING_NODE, Node, NodeId, OutputFormat, Package,
-    ParameterInheritance, Resource, ResourceBytes, Value,
+    BaseParameter, ComponentUsage, Connection, ExposedParameter, Graph, MAX_SIZE_LOG2, MIN_SIZE_LOG2, MISSING_NODE, Node, NodeId, OutputFormat,
+    Package, ParameterInheritance, Resource, ResourceBytes, Value,
 };
 use materialcraft_nodes::find;
 use roxmltree::Node as XmlNode;
@@ -25,7 +25,9 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) struct SbsReader<'text, 'warnings> {
     pub(super) inflation_work: std::cell::Cell<u64>,
-    pub(super) resource_budget: Option<&'warnings std::cell::Cell<u64>>,
+    /// Bytes of pictures and fonts that can still be read
+    pub(super) resource_budget: &'warnings std::cell::Cell<u64>,
+    pub(super) pattern_function_nodes_left: usize,
     pub(super) text: &'text str,
     pub(super) warnings: &'warnings mut Warnings,
     pub(super) dependencies: HashMap<String, String>,
@@ -97,14 +99,23 @@ impl<'text> SbsReader<'text, '_> {
         Ok(())
     }
 
-    pub(super) fn read_resource(&mut self, item: XmlNode, identifier: &str, path: &str, pkg: &mut Package, linked: &dyn Fn(&str) -> Option<Vec<u8>>) -> String {
+    pub(super) fn read_resource(
+        &mut self,
+        item: XmlNode,
+        identifier: &str,
+        path: &str,
+        pkg: &mut Package,
+        linked: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) -> String {
         let kind = child_value(item, "type").unwrap_or("bitmap");
         let format = child_value(item, "format").unwrap_or("png").trim().to_ascii_lowercase();
         let source = child_element(item, "source");
         let external_copy = source.and_then(|source| child_element(source, "externalcopy")).and_then(|copy| child_value(copy, "filename"));
         let fallback_filename = format!("{identifier}.{format}");
-        if let Some(target) =
-            [external_copy, child_value(item, "filepath"), Some(fallback_filename.as_str())].into_iter().flatten().find_map(super::resource_replacement::target)
+        if let Some(target) = [external_copy, child_value(item, "filepath"), Some(fallback_filename.as_str())]
+            .into_iter()
+            .flatten()
+            .find_map(super::resource_replacement::target)
         {
             return super::resource_replacement::load(self, pkg, identifier, path, &target, linked);
         }
@@ -114,23 +125,18 @@ impl<'text> SbsReader<'text, '_> {
             .and_then(|copy| child_value(copy, "filename"))
             .filter(|path| !path.is_empty())
             .or_else(|| child_value(item, "filepath"));
-        let font = kind == "font" || super::resource_replacement::is_font(&fallback_filename) || external.is_some_and(super::resource_replacement::is_font);
+        let font =
+            kind == "font" || super::resource_replacement::is_font(&fallback_filename) || external.is_some_and(super::resource_replacement::is_font);
         let mut bytes: Option<Vec<u8>> = None;
         let mut loaded_source = "";
         let mut why_missing = String::new();
 
         if let Some(embedded) = source.and_then(|s| child_element(s, "binembedded")) {
             let encoded = child_value(embedded, "strdata").unwrap_or("");
-            let decoded = match self.resource_budget {
-                Some(budget) => decode_embedded_bounded(encoded, budget.get(), &self.inflation_work),
-                None => decode_embedded(encoded).map_err(EmbeddedError::Damaged),
-            };
-            match decoded {
+            match decode_embedded_bounded(encoded, self.resource_budget.get(), &self.inflation_work) {
                 Ok(data) if !font || !data.is_empty() => {
-                    if let Some(budget) = self.resource_budget {
-                        // The decoder checked the retained length
-                        budget.set(budget.get().saturating_sub(data.len() as u64));
-                    }
+                    // The decoder checked the retained length
+                    self.resource_budget.set(self.resource_budget.get().saturating_sub(data.len() as u64));
                     bytes = Some(data);
                 }
                 Ok(_) => why_missing = "its embedded font data is empty".into(),
@@ -161,16 +167,6 @@ impl<'text> SbsReader<'text, '_> {
                     None => why_missing = format!("its file `{file}` was not found next to the package"),
                 }
             }
-        }
-
-        // Prefer supplied font bytes before trying the shared fallback
-        if font && bytes.is_none() {
-            if let Some(name) = super::resource_replacement::load_font(self, pkg, identifier, path, linked) {
-                return name;
-            }
-
-            let why = if why_missing.is_empty() { "it has no font data" } else { &why_missing };
-            why_missing = format!("{why}; fallback `{}` is unavailable", super::library::FALLBACK_FONT);
         }
 
         let name = unique_name(&mut self.used_resource_names, if identifier.is_empty() { "resource" } else { identifier });
@@ -241,11 +237,8 @@ impl<'text> SbsReader<'text, '_> {
         // The default parent size option ("11x11", log2 sizes)
         for option in child_element(element, "options").into_iter().flat_map(|o| children_named(o, "option")) {
             super::preview_binding::read(option, &mut graph);
-            if child_value(option, "name") == Some("defaultParentSize")
-                && let Some((width, height)) = child_value(option, "value").and_then(|v| v.split_once('x'))
-            {
-                let log2 = |s: &str| s.trim().parse::<i64>().unwrap_or(10).clamp(i64::from(MIN_SIZE_LOG2), i64::from(MAX_SIZE_LOG2)) as u32;
-                graph.size = [log2(width), log2(height)];
+            if child_value(option, "name") == Some("defaultParentSize") {
+                read_parent_size(&mut graph, child_value(option, "value"), self.warnings);
             }
         }
 
@@ -279,19 +272,12 @@ impl<'text> SbsReader<'text, '_> {
             let dynamic = child_element(element, "paramValue").and_then(|value| child_element(value, "dynamicValue"));
             let function = dynamic.ok_or_else(|| "missing function body".to_string()).and_then(super::function_graph::read);
             graph.function = Some(match function {
-                Ok(mut function) => {
-                    function.annotations = Default::default();
-                    function
-                }
+                Ok(function) => function,
                 Err(error) => {
                     self.warnings.add(format!("function graph `{name}`: {error}"));
                     materialcraft_core::FunctionGraph::default()
                 }
             });
-            if let Some(dynamic) = dynamic {
-                super::canvas::read_canvas_items(dynamic, &mut graph, self.warnings);
-            }
-
             return graph;
         }
 
@@ -321,8 +307,8 @@ impl<'text> SbsReader<'text, '_> {
                 }
 
                 // An external editor may have changed the label without updating our marker
-                document_node.automatic_output_label =
-                    document_node.def == "output" && child_value(*comp_node, "materialcraftAutomaticOutputLabel") == Some(document_node.label.as_str());
+                document_node.automatic_output_label = document_node.def == "output"
+                    && child_value(*comp_node, "materialcraftAutomaticOutputLabel") == Some(document_node.label.as_str());
 
                 if let Some(drivers) = child_element(*comp_node, "materialcraftDrivers") {
                     self.read_extra_drivers(document_node, drivers, &name);
@@ -362,19 +348,19 @@ impl<'text> SbsReader<'text, '_> {
                 node.params.insert("expose".into(), Value::Bool(false));
             }
         }
-        super::canvas::read_canvas_items(element, &mut graph, self.warnings);
         graph
     }
 
     pub(super) fn read_graph_inputs(&mut self, element: XmlNode, graph: &mut Graph) -> HashMap<String, InputBridge> {
         let mut image_inputs = HashMap::new();
+        let mut exposed_ids: HashSet<_> = graph.exposed.iter().map(|parameter| parameter.id.clone()).collect();
         let primary = child_value(element, "primaryInput");
         for input in child_element(element, "paraminputs").into_iter().flat_map(|p| children_named(p, "paraminput")) {
             let id = child_value(input, "identifier").unwrap_or("input").to_string();
             let uid = child_value(input, "uid").unwrap_or("");
             let code = child_value(input, "type").and_then(|t| t.trim().parse::<i64>().ok()).unwrap_or(type_code::FLOAT1);
             let image = matches!(code, type_code::COLOR_IMAGE | type_code::GRAY_IMAGE);
-            if !image && graph.exposed.iter().any(|e| e.id == id) {
+            if !image && exposed_ids.contains(&id) {
                 continue;
             }
 
@@ -390,7 +376,8 @@ impl<'text> SbsReader<'text, '_> {
             let connectable = child_value(input, "isConnectable") == Some("1");
             if image || (connectable && !element.has_tag_name("function")) {
                 let mut metadata = port_metadata::read(input, &self.dependencies);
-                metadata.widget = materialcraft_core::ValueType::from_code(code as u32).and_then(|kind| super::parameter_widget::read_connectable(input, kind));
+                metadata.widget =
+                    materialcraft_core::ValueType::from_code(code as u32).and_then(|kind| super::parameter_widget::read_connectable(input, kind));
                 if let Some(widget) = &metadata.widget {
                     widget.clamp_default(&mut default);
                 }
@@ -416,16 +403,17 @@ impl<'text> SbsReader<'text, '_> {
             exposed.clamp_default();
             exposed.user_data = child_element(input, "attributes").and_then(|a| child_value(a, "usertags")).unwrap_or_default().into();
             exposed.visible_if = child_value(input, "visibleIf").unwrap_or_default().to_string();
-            if let Some(mut current) =
-                child_element(input, "materialcraftValue").and_then(sbs_constant).and_then(|raw| to_param_value(&exposed.default, &raw, exposed.options.len()))
+            if let Some(mut current) = child_element(input, "materialcraftValue")
+                .and_then(sbs_constant)
+                .and_then(|raw| to_param_value(&exposed.default, &raw, exposed.options.len()))
             {
                 exposed.clamp_value(&mut current);
                 graph.inputs.insert(exposed.id.clone(), current);
             }
+            exposed_ids.insert(id);
             graph.exposed.push(exposed);
         }
 
-        super::presets::read(element, graph);
         image_inputs
     }
 
@@ -445,19 +433,17 @@ impl<'text> SbsReader<'text, '_> {
                     continue;
                 };
 
-                let output_uid = child_value(connection, "connRefOutput").unwrap_or("");
-                let from_port = from.outputs.iter().find(|(uid, _)| uid == output_uid).or(from.outputs.first()).map(|(_, port)| port.clone());
-                let Some(from_port) = from_port else {
-                    self.warnings.add(format!("graph `{name}`: a wire from a node with no outputs was dropped"));
-                    continue;
-                };
+                let Some(from_port) = wire_source(from, child_value(connection, "connRefOutput"), &name, self.warnings) else { continue };
 
                 let port = if graph.nodes.get(to.index).is_some_and(|node| node.input_values.contains_key(sbs_input))
                     && child_value(connection, "materialcraftNativeInput") != Some("1")
                 {
                     Some(sbs_input.to_string())
                 } else {
-                    to.inputs.get(sbs_input).cloned().or_else(|| graph.nodes.get(to.index).and_then(|node| super::image_input::read(&node.def, sbs_input)))
+                    to.inputs
+                        .get(sbs_input)
+                        .cloned()
+                        .or_else(|| graph.nodes.get(to.index).and_then(|node| super::image_input::read(&node.def, sbs_input)))
                 };
                 let to_port = match port {
                     Some(port) => port,
@@ -469,7 +455,8 @@ impl<'text> SbsReader<'text, '_> {
                                     continue;
                                 }
 
-                                let known = known_ports.get_or_insert_with(|| instance.inputs.iter().map(|p| p.identifier.clone()).collect::<HashSet<_>>());
+                                let known =
+                                    known_ports.get_or_insert_with(|| instance.inputs.iter().map(|p| p.identifier.clone()).collect::<HashSet<_>>());
                                 if !known.contains(sbs_input) {
                                     known.insert(sbs_input.to_string());
                                     instance.inputs.push(materialcraft_core::GraphPort { identifier: sbs_input.into(), type_code: 1 });
@@ -614,7 +601,8 @@ impl<'text> SbsReader<'text, '_> {
                             self.read_filter_params(node, filter, params, &graph_name);
                             if matches!(filter.def, "bitmap" | "svg")
                                 && !node.params.contains_key("resource")
-                                && let Some(reference) = child_value(implementation, "materialcraftUnresolvedResource").filter(|value| !value.is_empty())
+                                && let Some(reference) =
+                                    child_value(implementation, "materialcraftUnresolvedResource").filter(|value| !value.is_empty())
                             {
                                 self.warnings.add(format!("graph {graph_name}: unresolved image reference {reference}"));
                                 node.params.insert("unresolved_resource".into(), Value::Text(reference.into()));
@@ -647,9 +635,10 @@ impl<'text> SbsReader<'text, '_> {
                                 node.base.format_mode = ParameterInheritance::RelativeToParent;
                             }
                             if filter.sbs == "fxmaps"
-                                && let Some(pattern) = child_element(implementation, "paramsGraphs").and_then(|graphs| child_element(graphs, "paramsGraph"))
+                                && let Some(pattern) =
+                                    child_element(implementation, "paramsGraphs").and_then(|graphs| child_element(graphs, "paramsGraph"))
                             {
-                                match super::pattern_graph::read(pattern) {
+                                match super::pattern_graph::read(pattern, &mut self.pattern_function_nodes_left) {
                                     Ok(pattern) => {
                                         node.params.insert("pattern".into(), Value::PatternGraph(Box::new(pattern)));
                                     }
@@ -683,7 +672,13 @@ impl<'text> SbsReader<'text, '_> {
         }
     }
 
-    pub(super) fn read_instance(&mut self, graph: &mut Graph, implementation: XmlNode<'_, 'text>, pos: [f32; 2], output_uids: &[(String, bool)]) -> ReadNode {
+    pub(super) fn read_instance(
+        &mut self,
+        graph: &mut Graph,
+        implementation: XmlNode<'_, 'text>,
+        pos: [f32; 2],
+        output_uids: &[(String, bool)],
+    ) -> ReadNode {
         let graph_name = graph.name.clone();
         let url = child_value(implementation, "path").unwrap_or("");
         let (mut path, dependency) = self.resolve_reference(url);
@@ -727,7 +722,10 @@ impl<'text> SbsReader<'text, '_> {
                         .into_iter()
                         .flat_map(|outputs| children_named(outputs, "compOutput"))
                         .map(|output| {
-                            (child_value(output, "uid").unwrap_or(""), child_value(output, "comptype").and_then(|code| code.parse().ok()).unwrap_or(1))
+                            (
+                                child_value(output, "uid").unwrap_or(""),
+                                child_value(output, "comptype").and_then(|code| code.parse().ok()).unwrap_or(1),
+                            )
                         })
                         .collect();
                     node.instance = Some(materialcraft_core::GraphInstance {
@@ -745,7 +743,8 @@ impl<'text> SbsReader<'text, '_> {
                             .collect(),
                     });
                 }
-                let native = params.into_iter().flat_map(|p| children_named(p, "parameter")).filter(|p| super::base_parameters::base_parameter(*p).is_none());
+                let native =
+                    params.into_iter().flat_map(|p| children_named(p, "parameter")).filter(|p| super::base_parameters::base_parameter(*p).is_none());
                 let overrides = child_element(implementation, "materialcraftOverrides").into_iter().flat_map(|p| children_named(p, "parameter"));
                 for param in native.chain(overrides) {
                     let name = child_value(param, "name").unwrap_or("");
@@ -780,7 +779,7 @@ impl<'text> SbsReader<'text, '_> {
             } else if let Some(value) = to_param_value(like, &value, options) {
                 node.params.insert(id.to_string(), value);
             } else {
-                self.warnings.add(format!("`{}`: parameter `{id}` has a value type MaterialCraft can't read yet; kept the default", node.def));
+                self.warnings.add(format!("`{}`: parameter `{id}` has a value type that is not supported; the default is used", node.def));
             }
         }
         self.read_driver(node, id, matches!(like, Value::Function(_)), param, graph_name);
@@ -830,8 +829,11 @@ impl<'text> SbsReader<'text, '_> {
             node.params.insert("height_alpha".into(), Value::Bool(true));
         }
 
-        let filter_params: Vec<XmlNode> =
-            params.into_iter().flat_map(|p| children_named(p, "parameter")).filter(|p| !BASE_PARAMS.contains(&child_value(*p, "name").unwrap_or(""))).collect();
+        let filter_params: Vec<XmlNode> = params
+            .into_iter()
+            .flat_map(|p| children_named(p, "parameter"))
+            .filter(|p| !BASE_PARAMS.contains(&child_value(*p, "name").unwrap_or("")))
+            .collect();
         for param in &filter_params {
             let param_name = child_value(*param, "name").unwrap_or("");
 
@@ -934,6 +936,31 @@ pub(super) fn push_node<'g>(graph: &'g mut Graph, def: &str, pos: [f32; 2]) -> (
     (id, index, graph.nodes.last_mut())
 }
 
+fn read_parent_size(graph: &mut Graph, raw: Option<&str>, warnings: &mut Warnings) {
+    if let Some((width, height)) = raw.and_then(|value| value.split_once('x')) {
+        let parsed = [width, height].map(|side| side.trim().parse::<i64>());
+        let allowed = i64::from(MIN_SIZE_LOG2)..=i64::from(MAX_SIZE_LOG2);
+        let valid = parsed.iter().all(|side| side.as_ref().is_ok_and(|side| allowed.contains(side)));
+        graph.size = parsed.map(|side| side.unwrap_or(10).clamp(*allowed.start(), *allowed.end()) as u32);
+        if valid {
+            return;
+        }
+    }
+    warnings.add(format!("graph `{}` has an invalid defaultParentSize", graph.name));
+}
+
+fn wire_source(from: &ReadNode, uid: Option<&str>, graph: &str, warnings: &mut Warnings) -> Option<String> {
+    let exact = from.outputs.iter().find(|(output, _)| output == uid.unwrap_or_default());
+    if exact.is_none()
+        && let Some(uid) = uid
+    {
+        warnings.add(format!("graph `{graph}`: connRefOutput `{uid}` does not match a source output"));
+    } else if from.outputs.is_empty() {
+        warnings.add(format!("graph `{graph}`: a wire from a node with no outputs was dropped"));
+    }
+    exact.or(from.outputs.first()).map(|(_, port)| port.clone())
+}
+
 /// Join the graph output declaration to its export settings by UID.
 pub(super) fn read_graph_outputs(element: XmlNode, dependencies: &HashMap<String, String>) -> HashMap<String, OutputBridge> {
     // User data, export format and mipmaps live with the output's root entry, matched by the output's uid
@@ -965,7 +992,7 @@ pub(super) fn read_graph_outputs(element: XmlNode, dependencies: &HashMap<String
     outputs
 }
 
-/// Read both bare identifiers and the expression spelling emitted by older MaterialCraft saves.
+/// Read both bare identifiers and the expression spelling that older `.mcraft` files have.
 fn graph_type(value: &str) -> &str {
     value.strip_prefix("string(\"").and_then(|inner| inner.strip_suffix("\")")).unwrap_or(value)
 }

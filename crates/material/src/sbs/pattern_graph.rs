@@ -1,14 +1,20 @@
-use materialcraft_core::{FunctionGraph, PatternGraph, PatternNode, PatternNodeKind, Value};
+use materialcraft_core::{PatternGraph, PatternNode, PatternNodeKind, Value};
 use roxmltree::Node as XmlNode;
 use std::collections::BTreeMap;
-use std::fmt::Write;
 
-use super::node_parameter::param_xml;
+use super::function_graph;
 use super::sbs_value::{sbs_constant, to_natural_value};
-use super::xml::{child_element, child_value, children_named, parse_floats, xml_escape};
-use super::{function_graph, sbs_writer::SbsWriter};
+use super::xml::{child_element, child_value, children_named, parse_floats};
 
-pub(super) fn read(element: XmlNode<'_, '_>) -> Result<PatternGraph, String> {
+/// The values and functions of each `paramsGraphData` element, by its uid and the parameter's name.
+type PatternData<'a> = BTreeMap<&'a str, ParameterRecord>;
+
+struct ParameterRecord {
+    parameters: BTreeMap<String, Value>,
+    function_nodes: usize,
+}
+
+fn read_data<'a>(element: XmlNode<'a, '_>) -> Result<PatternData<'a>, String> {
     let mut data = BTreeMap::new();
     for element in child_element(element, "paramsGraphDatas").into_iter().flat_map(|data| children_named(data, "paramsGraphData")) {
         let uid = child_value(element, "uid").ok_or("pattern data has no uid")?;
@@ -23,19 +29,30 @@ pub(super) fn read(element: XmlNode<'_, '_>) -> Result<PatternGraph, String> {
 
             parameters.insert(name.to_string(), value);
         }
-        if data.insert(uid, parameters).is_some() {
+        let function_nodes = parameters
+            .values()
+            .filter_map(|value| match value {
+                Value::Function(function) => Some(function.nodes.len()),
+                _ => None,
+            })
+            .sum();
+        if data.insert(uid, ParameterRecord { parameters, function_nodes }).is_some() {
             return Err("duplicate pattern data uid".into());
         }
     }
+    Ok(data)
+}
 
-    let mut graph = PatternGraph {
-        root: child_value(element, "rootnode").and_then(|id| id.parse().ok()),
-        nodes: Vec::new(),
-        annotations: super::canvas::read_embedded(element),
-    };
+pub(super) fn read(element: XmlNode<'_, '_>, function_nodes_left: &mut usize) -> Result<PatternGraph, String> {
+    let data = read_data(element)?;
+    let mut graph =
+        PatternGraph { root: child_value(element, "rootnode").and_then(|id| id.parse().ok()), nodes: Vec::new(), annotations: Default::default() };
     for element in child_element(element, "paramsGraphNodes").into_iter().flat_map(|nodes| children_named(nodes, "paramsGraphNode")) {
         let id = child_value(element, "uid").and_then(|id| id.parse().ok()).ok_or("invalid pattern node uid")?;
-        let kind = PatternNodeKind::ALL.into_iter().find(|kind| Some(kind.native_id()) == child_value(element, "type")).ok_or("unknown pattern node type")?;
+        let kind = PatternNodeKind::ALL
+            .into_iter()
+            .find(|kind| Some(kind.native_id()) == child_value(element, "type"))
+            .ok_or("unknown pattern node type")?;
         let mut children = vec![None; kind.child_count()];
         for connection in child_element(element, "connections").into_iter().flat_map(|connections| children_named(connections, "connection")) {
             let identifier = child_value(connection, "identifier").ok_or("missing pattern child port")?;
@@ -46,9 +63,13 @@ pub(super) fn read(element: XmlNode<'_, '_>) -> Result<PatternGraph, String> {
             }
         }
 
-        let parameters = child_value(element, "data").and_then(|uid| data.get(uid)).cloned();
+        let parameters = child_value(element, "data").and_then(|uid| data.get(uid));
         let parameters = match parameters {
-            Some(parameters) => parameters,
+            Some(record) => {
+                *function_nodes_left =
+                    function_nodes_left.checked_sub(record.function_nodes).ok_or("cloned pattern functions exceed the document node limit")?;
+                record.parameters.clone()
+            }
             None if kind == PatternNodeKind::Dot => BTreeMap::new(),
             None => return Err("missing pattern data".into()),
         };
@@ -63,90 +84,4 @@ pub(super) fn read(element: XmlNode<'_, '_>) -> Result<PatternGraph, String> {
     }
     graph.validate()?;
     Ok(graph)
-}
-
-pub(super) fn write(graph: &PatternGraph, writer: &mut SbsWriter) -> Result<String, String> {
-    graph.validate()?;
-    let identifiers: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, (writer.next_uid(), writer.next_uid()))).collect();
-    let mut output = format!("<paramsGraphs><paramsGraph><name v=\"\"/><uid v=\"{}\"/>", writer.next_uid());
-    if let Some((root, _)) = graph.root.and_then(|root| identifiers.get(&root)) {
-        let _ = write!(output, "<rootnode v=\"{root}\"/>");
-    }
-    output.push_str("<paramsGraphDatas>");
-    for node in &graph.nodes {
-        let (_, data) = identifiers.get(&node.id).ok_or("missing pattern uid")?;
-        let _ = write!(output, "<paramsGraphData><uid v=\"{data}\"/><type v=\"{}\"/><parameters>", node.kind.native_id());
-        let definition = materialcraft_nodes::pattern::definition(node.kind).ok_or("missing pattern definition")?;
-        let mut parameters: BTreeMap<_, _> = definition.params.iter().map(|parameter| (parameter.id.to_string(), parameter.default.clone())).collect();
-        parameters.extend(node.parameters.clone());
-        if node.kind == PatternNodeKind::Quadrant
-            && let Some(luminosity @ Value::Float(_)) = parameters.get_mut("opacity")
-        {
-            // The literal swatch has four components. A scalar expression preserves the
-            // luminosity in both grayscale and color patterns when the package is reopened.
-            *luminosity = Value::Function(Box::new(FunctionGraph::constant(luminosity.clone())));
-        }
-        for (name, value) in &parameters {
-            if let Value::Function(function) = value {
-                let function = function_graph::write(function, writer)?;
-                let _ = write!(output, "<parameter><name v=\"{}\"/><paramValue>{function}</paramValue></parameter>", xml_escape(name));
-            } else {
-                output.push_str(&param_xml(name, value).ok_or("invalid pattern parameter")?);
-            }
-        }
-        output.push_str("</parameters></paramsGraphData>");
-    }
-    output.push_str("</paramsGraphDatas><paramsGraphNodes>");
-    for node in &graph.nodes {
-        let (uid, data) = identifiers.get(&node.id).ok_or("missing pattern uid")?;
-        let _ = write!(
-            output,
-            "<paramsGraphNode><uid v=\"{uid}\"/><type v=\"{}\"/><data v=\"{data}\"/><GUILayout><gpos v=\"{} {} 0\"/></GUILayout><connections>",
-            node.kind.native_id(),
-            node.position[0],
-            node.position[1]
-        );
-        for (slot, child) in node.children.iter().enumerate() {
-            if let Some((uid, _)) = child.and_then(|child| identifiers.get(&child)) {
-                let port = node.kind.child_port(slot).ok_or("invalid pattern child slot")?;
-                let _ = write!(output, "<connection><identifier v=\"{port}\"/><connRef v=\"{uid}\"/></connection>");
-            }
-        }
-        output.push_str("</connections></paramsGraphNode>");
-    }
-    output.push_str("</paramsGraphNodes>");
-    if !graph.annotations.is_empty() {
-        super::canvas::write_items(&mut output, &graph.annotations.frames, &graph.annotations.comments, &graph.annotations.pins, writer);
-    }
-    output.push_str("</paramsGraph></paramsGraphs>");
-    Ok(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quadrant_scalar_luminosity_uses_a_scalar_function_on_save() {
-        let mut graph = PatternGraph::with_root(PatternNodeKind::Quadrant);
-        let original_swatch = Value::Float4([0.25, 0.5, 0.75, 0.875]);
-        let child = graph.add(PatternNodeKind::Quadrant).unwrap();
-        graph.nodes[0].children[1] = Some(child);
-        graph.nodes[0].parameters.insert("opacity".into(), Value::Float(-0.3125));
-        graph.nodes[1].parameters.insert("opacity".into(), original_swatch.clone());
-        let mut writer = SbsWriter { last_uid: 10, external_packages: BTreeMap::new() };
-        let xml = write(&graph, &mut writer).unwrap();
-        let document = roxmltree::Document::parse(&xml).unwrap();
-        let stored = read(document.root_element().first_element_child().unwrap()).unwrap();
-
-        // A literal swatch accepts four components. A one-component function keeps scalar
-        // luminosity semantics in both color modes, including values outside the unit range.
-        let Value::Function(function) = &stored.nodes[0].parameters["opacity"] else { panic!("expected a scalar function") };
-        let scalar = function.node(function.output.unwrap()).unwrap();
-        assert_eq!(scalar.op, "const_float1");
-        assert_eq!(scalar.type_code, 256);
-        assert_eq!(scalar.value, Some(Value::Float(-0.3125)));
-        assert_eq!(function.nodes.len(), 1);
-        assert_eq!(stored.nodes[1].parameters["opacity"], original_swatch);
-    }
 }
