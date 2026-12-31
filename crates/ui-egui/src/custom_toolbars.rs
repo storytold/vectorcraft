@@ -1151,19 +1151,19 @@ pub(crate) fn command_query_id(id: u32) -> egui::Id {
 }
 
 /// Add Tool…, in the footer of the toolbar with id `id`, after the toolbar's command buttons
-/// ([`command_button`]): the + button opens a menu where, under Remove Tool, a click takes one of the
-/// toolbar's tools out; then every tool under the All Tools drawer's headings, where a click adds one
+/// ([`command_button`]). With `addToolSubmenus` off, the + button opens a menu where, under Remove Tool, a click takes
+/// one of the toolbar's tools out; then every tool under the All Tools drawer's headings, where a click adds one
 /// at the end (dimmed: in the toolbar already); then, under Remove Command, the toolbar's command
 /// buttons by their full names, which a click takes out, and the Add Command submenu: a search field
 /// over the Command Palette's results other than tools and the menu bar's items, whose first
 /// [`COMMAND_RESULTS`] matches a click adds at the end (dimmed: on the toolbar already), and the Add
-/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). The menu opens beside `placed`,
+/// Menu Item submenu: the menu bar's items in their menus ([`menu_item_rows`]). With `addToolSubmenus` on, as it is by
+/// default, Remove Tool and Remove Command come first, followed by the Add Tool, Add Command and Add Menu Item
+/// submenus, and Add Tool has a submenu for each heading. The menu opens beside `placed`,
 /// level with the + button, after the toolbar in reading order, or before it when it does not fit after it and there is
 /// more room before, or under or over the + button's row when it fits on neither side. `looks`: the
 /// toolbar's command buttons ([`command_looks`]); `columns`: the rail's columns; `measured`: the rail
 /// measures its footer, which draws the buttons alone; `placed`: where the dock shows the toolbar, none while it measures.
-/// With `addToolSubmenus` on, the menu shows its available removal commands first, followed by the Add Tool,
-/// Add Command, and Add Menu Item submenus; Add Tool has a submenu for each heading.
 pub(crate) fn add_menu(
     app: &mut VectorcraftApp,
     ui: &mut egui::Ui,

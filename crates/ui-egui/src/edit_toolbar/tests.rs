@@ -447,11 +447,22 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
 }
 
 /// The + menu of a toolbar made with New Toolbar opens beside the toolbar, level with the + button, without covering the
-/// toolbar. Escape closes it, and a tool picked there is added at the end.
+/// toolbar. Escape closes it, and a tool picked there is added at the end. With the tools in submenus, as they are by
+/// default, it opens and closes the same way.
 #[test]
 fn the_add_tool_menu_opens_beside_the_toolbar() {
+    opens_beside_the_toolbar(true);
+    opens_beside_the_toolbar(false);
+}
+
+/// Checks [`the_add_tool_menu_opens_beside_the_toolbar`] with Add Tool… Menu in Submenus on or off.
+fn opens_beside_the_toolbar(submenus: bool) {
     let mut app = app();
-    single_list(&mut app);
+    if submenus {
+        assert!(app.session.prefs.add_tool_submenus, "submenus are the default");
+    } else {
+        single_list(&mut app);
+    }
     let ctx = ctx();
     app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
     // The menu opened with a click on the + button at `time`, checked to be beside the toolbar: what is drawn, and the
@@ -476,6 +487,9 @@ fn the_add_tool_menu_opens_beside_the_toolbar() {
     // The closing animation may leave a named menu node. Check the framework's open popup state.
     settle(&mut app, &ctx, 1.5);
     assert!(craft::ui::runtime::overlay::open_popups(&ctx).is_empty(), "Escape closes the Add Tool menu");
+    if submenus {
+        return;
+    }
 
     let (nodes, menu) = open(&mut app, 2.0);
     let lasso = named(&nodes, "Lasso Tool").into_iter().find(|r| menu.contains(r.center())).expect("Lasso Tool in the menu");

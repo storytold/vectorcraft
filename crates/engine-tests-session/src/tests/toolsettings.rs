@@ -757,6 +757,16 @@ fn add_tool_submenus_is_on_by_default_and_a_saved_off_is_turned_on_once() {
         next
     };
     assert!(session().prefs.add_tool_submenus, "a fresh session");
+    // As version 0.27.0 saves them: neither key.
+    let mut released = Prefs::default().to_json();
+    for key in ["defaultsVersion", "addToolSubmenus"] {
+        released.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    assert!(load(released).prefs.add_tool_submenus, "saved by version 0.27.0");
+    let mut current = Prefs::default().to_json();
+    current["defaultsVersion"] = json!(3);
+    current["addToolSubmenus"] = json!(false);
+    assert!(!load(current).prefs.add_tool_submenus, "an off saved with version 3 is the user's");
     for saved in [None, Some(false), Some(true)] {
         let mut prefs = Prefs::default().to_json();
         prefs["defaultsVersion"] = json!(2);

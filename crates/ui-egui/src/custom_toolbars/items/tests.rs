@@ -117,6 +117,13 @@ fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     assert!(!on.shows("Lasso Tool"), "the tools are in the submenus of their headings");
     on.click_menu_item("Select");
     on.frame();
+    assert!(on.menu_item_enabled("Lasso Tool"));
+    // The tool is under Remove Tool too: its row in the submenu is level with Lasso Tool's column.
+    let column = on.menu_item_center("Lasso Tool").x;
+    let dimmed = on.rects("Magic Wand Tool").into_iter().find(|row| row.x_range().contains(column)).expect("the tool is under Select");
+    on.click_at(dimmed.center());
+    on.frame();
+    assert_eq!(on.app().ui.custom_toolbars[0].slots, [["magicWand"]], "a click on its dimmed row under Select adds nothing");
     on.click_menu_item("Lasso Tool");
     on.frame();
     let slots = on.app().ui.custom_toolbars[0].slots.clone();
