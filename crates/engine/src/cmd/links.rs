@@ -7871,6 +7871,12 @@ impl Session {
         as_caller(st, || located_path(link, LinkBase::of(st)))
     }
 
+    /// [`Self::linked_file`], and `None` too for a file that can't be read.
+    pub fn readable_linked_file(&self, id: u64) -> Option<String> {
+        let st = self.active()?;
+        self.linked_file(id).filter(|path| as_caller(st, || fileio::read_file_head(path, 1).is_ok()))
+    }
+
     /// Whether Edit Original can open the file of `link`, a link of the active document: it is found
     /// ([`Self::linked_file`]) and can be read.
     pub fn edit_original_file_exists(&self, link: &LinkInfo) -> bool {

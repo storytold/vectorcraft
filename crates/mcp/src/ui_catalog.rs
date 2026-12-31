@@ -2450,7 +2450,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.findLinksInFolder",
         "Find Linked Files in Folder…",
         "",
-        "{folder?, ids?: [image or placed document ids]} the Links panel's Find in Folder…: asks for a folder (or takes folder), then opens Find Linked Files (dialog `findLinks`) looking in it and its subfolders for the files of linked objects `ids` (default: the selected linked images and placed documents, else every missing file; links.findFiles). An error when there is nothing to look for. Disabled where there is no folder picker (the web)",
+        "{folder?, ids?: [image or placed document ids]} the Links panel's Find in Folder…: asks for a folder (or takes folder), then opens Find Linked Files (dialog `findLinks`) looking in it and its subfolders for the files of linked objects `ids` (default: the selected linked images and placed documents; with an empty list or nothing selected, every missing file; links.findFiles). An error when there is nothing to look for. Disabled where there is no folder picker (the web)",
     ),
     (
         "ui.cutDialog",
