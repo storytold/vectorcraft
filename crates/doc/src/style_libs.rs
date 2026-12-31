@@ -314,7 +314,7 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
 /// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
 /// has its Pucker & Bloat amounts halved and its built-in painted styles given the looks they have
-/// today ([`crate::painted_styles`]), and one before version 4 its Scribble angles negated. The
+/// today (as [`Document::migrate_painted_styles`](crate::Document::migrate_painted_styles) does), and one before version 4 its Scribble angles negated. The
 /// values of the pattern tiles' art are kept within their ranges ([`Node::keep_values_in_range`]). The styles and that
 /// art are unlinked from the swatches and graphic styles a file can name ([`GraphicStyle::standalone`], [`unlink_art`]).
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {

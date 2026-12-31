@@ -144,7 +144,8 @@ impl Document {
     /// built-in painted style of that time the look the style has today, in the art, symbols,
     /// patterns (and the one being edited as it was), graph designs, opacity masks, Shaper edits,
     /// type paths, graphic styles and brushes. `generator` gives the app named in the file and is
-    /// called only when there is such an appearance. Call it before the conversions that bring the
+    /// called only when there is such an appearance. A document of version 4 or later stays as it is,
+    /// as only 0.28 and later write one. Call it before the conversions that bring the
     /// document to today's version.
     pub fn migrate_painted_styles(&mut self, generator: impl FnOnce() -> Option<String>) {
         if self.version >= FULL_AMOUNT_SINCE {
