@@ -550,6 +550,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the Color Wheel panel's Show Opacity sets the opacity of the fill, stroke, gradient stop or freeform point it edits (part of #978), score and hours unchanged;
 
+- expanded gradients and outlined gradient strokes keep their spot inks on their plates, with a warning where they can't (`printplates.rs`: `an_expanded_gradient_prints_on_its_own_plates`, `an_outlined_stroke_gradient_prints_on_its_own_plates`, `expand_says_what_it_does_to_the_inks_of_a_gradient`), score and hours unchanged;
+
 - gradient stop editor color-mode menu (#7918)
 
 <a id="parity-area-strokes-brushes-width-profiles"></a>
@@ -634,7 +636,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - an area type frame edits as a path: direction handles, live corners, and anchors added or removed with the Pen: written in the open pull request [#11453](https://github.com/storytold/vectorcraft/pull/11453), not in `main` yet;
 
-- Type on a path has the Gravity effect, which points the vertical edges at the path's center. A glyph stands as with Rainbow when the middle of its baseline is at the center or the line from the center runs along the path or nearly so. Every effect keeps joined letters together. With 3D Ribbon, Stair Step and Gravity, each joined word stands as one block with the middle of its baseline on the path. Gravity leans the whole block from that point. See `crates/text/src/tests/path_effects.rs`.
+- Type on a path has the Gravity effect, which points the vertical edges at the path's center. A glyph that does not join stands as with Rainbow when the middle of its baseline is at the center or the line from the center runs along the path or nearly so. Every effect keeps the joined letters on one part of the path together. In horizontal type, Rainbow, Skew and Gravity bend each joined letter along the path, and 3D Ribbon and Stair Step place each joined word in one block, or in one block for each separate part of a compound path that it runs over. The middle of the block's baseline is on the path when Align to Path is Baseline; the other settings move the block off it. Under Gravity, a joined letter's vertical edges point at the center all along the letter. They stand across the path where it runs straight through the center and lie along the path where a curve passes through the center. On a circle, Gravity looks like Rainbow. See `crates/text/src/tests/path_effects.rs`.
 
 - keeping font sizes when a group is scaled is a request, not a documented feature, and is not counted;
 

@@ -119,7 +119,7 @@ pub use export::{
     unused_option_notes, write_native_with,
 };
 pub(crate) use export::{
-    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
+    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, png_dimensions, rasterize_band_fallback_over,
     uncut_strokes_warning_over, writes_blend_loss,
 };
 pub(crate) use load::clear_resolved_preview_notices;
@@ -177,9 +177,10 @@ pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Readi
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use save::COPY_INCOMPLETE;
 pub use save::{
-    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
-    file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
-    save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, add_save_warnings, dialog_folder, documents_dialog_folder,
+    export_folder, file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters,
+    save_format, save_job, save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder,
+    templates_folder,
 };
 pub(crate) use save::{job_for, save_to_new_names, tells_of_previews};
 pub use screens::{
@@ -290,7 +291,7 @@ pub use formats::{
     UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
     label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, read_formats, readable_format,
-    readable_format_for_name, reads_as_dwg, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
+    readable_format_for_name, reads_as_dwg, title_stem, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
 };
 pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads, writes};
 

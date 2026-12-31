@@ -1625,6 +1625,28 @@ fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
 }
 
 #[test]
+fn a_ppi_or_scale_under_the_limit_reports_the_written_size() {
+    let mut s = session(200.0, 100.0, 1);
+    for (key, requested) in [("ppi", 0.36), ("scale", 0.005)] {
+        let mut p = json!({"format": "png"});
+        p[key] = json!(requested);
+        let r = s.execute("document.export", &p).unwrap();
+        assert_eq!(rgba(&b64(&r)).dimensions(), (2, 1), "{p}");
+        let note = format!("{key} {requested} needs less than 0.01 pixels per point: artboard 1 was written 2 × 1 px");
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+    }
+    // Only the option that sets the size can trigger the warning.
+    for p in [
+        json!({"format": "png", "scale": 0.01}),
+        json!({"format": "png", "ppi": 72, "scale": 0.005}),
+        json!({"format": "png", "width": 2, "ppi": 0.36}),
+    ] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
+}
+
+#[test]
 fn a_width_or_height_that_is_not_a_positive_number_is_refused() {
     let mut s = session(200.0, 100.0, 1);
     for (p, msg) in [

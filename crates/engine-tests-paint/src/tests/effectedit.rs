@@ -336,6 +336,41 @@ fn a_batch_checks_scribble_angle_before_saving() {
     assert!(!path.exists(), "the preview is checked before the save");
 }
 
+/// The word for a Pucker & Bloat's amount is checked before a batch saves a file, also in saved steps.
+#[test]
+fn a_batch_checks_the_pucker_and_bloat_word_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-pucker-word");
+    let path = dir.join("pucker.vectorcraft");
+    let (mut s, id) = session_with_rect();
+    run(&mut s, "effect.apply", json!({"effect": "distort.puckerBloat", "ids": [id.0], "item": null}));
+    let batch = json!({"commands": [
+        {"command": "file.saveAs", "params": {"path": path, "modified": 2_000_000_100}},
+        {"command": "effect.setParams", "params": {"index": 0, "ids": [id.0], "item": null, "params": {"amount": 45}, "puckerBloatAmount": "most"}}
+    ]});
+    for saved in [false, true] {
+        let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+        let err = ran.unwrap_err().to_string();
+        assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
+        assert!(!path.exists(), "saved: {saved}");
+    }
+    // An apply takes its amount as given, so only `full` may be beside it.
+    for (command, name) in [("effect.apply", "effect"), ("appearance.addEffect", "id")] {
+        for word in ["most", "half"] {
+            let apply = json!({name: "distort.puckerBloat", "params": {"amount": 45}, "puckerBloatAmount": word});
+            let batch = json!({"commands": [batch["commands"][0], {"command": command, "params": apply}]});
+            for saved in [false, true] {
+                let ran = if saved { s.replay("command.batch", &batch) } else { s.execute("command.batch", &batch) };
+                let err = ran.unwrap_err().to_string();
+                assert!(err.contains(command) && err.contains("`puckerBloatAmount` must be full"), "{word}, saved: {saved}: {err}");
+                assert!(!path.exists(), "{command}, {word}, saved: {saved}");
+            }
+        }
+    }
+    let shadow = json!({"effect": "stylize.dropShadow", "ids": [id.0], "item": null, "puckerBloatAmount": "most"});
+    s.replay("effect.apply", &shadow).unwrap();
+    assert_eq!(node(&s, id).appearance.effects.len(), 2, "another effect's step does not read the word");
+}
+
 /// The steps of an `action.batch` inside a batch are checked before the outer batch saves a file.
 #[test]
 fn a_batch_checks_the_steps_of_an_action_batch_in_it_before_saving() {

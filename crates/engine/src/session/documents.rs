@@ -853,10 +853,11 @@ impl Session {
     /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
     /// first, as one undo step; under another interaction, the document on show is laid out. While a
     /// script, a plug-in call or a tool holds the documents, they stay as they are, and a copy laid out
-    /// in the fonts now is written ([`Session::with_layout_now`]).
+    /// in the fonts now is written ([`Session::with_layout_now`]). An error, with the documents as they
+    /// were, when the work around it is canceled while it waits.
     pub fn finish_fonts(&mut self) -> Result<()> {
         if self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         self.poll_fonts();
         if self.holds_type_layout() {
