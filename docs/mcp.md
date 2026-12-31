@@ -32215,8 +32215,10 @@ when that 3D effect builds nothing before the bend, and where an object around i
 a group with a Pathfinder effect does. A composite print that flattens transparency with `advanced.overprints` set to
 `simulate` draws such type as the canvas does, in an envelope or not, and leaves out the overprints of its characters,
 which paint nothing there. It still draws the outlines, which the characters paint, in a group or layer with a fill or
-stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape, in a repeat, blend
-or symbol instance with effects, and in a symbol instance in perspective on the page. The own geometry
+stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape or Shaper group,
+for the fills and strokes of type that is a clipping path, in a repeat, blend or symbol instance with effects, and in a
+symbol instance in perspective on the page. In an envelope, a repeat, blend or symbol instance whose only effects are
+raster effects and color adjustments on the object itself keeps such type as the canvas draws it. The own geometry
 effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the

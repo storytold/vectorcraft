@@ -552,19 +552,21 @@ impl ClearArt {
 /// Does `node` draw from the outlines of the type in it, which its characters paint? A compound shape, a Shaper
 /// group and a group or layer with a fill or stroke of its own do, and one with effects that do not reshape
 /// the faces of its members ([`effects::reshapes_three_d_members`]). So does a symbol instance or live object
-/// with effects, also on its fill or stroke, but not an envelope, which bends such type as one object.
-fn takes_outlines(node: &Node) -> bool {
+/// with effects, also on its fill or stroke, but not an envelope, which bends such type as one object. An
+/// envelope around `node` (`in_envelope`) bends the type in such an instance or live object so too, and puts
+/// the raster effects and color adjustments of `node` itself on the bent art, so those do not count there.
+fn takes_outlines(node: &Node, in_envelope: bool) -> bool {
     let shown = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
-    let own = shown(&node.appearance.effects);
+    let on_bent_art = |id: &str| in_envelope && (effects::is_raster(id) || effects::is_adjustment(id));
     match &node.kind {
         NodeKind::Envelope { .. } | NodeKind::Text(_) => false,
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             effects::has_pathfinder(node)
                 || effects::has_own_paint(node)
                 || node.extras().shaper.is_some()
-                || (own && !effects::reshapes_three_d_members(node))
+                || (shown(&node.appearance.effects) && !effects::reshapes_three_d_members(node))
         }
-        _ => own || node.appearance.items.iter().any(|i| shown(i.effects())),
+        _ => node.appearance.effects.iter().any(|e| e.visible && !on_bent_art(&e.id)) || node.appearance.items.iter().any(|i| shown(i.effects())),
     }
 }
 
@@ -597,7 +599,7 @@ impl Surroundings {
         let (frames, left_out) = self.frames.in_members_of(node, false);
         let members = Self {
             in_envelope: self.in_envelope || matches!(node.kind, NodeKind::Envelope { .. }),
-            gives_outlines: self.gives_outlines || takes_outlines(node),
+            gives_outlines: self.gives_outlines || takes_outlines(node, self.in_envelope),
             in_repeat: self.in_repeat || matches!(node.kind, NodeKind::Repeat(_)),
             frames,
             painted_around: self.painted_around && matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
@@ -795,7 +797,7 @@ impl<'a> CharacterOutlines<'a> {
             return Ok(());
         }
         if matches!(node.kind, NodeKind::Blend { .. }) {
-            around.gives_outlines |= takes_outlines(node);
+            around.gives_outlines |= takes_outlines(node, around.in_envelope);
             let Some(mut art) = self.expand_character_blend(node, depth, 0)? else { return Ok(()) };
             super::live::fix_ids(placed, &mut art);
             *node = Arc::new(art);
@@ -1064,7 +1066,7 @@ impl<'a> CharacterOutlines<'a> {
         let flat = depth.leaves_flat();
         // Live objects are made from art that is on its plane.
         depth.in_live |= live::is_live(node);
-        depth.gives_outlines |= takes_outlines(node);
+        depth.gives_outlines |= takes_outlines(node, depth.in_envelope);
         if self.stays_type(node, depth) {
             return Ok(());
         }
