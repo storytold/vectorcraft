@@ -791,6 +791,91 @@ fn windows_deferred_canvas_paste_bindings_keep_the_original_offer() {
     check(&frames.ctx, Key::P, Modifiers { shift: true, ..ctrl });
 }
 
+/// A paste key after Cut or Copy under a key of the user's own in one input batch reads what that Cut or Copy put on
+/// the clipboard, as after Ctrl+X, not the offer from before it.
+#[test]
+fn windows_paste_after_a_remapped_cut_or_copy_reads_what_it_published() {
+    use craft::keymap::{CommandDef, CommandRef, Overrides, Scope};
+    use craft::ui::runtime::commands::{self, AppCatalog, CommandInput};
+    use craft::ui::testing::Frames;
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: None };
+    for id in ["edit.cut", "edit.copy"] {
+        let catalog =
+            AppCatalog::new(vec![CommandDef::new(CommandRef::new(id), "Remapped", Scope::app())], 1).unwrap_or_else(|error| panic!("{error:?}"));
+        let mut overrides = Overrides::default();
+        assert!(overrides.insert(id, vec!["Cmd+Shift+K".into()]));
+        let mut frames = Frames::new();
+        frames.commands(CommandInput::new().catalog(catalog).overrides(Arc::new(overrides)));
+        frames.frame(Vec::new(), |_| {});
+        assert!(commands::keymap(&frames.ctx).is_some());
+
+        let mut route = host_services::WindowsClipboardKeys::default();
+        let (write, paste) = (press(Key::K, Modifiers { shift: true, ..ctrl }), press(Key::V, ctrl));
+        let mut raw = egui::RawInput { events: vec![write.clone(), paste], ..Default::default() };
+        let token = route.capture_native(ViewportId::ROOT, stamp(10));
+        route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 1, token }]);
+        let no_capture = || panic!("the paste key already has a receipt");
+        assert!(route.route(&frames.ctx, &mut raw, |_| true, no_capture, |_| panic!("the paste must wait")).is_none());
+        assert_eq!(raw.events, [write], "{id}");
+        route.publication_finished(ViewportId::ROOT, Some(stamp(12)));
+        frames.ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+
+        let mut read = vec![];
+        let mut raw = egui::RawInput::default();
+        route.route(
+            &frames.ctx,
+            &mut raw,
+            |_| true,
+            no_capture,
+            |offer| {
+                read.push(offer.map(|offer| offer.sequence));
+                Ok(None)
+            },
+        );
+        assert_eq!(read, [Some(12)], "{id}");
+    }
+}
+
+/// Ctrl+V bound to Copy is still a paste in a text field, which reads the clipboard the key was pressed with.
+#[test]
+fn a_windows_paste_key_bound_to_copy_keeps_its_receipt() {
+    use craft::keymap::{CommandDef, CommandRef, Overrides, Scope};
+    use craft::ui::runtime::commands::{AppCatalog, CommandInput};
+    use craft::ui::testing::Frames;
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let catalog =
+        AppCatalog::new(vec![CommandDef::new(CommandRef::new("edit.copy"), "Remapped", Scope::app())], 1).unwrap_or_else(|error| panic!("{error:?}"));
+    let mut overrides = Overrides::default();
+    assert!(overrides.insert("edit.copy", vec!["Cmd+V".into()]));
+    let mut frames = Frames::new();
+    frames.commands(CommandInput::new().catalog(catalog).overrides(Arc::new(overrides)));
+    frames.frame(Vec::new(), |_| {});
+
+    let mut route = host_services::WindowsClipboardKeys::default();
+    let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let paste = Event::Key { key: Key::V, physical_key: Some(Key::V), pressed: true, repeat: false, modifiers };
+    let mut raw = egui::RawInput { events: vec![paste], ..Default::default() };
+    let token = route.capture_native(ViewportId::ROOT, clipboard::ClipboardStamp { sequence: 10, owner: Some(1), formats: None });
+    route.receive_native(&raw, &[eframe::NativeKeyToken { event_index: 0, token }]);
+    let mut read = vec![];
+    route.route(
+        &frames.ctx,
+        &mut raw,
+        |_| true,
+        || panic!("the paste key already has a receipt"),
+        |offer| {
+            read.push(offer.map(|offer| offer.sequence));
+            Ok(None)
+        },
+    );
+    assert_eq!(read, [Some(10)]);
+}
+
 #[test]
 fn windows_editor_paste_without_text_preserves_the_textless_request() {
     use egui::{Event, Key, Modifiers};
@@ -1173,7 +1258,7 @@ fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_displa
 
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
-    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)
+    vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| *settings.ui)
 }
 
 /// Shortcut overrides an earlier version saved still load: its spellings, `panel:` keys, a cleared

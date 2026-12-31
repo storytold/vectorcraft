@@ -427,8 +427,11 @@ fn reshaped_envelopes(d: &Document, envs: &[NodeId]) -> Vec<NodeId> {
         Some(member_shapes(Some(d), &Node::group(NodeId(0), vec![Arc::new(n)])))
     };
     let mut expanded = d.clone();
-    // The command fails at an envelope that can't be expanded.
-    painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    // The command fails at an envelope that can't be expanded. Only the expansion that is kept warns of untrimmed
+    // loops.
+    vectorcraft_doc::stroke_geometry::without_lobe_fallback(|| {
+        painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    });
     painted
 }
 
@@ -487,6 +490,7 @@ pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
             sel.set(ids.iter().copied());
             Ok(ids)
         };
+        // test-lint: allow kept-box `expand_keeping_paint` keeps the boxes
         let (ids, wrap_dropped) = with_dropped(|| s.edit("Expand Envelope", expand))?;
         let mut reply = ids_json(&ids);
         report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::{CharStyle, RubySpan, TextKind, TextObject, TextRun};
 
-use crate::{FontDb, LentCompositeFonts, TextLayout};
+use crate::{FontDb, LentCompositeFonts, PositionedGlyph, TextLayout};
 
 /// A font as type names it: a family and a style.
 pub type FontName = (String, String);
@@ -85,12 +85,16 @@ impl FontDb {
 
     /// The fonts that the glyphs of each run of `t` are drawn in, for `t` laid out as `lay`: the
     /// run's own font, or in a composite font those of the parts that the characters with glyphs and the
-    /// Ruby readings fall in. A list marker takes the part of its paragraph's first character.
+    /// Ruby readings fall in. A list marker takes the part of its paragraph's first character, and a tab
+    /// leader that of its tab. The other glyphs without a character of their own, such as the hyphen at
+    /// the end of a broken line, count with the character that they follow.
     /// An inline graphic contributes only the fonts of its laid out readings.
     pub fn drawn_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
         let _fonts = self.lend_placed_fonts(t);
+        let controls = self.control_fonts(t, lay);
         let mut spans: Vec<Vec<(usize, usize)>> = vec![vec![]; t.runs.len()];
-        for g in lay.glyphs.iter().filter(|g| !g.off_path) {
+        let of_text = |i: usize, g: &PositionedGlyph| !g.off_path && (g.len > 0 || lay.marker_of(i).is_some());
+        for (_, g) in lay.glyphs.iter().enumerate().filter(|(i, g)| of_text(*i, g)) {
             if let Some(run) = spans.get_mut(g.run) {
                 run.push((g.byte, g.byte.saturating_add(g.len.max(1))));
             }
@@ -101,7 +105,7 @@ impl FontDb {
         }
         let mut start = 0;
         let mut fonts = Vec::with_capacity(t.runs.len());
-        for ((i, r), mut drawn) in t.runs.iter().enumerate().zip(spans) {
+        for (((i, r), mut drawn), control) in t.runs.iter().enumerate().zip(spans).zip(controls) {
             let at = start;
             start += r.text.len();
             if r.inline.is_some() {
@@ -119,7 +123,45 @@ impl FontDb {
             let shown = characters_in(&r.text, at, &drawn);
             let texts = std::iter::once(shown.as_str()).chain(readings.get(&i).into_iter().flatten().copied());
             let parts = texts.filter(|text| !text.is_empty()).filter_map(|text| self.composite_fonts_for(&r.style.font_family, text));
-            fonts.push(parts.flatten().collect());
+            fonts.push(parts.flatten().chain(control).collect());
+        }
+        fonts
+    }
+
+    /// For each run of `t` in a composite font, the fonts of the list markers and tab leaders drawn at
+    /// its control characters, which [`FontDb::composite_fonts_for`] leaves out. Only what the layout
+    /// of `t` draws counts. Empty when `t` can have none.
+    pub fn composite_control_fonts(&self, t: &TextObject) -> Vec<BTreeSet<FontName>> {
+        let _fonts = self.lend_placed_fonts(t);
+        let marks = t.para_styles().any(|p| p.list.is_some() || p.tabs.iter().any(|tab| !tab.leader.is_empty()));
+        if !marks || !t.runs.iter().any(|r| r.inline.is_none() && r.text.contains(char::is_control) && self.sets_in_parts(r)) {
+            return Vec::new();
+        }
+        self.control_fonts(t, &crate::layout(self, t))
+    }
+
+    /// [`Self::composite_control_fonts`] of `t` laid out as `lay`, one entry for each run.
+    fn control_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
+        let mut end = 0;
+        let mut starts = Vec::with_capacity(t.runs.len());
+        for r in &t.runs {
+            starts.push(end);
+            end += r.text.len();
+        }
+        let mut fonts = vec![BTreeSet::new(); t.runs.len()];
+        let mut seen = HashSet::new();
+        // The outline of a tab is its leader.
+        let inked = |i: usize, g: &PositionedGlyph| !g.off_path && (lay.marker_of(i).is_some() || g.len > 0 && !g.outline.elements().is_empty());
+        for (_, g) in lay.glyphs.iter().enumerate().filter(|(i, g)| inked(*i, g)) {
+            let (Some(r), Some(start), Some(found)) = (t.runs.get(g.run), starts.get(g.run), fonts.get_mut(g.run)) else { continue };
+            let typed = g.byte.checked_sub(*start).and_then(|at| r.text.get(at..)).and_then(|text| text.chars().next());
+            if let Some(c) = typed.filter(|c| c.is_control())
+                && r.inline.is_none()
+                && seen.insert((g.run, c))
+                && self.sets_in_parts(r)
+            {
+                found.extend(self.composite_part_of(&r.style.font_family, c));
+            }
         }
         fonts
     }
@@ -171,6 +213,11 @@ impl WrittenType {
         for r in t.runs.iter().filter(|r| r.inline.is_none() && !carried(&r.style)) {
             let own = || vec![(r.style.font_family.clone(), r.style.font_style.clone())];
             self.live_fonts.extend(db.composite_fonts_for(&r.style.font_family, &r.text).unwrap_or_else(own));
+        }
+        for (r, fonts) in t.runs.iter().zip(db.composite_control_fonts(t)) {
+            if !carried(&r.style) {
+                self.live_fonts.extend(fonts);
+            }
         }
     }
 

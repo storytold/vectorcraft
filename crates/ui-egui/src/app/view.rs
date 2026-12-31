@@ -540,7 +540,9 @@ impl VectorcraftApp {
         if first_reading && self.session.caps_lock_set {
             return;
         }
-        if self.session.caps_lock != on
+        // During an interaction the command runs for the same value too: a preview may have set it, and Cancel
+        // would then put back the state from before the preview over the host's.
+        if (self.session.caps_lock != on || self.session.in_interaction())
             && let Err(err) = self.run("view.capsLock", serde_json::json!({ "on": on }))
         {
             log::error!("Could not update the Caps Lock state: {err}");
@@ -569,6 +571,25 @@ impl VectorcraftApp {
             None => self.session.shown_box(&st.selection.objects),
         };
         self.canvas.selection_box = Some((key, b));
+        b
+    }
+
+    /// The key object that Transform Each can measure a drag of the selection by
+    /// ([`vectorcraft_doc::hit::transform_each_key`]), with its bounding box, whether or not the switch is on.
+    /// The Control bar and the canvas read it every frame: it is measured once per revision.
+    pub(crate) fn key_object_box(&mut self) -> Option<(vectorcraft_doc::NodeId, vectorcraft_doc::OrientedBox)> {
+        let st = self.session.active()?;
+        st.selection.key?;
+        let measure = self.session.bounds_measure();
+        let measured_for = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        let key = (measured_for, self.session.prefs.bounding_box_stays_square);
+        if let Some((k, b)) = self.canvas.key_object_box
+            && k == key
+        {
+            return b;
+        }
+        let b = vectorcraft_doc::hit::transform_each_key(&st.doc, &st.selection).and_then(|id| Some((id, self.session.shown_box(&[id])?)));
+        self.canvas.key_object_box = Some((key, b));
         b
     }
 

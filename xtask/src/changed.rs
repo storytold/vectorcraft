@@ -9,16 +9,17 @@
 //! tests of the full CI, fails when it is not.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
 
 use crate::gate_groups::{GATE_GROUPS, Selection};
 use crate::shards::{self, Group, Member};
+use crate::test_report::{self, Report};
 use crate::time_limit::{self, Limit, Seen, Stop};
 
-/// The profile of .config/nextest.toml that runs every test and writes the JUnit report.
+/// The profile of .config/nextest.toml that runs every test.
 const PROFILE: &str = "changed-crates";
 
 /// Names the file that gets the result as one line of text: the commit status of a dispatched run.
@@ -215,50 +216,6 @@ fn changed_files(root: &Path, base: &str) -> Result<Vec<String>, String> {
     Ok(out.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
 }
 
-/// What a nextest run did, from its JUnit report.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Report {
-    ran: usize,
-    /// The names of the tests that failed.
-    failed: Vec<String>,
-}
-
-/// The value of the attribute `key` in the XML tag that `tag` starts with.
-fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let tag = &tag[..tag.find('>')?];
-    tag.split_once(&format!(" {key}=\""))?.1.split_once('"').map(|(value, _)| value)
-}
-
-/// Reads nextest's JUnit report. Text in it is escaped, so a `<` always starts a tag.
-fn report(xml: &str) -> Result<Report, String> {
-    let bad = |what: &str| format!("the JUnit report of nextest has no {what}");
-    let root = xml.split_once("<testsuites").ok_or_else(|| bad("`testsuites`"))?.1;
-    let ran = attribute(root, "tests").and_then(|n| n.parse().ok()).ok_or_else(|| bad("number of tests"))?;
-    let mut failed = Vec::new();
-    for case in root.split("<testcase").skip(1) {
-        // A test that passed on a later try has a `flakyFailure`.
-        let case = case.split("</testcase>").next().unwrap_or(case);
-        if case.contains("<failure") || case.contains("<error") {
-            failed.push(attribute(case, "name").ok_or_else(|| bad("name for a test"))?.to_owned());
-        }
-    }
-    Ok(Report { ran, failed })
-}
-
-/// The largest JUnit report that is read. The profile keeps the tests' output out of it, so one with
-/// every test of the workspace is far smaller.
-const MAX_REPORT: u64 = 64 * 1024 * 1024;
-
-/// [`report`] of the file `path`.
-fn read_report(path: &Path) -> Result<Report, String> {
-    let bad = |e: std::io::Error| format!("{}: {e}", path.display());
-    let size = std::fs::metadata(path).map_err(bad)?.len();
-    if size > MAX_REPORT {
-        return Err(format!("{}: the report has {size} bytes, over the limit of {MAX_REPORT}", path.display()));
-    }
-    report(&std::fs::read_to_string(path).map_err(bad)?)
-}
-
 /// The result of the tests of `crates` crates in a few words, with the number `left` of those that
 /// did not fit. The failures come first, because a commit status holds 140 characters.
 fn result_text(tests: &Report, tests_ok: bool, doctests_ok: bool, crates: usize, left: usize) -> String {
@@ -273,10 +230,16 @@ fn result_text(tests: &Report, tests_ok: bool, doctests_ok: bool, crates: usize,
         parts.push("A documentation test failed".to_owned());
     }
     parts.push(passed);
+    parts.extend(early_text(tests.early_tests()));
     if left > 0 {
         parts.push(format!("the full CI tests {} more", grouped(left)));
     }
     parts.join("; ")
+}
+
+/// The words for the `count` tests that ended early, when there is one.
+fn early_text(count: usize) -> Option<String> {
+    (count > 0).then(|| format!("{} ended early", counted(count, "test")))
 }
 
 /// Prints the result `text`, and writes it to the file that [`RESULT_ENV`] names.
@@ -311,12 +274,34 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 }
 
 /// Tells the result of a build or a test run that reached `limit`, `seen` in its output. It fails
-/// only when something failed before.
-fn stopped(seen: &Seen, limit: Limit) -> Result<(), String> {
-    let result = seen.result(limit.minutes);
+/// only when something failed before, or when `early`, the result of [`early_of_stopped`], did.
+fn stopped(seen: &Seen, limit: Limit, early: Result<usize, String>) -> Result<(), String> {
+    let result = stopped_result(seen.result(limit.minutes), early);
     let (Ok(text) | Err(text)) = &result;
     tell(text)?;
     result.map(|_| ())
+}
+
+/// The `result` of [`Seen::result`] with the number of tests that ended early behind it.
+fn stopped_result(result: Result<String, String>, early: Result<usize, String>) -> Result<String, String> {
+    let mut text = result?;
+    if let Some(early) = early_text(early?) {
+        text.push_str("; ");
+        text.push_str(&early);
+    }
+    Ok(text)
+}
+
+/// Lists the tests that ended early in `report`, the report of a test run that reached the limit.
+/// nextest writes it when it ends within the time it has left then.
+fn early_of_stopped(report: Result<Option<Report>, String>) -> Result<usize, String> {
+    let why = match report {
+        Ok(Some(tests)) => return tests.tell_early().map(|()| tests.early_tests()),
+        Ok(None) => "nextest wrote no report".to_owned(),
+        Err(e) => e,
+    };
+    eprintln!("ci changed: the tests that skip something are not known, because the run was stopped: {why}");
+    Ok(0)
 }
 
 /// Builds and runs the tests and the doctests of `crates`, as the groups of the full CI do. The
@@ -334,22 +319,22 @@ fn test(crates: Vec<Member>, left: usize, meta: &Value, limit: Option<Limit>) ->
     let built = crate::group_build(&selection, lock.path()).and_then(|(c, what)| time_limit::run(c, &what, limit, Stop::Group));
     drop(lock);
     if let (Some(seen), Some(limit)) = (built?, limit) {
-        return stopped(&seen, limit);
+        return stopped(&seen, limit, Ok(0));
     }
     tell(&format!("The tests in {} did not finish; their log says why", counted(count, "crate")))?;
-    let junit = report_file();
-    if junit.exists() {
-        std::fs::remove_file(&junit).map_err(|e| format!("{}: {e}", junit.display()))?;
-    }
-    let ran = time_limit::run(nextest(&selection), &format!("cargo nextest run {}", selection.shown()), limit, Stop::Command);
+    let report = test_report::File::new()?;
+    let mut nextest = nextest(&selection);
+    nextest.args(report.args());
+    let ran = time_limit::run(nextest, &format!("cargo nextest run {}", selection.shown()), limit, Stop::Command);
     if let (Ok(Some(seen)), Some(limit)) = (&ran, limit) {
-        return stopped(seen, limit);
+        return stopped(seen, limit, early_of_stopped(report.read()));
     }
-    // nextest writes no report when the crates have no test.
-    let tests = if junit.exists() { read_report(&junit)? } else { Report::default() };
+    // The crates can have no test.
+    let tests = report.read()?.unwrap_or_default();
+    let ran = ran.map(|_| ()).and(tests.tell_early());
     let doctests = crate::group_doctests(&selection, &crate::members_without_library(meta)).map_or(Ok(()), |(c, what)| crate::run(c, &what));
     tell(&result_text(&tests, ran.is_ok(), doctests.is_ok(), count, left))?;
-    ran.map(|_| ()).and(doctests)
+    ran.and(doctests)
 }
 
 /// The run of every test of `selection`, to the end; a crate without tests passes.
@@ -359,14 +344,10 @@ fn nextest(selection: &Selection) -> Command {
     c
 }
 
-/// Where nextest writes the JUnit report of [`PROFILE`].
-fn report_file() -> PathBuf {
-    crate::root().join("target/nextest").join(PROFILE).join("junit.xml")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_report::Early;
     use serde_json::json;
 
     /// A `cargo metadata` output whose packages are `(name, folder, reads)`.
@@ -518,42 +499,16 @@ mod tests {
 
     #[test]
     fn the_result_names_the_failed_tests_and_counts_the_others() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="nextest-run" tests="1206" failures="2" errors="0" uuid="u" time="1.0">
-    <testsuite name="shape" tests="1206" disabled="0" errors="0" failures="2">
-        <testcase name="a::passes" classname="shape" time="0.1">
-        </testcase>
-        <testcase name="a::flaky" classname="shape" time="0.1">
-            <flakyFailure type="test failure"/>
-        </testcase>
-        <testcase name="a::fails" classname="shape" time="0.1">
-            <failure type="test failure">a &lt;b&gt;</failure>
-        </testcase>
-        <testcase name="b::stops" classname="shape" time="0.1">
-            <error type="execution failure"/>
-        </testcase>
-        <testcase name="b::passes" classname="shape" time="0.1"/>
-    </testsuite>
-</testsuites>"#;
-        let failed = report(xml).unwrap();
-        assert_eq!(failed, Report { ran: 1206, failed: vec!["a::fails".into(), "b::stops".into()] });
+        let failed = Report { ran: 1206, failed: vec!["a::fails".into(), "b::stops".into()], ..Report::default() };
         assert_eq!(result_text(&failed, false, true, 3, 0), "2 failed: a::fails, b::stops; 1,204 passed in 3 crates");
-        let passed = Report { ran: 7, failed: Vec::new() };
+        let passed = Report { ran: 7, ..Report::default() };
         assert_eq!(result_text(&passed, true, true, 1, 2), "7 passed in 1 crate; the full CI tests 2 more");
         assert_eq!(result_text(&passed, true, false, 1, 0), "A documentation test failed; 7 passed in 1 crate");
         assert_eq!(result_text(&Report::default(), false, true, 1, 0), "The test run failed; its log says why; 0 passed in 1 crate");
-        assert!(report("").unwrap_err().contains("`testsuites`"));
-        assert!(report("<testsuites name=\"x\"></testsuites>").unwrap_err().contains("number of tests"));
-    }
-
-    #[test]
-    fn a_report_over_the_limit_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("junit.xml");
-        std::fs::write(&path, "<testsuites name=\"x\" tests=\"3\"/>").unwrap();
-        assert_eq!(read_report(&path), Ok(Report { ran: 3, failed: Vec::new() }));
-        std::fs::File::create(&path).unwrap().set_len(MAX_REPORT + 1).unwrap();
-        assert!(read_report(&path).unwrap_err().ends_with("the report has 67108865 bytes, over the limit of 67108864"));
+        // A test that skips two things is one test.
+        let early = ["a", "a", "b"].map(|test| Early { test: test.into(), why: "SKIPPED: x".into() });
+        let some = Report { early: early.into(), ..passed };
+        assert_eq!(result_text(&some, true, true, 1, 2), "7 passed in 1 crate; 2 tests ended early; the full CI tests 2 more");
     }
 
     #[test]
@@ -605,13 +560,24 @@ mod tests {
         }
     }
 
-    /// The profile runs every test and writes the report that [`report_file`] names.
     #[test]
-    fn the_nextest_profile_writes_the_report() {
+    fn a_stopped_run_does_not_fail_because_its_report_is_missing() {
+        let text = "Not finished in 45 minutes: 3 of 4 tests passed, none failed; the full CI tests it";
+        let tests = Report { ran: 3, ..Report::default() };
+        for report in [Ok(Some(tests)), Ok(None), Err("the report is cut".to_owned())] {
+            assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(report)), Ok(text.to_owned()));
+        }
+        let early = ["a", "a", "b"].map(|test| Early { test: test.into(), why: "SKIPPED: x".into() });
+        let tests = Report { ran: 3, early: early.into(), ..Report::default() };
+        assert_eq!(stopped_result(Ok(text.to_owned()), early_of_stopped(Ok(Some(tests)))), Ok(format!("{text}; 2 tests ended early")));
+        let error = "The build misses a font".to_owned();
+        assert_eq!(stopped_result(Ok(text.to_owned()), Err(error.clone())), Err(error));
+    }
+
+    #[test]
+    fn the_nextest_profile_runs_every_test() {
         let config = include_str!("../../.config/nextest.toml").replace("\r\n", "\n");
-        let profile = "\n[profile.changed-crates]\nfail-fast = false\njunit = { path = \"junit.xml\", store-failure-output = false }\n";
-        assert_eq!(config.matches(profile).count(), 1);
-        assert!(report_file().ends_with("target/nextest/changed-crates/junit.xml"));
+        assert_eq!(config.matches("\n[profile.changed-crates]\nfail-fast = false\n").count(), 1);
         let meta = crate::metadata().unwrap();
         let graph = shards::members(&meta).unwrap().into_iter().filter(|m| m.name == "vectorcraft-graph").collect();
         let command = nextest(&Selection::with_app(graph, &meta).unwrap());

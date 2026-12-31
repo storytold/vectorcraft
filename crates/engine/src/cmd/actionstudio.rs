@@ -635,10 +635,11 @@ struct Carry<'a> {
 }
 
 /// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
-/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
-/// `anchors: true` unchanged.
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids`,
+/// `anchors: true` or `keyObjectEach: true` unchanged: `object.rotate` turns the selection as one.
 pub(crate) fn rotate_params_from_transform(params: &Value, origin_rel: Option<[f64; 2]>) -> Option<Value> {
-    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+    let on = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    if params.get("ids").is_some_and(|v| !v.is_null()) || on("anchors") || on(crate::cmd::object::KEY_OBJECT_EACH) {
         return None;
     }
     let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
@@ -671,7 +672,8 @@ pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
 const EFFECT_ORIGIN_COMMANDS: [&str; 3] = ["effect.apply", "appearance.addEffect", "effect.setParams"];
 
 /// The params of `command` with each SVG filter origin relative to the object the filter is on
-/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a batch are
+/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a previewed batch take
+/// what they were converted to as they ran ([`Session::preview_effect_origins`]). Those of another batch are
 /// converted when all of them edit effects: another step can move the objects or select others.
 pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value) -> Option<Value> {
     if EFFECT_ORIGIN_COMMANDS.contains(&command) {
@@ -681,12 +683,21 @@ pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value)
         return None;
     }
     let edits_effects = |step: &Value| step["command"].as_str().is_some_and(|id| EFFECT_TARGET_COMMANDS.contains(&id));
-    let steps = params["commands"].as_array().filter(|steps| steps.iter().all(edits_effects))?;
+    let steps = params["commands"].as_array()?;
+    let only_effects = steps.iter().all(edits_effects);
+    let previewed = |i: usize, given: &Value| {
+        let mut ran = s.preview_effect_origins.iter();
+        ran.find(|(at, params, _)| *at == i && params == given).map(|(.., relative)| relative.clone())
+    };
     let relative: Vec<_> = steps
         .iter()
         .enumerate()
         .filter(|(_, step)| step["command"].as_str().is_some_and(|id| EFFECT_ORIGIN_COMMANDS.contains(&id)))
-        .filter_map(|(i, step)| Some((i, relativize_effect_origin(s, &step["params"])?)))
+        .filter_map(|(i, step)| {
+            let given = &step["params"];
+            let relative = previewed(i, given).or_else(|| only_effects.then(|| relativize_effect_origin(s, given)).flatten())?;
+            Some((i, relative))
+        })
         .collect();
     if relative.is_empty() {
         return None;
@@ -767,8 +778,14 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
 
 /// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
 /// or `object.transform` step against the current selection's oriented bounding box. Always drops
-/// any stale absolute `origin` / `originRel`.
+/// any stale absolute `origin` / `originRel`. A `keyObjectEach` step uses the key object's box when
+/// eligible and measures the box in canvas coordinates when `drawn` is true.
 pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let selected = s.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
+    let key = (command == "object.transform").then(|| crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten()).flatten();
+    let drawn = command == "object.transform"
+        && params.get(crate::cmd::object::KEY_OBJECT_EACH).and_then(Value::as_bool) == Some(true)
+        && super::oncanvas::is_drawn(params);
     let Some(obj) = params.as_object_mut() else { return };
     obj.remove("origin");
     let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
@@ -777,8 +794,11 @@ pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut 
     }) else {
         return;
     };
-    let Some(ids) = s.active().map(|st| st.selection.objects.clone()).filter(|ids| !ids.is_empty()) else { return };
-    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    if selected.is_empty() {
+        return;
+    }
+    let Some(b) = crate::cmd::object::transform_pivot_box(s, &selected, key, drawn) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(b, craft_geom::Point::new(rx, ry)) else { return };
     if command == "object.transform" {
         let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
         if coeffs.len() != 6 {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Vec2};
 
 use super::{PlacedBlend, placed_chain, placed_key_transform, placed_keys};
-use crate::{Document, Node, NodeId, NodeKind};
+use crate::{Document, Node, NodeId, NodeKind, Selection};
 
 /// Whether `n` is a blend that can draw its keys away from where they are stored: one with a stored
 /// spine, or with Align to Path.
@@ -47,6 +47,13 @@ pub fn placed_within(n: &Node) -> Option<Node> {
         return own.map(|placed| (*placed).clone());
     }
     let mut out = here.clone();
+    // Steps are made from the keys as stored, also when the blend moves none of its own keys.
+    if let NodeKind::Blend { children, spec } = &mut out.kind
+        && spec.turns_steps()
+        && spec.stored_keys.is_empty()
+    {
+        spec.stored_keys.clone_from(children);
+    }
     let children = out.children_mut()?;
     for (i, c) in moved {
         if let Some(slot) = children.get_mut(i) {
@@ -117,6 +124,19 @@ pub fn outermost(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
         ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| listed.contains(ancestor))
     };
     ids.iter().copied().filter(|id| !inside_another(id)).collect()
+}
+
+/// The key object that Transform Each measures a drag of `selection` by, when each selected object can
+/// transform about a center of its own: two or more whole objects are selected, with no anchors and no
+/// ruler guides, and the key object is one of them and not inside another. A key object without bounds,
+/// such as an empty group, has no box to drag and counts as no key object.
+pub fn transform_each_key(doc: &Document, selection: &Selection) -> Option<NodeId> {
+    let key = selection.key?;
+    if !selection.anchors.is_empty() || !selection.guides.is_empty() || selection.objects.len() < 2 {
+        return None;
+    }
+    let roots = outermost(doc, &selection.objects);
+    (roots.len() > 1 && roots.contains(&key) && doc.oriented_bounds(&[key], false).is_some()).then_some(key)
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.

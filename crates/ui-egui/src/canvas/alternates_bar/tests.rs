@@ -104,6 +104,44 @@ fn one_selected_character_shows_its_alternates_and_a_click_replaces_its_glyph() 
     assert!(!row_shown(&app), "no row for the Selection tool");
 }
 
+/// The row draws an alternate that has colors of its own in them, and its parts in the foreground color in the text color of the
+/// interface, also after the theme changes.
+#[test]
+fn a_color_alternate_is_drawn_in_its_colors_and_the_text_color_of_the_theme() {
+    use vectorcraft_text::test_fonts::svg_font;
+    let set_in = |app: &mut VectorcraftApp, id: &Value, family: &str, documents: &[(u16, u16, &str)]| {
+        FontDb::global().add_font(svg_font(family, documents).expect("the test font builds"));
+        app.run("text.setRangeStyle", json!({"id": id, "font": family})).unwrap();
+        select(app, 1, 2);
+        offered(app).expect("the a has alternates").0[0]
+    };
+    let (mut app, id) = editing("xay", false);
+    let gid = set_in(&mut app, &id, "Row Plain", &[(1, 1, "<svg/>")]);
+    let document = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"glyph{gid}\"><path fill=\"#ff0000\" d=\"M0-600H250V0H0Z\"/><path fill=\"currentColor\" d=\"M250-600H500V0H250Z\"/></g></svg>"
+    );
+    let of_font = u16::try_from(gid).unwrap();
+    assert_eq!(set_in(&mut app, &id, "Row Color", &[(of_font, of_font, &document)]), gid, "the same alternate");
+    let mut panel = crate::tests::panel_harness::Panel::recording(app, super::super::show);
+    for (brightness, dark_text) in [("mediumDark", false), ("light", true)] {
+        panel.app().session.prefs.ui_brightness = brightness.into();
+        let mut drawn = Vec::new();
+        for _ in 0..4 {
+            drawn.extend(panel.paint_at(1.0).1.into_iter().map(|(_, delta)| delta.image));
+        }
+        let text = |p: &egui::Color32| {
+            let [r, g, b, a] = p.to_array();
+            a == 255 && r.abs_diff(g) < 40 && g.abs_diff(b) < 40 && (g < 128) == dark_text
+        };
+        let red = |p: &egui::Color32| p.r() > 250 && p.g() < 5 && p.b() < 5;
+        let shows = |image: &egui::ImageData| match image {
+            // The canvas itself is larger than a cell.
+            egui::ImageData::Color(image) => image.width() <= 256 && image.pixels.iter().any(red) && image.pixels.iter().any(text),
+        };
+        assert!(drawn.iter().any(shows), "{brightness}: the alternate is drawn in the text color");
+    }
+}
+
 /// A medial letter of a joined Arabic word gets the alternates of its medial form, and a pick applies the feature that draws one
 /// to that letter alone: its neighbors keep their joining forms. Three alternates need no arrow.
 #[test]

@@ -700,6 +700,22 @@ fn type3_shadows_and_tall_brackets_keep_the_size_of_their_text() {
     }
 }
 
+/// The ToUnicode map of a Type 3 font names the bracket that a glyph draws: a bracket at the left of a Hebrew
+/// letter closes after it.
+#[test]
+fn type3_brackets_of_right_to_left_text_are_typed_as_they_read() {
+    let mut bytes = page("BT /T3U 20 Tf 20 50 Td (ab) Tj ET", "");
+    for (from, to) in [(b"<61> <0061>", b"<61> <0028>"), (b"<62> <0062>", b"<62> <05D0>")] {
+        let starts: Vec<usize> = bytes.windows(from.len()).enumerate().filter(|(_, w)| w == from).map(|(at, _)| at).collect();
+        assert!(!starts.is_empty(), "the map is in the file as text");
+        for at in starts {
+            bytes[at..at + to.len()].copy_from_slice(to);
+        }
+    }
+    let t = texts(&open_as(&bytes, TextAs::Text));
+    assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["א)"]);
+}
+
 /// Invisible Type 3 text (mode 3) with ToUnicode imports as searchable text.
 #[test]
 fn type3_invisible_with_to_unicode_imports_as_searchable_text() {

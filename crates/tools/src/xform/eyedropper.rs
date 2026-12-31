@@ -482,7 +482,7 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
             work = remaining;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
-                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
+                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_same_file(&pd, &bytes) }
             });
             resolved |= read.is_some();
             if read.is_some() && read_files && root {
@@ -1542,7 +1542,11 @@ impl Tool for EyedropperTool {
             Click::Paper(color) => vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) }))],
             Click::SamplePoint(color, _, index, back) => {
                 self.point = None;
-                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                let mut params = json!({ "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                // Without an index the color goes to the point added to each gradient, whose index can differ in each.
+                if !cx.freeform_point_added {
+                    params["index"] = json!(index);
+                }
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
             Click::SamplePaint(color, _, back) => {
@@ -1599,7 +1603,7 @@ impl Tool for EyedropperTool {
                 .doc
                 .images
                 .get(&pd.key)
-                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_file(pd, &bytes)).is_some())
+                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_same_file(pd, &bytes)).is_some())
             && !cx.doc.images.get(&pd.key).is_some_and(|blob| blob.is_proxy() || blob.proxy.is_some())
         {
             return Some(HoverTarget { id, arrow: None });
@@ -3506,6 +3510,9 @@ mod tests {
         assert!(sample_at(&cx(&d, &selection, &paint), at, false).is_none(), "a stale cache without a preview gives no color");
         placed::prime(&page, original, (Document::new(20.0, 20.0), art, frame));
         assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)), "matching bytes use cached art");
+        d.images.get_mut(&page.key).unwrap().bytes = Arc::new(page.key.as_bytes().to_vec());
+        let copied = sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0);
+        assert_eq!(copied, Some(Color::rgb8(0, 0, 255)), "so do the same bytes in another buffer");
     }
 
     #[test]

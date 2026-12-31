@@ -18,7 +18,7 @@ const WHITE: [u8; 3] = [255; 3];
 
 /// A page that draws `below` and then a knockout group, or a plain one without `knockout`: `other`, then
 /// `ops`. /X1 is the group `inner`: its flags, the width of its box and what it draws. The graphics states
-/// /H and /Q are 50% and 25% opaque, /M multiplies, and /HM and /QM do both. The soft mask of /S is 50%
+/// /H and /Q are 50% and 25% opaque, /M multiplies, /HM and /QM do both, and /A takes alpha as shape. The soft mask of /S is 50%
 /// left of x = 30, that of /B hides what is right of x = 60, and that of /G goes from 25% at x = 0 to 75%
 /// at x = 100. The pattern /L is a blue gradient along the same line, and /C one that paints only from x = 10
 /// to 80.
@@ -40,7 +40,7 @@ fn page_with(below: &str, knockout: bool, ops: &str, forms: &[(&str, u32, &str)]
     let cut = blue.replace("[0 0 100 0] /Extend [true true]", "[10 0 80 0] /Extend [false false]");
     let mask = |i: usize| format!("/SMask << /S /Luminosity /G {} 0 R >>", x + forms.len() + i);
     let resources = format!(
-        "/XObject << {named} >> /Pattern << /L << /PatternType 2 /Shading {blue} >> /C << /PatternType 2 /Shading {cut} >> >> /ExtGState << /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
+        "/XObject << {named} >> /Pattern << /L << /PatternType 2 /Shading {blue} >> /C << /PatternType 2 /Shading {cut} >> >> /ExtGState << /A << /AIS true >> /H << /ca 0.5 /CA 0.5 >> /Q << /ca 0.25 >> /M << /BM /Multiply >> /HM << /ca 0.5 /BM /Multiply >> /QM << /ca 0.25 /BM /Multiply >> /S << {} >> /B << {} >> /G << {} >> >>",
         mask(1),
         mask(2),
         mask(3)
@@ -501,5 +501,41 @@ fn a_see_through_form_whose_objects_overlap_over_other_art_of_a_knockout_group_i
         let r = page("", true, other, "/H gs /X1 Do", ("", 100, art));
         assert_eq!(shows_below(&r), noted, "{other} {art}: {:?}", r.warnings);
         assert_eq!(groups(&r.document, Knockout::Off), (vec![2], 0), "{other} {art}");
+    }
+}
+
+/// With alpha as shape, the art below shows in the file too, so the import does not say that it shows: below a
+/// path whose fill shows through its stroke in the box of a form, and below objects of a form that
+/// overlap. It says so when one of these has its alpha as opacity.
+#[test]
+fn a_form_whose_see_through_art_is_a_shape_is_not_noted_over_other_art_of_a_knockout_group() {
+    let path = "/A gs /H gs 0 0 1 rg 0 0 1 RG 20 w 20 30 40 40 re f 20 30 40 40 re S";
+    let r = page("", true, UNDER, "/A gs /H gs /X1 Do", ("", 65, path));
+    assert!(!shows_below(&r), "{:?}", r.warnings);
+    // Blue at 25%, and at 37.5% where the stroke is over the fill, on the green.
+    assert_colors(&r.document, &[(5, GREEN), (45, [0, 96, 64]), (55, [0, 80, 96]), (62, [0, 96, 64]), (85, GREEN)]);
+
+    let (blue, red) = ("/H gs 0 0 1 rg 10 40 40 20 re f", "/H gs 1 0 0 rg 30 40 40 20 re f");
+    for (art, noted) in [(format!("/A gs {blue} {red}"), false), (format!("q /A gs {blue} Q {red}"), true)] {
+        let r = page("", true, UNDER, "/H gs /X1 Do", ("", 100, &art));
+        assert_eq!(shows_below(&r), noted, "{art}: {:?}", r.warnings);
+        // The blue at 50% leaves half of the green, and the form at 50% shows the white page in the other half.
+        assert_colors(&r.document, &[(5, GREEN), (20, [64, 128, 128]), (85, GREEN)]);
+    }
+}
+
+/// A form with alpha as shape, and so has each see-through object in it, leaves as much of the art below as its
+/// opacity and theirs let through together: blue and red at 25% on the green, also where the objects overlap or
+/// are in another form.
+#[test]
+fn a_form_and_its_objects_with_alpha_as_shape_leave_the_art_of_a_knockout_group_below() {
+    let blue = "/A gs /H gs 0 0 1 rg 10 40 40 20 re f";
+    let (overlapping, apart) = (format!("{blue} 1 0 0 rg 30 40 40 20 re f"), format!("{blue} 1 0 0 rg 55 40 15 20 re f"));
+    for art in [&overlapping, &apart] {
+        for (first, second) in [(art.as_str(), ""), ("/X2 Do", art.as_str())] {
+            let r = page_with("", true, &format!("{UNDER} /A gs /H gs /X1 Do"), &[("", 100, first), ("", 100, second)]);
+            assert!(!shows_below(&r), "{art} | {first}: {:?}", r.warnings);
+            assert_colors(&r.document, &[(5, GREEN), (20, [0, 96, 64]), (62, [64, 96, 0]), (85, GREEN)]);
+        }
     }
 }

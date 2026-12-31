@@ -141,6 +141,12 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
 }
 
+/// Whether the start `head` of the file `name` shows a format ([`detect`]) that this build reads itself.
+/// A DWG drawing in a build without its decoder is left to an importer plug-in.
+pub fn detects_readable(name: &str, head: &[u8]) -> bool {
+    detect(name, head).is_some_and(super::formats::reads)
+}
+
 /// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
 /// whose dictionary or record list is still arriving.
 pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {
@@ -988,8 +994,7 @@ fn edited_frames<'a>(before: &'a Document, doc: &Document, thread: &[NodeId]) ->
 pub(crate) fn in_story_fonts(doc: &Document, texts: &[&TextObject], was: &TextObject, next: TextObject) -> TextObject {
     let mut fonts = thread_file_fonts(doc, texts);
     choose_thread_measuring_fonts(texts, &[], &mut fonts, ThreadSource::Edit, MAX_FILE_FONTS);
-    // A subset of an installed face measures nothing and stays with the text as its fallback.
-    fonts.retain(|f| f.measure.is_some() || f.available);
+    retain_bound_fonts(&mut fonts, ThreadSource::Edit);
     if fonts.is_empty() {
         return next;
     }
@@ -2310,6 +2315,7 @@ fn loaded(
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
+                                            .with_art_pages(r.art_pages)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
@@ -2368,7 +2374,7 @@ fn loaded(
                     }
                 }
                 let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
-                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
@@ -4782,8 +4788,9 @@ fn real_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(at).ok()
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-pub(crate) fn same_file(a: &str, b: &str) -> bool {
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)? When one
+/// of them does not lead to a file that is there, they do only if their text is the same.
+pub fn same_file(a: &str, b: &str) -> bool {
     ResolvedFile::new(a).is(b)
 }
 

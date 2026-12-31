@@ -173,6 +173,27 @@ fn a_pointer_clicks_at_the_tip_of_its_drawing() {
     }
 }
 
+/// The Live Paint buckets click at the bottom of the drop beside the bucket, which is the lowest ink in the right part
+/// of the drawing.
+#[test]
+fn the_buckets_click_at_the_bottom_of_their_drop() {
+    const PIXELS: f32 = 10.0;
+    let side = (24.0 * PIXELS) as u32;
+    for c in [Cursor::LivePaintBucket, Cursor::LivePaintBucketFace] {
+        let cb::Cursor::Painted(PaintedCursor::Tool { icon, hotspot, .. }) = tool_cursor(c) else { panic!("{c:?} shows its tool's icon") };
+        let name = icon.name();
+        let (_, svg) = crate::icons::APP_ICONS.icons.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} is an app icon"));
+        let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} draws"));
+        let inked = |x: u32, y: u32| image[(x as usize, y as usize)].a() > 128;
+        let right_part = side * 3 / 5..side;
+        let lowest = (0..side).rev().find(|&y| right_part.clone().any(|x| inked(x, y))).unwrap_or_else(|| panic!("{name} has a drop"));
+        let row: Vec<u32> = right_part.filter(|&x| inked(x, lowest)).collect();
+        let middle = (row[0] + row[row.len() - 1] + 1) as f32 / 2.0;
+        let drop = Vec2::new(middle, lowest as f32 + 1.0) / PIXELS;
+        assert!((hotspot - drop).length() < 0.5, "{name}: the hotspot {hotspot:?} is away from the bottom of the drop at {drop:?}");
+    }
+}
+
 /// The pointer tells the tools apart (#1998): a brush, a selection tool, a tool that cuts, a tool that keeps the
 /// crosshair to aim with and a symbolism tool each draw something other than the plain crosshair and than each other.
 #[test]

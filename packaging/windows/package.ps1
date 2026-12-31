@@ -128,14 +128,19 @@ if ($productName -cne 'VectorCraft') {
 # Check both binaries' PE headers before packaging. Machine (COFF header) must match -Arch, so an
 # x64 build can never ship labelled arm64. Subsystem (optional header): 2 = Windows GUI, 3 = console.
 # The app must be GUI (no console window opens with it); the CLI must stay console so its output
-# reaches the terminal.
+# reaches the terminal. Both must reserve 8 MiB of stack for their first thread
+# (apps/vectorcraft/windows_stack.rs): with the linker's default of 1 MiB the app can end when a
+# document opens.
 function Get-PeHeader([string] $Path) {
   $bytes = [System.IO.File]::ReadAllBytes($Path)
   $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+  # SizeOfStackReserve has 64 bits in a PE32+ file (magic 0x20B) and 32 in a PE32 one.
+  $plus = [BitConverter]::ToUInt16($bytes, $pe + 0x18) -eq 0x20B
   return @{
     Machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
     Characteristics = [BitConverter]::ToUInt16($bytes, $pe + 0x16)
     Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+    StackReserve = if ($plus) { [BitConverter]::ToUInt64($bytes, $pe + 0x60) } else { [BitConverter]::ToUInt32($bytes, $pe + 0x60) }
   }
 }
 $Machine = switch ($Arch) { 'x64' { 0x8664 } 'x86' { 0x14C } 'arm64' { 0xAA64 } }
@@ -143,7 +148,8 @@ foreach ($check in @(@('vectorcraft.exe', 2), @('vectorcraft-cli.exe', 3))) {
   $h = Get-PeHeader (Join-Path $Bin $check[0])
   if ($h.Machine -ne $Machine) { throw "$($check[0]) is for machine 0x$('{0:X}' -f $h.Machine), expected 0x$('{0:X}' -f $Machine) ($Arch)" }
   if ($h.Subsystem -ne $check[1]) { throw "$($check[0]) has PE subsystem $($h.Subsystem), expected $($check[1])" }
-  Write-Output "ok $($check[0]): $Arch, PE subsystem $($h.Subsystem)"
+  if ($h.StackReserve -ne 8MB) { throw "$($check[0]) reserves $($h.StackReserve) bytes of stack, expected $(8MB)" }
+  Write-Output "ok $($check[0]): $Arch, PE subsystem $($h.Subsystem), 8 MiB of stack"
 }
 # The thumbnail handler is a DLL (IMAGE_FILE_DLL, 0x2000) for the same machine: Explorer loads it
 # in a process of its own architecture.
@@ -180,15 +186,12 @@ foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Docs }
 }
-# With CRAFT_FONTS_DIR set, the package carries the craft-fonts fonts' licenses.
-if ($env:CRAFT_FONTS_DIR) {
-  foreach ($ofl in Get-ChildItem -Path (Join-Path $env:CRAFT_FONTS_DIR 'fonts\*\OFL.txt') -ErrorAction SilentlyContinue) {
-    Copy-Item $ofl.FullName (Join-Path $Docs "OFL-$($ofl.Directory.Name).txt")
-  }
-}
-if (Test-Path (Join-Path $Root 'licenses')) {
-  Copy-Item -Recurse (Join-Path $Root 'licenses') $Docs
-}
+# The license files that NOTICE names, at the same paths, and the craft-fonts fonts' licenses.
+. (Join-Path $PSScriptRoot 'font-licenses.ps1')
+Copy-NoticeLicenses $Root $Docs
+New-Item -ItemType Directory -Force -Path (Join-Path $Docs 'assets\fonts') | Out-Null
+Copy-BundledFontLicenses $Root (Join-Path $Docs 'assets\fonts\OFL-')
+if ($env:CRAFT_FONTS_DIR) { Copy-CraftFontLicenses (Join-Path $env:CRAFT_FONTS_DIR 'fonts') $Docs }
 
 # ---- MSI ---------------------------------------------------------------------------------------
 # The setup wizard's art, drawn here from the app icon so the MSI shows VectorCraft rather than
@@ -262,8 +265,23 @@ Compress-Archive -Path $Portable -DestinationPath $Zip
 $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 if ($Arch -ne 'arm64' -or $HostArch -eq 'arm64') {
   Invoke-Native 'vectorcraft-cli --version' { & (Join-Path $Stage 'vectorcraft-cli.exe') --version }
+  # Start the app from the folder in the portable zip, open a document and check that it keeps running.
+  # Without Python, `python` is either unknown or the Microsoft Store's alias, which ends with an error.
+  try {
+    python --version *> $null
+    $HasPython = $LASTEXITCODE -eq 0
+  } catch {
+    $HasPython = $false
+  }
+  if ($HasPython) {
+    Invoke-Native 'start check' { python (Join-Path $Root 'packaging\start-check.py') (Join-Path $Portable 'vectorcraft.exe') }
+  } elseif ($env:GITHUB_ACTIONS) {
+    throw 'the start check needs Python'
+  } else {
+    Write-Output 'skipping the start check: Python is not installed'
+  }
 } else {
-  Write-Output "skipping vectorcraft-cli --version: an $Arch build doesn't run on this $HostArch machine"
+  Write-Output "skipping vectorcraft-cli --version and the start check: an $Arch build doesn't run on this $HostArch machine"
 }
 # Load the thumbnail handler and find its four COM exports when this process has its architecture
 # (a DLL loads only into a process of the same architecture). This registers nothing.

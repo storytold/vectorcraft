@@ -113,6 +113,31 @@ fn a_connector_in_turned_pattern_art_keeps_its_drawn_route() {
     assert_slanted(&s, wire);
 }
 
+/// Opening a pattern for editing and leaving it as it is keeps its tile the same, so the pattern of a library is
+/// still found in the document.
+#[test]
+fn a_turned_connector_is_stored_as_it_was_after_an_edit_that_changes_nothing() {
+    let mut s = session();
+    s.edit("Pattern", |d, _| {
+        let art = linked_nodes(d);
+        let mut tile = Node::group(d.alloc_id(), art);
+        tile.transform(craft_geom::rotate_deg(30.0), false);
+        add_pattern(d, PatternDef::new("Turned", vec![Arc::new(tile)]));
+        Ok(())
+    })
+    .unwrap();
+    let kept = |s: &Session| {
+        let art = &s.doc().unwrap().doc.pattern("Turned").unwrap().art;
+        let mut kept = vec![];
+        art[0].walk(&mut |n| kept.extend(n.extras().connector.map(|c| c.keep_copied_route)));
+        kept
+    };
+    assert_eq!(kept(&s), [false]);
+    s.execute("object.pattern.edit", &json!({"name": "Turned"})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    assert_eq!(kept(&s), [false]);
+}
+
 /// Placing a file again shares its brush, and a brush drawn the same whose line is attached to
 /// nothing is not shared.
 #[test]

@@ -195,7 +195,7 @@ impl Node {
     /// coordinates to ([`Node::bounds_in_frame`]). Hidden members move with the object. A member
     /// clip group adds its frame when it shows art or a containing group paints it. A clip group
     /// selected on its own keeps its frame when all its contents are hidden. An unclipped group
-    /// selected on its own keeps its editing bounds when all members are hidden.
+    /// selected on its own keeps its editing bounds when no member adds to the box.
     pub fn transform_bounds_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool) -> Option<Rect> {
         self.transform_bounds_with_member_paint_in(symbols, a, visual, false)
     }
@@ -205,7 +205,8 @@ impl Node {
     /// container's strokes separately.
     pub fn transform_bounds_with_member_paint_in(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, painted: bool) -> Option<Rect> {
         let bounds = self.measure_after_transform(symbols, a, visual, true, true, painted);
-        if bounds.is_none() && self.all_group_members_hidden(painted) {
+        // Also when a shown member has no extent, such as an empty compound path beside hidden art.
+        if bounds.is_none() && matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) {
             return self.bounds_in_frame(symbols, a, visual);
         }
         bounds
@@ -251,8 +252,8 @@ impl Node {
     /// draws does ([`Node::drawn_children`], an Image Trace object's source image in its source
     /// view included) or when its appearance paints a member's shape. A clip group or layer shows
     /// art when a member other than its clipping path does, when the clipping path paints a background,
-    /// fill or stroke, or when the group's own appearance draws a fill or stroke. Any other object
-    /// shows art.
+    /// fill or stroke, when the group's own appearance draws a fill or stroke, or when either has visible Crop
+    /// Marks. Any other object shows art.
     pub fn shows_art(&self) -> bool {
         self.visible && self.shows_drawn_art()
     }
@@ -269,7 +270,9 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
-                if members.any(|child| child.shows_art()) || self.appearance.paints_members() {
+                // Crop Marks go around the frame whatever it holds.
+                let marked = self.appearance.has_crop_marks() || clip.clip_crop_marks().is_some_and(|marks| marks.visible);
+                if marked || members.any(|child| child.shows_art()) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();
@@ -375,7 +378,7 @@ impl Node {
                 if visual {
                     let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
                     let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
-                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), |key, visual| {
+                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), a, |key, visual| {
                         key.bounds_after_transform(symbols, a, visual, frame)
                     })
                 } else {
@@ -549,6 +552,52 @@ mod tests {
 
     fn rot(deg: f64) -> Affine {
         Affine::rotate(-deg.to_radians())
+    }
+
+    /// A clip group whose clipping path has the appearance `look` and whose only member is hidden.
+    fn clip_of_hidden_art(look: Appearance) -> Node {
+        let frame = Rect::new(10.0, 20.0, 110.0, 70.0);
+        let mut clip = Node::path(crate::NodeId(1), shapes::rectangle(frame), look);
+        clip.set_clipping_path(true);
+        let mut hidden = Node::path(crate::NodeId(2), shapes::rectangle(frame), Appearance::default_art());
+        hidden.visible = false;
+        Node::new(crate::NodeId(3), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(hidden)], clip: true })
+    }
+
+    /// A selected group of a clip that shows nothing and an object without an extent keeps the group's editing bounds,
+    /// so Transform has a box for it.
+    #[test]
+    fn a_group_of_a_hidden_clip_and_an_empty_compound_path_keeps_its_box() {
+        let empty = Node::new(crate::NodeId(4), NodeKind::Compound { children: vec![], rule: Default::default() });
+        let children = vec![Arc::new(clip_of_hidden_art(Appearance::default())), Arc::new(empty)];
+        let group = Node::new(crate::NodeId(5), NodeKind::Group { children, clip: false });
+        assert!(!group.all_group_members_hidden(false), "the compound path is a shown member");
+        let doc = crate::Document::new(100.0, 100.0);
+        let symbols = doc.symbol_boxes();
+        for a in [Affine::IDENTITY, rot(30.0)] {
+            let bounds = group.transform_bounds_in(&symbols, a, false);
+            assert!(bounds.is_some());
+            assert_eq!(bounds, group.bounds_in_frame(&symbols, a, false));
+        }
+    }
+
+    /// Crop Marks around a clipping frame are art, also when everything in the frame is hidden.
+    #[test]
+    fn a_clip_of_hidden_art_with_crop_marks_shows_art() {
+        let marks = |visible: bool| {
+            let mut look = Appearance::default();
+            look.effects.push(crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible });
+            look
+        };
+        assert!(!clip_of_hidden_art(marks(false)).shows_art());
+        let mut marked = clip_of_hidden_art(marks(true));
+        assert!(marked.shows_art(), "marks of the clipping path");
+        Arc::make_mut(&mut marked.children_mut().unwrap()[0]).visible = false;
+        assert!(!marked.shows_art(), "marks of a hidden clipping path");
+        let mut group = clip_of_hidden_art(Appearance::default());
+        assert!(!group.shows_art());
+        group.appearance = marks(true).into();
+        assert!(group.shows_art(), "marks of the group");
     }
 
     #[test]

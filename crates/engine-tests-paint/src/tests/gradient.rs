@@ -73,6 +73,21 @@ fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     assert_eq!((fill.contour().map(|c| c.distance), fill.swatch.as_deref()), (Some(14.0), Some("Edge")));
 }
 
+/// A swatch given together with a gradient paints as the swatch alone: the aspect ratio of the gradient is not read.
+#[test]
+fn a_swatch_given_with_a_gradient_takes_no_aspect_from_it() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 40.0);
+    let radial = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Ball", "gradient": radial})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball"})).unwrap();
+    let alone = fill_gradient(&s, id);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball", "gradient": {"aspect": 40}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), alone);
+}
+
 #[test]
 fn contour_gradient_edits_keep_valid_geometry() {
     let mut s = session();
@@ -495,6 +510,24 @@ fn stop_patch_keeps_coincident_stops_in_order_when_location_is_unchanged() {
     s.execute("paint.editGradient", &json!({"stop": {"index": 0, "offset": 0.5}})).unwrap();
     assert_eq!(fill_gradient(&s, id), before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A location given to one stop moves that stop of each selected ramp, past the stops there, and keeps the other stops.
+#[test]
+fn a_stop_location_moves_the_stop_of_each_selected_ramp() {
+    let mut s = session();
+    let ramp = |s: &mut Session, x: f64, middle: f64| {
+        let id = rect(s, x, 0.0, 100.0, 100.0);
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.2, "color": "#00ff00"}, {"offset": middle, "color": "#0000ff"}]);
+        s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+        id
+    };
+    let ids = [ramp(&mut s, 0.0, 0.4), ramp(&mut s, 200.0, 0.8)];
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 1, "offset": 0.6}})).unwrap();
+    let hexes = ids.map(|id| fill_gradient(&s, id).gradient.stops.iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>());
+    assert_eq!(hexes[0], ["#ff0000", "#0000ff", "#00ff00"], "past the stop at 40 percent");
+    assert_eq!(hexes[1], ["#ff0000", "#00ff00", "#0000ff"], "before the stop at 80 percent");
 }
 
 #[test]
@@ -1398,6 +1431,57 @@ fn undo_and_redo_of_an_annotator_stop_drag_select_the_stops_selected_before() {
     assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the dragged stop, as before the drag");
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(selected_stop(&s, id), stop("#404040", 60.0), "redo selects the 60 % stop, as before the undo");
+}
+
+/// The stops of `gradient` as (hex, percent) pairs.
+fn stop_list(gradient: &GradientPaint) -> Vec<(String, f64)> {
+    gradient.gradient.stops.iter().map(|stop| (stop.color.to_hex(), (f64::from(stop.offset) * 100.0).round())).collect()
+}
+
+/// The stops of the default fill for new art, as [`stop_list`] gives them.
+fn default_stops(s: &Session) -> Vec<(String, f64)> {
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("expected a gradient default fill") };
+    stop_list(g)
+}
+
+/// A stop dragged past its neighbor in several steps leaves the default fill with the stops of the art, and so does one
+/// dragged past it and back.
+#[test]
+fn a_stop_drag_past_its_neighbor_gives_new_art_the_dragged_gradient() {
+    let moved = [("#ffffff", 0.0), ("#404040", 60.0), ("#808080", 80.0), ("#000000", 100.0)];
+    let unmoved = [("#ffffff", 0.0), ("#808080", 40.0), ("#404040", 60.0), ("#000000", 100.0)];
+    for (end, expected) in [(180.0, moved), (140.0, unmoved)] {
+        let (mut s, id) = annotated_four_stops(0);
+        gesture(
+            &mut s,
+            &[(PointerKind::Down, 140.0, 160.0), (PointerKind::Drag, 170.0, 160.0), (PointerKind::Drag, end, 160.0), (PointerKind::Up, end, 160.0)],
+        );
+        let expected = expected.map(|(hex, percent)| (hex.to_owned(), percent));
+        assert_eq!(stop_list(&fill_gradient(&s, id)), expected, "the art after a drag to {end}");
+        assert_eq!(default_stops(&s), expected, "the default after a drag to {end}");
+    }
+}
+
+/// Previews that move a stop or reverse the stops start from the default fill the first one found, as they do from the
+/// art, and a cancel puts that default back.
+#[test]
+fn previews_that_reorder_stops_edit_the_default_once() {
+    let (mut s, id) = annotated_four_stops(0);
+    let before = default_stops(&s);
+    s.begin_interaction("Gradient").unwrap();
+    for (params, order) in [
+        (json!({"stroke": false, "stop": {"index": 1, "offset": 0.7}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "reverse": true}), ["#000000", "#404040", "#808080", "#ffffff"]),
+        (json!({"stroke": false, "stop": {"index": 0, "color": "#ff0000"}}), ["#ff0000", "#808080", "#404040", "#000000"]),
+        (json!({"stroke": false, "stop": {"index": 2, "offset": 0.2}}), ["#ffffff", "#404040", "#808080", "#000000"]),
+    ] {
+        s.preview("paint.editGradient", &params).unwrap();
+        assert_eq!(default_stops(&s).into_iter().map(|(hex, _)| hex).collect::<Vec<_>>(), order, "{params}");
+        assert_eq!(default_stops(&s), stop_list(&fill_gradient(&s, id)), "the default is the art's gradient after {params}");
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!(default_stops(&s), before, "the cancel restores the default");
 }
 
 /// Undo of a stop added on the annotator selects the stop selected before the click, not the stop that takes the

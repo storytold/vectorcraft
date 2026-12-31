@@ -1096,6 +1096,15 @@ fn an_edited_thread_keeps_its_saved_references_beside_a_copy_that_cannot_measure
         assert_eq!(now, then, "{id:?}");
         assert_eq!(now.0, &saved, "{id:?}");
     }
+
+    // So does a frame that takes the text of the others in its thread.
+    let parts = [a, b].map(|id| imported_frame(&before, id));
+    let mut whole = parts[0].clone();
+    whole.runs.extend(parts[1].runs.iter().cloned());
+    let taken = load::in_story_fonts(&before, &parts, parts[0], whole);
+    assert_eq!(taken.plain_text(), format!("{story}mn"));
+    assert_eq!(taken.file_fonts_in_use().len(), 0, "the frame has other text than the references were made for");
+    assert_eq!(taken.file_fonts, parts[0].file_fonts);
 }
 
 /// A subset that has é only as a part of its éf ligature does not take a story with é alone from the
@@ -1219,7 +1228,7 @@ fn placed_threads_in_a_carried_font_become_separate_frames() {
 
     assert!(imported_frame(&doc, b).first_para_continues, "the second frame starts inside the paragraph");
 
-    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &nodes, &doc.text_threads);
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &doc, &nodes, &doc.text_threads);
     assert!(threads.is_empty(), "{threads:?}");
     let continues = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.first_para_continues);
     assert!(!copies.iter().any(|copy| continues(copy)), "each separate frame starts a paragraph");
@@ -1229,7 +1238,7 @@ fn placed_threads_in_a_carried_font_become_separate_frames() {
         let NodeKind::Text(t) = &mut node.kind else { panic!("not text") };
         t.file_fonts = None;
     }
-    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &installed, &[vec![a, b]]);
+    let (copies, threads) = crate::cmd::place::copies(&mut Document::new(600.0, 300.0), &doc, &installed, &[vec![a, b]]);
     assert_eq!(threads, [copies.iter().map(|n| n.id).collect::<Vec<_>>()]);
 }
 

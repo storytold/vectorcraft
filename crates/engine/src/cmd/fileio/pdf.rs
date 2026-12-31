@@ -960,10 +960,17 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     m.drawn(bounds)
 }
 
-/// What `paint` draws along the outline used for clipping in PDF export.
+/// What `paint` draws along the outline used for clipping in PDF export, and past [`MAX_MEASURED_ART`]
+/// along the box of the clipping path.
 fn painted_along_clip(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Drawn {
     let Some(path) = n.clipping_path() else { return Drawn::Nothing };
-    let Some((outline, rule)) = clip_outline(path) else { return Drawn::Nothing };
+    if !m.take(art_cost(path)) {
+        if closed && !open_fills::clips_to_area(path) && !open_fills::has_closed_part(path) {
+            return Drawn::Nothing;
+        }
+        return m.drawn(path.clip_box(Some(m.symbols)).map(|b| b.inflate(paint.outset(), paint.outset())));
+    }
+    let Some((outline, rule)) = effects::measuring_effects(|| clip_outline(path)) else { return Drawn::Nothing };
     let mut outline = Node::path(path.id, PathData::from_bezpath(&outline), Appearance::default());
     if let NodeKind::Path { rule: fill_rule, .. } = &mut outline.kind {
         *fill_rule = rule;
@@ -1118,32 +1125,36 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
-    while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
-        if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
-            continue;
+    vectorcraft_render::drawn_bounds_with_brush_art_apart(|measure| {
+        while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
+            if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
+                continue;
+            }
+            let hidden = ancestor_hidden || !node.visible;
+            let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
+            let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            if container {
+                let measure_children = measure_drawn && plain_layer;
+                // Drawn container bounds already account for visible members. Walk the stored
+                // members too, including those that inherit a hidden parent's visibility.
+                objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
+            }
+            let bounds = if hidden && !container {
+                node.geometric_bounds_with(&symbols)
+            } else if !hidden && measure_drawn && !plain_layer {
+                // Making the brush art applies the effects again. Past the limit, the bounds leave room for it.
+                vectorcraft_render::measured_within_limit(&symbols, node, measure)
+                    .unwrap_or_else(|| vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with))
+                    .or_else(|| node.geometric_bounds_with(&symbols))
+            } else {
+                None
+            };
+            if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
+                return true;
+            }
         }
-        let hidden = ancestor_hidden || !node.visible;
-        let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
-        let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if container {
-            let measure_children = measure_drawn && plain_layer;
-            // Drawn container bounds already account for visible members. Walk the stored
-            // members too, including those that inherit a hidden parent's visibility.
-            objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
-        }
-        let bounds = if hidden && !container {
-            node.geometric_bounds_with(&symbols)
-        } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
-                .or_else(|| node.geometric_bounds_with(&symbols))
-        } else {
-            None
-        };
-        if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
-            return true;
-        }
-    }
-    false
+        false
+    })
 }
 
 /// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
@@ -1166,7 +1177,20 @@ pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &
     }
     let opts = options(cmd, doc, p)?;
     let hidden = hidden_artwork(cmd, doc, &opts)?;
-    Ok(crate::cmd::fonts::drawn_preview_warnings(all, &pdf_art(doc, &opts.settings), &[], Some(&page_regions(doc, &opts)), hidden))
+    Ok(crate::cmd::fonts::drawn_preview_warnings(
+        all,
+        &pdf_art(doc, &opts.settings),
+        &[],
+        Some(&page_regions(doc, &opts)),
+        (held_art(&opts.settings, hidden), crate::cmd::fonts::EffectImages::RasterEffects),
+    ))
+}
+
+/// The art that a PDF with the settings `set` holds besides its shown objects, with the hidden objects
+/// that `hidden` says. The layers that do not print are left out of symbols too, as [`pdf_art`] leaves
+/// them out of the document's layers.
+fn held_art(set: &PdfSettings, hidden: super::export::HiddenArtwork) -> super::HeldArt {
+    super::HeldArt { non_printing: set.include_non_printing || set.create_layers, ..super::HeldArt::with_hidden(hidden) }
 }
 
 /// The areas of `doc` whose art the pages of a PDF with `opts` hold: the chosen artboards with
@@ -1379,7 +1403,7 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // The editing copy tells of its own effects left incomplete.
-    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), super::HeldArt::with_hidden(hidden));
+    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), held_art(&set, hidden));
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
@@ -1706,4 +1730,44 @@ fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<
 pub fn is_setting(key: &str) -> bool {
     static DEFAULTS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::to_value(PdfSettings::default()).unwrap_or_default());
     DEFAULTS.get(key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::SubPath;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::NodeId;
+
+    use super::{
+        Appearance, Arc, Cell, Document, Drawn, Effect, HashMap, Measure, Node, NodeKind, NonPrinting, PathData, RefCell, json, painted_along_clip,
+    };
+
+    /// The paint of a clip group goes along the outline that the clipping path's effects make, which counts for the
+    /// work of the measurement. Past that work it goes along the box of the clipping path, and no effect runs.
+    #[test]
+    fn paint_along_a_clipping_path_is_measured_within_the_work_limit() {
+        let points = [(0.0, 0.0), (100.0, 0.0), (50.0, 50.0)].map(craft_geom::Point::from);
+        let mut clip = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, true)]), Appearance::default());
+        // The bottom half of the clipping path's box is empty once the effect moved the path.
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 30}), visible: true });
+        let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+        let NodeKind::Group { clip: clips, .. } = &mut group.kind else { panic!("a group") };
+        *clips = true;
+        let paint = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let measured = |room: usize| {
+            let (art_left, symbol_costs) = (Cell::new(room), RefCell::new(HashMap::new()));
+            let non_printing = NonPrinting::Drawn;
+            let m = Measure { symbols: &symbols, clip: None, non_printing, group_depth: 0, art_left: &art_left, symbol_costs: &symbol_costs };
+            let Drawn::Bounds(b) = painted_along_clip(&paint, false, &group, &m) else { panic!("bounds with room for {room}") };
+            (b, art_left.get())
+        };
+        let (along_outline, left) = measured(100);
+        assert_eq!(left, 99, "the clipping path counts");
+        assert!(along_outline.y0 > 25.0 && along_outline.y1 > 80.0, "{along_outline:?}");
+        let along_box = clip.clip_box(Some(&symbols)).unwrap().inflate(paint.outset(), paint.outset());
+        assert_eq!(measured(0), (along_box, 0));
+    }
 }

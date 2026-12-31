@@ -1678,7 +1678,7 @@ fn top_row_kind(ap: &Appearance, at: usize) -> Option<bool> {
 /// Clear Appearance on `n`: no fill, no stroke, and the object's Opacity row back to Default. A
 /// group or blend keeps no fill or stroke rows of its own.
 fn clear(n: &mut Node) {
-    n.appearance = if is_group(n) { Appearance::default().into() } else { Appearance::basic(Paint::None, Paint::None, 1.0).into() };
+    n.replace_look(if is_group(n) { Appearance::default() } else { Appearance::basic(Paint::None, Paint::None, 1.0) });
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
 }
@@ -1730,7 +1730,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap.into();
+            to.replace_look(ap);
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned_with(to, &mut masks);
@@ -1797,7 +1797,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 // keeps the rows it had.
                 let fill =
                     (fill.is_some() || !is_group(n)).then(|| AppearanceItem::Fill(FillLayer::new(fill.map_or(Paint::None, |f| f.paint().clone()))));
-                n.appearance = Appearance { items: fill.into_iter().collect(), ..Default::default() }.into();
+                n.replace_look(Appearance { items: fill.into_iter().collect(), ..Default::default() });
                 if let Some(AppearanceItem::Stroke(mut st)) = stroke {
                     st.effects.clear();
                     st.opacity = 1.0;
@@ -2645,20 +2645,22 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let own = picked.own_characters(id);
         run_attrs(st, own.unwrap_or(&source_rows), &attrs.appearance, own.is_some());
         if attrs.appearance.fill.color {
-            st.fill = super::gradient::unplaced_in_shape(&st.fill);
+            st.fill = super::gradient::fitted_to_labels(&st.fill);
         }
         if attrs.appearance.stroke.color {
-            st.stroke = super::gradient::unplaced_in_shape(&st.stroke);
+            st.stroke = super::gradient::fitted_to_labels(&st.stroke);
         }
     };
-    // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options
-    // characters take changes what a kind keeps for its characters.
+    // Only a pick that applies character attributes, a paragraph style or the paints, transparency, overprint and
+    // stroke options characters take changes what a kind keeps for its characters.
     let (f, k) = (attrs.appearance.fill, attrs.appearance.stroke);
     let to_characters = (attrs.character && picked.text.is_some())
         || !label_styles.is_empty()
         || f.color
+        || f.transparency
         || f.overprint
         || k.color
+        || k.transparency
         || k.overprint
         || k.weight
         || k.cap
@@ -3181,7 +3183,9 @@ impl Picked {
             // ([`CharStyle::set_glyph_form`]).
             glyph_alternate: st.glyph_alternate.take().filter(|_| keeps_glyph),
             fill: std::mem::take(&mut st.fill),
+            fill_opacity: st.fill_opacity,
             stroke: std::mem::take(&mut st.stroke),
+            stroke_opacity: st.stroke_opacity,
             fill_plate_source: st.fill_plate_source.take(),
             stroke_plate_source: st.stroke_plate_source.take(),
             fill_source_inks: st.fill_source_inks.take(),
@@ -3318,7 +3322,7 @@ impl Picked {
                 super::typecmd::refresh_bounds(t);
             }
             if let Some(look) = look {
-                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
+                n.replace_look(rebased(&look.stack, look.bounds, n.geometric_bounds()));
                 return;
             }
             if !(own_fill || own_stroke) {
@@ -3329,7 +3333,7 @@ impl Picked {
                 // The picked rows all paint below the characters.
                 let mut stack = rows;
                 stack.set_contents_at(stack.items.len());
-                n.appearance = stack.into();
+                n.replace_look(stack);
             } else {
                 let only = AppearanceAttrs {
                     transparency: false,
@@ -3346,7 +3350,7 @@ impl Picked {
             if n.contents_label().is_none() {
                 placed.contents_index = None;
             }
-            n.appearance = placed.into();
+            n.replace_look(placed);
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
         }
@@ -3467,14 +3471,14 @@ fn focal_attrs(to: &mut Appearance, from: &Appearance, a: &AppearanceAttrs, mut 
 }
 
 /// The fill and stroke attributes `a` of `from` onto a type run's characters (their stroke takes
-/// what characters have: paint, weight, cap, join, miter limit, dashes and overprint). Taking a
+/// what characters have: paint, opacity, weight, cap, join, miter limit, dashes and overprint). Taking a
 /// stroke color gives an unpainted stroke no weight. Applying stroke attributes gives a painted
 /// stroke a default weight of 1 pt. Type keeps an explicit zero from its own sampled character.
 fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs, own: bool) {
     let mut ap = st.basic_appearance();
     focal_attrs(&mut ap, from, a, Focal::default());
     let (Some(f), Some(k)) = (ap.fill(), ap.stroke()) else { return };
-    (st.fill, st.overprint_fill) = (f.paint.clone(), f.overprint);
+    (st.fill, st.fill_opacity, st.overprint_fill) = (f.paint.clone(), f.opacity, f.overprint);
     if a.fill.color {
         (st.fill_plate_source, st.fill_source_inks) = (f.plate_source.clone(), f.source_inks.clone());
     }

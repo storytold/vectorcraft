@@ -632,7 +632,7 @@ shown_when = [
     "With Use Precise Cursors on, the crosshair shows instead.",
 ]
 hotspot = "The drop the paint pours onto."
-look = "An empty paint bucket tipped toward the hotspot, a small drop on it. LivePaintBucketFace is the same bucket filled."
+look = "A paint bucket with its handle, tipped toward the drop beside it. The bottom of the drop is on the hotspot."
 
 [[cursor]]
 id = "LivePaintBucketFace"
@@ -643,7 +643,7 @@ shown_when = [
     "With Use Precise Cursors on, the crosshair shows instead.",
 ]
 hotspot = "The drop the paint pours onto."
-look = "LivePaintBucket filled, with a larger drop on the hotspot."
+look = "A diamond-shaped bucket without a handle, with a drop beside it. The bottom of the drop is on the hotspot."
 
 [[cursor]]
 id = "LivePaintBucketEdge"
@@ -757,8 +757,8 @@ id = "PencilClose"
 group = "Drawing and editing tools"
 shown_when = [
     "The Pencil tool with Alt pressed after the drag starts, when Alt key toggles to Smooth Tool is off: releasing the mouse button with Alt still held closes the path. A drag started with Shift or Alt held draws an open straight line and does not show this cursor.",
-    "The Pencil tool while a freehand stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
-    "The Pencil tool while a stroke continuing a selected open path, freehand or a straight line, is drawn to within Close Paths When Ends Are Within of that path's other end, or onto that end with Join to Open Path Ends on: releasing the mouse button there closes the path.",
+    "The Pencil tool while a new freehand stroke is drawn back within Close Paths When Ends Are Within of its start, after first going farther than that from it. Releasing there closes the path.",
+    "The Pencil tool while a stroke continuing a selected open path returns within Close Paths When Ends Are Within of the path's other end after being farther away, or ends on that end with Join to Open Path Ends on. Releasing there closes the path, including a straight continuation.",
 ]
 hotspot = "The lead tip."
 look = "The Pencil cursor with a ring badge (closing the loop), like PenClose."
@@ -795,7 +795,7 @@ id = "PaintbrushClose"
 group = "Drawing and editing tools"
 shown_when = [
     "The Paintbrush tool with Alt held while drawing, or before a press when no path is selected that the Smooth tool can act on (with one selected, Smooth shows): releasing the mouse button with Alt still held closes the path.",
-    "The Paintbrush tool while a stroke is drawn back to within Close Paths When Ends Are Within of its start: releasing the mouse button there closes the path.",
+    "The Paintbrush tool while a stroke returns within Close Paths When Ends Are Within of its closing target after being farther away. The target is its start for a new stroke or the selected path's other end for a continuation. Releasing there closes the path.",
     "The Paintbrush tool with Join to Open Path Ends on, while a stroke that continues a path ends on that path's other end: releasing the mouse button there closes the path.",
 ]
 hotspot = "The bristle tip."
@@ -856,7 +856,7 @@ id = "Scissors"
 group = "Drawing and editing tools"
 shown_when = ["The Scissors tool over a path segment, Alt up: a click splits the path there."]
 hotspot = "The upper left corner of the mark at the blades' points, exact enough to cut where aimed."
-look = "Scissors with a small corner mark between the blades' points."
+look = "Open scissors with oval handles, and a small corner mark ahead of the blades' points."
 
 [[cursor]]
 id = "ScissorsNotAllowed"

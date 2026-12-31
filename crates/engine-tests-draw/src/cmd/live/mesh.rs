@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn both_expand_commands_keep_the_mesh_groups_object_attributes() {
         let plane = vectorcraft_doc::PerspectiveAttachment::new("right", 5.0);
-        let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: true };
+        let wrap = vectorcraft_doc::TextWrap { offset: 12.0, invert: false };
         for command in ["object.expand", "object.mesh.expand"] {
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200}));

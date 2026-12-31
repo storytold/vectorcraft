@@ -103,7 +103,8 @@ fn suite_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("VECTORCRAFT_TEST262_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/test262");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let corpus = Path::new(&krate).join("../../corpus/test262");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(corpus).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     dirs.pop()
@@ -1007,10 +1008,21 @@ fn run_es2015(dir: &Path) {
 }
 
 /// The feature tags of the `Proxy` and `Reflect` tests [`run_proxy_reflect`] runs: the two
-/// objects and the forms [`Options::es2015`] reads. A test with any other tag (`Symbol`, `class`
+/// objects, symbols and the forms [`Options::es2015`] reads. A test with any other tag (`class`
 /// and the like) is counted as skipped.
 const PROXY_REFLECT_FEATURES: &[&str] =
-    &["Proxy", "Reflect", "Reflect.construct", "let", "const", "arrow-function", "template", "default-parameters", "rest-parameters"];
+    &["Proxy", "Reflect", "Reflect.construct", "Symbol", "let", "const", "arrow-function", "template", "default-parameters", "rest-parameters"];
+
+/// The names in [`MISSING_BUILTINS`] that the interpreter provides and [`PROXY_REFLECT_FEATURES`] names.
+const PROXY_REFLECT_BUILTINS: &str = "Proxy Reflect Symbol";
+
+/// A feature tag that lets a test run names no built-in whose use skips the test.
+#[test]
+fn proxy_and_reflect_features_are_not_missing() {
+    let missing = missing_builtins(&[TEXT_BUILTINS, PROXY_REFLECT_BUILTINS]);
+    let skipped: Vec<&str> = PROXY_REFLECT_FEATURES.iter().copied().filter(|name| missing.contains(name)).collect();
+    assert_eq!(skipped, [""; 0]);
+}
 
 #[test]
 fn proxy_and_reflect_run() {
@@ -1030,7 +1042,7 @@ fn proxy_and_reflect_run() {
 fn run_proxy_reflect(dir: &Path) {
     let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
     let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
-    let missing = missing_builtins(&[TEXT_BUILTINS, "Proxy Reflect"]);
+    let missing = missing_builtins(&[TEXT_BUILTINS, PROXY_REFLECT_BUILTINS]);
     let modern = Options { es2015: true, ..Options::default() };
     let editions = [Options::default(), modern.clone()];
     let mut counts = [RunCounts::default(), RunCounts::default()];

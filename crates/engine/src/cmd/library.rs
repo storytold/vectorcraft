@@ -584,17 +584,22 @@ impl Libraries {
     }
 
     /// Delete library `id` and its file, with the links to that file in the library folder: they
-    /// would bring the library back, or lead nowhere. The links go first: after an error the library is
-    /// still there, to be deleted again. The link that a file of another library here has become stays
-    /// → the warnings of [`Libraries::discard_linked`].
+    /// would bring the library back, or lead nowhere. When the write guard refuses the file or one of the
+    /// links, all of them stay. The links go first: after an error the library is still there, to be
+    /// deleted again. The link that a file of another library here has become stays → the warnings of
+    /// [`Libraries::discard_linked`].
     fn delete(&mut self, id: &str) -> Result<Vec<String>> {
         // Another window may have added graphics that only the file has.
         let mut linked = self.read_again(id).map(|file| file.linked_files(None)).unwrap_or_default();
         if let Some(path) = self.path(id) {
-            for link in links_to(&path).into_iter().filter(|link| self.get(&stem_of(link)).is_none()) {
-                remove_file(&link)?;
+            let mut files = links_to(&path);
+            files.retain(|link| self.get(&stem_of(link)).is_none());
+            files.push(path);
+            crate::file_access::unconfined(|| files.iter().try_for_each(|file| crate::file_access::check_write_unrecorded(file)))
+                .map_err(EngineError::Other)?;
+            for file in &files {
+                remove_file(file)?;
             }
-            remove_file(&path)?;
         }
         let here = self.get(id).map(|lib| lib.linked_files(None)).unwrap_or_default();
         linked.extend(here);
@@ -1289,8 +1294,11 @@ fn links_to(_: &str) -> Vec<String> {
     vec![]
 }
 
+/// Remove the file at `path` in the library folder, if there is one. The folder is the app's own: no
+/// root applies, but the script gate and the write guard do.
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_file(path: &str) -> Result<()> {
+    crate::file_access::unconfined(|| crate::file_access::check_write_unrecorded(path)).map_err(EngineError::Other)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1447,7 +1455,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|linked (graphic; default: copy) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window), when the library's file is gone and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|linked (graphic; default: copy) | copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), meshPoints?: [{id, index | points: [index…]}…] (a color for the fill, as paint.setFill; the journal records the picked ones), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; with `place: \"linked\"` the graphic is placed as a placed document linked to a file of its own, kept in the library folder, one undo step: a save of the graphic (library.editGraphic) writes the file again, and the link then updates as Preferences > File Handling > Update Links says; the link follows the graphic when it is renamed or moved to another library, and is missing once the graphic or its library is deleted; an error without a library folder (the web app, sessions without a window), when the library's file is gone and where the automation roots don't let the file be read; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the attributes of the document's [Normal Character Style] and [Normal Paragraph Style] and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, linked?: true (a graphic placed linked), style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
             has_doc,
             use_item
         ),
@@ -2423,6 +2431,7 @@ fn graphic_to_place(mut doc: Document) -> (Clipboard, bool) {
 fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.use";
     super::switch_or(p, "defaultsOnly", false, C)?;
+    super::paint::check_selection_mesh_points(s, p, fills_with_color(p, C)?, C)?;
     match (Kind::of(p, C)?, p.get("place").and_then(Value::as_str)) {
         (Kind::Graphic, _) => match super::text_param(p, "place", C)? {
             Some("linked") => return linked::use_linked(s, p),
@@ -2502,11 +2511,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let only = super::paint::defaults_only(s, p, C, stroke)?;
             let color = data.get("color").cloned().ok_or_else(|| bad(C, "no colour"))?;
             let set = if stroke { "paint.setStroke" } else { "paint.setFill" };
-            match str_param(&data, "spot").map(str::trim).filter(|n| !n.is_empty()) {
-                Some(ink) => use_spot(s, set, ink, &color, &data, only)?,
-                None => {
-                    s.execute(set, &super::paint::with_defaults_only(json!({ "color": color }), only))?;
-                }
+            match super::trimmed_param(&data, "spot", C)? {
+                Some(ink) => use_spot(s, p, set, ink, &data, only)?,
+                None => super::paint::paint_selection(s, p, set, json!({ "color": color }), only)?,
             }
             Ok(json!({ "kind": if stroke { "strokeColor" } else { "fillColor" } }))
         }
@@ -2589,12 +2596,14 @@ fn place_center(s: &Session, p: &Value) -> Result<craft_geom::Point> {
     })
 }
 
-/// Paint with library spot colour `ink` (`color` its full-strength colour, `data`'s `tint` its
+/// Paint with library spot colour `ink` (`data`'s `color` its full-strength colour, its `tint` the
 /// tint) through `set` (paint.setFill or paint.setStroke), linked to the document's spot swatch of
 /// that name: the one it has when it is the same colour, else a new one (a name taken by another
-/// colour gets a number), one undo step (#5812). With `only`, only the default takes it.
-fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, only: bool) -> Result<()> {
+/// colour gets a number), one undo step (#5812). With `only`, only the default takes it. `p` are the
+/// params of `library.use` ([`super::paint::paint_selection`]).
+fn use_spot(s: &mut Session, p: &Value, set: &str, ink: &str, data: &Value, only: bool) -> Result<()> {
     const C: &str = "library.use";
+    let color = &data["color"];
     let c = color_value(color).ok_or_else(|| bad(C, "the library item is damaged"))?;
     let tint = data.get("tint").and_then(Value::as_f64).filter(|t| t.is_finite()).map_or(1.0, |t| t.clamp(0.0, 1.0));
     let doc = &s.doc()?.doc;
@@ -2606,13 +2615,18 @@ fn use_spot(s: &mut Session, set: &str, ink: &str, color: &Value, data: &Value, 
             let r = s.execute("swatch.new", &json!({ "name": ink, "color": color, "spot": true, "keepModel": true }))?;
             r.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "the spot colour couldn't be added"))?.to_string()
         };
-        let mut p = json!({ "swatch": swatch });
+        let mut q = json!({ "swatch": swatch });
         if tint < 1.0 {
-            p["tint"] = json!(tint * 100.0);
+            q["tint"] = json!(tint * 100.0);
         }
-        s.execute(set, &super::paint::with_defaults_only(p, only))?;
-        Ok(())
+        super::paint::paint_selection(s, p, set, q, only)
     })
+}
+
+/// Whether `library.use` with the params `p` paints the fill with a color.
+fn fills_with_color(p: &Value, cmd: &str) -> Result<bool> {
+    let kind = Kind::of(p, cmd)?;
+    Ok(matches!(kind, Kind::FillColor | Kind::StrokeColor) && !to_stroke(p, kind)?)
 }
 
 /// The `to` param of `library.use`: whether the item paints the stroke (default: the kind's).

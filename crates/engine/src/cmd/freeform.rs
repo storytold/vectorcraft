@@ -18,6 +18,7 @@ use super::{
     CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, index_opt, is_reading_saved_step, number_or, point_indices, point_param,
     switch_or,
 };
+use crate::interaction::PreviewPointSelection;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -62,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Connect Freeform Points",
             [],
             None,
-            "{from: point index, to: point index, line?: line index to extend at `from` (starts a new line when `from` is not an end of it; default: the line ending or starting at `from`), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; with `line`, extend that line at `from` (or start a new line when `from` is not an end of it) instead of another line there; lines are never merged, so a point on another line is shared and that line stays as it is; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
+            "{from: point index, to: point index, fromAt?: [x, y] (the start point in document coordinates; each gradient a point added to several gradients finds it at its own index), toAt?: [x, y] (the end point in document coordinates), line?: line index to extend at `from` (starts a new line when `from` is not an end of it; default: the line ending or starting at `from`), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join point `to` to point `from` with a smooth line and select `to`: extend the line that ends or starts at `from`, else start a line from `from`; with `line`, extend that line at `from` (or start a new line when `from` is not an end of it) instead of another line there; lines are never merged, so a point on another line is shared and that line stays as it is; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
             has_doc,
             connect_points
         ),
@@ -236,11 +237,29 @@ impl Session {
 
     fn select_freeform_point(&mut self, i: Option<usize>, owner: StopOwner) {
         self.freeform_point = i.map(|i| (i, owner));
+        // The point selected here stays when the preview on show is undone.
+        if !self.previewing
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            it.preview_removed_point = None;
+        }
+        if !self.previewing
+            && let Some(removed) = self.held_removed_point()
+        {
+            *removed = None;
+        }
         // Outside commands change the selection a dropped press restores, including an explicit
         // deselection. Tool actions and previews keep the press's selection for cancellation.
         if !self.in_tool_actions && !self.previewing && self.press_point.is_some() {
             self.press_point = Some(self.freeform_point);
         }
+    }
+
+    /// The point selection kept by the active document's interaction while a command from outside it runs.
+    fn held_removed_point(&mut self) -> Option<&mut Option<PreviewPointSelection>> {
+        let uid = self.active()?.uid;
+        let held = self.held_interaction.as_mut().filter(|held| held.uid == uid)?;
+        Some(&mut held.interaction.preview_removed_point)
     }
 }
 
@@ -717,9 +736,11 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = s.freeform_point;
     let saved = s.press_point;
     let outside = !s.in_tool_actions && !s.previewing;
+    let held = if outside { s.held_removed_point().and_then(|removed| *removed) } else { None };
     let count = |point: Option<(usize, StopOwner)>| point.and_then(|(_, owner)| owner.freeform_point_count(s));
     let selected_count = count(selected);
     let saved_count = if outside { count(saved.flatten()) } else { None };
+    let held_count = count(held.and_then(|removed| removed.before));
     let removed = edit(s, p, C, |f, _| {
         let i = i.in_paint(f)?;
         if f.remove_point(i) { Ok(i) } else { Err("a freeform gradient keeps at least one point".into()) }
@@ -744,10 +765,26 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
             }
         })
     };
-    let selected = adjust(selected, selected_count);
+    let after = adjust(selected, selected_count);
     let saved = if outside { saved.map(|point| adjust(point, saved_count)) } else { saved };
-    s.freeform_point = selected;
+    // The interaction set aside for this command brings its point back at the index it has now.
+    let held = held.map(|removed| PreviewPointSelection {
+        before: adjust(removed.before, held_count),
+        after: if removed.after == selected { after } else { removed.after },
+    });
+    s.freeform_point = after;
     s.press_point = saved;
+    if held.is_some()
+        && let Some(removed) = s.held_removed_point()
+    {
+        *removed = held;
+    }
+    if s.previewing
+        && let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut())
+    {
+        let before = it.preview_removed_point.map_or(selected, |removed| removed.before);
+        it.preview_removed_point = Some(PreviewPointSelection { before, after });
+    }
     Ok(json!({ "index": removed }))
 }
 
@@ -766,14 +803,42 @@ fn connect_points(s: &mut Session, p: &Value) -> Result<Value> {
     let from = index_param(p, "from", C)?;
     let to = index_param(p, "to", C)?;
     let line_index = index_opt(p, "line", C)?;
-    let (line, shown) = edit_tracked(s, p, C, |f, _| {
-        check_index(f, from)?;
-        check_index(f, to)?;
-        if let Some(l) = line_index
-            && l >= f.lines.len()
-        {
-            return Err(format!("no line {l} (the gradient has {})", f.lines.len()));
-        }
+    let from_at = p.get("fromAt").map(|_| point_param(p, "fromAt").ok_or_else(|| bad(C, "`fromAt` must be [x, y]"))).transpose()?;
+    let to_at = p.get("toAt").map(|_| point_param(p, "toAt").ok_or_else(|| bad(C, "`toAt` must be [x, y]"))).transpose()?;
+    let (line, shown) = edit_tracked(s, p, C, |f, sp| {
+        // The tool names its endpoints in document coordinates too, since each gradient a point
+        // was added to can have it at another index: find the points of this gradient there.
+        // A gradient without them (another run of type, which did not have the clicked point) is
+        // left as it is.
+        let (from, to) = match (from_at, to_at) {
+            (Some(from_at), Some(to_at)) => {
+                let near = |at: Point| {
+                    let at = sp.to_paint * at;
+                    f.points
+                        .iter()
+                        .enumerate()
+                        .map(|(i, point)| (i, point.at.distance(at)))
+                        .filter(|(_, d)| *d <= 1e-4)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(i, _)| i)
+                };
+                let (Some(from), Some(to)) = (near(from_at), near(to_at)) else {
+                    return Ok(f.lines.len());
+                };
+                (from, to)
+            }
+            _ => {
+                check_index(f, from)?;
+                check_index(f, to)?;
+                (from, to)
+            }
+        };
+        let line_index = match line_index {
+            Some(l) if l < f.lines.len() => Some(l),
+            Some(_) if from_at.is_some() || to_at.is_some() => None,
+            Some(l) => return Err(format!("no line {l} (the gradient has {})", f.lines.len())),
+            None => None,
+        };
         f.connect_on(from, to, line_index).ok_or_else(|| "a line can't run from a point to itself".into())
     })?;
     if shown {

@@ -729,7 +729,8 @@ pub(crate) const CLEAR_MISSING_SELECTION: &str = "clearMissingSelection";
 /// Whether a selection command loads paint proxies. A replay step that prepares the selection
 /// for a specialized target leaves the proxies for the target command that follows.
 pub(crate) fn loads_paints(command: &str, params: &Value) -> bool {
-    (command.starts_with("select.") || command == "layer.target") && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
+    let selects = command.starts_with("select.") || command.starts_with("addon.select.") || command == "layer.target";
+    selects && !(command == "select.set" && params[RESTORE_NEW_ART_ONLY] == true)
 }
 
 /// Keep the surviving IDs of a saved selection. A departing tool leaves the current selection
@@ -2006,7 +2007,7 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
         let n = if own_stack || target == Some(n.id) { n } else { d.appearance_owner(n) };
         match &attr {
             Attribute::Item(it) => n.appearance.items.contains(it),
-            Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.id == e.id && x.params == e.params),
+            Attribute::Effect(e) => n.appearance.effects.iter().any(|x| x.same_settings(e)),
         }
     })
 }

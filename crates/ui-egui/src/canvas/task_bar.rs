@@ -368,11 +368,10 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
             items.push((tl!("Release Clipping Mask"), "dc-clipping-mask-release", "object.clippingMask.release", none()));
         } else if is_group {
-            items.push((tl!("Ungroup"), "dc-ungroup", "object.ungroup", none()));
+            // Ungroup is left out for a group used as a clipping path that Ungroup Keeps Clipping Masks keeps whole.
             // Isolate is left out while Enter Isolation Mode is off, as it is while an opacity mask is edited.
-            if crate::menus::enabled(app, "object.isolate") {
-                items.push((tl!("Isolate"), "dc-isolate", "object.isolate", none()));
-            }
+            let actions = [(tl!("Ungroup"), "dc-ungroup", "object.ungroup", none()), (tl!("Isolate"), "dc-isolate", "object.isolate", none())];
+            items.extend(actions.into_iter().filter(|(_, _, command, _)| crate::menus::enabled(app, command)));
         } else if is_compound {
             if !direct {
                 items.push(edit_path());

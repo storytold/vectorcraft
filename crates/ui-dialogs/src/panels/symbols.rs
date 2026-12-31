@@ -105,8 +105,10 @@ fn symbol_thumbs(ctx: &egui::Context) -> Thumbnails<SymbolThumb> {
 }
 
 thread_local! {
-    /// The symbol's art for each [`Thumbs`] key painted, for [`forget_dropped_symbols`].
+    /// The art for each painted [`Thumbs`] key, tracked until the art is gone even if its picture leaves the store.
     static PAINTED_ART: RefCell<HashMap<u64, Weak<Node>>> = RefCell::new(HashMap::new());
+    /// The lists that showed symbol pictures since [`forget_dropped_symbols`] last dropped one ([`note_list`]).
+    static PICTURE_LISTS: RefCell<HashSet<egui::Id>> = RefCell::new(HashSet::new());
 }
 
 impl SymbolThumb {
@@ -129,20 +131,30 @@ fn note_art(doc: &Document, name: &str, thumb: &SymbolThumb) {
     });
 }
 
-/// Drops thumbnails whose art is gone and keeps notes only for symbols with pictures in the store.
+/// Notes that the list `list` shows symbol pictures, for [`forget_dropped_symbols`].
+pub fn note_list(list: egui::Id) {
+    PICTURE_LISTS.with_borrow_mut(|lists| lists.insert(list));
+}
+
+/// Drops notes and thumbnails whose art is gone. The lists' kept drawings can hold pictures after eviction, so removing
+/// a note invalidates those drawings even if the thumbnail is already gone.
 pub fn forget_dropped_symbols(ctx: &egui::Context) {
+    let mut dropped = HashSet::new();
     PAINTED_ART.with_borrow_mut(|painted| {
-        let mut kept = HashSet::new();
-        symbol_thumbs(ctx).retain(ctx, |thumb| {
-            let key = thumb.symbol();
-            if painted.get(&key).is_some_and(|art| art.strong_count() == 0) {
-                return false;
+        painted.retain(|&key, art| {
+            let alive = art.strong_count() > 0;
+            if !alive {
+                dropped.insert(key);
             }
-            kept.insert(key);
-            true
+            alive
         });
-        painted.retain(|key, _| kept.contains(key));
     });
+    if !dropped.is_empty() {
+        symbol_thumbs(ctx).retain(ctx, |thumb| !dropped.contains(&thumb.symbol()));
+        for list in PICTURE_LISTS.take() {
+            craft::ui::runtime::invalidate_owner(ctx, list);
+        }
+    }
 }
 
 /// Paints the picture `key` of symbol `name` of `doc`, whose keys are `keys`, into `rect`, on white paper.
@@ -289,6 +301,11 @@ pub mod counters {
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::Document;
+
+    /// Evicts the stored pictures while leaving kept drawings alone.
+    pub fn evict_pictures(ctx: &egui::Context) {
+        super::symbol_thumbs(ctx).cache().retain(ctx, |_| false);
+    }
 
     /// `render_art` of this module.
     pub fn render_art(

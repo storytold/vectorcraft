@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use crate::cmd::links::{
-    KeptFiles, LinkBase, LinkPaths, PlateChecks, PlateLink, StoredLink, UpdateJob, WatchedFile, WatchedLink, WatchedPlace, watched_files,
-    watched_links, watched_links_of,
+    KeptFiles, LinkBase, LinkContents, LinkPaths, PlateChecks, PlateLink, StoredLink, UpdateJob, WatchedFile, WatchedLink, WatchedPlace,
+    watched_files, watched_links, watched_links_of,
 };
 use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
@@ -173,6 +173,39 @@ pub struct LinkScanResult {
     plates: Option<PlateScan>,
     /// Whether the changed files are read again whatever Update Links says ([`Session::ask_link_update`]).
     asked: bool,
+}
+
+/// The comparison of the contents of a document's linked files with their links, for the desktop views. The
+/// worker of a look makes it after it has stored the stamps, so a file that takes long to read holds up
+/// neither those nor the next look.
+pub(crate) struct LinkComparison {
+    /// The document ([`crate::DocState::uid`]).
+    uid: u64,
+    /// The look, which ends after the comparison.
+    look: LinkScan,
+    found: Arc<Mutex<Option<LinkContents>>>,
+}
+
+/// What a look's worker needs for a [`LinkComparison`].
+struct ComparisonJob {
+    doc: Arc<vectorcraft_doc::Document>,
+    /// What the last comparison found.
+    before: Arc<LinkContents>,
+    found: Arc<Mutex<Option<LinkContents>>>,
+}
+
+impl ComparisonJob {
+    /// Compares the linked files (of a document looking from `base`) with their links by the hashes in
+    /// `stamps`, those of the look by path. A file without one there is read, unless `before` tells of it
+    /// as it is.
+    fn run(&self, base: LinkBase, stamps: &HashMap<String, Stamp>) {
+        let hashed = |path: &str, size: u64, modified: Option<u64>| {
+            let stamp = stamps.get(path).filter(|s| s.size == size && modified == Some((s.modified / 1_000_000) as u64))?;
+            stamp.content.map(|hash| format!("img{hash:016x}"))
+        };
+        let contents = LinkContents::read(&self.doc, base, hashed, &self.before);
+        *self.found.lock().unwrap_or_else(PoisonError::into_inner) = Some(contents);
+    }
 }
 
 /// What a finished look found ([`Session::poll_link_look`]).
@@ -519,6 +552,7 @@ impl Session {
         if self.link_scan.is_some() || self.script_key.is_some() || cfg!(target_arch = "wasm32") {
             return;
         }
+        self.take_link_comparison();
         let Some(st) = self.active() else { return };
         let (uid, links, doc_path) = (st.uid, watched_links(&st.doc), st.path.clone());
         let asked = self.link_update_asked.contains(&uid);
@@ -527,13 +561,19 @@ impl Session {
         let opened_by = st.opened_by.clone();
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
-        let plate_doc = (self.plate_scan_requested
-            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
-        .then(|| {
-            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
-            (Arc::clone(&st.doc), previous)
+        let requested = self.link_checks_requested;
+        let comparison = (requested && self.link_comparison.is_none()).then(|| ComparisonJob {
+            doc: Arc::clone(&st.doc),
+            before: Arc::clone(&st.link_contents),
+            found: Arc::default(),
         });
-        self.plate_scan_requested = false;
+        let plate_doc = (requested && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
+            .then(|| {
+                let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
+                (Arc::clone(&st.doc), previous)
+            });
+        // While an earlier comparison runs, the request stays for a look after it.
+        self.link_checks_requested = requested && comparison.is_none();
         self.link_update_asked.remove(&uid);
         let previous = document_stamps(self, uid);
         if links.is_empty() {
@@ -546,12 +586,13 @@ impl Session {
         }
         let slot: LinkScan = Arc::default();
         let out = slot.clone();
+        let comparing = comparison.as_ref().map(|job| LinkComparison { uid, look: Arc::clone(&slot), found: Arc::clone(&job.found) });
         let scope = crate::file_access::ScopeHandle::capture();
         let spawned = std::thread::Builder::new().name("link-watch".into()).spawn(move || {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
-            let (stamps, markers, plates) = scope.run(|| {
-                crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
+            scope.run(|| {
+                let result = crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
                     let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                     let stamps = collect_stamps(&links, base, &previous, asked);
                     let markers = marker_doc.map(|doc| {
@@ -580,13 +621,48 @@ impl Session {
                             content,
                         }
                     });
-                    (stamps, markers, plates)
-                })
+                    LinkScanResult { uid, stamps, markers, plates, asked }
+                });
+                let comparison = comparison.map(|job| {
+                    let stamps = result.stamps.iter().filter_map(|(file, stamp)| Some((file.place.path.clone(), (*stamp)?)));
+                    (job, stamps.collect::<HashMap<_, _>>())
+                });
+                *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                // The views that show the comparison look for the files with the access of whoever asks, not of
+                // the caller that opened the document.
+                if let Some((job, stamps)) = comparison {
+                    job.run(LinkBase::of_files(doc_path.as_deref(), links_from.as_deref()), &stamps);
+                }
             });
-            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers, plates, asked });
         });
-        if spawned.is_ok() {
-            self.link_scan = Some(slot);
+        if spawned.is_ok() && comparing.is_some() {
+            self.link_comparison = comparing;
+        }
+        self.scan_started(uid, spawned.is_ok().then_some(slot), asked, requested);
+    }
+
+    /// Keeps the look at document `uid` that runs into `slot`. Without one, as its worker did not start, the
+    /// next look has the requests of this one: an update that was `asked` for, and the checks of the contents
+    /// of linked files and plate files (`checks_requested`).
+    fn scan_started(&mut self, uid: u64, slot: Option<LinkScan>, asked: bool, checks_requested: bool) {
+        if slot.is_none() {
+            if asked {
+                self.link_update_asked.insert(uid);
+            }
+            self.link_checks_requested |= checks_requested;
+        }
+        self.link_scan = slot;
+    }
+
+    /// Gives a comparison that ended to its document, for the desktop views. One whose worker stopped without
+    /// a result is cleared, so the next look can start another.
+    fn take_link_comparison(&mut self) {
+        let Some(ended) = self.link_comparison.take_if(|comparison| comparison.look.2.load(Ordering::SeqCst)) else { return };
+        let found = ended.found.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(contents) = found
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == ended.uid)
+        {
+            st.link_contents = Arc::new(contents);
         }
     }
 
@@ -622,9 +698,10 @@ impl Session {
         if self.script_key.is_some() {
             return None;
         }
+        self.take_link_comparison();
         self.link_scan.take_if(|scan| ended_without_stamps(scan, |ended| ended.load(Ordering::SeqCst)));
-        let LinkScanResult { uid, stamps, markers, plates, asked } =
-            self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let result = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let LinkScanResult { uid, stamps, markers, plates, asked } = result;
         self.link_scan = None;
         if let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
             && st.show_missing_links
@@ -636,7 +713,7 @@ impl Session {
         if let Some(plates) = plates
             && self.active().is_some_and(|st| plates.matches(st))
         {
-            self.plate_scan_requested |= !plates.content.checks.pending.is_empty();
+            self.link_checks_requested |= !plates.content.checks.pending.is_empty();
             self.plate_scan = Some(plates);
         }
         if asked && (self.in_interaction() || self.active().is_none_or(|st| st.uid != uid)) {
@@ -673,6 +750,11 @@ impl Session {
         self.newer_link_updates.remove(&changed.uid).unwrap_or_default()
     }
 
+    /// Whether [`Self::note_newer_updates`] keeps ids of the active document.
+    pub(crate) fn notes_newer_updates(&self) -> bool {
+        self.active().is_some_and(|st| self.newer_link_updates.contains_key(&st.uid))
+    }
+
     /// Notes that a command read the files of objects `ids` of the active document
     /// ([`Self::take_newer_updates`]).
     pub(crate) fn note_newer_updates(&mut self, ids: impl Iterator<Item = u64>) {
@@ -706,7 +788,10 @@ impl Session {
         if ids.is_empty() {
             return Ok(no_changes());
         }
-        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })))?;
+        self.updating_changed_links = changed.asked;
+        let r = changed.within(|| self.execute("links.update", &json!({ "ids": ids })));
+        self.updating_changed_links = false;
+        let r = r?;
         // Not readable yet (still being written): the next look tries again.
         let unread: BTreeSet<u64> = r["missing"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         for change in changed.changed.iter().filter(|change| change.ids.iter().any(|i| unread.contains(i))) {
@@ -766,14 +851,15 @@ impl Session {
     }
 
     /// Block until the look in flight has ended (at once when none is running), so that the next
-    /// [`Session::poll_link_scan`] applies its stamps. A look whose worker stopped without stamps
+    /// [`Session::poll_link_scan`] applies its stamps and what it compared. A look whose stamps were applied
+    /// is still in flight while it compares. A look whose worker stopped without stamps
     /// ends too, and the poll then clears it and returns `None`. For tests that drive the look step
     /// by step.
     pub fn wait_link_scan(&self) {
-        let Some(scan) = &self.link_scan else { return };
+        let Some(scan) = self.link_scan.as_ref().or(self.link_comparison.as_ref().map(|comparison| &comparison.look)) else { return };
         let (done, finished, ended) = &**scan;
         let guard = done.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(finished.wait_while(guard, |stamps| stamps.is_none() && !ended.load(Ordering::SeqCst)).unwrap_or_else(PoisonError::into_inner));
+        drop(finished.wait_while(guard, |_| !ended.load(Ordering::SeqCst)).unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Compare the stamps of document `uid`'s linked files with the ones last seen and act on
@@ -850,6 +936,21 @@ impl Session {
 mod plate_cache_tests {
     use super::*;
     use vectorcraft_doc::{links::LinkInfo, separated::PlateFile};
+
+    /// A look whose worker does not start leaves its requests to the next look.
+    #[test]
+    fn a_look_that_does_not_start_keeps_the_requested_update() {
+        for (started, asked, checks_requested) in [(false, true, true), (false, true, false), (false, false, true), (true, true, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let uid = s.active().unwrap().uid;
+            s.scan_started(uid, started.then(LinkScan::default), asked, checks_requested);
+            let case = format!("started {started}, asked {asked}, checks {checks_requested}");
+            assert_eq!(s.link_scan.is_some(), started, "{case}");
+            assert_eq!(s.link_update_due(), asked && !started, "{case}");
+            assert_eq!(s.link_checks_requested, checks_requested && !started, "{case}");
+        }
+    }
 
     #[test]
     fn large_plate_scan_reuse_depends_on_links_and_scan_age() {

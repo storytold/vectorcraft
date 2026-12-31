@@ -9,8 +9,8 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    ExtentUse, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
-    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
+    ExtentUse, KEY_OBJECT_EACH, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
+    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_each_by, transforms_objects,
     transforms_ruler_guides, trial_scaling,
 };
 use super::{
@@ -21,7 +21,7 @@ use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
-    let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
+    let fit = selection_bounds_transform(s, p, 0.0)?;
     // Replaying a size that scales nothing here can scale objects of another size.
     if fit.sizing.is_some() {
         scaling(s, p);
@@ -214,7 +214,7 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
         }
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
-    let fit = bounds_transform(s, params, selected_roots_to_transform(s)?, least, true)?;
+    let fit = selection_bounds_transform(s, params, least)?;
     if fit.anchors {
         return Ok(None);
     }
@@ -266,6 +266,16 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
         options.insert("repeaterExtent".into(), json!(false));
     }
     bounds_transform(s, &p, vec![id], least, false).map(|fit| fit.xf)
+}
+
+/// How `object.setBounds` with params `p` changes the selection ([`bounds_transform`]). When each object
+/// transforms about its own center ([`transforms_each_by`]), the values are the key object's, and every
+/// selected object takes the transform that gives the key object those bounds.
+fn selection_bounds_transform(s: &Session, p: &Value, least: f64) -> Result<Bounds> {
+    let ids = selected_roots_to_transform(s)?;
+    let Some(key) = transforms_each_by(s, p, &ids)? else { return bounds_transform(s, p, ids, least, true) };
+    let fit = bounds_transform(s, p, vec![key], least, true)?;
+    Ok(Bounds { ids, ..fit })
 }
 
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
@@ -667,7 +677,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview", KEY_OBJECT_EACH], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");
@@ -935,10 +945,10 @@ fn fitted_size(
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
     let brushes = effects::preview::BrushBoxes::default();
-    // `out_of_brushes` is set by a trial whose brush art passes the work limit: its box is an estimate. The
-    // search samples another scale only while the size it has misses the one asked for, so the fit is not finished then.
-    let measure_trial = |symbols: &SymbolBoxes<'_>, out_of_brushes: &std::cell::Cell<bool>, sx, sy| {
-        if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
+    // A trial whose brush art passes the work limit has only an estimated box, so it gives none. The search can
+    // still sample smaller scales.
+    let measure_trial = |symbols: &SymbolBoxes<'_>, refused: &RefusedTrials, sx, sy| {
+        if symbols.bounds_work_limit_hit() || refused.cover([sx, sy]) {
             return None;
         }
         let brushes = brushes.renew();
@@ -952,18 +962,21 @@ fn fitted_size(
                 n.transform(placement, false);
             }
             bounds = craft_geom::union_opt(bounds, effects::preview::shown_bounds_in_with(symbols, brushes, &n, to_local, how));
-            out_of_brushes.set(brushes.spent());
-            if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
+            if brushes.spent() {
+                refused.add([sx, sy]);
+                return None;
+            }
+            if symbols.bounds_work_limit_hit() {
                 return None;
             }
         }
         bounds
     };
-    let out_of_brushes = std::cell::Cell::new(false);
-    let measure = |sx, sy| measure_trial(&symbols, &out_of_brushes, sx, sy);
+    let refused = RefusedTrials::default();
+    let measure = |sx, sy| measure_trial(&symbols, &refused, sx, sy);
     // A probe past the limit only ends the search for a larger scale.
-    let (probe_symbols, probe_out_of_brushes) = (std::cell::OnceCell::new(), std::cell::Cell::new(false));
-    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), &probe_out_of_brushes, sx, sy);
+    let (probe_symbols, probe_refused) = (std::cell::OnceCell::new(), RefusedTrials::default());
+    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), &probe_refused, sx, sy);
     let validate = |sx, sy| {
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
         sc.repeater_extent == RepeaterExtent::Whole
@@ -1264,7 +1277,8 @@ fn fitted_size(
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
-    if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
+    let asked = std::array::from_fn(|axis| fit_axis.map_or_else(|| given(p, SIDES[axis]) && scalable_axis(axis), |fitted| fitted == axis));
+    if symbols.bounds_work_limit_hit() || refused.leave_short(|| measure(kx, ky), drawn_target, asked) {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -1739,6 +1753,32 @@ fn fit_uniform(size: f64, geo: f64, scaling: f64, kept: f64, strokes: bool) -> f
     if size < 0.0 { (size - stays.max(0.0)) / span } else { ((size - stays) / span).max(0.0) }
 }
 
+/// The trial scales whose brush art passes the work limit.
+#[derive(Default)]
+struct RefusedTrials(std::cell::Cell<Option<[f64; 2]>>);
+
+impl RefusedTrials {
+    /// Whether the art at `scales` is at least as large as that of the last trial refused, and so not worth making.
+    fn cover(&self, scales: [f64; 2]) -> bool {
+        self.0.get().is_some_and(|least| (0..2).all(|axis| scales[axis].abs() >= least[axis]))
+    }
+
+    /// Refuses a trial at `scales`.
+    fn add(&self, scales: [f64; 2]) {
+        self.0.set(Some(scales.map(f64::abs)));
+    }
+
+    /// Whether the search needed a trial that was refused: the box `fitted` has no measure, or a side that was
+    /// `asked` for is shorter than in `size`.
+    fn leave_short(&self, fitted: impl FnOnce() -> Option<Rect>, size: [f64; 2], asked: [bool; 2]) -> bool {
+        self.0.get().is_some()
+            && fitted().is_none_or(|b| {
+                let sides = [b.width(), b.height()];
+                (0..2).any(|axis| asked[axis] && size[axis].abs() - sides[axis] > 1e-6 * size[axis].abs().max(1.0))
+            })
+    }
+}
+
 /// A scale along one axis and the box measured at it.
 type Sample = (f64, Rect);
 
@@ -1776,7 +1816,8 @@ fn larger_scale_on_plateau(measure: impl Fn(f64) -> Option<Rect>, axis: usize, t
 /// is locally flat, sample farther out. A fixed stroke can set both edges until other art grows
 /// wide enough to extend past it. With `probe_smaller`, sample once at half the current positive
 /// scale on a locally flat side that needs to shrink; when that sample changes the side, it comes
-/// back with the slopes.
+/// back with the slopes. Where the slightly larger scale has no box, as past the work limit, a
+/// slightly smaller one is sampled.
 fn size_slope(
     measure: impl Fn(f64) -> Option<Rect>,
     b: Rect,
@@ -1787,7 +1828,8 @@ fn size_slope(
 ) -> Option<([f64; 2], Option<Sample>)> {
     let slopes = |next: Rect, step: f64| [(next.width() - b.width()) / step, (next.height() - b.height()) / step];
     let sample = |step| measure(scale + step).map(|next| slopes(next, step));
-    let local = sample((scale * 1e-4).max(1e-6))?;
+    let step = (scale * 1e-4).max(1e-6);
+    let local = sample(step).or_else(|| if step < scale { sample(-step) } else { None })?;
     if needs_growth && local[axis].abs() < 1e-12 {
         let mut step = scale.max(1.0);
         for _ in 0..16 {
@@ -1887,8 +1929,8 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RepeaterExtent, Session, drawn_size, fit_drawn_size, fit_uniform,
-        holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
+        BoundsMeasure, DRAWN_SIZE_SAMPLES, OversizedSide, Point, Rect, RefusedTrials, RepeaterExtent, Session, drawn_size, fit_drawn_size,
+        fit_uniform, holds_extent_grid, json, larger_scale_on_plateau, nearer_sample, nearest_drawn_step, refit_drawn, refit_uniform,
     };
 
     #[test]
@@ -1993,6 +2035,37 @@ mod tests {
         assert!((b.width() - 90.0).abs() < 1e-7 && (b.height() - k).abs() < 1e-9, "{b:?}");
         // No box for the start scale gives None.
         assert_eq!(refit_uniform(|_| None, 0, 50.0, 1.0, false), None);
+    }
+
+    /// The art starts just under the work limit and has to shrink a little. The slope sample at a slightly larger
+    /// scale is refused, and the search goes on from a smaller one. Growing past the limit stays refused.
+    #[test]
+    fn a_fit_just_under_the_work_limit_goes_smaller() {
+        let limit = 2.0;
+        for (start, size, scale, short) in [(limit - 1e-6, 180.0, 1.8, false), (limit - 1e-6, 250.0, limit - 1e-6, true), (3.0, 250.0, 0.0, true)] {
+            let refused = RefusedTrials::default();
+            let made = std::cell::Cell::new(0);
+            let measure = |x: f64, y: f64| {
+                if refused.cover([x, y]) {
+                    return None;
+                }
+                made.set(made.get() + 1);
+                if x > limit {
+                    refused.add([x, y]);
+                    return None;
+                }
+                Some(Rect::new(0.0, 0.0, 100.0 * x, 10.0))
+            };
+            let one_axis = refit_uniform(|x| measure(x, 1.0), 0, size, start, false);
+            let both = refit_drawn(measure, 0, [size, 10.0], (start, 1.0), [true, false], None);
+            let fitted = one_axis.map_or(0.0, |(k, _)| k);
+            assert!((fitted - scale).abs() < 1e-7, "{size}: {fitted}");
+            assert!((both.map_or(0.0, |(x, ..)| x) - scale).abs() < 1e-7, "{size}: {both:?}");
+            assert_eq!(refused.leave_short(|| measure(fitted, 1.0).filter(|_| fitted > 0.0), [size, 10.0], [true, false]), short, "{size}");
+            assert!(refused.cover([start + 1.0, 1.0]) && !refused.cover([1.0, 1.0]), "{size}");
+            assert!(made.get() <= 12, "{size}: {} trials", made.get());
+        }
+        assert!(!RefusedTrials::default().leave_short(|| None, [250.0, 10.0], [true, false]), "no trial was refused");
     }
 
     #[test]

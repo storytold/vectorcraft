@@ -182,7 +182,8 @@ fn screenshots_waiting_for_first_draw_paint_while_main_window_is_hidden() {
             // The host initially runs only logic. Repeat it to cover a held request as well as
             // admission; each iteration must be able to wake a hidden window's UI.
             for _ in 0..2 {
-                let full = h.ctx.run_ui(input.clone(), |_| h.app.run_control(&h.ctx));
+                let mut full = h.ctx.run_ui(input.clone(), |_| h.app.run_control(&h.ctx));
+                full.textures_delta.clear();
                 assert!(
                     full.viewport_output[&ViewportId::ROOT].commands.iter().any(|cmd| matches!(cmd, ViewportCommand::RequestPaintWhileHidden)),
                     "{panel}, {hidden}: first-draw wait must wake the UI"

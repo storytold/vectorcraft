@@ -122,9 +122,9 @@ const BLADE_POINT: Vec2 = Vec2::new(2.9, 22.3);
 /// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
 const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.
-const BUCKET_DROP: Vec2 = Vec2::new(20.0, 22.0);
+const BUCKET_DROP: Vec2 = Vec2::new(18.6, 21.6);
 /// The bottom of the drop beside the Live Paint diamond.
-const DIAMOND_DROP: Vec2 = Vec2::new(21.3, 20.0);
+const DIAMOND_DROP: Vec2 = Vec2::new(19.8, 21.9);
 /// The point of the brush's bristles, at its lower left.
 const BRISTLE_TIP: Vec2 = Vec2::new(1.4, 22.4);
 
