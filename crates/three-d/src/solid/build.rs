@@ -440,7 +440,8 @@ impl<'a> Builder<'a> {
 
     /// The band between two partner rings (same length), as one quad per edge, or for a twisted
     /// wall with `cuts` (see [`cuts`]) as `cuts[i]` quads along edge `i`. `outward` is the
-    /// direction (before rotation) the band faces away from the solid, for orienting normals. For a
+    /// direction (before rotation) the band faces away from the solid, for orienting normals, or
+    /// `None` to orient them by the winding of the rings ([`turned_out`]). For a
     /// mesh the quads take their part, texture coordinates and corner normals from `mesh`. With
     /// `curves`, the pieces of curve the rings' edges follow and the outlines at `a` and `b`, each
     /// quad keeps its edges along the profile curved. An edge cut into pieces is cut at points of
@@ -454,7 +455,7 @@ impl<'a> Builder<'a> {
         &mut self,
         [a, b]: [&[V3]; 2],
         cuts: &[usize],
-        outward: impl Fn(usize) -> V3,
+        outward: impl Fn(usize) -> Option<V3>,
         mut curves: Option<WallCurves>,
         side: Option<SideBand>,
         mesh: &BandMesh,
@@ -476,13 +477,11 @@ impl<'a> Builder<'a> {
                 let quad = vec![corner(a[i], a[j], s0, 0), corner(a[i], a[j], s1, 0), corner(b[i], b[j], s1, 1), corner(b[i], b[j], s0, 1)];
                 // A twist bends the strip between two slices into a saddle: its normal is the whole
                 // quad's average (Newell's), not one corner's triangle, which leans far to one side.
-                let mut normal = newell(std::slice::from_ref(&quad));
+                let normal = newell(std::slice::from_ref(&quad));
                 if normal.dot(normal) < 1e-18 {
                     continue;
                 }
-                if normal.dot(self.camera.rotate(outward(i))) < 0.0 {
-                    normal = V3(-normal.0, -normal.1, -normal.2);
-                }
+                let normal = turned_out(self.camera, normal, outward(i));
                 let before = self.facets.len();
                 let vertices = [quad[0], quad[1], quad[2], quad[3]];
                 let na = mesh.normals.and_then(|(na, _)| na.get(i)?.get(k).copied().flatten());
@@ -978,6 +977,23 @@ fn band_face(s0: &Step, s1: &Step) -> f64 {
     }
 }
 
+/// The direction a band between steps `s0` and `s1` faces at edge `i` of `ring`, before rotation:
+/// out, toward the face it borders. `None` for a band that runs back on a custom bevel, toward the
+/// front or toward the edge of the cap it borders: it may face in, or away from that face, and only
+/// the way its rings are wound tells ([`turned_out`]).
+fn band_outward(ring: &[Point], i: usize, s0: &Step, s1: &Step) -> Option<V3> {
+    let face = band_face(s0, s1);
+    let runs_back = s1.t < s0.t - 1e-12 || (s0.inset - s1.inset) * face < -1e-12;
+    (!runs_back).then(|| outward(ring, i, face))
+}
+
+/// The `normal` ([`newell`]) of a quad between two rings, along the near ring and back along the
+/// far one, turned out of the solid: to the side of `outward` (before rotation), or without it by
+/// the winding. The solid is on the left of each ring, so the quad's normal points into it.
+fn turned_out(camera: &Camera, normal: V3, outward: Option<V3>) -> V3 {
+    if outward.is_none_or(|o| normal.dot(camera.rotate(o)) < 0.0) { V3(-normal.0, -normal.1, -normal.2) } else { normal }
+}
+
 /// The part of the mesh a band bordering `face` ([`band_face`]) belongs to.
 fn band_part(face: f64) -> MeshPart {
     if face > 0.0 {
@@ -1036,7 +1052,6 @@ fn smoothed_rows(
         .zip(steps.windows(2))
         .enumerate()
         .map(|(b, (pair, s))| {
-            let face = band_face(&s[0], &s[1]);
             let (near, far) = (places.get(b).copied(), places.get(b + 1).copied());
             let normals = (0..n)
                 .map(|i| {
@@ -1050,13 +1065,12 @@ fn smoothed_rows(
                             let (s0, s1) = (k as f64 / pieces as f64, (k + 1) as f64 / pieces as f64);
                             let (corner_a, corner_c) = (|s| cut_corner(camera, span, near, ai, aj, s), |s| cut_corner(camera, span, far, ci, cj, s));
                             let quad = vec![corner_a(s0), corner_a(s1), corner_c(s1), corner_c(s0)];
-                            let normal = newell(std::slice::from_ref(&quad)).unit();
-                            if normal.dot(camera.rotate(outward(ring, i, face))) < 0.0 { V3(-normal.0, -normal.1, -normal.2) } else { normal }
+                            turned_out(camera, newell(std::slice::from_ref(&quad)).unit(), band_outward(ring, i, &s[0], &s[1]))
                         })
                         .collect()
                 })
                 .collect();
-            (band_part(face), normals)
+            (band_part(band_face(&s[0], &s[1])), normals)
         })
         .collect();
     let crease = BEVEL_CREASE.to_radians().cos();
@@ -1257,7 +1271,6 @@ pub(crate) fn extrude_surface_faces(
                 let edges = sides.edges.get(r)?.iter().map(|e| e.map(|(section, u0, u1)| (base + section, u0, u1))).collect();
                 Some(BandCells { edges, across: (v0, v1) })
             });
-            let face = band_face(s0, s1);
             // Each ring of a band follows the outline at its step: the edges a band shares with a cap
             // follow the cap's curves, and an edge two bands share follows the same curves in both.
             let place = |k: usize| places.get(k).map(|p| p as &Place);
@@ -1272,7 +1285,7 @@ pub(crate) fn extrude_surface_faces(
             let normals = rows.get(k).zip(rows.get(k + 1)).map(|(na, nb)| (na.as_slice(), nb.as_slice()));
             let v = [across.get(k).copied().unwrap_or(0.5), across.get(k + 1).copied().unwrap_or(0.5)];
             let mesh = BandMesh { part: part_of(s0, s1), u: &u, v, normals };
-            b.curved_band([a, c], pieces, |i| outward(ring, i, face), curves, side, &mesh)?;
+            b.curved_band([a, c], pieces, |i| band_outward(ring, i, s0, s1), curves, side, &mesh)?;
         }
     }
     b.cells = None;

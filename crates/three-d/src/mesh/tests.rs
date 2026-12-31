@@ -474,6 +474,55 @@ fn an_upright_hole_has_one_wall_from_front_to_back() {
     }
 }
 
+/// A custom bevel that runs back toward the front, or back toward the cap's edge, on its way gives
+/// a closed solid, whose corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 30.0, 30.0, 40.0, true);
+    let (p, r) = shape(&b);
+    let profiles: [&[(f64, f64)]; 5] = [
+        // Toward the front at 45°, steeply in two bands that are smoothed, and straight.
+        &[(0.0, 0.0), (0.25, 0.75), (0.75, 0.25), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.4, 0.9), (0.5, 0.5), (0.7, 0.1), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.5, 0.75), (0.5, 0.25), (1.0, 1.0)],
+        // Toward the cap's edge as it goes down, and level.
+        &[(0.0, 0.0), (0.75, 0.25), (0.25, 0.75), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.75, 0.5), (0.25, 0.5), (1.0, 1.0)],
+    ];
+    for profile in profiles {
+        let shape = BevelShape::Custom(crate::BevelProfile::new(profile).unwrap());
+        for (inside, both_sides) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 40.0, bevel: Some(bevel), ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{profile:?} {inside} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{profile:?} {inside} {both_sides}");
+        }
+    }
+}
+
+/// A strong taper turns a band that runs back on a wide hole to the other side of its slope on the
+/// profile, and the solid stays closed.
+#[test]
+fn a_tapered_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 5.0, 5.0, 90.0, true);
+    let (p, r) = shape(&b);
+    let profile = crate::BevelProfile::new(&[(0.0, 0.0), (0.75, 0.96875), (0.25, 0.97265625), (1.0, 1.0)]).unwrap();
+    let bevel = Bevel { shape: BevelShape::Custom(profile), width: 2.0, height: 74.0, inside: false, ..Bevel::default() };
+    let o = Extrude { depth: 75.0, taper: 0.01, bevel: Some(bevel), ..Extrude::default() };
+    let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+    assert!(closed(&m));
+}
+
 fn round_hole(b: &mut BezPath, x: f64, y: f64, r: f64) {
     let k = 0.5523 * r;
     b.move_to((x + r, y));
