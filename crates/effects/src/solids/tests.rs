@@ -262,7 +262,7 @@ fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> 
     let p = crate::merged_params(id, params);
     let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
     let mut solids = vec![];
-    for (part, ((item, _, _, _, _, member), f)) in parts.iter().zip(built_solids(id, &p, &parts, bounds, MAX_OBJECT_FACES)).enumerate() {
+    for (part, ((item, _, _, _, _, member, _), f)) in parts.iter().zip(built_solids(id, &p, &parts, bounds, MAX_OBJECT_FACES)).enumerate() {
         let Some(f) = f.unwrap() else { continue };
         let closed = holds_edge(id, &shapes[*member].path);
         solids.push((Paints::of(item, closed), *member, f, part, matches!(item, AppearanceItem::Stroke(_))));

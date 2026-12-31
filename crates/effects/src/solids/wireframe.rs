@@ -12,9 +12,9 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, L
 use vectorcraft_three_d::{Facet, plane_lines, spend_boolean_work};
 
 use super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, builds_revolve, built_label, built_solids, facets, has_solid,
-    is_container, is_plane, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, solid, solid_members,
-    solid_paint_sources, solid_parts, solid_shapes, union_bounds, view_options,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, MAX_SEAM, Part, Profile, ROTATE, beveled_parts, builds_revolve, built_label, built_solids,
+    facets, has_solid, is_container, is_plane, label_of, object_face_limit, object_profile, own_shape, region, resolve, resolve_for, solid,
+    solid_members, solid_paint_sources, solid_shapes, union_bounds, view_options,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -437,7 +437,7 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile], strokes: WireStrokes)
         return Ok(out);
     }
     // The bounds stay those of the drawn solids, bands included: they place the center it turns about.
-    let (mut parts, bounds) = solid_parts(shapes, b);
+    let (mut parts, bounds) = beveled_parts(&fx.id, &p, shapes, b);
     if single {
         trace_strokes(shapes, &mut parts);
     }
@@ -464,14 +464,15 @@ fn is_band(item: &AppearanceItem) -> bool {
 fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
     // Whether each shape's path is taken, worked out at its first stroke.
     let mut taken: HashMap<usize, bool> = HashMap::new();
-    parts.retain_mut(|(item, _, area, rule, _, member)| {
+    parts.retain_mut(|(item, _, area, rule, _, member, upright_holes)| {
         let Some(shape) = shapes.get(*member).filter(|_| is_band(item)) else { return true };
         if let Some(taken) = taken.get(member) {
             return !taken;
         }
         let takes = bounds_areas(&shape.path) && keeps_edges(&shape.path);
         if takes {
-            (*area, *rule) = (shape.path.clone(), FillRule::EvenOdd);
+            // The holes of the path itself are all art.
+            (*area, *rule, *upright_holes) = (shape.path.clone(), FillRule::EvenOdd, 0.0);
         }
         taken.insert(*member, takes);
         true

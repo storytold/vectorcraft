@@ -2,8 +2,8 @@ use craft_geom::kurbo::ParamCurveDeriv;
 
 use super::outline::{self, Along, Budget, CURVE_TOLERANCE};
 use super::rings::{
-    CURVE_PIECES, MAX_PIECES, MAX_PLANE_POINTS, MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, check_outline, collapse_width, curve_pieces,
-    inset, left, signed_area, solid_rings_traced, square_corners,
+    CURVE_PIECES, MAX_PIECES, MAX_PLANE_POINTS, MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, check_outline, collapse_width, curve_pieces, left,
+    signed_area, solid_rings_traced, square_corners,
 };
 use super::side;
 use super::{
@@ -696,10 +696,10 @@ impl Placing {
 }
 
 /// The point `w` points to the left of `span`'s curve at `t`, as the ring runs along it (toward
-/// the filled side): where [`inset`] moves the ring's points, without its miters.
+/// the filled side): where [`Ring::at_inset`] moves the ring's points, without its miters.
 fn offset(span: &Span, t: f64, w: f64) -> Point {
     let p = span.curve.eval(t);
-    if w == 0.0 {
+    if w == 0.0 || span.upright {
         return p;
     }
     let mut d = span.curve.deriv().eval(t).to_vec2();
@@ -929,6 +929,9 @@ fn extrude_profile(path: &PathData, rule: FillRule, size: f64, o: &Extrude) -> R
         }
         steps.dedup_by(|a, b| (a.inset - b.inset).abs() < 1e-9 && (a.t - b.t).abs() < 1e-12);
     }
+    if o.bevel.is_some() && o.upright_holes > 0.0 {
+        rings.iter_mut().filter(|r| r.is_hole_under(o.upright_holes)).for_each(Ring::stand);
+    }
     // The corners the bevel opens are cut square past the miter limit.
     if let Some(side) = steps.iter().map(|s| s.inset).find(|w| *w != 0.0) {
         for ring in &mut rings {
@@ -936,6 +939,29 @@ fn extrude_profile(path: &PathData, rule: FillRule, size: f64, o: &Extrude) -> R
         }
     }
     Ok((steps, rings))
+}
+
+/// The numbers of the steps of `steps` that a ring has its bands between: all of them, or on an
+/// `upright` ring those deeper than every step before them. Its walls run straight, so a flat part
+/// of the bevel has no band there, and a part that runs back toward the front would cover a wall
+/// again.
+fn steps_on(upright: bool, steps: &[Step]) -> Vec<usize> {
+    let Some(end) = steps.last().filter(|_| upright) else { return (0..steps.len()).collect() };
+    let mut deepest = f64::NEG_INFINITY;
+    let mut out = vec![];
+    for (k, s) in steps.iter().enumerate() {
+        if k + 1 == steps.len() || (s.t > deepest + 1e-12 && s.t < end.t - 1e-12) {
+            deepest = s.t;
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// The steps of `steps` with the numbers `on` ([`steps_on`]) as a ring takes them: not inset on an
+/// `upright` ring.
+fn steps_of(upright: bool, steps: &[Step], on: &[usize]) -> Vec<Step> {
+    on.iter().filter_map(|k| steps.get(*k)).map(|s| Step { inset: if upright { 0.0 } else { s.inset }, ..*s }).collect()
 }
 
 /// The face a band between steps `s0` and `s1` borders: +1 between two front bevel steps, -1 when
@@ -1135,7 +1161,7 @@ pub(crate) fn extrude_surface_faces(
     b.surface = surface.is_some().then(crate::LaidOut::default);
     let z = |t: f64| o.depth / 2.0 - o.depth * t;
     let ring_at =
-        |ring: &[Point], s: &Step| -> Vec<V3> { section(&inset(ring, s.inset), bounds, &o, s.t).iter().map(|p| camera.place(*p, z(s.t))).collect() };
+        |ring: &Ring, s: &Step| -> Vec<V3> { section(&ring.at_inset(s.inset), bounds, &o, s.t).iter().map(|p| camera.place(*p, z(s.t))).collect() };
     // Every band of a twisted outline, bevels included, is cut as its walls' first slice is (with
     // bevels and no walls, as its shallowest band is), within [`MAX_FACES`] facets.
     let depth_of = |s: &[Step]| s.get(1).zip(s.first()).map_or(0.0, |(b, a)| (b.t - a.t).abs());
@@ -1143,7 +1169,7 @@ pub(crate) fn extrude_surface_faces(
         .windows(2)
         .find(|s| s[0].face == 0.0 && s[1].face == 0.0)
         .or_else(|| steps.windows(2).filter(|s| depth_of(s) > 1e-12).min_by(|a, c| depth_of(a).total_cmp(&depth_of(c))));
-    let mut pieces: Vec<Vec<usize>> = rings
+    let mut pieces: Vec<Vec<usize>> = traced
         .iter()
         .map(|ring| match wall {
             Some([s0, s1]) if o.twist != 0.0 => cuts(&ring_at(ring, s0), &ring_at(ring, s1)),
@@ -1189,7 +1215,8 @@ pub(crate) fn extrude_surface_faces(
         .collect();
     let mut budget = Budget::default();
     // The numbered surfaces of the sides, for a solid whose walls stay flat.
-    let layout = (o.map_surfaces && o.twist == 0.0 && o.taper == 1.0).then(|| (sides(&traced, wall_inset(&o)), band_spans(&steps, o.depth)));
+    let layout =
+        (o.map_surfaces && o.twist == 0.0 && o.taper == 1.0).then(|| (sides(&traced, wall_inset(&o)), has_walls(&band_spans(&steps, o.depth))));
     // With graphics on the side, the longest contour's pieces carry where they lie on it unrolled.
     let unrolled = o
         .map_surface
@@ -1199,29 +1226,33 @@ pub(crate) fn extrude_surface_faces(
             Some((k, side::along_ring(rings.get(k)?)?, y))
         })
         .flatten();
-    // For a mesh: the texture coordinate across the side at each step, and the parts of the bands.
-    let across = step_coordinates(&steps, o.depth);
+    // For a mesh: the parts of the bands.
     let part_of = |s0: &Step, s1: &Step| band_part(band_face(s0, s1));
     for (r, ((ring, traced), pieces)) in rings.iter().zip(&traced).zip(&pieces).enumerate() {
         let unrolled = unrolled.as_ref().filter(|(k, ..)| *k == r);
-        let placed: Vec<Vec<V3>> = steps.iter().map(|s| ring_at(ring, s)).collect();
+        let on = steps_on(traced.upright, &steps);
+        let steps = steps_of(traced.upright, &steps, &on);
+        let placed: Vec<Vec<V3>> = steps.iter().map(|s| ring_at(traced, s)).collect();
         let u = along_ring(ring);
+        // The texture coordinate across the side at each step.
+        let across = step_coordinates(&steps, o.depth);
+        let spans = band_spans(&steps, o.depth);
         let rows = if b.keeps_mesh() || crate::material::shades(&camera.view) {
-            let at: Vec<&Place> = places.iter().map(|p| p as &Place).collect();
+            let at: Vec<&Place> = on.iter().filter_map(|k| places.get(*k)).map(|p| p as &Place).collect();
             smoothed_rows(&camera, ring, &steps, &placed, pieces, &traced.spans, &at)
         } else {
             vec![]
         };
         for (k, pair) in placed.windows(2).enumerate() {
             let ([a, c], Some(s0), Some(s1)) = (pair, steps.get(k), steps.get(k + 1)) else { continue };
-            b.cells = layout.as_ref().and_then(|(sides, spans)| {
+            let (Some(&near), Some(&far)) = (on.get(k), on.get(k + 1)) else { continue };
+            b.cells = layout.as_ref().and_then(|(sides, walls)| {
                 let (bevel, v0, v1) = spans.get(k).copied().flatten()?;
                 // Without a wall span the walls are not numbered, and the bevels follow the caps.
-                let walls = has_walls(spans);
                 if !bevel && !walls {
                     return None;
                 }
-                let base = caps + if bevel && walls { sides.lengths.len() } else { 0 };
+                let base = caps + if bevel && *walls { sides.lengths.len() } else { 0 };
                 let edges = sides.edges.get(r)?.iter().map(|e| e.map(|(section, u0, u1)| (base + section, u0, u1))).collect();
                 Some(BandCells { edges, across: (v0, v1) })
             });
@@ -1231,12 +1262,12 @@ pub(crate) fn extrude_surface_faces(
             let place = |k: usize| places.get(k).map(|p| p as &Place);
             let curves = Some(WallCurves {
                 spans: &traced.spans,
-                near: along.get(k),
-                far: along.get(k + 1),
-                places: [place(k), place(k + 1)],
+                near: along.get(near),
+                far: along.get(far),
+                places: [place(near), place(far)],
                 budget: &mut budget,
             });
-            let side = unrolled.and_then(|(_, x, y)| Some(SideBand { x, y: [*y.get(k)?, *y.get(k + 1)?] }));
+            let side = unrolled.and_then(|(_, x, y)| Some(SideBand { x, y: [*y.get(near)?, *y.get(far)?] }));
             let normals = rows.get(k).zip(rows.get(k + 1)).map(|(na, nb)| (na.as_slice(), nb.as_slice()));
             let v = [across.get(k).copied().unwrap_or(0.5), across.get(k + 1).copied().unwrap_or(0.5)];
             let mesh = BandMesh { part: part_of(s0, s1), u: &u, v, normals };
@@ -1259,7 +1290,7 @@ pub(crate) fn extrude_surface_faces(
             let before = b.len();
             let (x, y, origin) = map.frame();
             let plane = Attrs::Planar(PlaneUv { origin, x, y, area });
-            b.face(rings.iter().map(|r| ring_at(r, s)).collect(), camera.rotate(V3(0.0, 0.0, n)), Order::Last, part, |_| plane)?;
+            b.face(traced.iter().map(|r| ring_at(r, s)).collect(), camera.rotate(V3(0.0, 0.0, n)), Order::Last, part, |_| plane)?;
             b.end(before, end);
             if let Some(along) = along {
                 let traced: Vec<&Ring> = traced.iter().collect();
@@ -1284,18 +1315,20 @@ const CORNER: f64 = 20.0;
 /// parted. An edge of no length belongs to no surface. An edge starts farther along its surface
 /// than it ends: the surface is measured from its left edge as it is seen from outside the solid.
 /// Lengths are measured on the ring moved to the walls' inset `wall`, so a wall set out by a bevel
-/// is laid out at its own length, and a bevel band at the length of the wall below it.
+/// is laid out at its own length, and a bevel band at the length of the wall below it. `upright`
+/// is whether each surface is on an upright ring.
 struct Sides {
     edges: Vec<Vec<Option<(usize, f64, f64)>>>,
     lengths: Vec<f64>,
+    upright: Vec<bool>,
 }
 
 fn sides(rings: &[Ring], wall: f64) -> Sides {
-    let mut out = Sides { edges: vec![], lengths: vec![] };
+    let mut out = Sides { edges: vec![], lengths: vec![], upright: vec![] };
     for ring in rings {
         let n = ring.points.len();
         let point = |i: usize| ring.points.get(i % n.max(1)).copied().unwrap_or_default();
-        let at_wall = inset(&ring.points, wall);
+        let at_wall = ring.at_inset(wall);
         let wall_point = |i: usize| at_wall.get(i % n.max(1)).copied().unwrap_or_default();
         // An edge of the outline with no length (a corner cut square) stays off every surface.
         let length = |i: usize| if point(i).distance(point(i + 1)) > 1e-9 { wall_point(i).distance(wall_point(i + 1)) } else { 0.0 };
@@ -1339,6 +1372,7 @@ fn sides(rings: &[Ring], wall: f64) -> Sides {
             (*from, *to) = (length - *from, length - *to);
         }
         out.edges.push(edges);
+        out.upright.resize(out.lengths.len(), ring.upright);
     }
     out
 }
@@ -1397,7 +1431,7 @@ pub fn extrude_surfaces(path: &PathData, rule: FillRule, bounds: Rect, options: 
     if o.cap {
         for (step, face) in [(steps.first(), PlanarFace::Front), (steps.last(), PlanarFace::Back)] {
             let Some(step) = step else { continue };
-            let mut points = traced.iter().flat_map(|r| inset(&r.points, step.inset));
+            let mut points = traced.iter().flat_map(|r| r.at_inset(step.inset));
             let Some(first) = points.next() else { continue };
             out.push(end(face, points.fold(Rect::from_points(first, first), |b, p| b.union_pt(p))));
         }
@@ -1406,12 +1440,17 @@ pub fn extrude_surfaces(path: &PathData, rule: FillRule, bounds: Rect, options: 
         return Ok(out);
     }
     let sides = sides(&traced, wall_inset(&o));
-    let spans = band_spans(&steps, o.depth);
-    let across = |bevel: bool| spans.iter().flatten().filter(|s| s.0 == bevel).map(|s| s.2).fold(0.0, f64::max);
-    let walls = has_walls(&spans).then_some((SurfaceKind::Wall, false));
-    let kinds = walls.into_iter().chain(spans.iter().flatten().any(|s| s.0).then_some((SurfaceKind::Bevel, true)));
+    let beveled = band_spans(&steps, o.depth);
+    let straight = band_spans(&steps_of(true, &steps, &steps_on(true, &steps)), o.depth);
+    let across = |bevel: bool, upright: bool| {
+        let spans = if upright { &straight } else { &beveled };
+        spans.iter().flatten().filter(|s| s.0 == bevel).map(|s| s.2).fold(0.0, f64::max)
+    };
+    let walls = has_walls(&beveled).then_some((SurfaceKind::Wall, false));
+    let kinds = walls.into_iter().chain(beveled.iter().flatten().any(|s| s.0).then_some((SurfaceKind::Bevel, true)));
     for (kind, bevel) in kinds {
-        out.extend(sides.lengths.iter().map(|l| SolidSurface { kind, width: *l, height: across(bevel), center: None }));
+        let heights = sides.upright.iter().map(|upright| across(bevel, *upright));
+        out.extend(sides.lengths.iter().zip(heights).map(|(l, height)| SolidSurface { kind, width: *l, height, center: None }));
     }
     Ok(out)
 }

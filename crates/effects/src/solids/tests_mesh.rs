@@ -283,12 +283,12 @@ fn meshes_built_apart(fx: &Effect, shapes: &[Profile], total: &mut usize, limit:
     let (parts, bounds) = solid_parts(shapes, union_bounds(shapes).unwrap());
     let drawn = built_solids(&fx.id, &p, &parts, bounds, MAX_OBJECT_FACES).map(|r| r.map(|f| f.is_some()));
     let mut inflated = (fx.id == INFLATE).then(|| {
-        let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, _, _)| (area, *rule)).collect();
+        let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, ..)| (area, *rule)).collect();
         vectorcraft_three_d::inflate_meshes(&shapes, bounds, inflate_options(&p), view)
     });
     let extrude = if fx.id == CLASSIC_EXTRUDE { classic_extrude_options(&p) } else { extrude_options(&p) };
     let mut out = vec![];
-    for ((item, opacity, area, rule, _, _), drawn) in parts.iter().zip(drawn) {
+    for ((item, opacity, area, rule, ..), drawn) in parts.iter().zip(drawn) {
         let item: &AppearanceItem = item;
         if !drawn? {
             if let Some(built) = inflated.as_mut() {

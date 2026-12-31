@@ -593,6 +593,7 @@ fn malformed_and_degenerate_input_is_bounded() {
         hidden: false,
         map_surfaces: false,
         map_surface: true,
+        upright_holes: f64::NAN,
     };
     let f = extrude(&p, FillRule::EvenOdd, b, wild, View { rotation_x: f64::NAN, perspective: 900.0, ..front() }).unwrap();
     assert!(f.iter().flat_map(|f| f.contours.iter().flatten()).all(|q| q.x.is_finite() && q.y.is_finite()));

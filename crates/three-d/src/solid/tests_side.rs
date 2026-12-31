@@ -21,6 +21,27 @@ fn square(r: Rect, hole: Option<Rect>) -> PathData {
     PathData::from_bezpath(&b)
 }
 
+/// The bevel surfaces of an upright hole are as high as the bevel is deep, without the flat parts
+/// of a Step bevel that only the outline has, and the cells of the hole's faces fill them.
+#[test]
+fn the_bevel_surfaces_of_an_upright_hole_leave_out_its_flat_parts() {
+    let (bounds, hole) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(49.0, 25.0, 51.0, 75.0));
+    let path = square(bounds, Some(hole));
+    let bevel = Bevel { shape: BevelShape::Step, width: 6.0, height: 4.0, inside: true, ..Bevel::default() };
+    let o = Extrude { depth: 40.0, bevel: Some(bevel), map_surfaces: true, upright_holes: 2.0, ..Extrude::default() };
+    let surfaces = extrude_surfaces(&path, FillRule::NonZero, bounds, o).unwrap();
+    // Two caps, then a wall for each side of the outline and of the hole, then their bevels.
+    assert_eq!(surfaces.len(), 18);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(surfaces[10..14].iter().all(|s| near(s.height, 10.0)), "{surfaces:?}");
+    assert!(surfaces[14..18].iter().all(|s| near(s.height, 4.0)), "{surfaces:?}");
+    // Turned so that a wall of the hole and its bevel face the viewer.
+    let view = View { rotation_x: 0.0, rotation_y: 40.0, rotation_z: 0.0, perspective: 0.0, ..View::default() };
+    let faces = extrude(&path, FillRule::NonZero, bounds, Extrude { hidden: true, ..o }, view).unwrap();
+    let down = faces.iter().filter_map(|f| f.cell.as_ref()).filter(|c| c.surface >= 14).flat_map(|c| &c.uv).map(|q| q.y).fold(0.0, f64::max);
+    assert!(near(down, 4.0), "{down}");
+}
+
 /// x is 0 at the top of the middle line and grows clockwise on the page; the side is cut at the
 /// anchor nearest half way around (the first of two equally near).
 #[test]
