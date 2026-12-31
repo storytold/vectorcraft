@@ -70,7 +70,7 @@ commands:
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
-                  a warning in a workspace crate fails it
+                  a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
@@ -373,7 +373,7 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// One `cargo clippy` over the whole wasm set: the crates share one build, and `--keep-going`
 /// reports every crate that fails rather than only the first. Clippy compiles what `cargo check`
 /// does, and also lints the code that only the wasm build has. Cargo's `build.warnings` setting
-/// makes a warning in a workspace crate fail the step, as `-D warnings` does in the `clippy` step.
+/// makes a lint warning in a workspace crate fail the step, as `-D warnings` does in the `clippy` step.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
 /// apply.
 fn cmd_wasm() -> Result<(), String> {
@@ -1205,6 +1205,7 @@ mod tests {
         let set = wasm_set().unwrap();
         let args: Vec<String> = wasm_command(&set).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args.first().map(String::as_str), Some("clippy"));
+        assert!(args.windows(2).any(|w| w == ["--target", "wasm32-unknown-unknown"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["--config", "build.warnings=\"deny\""]), "{args:?}");
         for name in ["vectorcraft-web", "vectorcraft-plugin-worker", "vectorcraft-ui-egui"] {
             let (_, id) = set.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("{name} is not in the wasm set"));
