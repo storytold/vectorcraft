@@ -1048,6 +1048,7 @@ impl Interp<'_> {
             if draw == Draw::No {
                 return Ok(moved);
             }
+            // Each group is outlined alone, where `show` places it: past the joined letters before it.
             let (_, f1) = it.font()?;
             let size = t.runs.first().map_or(1.0, |r| r.style.size);
             let natural = advances(&typed, &layout, None, size);
@@ -3376,6 +3377,7 @@ fn track(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, moves: &[Move],
         {
             *last = 0.0;
         }
+        typed.track_with_marks(&mut tracks);
         tracks
     };
     let mut tracks = tracks_over(natural);

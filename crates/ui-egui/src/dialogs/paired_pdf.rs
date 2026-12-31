@@ -112,7 +112,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             p["folder"] = json!(folder.to_str().ok_or_else(|| tl!("Invalid output path.").to_owned())?);
             let reply = app.run(CMD, p)?;
             if reply["warnings"].as_array().is_none_or(Vec::is_empty) {
-                app.status(tl!("Print and cut PDFs saved.").to_owned());
+                app.status("Print and cut PDFs saved.");
             }
             Ok(reply)
         });

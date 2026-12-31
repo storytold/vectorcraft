@@ -4145,8 +4145,8 @@ fn count_drawn(d: &Document, is: fn(&NodeKind) -> bool) -> usize {
     d.layers.iter().map(|l| count(l, is)).sum()
 }
 
-/// The deepest document that can be drawn is baked in the 1 MB of stack that the main thread has on Windows,
-/// half of what a test's thread has: each object around another one keeps its frames on the stack.
+/// The deepest document that can be drawn is baked in 900 KB of stack: the main thread has 1 MB on Windows, and
+/// the app takes some of that before it bakes. Each object around another one keeps its frames on the stack.
 #[test]
 fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
     use craft_geom::Affine;
@@ -4158,32 +4158,57 @@ fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
         group
     };
     let masked = |id: u64, n: Node| masked_square(id, n, false);
+    let bent = |id: u64, n: Node| {
+        let mut around = envelope(n, false);
+        around.id = NodeId(id);
+        around
+    };
+    let united = |id: u64, n: Node| {
+        let mut group = in_groups(id, 1, n);
+        group.appearance.effects.push(fx("pathfinder.add", json!({})));
+        group
+    };
     let as_it_is = |_: u64, n: Node| n;
     let reshaped = |_: u64, mut n: Node| {
         n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
         n
     };
     type Around<'a> = &'a dyn Fn(u64, Node) -> Node;
-    // What is around each object in the symbols, and what becomes of each instance there.
-    let cases: [(&str, Around, Around); 4] = [
-        ("groups", &plain, &as_it_is),
-        ("groups with a fill of their own", &painted, &as_it_is),
-        ("opacity masks", &masked, &as_it_is),
-        ("groups and reshaped instances", &plain, &reshaped),
+    // What is around each object in the symbols, what becomes of each instance there, how many groups E has
+    // and which objects stay live. An envelope is one piece of art with all that it holds, so when that is a
+    // level too deep, the instance on the layer stays.
+    let cases: [(&str, Around, Around, u64, &[u64]); 7] = [
+        ("groups", &plain, &as_it_is, 1, &[]),
+        ("groups with a fill of their own", &painted, &as_it_is, 1, &[]),
+        ("opacity masks", &masked, &as_it_is, 1, &[]),
+        ("envelopes", &bent, &as_it_is, 0, &[]),
+        ("envelopes whose art is a level too deep", &bent, &as_it_is, 1, &[900]),
+        ("groups with a Pathfinder effect", &united, &as_it_is, 1, &[]),
+        ("groups and reshaped instances", &plain, &reshaped, 1, &[]),
     ];
-    for (what, around, placed) in cases {
-        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds 2:
-        // 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
+    for (what, around, placed, groups, left) in cases {
+        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds a square
+        // in a group: 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
         let mut d = doc_with(placed(900, instance(900, "A", Affine::IDENTITY)));
         for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
             let base = 1000 * (i as u64 + 1);
             let art = (0..30).fold(placed(base + 100, instance(base + 100, next, Affine::IDENTITY)), |n, i| around(base + i, n));
             add_symbol(&mut d, name, art);
         }
-        add_symbol(&mut d, "E", in_groups(5000, 1, moved_square(5100)));
-        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH, "{what}");
-        let out = with_stack(1 << 20, || bake_document_placing_symbols(&d, true, ALL).unwrap());
-        assert_eq!(count_drawn(&out, |kind| matches!(kind, NodeKind::SymbolInstance { .. })), 0, "{what}: every instance is placed");
+        add_symbol(&mut d, "E", in_groups(5000, groups, moved_square(5100)));
+        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1) + 1, MAX_DRAWN_DEPTH + groups as usize, "{what}");
+        let out = with_stack(900 << 10, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        let mut live = vec![];
+        for layer in &out.layers {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Envelope { .. }) {
+                    live.push(n.id.0);
+                }
+            });
+        }
+        assert_eq!(live, left, "{what}: the other instances are placed, and the other envelopes are their art");
+        let drawn = count_drawn(&out, |kind| matches!(kind, NodeKind::Path { path, .. } if !path.is_empty()));
+        assert_eq!(drawn > 0, left.is_empty(), "{what}: the square in E is drawn");
     }
 }
 
@@ -7055,6 +7080,32 @@ fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
     }
 }
 
+/// A distorted Repeater in a symbol that only an opacity mask shows takes from the allowance when the export
+/// writes masks: with room for one Repeater, that of the object after it stays live. An export that leaves
+/// masks out bakes both, also for a mask in the art of the mask.
+#[test]
+fn a_symbols_repeater_in_a_mask_that_is_left_out_takes_nothing_from_the_allowance() {
+    let shown = distorted_repeater(960);
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &shown);
+    assert!(cost > 0);
+    for nested in [false, true] {
+        let mask = instance(970, "Copies", craft_geom::Affine::IDENTITY);
+        let mask = if nested { masked_square(980, mask, false) } else { mask };
+        let mut d = doc_with(masked_square(950, mask, false));
+        add_symbol(&mut d, "Copies", distorted_repeater(800));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, shown.clone()).unwrap();
+        for (masks, live) in [(true, true), (false, false)] {
+            let layers = WrittenLayers { masks, ..WrittenLayers::default() };
+            let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, layers)))).unwrap();
+            assert_eq!(holds_live(out.node(NodeId(960)).unwrap()), live, "masks: {masks}, nested: {nested}");
+            let art = &out.node(NodeId(950)).unwrap().extras().mask.as_ref().unwrap().art;
+            let art = if nested { &art.extras().mask.as_ref().unwrap().art } else { art };
+            assert!(!matches!(art.kind, NodeKind::SymbolInstance { .. }) && !holds_live(art), "masks: {masks}, nested: {nested}, {art:?}");
+        }
+    }
+}
+
 /// A Repeater without a distortion takes its boundary only from a path or compound path, so what is
 /// in a group there leaves the allowance to the distorted Repeater after it.
 #[test]
@@ -8290,7 +8341,52 @@ fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
     let mut d = doc_with_copies();
     d.symbols.push(symbol("Typed", typed(813, "Copies")));
     d.symbols.push(symbol("Clear", Node { opacity: 0.0, ..typed(814, "Copies") }));
-    assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown, HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+    let symbols = repeater_symbols(&d, WrittenLayers::default());
+    assert_eq!(symbols.with[Revealed::default().place()], HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+}
+
+/// Type as a clipping path draws its inline graphics only when its characters have a paint, so a symbol with
+/// such type shows the distorted Repeater of the graphic only then.
+#[test]
+fn the_symbols_an_object_shows_leave_out_the_inline_graphics_of_type_that_only_clips() {
+    for painted in [true, false] {
+        let mut clip = showing_inline(811, vec![vectorcraft_doc::InlineArt::new("Copies")]);
+        let NodeKind::Text(text) = &mut clip.kind else { panic!("expected type") };
+        for run in &mut text.runs {
+            run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        }
+        let mut group = Node::group(NodeId(820), vec![Arc::new(clip), Arc::new(shows("Member"))]);
+        group.set_clips(true);
+        let mut names = vec![];
+        shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, if painted { vec!["Copies", "Member"] } else { vec!["Member"] }, "painted: {painted}");
+
+        // The steps of a blend can take the paint of the other key's type.
+        let keys = vec![Arc::new(group.clone()), Arc::new(shows("Key"))];
+        let blend = Node::new(NodeId(821), NodeKind::Blend { children: keys, spec: Default::default() });
+        names.clear();
+        shown_instances(&blend, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+        assert_eq!(names, ["Copies", "Member", "Key"], "painted: {painted}, in a blend");
+
+        let mut d = doc_with_copies();
+        d.symbols.push(symbol("Clipped", group));
+        d.symbols.push(symbol("Clear", Node::group(NodeId(822), vec![Arc::new(Node { opacity: 0.0, ..shows("Copies") })])));
+        // An instance can give the type a fill that the symbol does not give it, or another opacity to an object.
+        let changed = |name: &str, fill: Option<Paint>, opacity: Option<f32>| {
+            let mut instance = shows(name);
+            instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill, opacity, ..Default::default() }];
+            instance
+        };
+        let black = || Some(Paint::solid(Color::BLACK));
+        d.symbols.push(symbol("Filled", changed("Clipped", black(), None)));
+        let symbols = repeater_symbols(&d, WrittenLayers::default());
+        assert_eq!(["Clipped", "Filled"].map(|name| symbols.shown_by(&shows(name), name)), [painted, true], "painted: {painted}");
+        let clipped = [(Some(Paint::None), None), (None, Some(1.0)), (black(), None)].map(|(fill, opacity)| changed("Clipped", fill, opacity));
+        assert_eq!(clipped.each_ref().map(|n| symbols.shown_by(n, "Clipped")), [painted, painted, true], "painted: {painted}");
+        assert_eq!(clipped.each_ref().map(|n| reaches_repeater(&d, n, false)), [painted, painted, true], "painted: {painted}, left in place");
+        let clear = [changed("Clear", black(), None), changed("Clear", None, Some(1.0))];
+        assert_eq!(clear.map(|n| symbols.shown_by(&n, "Clear")), [false, true], "at 0% opacity");
+    }
 }
 
 /// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
@@ -8515,7 +8611,7 @@ fn the_symbols_with_repeaters_stay_known_while_groups_are_evaluated_before_raste
     d.symbols = doc_with_copies().symbols;
     let known = evaluating_before_raster(|| {
         drop(drawn_container_before_raster(&d, &group));
-        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.contains("Copies"))))
+        REACHED.with_borrow(|r| r.as_ref().map(|r| (r.source.len(), r.symbols.holds("Copies", Revealed::default()))))
     });
     assert_eq!(known, Some((2, true)));
     assert!(REACHED.with_borrow(Option::is_none));
@@ -11981,6 +12077,41 @@ fn omitted_art_past_the_limit_leaves_the_clip_copies_of_written_art() {
     assert_eq!(clipped_region(&out.symbols[0].art).width(), 12.0, "the symbol in type");
 }
 
+/// Copies that do not fit in an opacity mask take the copies out of the clipping paths that stay live in the
+/// other art, as that of a symbol drawn inline in type does, and leave the next instance as it is, only when
+/// the export writes masks. A clipping path whose copies fit is baked to its region, which keeps them.
+#[test]
+fn a_mask_that_is_left_out_past_the_limit_leaves_the_written_art() {
+    let mut d = doc_with(masked_square(950, instance(970, "Many", craft_geom::Affine::IDENTITY), false));
+    add_symbol(&mut d, "Clipped", clipped_by_copies(2));
+    add_symbol(&mut d, "Many", copied_square(800, 50));
+    add_symbol(&mut d, "Few", copied_square(810, 5));
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+    text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Clipped"), CharStyle::default())];
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, clipped_by_copies(2)).unwrap();
+    d.insert(Some(layer), 2, instance(960, "Few", craft_geom::Affine::IDENTITY)).unwrap();
+    d.insert(Some(layer), 3, Node::new(NodeId(600), NodeKind::Text(Box::new(text)))).unwrap();
+    for (masks, width) in [(true, 10.0), (false, 12.0)] {
+        let (before, lost) = (made::LIMIT.replace(20), art_left_out());
+        let out = bake(&d, Some((true, u64::MAX, WrittenLayers { masks, ..ALL })));
+        made::LIMIT.set(before);
+        let out = out.expect("something is baked");
+        assert!(mask_art(out.node(NodeId(950)).unwrap()).0, "the mask keeps its instance, masks: {masks}");
+        assert_eq!(clipped_region(&out.symbols[0].art).width(), width, "the symbol, masks: {masks}");
+        let name = inline_symbols(out.node(NodeId(600)).unwrap()).next().unwrap();
+        let drawn = clipped_region(&out.symbols.iter().find(|s| s.name == name).unwrap().art).width();
+        // Type of 12 pt draws the square of 10 pt 1.2 times as large, and the two copies stay 1 pt apart there.
+        let kept = if masks { 10.0 } else { 10.0 + 2.0 / 1.2 };
+        assert!((drawn - kept).abs() < 1e-9, "the symbol that the type draws is {drawn} wide, masks: {masks}");
+        let baked = out.node(NodeId(700)).unwrap();
+        assert_eq!(clipped_region(baked).width(), 12.0, "the clip group, masks: {masks}");
+        assert!(!needs_bake(baked), "the clip group, masks: {masks}");
+        assert_eq!(is_instance(&out, 960), masks, "masks: {masks}");
+        assert_eq!(art_left_out() > lost, masks, "masks: {masks}");
+    }
+}
+
 /// A hidden object in the clipping path of written art that does not fit still takes the copies out of the
 /// clipping paths there.
 #[test]
@@ -12248,6 +12379,32 @@ fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
     assert_eq!(placing.graphics.borrow().len(), 1);
     assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
     assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// The copies in an inline graphic that is in written art and in the art of an opacity mask that the export
+/// leaves out count as written art and as omitted art, whichever is baked first.
+#[test]
+fn an_inline_graphic_counts_as_omitted_art_in_an_omitted_mask() {
+    use vectorcraft_doc::InlineArt;
+
+    for mask_first in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        add_symbol(&mut d, "S", copied_square(800, 50));
+        let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+        let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+        let room = UNWRITTEN_MASKS_LEFT.replace(Some(1_000));
+        made::Counts::default().put_back();
+        let text = showing_inline(900, vec![InlineArt::new("S")]);
+        for in_mask in [mask_first, !mask_first] {
+            let _mask = in_mask.then(|| UnwrittenMask::enter().unwrap());
+            assert!(graphics::bake_inline_graphics(&mut d, &text).is_some());
+        }
+        let made::Counts { instances: (written, omitted), .. } = made::Counts::now();
+        made::Counts::default().put_back();
+        UNWRITTEN_MASKS_LEFT.set(room);
+        assert!(written > 0, "mask first: {mask_first}");
+        assert_eq!(written, omitted, "mask first: {mask_first}");
+    }
 }
 
 /// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they

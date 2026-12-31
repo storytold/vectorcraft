@@ -1366,6 +1366,126 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
 }
 
 #[test]
+fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
+    let dir = TempFolder::new("remote-reconnect-folders");
+    let (given, other) = (dir.file("given"), dir.file("other"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let folder = given.to_str().unwrap();
+    for (folders, why) in [
+        (json!({"read_folder": other, "write_folder": other}), "uses other folders"),
+        (json!({"read_folder": null, "write_folder": null, "unrestricted": true}), "started without folders"),
+        (json!({"read_folder": folder, "write_folder": null}), "has no --automation-write-root"),
+        (json!({"read_folder": null, "write_folder": null}), "has no --automation-read-root"),
+    ] {
+        replacement_app_gets_no_call(&given, folders, why);
+    }
+}
+
+/// Connects to an app with the folder `given`, which another app then replaces, one that answers `agent.folders` with
+/// `folders`: the next call isn't sent to it, and its error has `why`.
+fn replacement_app_gets_no_call(given: &std::path::Path, folders: Value, why: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut remote = remote_after_first_app_closed(&listener, given);
+
+    listener.set_nonblocking(true).unwrap();
+    let app = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::yield_now(),
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        let question = read_remote_request(&mut reader, "agent.folders");
+        writeln!(&stream, "{}", json!({"id": question["id"], "ok": true, "result": folders})).unwrap();
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+    });
+    let pending = remote.call("document.inspect", json!({}));
+    drop(remote);
+    app.join().unwrap();
+    let error = pending.unwrap_err();
+    assert!(error.contains(why) && error.contains("`document.inspect`: nothing was sent"), "{error}");
+}
+
+fn read_remote_request(reader: &mut impl BufRead, method: &str) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], method);
+    request
+}
+
+fn answer_remote_folders(mut stream: &std::net::TcpStream, question: &Value, folder: &std::path::Path) {
+    let folder = folder.to_str().unwrap();
+    let result = json!({"read_folder": folder, "write_folder": folder});
+    writeln!(stream, "{}", json!({"id": question["id"], "ok": true, "result": result})).unwrap();
+}
+
+fn remote_after_first_app_closed(listener: &std::net::TcpListener, given: &std::path::Path) -> Remote {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let roots = AutomationRoots::new(&[given], &[given]).unwrap().unwrap();
+    let (remote, first) = signed_in(listener);
+    let given = given.to_path_buf();
+    let app = std::thread::spawn(move || {
+        let question = read_remote_request(&mut BufReader::new(&first), "agent.folders");
+        answer_remote_folders(&first, &question, &given);
+    });
+    let remote = remote.within(roots).unwrap();
+    app.join().unwrap();
+    wait_until_unusable(&remote);
+    remote
+}
+
+#[test]
+fn remote_waits_for_the_replacement_apps_folders_before_sending_a_call() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+
+    let dir = TempFolder::new("remote-replacement-folders");
+    let inner = dir.file("inner");
+    std::fs::create_dir(&inner).unwrap();
+    for canceled in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = remote_after_first_app_closed(&listener, &dir);
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let inner = inner.clone();
+        let app = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, &stream);
+            let question = read_remote_request(&mut reader, "agent.folders");
+            if canceled {
+                raise.cancel();
+                let mut line = String::new();
+                assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+            } else {
+                answer_remote_folders(&stream, &question, &inner);
+                let request = read_remote_request(&mut reader, "document.inspect");
+                writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            }
+        });
+        let reply = cancel::scope(&token, None, || remote.call("document.inspect", json!({})));
+        drop(remote);
+        if canceled {
+            let error = reply.unwrap_err();
+            assert!(error.contains("cancelled") && error.contains("`document.inspect`: nothing was sent"), "{error}");
+        } else {
+            assert_eq!(reply, Ok(json!(7)));
+        }
+        app.join().unwrap();
+    }
+}
+
+#[test]
 fn remote_file_tools_send_absolute_paths() {
     let (addr, h) = fake_app();
     let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
