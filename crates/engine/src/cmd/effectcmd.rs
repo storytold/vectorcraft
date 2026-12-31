@@ -1343,6 +1343,8 @@ fn bevel_effect(id: &str) -> bool {
 }
 
 /// Whether validated parameters leave a 3D effect unchanged, including values supplied by its defaults.
+/// A surface directly on a top-level `mapArt` entry compares as stored. The effect skips a map
+/// with a surface of `1.0`, so giving it `1` changes the effect.
 fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     if !effects::is_three_d(&effect.id) {
         return false;
@@ -1350,6 +1352,12 @@ fn three_d_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     let upgraded = effects::upgrade_params(&effect.id, params);
     let Some(given) = upgraded.as_object() else { return true };
     let current = effects::merged_params(&effect.id, &effect.params);
+    if let Some(stored) = current.get("mapArt").and_then(Value::as_array)
+        && let Some(edited) = given.get("mapArt").and_then(Value::as_array)
+        && stored.iter().zip(edited).any(|(a, b)| a.get("surface") != b.get("surface"))
+    {
+        return false;
+    }
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }
 
@@ -1381,7 +1389,7 @@ fn halftone_edit_changes_nothing(effect: &Effect, params: &Value) -> bool {
     given.iter().all(|(key, value)| current.get(key).is_some_and(|stored| same_three_d_value(stored, value)))
 }
 
-/// JSON numbers compare by value; arrays and objects keep their structure and every component.
+/// Compare JSON numbers by value and arrays and objects by their structure and components.
 fn same_three_d_value(stored: &Value, given: &Value) -> bool {
     if stored == given {
         return true;
