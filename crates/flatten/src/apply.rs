@@ -29,8 +29,8 @@ use super::analysis::{
 };
 use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
-    BESIDE_PLANE, Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, REGISTRATION_PLANE, RegionSpots,
-    SPOT_PLANE, SpotInks, WHITE, clip_by_contours, grown_clip, painted_outline, smooth_region,
+    BESIDE_PLANE, Builder, CLEAR, Composer, Elem, Fill, Kind, MAX_SHOWN_PAIRS, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, REGISTRATION_PLANE,
+    RegionSpots, SPOT_PLANE, SpotInks, WHITE, clip_shown, contours_in_bounds, grown_clip, intersect, overlaps_within, painted_outline, smooth_region,
 };
 use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
@@ -5330,13 +5330,13 @@ impl ClippedPage {
         }
         let whole = shapes::rectangle(clip.bounds);
         let visible = clip.outline.as_deref().unwrap_or(&whole);
-        let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+        let Ok(hit) = intersect((visible, FillRule::NonZero), (path, rule), po::DEFAULT_PRECISION) else {
             if !complex_covers_part_of(path, rule, clip.bounds) {
                 clip.bounds = Rect::ZERO;
-            } else if let Some(inside) = clip_by_contours(visible, path, rule) {
+            } else if let Some(inside) = clip_shown(visible, path, rule) {
                 // Clipping by contours can include gaps in `path` while preserving holes in `visible`.
-                clip.bounds = clip.bounds.intersect(inside.path.bounds().unwrap_or(Rect::ZERO));
-                clip.outline = Some(Arc::new(inside.path));
+                clip.bounds = clip.bounds.intersect(inside.bounds().unwrap_or(Rect::ZERO));
+                clip.outline = Some(Arc::new(inside));
             }
             return clip;
         };
@@ -6293,11 +6293,14 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 /// too complex to intersect counts as covering it when one of its edges enters the rectangle.
 fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
     let region = shapes::rectangle(rect);
-    let Ok(hit) = po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+    let Ok(hit) = intersect((path, rule), (&region, FillRule::NonZero), po::DEFAULT_PRECISION) else {
         return complex_covers_part_of(path, rule, rect);
     };
     po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
 }
+
+/// The most parts of a rectangle that [`covers_in_parts`] looks at.
+const MAX_PARTS: usize = 64;
 
 /// [`covers_part_of`] for a path that is too complex to intersect with `rect`.
 fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
@@ -6305,26 +6308,46 @@ fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
         return covers;
     }
     // Contours outside the rectangle do not affect winding inside it.
-    let subpaths: Vec<_> = path
-        .subpaths
-        .iter()
-        .cloned()
-        .filter_map(|subpath| {
-            let mut contour = PathData::single(subpath);
-            contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
-            contour.subpaths.pop()
-        })
-        .collect();
-    if subpaths.is_empty() {
-        return false;
+    contours_in_bounds(path, rect).is_none_or(|near| covers_in_parts(near, rule, rect, (MAX_SHOWN_PAIRS, MAX_PARTS)))
+}
+
+/// Whether `path` covers part of `rect`. A path with more than `pairs` pairs of overlapping edges
+/// ([`overlaps_within`]) is looked at in one half of the rectangle and then in the other, each with the
+/// contours that reach it, so that art that shows is found without all of its crossings. One part whose
+/// contours all reach both of its halves, either way, is looked at whole, as contours that cancel each
+/// other can. The path counts as covering the rectangle when there is another such part or more than
+/// `parts`.
+fn covers_in_parts(path: PathData, rule: FillRule, rect: Rect, (pairs, parts): (usize, usize)) -> bool {
+    let mut left = vec![(rect, path)];
+    let (mut covered, mut took_whole) = (0.0, false);
+    for _ in 0..parts {
+        let Some((rect, path)) = left.pop() else { return false };
+        if path.is_empty() {
+            continue;
+        }
+        if overlaps_within(&path, pairs).is_none() {
+            let middle = rect.center();
+            let across = [Rect { x1: middle.x, ..rect }, Rect { x0: middle.x, ..rect }];
+            let down = [Rect { y1: middle.y, ..rect }, Rect { y0: middle.y, ..rect }];
+            // The longer sides are halved unless every contour reaches both halves.
+            let ways = if rect.width() > rect.height() { [across, down] } else { [down, across] };
+            let mut near = ways.into_iter().map(|halves| halves.map(|half| (half, contours_in_bounds(&path, half))));
+            if let Some(halves) = near.find(|halves| halves.iter().any(|(_, near)| near.is_some())) {
+                left.extend(halves.map(|(half, near)| (half, near.unwrap_or_else(|| path.clone()))));
+                continue;
+            }
+            if took_whole {
+                return true;
+            }
+            took_whole = true;
+        }
+        let hit = intersect((&path, rule), (&shapes::rectangle(rect), FillRule::NonZero), po::DEFAULT_PRECISION);
+        covered += hit.and_then(|hit| po::try_area(&hit, FillRule::NonZero)).unwrap_or(f64::INFINITY);
+        if covered > 1e-6 {
+            return true;
+        }
     }
-    if subpaths.len() == path.subpaths.len() {
-        return true;
-    }
-    let region = shapes::rectangle(rect);
-    po::try_boolean(&PathData::new(subpaths), rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-        .and_then(|hit| po::try_area(&hit, FillRule::NonZero))
-        .map_or(true, |area| area > 1e-6)
+    !left.is_empty()
 }
 
 /// How many times a curve is halved to tell whether it enters a rectangle.
@@ -11938,6 +11961,34 @@ mod tests {
         gaps.subpaths.extend(shapes::rectangle(Rect::new(20.3, 20.3, 20.45, 20.45)).subpaths);
         assert!(!shown_on(&ClipArea::new(gaps, FillRule::NonZero).cut(vec![art.clone()]), None, usize::MAX));
         assert!(!shown_on(&region(Rect::new(0.0, 560.0, 550.0, 600.0)).cut(vec![art]), None, usize::MAX));
+    }
+
+    /// Bars drawn twice cancel under the even-odd rule and cover nothing, which halving the rectangle
+    /// tells part by part. A small square beside them covers a part of it.
+    #[test]
+    fn a_complex_path_covers_a_rectangle_by_what_its_halves_show() {
+        let rule = FillRule::EvenOdd;
+        let page = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let bar = |i: u32| {
+            let at = f64::from(i) * 4.0;
+            let bars = [Rect::new(0.0, at, 60.0, at + 1.0), Rect::new(at, 0.0, at + 1.0, 60.0)];
+            [bars, bars].concat().into_iter().flat_map(|r| shapes::rectangle(r).subpaths)
+        };
+        let twice = PathData::new((0..15).flat_map(bar).collect());
+        assert!(overlaps_within(&twice, 600).is_none());
+        assert!(!covers_in_parts(twice.clone(), rule, page, (600, MAX_PARTS)));
+        // Too few parts to look at all of it: the path counts.
+        assert!(covers_in_parts(twice.clone(), rule, page, (600, 4)));
+        for at in [Point::new(62.0, 62.0), Point::new(2.0, 2.0)] {
+            let mut path = twice.clone();
+            path.subpaths.extend(shapes::rectangle(Rect::from_center_size(at, (1.0, 1.0))).subpaths);
+            assert!(covers_in_parts(path, rule, page, (600, MAX_PARTS)), "{at:?}");
+        }
+        // Halving leaves out none of the contours of a stack, which cancel. A second stack counts.
+        let stack = |x: f64| (0..20).flat_map(move |_| shapes::rectangle(Rect::new(x, 8.0, x + 16.0, 56.0)).subpaths);
+        assert!(overlaps_within(&PathData::new(stack(8.0).collect()), 600).is_none());
+        assert!(!covers_in_parts(PathData::new(stack(8.0).collect()), rule, page, (600, MAX_PARTS)));
+        assert!(covers_in_parts(PathData::new(stack(8.0).chain(stack(40.0)).collect()), rule, page, (600, MAX_PARTS)));
     }
 
     /// See-through gradient art too complex to divide becomes an image, and the flattening notes that a
