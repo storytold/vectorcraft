@@ -2368,6 +2368,39 @@ fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
     }
 }
 
+/// Guides do not count for the options that an object made of others takes, or that a live object gathers:
+/// neither one with options nor one without. A guide made of guides takes theirs.
+#[test]
+fn guides_do_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let as_guide = |mut n: Arc<Node>| {
+        if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
+            *guide = true;
+        }
+        n
+    };
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let taken = |mut made: Node, sources: &[&Node]| {
+            assert!(!made.take_shared_text_wrap(sources), "the guide has {options:?}");
+            made.extras().wrap
+        };
+        let art = || Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert_eq!(taken(art(), &[&square, &guide]), Some(wrap), "the guide has {options:?}");
+        assert_eq!(taken(art(), &[&guide]), None, "the guide has {options:?}");
+        assert_eq!(taken(Arc::unwrap_or_clone(as_guide(Arc::new(art()))), &[&guide]), options);
+
+        let group = Node::group(NodeId(1), vec![square.clone(), guide.clone()]);
+        assert_eq!(taken(art(), &[&group]), Some(wrap), "in a group, the guide has {options:?}");
+
+        let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children: vec![square.clone(), guide] });
+        live.gather_text_wrap();
+        assert_eq!(live.extras().wrap, Some(wrap), "the guide has {options:?}");
+        assert_eq!(live.children().unwrap()[1].extras().wrap, options);
+    }
+}
+
 /// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
 /// options in it, and it gives them none when it has options of its own. An object combined from
 /// others goes without theirs when its outline is past the limit and larger than theirs together.
