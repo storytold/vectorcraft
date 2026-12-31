@@ -192,25 +192,30 @@ fn shape_with_a_raised_copy(s: &mut Session) -> (NodeId, NodeId, NodeId) {
 }
 
 /// The marked copy of a raised member that an edit moves or duplicates by itself, or whose member it
-/// deletes, adds its shape to the compound shape like any other clip group.
+/// deletes, adds its shape to the compound shape like any other clip group. So does one in a group of its
+/// own when that group is moved or duplicated.
 #[test]
 fn a_raised_copy_edited_by_itself_adds_its_shape_again() {
     // The base has 40,000, 15,000 of it under the two members; the copy is the 50 by 100 where they overlap.
     // Moved 100 down, 50 of its 100 stay on the base.
-    let moved = json!({"dx": 0, "dy": 100});
-    for (command, params, wanted) in [("object.move", moved.clone(), 22_500.0), ("edit.duplicate", moved, 22_500.0)] {
+    let wanted = 22_500.0;
+    for (command, grouped) in [("object.move", false), ("edit.duplicate", false), ("object.move", true), ("edit.duplicate", true)] {
+        let case = format!("{command}, grouped: {grouped}");
         let mut s = Session::new();
         let (shape, _, copy) = shape_with_a_raised_copy(&mut s);
-        let (before, clips, marked) = area_and_copies(&node(&s, shape));
-        assert!((before - 25_000.0).abs() < 0.5, "{command}: {before}");
-        assert_eq!((clips, marked), (1, 1), "{command}");
         run(&mut s, "select.set", json!({"ids": [copy.0]}));
-        run(&mut s, command, params);
+        if grouped {
+            run(&mut s, "object.group", json!({}));
+        }
+        let (before, clips, marked) = area_and_copies(&node(&s, shape));
+        assert!((before - 25_000.0).abs() < 0.5, "{case}: {before}");
+        assert_eq!((clips, marked), (1, 1), "{case}");
+        run(&mut s, command, json!({"dx": 0, "dy": 100}));
         let (after, clips, marked) = area_and_copies(&node(&s, shape));
-        assert!((after - wanted).abs() < 0.5, "{command}: {after}, not {wanted}");
-        assert_eq!(clips - marked, 1, "{command}: one clip group is a shape now");
+        assert!((after - wanted).abs() < 0.5, "{case}: {after}, not {wanted}");
+        assert_eq!(clips - marked, 1, "{case}: one clip group is a shape now");
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(area_and_copies(&node(&s, shape)), (before, 1, 1), "{command}: undone");
+        assert_eq!(area_and_copies(&node(&s, shape)), (before, 1, 1), "{case}: undone");
     }
 
     // Without the member, only the other one (50 to 150) and the copy inside it are left.
@@ -253,6 +258,49 @@ fn a_raised_copy_keeps_its_mark_until_it_is_edited_apart() {
                 run(&mut s, "select.set", json!({"ids": [member.0]}));
                 run(&mut s, "object.move", json!({"dx": 0, "dy": 30}));
                 run(&mut s, "object.setProps", json!({"id": art.0, "name": "Over"}));
+            }
+        }
+        assert_eq!(node(&s, copy).extras().raised_copy, marked, "{case}");
+    }
+}
+
+/// The mark goes when the art in the copy is repainted, and when the member goes to another object. In a group,
+/// the copy still belongs to the member it draws like: its mark goes when the group is moved or gets a geometry
+/// effect without that member, and stays when the member is in the group too.
+#[test]
+fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
+    let cases = [("repainted", false), ("member away", false), ("group effect", false), ("with the other", false), ("with its own", true)];
+    for (case, marked) in cases {
+        let mut s = Session::new();
+        let (_, member, copy) = shape_with_a_raised_copy(&mut s);
+        let art = node(&s, copy).children().unwrap().iter().find(|c| !c.is_clipping_path()).unwrap().id;
+        let (around, other) = {
+            let d = &s.doc().unwrap().doc;
+            let woven = d.parent_of(copy).unwrap();
+            let others = d.node(woven).unwrap().children().unwrap();
+            (d.parent_of(woven).unwrap(), others.iter().find(|c| c.id != member && c.id != copy).unwrap().id)
+        };
+        let grouped = |s: &mut Session, ids: &[u64]| {
+            run(s, "select.set", json!({"ids": ids}));
+            let group = run(s, "object.group", json!({}))["id"].as_u64().unwrap();
+            assert!(node(s, copy).extras().raised_copy, "{case}: grouped only");
+            group
+        };
+        match case {
+            "repainted" => {
+                run(&mut s, "paint.setFill", json!({"ids": [art.0], "color": "#00ff00"}));
+            }
+            "member away" => {
+                run(&mut s, "node.move", json!({"id": member.0, "parent": around.0, "index": 0}));
+            }
+            "group effect" => {
+                let group = grouped(&mut s, &[copy.0]);
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 100}, "ids": [group], "item": null}));
+            }
+            _ => {
+                let beside = if marked { member } else { other };
+                grouped(&mut s, &[beside.0, copy.0]);
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
             }
         }
         assert_eq!(node(&s, copy).extras().raised_copy, marked, "{case}");

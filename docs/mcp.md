@@ -10414,8 +10414,9 @@ group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
 group like any other. Inside such an object the clip group adds its shape once it is moved, reshaped or repainted without
 its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
-it draws like is deleted or moved to another object. It stays without a shape when an edit changes only its member, both
-of them together, or only the stacking order.
+it draws like is deleted or moved to another object. This also holds when it is in a group without its member and the edit
+changes that group. It stays without a shape when an edit changes only its member, both of them together, or only the
+stacking order.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object

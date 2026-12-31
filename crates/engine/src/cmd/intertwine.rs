@@ -910,12 +910,20 @@ impl<'a> Earlier<'a> {
     }
 }
 
-/// The member that each marked copy among `children`, shown or hidden, is drawn from: the id of the copy
-/// and that of the member ([`vectorcraft_doc::intertwine::raised_runs`]). `None` past the limit on
-/// comparisons that `compared` counts.
-fn copied_members(children: &[Arc<Node>], compared: &Cell<usize>) -> Option<HashMap<NodeId, NodeId>> {
+/// The member among `children` that each marked copy there, shown or hidden, is drawn from: the id of the
+/// copy and that of the member ([`vectorcraft_doc::intertwine::raised_runs`]). `nested` are the marked
+/// copies to look up as well that are in an object among `children`. `None` past the limit on comparisons
+/// that `compared` counts.
+fn copied_members<'a>(
+    children: &[Arc<Node>],
+    nested: impl Iterator<Item = &'a Arc<Node>>,
+    compared: &Cell<usize>,
+) -> Option<HashMap<NodeId, NodeId>> {
     let mut shown = std::borrow::Cow::Borrowed(children);
-    if children.iter().any(|c| c.extras().raised_copy && !c.visible) {
+    for copy in nested {
+        shown.to_mut().push(copy.clone());
+    }
+    if shown.iter().any(|c| c.extras().raised_copy && !c.visible) {
         for c in shown.to_mut().iter_mut().filter(|c| c.extras().raised_copy && !c.visible) {
             Arc::make_mut(c).visible = true;
         }
@@ -925,16 +933,20 @@ fn copied_members(children: &[Arc<Node>], compared: &Cell<usize>) -> Option<Hash
         return None;
     }
     let copies = runs.iter().flat_map(|run| &run.copies);
-    Some(copies.filter_map(|&(copy, member)| Some((children.get(copy)?.id, children.get(member)?.id))).collect())
+    Some(copies.filter_map(|&(copy, member)| Some((shown.get(copy)?.id, shown.get(member)?.id))).collect())
+}
+
+/// The visible geometry effects of `n` itself.
+fn geometry_effects(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Effect> {
+    n.appearance.effects.iter().filter(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id))
 }
 
 /// Do `a` and `b` hold as many objects, with the same visible geometry effects on them and in them?
 fn reshaped_alike(a: &Node, b: &Node) -> bool {
-    fn own(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Effect> {
-        n.appearance.effects.iter().filter(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id))
-    }
     let (inner, others) = (a.children().map_or(&[] as &[_], |c| c.as_slice()), b.children().map_or(&[] as &[_], |c| c.as_slice()));
-    own(a).eq(own(b)) && inner.len() == others.len() && inner.iter().zip(others).all(|(a, b)| Arc::ptr_eq(a, b) || reshaped_alike(a, b))
+    geometry_effects(a).eq(geometry_effects(b))
+        && inner.len() == others.len()
+        && inner.iter().zip(others).all(|(a, b)| Arc::ptr_eq(a, b) || reshaped_alike(a, b))
 }
 
 /// Do `a` and `b` hold the same objects but for names and locks?
@@ -950,88 +962,151 @@ fn holds_the_same(a: &Node, b: &Node) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b) || plain(a) == plain(b))
 }
 
+/// Does `n` hold a marked copy of a raised member at any depth, or is it one?
+fn holds_copies(n: &Node) -> bool {
+    n.extras().raised_copy || n.children().into_iter().flatten().any(|c| holds_copies(c))
+}
+
+/// How many objects there are beside a marked copy, and how many of them an edit changed or added.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    objects: usize,
+    /// Those that the edit changed, with the added ones.
+    changed: usize,
+    added: usize,
+}
+
 /// The objects beside the marked copies among the children of an object, after an edit of it.
-struct Beside {
+struct Neighbors {
+    all: Tally,
     /// The objects that the edit left as they were.
     unchanged: HashSet<NodeId>,
-    /// Did it change none of them?
-    all_unchanged: bool,
-    /// Did it add one?
-    brought: bool,
     /// The children before the edit that are not among them now, copies included.
     gone: HashSet<NodeId>,
 }
 
-impl Beside {
+impl Neighbors {
     fn of(earlier: &Earlier, now: &[Arc<Node>]) -> Self {
         let kept: HashSet<NodeId> = now.iter().map(|c| c.id).collect();
         let gone = earlier.nodes.iter().map(|c| c.id).filter(|id| !kept.contains(id)).collect();
-        let (mut unchanged, mut all_unchanged, mut brought) = (HashSet::new(), true, false);
+        let (mut all, mut unchanged) = (Tally::default(), HashSet::new());
         for (i, c) in now.iter().enumerate().filter(|(_, c)| !c.extras().raised_copy) {
-            let same = earlier.get(i, c.id);
-            brought |= same.is_none();
-            if same.is_some_and(|same| Arc::ptr_eq(same, c)) {
+            let one = tally(earlier.get(i, c.id), c);
+            all = Tally { objects: all.objects + 1, changed: all.changed + one.changed, added: all.added + one.added };
+            if one.changed == 0 {
                 unchanged.insert(c.id);
-            } else {
-                all_unchanged = false;
             }
         }
-        Self { unchanged, all_unchanged, brought, gone }
+        Self { all, unchanged, gone }
+    }
+
+    /// The objects without the one that holds `held`.
+    fn beside(&self, held: &HeldCopy) -> Tally {
+        let (all, one) = (self.all, held.holder);
+        Tally {
+            objects: all.objects.saturating_sub(one.objects),
+            changed: all.changed.saturating_sub(one.changed),
+            added: all.added.saturating_sub(one.added),
+        }
+    }
+
+    /// Did the edit change or add `held` apart from the member it was drawn from, or take that member
+    /// away? `member` is its member here before the edit, and `matched` says whether it draws like one of
+    /// the objects here now.
+    fn sets_apart(&self, held: &HeldCopy, member: Option<&NodeId>, matched: bool) -> bool {
+        let beside = self.beside(held);
+        let direct = held.holder.objects == 0;
+        let Some(was) = held.was else {
+            // Added by itself: a duplicate, or one moved here from another object.
+            return !matched && !held.accompanied && beside.added == 0 && self.gone.is_empty() && (direct || beside.objects > 0);
+        };
+        if member.is_some_and(|m| self.gone.contains(m)) {
+            // Its member was deleted or moved to another object, and nothing took its place.
+            return !matched && beside.added == 0;
+        }
+        let alone = match member {
+            Some(m) => self.unchanged.contains(m),
+            // Without a member before the edit, all the objects beside it tell whether it changed alone.
+            None => !held.accompanied && beside.changed == 0 && beside.objects > 0,
+        };
+        alone && (held.reshaped || !reshaped_alike(was, held.copy) || (!matched && !holds_the_same(was, held.copy)))
     }
 }
 
-/// The marked copies of raised members among the children of `n`, `old` before the edit, that the edit
+/// `c`, which was `old` before an edit, as one object of a [`Tally`].
+fn tally(old: Option<&Arc<Node>>, c: &Arc<Node>) -> Tally {
+    let same = old.is_some_and(|old| Arc::ptr_eq(old, c));
+    Tally { objects: 1, changed: usize::from(!same), added: usize::from(old.is_none()) }
+}
+
+/// A marked copy among the children of an object, or in one of them without its member beside it there.
+struct HeldCopy<'a> {
+    copy: &'a Arc<Node>,
+    /// The copy before the edit, when it was in the same object.
+    was: Option<&'a Arc<Node>>,
+    /// The child that it is in. Empty for a copy that is a child itself.
+    holder: Tally,
+    /// Are there, or were there before the edit, objects beside it in the child it is in? Then only its
+    /// member tells whether the child changed apart from it.
+    accompanied: bool,
+    /// Did the edit change the geometry effects of an object between it and the children?
+    reshaped: bool,
+}
+
+/// Put into `out` the marked copies of raised members in `n`, `old` before the edit, that the edit
 /// changed or added apart from the member they were drawn from, or whose member it took away. A copy that
 /// the edit changed together with its member stays one, and so does a new one that comes with other
 /// objects, such as those that Expand makes of a live object.
-fn copies_apart(old: &Node, n: &Node, compared: &Cell<usize>, out: &mut Vec<NodeId>) {
-    let Some((was, now)) = old.children().zip(n.children()) else { return };
-    if is_intertwine(old) || !now.iter().any(|c| c.extras().raised_copy) {
-        return;
-    }
+///
+/// Returns the copies that no object in `n` tells apart, for the object around `n`: a copy in a group of
+/// its own has its member beside that group. Those that the edit left as they were are only returned when
+/// `all` asks for them. Only the objects that the edit changed are visited, unless it took one away beside
+/// them or changed the geometry effects around them.
+fn copies_apart<'a>(old: Option<&'a Node>, n: &'a Node, all: bool, compared: &Cell<usize>, out: &mut Vec<NodeId>) -> Vec<HeldCopy<'a>> {
+    let Some(now) = n.children() else { return vec![] };
+    let old = old.filter(|old| old.children().is_some());
+    let was: &'a [Arc<Node>] = old.and_then(|old| old.children()).map_or(&[], |ch| ch.as_slice());
     let earlier = Earlier::new(was);
-    let beside = Beside::of(&earlier, now);
+    let neighbors = Neighbors::of(&earlier, now);
+    let reshaped = old.is_some_and(|old| !geometry_effects(old).eq(geometry_effects(n)));
+    let all = all || reshaped || old.is_none();
     let clip = n.clipping_path_index();
-    let marked = now.iter().enumerate().filter(|(i, c)| c.extras().raised_copy && Some(*i) != clip);
-    let copies: Vec<_> = marked.map(|(i, c)| (c, earlier.get(i, c.id))).collect();
-    // Without an object that is gone, a copy that the edit left as it was still has its member.
-    if beside.gone.is_empty() && copies.iter().all(|(c, same)| same.is_some_and(|same| Arc::ptr_eq(same, c))) {
-        return;
-    }
-    let (Some(members_were), Some(members)) = (copied_members(was, compared), copied_members(now, compared)) else { return };
-    for (copy, same) in copies {
-        let unmatched = !members.contains_key(&copy.id);
-        let member = members_were.get(&copy.id);
-        let apart = match same {
-            // Added by itself: a duplicate, or one moved here from another object.
-            None => unmatched && !beside.brought && beside.gone.is_empty(),
-            // Its member was deleted or moved to another object, and nothing took its place.
-            Some(_) if member.is_some_and(|m| beside.gone.contains(m)) => unmatched && !beside.brought,
-            Some(same) => {
-                // Without a member before the edit, all the objects beside it tell whether it changed alone.
-                let alone = match member {
-                    Some(m) => beside.unchanged.contains(m),
-                    None => beside.all_unchanged && !beside.unchanged.is_empty(),
-                };
-                alone && (!reshaped_alike(same, copy) || (unmatched && !holds_the_same(same, copy)))
-            }
-        };
-        if apart {
-            out.push(copy.id);
-        }
-    }
-}
-
-/// [`copies_apart`] in `n`, `old` before the edit, and in every object in it that the edit changed.
-fn copies_apart_in(old: &Node, n: &Node, compared: &Cell<usize>, out: &mut Vec<NodeId>) {
-    let (Some(was), Some(now)) = (old.children(), n.children()) else { return };
-    copies_apart(old, n, compared, out);
-    let earlier = Earlier::new(was);
+    let mut held = vec![];
     for (i, c) in now.iter().enumerate() {
-        if let Some(same) = earlier.get(i, c.id).filter(|same| !Arc::ptr_eq(same, c)) {
-            copies_apart_in(same, c, compared, out);
+        let same = earlier.get(i, c.id);
+        let holder = tally(same, c);
+        let marked = c.extras().raised_copy;
+        if marked && Some(i) != clip {
+            held.push(HeldCopy { copy: c, was: same, holder: Tally::default(), accompanied: false, reshaped: false });
+        }
+        if holder.changed > 0 || all || !neighbors.gone.is_empty() {
+            let nested = copies_apart(same.map(|same| &**same), c, all || !neighbors.gone.is_empty(), compared, out);
+            // The art of a copy goes with that copy.
+            if !marked {
+                held.extend(nested.into_iter().map(|h| HeldCopy { holder, ..h }));
+            }
         }
     }
+    // Without an object that is gone, a copy that the edit left as it was still has its member.
+    let kept = |h: &HeldCopy| !h.reshaped && h.was.is_some_and(|was| Arc::ptr_eq(was, h.copy));
+    if held.is_empty() || old.is_some_and(is_intertwine) || (!all && neighbors.gone.is_empty() && held.iter().all(kept)) {
+        return vec![];
+    }
+    let nested = || held.iter().filter(|h| h.holder.objects > 0);
+    let Some(members_were) = copied_members(was, nested().filter_map(|h| h.was), compared) else { return vec![] };
+    let Some(members) = copied_members(now, nested().map(|h| h.copy), compared) else { return vec![] };
+    let mut rest = vec![];
+    for h in held {
+        let (member, matched) = (members_were.get(&h.copy.id), members.contains_key(&h.copy.id));
+        if old.is_some() && neighbors.sets_apart(&h, member, matched) {
+            out.push(h.copy.id);
+        } else if member.is_none() && !matched {
+            let moved_here = h.was.is_none() && !neighbors.gone.is_empty();
+            let accompanied = h.accompanied || moved_here || neighbors.beside(&h).objects > 0;
+            rest.push(HeldCopy { accompanied, reshaped: h.reshaped || reshaped, ..h });
+        }
+    }
+    rest
 }
 
 /// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
@@ -1050,8 +1125,8 @@ pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
                 continue;
             }
             if holds_pathfinder(n) {
-                if let Some(old) = old.filter(|old| holds_pathfinder(old)) {
-                    copies_apart_in(old, n, compared, out);
+                if let Some(old) = old.filter(|old| holds_pathfinder(old) && holds_copies(n)) {
+                    copies_apart(Some(old), n, false, compared, out);
                 }
                 continue;
             }
