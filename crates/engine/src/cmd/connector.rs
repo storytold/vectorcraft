@@ -4,7 +4,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::connector::{Binding, Connector, PLACED_ROUNDING, Route, Space, Targets, ends};
+use vectorcraft_doc::connector::{Before, Binding, Connector, PLACED_ROUNDING, Route, Space, Targets, ends, same_path};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
@@ -365,7 +365,7 @@ fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Op
         }
     }
     // [`refresh`] routes the connectors on the layers.
-    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), space, &mut masks) {
+    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), space, Some(&mut masks)) {
         next.layers = layers;
         changed = true;
     }
@@ -427,14 +427,36 @@ fn rerouted_tree(art: &Arc<Node>, space: Space, masks: &mut ChangedMasks) -> Opt
 /// [`Targets::moved_routes`] finds there and in its opacity masks. `None` when it finds none. `masks` is for all
 /// the art of one pass at one size, whose objects go on sharing their opacity masks.
 fn rerouted(roots: &[Arc<Node>], space: Space, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
-    let nodes: Vec<&Node> = roots.iter().map(|root| &**root).collect();
-    with_routes(roots, &Targets::new(&nodes, space).moved_routes(), space, masks)
+    let mut found = Targets::new(&nodes_of(roots), space).moved_routes(None);
+    let mut next = with_routes(roots, &found.routes, space, Some(masks))?;
+    let mut was = roots.to_vec();
+    // An object that was placed along a new route can turn about its port, which changes the routes there. When
+    // one of those is a guide too, the objects on it are placed again.
+    for _ in 0..found.wires {
+        if !found.guides {
+            break;
+        }
+        let turned = Targets::new(&nodes_of(&next), space).moved_routes(Some(&Before::new(&nodes_of(&was), space, &found)));
+        let Some(routed) = with_routes(&next, &turned.routes, space, None) else { break };
+        was = std::mem::replace(&mut next, routed);
+        found = turned;
+    }
+    Some(next)
+}
+
+fn nodes_of(roots: &[Arc<Node>]) -> Vec<&Node> {
+    roots.iter().map(|root| &**root).collect()
 }
 
 /// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
-/// masks routed again ([`rerouted`]). The objects of an Objects on Path group whose path is one of those
-/// connectors follow it. `None` when nothing changes.
-fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: Space, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
+/// masks routed again ([`rerouted`]), or left as they are without `masks`. The objects of an Objects on Path
+/// group whose path is one of those connectors follow it. `None` when nothing changes.
+fn with_routes(
+    nodes: &[Arc<Node>],
+    routes: &HashMap<NodeId, PathData>,
+    space: Space,
+    mut masks: Option<&mut ChangedMasks>,
+) -> Option<Vec<Arc<Node>>> {
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, node) in nodes.iter().enumerate() {
         let mut copy: Option<Node> = None;
@@ -448,13 +470,14 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, space: S
             set_route(copy, route.clone());
         }
         if let Some(mask) = node.extras().mask.as_deref()
+            && let Some(masks) = masks.as_deref_mut()
             && let Some(art) = masks.changed(&mask.art, |art, masks| rerouted_tree(art, space, masks))
             && let Some(mask) = copy.get_or_insert_with(|| (**node).clone()).extras_mut().mask.as_mut()
         {
             mask.art = art;
         }
         if let Some(children) = node.children()
-            && let Some(children) = with_routes(children, routes, space, masks)
+            && let Some(children) = with_routes(children, routes, space, masks.as_deref_mut())
             && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
         {
             *own = children;
@@ -625,14 +648,6 @@ impl PlacementOrder {
         }
         before_route
     }
-}
-
-/// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].
-fn same_path(a: &PathData, b: &PathData) -> bool {
-    let near = |p: Point, q: Point| p.distance(q) < PLACED_ROUNDING;
-    let ([a], [b]) = (a.subpaths.as_slice(), b.subpaths.as_slice()) else { return false };
-    a.anchors.len() == b.anchors.len()
-        && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {

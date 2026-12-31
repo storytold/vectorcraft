@@ -9,7 +9,7 @@ use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
 mod stored;
 
-pub use stored::{Space, Targets, ends};
+pub use stored::{Before, MovedRoutes, Space, Targets, ends, same_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
