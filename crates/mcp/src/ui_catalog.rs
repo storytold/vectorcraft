@@ -1996,6 +1996,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{panel: swatches|graphicStyles|symbols, view?, popup?: bool (default false)} set a panel's view, as the view items of its panel menu do: for swatches smallThumb|mediumThumb (the default)|largeThumb|smallList|largeList, for graphicStyles and symbols thumbnail (the default)|smallList|largeList; without `view`, answer the current one. With `popup` true, it is the view of the Swatches pop-up of the Fill and Stroke chips or of the Graphic Styles pop-up of the Control bar's Style link, which they keep apart from the panel's; symbols has no pop-up. The view lasts the session and does not change the document; an unknown panel or view, or `popup` with symbols, is an error and changes nothing → {panel, view}",
     ),
     (
+        "ui.libraries.thumbnails",
+        "Set Library Thumbnail Size",
+        "",
+        "{size: small|medium|large} set how large the Libraries panel's thumbnail view draws the library's items, as Small, Medium (the default) and Large Thumbnails in its panel menu do. The size is saved with the preferences; the list view keeps its row height and does not use it. A missing or unknown size is an error and changes nothing → {size}",
+    ),
+    (
         "ui.tileEdgeColor",
         "Tile Edge Color…",
         "",
