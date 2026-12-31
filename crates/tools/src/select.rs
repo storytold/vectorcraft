@@ -202,6 +202,8 @@ enum State {
         enclosed: bool,
         /// Last horizontal direction outside the 3 screen-pixel dead zone at the press.
         directional_inside: bool,
+        /// The pointer has gone past the drag threshold since the press: the box and its label show.
+        dragged: bool,
     },
     /// Dragging a Live Corners widget.
     Corner(CornerDrag),
@@ -2267,6 +2269,11 @@ impl SelectionTool {
         cx.tol(3.0)
     }
 
+    /// Whether a marquee of size `r` is small enough that its release counts as a click.
+    fn within_click(cx: &ToolContext, r: Rect) -> bool {
+        r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx)
+    }
+
     /// The anchor of an object near `p` (the one under the pointer, else a selected one when a
     /// press would keep the selection), or with Smart Guides on its centre, and its label,
     /// "anchor" or "center", as Illustrator shows them while hovering with Smart Guides (#812). A
@@ -2843,9 +2850,15 @@ impl Tool for SelectionTool {
                 out.push(Action::Preview("object.transform".into(), transform_on_canvas(cx, params)));
                 out
             }
-            (PointerKind::Drag, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
-                self.state =
-                    State::Marquee { start, cur: p, toggle, enclosed, directional_inside: marquee_direction(cx, start, p, directional_inside) };
+            (PointerKind::Drag, State::Marquee { start, toggle, enclosed, directional_inside, dragged, .. }) => {
+                self.state = State::Marquee {
+                    start,
+                    cur: p,
+                    toggle,
+                    enclosed,
+                    directional_inside: marquee_direction(cx, start, p, directional_inside),
+                    dragged: dragged || !Self::within_click(cx, Rect::from_points(start, p)),
+                };
                 vec![]
             }
             (PointerKind::Drag, State::Corner(mut c)) => {
@@ -2947,7 +2960,7 @@ impl Tool for SelectionTool {
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
                 self.state = State::Idle;
                 let r = Rect::from_points(start, p);
-                if r.width() < Self::drag_threshold(cx) && r.height() < Self::drag_threshold(cx) {
+                if Self::within_click(cx, r) {
                     return if toggle { vec![] } else { vec![Action::Exec("select.none".into(), json!({}))] };
                 }
                 let touched = marquee_in_view(cx.doc, r, cx.isolation, false, cx.outline, !cx.guides_pickable);
@@ -2972,7 +2985,7 @@ impl Tool for SelectionTool {
             }
         }
         match &self.state {
-            State::Marquee { start, cur, enclosed, directional_inside, .. } => o.push(Overlay::SelectionMarquee {
+            State::Marquee { start, cur, enclosed, directional_inside, dragged: true, .. } => o.push(Overlay::SelectionMarquee {
                 rect: Rect::from_points(*start, *cur),
                 enclosed: marquee_enclosed(cx, *enclosed, *directional_inside),
                 pointer: *cur,
@@ -3820,7 +3833,7 @@ impl SelectionTool {
                 exclude: None,
             }
         } else {
-            State::Marquee { start: p, cur: p, toggle: m.shift, enclosed: false, directional_inside: false }
+            State::Marquee { start: p, cur: p, toggle: m.shift, enclosed: false, directional_inside: false, dragged: false }
         };
     }
 
