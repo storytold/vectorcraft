@@ -134,12 +134,13 @@ if ($productName -cne 'VectorCraft') {
 function Get-PeHeader([string] $Path) {
   $bytes = [System.IO.File]::ReadAllBytes($Path)
   $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+  # SizeOfStackReserve has 64 bits in a PE32+ file (magic 0x20B) and 32 in a PE32 one.
+  $plus = [BitConverter]::ToUInt16($bytes, $pe + 0x18) -eq 0x20B
   return @{
     Machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
     Characteristics = [BitConverter]::ToUInt16($bytes, $pe + 0x16)
     Subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
-    # The low 32 bits of a 64-bit program's field, and all of a 32-bit program's.
-    StackReserve = [BitConverter]::ToUInt32($bytes, $pe + 0x60)
+    StackReserve = if ($plus) { [BitConverter]::ToUInt64($bytes, $pe + 0x60) } else { [BitConverter]::ToUInt32($bytes, $pe + 0x60) }
   }
 }
 $Machine = switch ($Arch) { 'x64' { 0x8664 } 'x86' { 0x14C } 'arm64' { 0xAA64 } }
