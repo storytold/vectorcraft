@@ -6,7 +6,10 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
-use crate::test_fonts::{THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, thai_mark_font, thai_variable_font, variable_font};
+use crate::test_fonts::{
+    CONJUNCT_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, source_sans_gid, thai_mark_font, thai_variable_font,
+    variable_font,
+};
 use crate::*;
 
 #[test]
@@ -402,6 +405,79 @@ fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
     let e = apple.face(THAI_MARK_FAMILY, "Regular").unwrap().embed(&['ก', '\u{0e49}']).unwrap();
     assert!(!e.subset);
     assert_eq!(table_of(&e.data, b"morx"), morx);
+}
+
+/// Marks placed by layout features, letters that decompose into parts with marks, and joining
+/// letters count. Shared marks count when their script extensions include Devanagari.
+#[test]
+fn characters_set_by_layout_features_are_told_from_those_drawn_as_they_are() {
+    // Thai mai tho and sara am, Lao mai tho, sara am and the sign below, the Khmer coeng, the Myanmar
+    // asat and medial ya, a Tibetan subjoined letter, the virama of each Indic script from Devanagari to
+    // Sinhala, the Devanagari vowel sign I, Devanagari stress sign udatta (U+0951), and Vedic tone
+    // karshana (U+1CD0).
+    // Devanagari, Bengali, Gurmukhi, Tibetan, and Tamil letters with canonical decompositions
+    // that contain marks also count, as do Mongolian and Phags-pa letters.
+    let set = "\u{e49}\u{e33}\u{ec9}\u{eb3}\u{ebc}\u{17d2}\u{103a}\u{103b}\u{f90}\
+               \u{94d}\u{9cd}\u{a4d}\u{acd}\u{b4d}\u{bcd}\u{c4d}\u{ccd}\u{d4d}\u{dca}\u{93f}\u{951}\u{1cd0}\
+               \u{958}\u{9dc}\u{a33}\u{f43}\u{b94}\u{1820}\u{a840}";
+    // Letters of Thai, Lao, Khmer, Myanmar, Tibetan and Devanagari, the baht sign, a Devanagari digit and
+    // danda, a Latin letter, a combining acute accent, a combining tilde whose extensions include
+    // Thai, a kana voiced mark, a Hebrew point, and an Arabic vowel mark.
+    let as_drawn = "\u{e01}\u{e81}\u{1780}\u{1000}\u{f40}\u{915}\u{e3f}\u{967}\u{964}a\u{301}\u{303}\u{3099}\u{5b0}\u{64e}";
+    for (chars, expected) in [(set, true), (as_drawn, false)] {
+        let wrong: Vec<char> = chars.chars().filter(|c| crate::embed::is_set_by_layout(*c) != expected).collect();
+        assert!(wrong.is_empty(), "{expected}: {}", wrong.iter().map(|c| c.escape_unicode().to_string()).collect::<String>());
+    }
+}
+
+/// The embedded font draws a Devanagari conjunct with the glyphs of its source. A subset draws each of
+/// the characters with a glyph of its own.
+#[test]
+fn a_whole_embedded_font_forms_the_same_conjunct_as_the_source() {
+    use vectorcraft_doc::{CharStyle, Composer};
+
+    const TEXT: &str = "क\u{94d}क\u{93f}";
+    let chars: Vec<_> = TEXT.chars().collect();
+    let draw = |db: &FontDb, face: &FontFace| {
+        let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 20.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, TEXT, style);
+        text.para.composer = Composer::EveryLine;
+        layout(db, &text)
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                assert_eq!(glyph.font_id, face.id(), "each glyph comes from the face under test");
+                glyph.gid
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let source_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(source_db.add_font(conjunct_font().unwrap()), 1);
+    let source = source_db.face(CONJUNCT_FAMILY, "Regular").unwrap();
+    let source_ids = draw(&source_db, &source);
+    assert_eq!(source_ids, ['i', 'k', 'K'].map(|c| u32::from(source_sans_gid(c).unwrap())));
+
+    let whole = source.embed(&chars).unwrap();
+    assert!(!whole.subset);
+    let whole_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(whole_db.add_font(whole.data), 1);
+    let whole_face = whole_db.face(CONJUNCT_FAMILY, "Regular").unwrap();
+    assert_eq!(draw(&whole_db, &whole_face), source_ids);
+
+    let subset = source.embed_subset(&chars).unwrap();
+    assert!(subset.subset);
+    let subset_db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(subset_db.add_font(subset.data), 1);
+    let subset_face = subset_db.loaded_faces().pop().expect("the newly loaded subset face");
+    let mut subset_ids = draw(&subset_db, &subset_face);
+    let font = subset_face.skrifa().unwrap();
+    let map = font.charmap();
+    // The subset has separate glyphs for both consonants, the halant, and the vowel sign.
+    let mut nominal_ids: Vec<_> = chars.iter().map(|&c| map.map(c).unwrap().to_u32()).collect();
+    nominal_ids.sort_unstable();
+    subset_ids.sort_unstable();
+    assert_eq!(subset_ids, nominal_ids);
 }
 
 /// A named instance that sets Thai marks is embedded as a static font that keeps the layout tables and

@@ -9,6 +9,8 @@ use skrifa::raw::TableProvider;
 use skrifa::raw::tables::head::MacStyle;
 use skrifa::raw::types::Tag;
 use skrifa::{GlyphId, MetadataProvider};
+use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+use unicode_script::{Script, UnicodeScript};
 use write_fonts::dump_table;
 use write_fonts::tables::os2::{Os2, SelectionFlags};
 use write_fonts::tables::post::Post;
@@ -72,7 +74,7 @@ pub struct EmbeddedFont {
     /// CFF outlines (`font/otf`) rather than TrueType ones (`font/ttf`).
     pub cff: bool,
     /// Only the glyphs of the characters asked for; false: the whole face, as its licence asks,
-    /// for its Thai marks ([`FontFace::places_thai_marks`]) or as it can't be subset.
+    /// for its layout features ([`FontFace::needs_layout_for`]) or as it can't be subset.
     pub subset: bool,
 }
 
@@ -115,8 +117,8 @@ impl FontFace {
 
     /// The face as a font file to embed: the glyphs of `chars` alone when its licence allows
     /// subsetting, else the whole face. Ligatures, kerning and other layout features are left out
-    /// of subsets (viewers draw each character's own glyph), so a face that places Thai marks by them
-    /// ([`Self::places_thai_marks`]) is embedded whole. A named instance of a variable font
+    /// of subsets (viewers draw each character's own glyph), so a face that sets some of `chars` by them
+    /// ([`Self::needs_layout_for`]) is embedded whole. A named instance of a variable font
     /// ([`FontFace::variations`]) is embedded as a static font of that instance (the variable file
     /// would show its default instance), CFF2 outlines becoming TrueType ones. A face that maps its
     /// characters only in a Mac Roman table, which browsers refuse, gets a Unicode `cmap`, also
@@ -125,27 +127,28 @@ impl FontFace {
     /// embedding, a kept partial font's licence forbids subsetting ([`Self::embedding`]), or the
     /// font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
-        self.embed_with(chars, self.places_thai_marks(chars))
+        self.embed_with(chars, self.needs_layout_for(chars))
     }
 
-    /// [`Self::embed`] for a file that may not hold the whole face: a face that places Thai marks is
-    /// subset too, without the features that place them. The answer is still the whole face
-    /// ([`EmbeddedFont::subset`] is false) when the licence forbids subsetting or the outlines can't
-    /// be subset.
+    /// [`Self::embed`] for a file that may not hold the whole face, or whose type is set without the
+    /// face's layout features: a face that [`Self::needs_layout_for`] `chars` is subset too, without
+    /// those features. The answer is still the whole face ([`EmbeddedFont::subset`] is false) when the
+    /// licence forbids subsetting or the outlines can't be subset.
     pub fn embed_subset(&self, chars: &[char]) -> Option<EmbeddedFont> {
         self.embed_with(chars, false)
     }
 
-    /// Whether the face has one of the Thai marks in `chars` ([`is_thai_mark`]) and layout features to
-    /// place it: without them, tone marks and the vowels above and below overlap the consonant or one
-    /// another. A font kept with a document has just some of its font's glyphs and doesn't count.
-    pub fn places_thai_marks(&self, chars: &[char]) -> bool {
-        if self.partial || !chars.iter().any(|c| is_thai_mark(*c)) {
+    /// Whether the face has one of the characters in `chars` that fonts set by layout features
+    /// ([`is_set_by_layout`]), and such features: without them, tone marks and the vowels above and
+    /// below overlap the consonant or one another, and consonants don't form conjuncts. A font kept
+    /// with a document has just some of its font's glyphs and doesn't count.
+    pub fn needs_layout_for(&self, chars: &[char]) -> bool {
+        if self.partial || !chars.iter().any(|c| is_set_by_layout(*c)) {
             return false;
         }
         let Some(font) = self.skrifa() else { return false };
         let map = CharacterMap::new(&font);
-        [GSUB, GPOS, MORX, KERX].iter().any(|t| font.table_data(*t).is_some()) && chars.iter().any(|c| is_thai_mark(*c) && map.map(*c).is_some())
+        [GSUB, GPOS, MORX, KERX].iter().any(|t| font.table_data(*t).is_some()) && chars.iter().any(|c| is_set_by_layout(*c) && map.map(*c).is_some())
     }
 
     /// Whether the static font that [`Self::embed`] makes of the face, a named instance of a variable
@@ -157,15 +160,15 @@ impl FontFace {
         [GDEF, GPOS, GSUB].into_iter().any(varies)
     }
 
-    /// The face as a font file to embed, whole when its licence asks for that or `thai` is set: a face
-    /// that places Thai marks in the type then keeps its layout features.
-    fn embed_with(&self, chars: &[char], thai: bool) -> Option<EmbeddedFont> {
+    /// The face as a font file to embed, whole when its licence asks for that or `layout` is set: a face
+    /// then keeps its layout features.
+    fn embed_with(&self, chars: &[char], layout: bool) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
         let instance = !self.variations().is_empty();
         let whole = || {
             if instance {
-                return whole_instance(self, &font, thai);
+                return whole_instance(self, &font, layout);
             }
             Some(EmbeddedFont { data: sfnt(font.table_directory.sfnt_version(), whole_tables(&font))?, cff, subset: false })
         };
@@ -173,7 +176,7 @@ impl FontFace {
             Embedding::Forbidden => None,
             Embedding::Whole => whole(),
             Embedding::Subset => {
-                let kept = if thai { whole() } else { None };
+                let kept = if layout { whole() } else { None };
                 kept.or_else(|| subset(self, &font, chars, false).map(|(data, cff)| EmbeddedFont { data, cff, subset: true }))
                     // Outlines the subsetter can't read, so it can't make the static font of a named
                     // instance either: what the licence allows anyway.
@@ -217,10 +220,47 @@ fn post_is_whole(post: &[u8], glyphs: u16) -> bool {
     count >= glyphs && indices.len() >= 2 * usize::from(count)
 }
 
-/// Whether `c` is a Thai character drawn above or below a consonant: a vowel, a tone mark or another
-/// sign, or sara am, which has one as its first part.
-pub fn is_thai_mark(c: char) -> bool {
-    matches!(c, '\u{0e31}' | '\u{0e33}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}')
+/// Whether a font sets `c`, a character of a script written from left to right, by its layout features:
+/// a combining mark of Thai, Lao, Khmer, Myanmar, Tibetan or an Indic script (a vowel or tone mark, or
+/// the sign that joins two consonants), or a letter of one of those scripts that decomposes
+/// canonically into parts that include a mark. The shaper can use features such as `nukt` to form
+/// the letter from those parts. Thai and Lao sara am also count because their compatibility
+/// decompositions start with a mark. Letters of Mongolian and Phags-pa count because they join.
+/// An Inherited or Common combining mark counts when its script extensions explicitly include
+/// Devanagari.
+pub fn is_set_by_layout(c: char) -> bool {
+    match c.script() {
+        Script::Thai
+        | Script::Lao
+        | Script::Khmer
+        | Script::Myanmar
+        | Script::Tibetan
+        | Script::Devanagari
+        | Script::Bengali
+        | Script::Gurmukhi
+        | Script::Gujarati
+        | Script::Oriya
+        | Script::Tamil
+        | Script::Telugu
+        | Script::Kannada
+        | Script::Malayalam
+        | Script::Sinhala => {
+            if is_combining_mark(c) || matches!(c, '\u{0e33}' | '\u{0eb3}') {
+                return true;
+            }
+            let mut has_mark = false;
+            if c.is_alphabetic() {
+                decompose_canonical(c, |part| has_mark |= is_combining_mark(part));
+            }
+            has_mark
+        }
+        Script::Mongolian | Script::Phags_Pa => c.is_alphabetic(),
+        Script::Inherited | Script::Common if is_combining_mark(c) => {
+            let extensions = c.script_extension();
+            !extensions.is_inherited() && !extensions.is_common() && extensions.contains_script(Script::Devanagari)
+        }
+        _ => false,
+    }
 }
 
 /// `face`, a named instance of the variable font `font`, as a static font with every glyph, keeping
