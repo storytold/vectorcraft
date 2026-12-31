@@ -1574,6 +1574,20 @@ fn a_cmyk_layer_whose_rgba_read_doesnt_fit_leaves_the_merge_unmade() {
     assert_eq!(inks, [true, true], "each layer keeps its inks");
 }
 
+/// A layer left out or drawn without a part of its look is a loss, for one layer and for more. Type that
+/// came in as pixels and inks that came in as RGB are not.
+#[test]
+fn layer_warnings_that_change_the_picture_are_losses() {
+    let kept = ["type layer", "CMYK layer"];
+    for (one, many) in psdlayers::LAYER_WARNINGS {
+        let lost = !kept.iter().any(|k| one.contains(k));
+        for note in [one.to_string(), many.replace("{n}", "3")] {
+            assert_eq!(psdlayers::is_loss(&note), lost, "{note}");
+        }
+        assert!(!psdlayers::is_loss(many), "{many}");
+    }
+}
+
 /// The vector masks of the layers that show are read before those of hidden layers and of the
 /// layers in hidden groups, which would otherwise use up what the file's masks may take.
 #[test]

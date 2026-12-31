@@ -528,7 +528,7 @@ impl Builder<'_> {
             None,
         );
         let Some(((px, w, h, sf), layout)) = decoded else {
-            self.warn("an image could not be decoded and was skipped");
+            self.warn(super::note_kind::IMAGE_SKIPPED);
             return;
         };
         let key = if varies {
@@ -1210,7 +1210,7 @@ impl<'a> Device<'a> for Builder<'_> {
     fn actual_text(&mut self, text: &[u8]) {
         let active = self.actual.active();
         if self.nested == 0 && self.text_as == crate::TextAs::Text && !self.actual.set(text) {
-            self.warn("ActualText beyond the import size or nesting limit was left to glyph mappings");
+            self.warn(super::note_kind::ACTUAL_TEXT_LIMIT);
         }
         // Nor does a stroke in a span go over a glyph filled before it.
         if !active && self.actual.active() {

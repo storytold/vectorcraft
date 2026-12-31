@@ -240,9 +240,9 @@ pub(crate) fn preserves_editing(doc: &Document, p: &Value) -> bool {
 
 /// The native document Preserve Editing embeds: `doc`, without an Export for Screens `folder`
 /// outside the read roots of the request being served (the open document keeps it).
-fn native_attachment(doc: &Document) -> Result<Vec<u8>, vectorcraft_format::FormatError> {
+fn native_attachment(doc: &Document) -> super::native::SavedAttachment {
     let doc = super::access::for_native_file(doc, false);
-    vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() })
+    super::native::save_attachment(&doc, &vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() })
 }
 
 /// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and

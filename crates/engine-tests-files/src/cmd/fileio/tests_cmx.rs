@@ -412,6 +412,69 @@ fn a_miter_limit_the_file_cannot_hold_is_named() {
     assert!(!miter(&export("round", 2.0)));
 }
 
+/// A group on the page is named, also one inside a clip group. One that is off the page or hidden is not
+/// written, and a clip group alone has its own warning.
+#[test]
+fn a_group_the_file_cannot_hold_is_named() {
+    // Two rectangles, then each command on all the art. `clip`: the left edge of a clipping path for it.
+    let clipped = |x: f64, commands: &[&str], clip: Option<f64>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        for y in [20, 60] {
+            s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 30})).unwrap();
+        }
+        for command in commands {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute(command, &json!({})).unwrap();
+        }
+        if let Some(left) = clip {
+            s.execute("shape.rectangle", &json!({"x": left, "y": 0, "width": 100, "height": 100})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("object.clippingMask.make", &json!({})).unwrap();
+        }
+        let w = warnings(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
+        w.iter().any(|w| w.contains("groups are not kept"))
+    };
+    let export = |x: f64, commands: &[&str]| clipped(x, commands, None);
+    assert!(export(10.0, &["object.group"]));
+    assert!(clipped(10.0, &["object.group"], Some(0.0)), "in a clip group");
+    assert!(!clipped(10.0, &["object.group"], Some(500.0)), "its clipping path is off the page");
+    assert!(!export(10.0, &[]));
+    assert!(!export(500.0, &["object.group"]), "off the page");
+    assert!(!export(10.0, &["object.group", "object.hide"]), "hidden");
+    assert!(!export(10.0, &["object.clippingMask.make"]), "a clip group");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let png = vectorcraft_format::base64_encode(&tiny_png());
+    for x in [20, 40] {
+        s.execute("file.place", &json!({"name": "dot.png", "dataBase64": &png, "at": [x, 50]})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 30})).unwrap();
+    let w = warnings(&s.execute("document.export", &json!({"format": "cmx"})).unwrap());
+    assert!(w.iter().any(|w| w == "placed images are left out of CMX files"), "{w:?}");
+    assert!(w.iter().all(|w| !w.contains("groups are not kept")), "{w:?}");
+}
+
+#[test]
+fn a_group_of_guide_paths_does_not_count_as_exported_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    for x in [20, 40] {
+        s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 2);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 30})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "cmx"})).unwrap();
+    assert!(warnings(&r).iter().all(|w| !w.contains("groups are not kept")), "{r}");
+    let doc = craft_cdr::read_cmx(&b64(&r), craft_cdr::Limits::default()).unwrap();
+    assert_eq!(doc.pages[0].layers.iter().map(|l| l.objects.len()).sum::<usize>(), 1);
+}
+
 /// A 1 x 1 PNG.
 fn tiny_png() -> Vec<u8> {
     let mut out = Vec::new();

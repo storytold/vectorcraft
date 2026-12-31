@@ -599,6 +599,9 @@ fn psd_art(
                             unread.push(format!("the merged image can't be read ({e}): the file was placed as its layers"));
                         }
                         warnings.append(&mut unread);
+                        if fileio::psdread::merged_cut_short(file)? {
+                            warnings.push(fileio::psdread::MERGED_CUT_SHORT.into());
+                        }
                         if comp.is_some() {
                             warnings.extend(fileio::psd_comp_spot_note(file));
                         }
@@ -615,7 +618,9 @@ fn psd_art(
                 Err(e) if comp.is_some() => return Err(bad(cmd, format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
                 // No layers: the merged image, embedded.
                 Ok(None) => {}
-                Err(e) => unread.push(format!("the layers can't be read ({e}): the file was placed as its merged image")),
+                Err(e) => {
+                    unread.push(format!("{} ({e}): the file was placed as its merged image", fileio::PSD_LAYERS_UNREAD));
+                }
             }
         }
     }
