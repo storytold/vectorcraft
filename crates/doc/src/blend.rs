@@ -2909,28 +2909,33 @@ fn path_size(sp: &SubPath) -> f64 {
 
 /// Where `s` along `sp` sits: the segment index and Bézier parameter, with `positions` its
 /// [`SubPath::anchor_arc_positions`]. At a shared station `outgoing` takes the segment starting
-/// there and otherwise the one ending there, matching how [`lerp_hermite`] reads handles.
-fn locate_on(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<(usize, f64)> {
+/// there and otherwise the one ending there, matching how [`lerp_hermite`] reads handles; `snap`
+/// turns on that station read. An interior sample leaves it off: it wants the point the length `s`
+/// really names, not the anchor a short interval places it beside, so the reconstruction error is
+/// measured against the curve rather than against the snap.
+fn locate_on(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool, snap: bool) -> Option<(usize, f64)> {
     let segments = sp.segment_count();
     if segments == 0 {
         return None;
     }
     let last = *positions.last()?;
     let s = s.clamp(0.0, last);
-    let snap = ANCHOR_STATION_TOL * last;
-    // An anchor just behind `s` still counts as the station there; the first position at or after
-    // `s` is the segment boundary the Hermite handles read.
-    let edge = positions.partition_point(|&p| p < s - snap);
     let boundary = positions.partition_point(|&p| p < s);
-    let near = |p: f64| (p - s).abs() <= snap;
-    if outgoing {
-        if edge < segments && near(positions[edge]) {
-            return Some((edge, 0.0));
-        }
-    } else {
-        let j = edge.max(1);
-        if j <= segments && near(positions[j]) {
-            return Some((j - 1, 1.0));
+    if snap {
+        let snap = ANCHOR_STATION_TOL * last;
+        // An anchor just behind `s` still counts as the station there; the first position at or after
+        // `s` is the segment boundary the Hermite handles read.
+        let edge = positions.partition_point(|&p| p < s - snap);
+        let near = |p: f64| (p - s).abs() <= snap;
+        if outgoing {
+            if edge < segments && near(positions[edge]) {
+                return Some((edge, 0.0));
+            }
+        } else {
+            let j = edge.max(1);
+            if j <= segments && near(positions[j]) {
+                return Some((j - 1, 1.0));
+            }
         }
     }
     let i = boundary.saturating_sub(1).min(segments - 1);
@@ -2942,9 +2947,24 @@ fn locate_on(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<
     Some((i, at))
 }
 
+/// The arc position a station at `s` names after [`locate_on`] snaps it: the anchor it lands on
+/// when it is within the snap band, else `s` itself. [`hermite_interval_errors`] samples between
+/// the two effective endpoints, so a station that lands on an anchor measures the interval the
+/// reconstruction really builds rather than one shifted by the snap. This is the outgoing read; the
+/// incoming read differs only at the first position, which station spacing keeps out of reach.
+fn snapped_arc(positions: &[f64], s: f64) -> f64 {
+    let last = positions.last().copied().unwrap_or(0.0);
+    let snap = ANCHOR_STATION_TOL * last;
+    let edge = positions.partition_point(|&p| p < s - snap);
+    match positions.get(edge) {
+        Some(&p) if (p - s).abs() <= snap => p,
+        _ => s,
+    }
+}
+
 /// The point and unit tangent of `sp` `s` along its length, `outgoing` at a shared station.
-fn point_tangent_at(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool) -> Option<(Point, Vec2)> {
-    let (i, at) = locate_on(sp, positions, s, outgoing)?;
+fn point_tangent_at(sp: &SubPath, positions: &[f64], s: f64, outgoing: bool, snap: bool) -> Option<(Point, Vec2)> {
+    let (i, at) = locate_on(sp, positions, s, outgoing, snap)?;
     let c = sp.segment(i);
     let d = c.deriv().eval(at).to_vec2();
     let l = d.hypot();
@@ -2969,9 +2989,12 @@ fn hermite_interval_errors(sp: &SubPath, stations: &[f64]) -> Option<Vec<f64>> {
     let mut errors = Vec::with_capacity(stations.len().saturating_sub(1));
     for pair in stations.windows(2) {
         let (f0, f1) = (pair[0], pair[1]);
-        let len = (f1 - f0) * total;
-        let (Some((p0, t0)), Some((p1, t1))) =
-            (point_tangent_at(sp, &positions, f0 * total, true), point_tangent_at(sp, &positions, f1 * total, false))
+        // Read both endpoints through the snap the reconstruction uses, and sample between those
+        // effective positions: a station that lands on an anchor must not measure an interval
+        // shifted from the one `align_anchors` and `lerp_hermite` build.
+        let (s0, s1) = (snapped_arc(&positions, f0 * total), snapped_arc(&positions, f1 * total));
+        let len = (s1 - s0).max(0.0);
+        let (Some((p0, t0)), Some((p1, t1))) = (point_tangent_at(sp, &positions, s0, true, true), point_tangent_at(sp, &positions, s1, false, true))
         else {
             errors.push(0.0);
             continue;
@@ -2984,7 +3007,7 @@ fn hermite_interval_errors(sp: &SubPath, stations: &[f64]) -> Option<Vec<f64>> {
         let mut worst = 0.0f64;
         for k in 1..8 {
             let u = k as f64 / 8.0;
-            if let Some((p, _)) = point_tangent_at(sp, &positions, (f0 + (f1 - f0) * u) * total, false) {
+            if let Some((p, _)) = point_tangent_at(sp, &positions, s0 + (s1 - s0) * u, false, false) {
                 worst = worst.max((cubic.eval(u) - p).hypot());
             }
         }
@@ -24133,6 +24156,69 @@ mod tests {
         for t in [0.1, 0.5, 0.9] {
             let step = &pair.at(t).subpaths[0];
             assert_eq!(step.anchors.len(), 3, "the straight step at {t} gained an anchor: {step:?}");
+        }
+    }
+
+    /// A station that is a cluster midpoint near an anchor must measure the interval the
+    /// reconstruction really builds. `hermite_interval_errors` snaps the endpoints to the anchor; if
+    /// it sampled between the unsnapped stations instead, a straight zigzag would report the snap as
+    /// error and refine far past its station union (#12166 review).
+    #[test]
+    fn a_cluster_midpoint_station_measures_the_snapped_interval() {
+        let smooth = |p: Point| Anchor { p, h_in: p, h_out: p, kind: AnchorKind::Smooth };
+        let zig = |pts: &[Point]| SubPath::new(pts.iter().map(|&p| smooth(p)).collect(), false);
+        let mut p_pts = Vec::new();
+        for i in 0..=100 {
+            p_pts.push(Point::new((i % 2) as f64, 0.0));
+        }
+        // q stretches the last segment and gains one mid-segment anchor, so its anchor fractions sit
+        // just below p's and the union clusters them.
+        let mut q_pts = p_pts.clone();
+        let last = q_pts.len() - 1;
+        q_pts[last] = Point::new(-0.0005, 0.0);
+        q_pts.insert(1, Point::new(0.5, 0.0));
+        let poly = PathData::single(zig(&p_pts));
+        let other = PathData::single(zig(&q_pts));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&poly), key(&other));
+        let most = most_step_anchors(&a, &b);
+        assert!(most < REFINE_GROWTH * (101 + 102 - 3) + 1, "the zigzag pair was charged refinement: {most}");
+        let pair = PathPair::new(&poly, &other, (None, None));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert_eq!(step.anchors.len(), most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A straight polyline whose segments turn by less than a true corner still holds its station
+    /// union: the canonical Hermite reconstructs each straight segment exactly, so refinement adds
+    /// no anchor. An interior sample a short interval places beside an anchor must not be snapped to
+    /// it, or the measurement invents an error and refines past the union (#12166 review).
+    #[test]
+    fn a_turning_straight_polyline_keeps_its_station_union() {
+        let n = 2100usize;
+        let step = 0.015f64;
+        let mut pts = Vec::new();
+        for i in 0..=n {
+            let a = i as f64 * step;
+            pts.push(Point::new(a.cos(), a.sin()));
+        }
+        // Split one segment well inside the snap band: its interval is short enough that an
+        // interior sample would otherwise sit within the snap of the new anchor.
+        let split_at = 0.166f64;
+        let idx = 1000usize;
+        let (p0, p1) = (pts[idx], pts[idx + 1]);
+        pts.insert(idx + 1, Point::new(p0.x + (p1.x - p0.x) * split_at, p0.y + (p1.y - p0.y) * split_at));
+        let poly = PathData::single(SubPath::polyline(&pts, false));
+        let line = PathData::single(SubPath::polyline(&[Point::new(-1.0, -1.0), Point::new(1.0, 1.0)], false));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&poly), key(&line));
+        let most = most_step_anchors(&a, &b);
+        assert_eq!(most, poly.subpaths[0].anchors.len(), "the polyline's bound is not its station union: {most}");
+        let pair = PathPair::new(&poly, &line, (None, None));
+        for t in [0.1, 0.5, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert_eq!(step.anchors.len(), most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
         }
     }
 
