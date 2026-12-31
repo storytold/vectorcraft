@@ -30,7 +30,7 @@ use vectorcraft_doc::open_fills;
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
-use vectorcraft_doc::symbol_overrides::{add_instance_image_marks, count_images_around};
+use vectorcraft_doc::symbol_overrides::{add_instance_image_marks, count_image_passes, count_images_around};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind,
     ObjectAttributes, PerspectiveAttachment, RepeatKind, RepeatSpec, StrokeLayer, SymbolBoxes, TextKind, TextObject,
@@ -9860,7 +9860,8 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
     let later = crate::raster::pinned_in_image(effects, &marks.moves_art, end, n.id.0);
     let (around, on_the_art): (Vec<Effect>, Vec<Effect>) = later.into_iter().filter(|e| e.visible).partition(|e| crate::is_raster(&e.id));
     // The raster effects around the image draw what is in it once more each.
-    marks.draws = marks.draws.saturating_mul(around.len().saturating_add(1));
+    let passes = around.len().saturating_add(1);
+    marks.draws = marks.draws.saturating_mul(passes);
     marks.moves_art.retain(|i| *i < end);
     let blend = std::mem::take(&mut marks.blend);
     let mut group = one_piece(n);
@@ -9879,6 +9880,11 @@ pub(crate) fn own_image_group(n: &Node) -> Option<Node> {
         // they can scale its strokes or move its patterns if those options are on.
         piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
         piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
+        if images_as_whole(n) {
+            for child in piece.children_mut().into_iter().flatten() {
+                count_image_passes(child, passes);
+            }
+        }
         crate::raster::blend_image(piece, blend);
     }
     // An effect around the image that changes its pixels draws them over nothing, and then its own

@@ -1628,6 +1628,27 @@ fn staged_holder_members_share_the_outer_image_budget() {
     }
 }
 
+#[test]
+fn staged_holder_members_count_passes_around_the_image() {
+    let copied = |copies: u32| [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": copies}))];
+    let [raster, copies] = copied(499);
+    for (what, mut holder) in holders(&[raster, copies, shadow(5.0, 5.0, 2.0)]) {
+        for (child, copies) in holder.children_mut().unwrap().iter_mut().zip([1, 2]) {
+            Arc::make_mut(child).appearance.effects = copied(copies).to_vec();
+        }
+        let mut outer = Node::group(NodeId(4), vec![Arc::new(holder)]);
+        outer.appearance.effects = copied(1).to_vec();
+        let outer = crate::staged(&outer, &crate::rasterize_stage(&outer).unwrap());
+        let around = crate::placed_image_group(&outer.children().unwrap()[0]).expect(what);
+        let image = &around.children().unwrap()[0];
+        let stage = crate::staged(image, &crate::rasterize_stage(image).unwrap());
+        let children = stage.children().unwrap();
+        // Two enclosing placements and two passes multiply the 500 inner placements.
+        assert_eq!(crate::rasterize_stage(&children[0]), Some(vec![1]), "{what}: two places fit");
+        assert_eq!(crate::rasterize_stage(&children[1]), None, "{what}: three places exceed the budget");
+    }
+}
+
 /// The places that the Transform effects of `n`, with no symbols, put its Rasterize image in.
 fn holder_places(n: &Node) -> Option<Vec<Affine>> {
     let at = crate::rasterize_stage(n)?;
