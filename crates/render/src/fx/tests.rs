@@ -3726,6 +3726,51 @@ fn cached_pixel_effects_replay_brush_cuts() {
     });
 }
 
+/// Each draw of kept brush art counts the cut at the stroke limit that was made in it. Measuring
+/// the art counts none.
+#[test]
+fn kept_brush_art_counts_its_cut_again() {
+    use craft_geom::{Anchor, PathData, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, strokes_cut};
+    use vectorcraft_doc::{AppearanceItem, NodeId, OpacityMask};
+
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+    let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    // The disabled mask paints nothing, and its anchors count toward the limit: about 200 copies reach it.
+    let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+    let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+    art.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+    let scatter = Scatter { art, spacing: (20.0, 20.0), ..Default::default() };
+
+    let mut d = Document::new(100.0, 40.0);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let line = shapes::line((10.0, 20.0).into(), (90.0, 20.0).into());
+    let along = line.to_bezpath();
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::path(id, line, look)).unwrap();
+
+    let mut r = Renderer::new();
+    let mut draw = || {
+        let before = strokes_cut();
+        r.render(&d, 100, 40, Affine::IDENTITY, &Default::default());
+        (strokes_cut() - before, r.brushes.made)
+    };
+    assert_eq!([draw(), draw()], [(1, 1); 2], "the second frame draws the art kept from the first");
+
+    let node = &d.layers[0].children().unwrap()[0];
+    let source = node.appearance.items.iter().find(|item| !item.is_fill()).unwrap();
+    let AppearanceItem::Stroke(stroke) = source else { panic!("a stroke") };
+    let symbols = d.symbol_boxes();
+    with_small_banded_rasterize(|f, _| {
+        let f = &crate::Frame { doc: &d, symbols: &symbols, ..*f };
+        let before = strokes_cut();
+        assert!(r.brush_area(f, node, &along, stroke, source, false).is_some());
+        assert_eq!((strokes_cut() - before, r.brushes.measured), (0, 1), "the art is measured");
+    });
+}
+
 /// An image that can't be decoded, with Rasterize, a drop shadow and a blur: the shadow draws
 /// the Rasterize image first, and the blurred content draws the image kept from that draw
 /// ([`super::Kept`]). Every frame counts the failure, also when the shadow and the blurred

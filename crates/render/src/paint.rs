@@ -1866,9 +1866,7 @@ impl DrawWarnings {
         self.decoded.count_again();
         crate::fx::add_rasterize_band_fallbacks(self.bands);
         crate::addons::halftone::add_uncut_strokes(self.strokes);
-        if self.brush_cuts != 0 {
-            vectorcraft_brush::restore_strokes_cut(vectorcraft_brush::strokes_cut().wrapping_add(self.brush_cuts));
-        }
+        crate::brush_fx::add_brush_cuts(self.brush_cuts);
     }
 
     /// Combine the warnings from two draws.
