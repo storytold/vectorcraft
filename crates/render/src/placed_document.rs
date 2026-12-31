@@ -2291,8 +2291,9 @@ struct PastBitmap {
 }
 
 /// The plug-in revision, the layout inputs, for a file that places others the revision of the files
-/// read, and whether the placed document is cropped to the bounds of the art.
-type PastInputs = (u64, u64, Option<u64>, bool);
+/// read, whether the placed document is cropped to the bounds of the art, and whether the frame draws
+/// Layer Options ([`LayerMode::options`]), with which a layer whose Preview is off paints past its clip.
+type PastInputs = (u64, u64, Option<u64>, bool, bool);
 
 impl PastBitmap {
     /// Does it change how `n`, which shows the file, draws?
@@ -2400,7 +2401,8 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
 /// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
-    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
+    let options = LayerMode::now().is_some_and(|m| m.options);
+    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding, options);
     let source = Arc::downgrade(read);
     let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
     let key = past_key(p);
@@ -3173,6 +3175,45 @@ mod tests {
             past_bitmap(p, read);
         }
         assert_eq!(reads.each_ref().map(|(p, _)| remembered_past(p).map(|past| past.blends)), [Some(true), Some(false)]);
+    }
+
+    /// What the art of a file paints past its crop is found again for a frame with the other Layer Options
+    /// setting: a layer whose Preview is off paints past its clip on screen, and an export clips it.
+    #[test]
+    fn what_a_file_paints_past_its_crop_follows_the_layer_options() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = |id, x: f64, fill| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+            Arc::new(Node::path(NodeId(id), shape, Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+        *children = vec![page(3, 0.0, Paint::None), page(4, 500.0, Paint::solid(Color::BLACK))];
+        (*clip, *preview) = (true, false);
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(layer) });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+        // Files with a layer that has effects of its own are measured.
+        let mut shadowed = Node::group(NodeId(6), vec![page(7, 0.0, Paint::solid(Color::BLACK))]);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        shadowed.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let art = Node::group(NodeId(1), vec![Arc::new(shadowed), Arc::new(instance)]);
+        let key = "past-layer-options";
+        let p = PlacedDocument { bounding: true, ..linked_placement(key, "/art/options.vectorcraft") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(key.into(), blob);
+
+        for options in [false, true, false] {
+            let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
+            let painted = painted_past_crop(&host, &p).expect("the shadow reaches past the crop");
+            assert_eq!(painted.x1 > 500.0, options, "with Layer Options {options}: {painted:?}");
+        }
     }
 
     /// The art of a file is not measured again while it is being measured, so that a file whose art shows

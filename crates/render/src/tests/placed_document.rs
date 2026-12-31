@@ -420,6 +420,8 @@ static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync:
 const ONE_READ: &[u8] = b"counted reads";
 /// The bytes of a file whose loads are counted and that cannot be read.
 const UNREADABLE: &[u8] = b"counted failures";
+/// The end of the bytes of the files whose art casts a shadow past the page. Their loads are counted too.
+const SHADOWED: &[u8] = b"shadowed";
 
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
@@ -430,7 +432,7 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &std::sync::Arc<Vec<u8>>) -> Optio
         LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
         LOADER_STARTED.notify_all();
     }
-    if bytes == ONE_READ || bytes == UNREADABLE {
+    if bytes == ONE_READ || bytes == UNREADABLE || bytes.ends_with(SHADOWED) {
         placed_document::arrived(&p.key, true);
     }
     wait_for_gate();
@@ -2652,12 +2654,14 @@ fn on_screen_a_file_placed_directly_and_in_another_file_is_drawn_as_output_in_bo
     assert_eq!(dark(&render(&d, false)), [true, true], "output");
     render(&d, true);
     settle();
-    let revision = vectorcraft_doc::placed_document::reads_revision();
+    let loads = || [outer, inner].map(placed_document::loads);
+    let before = loads();
+    assert!(before.iter().all(|&times| times > 0), "both files were loaded: {before:?}");
     for frame in 0..4 {
         assert_eq!(dark(&render(&d, true)), [true, true], "frame {frame}");
         settle();
     }
-    assert_eq!(vectorcraft_doc::placed_document::reads_revision(), revision, "nothing is read again");
+    assert_eq!(loads(), before, "neither file is loaded again");
 }
 
 /// A file placed in a file that an effect shows is read in the background as well, also when the
