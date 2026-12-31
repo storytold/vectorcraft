@@ -103,6 +103,7 @@ use vectorcraft_doc::{
 use vectorcraft_effects::stroke;
 
 use crate::import::{JAPANESE, japanese_code, with_selectors};
+use crate::object_data::{NOT_IN_LEGACY_FILES, keeps_data};
 use crate::{ai_ops, latin, ps};
 
 mod encoding;
@@ -318,10 +319,11 @@ pub fn can_copy_legacy_paths(nodes: &[Node], swatches: &[Swatch]) -> bool {
 }
 
 impl LegacyAiOutput {
-    /// Copy transfers paths, not their object names. A loss other than names disqualifies
+    /// Copy transfers paths, not the names and data of their objects. Any other loss disqualifies
     /// the entire alternate format. Leave the other clipboard formats intact.
     pub fn into_clipboard_paths(self) -> Option<Vec<u8>> {
-        (self.setting_notes.is_empty() && self.warnings.iter().all(|w| w == NAMES) && self.bytes.is_ascii()).then_some(self.bytes)
+        let only_paths = self.warnings.iter().all(|w| w == NAMES || w == NOT_IN_LEGACY_FILES);
+        (self.setting_notes.is_empty() && only_paths && self.bytes.is_ascii()).then_some(self.bytes)
     }
 }
 
@@ -350,6 +352,9 @@ fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Res
     let mut out = out?;
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    if writes_object_data(doc, o.hidden) {
+        out.warnings.push(NOT_IN_LEGACY_FILES.into());
     }
     Ok(out)
 }
@@ -1763,6 +1768,31 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
         | NodeKind::Intertwine { .. } => true,
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::RulerGuide { .. } => false,
     }
+}
+
+/// Does an object that the file holds, on the layers or in the art of a symbol shown there, keep data that
+/// the file is written without ([`keeps_data`])? `hidden`: what the file does with hidden objects.
+fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
+    let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
+    let mut shown = HashSet::new();
+    // Each object with whether it is in a hidden layer, which is written with the hidden objects in it.
+    let mut left: Vec<(&Node, bool)> = doc.layers.iter().map(|layer| (&**layer, !layer.visible)).collect();
+    while let Some((n, in_hidden)) = left.pop() {
+        if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
+            continue;
+        }
+        if keeps_data(n) {
+            return true;
+        }
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, in_hidden)));
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && shown.insert((symbol.as_str(), in_hidden))
+            && let Some(art) = symbols.get(symbol.as_str())
+        {
+            left.push((*art, in_hidden));
+        }
+    }
+    false
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box

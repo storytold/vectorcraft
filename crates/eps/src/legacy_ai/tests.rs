@@ -7224,3 +7224,51 @@ fn cmyk_images_have_the_colors_the_canvas_shows() {
         assert!(got.iter().zip(fill).all(|(a, b)| a.abs_diff(b) <= 2), "{got:?}, not {fill:?}");
     });
 }
+
+/// The notes of objects are left out with one warning, and their paths are still copied to the
+/// clipboard. An object without any data gives no warning.
+#[test]
+fn the_data_of_objects_is_left_out_with_one_warning() {
+    for noted in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        for x in [10.0, 50.0] {
+            let mut n = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), red(), Paint::None);
+            if noted {
+                n.edit_attrs(|a| a.note = "Cut twice".into());
+            }
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        let warnings = out.warnings.iter().filter(|w| *w == NOT_IN_LEGACY_FILES).count();
+        assert_eq!(warnings, usize::from(noted), "with notes: {noted}");
+        let written = out.bytes.clone();
+        assert_eq!(out.into_clipboard_paths(), Some(written), "with notes: {noted}");
+    }
+}
+
+/// Data gives a warning only where the file holds its object: in the art of a symbol that shows, not of one
+/// that no object shows, and in a hidden object unless those are left out.
+#[test]
+fn data_of_objects_that_the_file_does_not_hold_gives_no_warning() {
+    let warned = |hides: bool, shows: bool, hidden: HiddenObjects| {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut noted = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red(), Paint::None);
+        noted.edit_attrs(|a| a.note = "Cut twice".into());
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(noted) });
+        let plain = shape(&mut doc, shapes::rectangle(Rect::new(50.0, 10.0, 70.0, 30.0)), red(), Paint::None);
+        doc.insert(Some(layer), usize::MAX, plain).unwrap();
+        if shows {
+            let mut mark = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            mark.visible = !hides;
+            doc.insert(Some(layer), usize::MAX, mark).unwrap();
+        }
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+        out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES)
+    };
+    assert!(!warned(false, false, HiddenObjects::Layer), "a symbol without an instance");
+    assert!(warned(false, true, HiddenObjects::Omit), "a symbol with an instance that shows");
+    assert!(warned(true, true, HiddenObjects::Layer), "a hidden instance on a layer of its own");
+    assert!(!warned(true, true, HiddenObjects::Omit), "a hidden instance that is left out");
+}
