@@ -17,6 +17,7 @@ mod nested_patterns;
 mod overprint_tiles;
 mod reads_back;
 mod scaled_patterns;
+mod symbol_limit;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
 fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {

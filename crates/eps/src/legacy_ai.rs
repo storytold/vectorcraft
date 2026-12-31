@@ -166,7 +166,6 @@ const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) that
 const TEMPLATE_BETWEEN: &str = "the effects, fills and strokes of a layer, group or symbol instance are left out where the art of a template layer in it can't be kept apart from its other art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
-const OMITTED_SYMBOL: &str = "a symbol instance is left out because its sliced art exceeds the object limit";
 const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
 const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients and patterns among them, are left out of the graph's records, where the drawn art keeps those it shows";
