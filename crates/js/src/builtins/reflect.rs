@@ -73,10 +73,11 @@ fn proxy_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: bool)
 }
 
 /// At least the bytes that [`revocable`] adds to the heap besides the proxy: the two functions of
-/// `revoke` with their `length` and `name`, the slot and the result, with their properties.
+/// `revoke` with their `length` and `name`, the slot and the result, with their properties. [`native`]
+/// counts the text of its function's name too, which is empty here.
 pub(crate) fn revocable_bytes() -> usize {
     let names = ["length", "name", "length", "name", "proxy", "proxy", "revoke"];
-    4 * OBJECT_BYTES + names.iter().map(|name| crate::interp::binding_bytes(name.len())).sum::<usize>()
+    4 * OBJECT_BYTES + names.iter().map(|name| crate::interp::binding_bytes(name.len())).sum::<usize>() + crate::heap::string_bytes(0)
 }
 
 /// `Proxy.revocable(target, handler)` (section 26.2.2.1): an object whose `proxy` is a new proxy

@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, and excludes hidden members of a group and raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, the source image of an Image Trace object, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, leaves out hidden members of a group, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, the source image of an Image Trace object, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -911,12 +911,11 @@ fn stroke_box(d: &Document, id: NodeId, how: effects::preview::Measure) -> Optio
     (!symbols.bounds_work_limit_hit()).then_some(OrientedBox { rect, ..frame })
 }
 
-/// Object `id` without its hidden members, which don't count where its art is; the whole object when
-/// that leaves nothing to measure.
+/// Object `id` without its hidden members, which don't count where its art is. A group whose members are
+/// all hidden has no box then and is grouped with nothing.
 fn shown_art(d: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
     let n = d.node(id)?;
-    let shown = vectorcraft_doc::without_hidden_members(n, false).filter(|shown| shown.geometric_bounds().is_some());
-    Some(shown.map_or(Cow::Borrowed(n), Cow::Owned))
+    Some(vectorcraft_doc::without_hidden_members(n, false).map_or(Cow::Borrowed(n), Cow::Owned))
 }
 
 /// Refuses `ids` when one of them is the source image that a live tracing keeps as its first

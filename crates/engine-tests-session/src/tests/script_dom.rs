@@ -2700,28 +2700,6 @@ fn removing_a_clipping_path_and_releasing_its_mask_is_one_step_of_the_run() {
     }
 }
 
-/// The search for the next layer beside a layer counts against `maxFuel`, by the objects it can look at.
-#[test]
-fn stepping_a_layer_past_the_art_beside_it_takes_fuel() {
-    let (mut s, ..) = doc();
-    let layer = s.active().unwrap().doc.layers[0].id;
-    let sub = s.execute("layer.new", &json!({"parent": layer.0, "name": "sub"})).unwrap()["id"].as_u64().unwrap();
-    s.edit("Fill", |d, _| {
-        let art = d.node(layer).and_then(|n| n.children()).and_then(|c| c.iter().find(|n| !n.is_layer())).cloned().unwrap();
-        for _ in 0..3000 {
-            let mut n = (*art).clone();
-            n.id = d.alloc_id();
-            d.insert(Some(layer), usize::MAX, n)?;
-        }
-        Ok(())
-    })
-    .unwrap();
-    s.execute("node.move", &json!({"id": sub, "parent": layer.0, "index": 0})).unwrap();
-    let source = "var l = app.activeDocument.layers[0].layers[0]; for (var i = 0; i < 2000; i++) l.zOrder(ZOrderMethod.BRINGFORWARD);";
-    let e = s.execute("script.run", &json!({"source": source, "name": "t.js", "maxFuel": 2_000_000})).unwrap_err().to_string();
-    assert!(e.contains("maxFuel"), "{e}");
-}
-
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
 #[test]
 fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {

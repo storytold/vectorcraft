@@ -2624,9 +2624,10 @@ fn the_reservation_of_a_revocable_proxy_covers_what_it_makes() {
         realm.run(src).unwrap();
         realm.interp().heap.bytes - before
     };
-    made(&mut realm, "var t = {}, h = {}, a, b, r; a = b = r = null; new Proxy(t, h); Proxy.revocable(t, h);");
-    let proxy = made(&mut realm, "a = new Proxy(t, h);");
-    let pair = made(&mut realm, "r = Proxy.revocable(t, h);");
+    // Two functions compiled before, called by scripts of one length, so only what they make differs.
+    made(&mut realm, "var t = {}, h = {}, a = null; function one() { return new Proxy(t, h); } function two() { return Proxy.revocable(t, h); }");
+    let proxy = made(&mut realm, "a = one();");
+    let pair = made(&mut realm, "a = two();");
     let reserved = crate::builtins::reflect::revocable_bytes();
     assert!(pair > proxy && pair - proxy <= reserved, "{pair} - {proxy} > {reserved}");
 }

@@ -54,6 +54,34 @@ fn control_bounds_count_the_anchors_they_visit() {
     assert!(e.contains("passed more data"), "{e}");
 }
 
+/// The search for the next layer above a layer counts toward the data a run passes by the objects it
+/// can look at: a layer at the bottom has thousands above it and none below it.
+#[test]
+fn stepping_a_layer_counts_the_objects_it_looks_at() {
+    let (mut s, art, _) = doc();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = s.execute("layer.newSublayer", &json!({"parent": layer.0, "name": "sub"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Wide layer", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(layer), usize::MAX, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("node.move", &json!({"id": sub, "parent": layer.0, "index": 0})).unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let step = |s: &mut Session, method: &str| {
+        run(s, &format!("var l = app.activeDocument.layers[0].layers[0]; for (var n = 0; n < 100; n++) l.zOrder(ZOrderMethod.{method});"))
+    };
+    let down = step(&mut s, "SENDBACKWARD");
+    let up = step(&mut s, "BRINGFORWARD");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    down.unwrap();
+    let e = up.unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// Finding the clipping path of a wide clip group counts toward the data a run passes, so reading
 /// its `controlBounds` again and again ends the run where reading its `visibleBounds` does not.
 #[test]

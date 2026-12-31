@@ -112,6 +112,13 @@ fn group_rows_measures_only_the_members_a_group_shows() {
     assert_eq!(r["grouped"], json!(0), "the two are in different rows");
     let r = s.execute("addon.arrange.groupOverlapping", &json!({})).unwrap();
     assert_eq!(r["grouped"], json!(0), "and they don't overlap");
+    // A group whose members are all hidden is nowhere.
+    let over = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("object.setProps", &json!({"ids": [shown.0], "visible": false})).unwrap();
+    select(&mut s, &[group, over]);
+    for command in ["addon.arrange.groupRows", "addon.arrange.groupOverlapping"] {
+        assert_eq!(s.execute(command, &json!({})).unwrap()["grouped"], json!(0), "{command}");
+    }
 }
 
 /// A dialog's preview begins under the command's own label; OK on Columns names the step for them.
