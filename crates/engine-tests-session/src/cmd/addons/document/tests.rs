@@ -53,11 +53,13 @@ fn a_timestamped_copy_goes_next_to_the_document_which_stays_as_it_was() {
 fn an_unsaved_document_needs_a_folder_and_other_formats_take_their_extension() {
     let dir = folder("unsaved");
     let mut s = session();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = "project.v2".into();
     let before = s.doc().unwrap().doc.clone();
     assert!(stamp(&mut s, json!({"time": TIME})).is_err(), "no folder to put it in");
     let r = stamp(&mut s, json!({"time": TIME, "folder": dir, "format": "svg"})).unwrap();
     let name = Path::new(r["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.ends_with("_2026-10-05_14-03.svg") && dir.join(&name).is_file(), "{name}");
+    assert_eq!(name, "project.v2_2026-10-05_14-03.svg");
+    assert!(dir.join(&name).is_file());
     let st = s.doc().unwrap();
     assert!(st.path.is_none() && *st.doc == *before, "the document is unchanged");
     let _ = std::fs::remove_dir_all(&dir);

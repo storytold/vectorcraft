@@ -418,7 +418,18 @@ impl Row {
     /// What makes two rows the same file: two rows that would write the same bytes under the same
     /// name are one file.
     fn file_key(&self) -> String {
-        format!("{}|{}|{}|{}", self.format.id, self.size.label(), self.suffix, self.options)
+        // A valid scale counts as its resolution, as the encoder reads it; one out of range stays
+        // apart, because the export refuses it. Fifteen significant digits of a resolution keep apart
+        // the sizes a label rounds together, and still make `0.3x` (72 × 0.3 is 21.599999999999998)
+        // the same file as `21.6ppi`.
+        let size = match self.size {
+            ScreenSize::Scale(s) if (0.01..=64.0).contains(&s) => format!("{:.14e}ppi", 72.0 * s),
+            ScreenSize::Scale(s) => format!("{s}x"),
+            ScreenSize::Ppi(p) => format!("{p:.14e}ppi"),
+            ScreenSize::Width(w) => format!("{w}w"),
+            ScreenSize::Height(h) => format!("{h}h"),
+        };
+        format!("{}|{size}|{}|{}", self.format.id, self.suffix, self.options)
     }
 
     /// Formats that hold a whole document to edit (native, Illustrator, EPS): written from a

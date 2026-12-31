@@ -1110,8 +1110,9 @@ pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -
 
     let count = uncut_strokes();
     let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
-    // `shown` has only the art to check, so all of it is baked. The other art is baked as the file holds it.
-    let all = WrittenLayers { hidden: true, non_printing: true, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    // `shown` has only the art to check, so all of it is baked, but for the layers that do not print in the
+    // symbols of a file that leaves them out. The other art is baked as the file holds it.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
     let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
     restore_uncut_strokes(count);
     shows
@@ -2400,6 +2401,7 @@ impl OutputCrops {
     /// ([`vectorcraft_render::placed_document::read_drawn_files`]).
     fn measure_reading<T>(&self, part: Document, measure: impl FnOnce(&Document) -> T) -> T {
         let _reads = self.full.use_prepared_placed_reads();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
         vectorcraft_render::placed_document::read_drawn_files(&part);
         drop(part);
         measure(&self.full)
@@ -2689,11 +2691,16 @@ pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     let rich_black = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
     let opts = json!({ "ppi": ppi, "background": background, "artboard": artboard, "richBlack": rich_black });
     let (bytes, warnings) = encode_with_warnings_and_base(doc, "png", &opts, crate::cmd::links::LinkBase::of(s.doc()?))?;
-    // The pixel size, from the PNG header.
-    let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
-    let reply = json!({ "width": side(16), "height": side(20), "warnings": warnings });
+    let (width, height) = png_dimensions(&bytes);
+    let reply = json!({ "width": width, "height": height, "warnings": warnings });
     let lossy = super::lossy_source(s.doc()?, p).map(|source| source.writing(Some("png")));
     write_kept_or_return(path, &bytes, reply, lossy.as_ref(), C)
+}
+
+/// The pixel dimensions from the header of an encoded PNG.
+pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
+    let side = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_be_bytes);
+    (side(16), side(20))
 }
 
 #[cfg(test)]

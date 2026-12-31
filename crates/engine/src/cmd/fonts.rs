@@ -19,7 +19,7 @@ use vectorcraft_render::effects::MeasuredClips;
 use vectorcraft_render::effects::clips_partly;
 use vectorcraft_text::TextLayout;
 
-use super::fileio::HiddenArtwork;
+use super::fileio::{HeldArt, HiddenArtwork};
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
@@ -713,6 +713,8 @@ pub(super) struct PrintedFallbacks {
     /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows,
     /// by the key that the image of a preview would have.
     pub placed_left_out: BTreeSet<String>,
+    /// Placed documents whose files are not in the document, so that nothing of them shows, by the same key.
+    pub placed_without_file: BTreeSet<String>,
     /// Whether the art draws a placed document whose file is not mounted in the document: one past the
     /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
     pub uninspected: bool,
@@ -733,16 +735,58 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// [`super::place::document::full_documents`] prepares it. `all` is what that gave for all the art
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
-/// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
-/// the export writes anyway. The other warnings in `all` are kept.
+/// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
+/// shown objects. The masks and tiles that it leaves out, and the layers of symbols and placed files that do
+/// not print, count where halftones and the images that `images` tells of show them. The other warnings in
+/// `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
     extra: &[Arc<Node>],
     areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
+    (held, images): (HeldArt, EffectImages),
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, hidden, None))
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, (held, images), None))
+}
+
+/// The objects that an export draws into images for their effects.
+#[derive(Clone, Copy)]
+pub(super) enum EffectImages {
+    /// None: the file holds no images, or only the document's own.
+    Never,
+    /// Those with raster effects.
+    RasterEffects,
+    /// Those that SVG Tiny 1.2 preparation makes images of ([`super::rasterfx::tiny_svg_image`]).
+    SvgTiny,
+}
+
+impl EffectImages {
+    /// Whether an image or a halftone of an export of `d` draws the members of `n`, or its own fills and
+    /// strokes.
+    fn sample(self, d: &Document, n: &Node) -> bool {
+        use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image, tiny_svg_paint_image};
+
+        if vectorcraft_render::effects::addons::halftone::has_halftone(n) {
+            return true;
+        }
+        match self {
+            Self::Never => false,
+            // What a clipping path paints is taken apart from the region it clips to.
+            Self::RasterEffects if matches!(n.kind, NodeKind::Path { clipping: true, .. }) => {
+                let mut paint = n.clone();
+                paint.set_clipping_path(false);
+                vectorcraft_render::effects::clip_paints(n) && !raster_fx(&paint).is_empty()
+            }
+            Self::RasterEffects => !raster_fx(n).is_empty(),
+            Self::SvgTiny if !n.visible => self.sample(d, &Node { visible: true, ..n.clone() }),
+            // The fills and strokes of a group can get an image without its members
+            // ([`Printed::paint_drawn_as_image`]).
+            Self::SvgTiny => {
+                let paint_alone = matches!(&n.kind, NodeKind::Group { children, .. } if children.is_empty());
+                tiny_svg_image(d, n, bakes_whole(n)) || paint_alone && tiny_svg_paint_image(d, n).is_some()
+            }
+        }
+    }
 }
 
 /// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
@@ -759,13 +803,14 @@ fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) 
     warnings
 }
 
-/// The placed documents in the art of `d`, an SVG's art as it is written, that are past the limits of
-/// drawing and have no preview.
-pub(super) fn placed_left_out(d: &Document, hidden: HiddenArtwork) -> BTreeSet<String> {
+/// The placed documents in the art of `d`, an SVG's art as it is written, that show nothing: those past the
+/// limits of drawing that have no preview, and those whose files are not in the document.
+pub(super) fn placed_left_out(d: &Document, held: HeldArt) -> (BTreeSet<String>, BTreeSet<String>) {
     if !super::links::with_brush_art(d).has_placed() {
-        return BTreeSet::new();
+        return Default::default();
     }
-    drawn_fallbacks(d, (&[], false), None, hidden, None).placed_left_out
+    let drawn = drawn_fallbacks(d, (&[], false), None, (held, EffectImages::SvgTiny), None);
+    (drawn.placed_left_out, drawn.placed_without_file)
 }
 
 /// [`drawn_preview_warnings`] of output drawn in pixels, which reads placed files at any count up to
@@ -779,7 +824,8 @@ pub(super) fn drawn_bitmap_preview_warnings(
     hidden: HiddenArtwork,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, hidden, trace_options))
+    let held = (HeldArt::with_hidden(hidden), EffectImages::RasterEffects);
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, held, trace_options))
 }
 
 /// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
@@ -788,7 +834,7 @@ fn drawn_fallbacks(
     d: &Document,
     (extra, bitmap): (&[Arc<Node>], bool),
     areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
+    (held, images): (HeldArt, EffectImages),
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> PrintedFallbacks {
     let d = d.without_edit_modes();
@@ -797,9 +843,19 @@ fn drawn_fallbacks(
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let layers = [&mounted.layers[..], extra].concat();
+    // What the file leaves out still shows in the art that it draws into images and halftones.
+    let samples = |n: &Node| images.sample(&mounted, n);
     let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.hidden = hidden;
+    walk.hidden = held.hidden;
+    walk.omit_non_printing = !held.non_printing;
+    walk.omit_masks = !held.masks;
+    walk.omit_pattern_tiles = !held.tiles;
+    if !(held.masks && held.tiles && held.non_printing) {
+        // The walk looks for that art while it collects images.
+        walk.images = Some(BTreeMap::new());
+        walk.makes_image = Some(&samples);
+    }
     walk.trace_options = trace_options;
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
@@ -1161,6 +1217,8 @@ struct Printed<'a> {
     omit_masks: bool,
     /// Whether to skip pattern tiles outside raster effects.
     omit_pattern_tiles: bool,
+    /// Whether to skip layers that do not print, outside the symbols and placed files that images show.
+    omit_non_printing: bool,
     /// Whether the output uses glyph outlines for every clipping region.
     count_clip_fonts: bool,
     /// What applies around the object being walked, without its own effects.
@@ -1518,6 +1576,7 @@ impl<'a> Printed<'a> {
             in_effect: false,
             omit_masks: false,
             omit_pattern_tiles: false,
+            omit_non_printing: false,
             count_clip_fonts: false,
             around: Around::default(),
             objects: HashSet::new(),
@@ -1592,6 +1651,17 @@ impl<'a> Printed<'a> {
         self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
     }
 
+    /// Whether an image holds the fills and strokes of `n`, for a group or layer also one without its members.
+    fn paint_drawn_as_image(&self, n: &Node) -> bool {
+        let alone = || {
+            let mut paint = Node::group(n.id, vec![]);
+            paint.visible = n.visible;
+            paint.appearance.items = n.appearance.items.clone();
+            self.drawn_as_image(&paint)
+        };
+        self.drawn_as_image(n) || self.images.is_some() && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && alone()
+    }
+
     /// Whether that image holds the members of `n` too. An export turns the fills and strokes that a
     /// group or layer among the objects of the document has of its own into art beside its members,
     /// so their effects leave the members out of the image. The art of symbols, patterns and opacity
@@ -1636,6 +1706,10 @@ impl<'a> Printed<'a> {
             return;
         }
         if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
+            return;
+        }
+        let in_image = self.in_effect && !self.own;
+        if self.omit_non_printing && !in_image && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
             return;
         }
         let painting = self.painting;
@@ -2312,9 +2386,15 @@ impl<'a> Printed<'a> {
         if self.brushes_only.is_some() {
             return;
         }
-        let Some(blob) = self.d.images.get(&p.key) else { return };
         use vectorcraft_render::placed_document::{ExactPlacedArt, exact_placed_art};
 
+        let Some(blob) = self.d.images.get(&p.key) else {
+            let preview = self.preview_key(&p.key);
+            if let Some(out) = &mut self.fallbacks {
+                out.placed_without_file.insert(preview);
+            }
+            return;
+        };
         let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
             Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
             Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
@@ -2353,15 +2433,19 @@ impl<'a> Printed<'a> {
             out.image_read_limit.extend(inside.image_read_limit);
             out.placed.extend(inside.placed);
             out.placed_read_limit.extend(inside.placed_read_limit);
+            out.placed_without_file.extend(inside.placed_without_file);
         }
     }
 
     /// The art that placed document `p`, object `n`, shows. One that shows nothing, because it is past the
-    /// limits of drawing and has no preview, is recorded, and so is that a file is not mounted.
+    /// limits of drawing and has no preview or because its file is not in the document, is recorded, and so
+    /// is that a file is not mounted.
     fn placed_art(&mut self, n: &Node, p: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
         let art = p.art_in(n, Some(self.d));
         let left_out = art.is_empty() && self.d.placed_left_out(&p.key);
-        let uninspected = !self.d.prepared_placement(&p.key) && self.d.images.contains_key(&p.key);
+        let unmounted = !self.d.prepared_placement(&p.key);
+        let without_file = art.is_empty() && unmounted && !self.d.images.contains_key(&p.key);
+        let uninspected = unmounted && self.d.images.contains_key(&p.key);
         let preview = self.preview_key(&p.key);
         if self.painting
             && let Some(out) = &mut self.fallbacks
@@ -2369,6 +2453,8 @@ impl<'a> Printed<'a> {
             out.uninspected |= uninspected;
             if left_out {
                 out.placed_left_out.insert(preview);
+            } else if without_file {
+                out.placed_without_file.insert(preview);
             }
         }
         art
@@ -2506,7 +2592,7 @@ impl<'a> Printed<'a> {
         let in_effect = self.in_effect;
         if !paint.is_empty() {
             // The fills and strokes of a group or layer can have raster effects that leave its members out.
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             self.paint_art(paint);
             self.in_effect = in_effect;
         }
@@ -2524,7 +2610,7 @@ impl<'a> Printed<'a> {
             self.in_effect = in_effect;
         }
         if paint.brushed {
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             let bare = frame.brushed.then(|| without_brush_art(n, true));
             let n = bare.as_ref().unwrap_or(n);
             self.brush_art(n, n, layout, areas, self.around, room);
@@ -4916,6 +5002,8 @@ mod tests {
         for (count, id, visible, expected) in [
             (1100, "pathfinder.add", true, true),
             (4, "pathfinder.add", true, false),
+            (1100, "pathfinder.subtract", true, true),
+            (4, "pathfinder.subtract", true, false),
             (1100, "pathfinder.add", false, false),
             (4, "pathfinder.trap", true, false),
         ] {

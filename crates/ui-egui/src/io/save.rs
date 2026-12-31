@@ -3203,7 +3203,7 @@ impl ReplaceAsk {
         let again: dialogs::confirm::Then = Box::new(move |app| {
             if app.session.active().is_some_and(|st| st.reverts != reverts) {
                 app.saves.replace_files_ok.clear();
-                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                app.status("The document was reverted. Reopen this dialog to continue.");
                 return Ok(Value::Null);
             }
             again(app)
@@ -4061,7 +4061,8 @@ fn write_claimed(
             return Ok(asked);
         }
         // The document may have closed meanwhile: the file is written all the same.
-        done.complete(&mut app.session, uid);
+        let not_updated = asked_scope.clone().run(|| done.complete(&mut app.session, uid));
+        fileio::add_save_warnings(&mut r, not_updated);
         if let Some(note) = draft_note {
             prepend_save_note(&mut r, note);
         }

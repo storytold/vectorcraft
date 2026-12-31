@@ -277,6 +277,18 @@ pub(crate) fn all_shortcuts_of(app: &VectorcraftApp, key: &str) -> Arc<[Chord]> 
     command_chords(app)(&crate::keymap::command_of(key))
 }
 
+/// `name` with every shortcut of command `id`, for the hover text of a button that runs it.
+pub(crate) fn name_with_keys(app: &VectorcraftApp, name: &str, id: &str) -> String {
+    crate::keymap::with_keys(name, &all_shortcuts_of(app, id))
+}
+
+/// The hover text of a button named `name` that runs `command` and explains it with `help`: `help` alone while the
+/// command has no shortcut, else the name with every shortcut on a line above it.
+pub(crate) fn help_with_keys(app: &VectorcraftApp, name: &str, help: &str, command: &CommandRef) -> String {
+    let chords = command_chords(app)(command);
+    if chords.is_empty() { help.to_owned() } else { format!("{}\n{help}", crate::keymap::with_keys(name, &chords)) }
+}
+
 /// The shortcut each command shows, as [`shortcut_of`] reads it, for a caller that asks for many: the
 /// keymap is read once. `None` for every command before the window's first frame.
 pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Option<Chord> + '_ {
@@ -423,7 +435,7 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 /// covering the document leaves the control on: its edit shows the document ([`reveal_changed`]).
 pub(crate) fn control_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match vectorcraft_engine::find_command(id) {
-        Some(c) if home_covers_document(app) => (c.enabled)(&app.session).is_ok(),
+        Some(c) if home_covers_document(app) => c.offered(&app.session).is_ok(),
         _ => enabled(app, id),
     }
 }
@@ -479,7 +491,7 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
         return Some(None);
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
-        return match (c.enabled)(&app.session) {
+        return match c.offered(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
                 let has_graph = *graph_selection.get_or_insert_with(|| {
                     #[cfg(test)]

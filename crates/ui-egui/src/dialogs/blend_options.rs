@@ -2,7 +2,7 @@
 //! button): Spacing (Smooth Color, Specified Steps or Specified Distance) with its value and
 //! Orientation (Align to Page or Align to Path), opened on the selected blend's options and
 //! previewed live on it; OK keeps the preview as one undo step (`object.blend.options`). With no
-//! blend selected it sets the options new blends start with.
+//! blend selected it sets the options new blends start with, and Reset puts their defaults in the fields.
 //!
 //! Object → Blend → Make (its menu item and shortcut, [`open_make`]) opens the same dialog on the
 //! options the blend will get, previewing the blend of the selected objects live; OK makes it as
@@ -23,7 +23,7 @@ use craft::ui::dialog::dialog_id;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::LengthUnits;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing};
+use vectorcraft_doc::live::{BlendDefaults, BlendOrientation, BlendSpacing};
 use vectorcraft_doc::{NodeId, Selection};
 
 use super::form;
@@ -347,7 +347,13 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let cancelled = Arc::clone(&opening);
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     let canvas = preview_canvas(app);
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(on_blend, lengths, canvas).values(Bind::bound(fields)));
+    let unset = BlendDefaults::default();
+    let defaults = option_fields(unset.spacing, unset.orientation);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        let dialog = dialog(on_blend, lengths, canvas).values(Bind::bound(fields));
+        // The options of a selected blend are not the tool's, so their dialog has no Reset button.
+        if on_blend { dialog } else { dialog.reset_to(defaults.clone()).reset_button(true) }
+    });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(move |app| {
         if app.object_dialogs.blend.as_ref().is_some_and(|open| Arc::ptr_eq(&open.opening, &cancelled))
             && let Some(open) = app.object_dialogs.blend.take()

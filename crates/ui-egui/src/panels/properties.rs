@@ -422,6 +422,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
+    let unite_tip = quick_actions::unite_tip(app, ui.ctx(), &actions);
     crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke", "links.embed"]));
     let rtl = app.ui_direction().is_rtl();
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
@@ -440,7 +441,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl, tools));
+            unite = unite.or(quick_actions::button(ui, action, unite_tip.as_deref(), (i, actions.len()), rtl, tools));
         }
         unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
