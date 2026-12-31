@@ -7,7 +7,7 @@ use crate::{RasterFx, effect_catalog, raster_effects};
 
 /// The filters that turn a square or a circle of one light blue wholly black or white with their
 /// defaults: the shape, the color it gets, and why.
-const BLACK_OR_WHITE: [(&str, &str, &str, &str); 12] = [
+const BLACK_OR_WHITE: &[(&str, &str, &str, &str)] = &[
     ("artistic.fresco", "square", "black", "a tone that fills most of the object is among its darkest fifth"),
     ("artistic.fresco", "circle", "black", "a tone that fills most of the object is among its darkest fifth"),
     ("artistic.watercolor", "circle", "black", "the clear part of the bounds is white, so the only tone is the darkest"),
@@ -52,5 +52,6 @@ fn few_filters_turn_a_shape_of_one_color_black_or_white() {
         }
     }
     found.sort_by_key(|(id, ..)| *id);
-    assert_eq!(found, BLACK_OR_WHITE.map(|(id, shape, name, _)| (id, shape, name)));
+    let expected: Vec<_> = BLACK_OR_WHITE.iter().map(|&(id, shape, name, _)| (id, shape, name)).collect();
+    assert_eq!(found, expected);
 }
