@@ -102,7 +102,7 @@ pub(crate) fn start_app(session: Session, services: Services, store: Option<&Sha
         let ui = store.lock().get().ui.clone();
         app.ui = ui.sanitized();
         vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
-        vectorcraft_ui_egui::workspaces::sync_units(&mut app);
+        vectorcraft_ui_egui::workspaces::sync_options(&mut app);
     }
     app
 }

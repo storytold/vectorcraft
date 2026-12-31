@@ -651,15 +651,28 @@ pub struct UiState {
     /// including New Workspace; held dialogs detect leaving and returning between frames.
     #[serde(skip)]
     pub(crate) workspace_transition: std::sync::Arc<()>,
-    /// The last save, rename or change of units of each workspace in this window. A script's
+    /// The last save, rename or change of units or options of each workspace in this window. A script's
     /// change to a workspace the person changed so while it ran is left out
     /// ([`crate::workspaces::apply_script_changes`]).
     #[serde(skip)]
     pub(crate) workspace_saves: crate::workspaces::Saves,
+    /// The workspace options in use when the current script started.
+    #[serde(skip)]
+    pub(crate) script_workspace_options: Option<crate::workspaces::ScriptOptions>,
     /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
-    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
+    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_options`]).
     #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
     pub workspace_units: vectorcraft_engine::units::UnitOverrides,
+    /// The other options the current workspace sets. The View switches and the shortcut set among
+    /// them may have changed since: [`crate::workspaces::options::current`] gives them as they are.
+    #[serde(skip_serializing_if = "crate::workspaces::options::WorkspaceOptions::is_empty")]
+    pub workspace_options: crate::workspaces::options::WorkspaceOptions,
+    /// The shared values held in this session while the current workspace overrides them.
+    #[serde(skip)]
+    pub shared_options: crate::workspaces::options::WorkspaceOptions,
+    /// Whether this session still needs to put the workspace's shortcut set or the shared one in use.
+    #[serde(skip)]
+    pub shortcut_set_pending: bool,
     /// The panel fields of files from before the shared dock: read once to build
     /// [`Self::dock_workspace`] ([`crate::layout_migration::migrate_ui`]), never written.
     #[serde(flatten)]
@@ -1860,6 +1873,7 @@ impl UiState {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
         crate::shortcut_editor::clean_saved_sets(&mut self.shortcut_sets);
+        crate::workspaces::options::restore(&mut self);
         self
     }
 
@@ -1910,7 +1924,11 @@ impl Default for UiState {
             workspaces: Default::default(),
             workspace_transition: Default::default(),
             workspace_saves: Default::default(),
+            script_workspace_options: None,
             workspace_units: Default::default(),
+            workspace_options: Default::default(),
+            shared_options: Default::default(),
+            shortcut_set_pending: false,
             legacy: LegacyDock::default(),
             open_panel: None,
             transient_panel: None,

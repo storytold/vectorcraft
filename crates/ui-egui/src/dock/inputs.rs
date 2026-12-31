@@ -247,7 +247,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     ui.view.smart_guides,
                     crate::menus::toggle_on(app, "view.transparencyGrid", &Value::Null) == Some(true),
                 ),
-                (prefs.keyboard_increment, prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
+                (session.keyboard_increment(), prefs.constrain_angle, prefs.hide_properties_snap_options, ui.properties_panel.grid_options_open),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (

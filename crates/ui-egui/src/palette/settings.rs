@@ -1204,7 +1204,22 @@ const DIALOGS: &[Dialog] = &[
         ],
     ),
     dialog("ui.perspectivePlane", &["Location:"]),
-    dialog("window.workspace.options", &["Stroke:", "Type:"]),
+    dialog(
+        "window.workspace.options",
+        &[
+            "General:",
+            "Stroke:",
+            "Type:",
+            "Keyboard Increment:",
+            "Shortcut Set:",
+            "Smart Guides:",
+            "Snap to Grid:",
+            "Snap to Point:",
+            "Snap to Pixel:",
+            "Snap to Glyph:",
+            "Show Grid:",
+        ],
+    ),
 ];
 
 /// Generic dialogs with values supplied when a bare command opens them, given as (command, heading, parameters).

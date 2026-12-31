@@ -919,7 +919,7 @@ pub(super) fn persp_nudge(s: &mut Session, p: &Value) -> Result<Value> {
     if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
         return Err(bad(C, "dx and dy give the arrow's direction"));
     }
-    let k = crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
+    let k = crate::cmd::object::nudge_step(s.keyboard_increment(), switch_or(p, "big", false, C)?, switch_or(p, "fine", false, C)?);
     let copy = switch_or(p, "copy", false, C)?;
     // A saved step without the choice was recorded when a selected member of any compound path moved the
     // whole compound path, in paint order.

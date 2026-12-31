@@ -116,6 +116,7 @@ impl Session {
             preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
+            keyboard_increment_override: None,
             caps_lock: false,
             caps_lock_set: false,
             can_invert_text_selection: false,

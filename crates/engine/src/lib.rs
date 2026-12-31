@@ -124,6 +124,9 @@ pub struct Session {
     /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
     /// the UI sets them when a workspace becomes current. Never saved with the preferences.
     pub unit_overrides: units::UnitOverrides,
+    /// The Keyboard Increment the current workspace uses in place of Preferences ▸ General, in
+    /// points ([`Session::keyboard_increment`]), set and kept as [`Session::unit_overrides`] is.
+    pub keyboard_increment_override: Option<f64>,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
