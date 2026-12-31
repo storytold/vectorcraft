@@ -90,9 +90,9 @@ uses the actual package source and compiled database. A safe Windows Installer s
 24 scope/registration/maintenance cases, remembered and explicit custom folders, sequencing,
 upgrade identity and the registration and shortcut inventory recorded in `install-policy.json`.
 It fails on a shortcut that is advertised or names an MSI icon, on an update that does not remove the
-old version first and inside its transaction, and on an update that deletes the old version's
-shortcuts. It evaluates the desktop shortcut choice for first installations and updates, in both scopes,
-with and without the wizard, and fails if `INSTALLDESKTOPSHORTCUT` has a default value. The desktop
+old version first and inside its transaction, and when uninstalling the old version during an update
+deletes its shortcuts. It evaluates the desktop shortcut choice for first installations and updates,
+in both scopes, with and without the wizard, and fails if `INSTALLDESKTOPSHORTCUT` has a default value. The desktop
 searches themselves do not run. It also fails on a file command without quotes, on a file type that is not in the
 `fileTypes` list of `install-policy.json`, on an advertised file type, on a `SupportedTypes` key, on a
 package that deletes the key of an extension or one of its subkeys, or a key that other programs share,

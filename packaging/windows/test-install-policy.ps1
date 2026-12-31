@@ -25,6 +25,8 @@ $refusals = @(
      insert = 'INSERT INTO `Property` (`Property`, `Value`) VALUES (''INSTALLDESKTOPSHORTCUT'', ''1'')' }
   @{ name = 'desktop-shortcut-search'; table = 'RegLocator'; message = 'The search UserDesktopLink for EXISTINGDESKTOPSHORTCUT_USER must look for'
      insert = 'UPDATE `RegLocator` SET `Name` = ''Personal'' WHERE `Signature_` = ''UserDesktopLink''' }
+  @{ name = 'old-desktop-shortcut-search'; table = 'RegLocator'; message = 'The search OldUserDesktopShortcut for OLDUSERDESKTOPSHORTCUT must look for'
+     insert = 'UPDATE `RegLocator` SET `Name` = ''Personal'' WHERE `Signature_` = ''OldUserDesktopShortcut''' }
   @{ name = 'desktop-shortcut-search-off'; table = 'InstallExecuteSequence'; message = 'The desktop shortcut needs the action AppSearch in both sequences'
      insert = 'UPDATE `InstallExecuteSequence` SET `Condition` = ''0'' WHERE `Action` = ''AppSearch''' }
   @{ name = 'desktop-shortcut-owner'; table = 'Shortcut'; message = 'The desktop shortcut must be in the component'
