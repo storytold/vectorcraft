@@ -113,7 +113,14 @@ jobs:
           set -euo pipefail
           # The build accepts a version with a leading v too.
           VERSION=${VERSION#v}
-          if message=$(cargo run --quiet --locked -p xtask -- whats-new ${VERSION:+--version "$VERSION"} 2>&1); then
+          args=()
+          if [ -n "$VERSION" ]; then
+            args=(--version "$VERSION")
+          elif [ "$DRY_RUN" = true ]; then
+            # Between releases, main has a -dev version.
+            args=(--dry-run)
+          fi
+          if message=$(cargo run --quiet --locked -p xtask -- whats-new "${args[@]}" 2>&1); then
             echo "$message"
             exit 0
           fi
@@ -126,6 +133,26 @@ jobs:
           else
             echo "::error title=What's New::$message"
             exit 1
+          fi
+      # A warning in the nightly dry run while the version on main is not above the newest release.
+      - name: Compare the version of main with the newest release
+        if: always() && github.event_name == 'schedule'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$RUNNER_TEMP/releases"
+          if message=$(cargo run --quiet --locked -p xtask -- version check "$RUNNER_TEMP/releases" 2>&1); then
+            echo "$message"
+          else
+            echo "$message"
+            printf '### Version of main\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            message=${message//'%'/%25}
+            echo "::warning title=Version of main::${message//$'\n'/%0A}"
           fi
 
   release:

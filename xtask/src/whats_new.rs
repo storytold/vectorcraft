@@ -18,15 +18,20 @@ const PULLS: &str = "// Pull requests:";
 const PNG_START: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 
-const USAGE: &str = "usage: cargo xtask whats-new [--version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
+const USAGE: &str = "usage: cargo xtask whats-new [--dry-run | --version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     match args {
         [] => {
-            let manifest = read(root, "Cargo.toml")?;
-            check(root, &version::read(&manifest)?)
+            let version = version::read(&read(root, "Cargo.toml")?)?;
+            releasable(&version)?;
+            check(root, &version)
         }
-        ["--version", version] => check(root, version),
+        ["--dry-run"] => check(root, &version::read(&read(root, "Cargo.toml")?)?),
+        ["--version", version] => {
+            releasable(version)?;
+            check(root, version)
+        }
         ["uncovered", file] => {
             let merged = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
             print!("{}", uncovered(&parse(&read(root, LIST)?)?, &merged)?);
@@ -46,6 +51,14 @@ pub fn reminder(root: &Path, version: &str) -> Option<String> {
 
 fn read(root: &Path, file: &str) -> Result<String, String> {
     std::fs::read_to_string(root.join(file)).map_err(|e| format!("read {file}: {e}"))
+}
+
+/// Fails for a version `main` has between releases, which no release is built with.
+fn releasable(version: &str) -> Result<(), String> {
+    if !version::is_dev(version) {
+        return Ok(());
+    }
+    Err(format!("{version} is the version of main between releases: run `cargo xtask version set` with the version to release (docs/releasing.md)"))
 }
 
 /// Fails unless the list is ready for `version`.
@@ -90,7 +103,9 @@ struct Entry {
 fn parse(source: &str) -> Result<List, String> {
     let texts: HashMap<&str, &str> = source.lines().filter_map(text_constant).collect();
     let release = texts.get("RELEASE").ok_or_else(|| format!("{LIST} has no `const RELEASE: &str = \"MAJOR.MINOR\";`"))?;
-    version::validate(&format!("{release}.0")).map_err(|_| format!("RELEASE in {LIST} is `{release}`, which is not a release like 0.28"))?;
+    if release.contains('-') || version::validate(&format!("{release}.0")).is_err() {
+        return Err(format!("RELEASE in {LIST} is `{release}`, which is not a release like 0.28"));
+    }
 
     let mut entries: Vec<Entry> = vec![];
     for (number, line) in source.lines().enumerate().map(|(i, line)| (i + 1, line.trim())) {
@@ -133,12 +148,14 @@ fn pull_numbers(text: &str) -> Option<Vec<u64>> {
     text.trim().trim_end_matches('.').split(", ").map(|number| number.strip_prefix('#')?.parse().ok()).collect()
 }
 
-/// Says that the list is for another release than the one of `version`.
+/// Says that the list is for another release than the one of `version`. Between releases, `main` has the version after the
+/// next release, so its list can be for an earlier one.
 fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
-    version::validate(version)?;
-    let core = version.split_once('-').map_or(version, |(core, _)| core);
-    let release = core.rsplit_once('.').map_or(core, |(release, _)| release);
-    Ok((release != list.release).then(|| {
+    let [major, minor, _] = version::numbers(version)?;
+    let [list_major, list_minor, _] = version::numbers(&format!("{}.0", list.release))?;
+    let fits = (major, minor) == (list_major, list_minor) || version::is_dev(version) && (major, minor) > (list_major, list_minor);
+    let release = format!("{major}.{minor}");
+    Ok((!fits).then(|| {
         format!(
             "the entries of What's New are for {}, not {release}: in {LIST}, set RELEASE to \"{release}\" and replace the entries, and their pictures in {PICTURES}",
             list.release
@@ -267,6 +284,7 @@ const DRAWING: &[Feature] = &[
         for (from, to, message) in [
             ("const RELEASE", "const OTHER", "has no `const RELEASE"),
             ("\"0.28\"", "\"0.28.0\"", "not a release like 0.28"),
+            ("\"0.28\"", "\"0.28.0-rc.1\"", "not a release like 0.28"),
             ("#12, #34.", "12 and 34", "write the pull requests as"),
             ("id: AVIF", "id: UNKNOWN", "`UNKNOWN` is not a text"),
         ] {
@@ -290,6 +308,28 @@ const DRAWING: &[Feature] = &[
             assert!(problems[0].contains(&format!("set RELEASE to \"{release}\"")) && problems[0].contains(LIST), "{problems:?}");
         }
         assert!(problems(&list(), "0.29", &|_| true).is_err(), "a version needs its patch number");
+    }
+
+    #[test]
+    fn main_keeps_the_list_of_an_earlier_release_between_releases() {
+        for version in ["0.28.0-dev", "0.29.0-dev", "0.29.1-dev.2", "1.0.0-dev"] {
+            assert_eq!(problems_for(&list(), version), Vec::<String>::new(), "{version}");
+        }
+        let behind = problems_for(&list(), "0.27.0-dev");
+        assert!(matches!(&behind[..], [one] if one.contains("set RELEASE to \"0.27\"")), "{behind:?}");
+    }
+
+    #[test]
+    fn a_version_between_releases_is_not_one_to_release() {
+        for args in [&[][..], &["--version", "0.29.0-dev"], &["--dry-run"]] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("Cargo.toml"), "[workspace.package]\nversion = \"0.29.0-dev\"\n").unwrap();
+            // Only the dry run goes on to the list, which this folder does not have.
+            let error = run(dir.path(), args).unwrap_err();
+            let reason = if args == ["--dry-run"] { LIST } else { "between releases" };
+            assert!(error.contains(reason), "{args:?}: {error}");
+        }
+        assert_eq!(releasable("0.29.0-rc.1"), Ok(()));
     }
 
     #[test]
@@ -388,6 +428,7 @@ const DRAWING: &[Feature] = &[
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, SOURCE).unwrap();
         assert_eq!(reminder(dir.path(), "0.28.1"), None);
+        assert_eq!(reminder(dir.path(), "0.29.0-dev"), None);
         assert!(reminder(dir.path(), "0.29.0-rc.1").is_some_and(|text| text.contains("set RELEASE to \"0.29\"")));
         std::fs::write(&file, "").unwrap();
         assert!(reminder(dir.path(), "0.28.1").is_some_and(|text| text.contains("no `const RELEASE")), "a list it cannot read is reported");

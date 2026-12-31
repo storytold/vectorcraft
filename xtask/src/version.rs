@@ -1,4 +1,5 @@
 //! `cargo xtask version [set X.Y.Z[-pre]]`: the workspace version, the single source of truth.
+//! `cargo xtask version check <file>` compares it with the release tags in the file.
 //!
 //! The version lives in `[workspace.package] version` in the root `Cargo.toml`; every crate
 //! inherits it with `version.workspace = true`, and the packaging scripts read it from here.
@@ -110,8 +111,42 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: cargo xtask version [set X.Y.Z[-pre]]".into()),
+        ["check", file] => {
+            let tags = std::fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
+            println!("{}", above_releases(&read(&text)?, &tags)?);
+            Ok(())
+        }
+        _ => Err("usage: cargo xtask version [set X.Y.Z[-pre]]\n       cargo xtask version check <release tags file>".into()),
     }
+}
+
+/// The numbers of the version `v`, without its pre-release tag.
+pub fn numbers(v: &str) -> Result<[u64; 3], String> {
+    validate(v)?;
+    let core = v.split_once('-').map_or(v, |(core, _)| core);
+    let numbers = core.split('.').map(str::parse).collect::<Result<Vec<u64>, _>>().map_err(|e| format!("`{v}`: {e}"))?;
+    numbers.try_into().map_err(|_| format!("`{v}` does not have three numbers"))
+}
+
+/// Whether `v` is a version `main` has between releases, like `0.29.0-dev`.
+pub fn is_dev(v: &str) -> bool {
+    v.split_once('-').is_some_and(|(_, pre)| pre == "dev" || pre.starts_with("dev."))
+}
+
+/// Says that `version` is higher than every release of `tags`, or fails. `tags` has the tag of one published release a
+/// line, without the releases GitHub marks as pre-releases. A release candidate made the latest release keeps its tag,
+/// `v1.2.3-rc.1`, and counts as 1.2.3; other tags are left out.
+fn above_releases(version: &str, tags: &str) -> Result<String, String> {
+    let newest = tags.lines().filter_map(|tag| numbers(tag.trim().strip_prefix('v')?).ok()).max();
+    let [major, minor, patch] = newest.ok_or("no release tag like v1.2.3 to compare the version with")?;
+    // A pre-release comes before the release with its numbers, so only higher numbers are above it.
+    if numbers(version)? > [major, minor, patch] {
+        return Ok(format!("version: {version} is higher than the newest release, {major}.{minor}.{patch}"));
+    }
+    Err(format!(
+        "the version is {version}, which is not higher than the newest release, {major}.{minor}.{patch}: run `cargo xtask version set {major}.{}.0-dev` on main (docs/releasing.md)",
+        minor.saturating_add(1)
+    ))
 }
 
 #[cfg(test)]
@@ -151,6 +186,54 @@ mod tests {
         }
         assert!(replace(MANIFEST, "nope").is_err());
         assert!(replace(MANIFEST, "1.0.0-rc.01").is_err());
+    }
+
+    /// Release tags in no order; the last two are no versions to compare with.
+    const TAGS: &str = "v0.9.0\nv0.27.0\nv0.26.4\nnightly\n1.0.0\n";
+
+    #[test]
+    fn a_version_above_the_newest_release_passes() {
+        for version in ["0.27.1", "0.28.0", "0.28.0-dev", "0.28.0-rc.1", "0.29.0-dev", "0.100.0", "1.0.0-dev"] {
+            assert_eq!(above_releases(version, TAGS), Ok(format!("version: {version} is higher than the newest release, 0.27.0")));
+        }
+    }
+
+    #[test]
+    fn a_version_that_is_released_or_older_names_the_next_one() {
+        for version in ["0.27.0", "0.27.0-dev", "0.27.0-rc.9", "0.25.3", "0.9.10"] {
+            let error = above_releases(version, TAGS).unwrap_err();
+            assert!(error.contains(&format!("the version is {version},")) && error.contains("version set 0.28.0-dev`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_candidate_made_the_latest_release_counts() {
+        let tags = format!("{TAGS}v0.29.0-rc.1\n");
+        assert!(above_releases("0.29.0-dev", &tags).unwrap_err().contains("version set 0.30.0-dev`"));
+        assert!(above_releases("0.30.0-dev", &tags).unwrap().contains("the newest release, 0.29.0"));
+    }
+
+    #[test]
+    fn versions_that_cannot_be_compared_are_errors() {
+        for tags in ["", "nightly\n1.0.0\n"] {
+            assert!(above_releases("0.29.0-dev", tags).unwrap_err().contains("no release tag like"), "{tags}");
+        }
+        assert!(above_releases("0.29", TAGS).unwrap_err().contains("`0.29` is not a version"));
+        assert!(above_releases("99999999999999999999.0.0", TAGS).unwrap_err().contains("99999999999999999999.0.0"));
+    }
+
+    #[test]
+    fn only_the_dev_tag_marks_a_version_between_releases() {
+        for (version, dev) in [
+            ("0.29.0-dev", true),
+            ("0.29.0-dev.3", true),
+            ("0.29.0", false),
+            ("0.29.0-rc.1", false),
+            ("0.29.0-device", false),
+            ("0.29.0-rc.dev", false),
+        ] {
+            assert_eq!(is_dev(version), dev, "{version}");
+        }
     }
 
     #[test]

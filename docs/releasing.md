@@ -26,19 +26,31 @@ User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
    earlier release or has no picture. The Release workflow runs it before it builds anything, with the
    version it builds, and stops there when it fails; the nightly dry run on `main` only warns. The job's
    summary lists the merged pull requests with the `enhancement` label since the last published release
-   that no entry names in its `// Pull requests:` comment.
-2. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
-   in the root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there:
+   that no entry names in its `// Pull requests:` comment. A `-dev` version stops the workflow on the
+   `release` branch. On `main`, the list can be for a release before the `-dev` version;
+   `cargo xtask whats-new --dry-run` checks it that way.
+2. **Merge `main` into `release`** and set the version there, before you push. It lives in exactly one
+   place, `[workspace.package] version` in the root `Cargo.toml`; every crate inherits it and the
+   packaging scripts read it from there:
 
    ```sh
-   cargo xtask version                 # prints the current version, e.g. 0.3.1
+   cargo xtask version                 # prints the current version, e.g. 0.5.0-dev
    cargo xtask version set 0.4.0       # or 0.4.0-rc.1; updates Cargo.toml and Cargo.lock
    ```
 
    `version set` prints a reminder when What's New is for another release. Commit the change
-   (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
-   `Release: VectorCraft v0.4.0` commit whose message says what changed for users.
-3. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
+   (`Cargo.toml` + `Cargo.lock`) as a `Release: VectorCraft v0.4.0` commit whose message says what
+   changed for users, and push. The workflow starts by itself.
+3. **Raise the version of `main`**, once the release has its own branch, to the version after that
+   release with `-dev`. While 0.4.0 is being finished, `main` is at `0.5.0-dev`:
+
+   ```sh
+   cargo xtask version set 0.5.0-dev
+   ```
+
+   Do not merge the release's version back into `main`. The nightly dry run compares the version of
+   `main` with the newest published release that is not a pre-release, and warns in the job's summary
+   when it is not higher (`cargo xtask version check <file>`, with one release tag a line in the file).
 4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
    Releases page has a draft `VectorCraft v0.4.0`, targeting the pushed commit, with every
    artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
@@ -52,8 +64,8 @@ Once the draft is published, the workflow refuses to touch that version again: b
 
 **Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
 `version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
-applies it with `cargo xtask version set` before building. The signing jobs (macOS, Windows) and
-the draft-release job run in the `release` environment, which only the `release` branch can use, so
+applies it with `cargo xtask version set` before building. It cannot be a `-dev` version.
+The signing jobs (macOS, Windows) and the draft-release job run in the `release` environment, which only the `release` branch can use, so
 pick that branch for a full run. Run on any other branch, it is a dry run: the Linux, Flatpak,
 FreeBSD and web jobs build and upload their artifacts, the environment refuses the signing jobs,
 and no draft release is created.
