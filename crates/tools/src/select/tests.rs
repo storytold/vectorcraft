@@ -3998,9 +3998,10 @@ fn a_marquee_shows_only_once_the_drag_passes_the_threshold() {
             let mut t = SelectionTool::default();
             t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
             assert_eq!(shown(&t, &c), None, "zoom {zoom}: the press");
-            t.pointer(&c, &at(PointerKind::Drag, 2.0, 2.0));
+            // Less than 3 pixels wide and high, though the pointer is more than 3 pixels away.
+            t.pointer(&c, &at(PointerKind::Drag, 2.5, 2.5));
             assert_eq!(shown(&t, &c), None, "zoom {zoom}: a small move");
-            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 2.0, 2.0)), none, "zoom {zoom}: a click");
+            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 2.5, 2.5)), none, "zoom {zoom}: a click");
 
             t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
             for (x, y) in [far, (1.0, 1.0)] {
@@ -4012,6 +4013,13 @@ fn a_marquee_shows_only_once_the_drag_passes_the_threshold() {
             t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
             assert_eq!(shown(&t, &c), None, "zoom {zoom}: the next press");
         }
+        // From exactly 3 pixels on, the marquee shows and the release selects by it.
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&c, &at(PointerKind::Drag, 3.0, 0.0));
+        assert!(shown(&t, &c).is_some_and(|r| r.width() == 3.0 / zoom), "zoom {zoom}: at the threshold");
+        let out = t.pointer(&c, &at(PointerKind::Up, 3.0, 0.0));
+        assert_eq!(out, vec![Action::Exec("select.set".into(), json!({ "ids": [] }))], "zoom {zoom}: not a click");
     }
 }
 
