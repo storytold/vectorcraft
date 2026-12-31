@@ -28263,7 +28263,10 @@ shape. At most 131,072 glyphs, shared equally among the fonts, are drawn for it 
 4,096 attempts are made to compute glyph outsides, including failed attempts. `type.retypeFonts` sets `truncated` when either
 limit skips glyphs, unless every stroked outline in this comparison is read as united letters. `type.retype` sets
 `truncated` for those limits only if they skip glyphs and a stroked outline in this comparison still matches nothing.
-Installed fonts that are not loaded are not compared this way.
+A search of the installed fonts compares the stroked outlines that still match no glyph exactly in the same way, and loads a font
+with a glyph whose outside one of them is. `type.retype` leaves an outline out of that search when it is the outside of a glyph
+of the first 96 loaded fonts. The search draws at most 4,096 glyphs of a font and 131,072 in all for this and makes at most
+4,096 attempts. A font that these limits leave incompletely compared counts in `skipped`.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to

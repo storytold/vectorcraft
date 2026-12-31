@@ -7,26 +7,53 @@ use vectorcraft_render::effects::stroke_boundary;
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, build_file_font};
 
 use super::super::Piece;
+use super::super::installed::{Sought, search_for};
 use super::super::touching::tests::piece;
-use super::{Outsides, read, read_with_outside_limit, roundness};
+use super::{OfInstalled, Outsides, read, read_with_outside_limit, roundness};
+
+const FAMILY: &str = "Retype Outside";
 
 /// A font whose H is two stems and a crossbar above their middle that ends inside them.
-fn overlapping() -> (FontDb, Arc<FontFace>) {
-    let db = FontDb::with_font_dirs(vec![]);
+fn font() -> Vec<u8> {
     let bars = [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 330.0, 530.0, 470.0)];
     let outline: BezPath = bars.iter().flat_map(|bar| bar.to_path(0.1)).collect();
     let info = FileFontInfo {
-        family: "Retype Outside".into(),
+        family: FAMILY.into(),
         style: "Regular".into(),
         postscript: "RetypeOutside-Regular".into(),
         ascent: 800.0,
         descent: -200.0,
         fs_type: None,
     };
-    let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap();
-    assert_eq!(db.add_font(font), 1);
-    let face = db.face("Retype Outside", "Regular").unwrap();
+    build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap()
+}
+
+/// A database with [`font`] loaded.
+fn overlapping() -> (FontDb, Arc<FontFace>) {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(font()), 1);
+    let face = db.face(FAMILY, "Regular").unwrap();
     (db, face)
+}
+
+/// A database with [`font`] installed and not loaded, its file in a folder of its own.
+fn installed(tag: &str) -> FontDb {
+    let dir = vectorcraft_testkit::temp_dir(&format!("retype-outside-{tag}"));
+    std::fs::write(dir.join("RetypeOutside-Regular.ttf"), font()).unwrap();
+    FontDb::with_font_dirs(vec![dir])
+}
+
+/// The outside of the H of [`font`], 28 points high.
+fn outside_of_h() -> BezPath {
+    let (db, face) = overlapping();
+    Affine::translate((50.0, 90.0)) * Affine::scale(0.04) * stroke_boundary(&db.outline_uncached(&face, face.glyph_for('H'))).unwrap()
+}
+
+/// A database with [`font`] loaded, its face, and the outside of its H as an outline with a stroke and one without.
+pub(in super::super) fn loaded_with_outlines() -> (FontDb, Arc<FontFace>, [Piece; 2]) {
+    let (db, face) = overlapping();
+    let shape = outside_of_h();
+    (db, face, [true, false].map(|stroked| outline(&shape, stroked)))
 }
 
 /// The outline `path`, with a stroke or without.
@@ -71,6 +98,56 @@ fn a_limit_can_skip_glyphs_after_every_outline_matches() {
         let beside = |united: &[usize]| outsides.limited_beside(&united.iter().copied().collect());
         assert_eq!([beside(&[]), beside(&[1]), beside(&[0])], [true, true, false]);
     }
+}
+
+#[test]
+fn a_search_of_the_installed_fonts_finds_the_font_whose_glyph_has_a_stroked_shape_as_its_outside() {
+    let shape = outside_of_h();
+    for (stroked, every) in [(true, false), (true, true), (false, false), (false, true)] {
+        let db = installed(&format!("search-{stroked}-{every}"));
+        let sought = Sought { stroked, ..Sought::unpainted(&shape, &[]) };
+        let found = search_for(&db, &[sought], 0.0, every).unwrap();
+        let families: Vec<&str> = found.faces.iter().map(|f| f.family.as_str()).collect();
+        assert_eq!(families, if stroked { vec![FAMILY] } else { vec![] }, "stroked: {stroked}, every: {every}");
+        assert_eq!((found.read, found.skipped), (1, 0), "stroked: {stroked}, every: {every}");
+        let loaded = db.loaded_faces().iter().any(|f| f.family == FAMILY);
+        assert_eq!(loaded, stroked, "only a font that is found is loaded");
+    }
+}
+
+/// The list of fonts and the type set both take the font found, which nothing had loaded.
+#[test]
+fn a_stroked_letter_takes_the_installed_font_whose_glyph_it_is_the_outside_of() {
+    let d = vectorcraft_doc::Document::new(600.0, 400.0);
+    let piece = outline(&outside_of_h(), true);
+
+    let db = installed("list");
+    let listed = super::super::fonts::rank_pieces(&db, &d, (vec![piece.clone()], false), None, true, None, None).unwrap();
+    let fonts: Vec<(&str, usize)> = listed.ranked.iter().map(|font| (font.face().family.as_str(), font.hits().len())).collect();
+    assert_eq!(fonts, [(FAMILY, 1)], "the font alone, once");
+
+    let db = installed("type");
+    let asked = super::super::Asked::new(&serde_json::json!({})).unwrap();
+    let matched = super::super::match_shapes(&db, &d, (vec![piece], false, vec![]), &asked, None, true).unwrap();
+    let glyphs: Vec<(&str, char)> = matched.found.iter().flatten().flatten().map(|m| (m.face.family.as_str(), m.ch)).collect();
+    assert_eq!(glyphs, [(FAMILY, 'H')]);
+}
+
+#[test]
+fn an_installed_font_counts_as_compared_only_when_every_glyph_is() {
+    let (db, face) = overlapping();
+    let shape = outside_of_h();
+    let shapes = [Sought { stroked: true, ..Sought::unpainted(&shape, &[]) }];
+    let fits = |drawn: Option<usize>, attempts: Option<usize>, open: bool| {
+        let mut outsides = OfInstalled::new(&shapes);
+        outsides.drawn = drawn.unwrap_or(outsides.drawn);
+        outsides.attempts = attempts.unwrap_or(outsides.attempts);
+        outsides.fits(&db, &face, &shapes, None, |_| open).unwrap()
+    };
+    assert_eq!(fits(None, None, true), (vec![0], true));
+    assert_eq!(fits(Some(0), None, true), (vec![], false), "no glyph left to draw");
+    assert_eq!(fits(None, Some(0), true), (vec![], false), "no outside left to work out");
+    assert_eq!(fits(Some(0), Some(0), false), (vec![], true), "a shape found already");
 }
 
 #[test]

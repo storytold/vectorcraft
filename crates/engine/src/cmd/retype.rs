@@ -3031,9 +3031,8 @@ fn match_shapes(
     let matched_again = match_cut_again(&pieces, &groups, &mut found, &cut, &index, tolerance)?;
     // Stroked letters may be the outside of a glyph, which no index holds: exact, so before a near match.
     let unmatched = |i: usize| pieces.get(i).is_some_and(|pc| !pc.keeps_outline) && found.get(i).is_some_and(|parts| outside::no_exact(parts));
-    let outsides = outside::read(db, &pieces, unmatched, &cands, None)?;
+    let mut outsides = outside::read(db, &pieces, unmatched, &cands, None)?;
     outsides.fill(&mut found);
-    truncated |= outsides.limited_unmatched;
     let left = left_shapes(&pieces, &groups, &found);
     // Handed-in faces supply their matches below. The loaded scan covers letters at the same tolerance.
     compared.extend(handed.iter().flat_map(|found| found.faces.iter().map(|f| f.id()).chain(found.scanned.iter().copied())));
@@ -3103,6 +3102,13 @@ fn match_shapes(
         vectorcraft_doc::cancel::check()?;
         all
     };
+    // The stroked letters no glyph of the faces compared first is the outside for, in the faces found.
+    let unmatched = |i: usize| {
+        pieces.get(i).is_some_and(|pc| !pc.keeps_outline) && !outsides.holds(i) && found.get(i).is_some_and(|parts| outside::no_exact(parts))
+    };
+    let in_found = outside::read(db, &pieces, unmatched, &extra, None)?;
+    outsides.extend(in_found);
+    truncated |= outsides.limited_unmatched;
     // The outlines to compare again, by id, since the letters read below change the numbers.
     let cut: std::collections::HashMap<NodeId, usize> =
         cut.into_iter().filter(|i| !outsides.holds(*i)).filter_map(|i| Some((pieces.get(i)?.id, i))).collect();
@@ -3532,6 +3538,7 @@ fn left_shapes<'a>(pieces: &'a [Piece], groups: &'a [Vec<BezPath>], found: &[Vec
             groups: g,
             fill: pc.filled.then_some(pc.nonzero),
             once: paints_once(pc.opacity, pc.blend, &pc.appearance),
+            stroked: outside::is_stroked(pc),
         })
         .collect()
 }

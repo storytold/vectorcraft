@@ -1428,7 +1428,7 @@ fn an_installed_face_whose_glyphs_paint_otherwise_than_the_shape_is_not_found() 
     let mut budget = super::super::MAX_SPLIT_TOTAL_CONTOURS;
     let groups = super::super::split_groups(&word, &mut budget);
     assert_eq!(groups.len(), 2);
-    let even_odd = super::Sought { path: &word, groups: &groups, fill: Some(false), once: true };
+    let even_odd = super::Sought { path: &word, groups: &groups, fill: Some(false), once: true, stroked: false };
     let found = super::search_for(&db, &[even_odd], 0.0, false).unwrap();
     assert_eq!((found.read, found.faces.len()), (1, 0), "the o's paint the overlap");
     assert!(unloaded(&db, "Retype Copy Paint"));
@@ -2600,6 +2600,19 @@ fn a_font_written_again_before_it_loads_is_not_found_for_an_image_s_letters() {
     let families: Vec<String> = found.unwrap().faces.iter().map(|f| f.family.clone()).collect();
     assert_eq!(families, ["Retype Slant Kept"], "the next best font takes its place");
     assert!(!db.loaded_faces().iter().any(|f| f.family == "Retype Slant Rewritten"));
+}
+
+/// The installed fonts are searched for the shape without a stroke alone: the stroked one is the outside of a glyph of
+/// a font compared first.
+#[test]
+fn a_stroked_shape_that_a_loaded_font_has_is_not_searched_for() {
+    let (db, face, pieces) = super::super::outside::tests::loaded_with_outlines();
+    let unmatched = [vec![], vec![]];
+    let (open, glyphs) = super::still_open(&db, &pieces, &unmatched, std::slice::from_ref(&face)).unwrap();
+    assert_eq!(open, [false, true]);
+    assert_eq!(glyphs.iter().map(|m| (m.face.id(), m.ch)).collect::<Vec<_>>(), [(face.id(), 'H')]);
+    let (open, _) = super::still_open(&db, &pieces, &unmatched, &[]).unwrap();
+    assert_eq!(open, [true, true], "no font holds either");
 }
 
 #[test]
