@@ -5950,7 +5950,9 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     Ok(Some(m))
 }
 
-/// Gradient meshes clipped to the stroke outline. The clip group was reserved as a paint item.
+/// Gradient meshes clipped to the stroke outline, in a group with the stroke's opacity and blend mode. In
+/// a knockout group that opacity defines the group's knockout shape, as a stroke's own does. The clip
+/// group was reserved as a paint item.
 fn bake_gradient_stroke(
     id: vectorcraft_doc::NodeId,
     path: &PathData,
@@ -5976,7 +5978,7 @@ fn bake_gradient_stroke(
     let meshes = meshes.into_iter().map(|mesh| Node::new(id, NodeKind::Mesh(mesh)));
     let children = std::iter::once(clip).chain(meshes).map(Arc::new).collect();
     let mut group = Node::new(id, NodeKind::Group { children, clip: true });
-    (group.opacity, group.blend) = (stroke.opacity, stroke.blend);
+    (group.opacity, group.blend, group.knockout_shape) = (stroke.opacity, stroke.blend, stroke.opacity < 1.0);
     group.appearance.effects = stroke.effects.clone();
     Some(group)
 }

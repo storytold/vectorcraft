@@ -1579,6 +1579,10 @@ fn a_baked_stroke_with_a_gradient_along_it_becomes_meshes_clipped_to_its_outline
     assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
     assert!(children.len() > 1 && children[1..].iter().all(|c| matches!(c.kind, NodeKind::Mesh(_))), "gradient meshes");
     assert_eq!(ch[1].opacity, 0.5);
+    assert!(ch[1].knockout_shape, "the stroke knocks out as far as it paints");
+    let Some(AppearanceItem::Stroke(s)) = n.appearance.items.get_mut(1) else { panic!("the stroke") };
+    s.opacity = 1.0;
+    assert!(!bake_appearance(None, &n).unwrap().children().unwrap()[1].knockout_shape, "an opaque stroke needs no setting");
 }
 
 /// Distort Appearance on the pieces of type's glyph outlines (#6644): a stroke's geometry effect

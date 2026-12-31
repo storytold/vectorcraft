@@ -4455,6 +4455,9 @@ pub(crate) fn shape_node(id: NodeId, path: PathData, rule: FillRule, ap: Appeara
 /// mix ([`Mixing`]), whose faces do not take them. An item with a Rasterize on white, or one that takes
 /// it later from a symbol instance ([`crate::PendingRowEffects`]), keeps them on each path too, where
 /// they fade and blend its paint and not the white background ([`crate::raster::fades_only_paint`]).
+/// In a knockout group, a fill or stroke with an opacity of its own knocks out the art below it as far as
+/// it paints. The opacity of an object does that only where it defines the knockout shape
+/// ([`Node::knockout_shape`]), so the group of several shapes has that setting on.
 /// `None` when there are no shapes.
 pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, FillRule)], bounds: Option<Rect>) -> Option<Node> {
     #[cfg(test)]
@@ -4479,7 +4482,7 @@ pub(crate) fn item_art(id: NodeId, item: &AppearanceItem, shapes: &[(PathData, F
     let children = shapes.iter().map(|(p, r)| Arc::new(shape_node(id, p.clone(), *r, ap.clone()))).collect();
     let mut g = Node::group(id, children);
     if shared {
-        (g.opacity, g.blend) = (item.opacity(), item.blend());
+        (g.opacity, g.blend, g.knockout_shape) = (item.opacity(), item.blend(), item.opacity() < 1.0);
     }
     Some(g)
 }

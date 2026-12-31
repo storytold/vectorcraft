@@ -9801,7 +9801,8 @@ paints no Live Paint group that is hidden or locked, or on a locked artboard: a 
 Knockout Group has three states: `transparency.set {knockout: "on"|"off"|"neutral"}` (`true` = on, `false` =
 neutral, the default). In a knockout group each child hides what it covers of the children below it; neutral groups
 pass the enclosing group's setting to their children, off groups never knock out. `knockoutShape: true` makes the
-object's opacity and opacity mask scale how much it knocks out. `transparency.togglePageKnockoutGroup` and
+object's opacity and opacity mask scale how much it knocks out. The opacity of a fill or stroke always scales how much it
+knocks out, also for a fill or stroke of a group or layer that paints several objects. `transparency.togglePageKnockoutGroup` and
 `transparency.togglePageIsolatedBlending` (`{value?}`) treat the whole page as a knockout or isolated group; they are
 saved with the document and undoable, and `transparency.info` reports them. PDF writes a knockout group as a PDF
 knockout group, which PDF import reads back as one. Where an element knocks out less than the area it paints
