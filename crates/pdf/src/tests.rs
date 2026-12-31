@@ -1291,6 +1291,30 @@ fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
     }
 }
 
+/// Type drawn as outlines alone, with `outlineText` or a stroke and no fill, warns of such a glyph too. A
+/// joiner, which draws nothing, gives no warning.
+#[test]
+fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdfoutlined Bare";
+    let font = colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    let black = Paint::solid(Color::BLACK);
+    let filled = CharStyle { font_family: FAMILY.into(), size: 24.0, fill: black.clone(), ..CharStyle::default() };
+    let stroked = CharStyle { fill: Paint::None, stroke: black, stroke_width: 1.0, ..filled.clone() };
+    for (style, outline_text) in [(filled, true), (stroked, false)] {
+        for (text, warnings) in [(format!("{COLOUR_CHAR}F"), 1), ("\u{200D}F".to_string(), 0)] {
+            let mut d = doc(300.0, 100.0);
+            let t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let mut options = PdfOptions::uncompressed();
+            options.settings.advanced.outline_text = outline_text;
+            let report = export_with_report(&d, &options).unwrap();
+            assert_eq!(report.warnings.iter().filter(|w| w.contains(FAMILY)).count(), warnings, "{text:?}: {:?}", report.warnings);
+        }
+    }
+}
+
 fn tiny_png() -> Vec<u8> {
     let mut img = image::RgbaImage::new(4, 2);
     for (x, _, p) in img.enumerate_pixels_mut() {

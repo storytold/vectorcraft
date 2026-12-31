@@ -121,6 +121,7 @@ impl Exporter<'_> {
         let nowhere = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
         let clear = faded.is_some_and(|fl| fl.opacity <= 0.0);
         let shown = Some(text_page.filter(|_| !clear).unwrap_or(nowhere));
+        let typed = plain.as_deref().map_or_else(|| Cow::Owned(t.plain_text()), Cow::Borrowed);
         for (i, run) in t.runs.iter().enumerate() {
             let stroked = run.style.has_stroke();
             let mut outlined = TypePaths::default();
@@ -175,6 +176,16 @@ impl Exporter<'_> {
                 }
                 s.pop();
             });
+            // Type drawn as outlines alone doesn't reach the text writer, which warns of the glyphs whose
+            // colors are left out.
+            if plain.is_none() || (fill.is_none() && stroked) {
+                let characters = |g: &PositionedGlyph| typed.get(g.byte..g.byte + g.len).unwrap_or_default();
+                for (_, g) in glyphs.of(i).filter(|(_, g)| !g.off_path && !looks_as_laid_out(g)) {
+                    if !draws_nothing(g, characters(g)) {
+                        self.warn_of_unused_colors(g);
+                    }
+                }
+            }
             // They paint themselves, whatever the fill.
             let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
             s.push_transform(&text_space);
@@ -798,6 +809,13 @@ impl Exporter<'_> {
         if looks_as_laid_out(g) {
             return self.font(g.font_id);
         }
+        self.warn_of_unused_colors(g);
+        None
+    }
+
+    /// Warn that glyph `g`, which doesn't look as its font has it ([`looks_as_laid_out`]), has colors that
+    /// are left out. A missing glyph has none.
+    fn warn_of_unused_colors(&mut self, g: &PositionedGlyph) {
         if g.gid != 0
             && let Some(face) = vectorcraft_text::FontDb::global().face_by_id(g.font_id)
         {
@@ -806,7 +824,6 @@ impl Exporter<'_> {
                 face.family, face.style
             ));
         }
-        None
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
