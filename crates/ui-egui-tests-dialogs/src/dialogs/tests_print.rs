@@ -1447,6 +1447,79 @@ fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_size
     assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
 }
 
+/// Two printers, First and Second, that list these papers.
+struct FirstAndSecond([Vec<crate::print::Paper>; 2]);
+
+impl PrintService for FirstAndSecond {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("First").is_default(true), Printer::new("Second")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        Papers::Ready(self.0[usize::from(printer == "Second")].clone())
+    }
+}
+
+/// The Print dialog of [`FirstAndSecond`] with `media` chosen on First.
+fn first_and_second_app(papers: [Vec<crate::print::Paper>; 2], media: &str) -> VectorcraftApp {
+    let services = Services { print: Some(Box::new(FirstAndSecond(papers))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!(media));
+    app
+}
+
+/// [`first_and_second_app`] on First's 104.775 mm envelope. Its key is that of Second's 104.6 mm envelope, and Second's
+/// 104.8 mm one is nearer to its size.
+fn near_envelopes_app() -> VectorcraftApp {
+    let envelopes = |widths: [u32; 2]| crate::print::windows_papers(&widths.map(|width| driver_size("Envelope", width, 241_300)));
+    first_and_second_app([envelopes([104_775, 200_000]), envelopes([104_600, 104_800])], "printer:Envelope\t412x950")
+}
+
+#[test]
+fn a_nearer_paper_of_another_printer_is_chosen_over_one_with_the_same_key() {
+    let mut app = near_envelopes_app();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Second"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Envelope\t413x950", "{f}");
+    assert!((f["width"].as_f64().unwrap() - 297.07).abs() < 0.001, "{f}");
+}
+
+#[test]
+fn done_right_after_a_printer_change_keeps_the_size_over_a_farther_paper_with_the_same_key() {
+    let mut app = near_envelopes_app();
+    set(&mut app, "printer", json!("Second"));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let setup = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_eq!(setup["media"], "custom", "{setup}");
+    assert!((setup["width"].as_f64().unwrap() - 297.0).abs() < 0.001, "{setup}");
+}
+
+#[test]
+fn done_right_after_a_printer_change_keeps_the_size_of_a_paper_the_new_list_offers_only_turned() {
+    // Second's Flat is within half a point of First's and of Letter turned, which its Size list offers as Letter.
+    let flat =
+        |width: f64| vec![crate::print::Paper { key: "Flat".into(), label: "Flat".into(), width, height: 612.0, hundredths: None, saved: false }];
+    let mut app = first_and_second_app([flat(791.4), flat(791.8)], "printer:Flat");
+    set(&mut app, "printer", json!("Second"));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let setup = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_eq!(setup["media"], "custom", "{setup}");
+    assert!((setup["width"].as_f64().unwrap() - 791.4).abs() < 0.001, "{setup}");
+}
+
 #[test]
 fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
     let name = "é".repeat(128);

@@ -645,16 +645,17 @@ fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
 }
 
-/// The paper of `papers` with the name of `old` and the size nearest to its own ([`same_size`]). A Windows paper's key is
-/// its name, or its name and size when the printer lists that name at more than one size, so one printer's key can differ
-/// from another's for the same paper. A size saved in macOS has the same key on every printer.
+/// The paper of `papers` with the name of `old` and the size nearest to its own ([`same_size`]), the one with its key
+/// when two are as near. A Windows paper's key is its name, or its name and size when the printer lists that name at more
+/// than one size, so one printer's key can differ from another's for the same paper. A size saved in
+/// macOS has the same key on every printer.
 fn same_paper<'a>(old: &Paper, papers: &'a [Paper]) -> Option<&'a Paper> {
     let name = |p: &Paper| p.key.split('\t').next().unwrap_or_default().to_string();
     let off = |p: &Paper| (p.width - old.width).abs().max((p.height - old.height).abs());
     papers
         .iter()
         .filter(|p| if old.saved || p.saved { *p == old } else { name(p) == name(old) && same_size(old, p) })
-        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .min_by(|a, b| off(a).total_cmp(&off(b)).then_with(|| (a.key != old.key).cmp(&(b.key != old.key))))
 }
 
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
@@ -1092,10 +1093,10 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
     if printer_changed || open.papers_pending {
         let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
-        // The held answer still names a paper from the previous list.
+        // The held answer still names a paper from the previous list. It keeps the key only where the Size row can.
         if let Some(answer) = &mut d.ok
             && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
-            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
+            && (pending || same_paper(paper, &papers).is_none_or(|new| new.key != paper.key || upright_choice(new, &papers).is_none()))
         {
             answer.fields.set("width", paper.width);
             answer.fields.set("height", paper.height);
@@ -1114,28 +1115,25 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         ctx.request_repaint();
     }
     // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
-    // the same Width and Height. One the new printer lists by the same name and size under another key keeps that
-    // paper. One the new printer lists at the size of one of the dialog's own papers becomes that
+    // the same Width and Height. One the new printer lists by the same name and size stays chosen, under the key the
+    // new list has for it. One the new printer lists at the size of one of the dialog's own papers becomes that
     // paper, the choice the new list offers for it.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
         && let Some((id, s)) = on(dialogs, |p| {
             let fields = p.fields_mut();
-            if let Some(new) = printer_paper(fields, &open.papers.1)
-                && chosen.as_ref().is_none_or(|old| same_size(old, new))
+            // The nearest size of that name, since a paper under the same key can be farther off than another.
+            let new = match &chosen {
+                Some(old) => same_paper(old, &open.papers.1),
+                None => printer_paper(fields, &open.papers.1),
+            };
+            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
+            if let Some(new) = new
                 && let Some(id) = upright_choice(new, &open.papers.1)
             {
                 if fields.text("media") == Some(id.as_str()) {
                     return None;
                 }
-                fields.set("media", id.as_str());
-                return Some((id, settings(fields)));
-            }
-            // The new printer lists the same paper under another key: it stays chosen.
-            // A built-in paper takes its place only the same way up, since the built-in paper prints at its own size.
-            if let Some(new) = chosen.as_ref().and_then(|old| same_paper(old, &open.papers.1))
-                && let Some(id) = upright_choice(new, &open.papers.1)
-            {
                 fields.set("media", id.as_str());
                 return Some((id, settings(fields)));
             }
@@ -2919,6 +2917,10 @@ mod plate_cache_tests {
         let old = crate::print::windows_papers(&[size(104_775)]);
         // Both are within half a point of the paper chosen.
         let papers = crate::print::windows_papers(&[size(104_900), size(104_775)]);
+        assert_eq!(same_paper(&old[0], &papers).map(|p| p.key.as_str()), Some("Envelope\t412x950"));
+        // Both are 297.07 pt wide, so the one with the key of the paper chosen is kept.
+        let old = crate::print::windows_papers(&[size(104_799), size(200_000)]);
+        let papers = crate::print::windows_papers(&[size(104_800), size(104_799)]);
         assert_eq!(same_paper(&old[0], &papers).map(|p| p.key.as_str()), Some("Envelope\t412x950"));
     }
 
