@@ -8062,6 +8062,9 @@ pub(crate) fn uneven_reach(
         let boxes = (*first, *second);
         if let Some(moved) = &moved {
             let stroked = room_for_point_strokes((a, b), boxes, &inner, measure);
+            // The steps between two placed objects that outgrow them are measured below, so only the keys count here.
+            let measured = outgrown && art_placement(a).is_some() && art_placement(b).is_some();
+            let steps = if measured { Some(0) } else { steps };
             reach = craft_geom::union_opt(reach, moved_pair_reach(stroked, placing, steps, moved));
         }
         if !excess.is_none() {
@@ -26174,6 +26177,21 @@ mod tests {
                 assert!(painted.x1 > keys.x1 + 5.0, "{what}, grouped {grouped}: {painted:?} reaches past the keys {keys:?}");
                 assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{what}, grouped {grouped}: {bounds:?} holds {painted:?}");
             }
+        }
+    }
+
+    /// The step halfway between two images shows the second one in its own size. At a bend of the spine, the box ends
+    /// at that step or at the spine, with no room for an image of a size between the two.
+    #[test]
+    fn a_blends_box_has_no_room_for_a_size_that_no_step_of_placed_art_has() {
+        let image = |size: u32, x: f64| {
+            let half = f64::from(size) / 2.0;
+            image_at(size, Affine::translate((x - half, -half)))
+        };
+        let spec = along(&[(0.0, 0.0), (100.0, 400.0), (200.0, 0.0)], 1);
+        for (first, second, end) in [(100, 10, 400.0), (10, 100, 472.5)] {
+            let [bounds, painted, _] = blend_boxes(&image(first, 0.0), &image(second, 200.0), spec.clone());
+            assert!((bounds.y1 - end).abs() < 1e-6, "{first} to {second}: {bounds:?} and {painted:?}");
         }
     }
 
