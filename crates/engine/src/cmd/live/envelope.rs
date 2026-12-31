@@ -490,6 +490,7 @@ pub(super) fn env_expand(s: &mut Session, p: &Value) -> Result<Value> {
             sel.set(ids.iter().copied());
             Ok(ids)
         };
+        // test-lint: allow kept-box `expand_keeping_paint` keeps the boxes
         let (ids, wrap_dropped) = with_dropped(|| s.edit("Expand Envelope", expand))?;
         let mut reply = ids_json(&ids);
         report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);

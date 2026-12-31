@@ -1125,32 +1125,36 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
-    while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
-        if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
-            continue;
+    vectorcraft_render::drawn_bounds_with_brush_art_apart(|measure| {
+        while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
+            if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
+                continue;
+            }
+            let hidden = ancestor_hidden || !node.visible;
+            let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
+            let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            if container {
+                let measure_children = measure_drawn && plain_layer;
+                // Drawn container bounds already account for visible members. Walk the stored
+                // members too, including those that inherit a hidden parent's visibility.
+                objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
+            }
+            let bounds = if hidden && !container {
+                node.geometric_bounds_with(&symbols)
+            } else if !hidden && measure_drawn && !plain_layer {
+                // Making the brush art applies the effects again. Past the limit, the bounds leave room for it.
+                vectorcraft_render::measured_within_limit(&symbols, node, measure)
+                    .unwrap_or_else(|| vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with))
+                    .or_else(|| node.geometric_bounds_with(&symbols))
+            } else {
+                None
+            };
+            if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
+                return true;
+            }
         }
-        let hidden = ancestor_hidden || !node.visible;
-        let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
-        let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if container {
-            let measure_children = measure_drawn && plain_layer;
-            // Drawn container bounds already account for visible members. Walk the stored
-            // members too, including those that inherit a hidden parent's visibility.
-            objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
-        }
-        let bounds = if hidden && !container {
-            node.geometric_bounds_with(&symbols)
-        } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
-                .or_else(|| node.geometric_bounds_with(&symbols))
-        } else {
-            None
-        };
-        if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
-            return true;
-        }
-    }
-    false
+        false
+    })
 }
 
 /// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as

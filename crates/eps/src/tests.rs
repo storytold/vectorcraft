@@ -17,6 +17,7 @@ mod nested_patterns;
 mod overprint_tiles;
 mod reads_back;
 mod scaled_patterns;
+mod symbol_limit;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.
 fn doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
@@ -1752,6 +1753,82 @@ fn spot_gradients_to_rgb_stops_along_and_across_strokes_leave_the_ink_out() {
         assert_eq!(warned(&out.warnings, SEPARATED), usize::from(keeps), "{mode:?}: {:?}", out.warnings);
         assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!keeps), "{mode:?}: {:?}", out.warnings);
     }
+}
+
+/// The outline of a square stroked with a gradient of `stops` along or across it (`mode`), in a document with
+/// the spot swatches Gold Ink and Leaf Ink.
+fn stroked_doc(stops: Vec<GradientStop>, mode: vectorcraft_doc::StrokeGradientMode) -> Document {
+    let mut d = doc_with(|_| vec![]);
+    d.swatches.extend([spot_swatch("Gold Ink", GOLD), spot_swatch("Leaf Ink", LEAF)]);
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut n = path(&mut d, shapes::rectangle(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+    n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    d
+}
+
+/// Each slice of a gradient along or across a stroke is in the spot inks of the whole gradient, with their
+/// tints where it ends between two stops and at a midpoint off center. At Level 2 a gradient of one spot ink
+/// is a stepped fill in its tints.
+#[test]
+fn the_slices_of_a_spot_gradient_along_or_across_a_stroke_keep_its_inks() {
+    use vectorcraft_doc::StrokeGradientMode::{Across, Along};
+    let gold = |offset: f32, tint: f32| spot_stop(offset, "Gold Ink", GOLD, tint);
+    let moved = GradientStop { midpoint: 0.25, ..gold(0.0, 1.0) };
+    for (case, stops, mode, space, tints) in [
+        ("one ink along", vec![gold(0.0, 1.0), gold(1.0, 0.5)], Along, "VCsp0", vec!["/C0 [1] /C1 [0.875]", "/C0 [0.625] /C1 [0.5]"]),
+        ("one ink across", vec![moved, gold(1.0, 0.5)], Across, "VCsp0", vec!["/Bounds [0.25 ]", "/C0 [1] /C1 [0.75]", "/C0 [0.75] /C1 [0.5]"]),
+        (
+            "two inks along",
+            vec![gold(0.0, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)],
+            Along,
+            "VCdn0",
+            vec!["/C0 [1 0] /C1 [0.75 0.25]", "/C0 [0.75 0.25] /C1 [0.5 0.5]", "/C0 [0.25 0.75] /C1 [0 1]"],
+        ),
+        (
+            "a spot ink and magenta along",
+            vec![gold(0.0, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))],
+            Along,
+            "VCdn0",
+            vec!["/C0 [0 1] /C1 [0.25 0.75]", "/C0 [0.5 0.5] /C1 [0.75 0.25]"],
+        ),
+    ] {
+        let d = stroked_doc(stops, mode);
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let page = checked_page(&text(&out));
+        let missing: Vec<_> = tints.into_iter().filter(|tint| !page.contains(tint)).collect();
+        assert!(missing.is_empty(), "{case}: {missing:?} in {page}");
+        let shadings = page.matches("/ShadingType 2").count();
+        assert!(shadings >= 4, "{case}: {page}");
+        assert_eq!(page.matches(&format!("/ColorSpace {space} ")).count(), shadings, "{case}: {page}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{case}: {:?}", out.warnings);
+    }
+    // The slices between two spot inks are in RGB there.
+    let azure = |offset: f32, tint: f32| spot_stop(offset, "Azure Ink", AZURE, tint);
+    let rose = spot_stop(1.0, "Rose Ink", ROSE, 1.0);
+    for (stops, rgb) in [(vec![azure(0.0, 1.0), azure(1.0, 0.5)], false), (vec![azure(0.0, 1.0), azure(0.5, 0.5), rose], true)] {
+        let mut d = stroked_doc(stops, Along);
+        d.swatches.extend([spot_swatch("Azure Ink", AZURE), spot_swatch("Rose Ink", ROSE)]);
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        let page = checked_page(&text(&out));
+        assert!(page.contains("VCsp0 setcolorspace ") && !page.contains(" k\n"), "{page}");
+        assert_eq!(page.contains(" rg\n"), rgb, "{page}");
+    }
+}
+
+/// Where one color space can't hold the inks of a gradient along a stroke, the slices between two spot stops
+/// are in the spot ink, and the others have the colors shown.
+#[test]
+fn slices_beside_an_rgb_stop_leave_the_spot_ink_out_of_their_own_piece() {
+    let gold = |offset: f32, tint: f32| spot_stop(offset, "Gold Ink", GOLD, tint);
+    let stops = vec![gold(0.0, 1.0), gold(0.5, 0.5), GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))];
+    let d = stroked_doc(stops, vectorcraft_doc::StrokeGradientMode::Along);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    let page = checked_page(&ps);
+    assert!(page.contains("/C0 [1] /C1 [0.75]") && page.contains("/C0 [0.75] /C1 [0.5]"), "{page}");
+    assert!(page.contains("/ColorSpace VCsp0 ") && page.contains("/ColorSpace /DeviceRGB "), "{page}");
+    assert!(!ps.contains("/DeviceN ["), "{ps}");
 }
 
 /// The process inks of an RGB stop count toward the 32 colorants of a DeviceN space, and many RGB

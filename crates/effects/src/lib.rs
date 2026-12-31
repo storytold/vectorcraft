@@ -97,20 +97,20 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, RasterStagingWork, StrokeArt,
-    UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within, bake_container_appearance,
-    bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within, bake_document_placing_symbols,
-    bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance, blend_steps_left_out,
-    blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster, drawn_definitions,
-    drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art, expand_carrying_solids, expand_finding_undistorted,
-    expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_kept,
-    group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document,
-    inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends,
-    keeps_spot_blends, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice, paints_type_in_more_than_one_look,
-    paints_with_a_brush, patterns_left_incomplete, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
-    replay_raster_staging_losses, reserved_symbol_names, separate_type_path, settle_document_pieces, settle_object_pieces, settle_object_pieces_in,
-    take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols, without_slice_clips,
-    written_anchors,
+    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources, REPEATER_UNDISTORTED,
+    RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within,
+    bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
+    bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance,
+    blend_steps_left_out, blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster,
+    drawn_definitions, drawn_files, drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art,
+    expand_carrying_solids, expand_finding_undistorted, expand_leaf, expand_leaf_rows, expand_leaf_solids, expand_with_undistorted_copies, fresh_ids,
+    fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend, holds_copying_effects, holds_distorted_repeater, in_faces,
+    incomplete_in_isolated_document, inline_placement_key, inline_symbols, is_undistorted_group, keep_knockout_element, keeping_failed_outlines,
+    keeping_spot_blends, keeps_spot_blends, layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping,
+    paints_twice, paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
+    replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, with_own_inline_symbols,
+    without_slice_clips, written_anchors,
 };
 pub use bake::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, bake_art_for_export_within, clip_copies, clip_copies_pass_limit, clip_region,
@@ -134,21 +134,23 @@ pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
     applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art, compound_shape_too_complex,
-    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, each_own_paint_art,
-    each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget,
-    finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder,
-    holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d, leaves_members_apart, measuring_three_d_members,
-    member_leaves, member_shapes, own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance,
-    raised_weaves, reaches_instances, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies,
-    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, draws_member_solids,
+    each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
+    evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around,
+    has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
+    keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, only_holds_members, own_paint_shapes,
+    paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances, replaces_members,
+    reshapes_three_d_members, settle_raised_copies, shape_art, shape_art_with_raised_copies, solids_may_carry_raster, takes_part,
+    takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, expand_knockout_blend_mounted, expand_live, expand_live_counted, expand_live_deep,
-    expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing, expand_painted,
-    expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with,
-    expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
+    GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, draws_item_solids, expand_knockout_blend_mounted, expand_live,
+    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing,
+    expand_painted, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
+    expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged,
+    paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,
@@ -178,6 +180,7 @@ pub use reshape::PendingRowEffects;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;
+pub use reshape::painting_plugin_draws;
 pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
@@ -191,7 +194,7 @@ pub use reshape::{
     keep_pieces_told, keeps_canvas_type, makes_separate_copies, mark_clip_paint, needs_outline, outer_effects, outline_art,
     outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
     outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece,
-    painted_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
+    painted_row_effects, passes_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
     remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked,
     reshape_with_complete_inlines, run_effects_on_flat_art, separate_clipping_text_paint, separate_type_clip, shares_ids, split_type_rows,
     stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
@@ -216,7 +219,7 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, MAX_THREE_D_MEMBERS, SymbolArt, any_placed_document, appearance_graphic_symbols,
-    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after,
+    draws_mapped_symbols, exports_three_d, graphic_fitting_scale, graphic_frame_at, graphic_side_size, graphics_reshaped_after, painted_type_path,
     rename_appearance_graphic_symbol, shown_graphic_symbols, shows_placed_document, takes_three_d_art, three_d_document,
 };
 pub use solids::{

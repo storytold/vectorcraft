@@ -157,6 +157,26 @@ fn a_glyph_whose_colr_layers_dont_read_keeps_its_outline() {
     let l = layout(&fonts, &TextObject::point(Point::ZERO, &SVG_CHAR.to_string(), style(Color::BLACK)));
     assert!(l.glyphs[0].colour.is_none() && !l.glyphs[0].outline.elements().is_empty());
     assert!(!fonts.is_svg_glyph(l.glyphs[0].font_id, l.glyphs[0].gid));
+    assert!(fonts.has_layers_or_bitmap(l.glyphs[0].font_id, l.glyphs[0].gid), "a writer may still draw the layers");
+    assert!(!fonts.has_layers_or_bitmap(u32::MAX, l.glyphs[0].gid), "no such face");
+}
+
+/// A glyph with an SVG document and a bitmap comes from the document.
+#[test]
+fn a_bitmap_beside_an_svg_document_is_not_what_a_writer_draws() {
+    use crate::test_fonts::{colour_bitmap_family, colour_bitmap_font, with_tables};
+    set_svg_glyph_reader(reader);
+    let g = gid(SVG_CHAR);
+    let svg = svg_font(FAMILY, &[(g, g, &document(""))]).unwrap();
+    let svg = skrifa::FontRef::new(&svg).unwrap().table_data(skrifa::Tag::new(b"SVG ")).unwrap().as_bytes().to_vec();
+    let bitmaps = colour_bitmap_font(true).unwrap();
+    for (table, drawn) in [(None, true), (Some(svg), false)] {
+        let fonts = FontDb::with_font_dirs(vec![]);
+        assert_eq!(fonts.add_font(with_tables(&bitmaps, &[(b"SVG ", table)]).unwrap()), 1);
+        let st = CharStyle { font_family: colour_bitmap_family(true).into(), ..CharStyle::default() };
+        let l = layout(&fonts, &TextObject::point(Point::ZERO, &SVG_CHAR.to_string(), st));
+        assert_eq!(fonts.has_layers_or_bitmap(l.glyphs[0].font_id, l.glyphs[0].gid), drawn);
+    }
 }
 
 /// A glyph in the text's stroke colour follows the stroke: added later, it shows.

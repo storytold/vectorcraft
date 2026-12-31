@@ -1404,36 +1404,8 @@ const CLIP_WORK: usize = 1 << 22;
 /// The windings of the pieces add up to the product of the two outlines' windings, so holes stay open.
 /// Returns an empty exact outline when no mask contour meets the path, or `None` when a piece is
 /// refused or takes more than [`CLIP_WORK`].
-pub(super) fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule) -> Option<Outline> {
-    let Some(bounds) = path.bounds() else { return Some(Outline { path: PathData::default(), exact: true }) };
-    let near = contours_in_bounds(mask, bounds);
-    let mask = near.as_ref().unwrap_or(mask);
-    if mask.is_empty() {
-        return Some(Outline { path: PathData::default(), exact: true });
-    }
-    let is_hole = |sp: &SubPath| sp.signed_area() < 0.0;
-    let mut holes = path.subpaths.iter().any(is_hole);
-    let mut work = CLIP_WORK;
-    let mut clipped = if let Ok(path) = clip_contours(path, mask, rule, &mut work) {
-        Outline { path, exact: true }
-    } else {
-        let mask = clockwise_outline(mask, rule);
-        if mask.path.is_empty() {
-            return None;
-        }
-        holes |= mask.path.subpaths.iter().any(is_hole);
-        work = CLIP_WORK;
-        let mut out = PathData::default();
-        for sp in mask.path.subpaths {
-            let hole = is_hole(&sp);
-            let mut inside = clip_contours(path, &PathData::single(sp), FillRule::NonZero, &mut work).ok()?;
-            if hole {
-                inside.reverse();
-            }
-            out.subpaths.extend(inside.subpaths);
-        }
-        Outline { path: out, exact: mask.exact }
-    };
+fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule) -> Option<Outline> {
+    let (mut clipped, holes) = clipped_pieces(path, mask, rule, None)?;
     if holes {
         // An outer piece and the piece of its hole can share an edge along the mask. Growing the
         // clip would open a strip between them, so the pieces are joined where they can be.
@@ -1443,6 +1415,114 @@ pub(super) fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule)
         }
     }
     Some(clipped)
+}
+
+/// The most pairs of overlapping edges ([`overlaps_within`]) in one sweep that finds where art shows.
+/// A path operation takes far more, but a sweep of millions of crossings takes minutes.
+pub(super) const MAX_SHOWN_PAIRS: usize = 1 << 16;
+
+/// [`clip_by_contours`] for finding where art shows: `mask` is not resolved as a whole when that
+/// takes more than [`MAX_SHOWN_PAIRS`], and pieces that share an edge are not joined. The area can
+/// then take in gaps of `mask`.
+pub(super) fn clip_shown(path: &PathData, mask: &PathData, rule: FillRule) -> Option<PathData> {
+    clipped_pieces(path, mask, rule, Some(MAX_SHOWN_PAIRS)).map(|(clipped, _)| clipped.path)
+}
+
+/// The pieces of [`clip_by_contours`] before they are joined, and whether some of them can be holes.
+/// With `most`, the sweeps of the whole mask take at most that many pairs of overlapping edges
+/// together, and a mask with more is covered by its contours ([`cover_by_contours`]).
+fn clipped_pieces(path: &PathData, mask: &PathData, rule: FillRule, most: Option<usize>) -> Option<(Outline, bool)> {
+    let nothing = || Some((Outline { path: PathData::default(), exact: true }, false));
+    let Some(bounds) = path.bounds() else { return nothing() };
+    let near = contours_in_bounds(mask, bounds);
+    let mask = near.as_ref().unwrap_or(mask);
+    if mask.is_empty() {
+        return nothing();
+    }
+    let is_hole = |sp: &SubPath| sp.signed_area() < 0.0;
+    let holes = path.subpaths.iter().any(is_hole);
+    // Each contour of `path` takes a sweep of the whole mask, and resolving the mask takes one.
+    let (clips_whole, resolves) = most.map_or((true, true), |most| {
+        let pairs = overlaps_within(mask, most);
+        (pairs.is_some_and(|pairs| pairs.saturating_mul(path.subpaths.len()) <= most), pairs.is_some())
+    });
+    if clips_whole && let Ok(path) = clip_contours(path, mask, rule, &mut { CLIP_WORK }) {
+        return Some((Outline { path, exact: true }, holes));
+    }
+    let mask = if resolves { clockwise_outline(mask, rule) } else { cover_by_contours(mask, rule) };
+    if mask.path.is_empty() {
+        return None;
+    }
+    let holes = holes || mask.path.subpaths.iter().any(is_hole);
+    let mut work = CLIP_WORK;
+    let mut out = PathData::default();
+    for sp in mask.path.subpaths {
+        let hole = is_hole(&sp);
+        let mut inside = clip_contours(path, &PathData::single(sp), FillRule::NonZero, &mut work).ok()?;
+        if hole {
+            inside.reverse();
+        }
+        out.subpaths.extend(inside.subpaths);
+    }
+    Some((Outline { path: out, exact: mask.exact }, holes))
+}
+
+/// The most boxes that [`overlaps_within`] compares.
+const MAX_COMPARED: usize = 1 << 24;
+
+/// The pairs of edges of `path`, closed for a fill, whose boxes overlap or touch, which is the most
+/// places where they cross but for curves that cross more than once. `None` for more than `most`,
+/// and when counting them takes more than [`MAX_COMPARED`].
+pub(super) fn overlaps_within(path: &PathData, most: usize) -> Option<usize> {
+    let hull = |c: craft_geom::CubicBez| Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
+    let closed = path.subpaths.iter().map(SubPath::closed_for_fill);
+    let mut boxes: Vec<Rect> = closed.flat_map(|sp| (0..sp.segment_count()).map(|i| hull(sp.segment(i))).collect::<Vec<_>>()).collect();
+    // Going across the shorter sides of the boxes keeps few of them open at a time.
+    if boxes.iter().map(Rect::width).sum::<f64>() > boxes.iter().map(Rect::height).sum::<f64>() {
+        for b in &mut boxes {
+            *b = Rect::new(b.y0, b.x0, b.y1, b.x1);
+        }
+    }
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let (mut open, mut overlaps, mut compared): (Vec<Rect>, usize, usize) = (vec![], 0, 0);
+    for b in boxes {
+        compared += open.len();
+        open.retain(|o| o.x1 >= b.x0);
+        overlaps += open.iter().filter(|o| o.y0 <= b.y1 && b.y0 <= o.y1).count();
+        if overlaps > most || compared > MAX_COMPARED {
+            return None;
+        }
+        open.push(b);
+    }
+    Some(overlaps)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pairs of overlapping edges in the intersections that [`intersect`] made on this thread,
+    /// `None` while nothing counts them ([`swept_pairs`]).
+    static SWEPT_PAIRS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `find` returns, and how many pairs of overlapping edges the intersections it makes sweep.
+#[cfg(test)]
+pub(super) fn swept_pairs<T>(find: impl FnOnce() -> T) -> (T, usize) {
+    SWEPT_PAIRS.set(Some(0));
+    let found = find();
+    (found, SWEPT_PAIRS.take().unwrap())
+}
+
+/// The part of `a` inside `b`, each filled by its rule.
+pub(super) fn intersect(a: (&PathData, FillRule), b: (&PathData, FillRule), precision: f64) -> Result<PathData, po::PathOpsError> {
+    let inside = po::try_boolean(a.0, a.1, b.0, b.1, po::BoolOp::Intersect, precision);
+    #[cfg(test)]
+    if inside.is_ok()
+        && let Some(swept) = SWEPT_PAIRS.get()
+    {
+        let both = PathData::new(a.0.subpaths.iter().chain(&b.0.subpaths).cloned().collect());
+        SWEPT_PAIRS.set(Some(swept + overlaps_within(&both, MAX_COMPARED).unwrap_or(MAX_COMPARED)));
+    }
+    inside
 }
 
 /// Each contour of outline `path` inside `mask`, running the way it does in `path`. Takes the
@@ -1465,7 +1545,7 @@ fn clip_contours(path: &PathData, mask: &PathData, rule: FillRule, work: &mut us
         }
         // A sweep of a few anchors costs about as much as one of 16.
         *work = work.checked_sub(anchors + 16).ok_or(po::PathOpsError::TooComplex)?;
-        let mut inside = clockwise(po::try_boolean(&one, FillRule::NonZero, mask, rule, po::BoolOp::Intersect, THIN)?);
+        let mut inside = clockwise(intersect((&one, FillRule::NonZero), (mask, rule), THIN)?);
         *work = work.checked_sub(inside.anchor_count()).ok_or(po::PathOpsError::TooComplex)?;
         if hole {
             inside.reverse();
@@ -1641,16 +1721,20 @@ fn is_simple(sp: &SubPath, resolved: &PathData) -> bool {
 }
 
 /// The area `path` fills by `rule`, as closed non-zero contours, the outer ones clockwise. A path
-/// that crosses itself too often to resolve is covered by its subpaths, each resolved on its own
-/// (holes are filled). A subpath that cannot be resolved is covered by its bounds. Empty for a
-/// path without an area at [`THIN`] precision or with a coordinate that isn't finite. A canceled
-/// operation leaves subpaths out.
+/// that crosses itself too often to resolve is covered by its subpaths ([`cover_by_contours`]).
+/// Empty for a path without an area at [`THIN`] precision or with a coordinate that isn't finite.
 fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
     match po::try_unite_all_with(&[(path, rule)], THIN) {
-        Ok(p) => return Outline { path: clockwise(p), exact: true },
-        Err(po::PathOpsError::NonFinite) => return Outline { path: PathData::default(), exact: true },
-        Err(_) => {}
+        Ok(p) => Outline { path: clockwise(p), exact: true },
+        Err(po::PathOpsError::NonFinite) => Outline { path: PathData::default(), exact: true },
+        Err(_) => cover_by_contours(path, rule),
     }
+}
+
+/// The area `path` fills by `rule`, covered by its subpaths, each resolved on its own (holes are
+/// filled). A subpath that cannot be resolved is covered by its bounds. A canceled operation leaves
+/// subpaths out.
+fn cover_by_contours(path: &PathData, rule: FillRule) -> Outline {
     // Under the non-zero rule, simple contours that all run the same way cancel nowhere: together
     // they cover what the path fills.
     let (mut left, mut right) = (false, false);
@@ -1680,7 +1764,7 @@ fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
 }
 
 /// Keeps contours whose bounds overlap `bounds` with positive area. Returns `None` if all overlap.
-fn contours_in_bounds(path: &PathData, bounds: Rect) -> Option<PathData> {
+pub(super) fn contours_in_bounds(path: &PathData, bounds: Rect) -> Option<PathData> {
     let meets = |sp: &&SubPath| PathData::single((*sp).clone()).bounds().is_some_and(|b| b.intersect(bounds).area() > 0.0);
     let near: Vec<SubPath> = path.subpaths.iter().filter(meets).cloned().collect();
     (near.len() < path.subpaths.len()).then(|| PathData::new(near))
@@ -3208,6 +3292,68 @@ mod tests {
                 assert_eq!(shown_on(&shown, Some(&[page]), usize::MAX), painted, "{page:?}");
             }
         }
+    }
+
+    /// The 900 bars across and 1,000 down that a clipping path shows have 3.6 million crossing pairs of
+    /// edges. Finding where they show, and that they do, sweeps a small part of those.
+    #[test]
+    fn finding_where_complex_art_shows_sweeps_few_of_its_crossings() {
+        let clip = ClipArea::new(shapes::rectangle(Rect::new(100.0, 100.0, 2000.0, 1000.0)), FillRule::NonZero);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let shown = clip.cut(vec![ReplacedArt::filling(crossing_bars(false), rule).unwrap()]);
+            let ((), pairs) = swept_pairs(|| assert_shows_in(&shown, Rect::new(100.0, 100.0, 1100.0, 1000.0)));
+            assert!(pairs > 0 && pairs < 2 * MAX_SHOWN_PAIRS, "{rule:?}: {pairs} pairs for the bounds");
+            let (on_page, pairs) = swept_pairs(|| shown_on(&shown, None, usize::MAX));
+            assert!(on_page, "{rule:?}");
+            assert!(pairs > 0 && pairs < 2 * MAX_SHOWN_PAIRS, "{rule:?}: {pairs} pairs for the page");
+        }
+    }
+
+    /// Edges whose boxes overlap or touch are counted up to the limit: 4 pairs at the corners of each
+    /// bar and 4 where two bars cross. Bars side by side count alike in both directions.
+    #[test]
+    fn overlapping_edges_are_counted_up_to_a_limit() {
+        let bars = |down: bool, count: u32| {
+            let bar = |i: u32| {
+                let at = f64::from(2 * i);
+                shapes::rectangle(if down { Rect::new(at, 0.0, at + 1.0, 9000.0) } else { Rect::new(-9000.0, at, -1.0, at + 1.0) }).subpaths
+            };
+            PathData::new((0..count).flat_map(bar).collect())
+        };
+        let mut cross = shapes::rectangle(Rect::new(0.0, 4.0, 10.0, 6.0));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(4.0, 0.0, 6.0, 10.0)).subpaths);
+        assert_eq!(overlaps_within(&cross, 12), Some(12));
+        assert_eq!(overlaps_within(&cross, 11), None);
+        let (mut across, down) = (bars(false, 3000), bars(true, 3000));
+        assert_eq!(overlaps_within(&across, usize::MAX), Some(12_000));
+        assert_eq!(overlaps_within(&down, usize::MAX), Some(12_000));
+        // Side by side, one of the two sets stays open in either direction: too many boxes to compare.
+        across.subpaths.extend(down.subpaths);
+        assert_eq!(overlaps_within(&across, usize::MAX), None);
+    }
+
+    /// A clipping path with few crossings is resolved, so a hole in it stays open for art of one
+    /// contour and for art of so many contours that each cannot take a sweep of the whole path.
+    #[test]
+    fn a_shown_clip_with_few_crossings_keeps_its_holes() {
+        use craft_geom::{Point, Shape};
+
+        let mut mask = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        mask.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)).subpaths);
+        let one = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let mut many = one.clone();
+        many.subpaths.extend((0..60).flat_map(|i| shapes::rectangle(Rect::new(10.0, 10.0 + f64::from(i), 90.0, 11.0 + f64::from(i))).subpaths));
+        for (art, most) in [(&one, MAX_SHOWN_PAIRS), (&many, 100)] {
+            let (inside, _) = clipped_pieces(art, &mask, FillRule::EvenOdd, Some(most)).unwrap();
+            assert!(inside.exact);
+            let inside = inside.path.to_bezpath();
+            assert_ne!(inside.winding(Point::new(15.5, 50.5)), 0, "the ring, {most} pairs");
+            assert_eq!(inside.winding(Point::new(50.5, 50.5)), 0, "the hole, {most} pairs");
+        }
+        // With more crossings than the limit, the contours stand in for the path and fill its hole.
+        let (covered, _) = clipped_pieces(&one, &mask, FillRule::EvenOdd, Some(7)).unwrap();
+        assert!(!covered.exact);
+        assert_ne!(covered.path.to_bezpath().winding(Point::new(50.5, 50.5)), 0);
     }
 
     /// A gradient path with a ring beside bars too complex to resolve does not show in the hole of the

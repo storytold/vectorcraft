@@ -377,43 +377,85 @@ fn a_screen_gradient_along_a_stroke_draws_in_cmyk_with_overprint_enabled() {
 }
 
 #[test]
-fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb_or_spot_ink() {
-    for (mode, end, spot) in [(ColorMode::Rgb, Color::rgb(1.0, 0.0, 0.0), false), (ColorMode::Cmyk, YELLOW, true)] {
-        let mut d = magenta(mode);
-        let mut gradient = ramp(CYAN, end);
-        gradient.stops[0].offset = 0.6;
-        if spot {
-            d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(end), global: true, spot: true });
-            // The last side of the square is entirely in the spot ink.
-            gradient.stops[1].offset = 0.7;
-            gradient.stops[1].swatch = Some("Stroke Ink".into());
-        }
-        let mut n = square(20.0, 60.0, Paint::None);
-        n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
-        let stroke = n.appearance.stroke_mut().unwrap();
-        (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb() {
+    let mut d = magenta(ColorMode::Rgb);
+    let mut gradient = ramp(CYAN, Color::rgb(1.0, 0.0, 0.0));
+    gradient.stops[0].offset = 0.6;
+    add(&mut d, overprinting_along(gradient));
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("/C0[1 0 0 0]/C1[1 0 0 0]"), "{pdf}");
+    assert!(!pdf.contains("/DeviceN"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+/// The outline of a square of 60 points in `gradient`, which overprints and runs along it.
+fn overprinting_along(gradient: Gradient) -> Node {
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+    n
+}
+
+/// Adds the spot swatch "Stroke Ink" of `color`.
+fn add_stroke_ink(d: &mut Document, color: Color) {
+    d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+}
+
+/// Every slice along a stroke is written in the inks of the whole gradient, the ones between two stops and
+/// the ones in one color too.
+#[test]
+fn the_slices_of_a_spot_gradient_along_a_stroke_are_in_the_inks_of_the_whole_gradient() {
+    let mut d = magenta(ColorMode::Cmyk);
+    add_stroke_ink(&mut d, YELLOW);
+    // The first two sides of the square are cyan alone, and the last one is the spot ink alone.
+    let mut gradient = ramp(CYAN, YELLOW);
+    gradient.stops[0].offset = 0.6;
+    gradient.stops[1] = GradientStop { offset: 0.7, ..spot_stop("Stroke Ink", 1.0, 1.0) };
+    add(&mut d, overprinting_along(gradient));
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Stroke#20Ink"]), "{pdf}");
+    assert!(pdf.contains("/C0[1 0]/C1[1 0]") && pdf.contains("/C0[0 1]/C1[0 1]"), "{pdf}");
+    assert!(!pdf.contains("/C0[1 0 0 0]"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+/// A side of a square stroke that ends between two stops has the tints of the ink there. The ends of the
+/// slices across it have the tint of the ink at a midpoint off center.
+#[test]
+fn the_slices_of_a_spot_gradient_have_its_tints_between_the_stops() {
+    let stops = vec![spot_stop("Stroke Ink", 0.0, 1.0), spot_stop("Stroke Ink", 1.0, 0.5)];
+    let mut moved = stops.clone();
+    moved[0].midpoint = 0.25;
+    for (mode, stops, tints) in [
+        (StrokeGradientMode::Along, stops, vec!["/C0[1]/C1[0.875]", "/C0[0.875]/C1[0.75]", "/C0[0.75]/C1[0.625]", "/C0[0.625]/C1[0.5]"]),
+        (StrokeGradientMode::Across, moved, vec!["/Bounds[0.25]", "/C0[1]/C1[0.75]", "/C0[0.75]/C1[0.5]"]),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        add_stroke_ink(&mut d, YELLOW);
+        let mut n = overprinting_along(Gradient { stops, ..ramp(YELLOW, YELLOW) });
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
         add(&mut d, n);
         let r = export_with_report(&d, &options()).unwrap();
         let pdf = text(&r);
-        assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("/C0[1 0 0 0]/C1[1 0 0 0]"), "{pdf}");
-        assert!(!pdf.contains(CYAN_ALONE), "{pdf}");
-        if spot {
-            assert!(pdf.contains("/Separation/Stroke#20Ink"), "{pdf}");
-        } else {
-            assert!(!pdf.contains("/DeviceN"), "{pdf}");
-        }
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "spot ink: {spot}: {:?}", r.warnings);
+        let missing: Vec<_> = tints.into_iter().filter(|tint| !pdf.contains(tint)).collect();
+        assert!(missing.is_empty(), "{mode:?}: {missing:?} in {pdf}");
+        assert!(pdf.contains("/Separation/Stroke#20Ink"), "{mode:?}: {pdf}");
+        assert!(!pdf.contains("/ColorSpace/DeviceCMYK"), "{mode:?}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{mode:?}: {:?}", r.warnings);
     }
 }
 
-/// Every slice across a stroke has all the stops, so it is written in the spot ink. Along a stroke, the
-/// sides of a square between two stops are in process colors.
+/// The slices of a spot gradient along or across a stroke are in the spot ink. They knock out where the
+/// stroke is translucent.
 #[test]
-fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_translucent_one() {
+fn a_spot_gradient_overprints_along_and_across_a_stroke_and_warns_in_a_translucent_one() {
     for (case, mode, opacity, start, warnings) in [
         ("across", StrokeGradientMode::Across, 1.0, CYAN, 0),
         ("translucent across", StrokeGradientMode::Across, 0.5, CYAN, 1),
-        ("along, tints of the spot ink alone", StrokeGradientMode::Along, 1.0, YELLOW, 1),
+        ("along, tints of the spot ink alone", StrokeGradientMode::Along, 1.0, YELLOW, 0),
     ] {
         let mut d = magenta(ColorMode::Cmyk);
         d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(YELLOW), global: true, spot: true });
@@ -432,7 +474,7 @@ fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_transl
         assert!(pdf.contains("/Stroke#20Ink"), "{case}: {pdf}");
         // The process inks beside a spot ink name their own color space in the attributes of a DeviceN one.
         let shadings = pdf.replace("/Process<</ColorSpace/DeviceCMYK", "");
-        assert_eq!(shadings.contains("/ColorSpace/DeviceCMYK"), mode == StrokeGradientMode::Along, "{case}: {pdf}");
+        assert!(!shadings.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{case}: {:?}", r.warnings);
     }
 }
@@ -1231,7 +1273,7 @@ fn gradients_and_meshes_over_other_brush_art_cover_its_spot_inks() {
         ("an image of another spot ink", square(0.0, 10.0, paint(Gradient { dither: true, ..spot_ramp("Ink") })), vec![spot]),
         ("the same spot ink", square(0.0, 10.0, paint(spot_ramp("Under"))), vec![process]),
         ("across a stroke", outlined(ramp(CYAN, TINT), StrokeGradientMode::Across), vec![process]),
-        ("along a stroke", outlined(spot_ramp("Ink"), StrokeGradientMode::Along), vec![spot, process]),
+        ("along a stroke", outlined(spot_ramp("Ink"), StrokeGradientMode::Along), vec![spot]),
         ("a mesh", two_patches(&clear, &Paint::solid(CYAN), 1.0), vec![process]),
         ("a see-through mesh", two_patches(&clear, &Paint::solid(CYAN), half), vec![process]),
         ("a see-through mesh of another spot ink", two_patches(&clear, &full("Ink"), half), vec![spot]),
@@ -1911,7 +1953,7 @@ fn an_overprinting_paint_of_a_blending_object_sets_only_its_own_inks() {
 
 /// An opaque gradient without ink is written as an image where it is dithered or freeform. In an overprinting
 /// fill of an object with a blend mode it is a solid color instead, because an image would knock out the inks
-/// below. One that fades knocks them out, with a warning.
+/// below.
 #[test]
 fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_object() {
     let kind = |kind| paint(Gradient { kind, dither: true, ..ramp(NONE, NONE) });
@@ -1940,11 +1982,165 @@ fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_obje
         let pdf = text(&written(&own, false));
         assert!(!pdf.contains("0 0 0 0 k") && pdf.contains("/Subtype/Image"), "{case}, knocks out: {pdf}");
     }
+}
+
+/// A gradient of `kind` without ink whose second stop is clear.
+fn fading(kind: GradientKind) -> Gradient {
+    let mut g = Gradient { kind, ..ramp(NONE, NONE) };
+    g.stops[1].opacity = 0.0;
+    g
+}
+
+/// The page with `n` in Screen over magenta, and how often it warns that a gradient knocks out.
+fn screened(mut n: Node) -> (String, usize) {
+    n.blend = BlendMode::Screen;
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    (text(&r), count(&r, GRADIENTS_KNOCK_OUT))
+}
+
+/// Whether the page `pdf` of [`screened`] has an alpha soft mask beside that of its own group, which a blend
+/// mode on the page opens in a CMYK document.
+fn masked(pdf: &str) -> bool {
+    pdf.matches("/S/Alpha").count() > 1
+}
+
+/// In an overprinting fill of an object with a blend mode, a gradient without ink that fades is a solid color
+/// without ink through a soft mask of its opacities. The mask is a shading where one can hold the gradient,
+/// also for a dithered one, and an image otherwise.
+#[test]
+fn a_fading_inkless_gradient_of_a_blending_object_is_a_color_through_a_mask() {
+    let points = [(30.0, 1.0), (70.0, 0.0)].map(|(at, opacity)| FreeformPoint { opacity, ..FreeformPoint::new(Point::new(at, at), NONE) });
+    let mut freeform = GradientPaint::new(fading(GradientKind::Freeform));
+    freeform.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    for (case, own, image) in [
+        ("linear", paint(fading(GradientKind::Linear)), false),
+        ("radial", paint(fading(GradientKind::Radial)), false),
+        ("conic", paint(fading(GradientKind::Conic)), false),
+        ("dithered", paint(Gradient { dither: true, ..fading(GradientKind::Linear) }), false),
+        ("repeating", paint(Gradient { spread: GradientSpread::Repeat, ..fading(GradientKind::Linear) }), false),
+        ("diamond", paint(fading(GradientKind::Diamond)), true),
+        ("freeform", Paint::Gradient(Box::new(freeform)), true),
+    ] {
+        let written = |overprint: bool| {
+            let mut n = square(20.0, 60.0, own.clone());
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            screened(n)
+        };
+        let (pdf, knock_outs) = written(true);
+        assert!(pdf.contains("0 0 0 0 k") && masked(&pdf), "{case}: {pdf}");
+        assert_eq!((pdf.contains("/Subtype/Image"), knock_outs), (image, 0), "{case}: {pdf}");
+        let (pdf, _) = written(false);
+        assert!(!pdf.contains("0 0 0 0 k") && !masked(&pdf), "{case}, knocks out: {pdf}");
+    }
+}
+
+/// The stroke of an object with a blend mode and its characters keep the inks below a gradient without ink
+/// that fades, as its fill does: also a gradient along or across the stroke, and characters stay type.
+#[test]
+fn a_fading_inkless_gradient_in_a_stroke_or_type_of_a_blending_object_is_a_color_through_a_mask() {
+    for mode in [StrokeGradientMode::Within, StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(fading(GradientKind::Linear)), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (mode, true);
+        let (pdf, knock_outs) = screened(n);
+        assert!(pdf.contains("0 0 0 0 K") && masked(&pdf), "{mode:?}: {pdf}");
+        assert_eq!(knock_outs, 0, "{mode:?}");
+    }
     for dither in [false, true] {
-        let mut fading = Gradient { dither, ..ramp(NONE, NONE) };
-        fading.stops[1].opacity = 0.0;
-        let r = written(&paint(fading), true);
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "dither: {dither}: {:?}", r.warnings);
+        let fill = paint(Gradient { dither, ..fading(GradientKind::Linear) });
+        let style = CharStyle { size: 40.0, fill, overprint_fill: true, ..Default::default() };
+        let (pdf, knock_outs) = screened(Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "M", style)))));
+        assert!(pdf.contains("0 0 0 0 k") && masked(&pdf) && pdf.contains("/ToUnicode"), "dither: {dither}: {pdf}");
+        assert_eq!(knock_outs, 0, "dither: {dither}");
+    }
+}
+
+/// A type object's own fill and the stroke of its characters keep the inks below a gradient without ink that
+/// fades too, also where a repeating gradient fills the outline of a stroke in type that is scaled up.
+#[test]
+fn a_fading_inkless_gradient_in_the_own_fill_or_character_stroke_of_type_is_a_color_through_a_mask() {
+    let type_at = |style: CharStyle, scale: f64| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "M", CharStyle { size: 40.0 / scale, fill: Paint::None, ..style });
+        t.xf *= craft_geom::Affine::scale(scale);
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let stroked = |spread: GradientSpread, scale: f64| {
+        let stroke = paint(Gradient { spread, ..fading(GradientKind::Linear) });
+        type_at(CharStyle { stroke, stroke_width: 3.0 / scale, overprint_stroke: true, ..Default::default() }, scale)
+    };
+    let mut filled = type_at(CharStyle::default(), 1.0);
+    filled.appearance = Appearance::basic(paint(fading(GradientKind::Linear)), Paint::None, 0.0).into();
+    filled.appearance.fill_mut().unwrap().overprint = true;
+    for (case, n) in [
+        ("the type's own fill", filled),
+        ("a character stroke", stroked(GradientSpread::Pad, 1.0)),
+        ("a repeating character stroke", stroked(GradientSpread::Repeat, 1.0)),
+        ("a repeating character stroke scaled up", stroked(GradientSpread::Repeat, 3.0)),
+    ] {
+        let (pdf, knock_outs) = screened(n);
+        assert!((pdf.contains("0 0 0 0 k") || pdf.contains("0 0 0 0 K")) && masked(&pdf), "{case}: {pdf}");
+        assert_eq!(knock_outs, 0, "{case}");
+    }
+}
+
+/// Color glyphs paint themselves, whatever the fill of their characters, so the soft mask of a gradient
+/// without ink that fades does not cover them: they are drawn as images after it, and not as text in it.
+#[test]
+fn color_glyphs_are_not_in_the_mask_of_a_fading_inkless_gradient() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(true).unwrap());
+    let written = |text: &str, fill: Gradient| {
+        let family = colour_bitmap_family(true).into();
+        let style = CharStyle { size: 40.0, font_family: family, fill: paint(fill), overprint_fill: true, ..Default::default() };
+        screened(Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), text, style)))))
+    };
+    for (text, plain_type) in [(COLOUR_CHAR.to_string(), false), (format!("M{COLOUR_CHAR}"), true)] {
+        // A color glyph written as text is an image in a Type 3 font.
+        let (pdf, _) = written(&text, ramp(NONE, NONE));
+        assert!(pdf.contains("/Type3") && !masked(&pdf), "{text}, opaque: {pdf}");
+        let (pdf, knock_outs) = written(&text, fading(GradientKind::Linear));
+        // The mask is around the outline of the other character, and a color glyph has none.
+        assert_eq!(pdf.contains("0 0 0 0 k") && masked(&pdf), plain_type, "{text}: {pdf}");
+        assert!(pdf.contains("/Subtype/Image"), "{text}: {pdf}");
+        assert_eq!((pdf.contains("/Type3"), pdf.contains("/ToUnicode"), knock_outs), (false, plain_type, 0), "{text}: {pdf}");
+    }
+}
+
+/// The mask of a stroke's gradient that is drawn as an image covers what the stroke paints, whatever its miter
+/// limit.
+#[test]
+fn the_mask_image_of_a_strokes_inkless_gradient_covers_the_stroke_alone() {
+    let widths = [2.0, 20.0].map(|miter_limit| {
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(fading(GradientKind::Diamond)), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.miter_limit, stroke.overprint) = (miter_limit, true);
+        let (pdf, _) = screened(n);
+        assert!(masked(&pdf), "miter limit {miter_limit}: {pdf}");
+        let width = pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next());
+        width.and_then(|digits| digits.parse::<u32>().ok()).unwrap()
+    });
+    assert_eq!(widths[0], widths[1]);
+}
+
+/// A fill or stroke below 100% opacity in an object with a blend mode keeps the inks below a gradient without
+/// ink too, where the gradient is drawn in a clipped area or in slices.
+#[test]
+fn a_see_through_paint_of_an_inkless_gradient_in_a_blending_object_does_not_knock_out() {
+    let mut filled = square(20.0, 60.0, paint(Gradient { dither: true, ..ramp(NONE, NONE) }));
+    let fill = filled.appearance.fill_mut().unwrap();
+    (fill.opacity, fill.overprint) = (0.5, true);
+    let mut stroked = square(20.0, 60.0, Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, paint(ramp(NONE, NONE)), 8.0).into();
+    let stroke = stroked.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.opacity, stroke.overprint) = (StrokeGradientMode::Along, 0.5, true);
+    for (case, n, color) in [("a fill", filled, "0 0 0 0 k"), ("a stroke", stroked, "0 0 0 0 K")] {
+        let (pdf, knock_outs) = screened(n);
+        assert!(pdf.contains(color) && !pdf.contains("/Subtype/Image") && !pdf.contains("/ShadingType"), "{case}: {pdf}");
+        assert_eq!(knock_outs, 0, "{case}");
     }
 }
 
