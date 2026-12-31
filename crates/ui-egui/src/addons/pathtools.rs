@@ -37,7 +37,7 @@ use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, par
 
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::open_held;
-use crate::dialogs::tool_options::ToolRows;
+use crate::dialogs::tool_options::{ToolRows, default_options};
 use crate::edits::{EditPath, apply_event};
 use crate::field_grid::{NARROW_PANEL, controls_line};
 use crate::menus::{Sep, c, cp};
@@ -400,6 +400,19 @@ fn options_fields(app: &VectorcraftApp, tool: &str) -> DialogFields {
     fields
 }
 
+/// The values Reset gives the `params` rows of the options dialog of `tool`.
+fn default_fields(tool: &str, params: &[Param]) -> DialogFields {
+    if tool == measure_inspect::ID {
+        return DialogFields::from_pairs([(CURVE_NORMAL_DIVISIONS, FieldValue::Int(i64::from(measure_inspect::DIVISIONS)))]);
+    }
+    let defaults = fields_of(&default_options(tool));
+    let mut fields = DialogFields::new();
+    for (key, value) in defaults.iter().filter(|(key, _)| params.iter().any(|row| row.key == *key)) {
+        fields.set(key, value.clone());
+    }
+    fields
+}
+
 /// OK of Measure & Inspect Tool Options: stores the number of divisions unless it is the stored one. `prefs.set` refuses
 /// a value outside the range.
 fn set_curve_normal_divisions(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
@@ -423,14 +436,15 @@ fn save_curve_normal_divisions(app: &mut vectorcraft_ui_dialogs::VectorcraftApp,
 }
 
 /// Open the options of add-on tool `tool` with its current values. OK sets them; when one is refused, the dialog
-/// stays open with the reason.
+/// stays open with the reason. Reset puts the defaults in the fields.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let title = crate::dialogs::tool_options::title(tool);
     let ToolRows { params, fields, .. } = rows(app, tool);
+    let defaults = default_fields(tool, &params);
     let tool = tool.to_owned();
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        ParamDialog::new(KIND, Label::from(title.clone()), params.clone()).values(Bind::bound(fields))
+        ParamDialog::new(KIND, Label::from(title.clone()), params.clone()).values(Bind::bound(fields)).reset_to(defaults.clone()).reset_button(true)
     });
     open_held(app, dialog, move |app, answer| {
         if tool == measure_inspect::ID {

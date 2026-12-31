@@ -307,7 +307,7 @@ pub fn outlined_stroke(
             1 => pieces.remove(0),
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
-        let art = d.reid_drawn(art);
+        let art = vectorcraft_brush::reid_drawn(d, art);
         let mut art = with_transparency(d, art, st.opacity, blend);
         if !st.effects.is_empty() {
             if !art.appearance.effects.is_empty() {
@@ -511,8 +511,9 @@ fn outlined_row(
 /// image ([`PlacedImage::placed`](vectorcraft_render::effects::PlacedImage::placed)). `None` when it has no
 /// stroke to outline or cannot be placed.
 fn outlined_image(d: &mut Document, brushes: &[vectorcraft_brush::Brush], image: &vectorcraft_render::effects::PlacedImage) -> Result<Option<Node>> {
+    let first = d.peek_next_id();
     let art = outline_strokes(d, brushes, &image.art)?;
-    Ok(art.and_then(|art| image.placed(d, art, usize::MAX)))
+    Ok(art.and_then(|art| image.placed(d, art, first, usize::MAX)))
 }
 
 /// The art the canvas draws for path `source`, which its effects make into separate objects
@@ -521,8 +522,9 @@ fn outlined_image(d: &mut Document, brushes: &[vectorcraft_brush::Brush], image:
 fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
     stand_in_once(&mut art, source);
+    let first = d.peek_next_id();
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(with_own_ids(d, art)))
+    Ok(Some(with_own_ids(d, art, first)))
 }
 
 /// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
@@ -737,10 +739,11 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     let Some(mut art) = vectorcraft_render::effects::evaluate_container(Some(&*d), n) else { return Ok(None) };
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
+    let first = d.peek_next_id();
     let (outlined, inks) = noting_inks(|| outline_member_strokes(d, brushes, &mut art));
     outlined?;
     note_inks(inks);
-    Ok(Some(with_own_ids(d, art)))
+    Ok(Some(with_own_ids(d, art, first)))
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The

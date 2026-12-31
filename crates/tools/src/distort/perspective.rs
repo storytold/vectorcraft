@@ -21,7 +21,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, CubicBez, ParamCurve, Point, Rect, Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeBoxes, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes};
 
 use crate::bbox::{Handle as BoxHandle, scale_for_drag};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -100,8 +100,7 @@ pub use craft_geom::Homography;
 
 mod tools;
 
-#[cfg(test)]
-use tools::resize_cursor;
+pub(crate) use tools::resize_cursor;
 pub use tools::{PerspectiveGridTool, PerspectiveSelectionTool};
 
 fn two() -> u8 {
@@ -522,14 +521,14 @@ impl PerspectiveGrid {
     /// Type is measured by its own box on the plane, symbol instances by the box of their symbols' art
     /// there, and images and placed documents by their frame. Leave out objects past the horizon.
     pub fn plane_bounds(&self, doc: &Document, ids: &[NodeId]) -> Option<(Plane, f64, Rect)> {
-        let symbols = doc.symbol_boxes();
+        let boxes = doc.node_boxes();
         let mut out: Option<(Plane, f64, Rect)> = None;
         for id in ids {
             let Some((pl, depth)) = self.attachment_of(doc, *id) else { continue };
             if out.is_some_and(|o| o.0 != pl) {
                 continue;
             }
-            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &symbols) else { continue };
+            let Ok(Some(b)) = self.bounds_at(doc, *id, (pl, depth), &boxes) else { continue };
             out = Some(match out {
                 Some((p, d, r)) => (p, d, r.union(b)),
                 None => (pl, depth, b),
@@ -539,9 +538,9 @@ impl PerspectiveGrid {
     }
 
     /// The bounds of object `id` on the plane and at the depth `at`; `None` when it has no geometry.
-    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), symbols: &SymbolBoxes) -> Result<Option<Rect>, PastHorizon> {
+    fn bounds_at(&self, doc: &Document, id: NodeId, at: (Plane, f64), boxes: &NodeBoxes) -> Result<Option<Rect>, PastHorizon> {
         let hi = self.homography_at(at.0, at.1).and_then(|h| h.inverse()).ok_or(PastHorizon)?;
-        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, symbols))
+        doc.node(id).map_or(Ok(None), |n| mapped_bounds(n, &hi, boxes.of(n)))
     }
 
     /// The objects among the `targets` of a selection ([`Self::selection_targets`]) that an edit of the
@@ -553,10 +552,10 @@ impl PerspectiveGrid {
         if targets.len() < 2 {
             return vec![];
         }
-        let symbols = doc.symbol_boxes();
+        let boxes = doc.node_boxes();
         let (mut past, mut others) = (vec![], false);
         for id in targets {
-            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &symbols)) {
+            match self.attachment_of(doc, *id).map(|at| self.bounds_at(doc, *id, at, &boxes)) {
                 Some(Err(PastHorizon)) => past.push(*id),
                 Some(Ok(None)) => {}
                 Some(Ok(Some(_))) | None => others = true,
@@ -1981,6 +1980,40 @@ mod tests {
                 assert!((a - b).abs() < 1e-6, "{xf:?}: {got:?}, not {want:?}");
             }
         }
+    }
+
+    /// The perspective box and the check for objects past the horizon measure a symbol's art once, until
+    /// the art changes.
+    #[test]
+    fn the_perspective_box_keeps_the_measurements_of_symbol_art() {
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+        let (mut d, path) = doc_with_rect();
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let square = |side: f64| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            std::sync::Arc::new(Node::path(NodeId(900), shape, vectorcraft_doc::Appearance::default_art()))
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: square(50.0) });
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 100.0)) })).unwrap();
+        grid(2).store(&mut d);
+        for id in [path, id] {
+            set_attachment(d.node_mut(id).unwrap(), Plane::Left, 0.0);
+        }
+        let g = PerspectiveGrid::current(&d);
+        let measured = |d: &Document| {
+            let before = vectorcraft_doc::art_boxes_measured();
+            let (_, _, b) = g.plane_bounds(d, &[id]).unwrap();
+            assert!(g.left_out(d, &[path, id]).is_empty(), "both are before the horizon");
+            (b, vectorcraft_doc::art_boxes_measured() - before)
+        };
+        let (small, first) = measured(&d);
+        assert_eq!(first, 1, "the first box measures the art, and the check after it does not");
+        assert_eq!(measured(&d), (small, 0));
+        d.symbols[0].art = square(80.0);
+        let (large, changed) = measured(&d);
+        assert_eq!(changed, 1, "changed art is measured again");
+        assert!(large.width() > small.width() && large.height() > small.height(), "{large:?} holds the larger art, unlike {small:?}");
     }
 
     /// The perspective box of an envelope is that of its surface, whatever size its content has, and a

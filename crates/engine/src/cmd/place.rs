@@ -2013,7 +2013,7 @@ fn blends(node: &Node) -> bool {
 fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<(Node, bool)> {
     super::colormgmt::place_colors(d, &mut src, &mut nodes);
     let (_, definition_blend_refused) = adopt::adopt(d, &src, &mut nodes, cmd)?;
-    let (mut children, threads) = copies(d, &nodes, &src.text_threads);
+    let (mut children, threads) = copies(d, &src, &nodes, &src.text_threads);
     d.text_threads.extend(threads);
     if let Some(r) = clip {
         children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
@@ -2972,7 +2972,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let (id, size, slice_ids) = s.edit("Place", |d, sel| {
         // Read before the replaced object goes: whether it is the clipping path of its clip.
         let clipped_by = old.filter(|old| d.parent_of(*old).and_then(|p| d.node(p)).and_then(Node::clipping_path).is_some_and(|c| c.id == *old));
-        // The replaced object goes first, so the names that it gives for missing graph designs are free.
+        // The replaced object goes first, so the names that it gives for missing resources are free.
         let replaced = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;

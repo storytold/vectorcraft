@@ -101,6 +101,10 @@ fn area_type_flows_around_a_replaced_nested_wrap_object() {
     let other = square(&mut s, 150.0);
     s.execute("symbol.update", &json!({"name": "Dot", "ids": [other.0]})).unwrap();
     assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![40.0], vec![20.0]));
+    // Dot's new art is 60 pt wide: the type of Note flows around it, and that of the variant around Star.
+    let wide = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 60, "height": 40})).unwrap());
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [wide.0]})).unwrap();
+    assert_eq!((widths(&s, "Note"), widths(&s, "Note [1: Star]")), (vec![60.0], vec![20.0]));
 }
 
 /// The art of many variants is worked out again with a few reads of the document's symbols, not one

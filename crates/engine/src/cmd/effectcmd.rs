@@ -2161,6 +2161,9 @@ pub(crate) struct RasterBudget {
     /// Whether a blend in the resources that joined stayed live, so that its Transform effects take new
     /// random values.
     pub(crate) random_blend_refused: bool,
+    /// The names that art of the placed files so far gives for resources they lack. The document gets the
+    /// expanded members of a group only once all of them are made.
+    names_in_art: super::place::adopt::NamesInArt,
 }
 
 /// The images that may still be rendered or recolored, and their pixels: those of raster effects, the
@@ -2252,6 +2255,7 @@ impl RasterBudget {
             knocked_out: false,
             files_joined: 0,
             random_blend_refused: false,
+            names_in_art: Default::default(),
         }
     }
 
@@ -2601,7 +2605,7 @@ fn expanded_instance(d: &mut Document, c: &Node, depth: usize, budget: &mut u64,
     }
     let art = vectorcraft_render::instance_art(&sym.art, c);
     let row = rasterfx::split_at(d, c);
-    let before = has_raster.then(|| Unexpanded::of(d, true, false, raster));
+    let before = has_raster.then(|| Unexpanded::of(d, effects::shows_placed_document(&d.symbol_boxes(), c), true, raster));
     let image = if has_raster { raster_image(d, c, row, false, raster).ok()? } else { None };
     *budget -= count;
     let mut v = c.clone();
@@ -2832,6 +2836,7 @@ fn expand_node_except(
     let next = d.peek_next_id();
     let document_before = can_be_refused(d, &n).then(|| d.clone());
     let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped, raster.random_blend_refused);
+    let names_in_art = raster.names_in_art.clone();
     let left = raster.left_counts();
     let mut listed = vec![];
     let place = clip_place(d, id);
@@ -2895,6 +2900,7 @@ fn expand_node_except(
             if let Some(before) = document_before {
                 // `skip` can list the ids given out since.
                 restore_document(d, before);
+                raster.names_in_art = names_in_art;
             }
             (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped, raster.random_blend_refused) = budget;
             raster.effects_left += 1;
@@ -3117,6 +3123,8 @@ enum CopiedArt {
 /// ([`join_file_resources`]).
 /// If the copies of a live object need resources held only by a placed file, return `FromPlacement`.
 /// The object, its copies, and their raster effects become one image when there are raster effects to draw.
+/// When only what a graph or Shaper group in the copies keeps needs such resources ([`keeps_placed_looks`]),
+/// the art is made again in the document that [`solids_document`] gives, and the resources join `d`.
 /// Returns `Err` without changing `n` if the resources can't join, or if a copy keeps a random Transform
 /// effect after partial expansion. Changing that copy's IDs would change its seed.
 fn copies_carrying_raster(
@@ -3133,18 +3141,16 @@ fn copies_carrying_raster(
     let live = copies && !container;
     let mut within = if !live && holds_solids(d, n) { solids_document(d, n) } else { None };
     let joins = raster.files_joined;
+    let objects = raster.room().objects;
     let art = if copies && container {
         let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n));
         art_with_file_resources(d, n, within.take(), raster, &evaluate)?
+    } else if live {
+        live_copies_art(d, n)
     } else {
         effects::drawing_three_d_members(false, || {
             let d = within.as_mut().unwrap_or(d);
-            if !copies {
-                return effects::expand_carrying_solids(d, n);
-            }
-            // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
-            let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
-            effects::expand_outlined(Some(&*d), n, None)
+            effects::expand_carrying_solids(d, n)
         })
     };
     let Some(mut m) = art else { return Ok(CopiedArt::Unchanged) };
@@ -3152,7 +3158,13 @@ fn copies_carrying_raster(
         if needs_placed_resources(d, &m) {
             return Ok(CopiedArt::FromPlacement);
         }
-        if let Some(plain) = without_placed_brushes(d, &m) {
+        let file = if keeps_placed_looks(d, &m) { solids_document(d, n) } else { None };
+        if let Some(file) = file {
+            // The art made again takes the place of the first, which takes nothing from the object limit.
+            raster.set_objects_left(objects);
+            let Some(art) = live_copies_art(&file, n) else { return Ok(CopiedArt::Unchanged) };
+            (m, within) = (art, Some(file));
+        } else if let Some(plain) = without_placed_brushes(d, &m) {
             m = plain;
         }
     }
@@ -3188,6 +3200,13 @@ fn copies_carrying_raster(
     }
     *n = m;
     Ok(CopiedArt::Replaced)
+}
+
+/// The copies of live object `n` made in `d`, for [`copies_carrying_raster`]. The brushed strokes of a placed
+/// file name it, so that [`needs_placed_resources`] and [`join_file_resources`] find their brushes.
+fn live_copies_art(d: &Document, n: &Node) -> Option<Node> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    effects::drawing_three_d_members(false, || effects::expand_outlined(Some(d), n, None))
 }
 
 /// Does `n`, art made from a live object, use an image, material texture, symbol, pattern or brush
@@ -3241,6 +3260,35 @@ fn lacks_placed_resources(d: &Document, n: &Node, brushes: bool) -> bool {
     missing
 }
 
+/// Does a Shaper group in `n` keep an appearance whose stroke has a brush for its faces or edges?
+fn keeps_brushed_looks(n: &Node) -> bool {
+    let mut keeps = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        let mut looks = c.extras().shaper.iter().flat_map(|spec| spec.looks()).flat_map(|look| &look.items);
+        keeps = keeps || looks.any(|item| matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    });
+    keeps
+}
+
+/// Do the paints that a graph in `n` keeps, or the appearances that a Shaper group in it keeps, use a
+/// pattern or material texture of a placed file that `d` does not hold, or a brush, which can be of one?
+/// The graph or group takes them when it is drawn again.
+fn keeps_placed_looks(d: &Document, n: &Node) -> bool {
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+
+    let missing_pattern =
+        |p: &Paint| matches!(p, Paint::Pattern { pattern, .. } if pattern.starts_with(RESOURCE_PREFIX) && d.pattern(pattern).is_none());
+    let missing_image = |key: &str| key.starts_with(RESOURCE_PREFIX) && !d.images.contains_key(key);
+    let mut missing = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        let mut looks = c.extras().shaper.iter().flat_map(|spec| spec.looks());
+        missing = missing
+            || vectorcraft_doc::swatches::graph_paints(c).any(missing_pattern)
+            || looks.any(|look| look.items.iter().any(|item| missing_pattern(item.paint())) || look.material_texture_keys().any(missing_image));
+    });
+    missing || keeps_brushed_looks(n)
+}
+
 /// `n` with the strokes in it and in its opacity masks that name a brush of a placed file made plain,
 /// where `d` is not prepared with that file. [`needs_placed_resources`] found none that paints with such a brush.
 /// The name alone, which a save keeps, would give the stroke the brush of that name in `d`. `None`
@@ -3268,6 +3316,15 @@ fn without_placed_brushes(d: &Document, n: &Node) -> Option<Node> {
         && let NodeKind::Text(t) = &mut out.get_or_insert_with(|| n.clone()).kind
     {
         t.type_path_paint = Some(Box::new(look));
+    }
+    if n.extras().shaper.iter().flat_map(|spec| spec.looks()).any(|look| cleared(look).is_some())
+        && let Some(spec) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().shaper
+    {
+        for look in spec.looks_mut() {
+            if let Some(plain) = cleared(look) {
+                *look = plain;
+            }
+        }
     }
     if let Some(art) = n.extras().mask.as_ref().and_then(|m| without_placed_brushes(d, &m.art))
         && let Some(mask) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().mask
@@ -3680,7 +3737,8 @@ fn solids_document(d: &Document, n: &Node) -> Option<Document> {
 
 /// What `evaluate` makes of `n` in `d`, or in `within`, the copy of `d` that [`solids_document`] gives.
 /// Art made in `d` that uses images, material textures, patterns or symbols which only a placed file
-/// has ([`lacks_placed_resources`]) is made again in such a copy. The resources that the art made in a
+/// has ([`lacks_placed_resources`]), also in what a graph or Shaper group in it keeps
+/// ([`keeps_placed_looks`]), is made again in such a copy. The resources that the art made in a
 /// copy uses join `d` ([`join_file_resources`]), which [`RasterBudget::files_joined`] counts. `Ok(None)`
 /// when `evaluate` makes nothing. An error, with `d` as it was and the object counted in
 /// [`RasterBudget::effects_left`], when the resources can't join.
@@ -3691,12 +3749,12 @@ fn art_with_file_resources(
     raster: &mut RasterBudget,
     evaluate: &dyn Fn(&Document) -> Option<Node>,
 ) -> std::result::Result<Option<Node>, OverBudget> {
+    let room = raster.room();
     let mut within = match within {
         Some(within) => within,
         None => {
-            let room = raster.room();
             let Some(art) = evaluate(d) else { return Ok(None) };
-            if !lacks_placed_resources(d, &art, false) {
+            if !lacks_placed_resources(d, &art, false) && !keeps_placed_looks(d, &art) {
                 return Ok(Some(art));
             }
             let Some(within) = solids_document(d, n) else { return Ok(Some(art)) };
@@ -3706,6 +3764,13 @@ fn art_with_file_resources(
         }
     };
     let Some(mut art) = evaluate(&within) else { return Ok(None) };
+    if keeps_brushed_looks(&art) {
+        // Made once more with strokes that name the file of their brush, which the file's brushes join by.
+        raster.set_objects_left(room.objects);
+        let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        let Some(named) = evaluate(&within) else { return Ok(None) };
+        art = named;
+    }
     let before = d.clone();
     if join_file_resources(d, &mut within, &mut art, raster) {
         raster.files_joined += 1;
@@ -3732,6 +3797,7 @@ struct Unexpanded {
     /// The images and pixels that the raster budget had left, and whether a blend mode was lost.
     budget: (u32, u64, bool),
     random_blend_refused: bool,
+    names_in_art: super::place::adopt::NamesInArt,
 }
 
 impl Unexpanded {
@@ -3743,16 +3809,19 @@ impl Unexpanded {
             images: (images && !joins).then(|| d.images.keys().cloned().collect()),
             budget: (raster.images, raster.pixels, raster.blends_lost),
             random_blend_refused: raster.random_blend_refused,
+            names_in_art: raster.names_in_art.clone(),
         }
     }
 
-    /// Discard what the expansion made. [`RasterBudget::random_blend_refused`] goes back only with the
-    /// document: resources that stay in it keep their warning. The ids given out since stay used, since an
+    /// Discard what the expansion made. [`RasterBudget::random_blend_refused`] and
+    /// [`RasterBudget::names_in_art`] go back only with the document: resources that stay in it keep their
+    /// warning and their names. The ids given out since stay used, since an
     /// [`AppearanceSkip`] can list them.
     fn restore(&self, d: &mut Document, raster: &mut RasterBudget) {
         if let Some(before) = &self.document {
             restore_document(d, before.clone());
             raster.random_blend_refused = self.random_blend_refused;
+            raster.names_in_art = self.names_in_art.clone();
         } else if let Some(keys) = &self.images {
             d.images.retain(|key, _| keys.contains(key));
         }
@@ -3784,7 +3853,7 @@ fn join_file_resources(d: &mut Document, within: &mut Document, art: &mut Node, 
         });
     }
     super::place::adopt::take_file_names(d, within, &mut nodes);
-    let joined = super::place::adopt::adopt(d, within, &mut nodes, "Expand Appearance");
+    let joined = super::place::adopt::adopt_among(d, within, &mut nodes, &mut raster.names_in_art, "Expand Appearance");
     if let Ok((_, refused)) = &joined {
         raster.random_blend_refused |= *refused;
     }
