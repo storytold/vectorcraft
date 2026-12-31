@@ -344,8 +344,10 @@ fn a_web_background_cannot_replace_the_drawing() {
     const BACKGROUND: &[u8] = b"unchecked background bytes";
 
     let dir = TempDir::new("web-background-drawing");
-    let (mut s, drawing) = saved_session(&dir);
-    let background = dir.join("behind.vectorcraft");
+    let drawing = dir.join("drawing.svg");
+    let mut s = session();
+    run(&mut s, "file.saveAs", &json!({"path": drawing, "modified": null}));
+    let background = dir.join("behind.svg");
     std::fs::write(&background, BACKGROUND).unwrap();
     let out = dir.join("out");
     let images = out.join("images");
