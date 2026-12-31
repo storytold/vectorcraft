@@ -1921,13 +1921,29 @@ impl WrittenObjects<'_> {
 }
 
 /// Does `wants` hold for an object whose outline the file of `n` has whether or not that object shows: a path
-/// of the compound path `n`, or the clipping path of `n` with the paths in it?
+/// of the compound path `n`, or an object that shapes the region that `n` clips to?
 fn lends_outline(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
-    let in_compound = |n: &Node| match &n.kind {
+    (matches!(n.kind, NodeKind::Compound { .. }) && members_shape_region(n, wants))
+        || n.clipping_path().is_some_and(|clip| shapes_region(clip, wants) && vectorcraft_effects::clip_outline(clip).is_some())
+}
+
+/// Does `wants` hold for `n`, a clipping path or an object in one, or for an object in it, that adds to the
+/// region clipped to? Guides and symbol instances add nothing.
+fn shapes_region(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    let adds = || vectorcraft_effects::clip_outline(n).is_some_and(|(outline, _)| !outline.elements().is_empty());
+    (wants(n) && adds()) || members_shape_region(n, wants)
+}
+
+/// [`shapes_region`] of the members of `n`: all paths of a compound path, the clipping path of a clip group, and
+/// the visible members of another group, a layer or a live object ([`vectorcraft_effects::clip_members`]).
+fn members_shape_region(n: &Node, wants: &impl Fn(&Node) -> bool) -> bool {
+    match &n.kind {
         NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty()) && wants(c)),
-        _ => false,
-    };
-    in_compound(n) || n.clipping_path().is_some_and(|clip| (wants(clip) || in_compound(clip)) && vectorcraft_effects::clip_outline(clip).is_some())
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            n.children().into_iter().flatten().any(|c| c.visible && shapes_region(c, wants))
+        }
+        _ => vectorcraft_effects::clip_members(n).any(|(_, c)| shapes_region(c, wants)),
+    }
 }
 
 /// Do paths placed by `xf` keep their corners, each turning the same way: moved, turned or scaled alike in every

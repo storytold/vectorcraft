@@ -7278,16 +7278,17 @@ fn data_of_objects_that_the_file_does_not_hold_gives_no_warning() {
 /// patterns gives none.
 #[test]
 fn data_of_hidden_members_and_clipping_paths_gives_a_warning() {
-    let hide = |n: &mut Node| n.visible = false;
-    let clear = |n: &mut Node| n.opacity = 0.0;
-    let patterned = |n: &mut Node| n.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0).into();
-    let note = |n: &mut Node| n.edit_attrs(|a| a.note = "Cut twice".into());
-    let changes: [(&str, bool, &dyn Fn(&mut Node), [bool; 3]); _] = [
-        ("shown", true, &|_| {}, [true; 3]),
-        ("hidden", true, &hide, [true, true, false]),
-        ("clear", true, &clear, [true, true, false]),
-        ("hidden and without a note", false, &hide, [false; 3]),
-        ("with a noted pattern", false, &patterned, [false, true, true]),
+    type Change = fn(&mut Node);
+    let hide: Change = |n| n.visible = false;
+    let clear: Change = |n| n.opacity = 0.0;
+    let patterned: Change = |n| n.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Dots"), Paint::None, 0.0).into();
+    let note: Change = |n| n.edit_attrs(|a| a.note = "Cut twice".into());
+    let changes: [(&str, bool, Change, [bool; 3]); _] = [
+        ("shown", true, |_| {}, [true; 3]),
+        ("hidden", true, hide, [true, true, false]),
+        ("clear", true, clear, [true, true, false]),
+        ("hidden and without a note", false, hide, [false; 3]),
+        ("with a noted pattern", false, patterned, [false, true, true]),
     ];
     for (what, noted, change, found) in changes {
         for (holder, found) in ["a compound path", "a clipping group", "a group"].into_iter().zip(found) {
@@ -7312,6 +7313,77 @@ fn data_of_hidden_members_and_clipping_paths_gives_a_warning() {
             let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
             assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), found, "a path {what} in {holder}");
         }
+    }
+}
+
+/// A hidden clipping path that is a group clips by its visible members, at any depth, and by all paths of a
+/// compound path in it. Data on those objects gives the warning. Data on a hidden member, on a guide and on the
+/// art that a clip group in it clips gives none, because the file does not have their outlines.
+#[test]
+fn data_in_a_hidden_clipping_group_gives_a_warning_where_it_shapes_the_clip() {
+    type Make = fn(&mut Document, Node, Node) -> Node;
+    fn group(doc: &mut Document, children: Vec<Node>) -> Node {
+        Node::group(doc.alloc_id(), children.into_iter().map(Arc::new).collect())
+    }
+    fn hidden(mut n: Node) -> Node {
+        n.visible = false;
+        n
+    }
+    // Each makes the clipping path of an object with a note and one without.
+    let cases: [(&str, bool, Make); _] = [
+        ("a member", true, |doc, noted, plain| group(doc, vec![noted, plain])),
+        ("a hidden member", false, |doc, noted, plain| group(doc, vec![hidden(noted), plain])),
+        ("a clear member", true, |doc, mut noted, plain| {
+            noted.opacity = 0.0;
+            group(doc, vec![noted, plain])
+        }),
+        ("a member of a group in it", true, |doc, noted, plain| {
+            let inner = group(doc, vec![noted]);
+            group(doc, vec![inner, plain])
+        }),
+        ("a member of a hidden group in it", false, |doc, noted, plain| {
+            let inner = group(doc, vec![noted]);
+            group(doc, vec![hidden(inner), plain])
+        }),
+        ("a hidden path of a compound path in it", true, |doc, noted, plain| {
+            let children = vec![Arc::new(hidden(noted)), Arc::new(plain)];
+            let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+            group(doc, vec![compound])
+        }),
+        ("the hidden clipping path of a clip group in it", true, |doc, noted, plain| {
+            let mut inner = group(doc, vec![hidden(noted), plain]);
+            inner.set_clips(true);
+            group(doc, vec![inner])
+        }),
+        ("the clipped art of a clip group in it", false, |doc, noted, plain| {
+            let mut inner = group(doc, vec![plain, noted]);
+            inner.set_clips(true);
+            group(doc, vec![inner])
+        }),
+        ("a key of a blend in it", true, |doc, noted, plain| {
+            let children = vec![Arc::new(noted), Arc::new(plain)];
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+            group(doc, vec![blend])
+        }),
+        ("a guide in it", false, |doc, mut noted, plain| {
+            if let NodeKind::Path { guide, .. } = &mut noted.kind {
+                *guide = true;
+            }
+            group(doc, vec![noted, plain])
+        }),
+    ];
+    for (what, found, make) in cases {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut noted = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), red(), Paint::None);
+        noted.edit_attrs(|a| a.note = "Cut twice".into());
+        let plain = shape(&mut doc, shapes::rectangle(Rect::new(40.0, 10.0, 60.0, 30.0)), red(), Paint::None);
+        let clip = hidden(make(&mut doc, noted, plain));
+        let art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 70.0, 50.0)), red(), Paint::None);
+        let mut n = group(&mut doc, vec![clip, art]);
+        n.set_clips(true);
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), found, "{what}: {:?}", out.warnings);
     }
 }
 
