@@ -3006,7 +3006,7 @@ page-box	Trim	Završni format
 	Images: link to the file instead of only embedding it.	Slike: poveži s datotekom umjesto samo ugrađivanja.
 	VectorCraft documents: one locked object, updated when the file changes.	VectorCraft dokumenti: jedan zaključani objekat, ažuriran kad se datoteka promijeni.
 	Alignment:	Poravnanje:
-	Applies when the linked file is relinked or updated.	Primjenjuje se kad se povezana datoteka ponovo poveže ili ažurira.
+	Applies now, and again when the linked file is relinked or updated.	Primjenjuje se sada, kao i kad se povezana datoteka ponovo poveže ili ažurira.
 	Bounds (Fill Proportionally)	Granice (proporcionalna ispuna)
 	Bounds (Fit Proportionally)	Granice (proporcionalno uklapanje)
 	File Dimensions	Dimenzije datoteke

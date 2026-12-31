@@ -182,7 +182,7 @@ font-technology	Variable	可變
 	Appearance of Black	黑色外觀
 	Appearance Panel	外觀面板
 	Appearance panel	外觀面板
-	Applies when the linked file is relinked or updated.	重新連結或更新連結檔案時套用。
+	Applies now, and again when the linked file is relinked or updated.	立即套用，並在重新連結或更新連結檔案時再次套用。
 	Applies the next time VectorCraft starts.	下次啟動 VectorCraft 時生效。
 	Apply	套用
 	Apply Brush	套用筆刷

@@ -220,7 +220,7 @@ font-technology	Variable	Вариативные
 	Appearance of Black	Отображение чёрного
 	Appearance Panel	Панель «Оформление»
 	Appearance panel	Панель «Оформление»
-	Applies when the linked file is relinked or updated.	Применяется при повторной привязке или обновлении связанного файла.
+	Applies now, and again when the linked file is relinked or updated.	Применяется сейчас, а также при повторной привязке или обновлении связанного файла.
 	Applies the next time VectorCraft starts.	Применяется при следующем запуске VectorCraft.
 	Apply	Применить
 	Apply Brush	Применить кисть

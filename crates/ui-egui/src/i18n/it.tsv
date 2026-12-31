@@ -224,7 +224,7 @@ font-technology	Variable	Variabili
 	Appearance of Black	Aspetto del nero
 	Appearance Panel	Pannello Aspetto
 	Appearance panel	Pannello Aspetto
-	Applies when the linked file is relinked or updated.	Si applica quando il file collegato viene ricollegato o aggiornato.
+	Applies now, and again when the linked file is relinked or updated.	Si applica ora e anche quando il file collegato viene ricollegato o aggiornato.
 	Applies the next time VectorCraft starts.	Si applica al prossimo avvio di VectorCraft.
 	Apply	Applica
 	Apply Brush	Applica pennello

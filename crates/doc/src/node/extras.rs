@@ -548,6 +548,10 @@ pub struct NodeExtras {
     /// one along or across a stroke. A 3D effect sets it on the pieces its meshes are built from;
     /// documents do not save it.
     pub gradient_art: Option<std::sync::Arc<Node>>,
+    /// Links › Placement Options › Clip to Bounding Box made this clip group: it holds just an
+    /// image or placed document, clipped to the bounds the options place it in (a clip group the
+    /// user made never has it).
+    pub placement_clip: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -660,6 +664,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     laid_out_as: None,
     gradient_box: None,
     gradient_art: None,
+    placement_clip: false,
 };
 
 impl NodeExtras {

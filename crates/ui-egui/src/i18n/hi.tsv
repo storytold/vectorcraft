@@ -370,7 +370,7 @@ antiAlias	Sharp	शार्प
 	Appearance Panel	अपीयरेंस पैनल
 	Applied Filters	लागू फ़िल्टर
 	Applies the next time VectorCraft starts.	अगली बार VectorCraft शुरू होने पर लागू होगा।
-	Applies when the linked file is relinked or updated.	लिंक्ड फ़ाइल दोबारा लिंक या अपडेट होने पर लागू होगा।
+	Applies now, and again when the linked file is relinked or updated.	अभी, और लिंक्ड फ़ाइल दोबारा लिंक या अपडेट होने पर भी लागू होगा।
 	Apply	लागू करें
 	Apply {name}	{name} लागू करें
 	Apply as Filter	फ़िल्टर के रूप में लागू करें

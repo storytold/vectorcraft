@@ -25101,10 +25101,18 @@ no embedded image are errors. The Links
 panel menu's Unembed… with several embedded images selected asks for one folder and runs this form (on the web it
 downloads each image instead and links none).
 `links.placementOptions {ids?, preserve?: transforms|bounds|fileDimensions|fit|fill, align?: topLeft…bottomRight,
-clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into the old
-bounds; `clip` puts it in a clip group of the old bounds when it is larger). Without options it returns
-`{ids, placement, mixed?}`: the first image's options, and in `mixed` the names of the options that differ between the
-images.
+clip?}` decides how a relinked or updated file takes an image's place (default `bounds`: stretched into
+the old bounds; `clip` puts it in a clip group of its own, clipped to the old bounds, when it is larger), and applies it
+at once to each linked image and placed document from the file it already shows, reading nothing: `fit` and `fill` put a
+stretched or sheared image back in proportion, `fileDimensions` at its file's 100% size, unrotated, `bounds` and
+`transforms` move nothing. Embedded images, images changed by Perspective Distort or Free Distort, and objects outside
+the layers (in symbols, patterns or opacity masks) keep their place. Art the clip group already holds is placed in its
+rectangle (`transforms` keeps it where it is), and without `clip` it leaves the group; a clip group the user made is
+never reshaped. Options set as they were, with nothing to move, change nothing (no undo step). It returns
+`{ids, placement, applied, embedded?, previewing?}`: `applied` holds the ids that moved, changed size, or were clipped or
+let out of their clip, and `previewing` the linked images `fileDimensions` left in place because only their preview is
+loaded, which doesn't keep the file's resolution. Without options it returns `{ids, placement, mixed?}`: the first
+image's options, and in `mixed` the names of the options that differ between the images.
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
 Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
 `ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is

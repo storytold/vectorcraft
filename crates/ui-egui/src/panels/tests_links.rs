@@ -556,6 +556,14 @@ fn placement_options_dialog_sets_the_options() {
     let (app, linked, _) = app(&dir);
     let mut app = crate::testing::windowed(app);
     app.run("select.set", json!({"ids": [linked]})).unwrap();
+    // Squeezed to half its width: 150 × 200 pt, its center where it was placed.
+    app.run("object.scale", json!({"sx": 50, "sy": 100})).unwrap();
+    let bounds = |app: &VectorcraftApp| {
+        let id = vectorcraft_doc::NodeId(linked);
+        let r = app.session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        [r.x0, r.y0, r.x1, r.y1].map(|v| (v * 1e6).round() / 1e6 + 0.0)
+    };
+    assert_eq!(bounds(&app), [25.0, 0.0, 175.0, 200.0]);
     assert!(crate::menus::enabled(&app, "ui.placementOptionsDialog"));
     app.run("ui.placementOptionsDialog", json!({})).unwrap();
     let open = open_dialogs(&app);
@@ -567,6 +575,11 @@ fn placement_options_dialog_sets_the_options() {
     assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
     let r = app.run("links.placementOptions", json!({"ids": [linked]})).unwrap();
     assert_eq!(r["placement"], json!({"preserve": "fit", "align": "bottomRight", "clip": false}));
+    // OK applied them: the 300 × 200 px file in proportion inside the squeezed bounds, at their
+    // bottom right; one Undo puts it back.
+    assert_eq!(bounds(&app), [25.0, 100.0, 175.0, 200.0]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds(&app), [25.0, 0.0, 175.0, 200.0]);
 }
 
 /// Placement Options opens for the selected canvas image after a picked symbol image is deleted.

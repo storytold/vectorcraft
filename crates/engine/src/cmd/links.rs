@@ -10,7 +10,8 @@
 //!
 //! `links.check` reports, `links.update` reads modified files again, `links.relink` points images
 //! at other files. A file read again takes the image's place as its Placement Options say
-//! ([`PlacementOptions`]: keep the bounds or the transforms, fit or fill the bounds…).
+//! ([`PlacementOptions`]: keep the bounds or the transforms, fit or fill the bounds…); setting
+//! them applies them at once to the file each linked image already shows.
 //!
 //! The Links panel lists every image (`links.list`) with its Link Info (`links.info`); Go To
 //! selects one (`links.goTo`), Embed keeps a linked file's pixels in the document
@@ -29,7 +30,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use craft_docpath::PathKind;
-use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
+use craft_geom::{Affine, FillRule, Homography, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_color::cms::{self, Cms};
@@ -177,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step → {ids, placement}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Setting them also applies them at once to each linked image and placed document, from the file it already shows (nothing is read): fit and fill put a stretched or sheared image back in proportion inside or over its bounds, as align says, fileDimensions puts it at its file's 100% size, unrotated; bounds and transforms move nothing; with clip, art now larger than its bounds is clipped to them in a clip group of its own, which later options place the art in (transforms keeps it where it is) and which clip: false removes (a clip group the user made is never reshaped); embedded images, images changed by Perspective Distort or Free Distort, and objects outside the layers (in symbols, patterns or masks) keep their place. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step (none when nothing changes) → {ids, placement, applied: [ids that moved, changed size, or were clipped or let out], embedded?: [embedded image ids, left in place], previewing?: [linked image ids fileDimensions left in place: only their preview is loaded]}",
             has_doc,
             placement_options
         ),
@@ -2012,7 +2013,7 @@ fn use_raster_sources(
         sources.iter().filter(|(_, source)| source.unread).map(|(key, source)| (key, LinkColors::of(&source.image, &spots))).collect();
     let mut readable = BTreeMap::new();
     let mut hrefs = BTreeMap::new();
-    let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+    let mut make = |n: &Node, held: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
         let mut out = n.clone();
         let NodeKind::Image(im) = &mut out.kind else { return (out, ClipTo::Keep) };
         let Some(link) = im.link.as_mut() else { return (out, ClipTo::Keep) };
@@ -2106,7 +2107,7 @@ fn use_raster_sources(
         settle(&mut out);
         (out, clip)
     };
-    Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+    Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run_in_layers(d);
 }
 
 /// Verify full DCS images directly against the plate identity in their stored TIFF.
@@ -3000,8 +3001,9 @@ fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
 enum ClipTo {
     /// It stays as it is.
     Keep,
-    /// It is clipped to this path (Placement Options' clip): the clipping path of the clip group
-    /// holding just it changes, else it goes into a new clip group.
+    /// It is clipped to this path (Placement Options' clip): Clip to Bounding Box's own clip group
+    /// takes the rectangle; a clip group the user made is never reshaped, the object getting a clip
+    /// group of its own inside it ([`reclip`] in the layers, [`Nested`] outside them).
     Path(PathData),
     /// It is clipped to this path, the clipping path its file draws it through, under its fill
     /// rule: as [`ClipTo::Path`], except that a plain group holding just it (as [`ClipTo::Off`]
@@ -3011,13 +3013,14 @@ enum ClipTo {
     Nest(FileClip),
     /// Placement Options clip it to `placement` while its file draws it through `file`: it is
     /// clipped to `file` as [`ClipTo::File`] clips it, and the clip group holding it is clipped to
-    /// `placement` as [`ClipTo::Path`] clips an object. With no `file` (the new file lacks the
+    /// `placement` as [`ClipTo::Path`] clips an object: Clip to Bounding Box's own clip group around
+    /// it takes `placement`, else it goes into one of its own. With no `file` (the new file lacks the
     /// clipping path of the clip group holding it), that group stays as [`ClipTo::Off`] leaves it,
     /// clipped to `placement`.
     Both { file: Option<FileClip>, placement: PathData },
     /// Placement Options clip it to `placement` while its file draws it through `file`, and the
-    /// clip group holding just it is not its old file's: that clip group's clipping path becomes
-    /// `placement`, and it goes into a new clip group of `file` inside it.
+    /// clip group holding just it is not its old file's: it is clipped to `placement` as
+    /// [`ClipTo::Path`] clips an object, and goes into a new clip group of `file` inside that.
     BothInside { file: FileClip, placement: PathData },
     /// The clipping path of the clip group holding just it goes (its old file's clipping path,
     /// which its new file lacks): the group stays as a plain group of it, with its id, name,
@@ -3107,9 +3110,10 @@ fn placed_clip_to(old: Option<&FileClip>, clip: Option<Clip>, file: Option<FileC
     }
 }
 
-/// The object an object becomes, and what happens to its clip, given the clipping path of the clip
-/// group holding just it ([`ClipTo`]).
-type Remake<'a> = dyn FnMut(&Node, Option<(&PathData, FillRule)>) -> (Node, ClipTo) + 'a;
+/// The object an object becomes, and what happens to its clip ([`ClipTo`]), given the clipping path of
+/// the clip group holding just it, and the rectangle Clip to Bounding Box keeps it in, as
+/// [`own_placement_clip`] finds it in the layers.
+type Remake<'a> = dyn FnMut(&Node, Option<(&PathData, FillRule)>, Option<&PathData>) -> (Node, ClipTo) + 'a;
 
 /// Remakes the linked objects outside the layer tree (in symbols, graph designs, patterns and
 /// opacity masks, where [`Document::node`] does not find them) that `pick` holds for.
@@ -3118,6 +3122,8 @@ struct Nested<'a> {
     make: &'a mut Remake<'a>,
     /// The next node id for a clip group (taken from the document after the walk).
     next: u64,
+    /// The rectangle of the Clip to Bounding Box clip group holding just the node being updated.
+    frame: Option<PathData>,
 }
 
 impl Nested<'_> {
@@ -3153,16 +3159,16 @@ impl Nested<'_> {
     fn root(&mut self, n: &mut Arc<Node>) {
         if !(self.pick)(n) {
             if let Some(placement) = self.update(n, true) {
-                *n = self.wrap_root(Arc::clone(n), |this, root| Arc::new(this.clip_group(root, (placement, FillRule::NonZero))));
+                *n = self.wrap_root(Arc::clone(n), |this, root| Arc::new(this.clip_group(root, (placement, FillRule::NonZero), true)));
             }
             return;
         }
-        let (new, clip) = (self.make)(n, None);
+        let (new, clip) = (self.make)(n, None, None);
         let mut new = Arc::new(new);
         let _ = self.update(&mut new, true);
         *n = match clip {
-            ClipTo::Path(path) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, (path, FillRule::NonZero)))),
-            ClipTo::File(file) | ClipTo::Nest(file) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, file))),
+            ClipTo::Path(path) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, (path, FillRule::NonZero), true))),
+            ClipTo::File(file) | ClipTo::Nest(file) => self.wrap_root(new, |this, root| Arc::new(this.clip_group(root, file, false))),
             ClipTo::Both { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, file, placement)),
             ClipTo::BothInside { file, placement } => self.wrap_root(new, |this, root| this.clip_both(root, Some(file), placement)),
             ClipTo::Keep | ClipTo::Off => new,
@@ -3187,6 +3193,7 @@ impl Nested<'_> {
     /// clip group of it.
     #[must_use]
     fn update(&mut self, n: &mut Arc<Node>, nested: bool) -> Option<PathData> {
+        let around_n = self.frame.take();
         let mask = n.extras().mask.as_ref().and_then(|m| {
             let mut art = Arc::clone(&m.art);
             self.root(&mut art);
@@ -3202,6 +3209,9 @@ impl Nested<'_> {
         let mut reclipped = None;
         // Placement Options' clip for `n` itself.
         let mut around = None;
+        // Whether `n`, a clip group holding just the object, is Clip to Bounding Box's own from now
+        // on ([`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)), as in the layers.
+        let mut mark = None;
         if let Some(children) = n.children() {
             // A clip group holding just the object: its clipping path changes.
             let clip_path = match &n.kind {
@@ -3209,17 +3219,31 @@ impl Nested<'_> {
                 _ => None,
             };
             let plain = matches!((&n.kind, &children[..]), (NodeKind::Group { clip: false, .. }, [_]));
+            // Clip to Bounding Box's rectangle: this clip group's own, else, for the object alone in it, the
+            // one around it (a file's clip group inside Clip to Bounding Box's). A path the user reshaped is
+            // the user's, as [`own_placement_clip`] has it in the layers.
+            let own = clip_path.filter(|_| n.extras().placement_clip).and_then(|(_, p)| match &p.kind {
+                NodeKind::Path { path, .. } => rect_frame(path, Affine::IDENTITY).map(|_| path.clone()),
+                _ => None,
+            });
+            let ours = own.is_some();
+            let frame = own.clone().or_else(|| around_n.filter(|_| plain || clip_path.is_some()));
             for (i, c) in children.iter().enumerate() {
+                let art = clip_path.is_none_or(|(k, _)| i != k);
                 if !(nested && (self.pick)(c)) {
                     let mut new = Arc::clone(c);
+                    self.frame = own.clone().filter(|_| art);
                     match (self.update(&mut new, nested), clip_path) {
                         (None, _) if Arc::ptr_eq(&new, c) => {}
                         (None, _) => slots.push((i, new)),
-                        (Some(placement), Some((k, _))) if i != k => {
-                            clip_geometry = Some((k, placement, None));
-                            slots.push((i, new));
-                        }
-                        (Some(placement), _) => slots.push((i, Arc::new(self.clip_group(new, (placement, FillRule::NonZero))))),
+                        (Some(placement), Some((k, path))) if i != k => match self.clip_held(new, path, placement, ours) {
+                            (object, Some(placement)) => {
+                                clip_geometry = Some((k, placement, None));
+                                slots.push((i, object));
+                            }
+                            (object, None) => slots.push((i, object)),
+                        },
+                        (Some(placement), _) => slots.push((i, Arc::new(self.clip_group(new, (placement, FillRule::NonZero), true)))),
                     }
                     continue;
                 }
@@ -3227,48 +3251,52 @@ impl Nested<'_> {
                     NodeKind::Path { path, rule, .. } => Some((path, *rule)),
                     _ => None,
                 });
-                let (new, clip) = (self.make)(c, held);
+                let (new, clip) = (self.make)(c, held, frame.as_ref().filter(|_| art));
                 let mut new = Arc::new(new);
                 let _ = self.update(&mut new, true);
                 match (clip, clip_path) {
                     (ClipTo::Keep, _) => slots.push((i, new)),
-                    (ClipTo::Path(clip), Some((k, _))) if i != k => {
-                        clip_geometry = Some((k, clip, None));
-                        slots.push((i, new));
+                    // Clip to Bounding Box's own clip group takes the rectangle; a clip group the
+                    // user made is never reshaped ([`Nested::clip_held`], as [`reclip`] in the layers).
+                    (ClipTo::Path(clip), Some((k, path))) if i != k => {
+                        let (object, geometry) = self.clip_held(new, path, clip, ours);
+                        clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
+                        slots.push((i, object));
                     }
+                    // The file's clipping path under its fill rule, no longer Clip to Bounding Box's rectangle.
                     (ClipTo::File((clip, rule)), Some((k, _))) if i != k => {
                         clip_geometry = Some((k, clip, Some(rule)));
                         slots.push((i, new));
+                        mark = Some(false);
                     }
                     (ClipTo::File(clip), None) if plain => reclipped = Some((clip, new)),
-                    (ClipTo::Path(clip), _) => {
-                        let group = self.clip_group(new, (clip, FillRule::NonZero));
-                        slots.push((i, Arc::new(group)));
+                    (ClipTo::Path(clip), _) => slots.push((i, Arc::new(self.clip_group(new, (clip, FillRule::NonZero), true)))),
+                    (ClipTo::File(clip) | ClipTo::Nest(clip), _) => slots.push((i, Arc::new(self.clip_group(new, clip, false)))),
+                    (ClipTo::Off, Some((k, _))) if i != k => {
+                        declipped = Some(new);
+                        mark = Some(false);
                     }
-                    (ClipTo::File(clip) | ClipTo::Nest(clip), _) => {
-                        let group = self.clip_group(new, clip);
-                        slots.push((i, Arc::new(group)));
-                    }
-                    (ClipTo::Off, Some((k, _))) if i != k => declipped = Some(new),
                     (ClipTo::Off, _) => slots.push((i, new)),
-                    // The file's clip group stays `n`, and the placement's clip goes around it.
+                    // The file's clip group stays `n` (not Clip to Bounding Box's), and the
+                    // placement's clip goes around it.
                     (ClipTo::Both { file: Some((file, rule)), placement }, Some((k, _))) if i != k => {
                         clip_geometry = Some((k, file, Some(rule)));
                         slots.push((i, new));
-                        around = Some(placement);
+                        (around, mark) = (Some(placement), Some(false));
                     }
                     (ClipTo::Both { file: Some(file), placement }, None) if plain => {
                         reclipped = Some((file, new));
-                        around = Some(placement);
+                        (around, mark) = (Some(placement), Some(false));
                     }
                     (ClipTo::Both { file: None, placement }, Some((k, _))) if i != k => {
                         declipped = Some(new);
-                        around = Some(placement);
+                        (around, mark) = (Some(placement), Some(false));
                     }
-                    (ClipTo::BothInside { file, placement }, Some((k, _))) if i != k => {
-                        let group = self.clip_group(new, file);
-                        clip_geometry = Some((k, placement, None));
-                        slots.push((i, Arc::new(group)));
+                    (ClipTo::BothInside { file, placement }, Some((k, path))) if i != k => {
+                        let group = Arc::new(self.clip_group(new, file, false));
+                        let (object, geometry) = self.clip_held(group, path, placement, ours);
+                        clip_geometry = geometry.map(|placement| (k, placement, None)).or(clip_geometry);
+                        slots.push((i, object));
                     }
                     (ClipTo::Both { file, placement }, _) => slots.push((i, self.clip_both(new, file, placement))),
                     (ClipTo::BothInside { file, placement }, _) => slots.push((i, self.clip_both(new, Some(file), placement))),
@@ -3282,6 +3310,11 @@ impl Nested<'_> {
         let n = Arc::make_mut(n);
         if let (Some(art), Some(m)) = (mask, n.extras_if_any().and_then(|e| e.mask.as_mut())) {
             m.art = art;
+        }
+        if let Some(mark) = mark
+            && n.extras().placement_clip != mark
+        {
+            n.extras_mut().placement_clip = mark;
         }
         // A plain group of just the object that becomes a clip group again.
         if let Some((path, object)) = reclipped {
@@ -3316,15 +3349,29 @@ impl Nested<'_> {
     /// `file` ([`ClipTo::Both`] for an object no clip group holds yet).
     fn clip_both(&mut self, object: Arc<Node>, file: Option<FileClip>, placement: PathData) -> Arc<Node> {
         let object = match file {
-            Some(file) => Arc::new(self.clip_group(object, file)),
+            Some(file) => Arc::new(self.clip_group(object, file, false)),
             None => object,
         };
-        Arc::new(self.clip_group(object, (placement, FillRule::NonZero)))
+        Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true))
+    }
+
+    /// The object a clip group holding just `object`, with clipping path `path`, holds when Placement
+    /// Options clip `object` to `placement`, and the geometry its clipping path takes, if it changes:
+    /// Clip to Bounding Box's own clip group (`ours`) takes `placement`; a clip group the user made is
+    /// never reshaped: one already clipping to that rectangle is kept, inside any other `object` gets
+    /// a clip group of its own.
+    fn clip_held(&mut self, object: Arc<Node>, path: &Node, placement: PathData, ours: bool) -> (Arc<Node>, Option<PathData>) {
+        if ours {
+            return (object, Some(placement));
+        }
+        let same = matches!(&path.kind, NodeKind::Path { path: p, .. } if same_rectangle(p, &placement));
+        (if same { object } else { Arc::new(self.clip_group(object, (placement, FillRule::NonZero), true)) }, None)
     }
 
     /// A clip group of `object` clipped to `clip` under its fill rule, as [`new_clip_group`] makes
-    /// one in the layers. When the object is a clipping path, the group becomes it.
-    fn clip_group(&mut self, mut object: Arc<Node>, clip: FileClip) -> Node {
+    /// one in the layers, or, when `ours`, as [`wrap_in_clip`] makes Clip to Bounding Box's own. When
+    /// the object is a clipping path, the group becomes it.
+    fn clip_group(&mut self, mut object: Arc<Node>, clip: FileClip, ours: bool) -> Node {
         let path = self.clipping_path(clip);
         let group_id = NodeId(self.next);
         self.next += 1;
@@ -3334,6 +3381,9 @@ impl Nested<'_> {
         }
         let mut group = Node::new(group_id, NodeKind::Group { children: vec![object, Arc::new(path)], clip: true });
         group.set_clipping_path(clips);
+        if ours {
+            group.extras_mut().placement_clip = true;
+        }
         group
     }
 
@@ -3362,9 +3412,9 @@ fn install_document(
     show_as_documents(d, ids, also, src.page_box)?;
     let mut clips = vec![];
     let (w, h) = (src.frame.width(), src.frame.height());
-    let placed = |p: &PlacedDocument| {
+    let placed = |p: &PlacedDocument, within: Option<Clip>| {
         let o = PlacementOptions { preserve: force.unwrap_or(p.placement.preserve), ..p.placement };
-        placed_xf(p.xf, (p.width, p.height), (1.0, 1.0), (w, h), (1.0, 1.0), o)
+        placed_xf(p.xf, (p.width, p.height), (1.0, 1.0), (w, h), (1.0, 1.0), o, within)
     };
     let nested = nested_ids(d, ids);
     let pick = |n: &Node| {
@@ -3375,28 +3425,30 @@ fn install_document(
     let given: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
     let (key, shown) = super::place::document::own_key(d, src, link, |n| given.contains(&n.id) || pick(n));
     if also.is_some() || !nested.is_empty() {
-        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, frame: Option<&PathData>| {
             let mut n = n.clone();
             let mut clip = ClipTo::Keep;
             if let NodeKind::PlacedDocument(p) = &mut n.kind {
-                let (xf, c) = placed(p);
+                let (xf, c) = placed(p, frame.and_then(|f| turned_as(f, p.xf)));
                 (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
                 clip = c.map_or(ClipTo::Keep, |c| ClipTo::Path(clip_shape(c)));
             }
             (n, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
     for id in ids {
         let Some(NodeKind::PlacedDocument(p)) = d.node(*id).map(|n| &n.kind) else { continue };
-        let (xf, clip) = placed(p);
+        let o = PlacementOptions { preserve: force.unwrap_or(p.placement.preserve), ..p.placement };
+        let (xf, clip) = placed(p, clip_frame(d, *id));
         if let Some(n) = d.node_mut(*id)
             && let NodeKind::PlacedDocument(p) = &mut n.kind
         {
             let p: &mut PlacedDocument = p;
             (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
         }
-        clips.extend(clip.map(|c| (*id, c)));
+        // A Preserve forced on the file (Embed, a data set's image) keeps the clip as it is.
+        clips.push((*id, clip, o.clip || force.is_some()));
     }
     super::place::document::store(d, src, (&key, shown));
     if key != src.key {
@@ -3410,7 +3462,7 @@ fn install_document(
             super::place::document::read_own(d, src, &own);
         }
     }
-    clips.into_iter().try_for_each(|(id, clip)| clip_image(d, id, clip))
+    clips.into_iter().try_for_each(|(id, to, clip)| reclip(d, id, to, clip).map(drop))
 }
 
 /// Points per pixel of the file image `key` of `d` shows, at the resolution it declares (72 ppi
@@ -3428,24 +3480,85 @@ fn file_ppi(d: &Document, key: &str) -> Option<(f64, f64)> {
 /// Where the clip of an image goes: the old bounds' frame (bounds space to the document) and size.
 type Clip = (Affine, (f64, f64));
 
+/// The lengths of the axes of transform `xf`: its scale across and down, shear and all.
+fn scales(xf: Affine) -> (f64, f64) {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    (a.hypot(b), c.hypot(d))
+}
+
+/// The square frame of transform `xf`: its rotation, reflection and origin, without its scale or
+/// shear (the down axis square to the across axis, on the side the art's own is); `None` when it
+/// is flat.
+fn upright(xf: Affine) -> Option<Affine> {
+    let [a, b, c, d, e, f] = xf.as_coeffs();
+    let (su, det) = (a.hypot(b), a * d - b * c);
+    if !(su > 1e-12 && det.abs() > 1e-12 * su && xf.as_coeffs().iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let (ux, uy, flip) = (a / su, b / su, det.signum());
+    Some(Affine::new([ux, uy, -uy * flip, ux * flip, e, f]))
+}
+
+/// The bounds of art of `size` (its own units) placed with `xf`, as a rectangle in its square
+/// frame (see [`upright`]): a sheared image's corners all inside it.
+fn square_bounds(xf: Affine, size: (f64, f64)) -> Option<Clip> {
+    let frame = upright(xf)?;
+    let r = (frame.inverse() * xf).transform_rect_bbox(Rect::new(0.0, 0.0, size.0, size.1));
+    Some((frame * Affine::translate(r.origin().to_vec2()), (r.width(), r.height())))
+}
+
+/// Whether art of `size` (its own units) placed with `xf` reaches outside rectangle `room` in
+/// `frame`.
+fn overflows(xf: Affine, size: (f64, f64), (frame, room): Clip) -> bool {
+    let to_frame = frame.inverse() * xf;
+    let (ex, ey) = (1e-6 * (1.0 + room.0), 1e-6 * (1.0 + room.1));
+    [(0.0, 0.0), (size.0, 0.0), (0.0, size.1), size].into_iter().any(|(x, y)| {
+        let q = to_frame * Point::new(x, y);
+        !(q.x >= -ex && q.y >= -ey && q.x <= room.0 + ex && q.y <= room.1 + ey)
+    })
+}
+
 /// The transform an image placed with `xf` showing `old` pixels (`old_pt`: points per pixel at
 /// 100%) gives a new file of `new` pixels (`new_pt`), as Placement Options `o` say; and the clip
-/// when `o.clip` and the new art overflows the old bounds. (A placed document's "pixels" are points,
-/// one point each.)
-fn placed_xf(xf: Affine, old: (f64, f64), old_pt: (f64, f64), new: (f64, f64), new_pt: (f64, f64), o: PlacementOptions) -> (Affine, Option<Clip>) {
+/// when `o.clip` and the new art overflows the old bounds. `within`: the rectangle Clip to Bounding
+/// Box already clips the art to (see [`clip_frame`]), which Fit, Fill and File Dimensions place it
+/// in rather than in its own bounds, and which stays its clip; Transforms keeps the art where it
+/// is. (A placed document's "pixels" are points, one point each.)
+fn placed_xf(
+    xf: Affine,
+    old: (f64, f64),
+    old_pt: (f64, f64),
+    new: (f64, f64),
+    new_pt: (f64, f64),
+    o: PlacementOptions,
+    within: Option<Clip>,
+) -> (Affine, Option<Clip>) {
     let (ow, oh, nw, nh) = (old.0, old.1, new.0.max(1e-9), new.1.max(1e-9));
-    let [a, b, c, d, ..] = xf.as_coeffs();
-    // The bounds' frame: the transform without its scale (rotation, reflection and position).
-    let (su, sv) = (a.hypot(b), c.hypot(d));
-    if o.preserve == Preserve::Bounds || su < 1e-12 || sv < 1e-12 {
-        return (xf * Affine::scale_non_uniform(ow / nw, oh / nh), None);
-    }
-    let (frame, room) = match o.preserve {
-        Preserve::FileDimensions => {
-            let r = xf.transform_rect_bbox(Rect::new(0.0, 0.0, ow, oh));
+    let stretched = (xf * Affine::scale_non_uniform(ow / nw, oh / nh), None);
+    let (su, sv) = scales(xf);
+    // The old bounds, as a frame and the room in it: Transforms keeps the art's own axes, shear and
+    // all; the others take its square bounds.
+    let own: Clip = match o.preserve {
+        Preserve::Bounds => return stretched,
+        Preserve::Transforms if su > 1e-12 && sv > 1e-12 => (xf * Affine::scale_non_uniform(1.0 / su, 1.0 / sv), (ow * su, oh * sv)),
+        Preserve::Transforms => return stretched,
+        _ => match square_bounds(xf, (ow, oh)) {
+            Some(own) => own,
+            None => return stretched,
+        },
+    };
+    let (frame, room) = match (o.preserve, within) {
+        (Preserve::Transforms, _) => own,
+        // Unrotated: in the bounding box of the clip, else of the art as it is placed.
+        (Preserve::FileDimensions, _) => {
+            let r = match within {
+                Some((f, room)) => f.transform_rect_bbox(Rect::new(0.0, 0.0, room.0, room.1)),
+                None => xf.transform_rect_bbox(Rect::new(0.0, 0.0, ow, oh)),
+            };
             (Affine::translate(r.origin().to_vec2()), (r.width(), r.height()))
         }
-        _ => (xf * Affine::scale_non_uniform(1.0 / su, 1.0 / sv), (ow * su, oh * sv)),
+        (_, Some(clip)) => clip,
+        (_, None) => own,
     };
     // The new file's size at 100% (pt), then as placed.
     let natural = (nw * new_pt.0, nh * new_pt.1);
@@ -3458,10 +3571,16 @@ fn placed_xf(xf: Affine, old: (f64, f64), old_pt: (f64, f64), new: (f64, f64), n
         }
         _ => natural,
     };
+    if !(size.0 > 1e-9 && size.1 > 1e-9 && size.0.is_finite() && size.1.is_finite()) {
+        return stretched;
+    }
     let (fx, fy) = o.align.fractions();
     let at = Affine::translate(((room.0 - size.0) * fx, (room.1 - size.1) * fy));
-    let over = size.0 > room.0 + 1e-6 || size.1 > room.1 + 1e-6;
-    (frame * at * Affine::scale_non_uniform(size.0 / nw, size.1 / nh), (o.clip && over).then_some((frame, room)))
+    let placed = frame * at * Affine::scale_non_uniform(size.0 / nw, size.1 / nh);
+    // Clipped to the old bounds as they are (the clip already holding it, else its own), rotated
+    // with them.
+    let clip_to = within.unwrap_or(own);
+    (placed, (o.clip && overflows(placed, (nw, nh), clip_to)).then_some(clip_to))
 }
 
 /// The clipping path of the clip group of `d` holding just object `id` becomes `path`, under fill
@@ -3479,22 +3598,19 @@ fn set_clip_path(d: &mut Document, id: NodeId, path: PathData, rule: Option<Fill
         *p = path;
         *r = rule.unwrap_or(*r);
     }
+    // The file's clipping path, not Clip to Bounding Box's rectangle, clips it now.
+    unmark(d, d.parent_of(id));
     true
 }
 
-/// Clip image `id` of `d` to `room` in `frame`: the clipping path of the clip group holding just
-/// it changes, else the image goes into a new clip group.
-fn clip_image(d: &mut Document, id: NodeId, clip: Clip) -> Result<()> {
-    clip_image_to(d, id, clip_shape(clip))
-}
-
-/// Clip object `id` of `d` to `path`: the clipping path of the clip group holding just it changes,
-/// else it goes into a new clip group.
-fn clip_image_to(d: &mut Document, id: NodeId, path: PathData) -> Result<()> {
-    if set_clip_path(d, id, path.clone(), None) {
-        return Ok(());
+/// Group `g` of `d` is no longer Clip to Bounding Box's
+/// ([`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)).
+fn unmark(d: &mut Document, g: Option<NodeId>) {
+    if let Some(n) = g.and_then(|g| d.node_mut(g))
+        && n.extras().placement_clip
+    {
+        n.extras_mut().placement_clip = false;
     }
-    new_clip_group(d, id, (path, FillRule::NonZero))
 }
 
 /// Clip object `id` of `d` to `path`, the clipping path its file draws it through, under its fill
@@ -3508,7 +3624,7 @@ fn clip_file_to(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Result<
         Some(NodeKind::Group { children, clip: false }) => matches!(&children[..], [o] if o.id == id),
         _ => false,
     });
-    let Some(g) = plain else { return new_clip_group(d, id, (path, rule)) };
+    let Some(g) = plain else { return new_clip_group(d, id, (path, rule)).map(drop) };
     let clip = clipping_path(d.alloc_id(), path, rule);
     d.insert(Some(g), usize::MAX, clip)?;
     if let Some(Node { kind: NodeKind::Group { clip, .. }, .. }) = d.node_mut(g) {
@@ -3540,8 +3656,8 @@ fn clipping_path(id: NodeId, path: PathData, rule: FillRule) -> Node {
 }
 
 /// Put object `id` of `d` into a new clip group of `path`, under its fill rule, where it is. When the
-/// object is a clipping path, the group becomes it.
-fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Result<()> {
+/// object is a clipping path, the group becomes it. → the group.
+fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Result<NodeId> {
     let clip = clipping_path(d.alloc_id(), path, rule);
     let group = d.alloc_id();
     d.wrap(&[id], |mut children| {
@@ -3556,6 +3672,190 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
         group.set_clipping_path(clips);
         group
     })?;
+    Ok(group)
+}
+
+/// Path `path` as a rectangle in a frame of its own (origin at a corner, axes along its sides,
+/// turned as near as they come to those of square frame `near`) and its size; `None` when it isn't
+/// a rectangle (four square corners, no handles) or is flat.
+fn rect_frame(path: &craft_geom::PathData, near: Affine) -> Option<Clip> {
+    let [sp] = &path.subpaths[..] else { return None };
+    if !(sp.closed && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
+        return None;
+    }
+    let [p0, p1, _, p3] = sp.anchors.to_vec()[..] else { return None };
+    let (e1, e2) = (p1.p - p0.p, p3.p - p0.p);
+    let (l1, l2) = (e1.hypot(), e2.hypot());
+    if !(l1 > 1e-9 && l2 > 1e-9 && l1.is_finite() && l2.is_finite()) {
+        return None;
+    }
+    let [ux, uy, vx, vy, ..] = near.as_coeffs();
+    let (want_u, want_v) = (craft_geom::Vec2::new(ux, uy), craft_geom::Vec2::new(vx, vy));
+    // A parallelogram's sides aren't square to each other.
+    if (e1 / l1).dot(e2 / l2).abs() > 1e-6 {
+        return None;
+    }
+    // The across axis: the side direction nearest `near`'s; the down axis: the other side's, the
+    // way nearest `near`'s.
+    let (a, b) = if (e1 / l1).dot(want_u).abs() >= (e2 / l2).dot(want_u).abs() { (e1 / l1, e2 / l2) } else { (e2 / l2, e1 / l1) };
+    let u = if a.dot(want_u) >= 0.0 { a } else { -a };
+    let v = if b.dot(want_v) >= 0.0 { b } else { -b };
+    let axes = Affine::new([u.x, u.y, v.x, v.y, 0.0, 0.0]);
+    let local = path.transformed(axes.inverse());
+    let r = local.bounds()?;
+    same_rectangle(&local, &shapes::rectangle(r)).then(|| (axes * Affine::translate(r.origin().to_vec2()), (r.width(), r.height())))
+}
+
+/// The clip group Clip to Bounding Box made around just image (or placed document) `id` of `d`
+/// (marked [`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)), its clipping path
+/// while that is still a rectangle, and the art it holds: the object, or the group a DCS file's
+/// clipping path draws it through inside it ([`ClipTo::Nest`], [`ClipTo::Both`]; a plain group
+/// once the file lacks that path).
+fn own_placement_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
+    let ours = |art: NodeId| -> Option<(NodeId, NodeId)> {
+        let (group, c) = own_clip(d, art)?;
+        let NodeKind::Path { path, .. } = &d.node(c)?.kind else { return None };
+        (d.node(group)?.extras().placement_clip && rect_frame(path, Affine::IDENTITY).is_some()).then_some((group, c))
+    };
+    if let Some((group, c)) = ours(id) {
+        return Some((group, c, id));
+    }
+    let plain = d.parent_of(id).filter(|g| match d.node(*g).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, clip: false }) => matches!(&children[..], [o] if o.id == id),
+        _ => false,
+    });
+    let inner = plain.or_else(|| own_clip(d, id).map(|(g, _)| g))?;
+    ours(inner).map(|(group, c)| (group, c, inner))
+}
+
+/// The rectangle Clip to Bounding Box keeps image (or placed document) `id` of `d` in (see
+/// [`own_placement_clip`]), in a frame turned like the art's. Fit, Fill and File Dimensions place
+/// the art in it rather than in the art's own bounds, which a Fill has made bigger.
+fn clip_frame(d: &Document, id: NodeId) -> Option<Clip> {
+    let xf = match &d.node(id)?.kind {
+        NodeKind::Image(im) => im.xf,
+        NodeKind::PlacedDocument(p) => p.xf,
+        _ => return None,
+    };
+    let (_, c, _) = own_placement_clip(d, id)?;
+    let NodeKind::Path { path, .. } = &d.node(c)?.kind else { return None };
+    turned_as(path, xf)
+}
+
+/// Path `path` as a rectangle ([`rect_frame`]) in a frame turned as near as it comes to that of art
+/// placed with `xf`.
+fn turned_as(path: &PathData, xf: Affine) -> Option<Clip> {
+    rect_frame(path, upright(xf).unwrap_or(Affine::IDENTITY))
+}
+
+/// The clip group holding just image `id` of `d` whose clipping path is the one its file draws it
+/// through (a DCS, PSD or PSB file's), where it is placed.
+fn file_clip_group(d: &Document, id: NodeId) -> Option<NodeId> {
+    let NodeKind::Image(im) = &d.node(id)?.kind else { return None };
+    let (held, held_rule) = clip_path_of(d, id)?;
+    let (path, rule) = file_clip(d.images.get(&im.key)?)?;
+    (rule == held_rule && same_path(&path.transformed(im.xf), held)).then(|| d.parent_of(id)).flatten()
+}
+
+/// The clip group holding just image (or placed document) `id` of `d`, and its clipping path.
+fn own_clip(d: &Document, id: NodeId) -> Option<(NodeId, NodeId)> {
+    let parent = d.parent_of(id)?;
+    match &d.node(parent)?.kind {
+        NodeKind::Group { children, clip: true } => lone_clip(children).filter(|(_, _, o)| o.id == id).map(|(_, c, _)| (parent, c.id)),
+        _ => None,
+    }
+}
+
+/// Clip to Bounding Box for object `id` of `d`, as Placement Options `clip` say: `to` is the
+/// rectangle (in its frame) to clip it to, or `None` when it fits its bounds → whether its clip
+/// changed.
+///
+/// - With a rectangle: the clip group Clip to Bounding Box made around it takes that rectangle;
+///   a clip group the user made is never reshaped: one already clipping it to that rectangle is
+///   kept, and inside any other (a mask the user drew, a crop) the art gets a clip group of its
+///   own, so both clip it.
+/// - Without Clip, the clip group Clip to Bounding Box made lets the art go; the user's stay.
+fn reclip(d: &mut Document, id: NodeId, to: Option<Clip>, clip: bool) -> Result<bool> {
+    let own = own_placement_clip(d, id);
+    let Some((frame, room)) = to else {
+        return match own {
+            Some((group, c, art)) if !clip => unclip_own(d, art, group, c).map(|()| true),
+            _ => Ok(false),
+        };
+    };
+    clip_image_to(d, id, clip_shape((frame, room)))
+}
+
+/// Clip art `id` of `d` (an object, or the clip group a DCS file's clipping path draws one
+/// through) to `rect`, Placement Options' clip → whether its clip changed: the clip group Clip to
+/// Bounding Box made around it ([`own_placement_clip`]) takes `rect`; a clip group the user made is
+/// never reshaped: one already clipping it to `rect` is kept, and inside any other the art gets a
+/// clip group of its own ([`wrap_in_clip`]).
+fn clip_image_to(d: &mut Document, id: NodeId, rect: PathData) -> Result<bool> {
+    let path_of = |d: &Document, c: NodeId| match d.node(c).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => Some(path.clone()),
+        _ => None,
+    };
+    if let Some((_, c, _)) = own_placement_clip(d, id) {
+        if path_of(d, c).is_some_and(|p| same_rectangle(&p, &rect)) {
+            return Ok(false);
+        }
+        if let Some(Node { kind: NodeKind::Path { path, .. }, .. }) = d.node_mut(c) {
+            *path = rect;
+        }
+        return Ok(true);
+    }
+    if own_clip(d, id).and_then(|(_, c)| path_of(d, c)).is_some_and(|p| same_rectangle(&p, &rect)) {
+        return Ok(false);
+    }
+    wrap_in_clip(d, id, rect)?;
+    Ok(true)
+}
+
+/// Put object `id` of `d` into a clip group of Clip to Bounding Box, clipped to `path`
+/// ([`placement_clip`](vectorcraft_doc::NodeExtras::placement_clip)).
+fn wrap_in_clip(d: &mut Document, id: NodeId, path: PathData) -> Result<()> {
+    let group = new_clip_group(d, id, (path, FillRule::NonZero))?;
+    if let Some(g) = d.node_mut(group) {
+        g.extras_mut().placement_clip = true;
+    }
+    Ok(())
+}
+
+/// Art `id` of `d` (an object, or the DCS clip group around it) no longer clipped by `group`, the
+/// clip group Clip to Bounding Box made around it (clipping path `clip`): the art takes the group's
+/// place, or, when the group carries more than
+/// the clip (opacity, a blend mode, an appearance, a name, a lock…), the group stays a plain group
+/// around it, without its clipping path. A clipping path that carries something of its own (a stroke, a
+/// name) stays too, as Release Clipping Mask leaves it.
+fn unclip_own(d: &mut Document, id: NodeId, group: NodeId, clip: NodeId) -> Result<()> {
+    let c = d.node(clip).ok_or(EngineError::NoNode(clip))?;
+    if let NodeKind::Path { path, rule, .. } = &c.kind {
+        let mut plain = clipping_path(clip, path.clone(), *rule);
+        plain.bbox_angle = c.bbox_angle;
+        if *c != plain {
+            super::object::release_clip(d, group);
+            return Ok(());
+        }
+    }
+    let g = d.node(group).ok_or(EngineError::NoNode(group))?;
+    let mut bare = Node::new(g.id, g.kind.clone());
+    bare.bbox_angle = g.bbox_angle;
+    bare.extras_mut().placement_clip = true;
+    if *g != bare {
+        d.remove(clip)?;
+        if let Some(g) = d.node_mut(group) {
+            if let NodeKind::Group { clip, .. } = &mut g.kind {
+                *clip = false;
+            }
+            g.extras_mut().placement_clip = false;
+        }
+        return Ok(());
+    }
+    let (par, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
+    let art = d.remove(id)?;
+    d.remove(group)?;
+    d.insert(par, index, std::sync::Arc::unwrap_or_clone(art))?;
     Ok(())
 }
 
@@ -3923,7 +4223,7 @@ fn install_with(
             }
         });
         let colors = LinkColors { img: &img, spots: spots.get().unwrap_or(&empty), source };
-        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>, frame: Option<&PathData>| {
             let awaited = awaits_file_color(n);
             let mut n = n.clone();
             let mut clip = ClipTo::Keep;
@@ -3944,7 +4244,8 @@ fn install_with(
                     None => (super::place::pt_per_px(None), None),
                 };
                 let old_pt = point_sizes.get(&n.id).copied().unwrap_or(old_pt);
-                let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
+                let within = frame.and_then(|f| turned_as(f, im.xf));
+                let (xf, c) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, within);
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
                 show_as_read(&mut n, &img);
@@ -3952,7 +4253,7 @@ fn install_with(
             }
             (n, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
     let colors = LinkColors { img: &img, spots: spots.get().unwrap_or(&empty), source };
     for id in ids {
@@ -3966,7 +4267,7 @@ fn install_with(
             if let Some(n) = d.node_mut(*id) {
                 let clip = refill_distorted(n, old_clip.as_ref(), link, &img, held.as_ref().map(|(path, rule)| (path, *rule)));
                 loss = loss.or(colors.settle(n, awaited));
-                clips.push((*id, keep(clip, held.is_some())));
+                clips.push((*id, None, true, keep(clip, held.is_some())));
             }
             continue;
         }
@@ -3974,12 +4275,13 @@ fn install_with(
         let o = PlacementOptions { preserve: force.unwrap_or(im.placement.preserve), ..im.placement };
         let size = |w: u32, h: u32| (w as f64, h as f64);
         let old_pt = point_sizes.get(id).copied().unwrap_or_else(|| file_pt(d, &im.key));
-        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o);
-        // Placement Options' clip, else the clipping path of a DCS file (read again with its
-        // plates) or of a PSD or PSB file.
+        let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, clip_frame(d, *id));
+        // Placement Options' clip (ClipTo::Path, which Clip to Bounding Box's own clip group takes:
+        // see [`reclip`]), else the clipping path of a DCS file (read again with its plates) or of
+        // a PSD or PSB file.
         let old_clip = d.images.get(&im.key).and_then(file_clip);
         let held = clip_path_of(d, *id);
-        clips.push((*id, keep(clip_to(im.xf, old_clip.as_ref(), clip, &img, xf, held), held.is_some())));
+        let file = keep(clip_to(im.xf, old_clip.as_ref(), clip, &img, xf, held), held.is_some());
         if let Some(n) = d.node_mut(*id)
             && let NodeKind::Image(im) = &mut n.kind
         {
@@ -3987,28 +4289,43 @@ fn install_with(
             show_as_read(n, &img);
             loss = loss.or(colors.settle(n, awaited));
         }
+        // A Preserve forced on the file (Embed, a data set's image) keeps the clip as it is.
+        clips.push((*id, clip, o.clip || force.is_some(), file));
     }
     // A DCS file's spot plates print on spot swatches of their inks.
     super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
     store_image(d, &img.key, img.blob, link.is_some());
-    clips.into_iter().try_for_each(|(id, clip)| match clip {
-        ClipTo::Keep => Ok(()),
-        ClipTo::Path(path) => clip_image_to(d, id, path),
+    clips.into_iter().try_for_each(|(id, to, clip, file)| match file {
+        // Placement Options' clip, or none: Clip to Bounding Box's own clip group takes the
+        // rectangle, or lets the art go without Clip; a clip group the user made is never reshaped.
+        // A distorted image's clip (`to` none and `clip` set) is its file's, or stays.
+        ClipTo::Keep | ClipTo::Path(_) => reclip(d, id, to, clip).map(drop),
         ClipTo::File(file) => clip_file_to(d, id, file),
-        ClipTo::Nest(file) => new_clip_group(d, id, file),
+        ClipTo::Nest(file) => new_clip_group(d, id, file).map(drop),
         ClipTo::Off => unclip(d, id),
         ClipTo::Both { file, placement } => {
             match file {
                 Some(file) => clip_file_to(d, id, file)?,
+                // The old file's clip group, with no clip group of Clip to Bounding Box's around it,
+                // becomes that one: it takes the rectangle rather than staying a plain group inside
+                // a new one.
+                None if own_placement_clip(d, id).is_none() => {
+                    set_clip_path(d, id, placement, Some(FillRule::NonZero));
+                    if let Some(g) = d.parent_of(id).and_then(|g| d.node_mut(g)) {
+                        g.extras_mut().placement_clip = true;
+                    }
+                    return Ok(());
+                }
                 None => unclip(d, id)?,
             }
-            // The file's clip group (or the plain group left of it) takes the placement's clip.
+            // The file's clip group (or the plain group left of it) takes the placement's clip, in
+            // Clip to Bounding Box's own clip group.
             let group = d.parent_of(id).ok_or(EngineError::NoNode(id))?;
-            clip_image_to(d, group, placement)
+            clip_image_to(d, group, placement).map(drop)
         }
         ClipTo::BothInside { file, placement } => {
             clip_image_to(d, id, placement)?;
-            new_clip_group(d, id, file)
+            new_clip_group(d, id, file).map(drop)
         }
     })?;
     Ok(loss)
@@ -4030,6 +4347,7 @@ fn unclip(d: &mut Document, id: NodeId) -> Result<()> {
     if let Some(Node { kind: NodeKind::Group { clip, .. }, .. }) = d.node_mut(g) {
         *clip = false;
     }
+    unmark(d, Some(g));
     Ok(())
 }
 
@@ -4689,12 +5007,12 @@ fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<&Showing>, matc
             let leads = || matched.is_none_or(|links| links.contains(&stored_link(&p.link)));
             nested.contains(&n.id) || also.is_some_and(|also| shows(n, also, true) && leads())
         };
-        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
             let mut n = n.clone();
             convert(&mut n);
             (n, ClipTo::Keep)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
     for id in ids {
         if let Some(n) = d.node_mut(*id) {
@@ -4750,13 +5068,13 @@ fn show_as_documents(d: &mut Document, ids: &[NodeId], also: Option<&Showing>, p
     let nested = nested_ids(d, ids);
     if also.is_some() || !nested.is_empty() {
         let pick = |n: &Node| picks_nested_image(n, &nested, also);
-        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
             let clip = clip_now(n, held);
             let mut n = n.clone();
             convert(&mut n);
             (n, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
     for id in ids {
         let Some(n) = d.node(*id) else { continue };
@@ -5131,14 +5449,14 @@ fn set_moved_links(d: &mut Document, moved: Vec<MovedLink>) {
             m.iter().find(|(what, document, _)| shows(n, what, *document)).map(|(_, _, new)| new)
         };
         let pick = |n: &Node| new(n).is_some();
-        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
             let mut out = n.clone();
             if let (Some(link), Some(l)) = (new(n), link_mut(&mut out)) {
                 *l = link.clone();
             }
             (out, ClipTo::Keep)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
 }
 
@@ -5294,7 +5612,7 @@ pub(super) fn read_placed_plates(bytes: &Arc<Vec<u8>>, link: LinkInfo) -> Result
 pub(super) fn use_placed_plates(d: &mut Document, key: &str, (link, img): FileRead) {
     let pick = |n: &Node| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.key == key);
     editing_brush_art(d, |d| {
-        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, held: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
             let mut out = n.clone();
             let NodeKind::PlacedDocument(p) = &n.kind else { return (out, ClipTo::Keep) };
             let im = placed_image(p, img.width, img.height, link.clone());
@@ -5302,7 +5620,7 @@ pub(super) fn use_placed_plates(d: &mut Document, key: &str, (link, img): FileRe
             out.kind = NodeKind::Image(im);
             (out, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run_in_layers(d);
         super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
         d.images.insert(key.to_owned(), img.blob);
         super::refresh_color_masks(None, d);
@@ -5318,7 +5636,7 @@ pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, Li
         matches!(&n.kind, NodeKind::PlacedDocument(p) if sources.get(&p.key)
         .is_some_and(|link| *link != p.link))
     };
-    let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+    let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
         let mut out = n.clone();
         if let NodeKind::PlacedDocument(p) = &mut out.kind
             && let Some(link) = sources.get(&p.key)
@@ -5327,7 +5645,7 @@ pub(super) fn use_placed_sources(d: &mut Document, sources: &BTreeMap<String, Li
         }
         (out, ClipTo::Keep)
     };
-    editing_brush_art(d, |d| Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d));
+    editing_brush_art(d, |d| Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run_in_layers(d));
 }
 
 /// Linked image objects (or placed documents) `ids`, in the layers or outside them, link to `link`.
@@ -5340,14 +5658,14 @@ fn set_links(d: &mut Document, ids: &[NodeId], link: &LinkInfo) {
     }
     if !nested.is_empty() {
         let pick = |n: &Node| nested.contains(&n.id) && linked(n).is_some();
-        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| {
+        let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, _: Option<&PathData>| {
             let mut out = n.clone();
             if let Some(l) = link_mut(&mut out) {
                 *l = link.clone();
             }
             (out, ClipTo::Keep)
         };
-        Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None }.run(d);
     }
 }
 
@@ -5863,6 +6181,8 @@ fn update_where(
         };
         // The objects that show the files are often not selected.
         s.edit_with_unselected_geometry("Update Links", update, |()| updated.iter().copied().map(NodeId))?;
+        // Isolation ends with a clip group Clip to Bounding Box let go of.
+        s.doc_mut()?.leave_isolation_if_gone();
     }
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
@@ -6291,6 +6611,8 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
             })
         };
         s.edit_with_unselected_geometry("Relink", install, |()| relinked.iter().copied().map(NodeId)).inspect_err(|_| remove_copies(&copied))?;
+        // Isolation ends with a clip group Clip to Bounding Box let go of.
+        s.doc_mut()?.leave_isolation_if_gone();
     }
     not_found.sort();
     not_found.dedup();
@@ -8089,8 +8411,10 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.placementOptions";
     let st = s.doc()?;
     let doc = with_brush_art(&st.doc);
-    let ids =
-        ids_param(p, "ids", C)?.unwrap_or_else(|| st.selection.objects.iter().copied().filter(|id| placement_of(&doc, *id).is_some()).collect());
+    let given = ids_param(p, "ids", C)?;
+    let mut ids = given.unwrap_or_else(|| st.selection.objects.iter().copied().filter(|id| placement_of(&doc, *id).is_some()).collect());
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(*id));
     let mut placements = Vec::with_capacity(ids.len());
     for id in &ids {
         placements.push(placement_of(&doc, *id).ok_or_else(|| bad(C, format!("object {} is not an image or a linked file", id.0)))?);
@@ -8112,7 +8436,6 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(C, "clip must be true or false"))?),
     };
     let first = placements.first().copied().unwrap_or_default();
-    drop(doc);
     if preserve.is_none() && align.is_none() && clip.is_none() {
         let mut r = json!({ "ids": ids_json(&ids), "placement": placement_json(first) });
         let options = [
@@ -8131,19 +8454,141 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
         o.align = align.unwrap_or(o.align);
         o.clip = clip.unwrap_or(o.clip);
     };
-    s.edit("Placement Options", |d, _| {
-        editing_brush_art(d, |d| {
+    let embedded: Vec<NodeId> = ids.iter().copied().filter(|id| image_of(&doc, *id).is_some_and(|im| im.link.is_none())).collect();
+    drop(doc);
+    // With the options as they were and nothing to move, the edit is taken back, leaving no undo step
+    // (what File Dimensions left in place is still told).
+    let mut unchanged = None;
+    let place = |d: &mut Document, _: &mut Selection| {
+        let (changed, applied, previewing) = editing_brush_art(d, |d| -> Result<_> {
+            // Where Clip to Bounding Box already keeps the art.
+            let within: Vec<Option<Clip>> = ids.iter().map(|id| clip_frame(d, *id)).collect();
+            let mut changed = false;
             for id in &ids {
                 if let Some(o) = d.stored_node_mut(*id).and_then(placement_mut) {
+                    let was = *o;
                     set(o);
+                    changed |= *o != was;
                 }
             }
-        });
-        Ok(())
-    })?;
+            let (applied, previewing) = apply_placement(d, &ids, &within)?;
+            Ok((changed || !applied.is_empty(), applied, previewing))
+        })?;
+        if !changed {
+            unchanged = Some(previewing);
+            return Err(EngineError::Other("nothing changed".into()));
+        }
+        Ok((applied, previewing))
+    };
+    // `ids` are often not selected.
+    let edited = s.edit_with_unselected_geometry("Placement Options", place, |(applied, _)| applied.clone());
+    let (applied, previewing) = match (unchanged, edited) {
+        (Some(previewing), _) => (vec![], previewing),
+        (None, edited) => {
+            let done = edited?;
+            // Isolation ends with a clip group Clip to Bounding Box let go of.
+            s.doc_mut()?.leave_isolation_if_gone();
+            done
+        }
+    };
     let mut shown = first;
     set(&mut shown);
-    Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(shown) }))
+    let mut out = json!({ "ids": ids_json(&ids), "placement": placement_json(shown), "applied": ids_json(&applied) });
+    if !embedded.is_empty() {
+        out["embedded"] = json!(ids_json(&embedded));
+    }
+    if !previewing.is_empty() {
+        out["previewing"] = json!(ids_json(&previewing));
+    }
+    Ok(out)
+}
+
+/// Links panel › Placement Options' OK: the linked images and placed documents among `ids` of `d`
+/// take their place again at once, as their Placement Options now say, from the file they already
+/// show: the "old" art is each one as it is placed and the "new" art is the same file, so a
+/// stretched image fitted or filled into its bounds is in proportion again (a shear taken off too),
+/// and one put at File Dimensions is at the file's 100% size, unrotated. Nothing is read from disk
+/// (the web build has no files), so Fit, Fill and Clip work while the file is missing too; File
+/// Dimensions waits for the file.
+///
+/// - Bounds and Transforms move nothing: the same file in the same bounds, at the same scale.
+/// - An image changed by Perspective Distort or Free Distort keeps its corners, as when its file is
+///   read again.
+/// - Embedded images keep their place (Placement Options are for linked files); their options are
+///   still set, for when they are relinked.
+/// - File Dimensions leaves a linked image showing only its preview in place: the preview doesn't
+///   keep the file's resolution, so its 100% size is unknown. Fit and Fill take the preview's
+///   pixels as square (a file declaring a different resolution across and down is put in its
+///   proportions again once it is read).
+/// - Clip to Bounding Box clips art that now overflows its old bounds, in a clip group of its own
+///   (see [`reclip`]). Art it already clips is placed in that clip's rectangle (`within`, each id's
+///   [`clip_frame`] before the options changed), so a filled image changes its alignment in it.
+///   Without Clip, that clip group lets the art go.
+/// - The clipping path a file draws its image through moves with it, and Clip to Bounding Box clips
+///   the two. An opacity mask stays where it is, linked or not, as when a file is read again.
+///
+/// → the objects that moved, changed size or were clipped or let go, and the images File
+/// Dimensions left in place for want of their file's resolution.
+fn apply_placement(d: &mut Document, ids: &[NodeId], within: &[Option<Clip>]) -> Result<(Vec<NodeId>, Vec<NodeId>)> {
+    let (mut applied, mut previewing) = (vec![], vec![]);
+    for (i, id) in ids.iter().enumerate() {
+        let Some(n) = d.node(*id).filter(|n| !n.is_distorted_image()) else { continue };
+        let (xf, size, pt, o, waits) = match &n.kind {
+            NodeKind::Image(im) if im.link.is_some() => {
+                let waits = im.placement.preserve == Preserve::FileDimensions && self::previewing(d, &im.key);
+                (im.xf, (im.width as f64, im.height as f64), file_pt(d, &im.key), im.placement, waits)
+            }
+            NodeKind::PlacedDocument(p) => (p.xf, (p.width, p.height), (1.0, 1.0), p.placement, false),
+            _ => continue,
+        };
+        if waits {
+            previewing.push(*id);
+        }
+        let empty = !(size.0 > 0.0 && size.1 > 0.0) || !xf.as_coeffs().iter().all(|c| c.is_finite());
+        let keep = waits || empty || matches!(o.preserve, Preserve::Bounds | Preserve::Transforms);
+        let within_i = within.get(i).copied().flatten();
+        let (placed, to) = if keep { (xf, None) } else { placed_xf(xf, size, pt, size, pt, o, within_i) };
+        let moved = xf.as_coeffs().iter().zip(placed.as_coeffs()).any(|(a, b)| (a - b).abs() > 1e-9 * (1.0 + a.abs()));
+        // With the clipping path its file draws it through, the art is their clip group.
+        let file_group = file_clip_group(d, *id);
+        let file_path = match d.node(*id).map(|n| &n.kind) {
+            Some(NodeKind::Image(im)) if moved && file_group.is_some() => d.images.get(&im.key).and_then(file_clip),
+            _ => None,
+        };
+        if let Some((path, rule)) = file_path {
+            set_clip_path(d, *id, path.transformed(placed), Some(rule));
+        }
+        if moved && let Some(n) = d.node_mut(*id) {
+            match &mut n.kind {
+                NodeKind::Image(im) => im.xf = placed,
+                NodeKind::PlacedDocument(p) => p.xf = placed,
+                _ => {}
+            }
+        }
+        if reclip(d, file_group.unwrap_or(*id), to, o.clip)? || moved {
+            applied.push(*id);
+        }
+    }
+    Ok((applied, previewing))
+}
+
+/// Whether path `p` is the rectangle `rect` (four corners with no handles), from any corner and in
+/// either direction.
+fn same_rectangle(p: &craft_geom::PathData, rect: &craft_geom::PathData) -> bool {
+    let corners = |p: &craft_geom::PathData| match &p.subpaths[..] {
+        [sp] if sp.closed && sp.anchors.len() == 4 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p) => {
+            Some(sp.anchors.iter().map(|a| a.p).collect::<Vec<_>>())
+        }
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (corners(p), corners(rect)) else { return false };
+    // Within a millionth of its size (and the precision of where it is), however far from the origin.
+    let extent = b.iter().fold(0.0_f64, |m, q| b.iter().fold(m, |m, r| m.max((q.x - r.x).abs()).max((q.y - r.y).abs())));
+    let far = b.iter().fold(0.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
+    let tol = 1e-6 * extent + 64.0 * f64::EPSILON * far;
+    let near = |c: Point, q: Point| (c.x - q.x).abs() <= tol && (c.y - q.y).abs() <= tol;
+    // The same corners in the same cyclic order, read either way round.
+    (0..4).any(|k| (0..4).all(|i| near(a[(k + i) % 4], b[i])) || (0..4).all(|i| near(a[(k + 4 - i) % 4], b[i])))
 }
 
 /// Test seam: hold the probe of one linked path until the test releases it, so a test can
@@ -8433,11 +8878,11 @@ mod tests {
             }
             let mut group = Arc::new(Node::new(NodeId(4), NodeKind::Group { children, clip: true }));
             let pick = |n: &Node| matches!(n.id.0, 1 | 3);
-            let mut make = |n: &Node, _: Option<(&PathData, FillRule)>| match n.id.0 {
+            let mut make = |n: &Node, _: Option<(&PathData, FillRule)>, _: Option<&PathData>| match n.id.0 {
                 1 => (n.clone(), ClipTo::File((rect(30.0), FillRule::EvenOdd))),
                 _ => (path(3, 15.0), ClipTo::Keep),
             };
-            Nested { pick: &pick, make: &mut make, next: 5 }.root(&mut group);
+            Nested { pick: &pick, make: &mut make, next: 5, frame: None }.root(&mut group);
             let clip = group.clipping_path().unwrap();
             assert_eq!(clip.path_data(), Some(&rect(30.0)));
             let mask = clip.extras().mask.as_ref().unwrap();

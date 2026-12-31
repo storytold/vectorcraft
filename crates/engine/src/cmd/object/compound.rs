@@ -564,6 +564,10 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     };
     let clip_at = n.clipping_path_index();
     n.set_clips(false);
+    // A clip group Clip to Bounding Box made is the user's once released (and clipping again).
+    if n.extras().placement_clip {
+        n.extras_mut().placement_clip = false;
+    }
     let children = n.children_mut().into_iter().flatten();
     for (index, child) in children.enumerate() {
         let story_mask = Some(index) == clip_at && child.extras().clip_pieces && child.clips_as_type();

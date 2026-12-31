@@ -267,6 +267,28 @@ fn a_file_too_large_for_an_unselected_placement_is_refused() {
     assert_ne!(placed_key(&s, 0, small), before[1]);
 }
 
+/// Placement Options refuse to fill an unselected image past the canvas: it keeps its place and its options.
+#[test]
+fn placement_options_that_take_an_unselected_image_past_the_canvas_are_refused() {
+    let dir = Folder::new("placement-unselected");
+    let pic = dir.file("pic.png");
+    write(&pic, &png(600, 10, RED));
+    let mut s = session();
+    let large = place(&mut s, &pic);
+    let small = place(&mut s, &pic);
+    let Some(NodeKind::Image(im)) = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(large).map(|node| &mut node.kind) else {
+        panic!("not an image")
+    };
+    im.xf = craft_geom::Affine::scale_non_uniform(1_000.0, 100_000.0);
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [small]);
+    let before = s.doc().unwrap().doc.clone();
+    let fill = |id: NodeId| json!({"ids": [id.0], "preserve": "fill"});
+    let refused = s.execute("links.placementOptions", &fill(large)).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    assert_eq!(*s.doc().unwrap().doc, *before);
+    s.execute("links.placementOptions", &fill(small)).unwrap();
+}
+
 /// A Relink that is refused because an unselected image would reach past the canvas leaves no copy of the
 /// file in the document's folder.
 #[test]

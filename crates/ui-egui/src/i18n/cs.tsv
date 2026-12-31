@@ -3097,7 +3097,7 @@ page-box	Trim	Čistý formát
 	Images: link to the file instead of only embedding it.	Obrázky: propojit se souborem místo pouhého vložení.
 	VectorCraft documents: one locked object, updated when the file changes.	Dokumenty VectorCraft: jeden zamčený objekt, aktualizovaný při změně souboru.
 	Alignment:	Zarovnání:
-	Applies when the linked file is relinked or updated.	Platí při opětovném propojení nebo aktualizaci propojeného souboru.
+	Applies now, and again when the linked file is relinked or updated.	Platí ihned a také při opětovném propojení nebo aktualizaci propojeného souboru.
 	Bounds (Fill Proportionally)	Hranice (vyplnit proporcionálně)
 	Bounds (Fit Proportionally)	Hranice (přizpůsobit proporcionálně)
 	File Dimensions	Rozměry souboru

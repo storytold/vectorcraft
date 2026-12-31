@@ -199,7 +199,7 @@ font-technology	Variable	Variabel
 	Appearance of Black	Aussehen von Schwarz
 	Appearance Panel	Bedienfeld „Aussehen“
 	Appearance panel	Bedienfeld „Aussehen“
-	Applies when the linked file is relinked or updated.	Gilt, wenn die verknüpfte Datei neu verknüpft oder aktualisiert wird.
+	Applies now, and again when the linked file is relinked or updated.	Gilt sofort und auch, wenn die verknüpfte Datei neu verknüpft oder aktualisiert wird.
 	Applies the next time VectorCraft starts.	Gilt ab dem nächsten Start von VectorCraft.
 	Apply	Anwenden
 	Apply Brush	Pinsel anwenden

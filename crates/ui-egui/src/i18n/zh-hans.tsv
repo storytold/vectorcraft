@@ -169,7 +169,7 @@ antiAlias	Sharp	锐利
 	Appearance of Black	黑色外观
 	Appearance Panel	外观面板
 	Appearance panel	外观面板
-	Applies when the linked file is relinked or updated.	在重新链接或更新链接文件时应用。
+	Applies now, and again when the linked file is relinked or updated.	立即应用，并在重新链接或更新链接文件时再次应用。
 	Apply	应用
 	Apply Brush	应用画笔
 	Apply Character Style	应用字符样式

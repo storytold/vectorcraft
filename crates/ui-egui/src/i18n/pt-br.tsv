@@ -219,7 +219,7 @@ antiAlias	Sharp	Nítido
 	Appearance of Black	Aparência do preto
 	Appearance panel	Painel de aparência
 	Applies the next time VectorCraft starts.	Aplica na próxima inicialização do VectorCraft.
-	Applies when the linked file is relinked or updated.	Aplica quando o arquivo vinculado é revinculado ou atualizado.
+	Applies now, and again when the linked file is relinked or updated.	Aplica agora e também quando o arquivo vinculado é revinculado ou atualizado.
 	Apply Brush	Aplicar pincel
 	Apply Character Style	Aplicar estilo de caractere
 	Apply Effect	Aplicar efeito
