@@ -1112,6 +1112,69 @@ fn drawings_are_recorded_selecting_their_art() {
     }
 }
 
+/// A selection restored before drawing stays for Draw Behind, and a restoration after drawing goes.
+#[test]
+fn recorded_drawings_keep_the_selection_restored_before_drawing() {
+    let anchor = json!({ "command": "path.insertAnchor", "params": { "id": 3, "segment": 0, "t": 0.5 } });
+    let before = json!({ "command": "select.set", "params": { "ids": [7] }, "restoredSelection": true });
+    let after = json!({ "command": "select.set", "params": { "ids": [8] }, "restoredSelection": true });
+    let points = [[0, 0], [20, 0], [10, 10]];
+    let circle = json!({ "command": "shape.circleThroughPoints", "params": { "points": points, "select": false } });
+    let drawn = json!({ "command": "shape.circleThroughPoints", "params": { "points": points } });
+    let stroke = json!({ "command": "path.blob", "params": { "points": [[0, 0], [20, 0]] } });
+    let batch = |commands: Vec<Value>| json!({ "commands": commands });
+    let record = |steps| crate::cmd::actionstudio::selecting_new_art("command.batch", batch(steps));
+    for (draw, recorded) in [
+        (circle.clone(), drawn.clone()),
+        (json!({ "command": "perspective.draw", "params": circle }), json!({ "command": "perspective.draw", "params": drawn })),
+        (stroke.clone(), stroke),
+    ] {
+        assert_eq!(
+            record(vec![anchor.clone(), before.clone(), draw, after.clone()]),
+            ("command.batch", batch(vec![anchor.clone(), before.clone(), recorded]))
+        );
+    }
+    assert_eq!(record(vec![anchor.clone(), before, after]), ("command.batch", batch(vec![anchor])));
+}
+
+#[test]
+fn played_tangent_circle_with_added_points_draws_behind_and_selects_its_circle() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let mut s = session_with_doc();
+    let mut line = |y| {
+        let p = json!({ "anchors": [{ "x": 25, "y": y }, { "x": 175, "y": y }] });
+        NodeId(s.execute("path.create", &p).unwrap()["id"].as_u64().unwrap())
+    };
+    let (first, second, other) = (line(50), line(90), line(150));
+    s.execute("select.set", &json!({ "ids": [other.0] })).unwrap();
+    s.execute("view.drawMode", &json!({ "mode": "behind" })).unwrap();
+    s.execute("prefs.set", &json!({ "key": "selectNewlyDrawnObjects", "value": false })).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    for (x, y) in [(60.0, 50.0), (100.0, 90.0)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+    }
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.objects, [other]);
+    let entry = entry_id(&mut s, "command.batch");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+
+    let st = s.doc().unwrap();
+    for id in [first, second] {
+        assert_eq!(st.doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 3);
+    }
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert!(![first, second, other].contains(&circle));
+    let (circle_parent, circle_index, _) = st.doc.position(circle).unwrap();
+    let (other_parent, other_index, _) = st.doc.position(other).unwrap();
+    assert_eq!((circle_parent, circle_index + 1), (other_parent, other_index));
+}
+
 /// A drawing command run directly keeps its `select: false` and `keepSelected: false`, with Select
 /// Newly Drawn Objects on or off.
 #[test]
