@@ -20915,8 +20915,8 @@ once, as the window itself or as the setting that matches best. Most check boxes
 "On" or "Off" after their name, and choosing one runs `ui.preferences.toggle {key}`. Any other Preferences setting runs
 `edit.preferences {setting}`, and so do the check boxes that another setting can dim, those that apply at the next start,
 Enable Touch Workspace, and the check boxes that are not on/off preferences: Smart Guides, Snap to Grid, Enable Contextual
-Task Bar and Automatic Render Threads. The buttons of Preferences File and the settings of AI Integrations and Language
-Packs run `edit.preferences {category}`),
+Task Bar and Automatic Render Threads. Export Preferences, Import Preferences and Reset All Preferences and the settings
+of AI Integrations and Language Packs run `edit.preferences {category}`),
 `anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
 nearest point a click could cut is highlighted even while the pointer is not on it),
 `hideAnchorsWithSelectionAndShapeTools` (on by default: with the Selection, Rectangle, Rounded Rectangle, Ellipse,
