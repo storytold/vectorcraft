@@ -328,11 +328,17 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// around all the copies? `false` for a group or layer ([`copied_container_raster_at`]). Each copy of a
 /// path or compound path, and of type without inline graphics and perspective, has its own fills and
 /// strokes with their effects, so those carry the raster effects. With Crop Marks they do not, nor
-/// without the marks of such an object ([`crate::without_outer_crop_marks`]): the marks go around the art
-/// of that fill or stroke in all the copies.
+/// without the marks of such an object ([`crate::without_outer_crop_marks`]), nor do the fills of a
+/// clipping path whose marks go with its strokes ([`Node::clip_paint`]): the marks go around the art of
+/// that fill or stroke in all the copies.
 pub(crate) fn rows_hold_copies(n: &Node) -> bool {
-    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    if container || !n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())) {
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        return false;
+    }
+    if n.extras().copies_together {
+        return true;
+    }
+    if !n.appearance.items.iter().any(|i| crate::marks::draws_or_measured(i) && crate::has_geometry(i.effects())) {
         return false;
     }
     let own_rows = match &n.kind {
@@ -340,7 +346,7 @@ pub(crate) fn rows_hold_copies(n: &Node) -> bool {
         NodeKind::Text(t) => n.projection().is_none() && t.runs.iter().all(|r| r.inline.is_none()),
         _ => false,
     };
-    !own_rows || crate::has_crop_marks(n) || n.extras().copies_together
+    !own_rows || crate::has_crop_marks(n)
 }
 
 /// Has `n` a linked opacity mask and visible Crop Marks? The marks are drawn outside the mask, so under
