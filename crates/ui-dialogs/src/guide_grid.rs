@@ -376,7 +376,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         match event {
             // The command would change the preset of that name.
             NamedPresetEvent::Create { name, .. } if app.session().has_guide_grid_preset(&name) => {
-                app.status(tl!("A preset with that name exists."));
+                app.status("A preset with that name exists.");
             }
             NamedPresetEvent::Create { name, .. } => {
                 let mut p = settings(&fields);
