@@ -131,7 +131,8 @@ impl Trailing {
     fn show(self, app: &mut VectorcraftApp, ui: &mut Ui) {
         match self {
             Trailing::Safe => {
-                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tl!("Safe Mode…")).show(ui);
+                let tip = menus::name_with_keys(app, tl!("Safe Mode…"), "help.safeMode");
+                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tip).show(ui);
                 if shown.clicks > 0 {
                     app.run("help.safeMode", json!({})).ok();
                 }

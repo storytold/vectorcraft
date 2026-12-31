@@ -1417,6 +1417,32 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
 }
 
+/// The Control bar's Edit Symbol names the shortcut of its command in its hover text, and names none while a symbol
+/// nested in a dynamic instance is selected, which the shortcut does not edit.
+#[test]
+fn edit_symbol_names_its_shortcut_in_the_hover_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [card]})).unwrap();
+    app.run("shortcuts.set", json!({"id": "symbol.edit", "shortcut": "Shift+F11", "force": true})).unwrap();
+    let mut p = harness(app, symbol_bar);
+    let named = crate::keymap::with_keys("Edit Symbol", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+    for (part, wanted) in [(false, [1, 0]), (true, [0, 1])] {
+        if part {
+            p.app().run("symbol.instance.selectPart", json!({"id": card, "path": [0]})).unwrap();
+            p.frame();
+        }
+        p.hover("Edit Symbol");
+        p.advance(2.0);
+        p.frame();
+        p.frame();
+        assert_eq!([named.as_str(), "Edit Symbol"].map(|text| p.painted(text).len()), wanted, "a nested part {part}: {:?}", p.texts());
+    }
+}
+
 /// While a symbol nested in a dynamic instance's art is selected, the Control bar's Replace shows
 /// it and replaces it for that instance alone, as the panel menu's Replace Symbol does. The changed
 /// instance counts as one of its own symbol: the panel and the Replace menu list no other symbol,

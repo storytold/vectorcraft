@@ -1403,6 +1403,59 @@ fn the_control_bar_s_snapping_menus_show_the_current_shortcuts() {
     }
 }
 
+/// The switches of the Control bar that turn a preference on and off name the shortcut of their command, or of the
+/// preference's row in Keyboard Shortcuts, in their hover text, above what the switch does. One without a shortcut
+/// names none.
+#[test]
+fn the_control_bar_s_switches_name_their_shortcut_in_the_hover_text() {
+    use crate::menus::smart_guides::{ANGLE_TICKS, LEVEL_GUIDES};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let toggle = |key: &str| crate::shortcuts::switches::toggle_command(key).key();
+    let interpolate = "Interpolate Control Points When Moving Anchors";
+    for (tool, name, id) in [
+        ("rotate", "Angle Ticks", ANGLE_TICKS.id.to_owned()),
+        ("rotate", "Level Guides", LEVEL_GUIDES.id.to_owned()),
+        ("curvature", "Rubber Band", "curvatureOptions.rubberBand".to_owned()),
+        ("scissors", "Show Nearest Cut Point", "scissorsOptions.nearestCutPoint".to_owned()),
+        ("width", "Start Arrow", toggle("widthToolStartArrow")),
+        ("directSelection", interpolate, toggle("interpolateControlPoints")),
+    ] {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+        let path = app.run("path.create", json!({"anchors": [{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}]})).unwrap()["id"].clone();
+        app.select_tool(tool);
+        if name == interpolate {
+            app.run("select.anchors", json!({"id": path, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        }
+        let mut bar = control_shown(app);
+        let hover_texts = |bar: &mut Shown| -> Vec<String> {
+            bar.settle();
+            let at = bar.named(name).rect.center();
+            bar.frame(vec![egui::Event::PointerMoved(at)]);
+            bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+            let texts = bar.texts().into_iter().map(|t| t.text).collect();
+            bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+            texts
+        };
+        let keys = craft::keymap::Chord::parse("Cmd+Alt+Shift+F11").unwrap();
+        // The Rotate tool's buttons have a shorter label than the menu rows that the hover text names.
+        let title = [ANGLE_TICKS, LEVEL_GUIDES].into_iter().find(|option| option.id == id).map_or(name, |option| option.label);
+        let named = crate::keymap::with_keys(title, &[keys]);
+        let before = hover_texts(&mut bar);
+        assert!(before.iter().all(|text| !text.starts_with(&named)), "{name} without a shortcut: {before:?}");
+        bar.app().run("shortcuts.set", json!({"id": id, "shortcut": "Cmd+Alt+Shift+F11", "force": true})).unwrap();
+        let after = hover_texts(&mut bar);
+        // The help that the button's hover text had before stays, on the lines after the name.
+        let help = after.iter().find_map(|text| text.strip_prefix(&named)).unwrap_or_else(|| panic!("{named} in {after:?}"));
+        if name == interpolate {
+            assert_eq!(help, "", "this button has no help text");
+        } else {
+            let help = help.strip_prefix('\n').unwrap_or_else(|| panic!("{name}: help on its own line in {after:?}"));
+            assert!(before.iter().any(|text| text.ends_with(help)), "{name}: {help} in {before:?}");
+        }
+    }
+}
+
 fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
     let tree = bar.tree();
     let rows: Vec<_> = tree

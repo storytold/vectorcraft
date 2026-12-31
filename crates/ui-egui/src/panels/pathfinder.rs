@@ -175,8 +175,12 @@ pub(crate) fn shape_mode_buttons(app: &mut VectorcraftApp, ui: &mut Ui, icons: [
         let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
         let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
         let name = operation_name(op).unwrap_or(label);
-        let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound {
+        let makes_compound = ui.input(|i| i.modifiers.alt) != app.ui.shape_modes_compound;
+        let tooltip = if op == "unite" && count == 1 && makes_compound && app.ui.shape_modes_compound {
             TooltipSpec::new(tl!("Hold Alt to unite a single path").to_string())
+        } else if modes.is_empty() && !makes_compound {
+            // A click runs the operation's command, so the hover text names its shortcuts ([`shape_mode`]).
+            tip(&crate::menus::name_with_keys(app, name, &format!("object.pathfinder.{op}")), op)
         } else {
             tip(name, op)
         };
@@ -281,6 +285,35 @@ mod tests {
         assert!(matches!(united.kind, NodeKind::Path { .. }), "one path, the stroke's inner edge gone: {:?}", united.kind);
         let b = united.geometric_bounds().unwrap();
         assert_eq!((b.x0, b.y0, b.x1, b.y1), (5.0, 5.0, 65.0, 65.0), "the stroke's outer edge");
+    }
+
+    /// A Shape Mode button names the shortcut of its command in its hover text while a click runs that command. It names
+    /// none while a click makes a compound shape, which the shortcut does not do.
+    #[test]
+    fn a_shape_mode_names_its_shortcut_while_a_click_runs_the_command() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = Panel::new(two_squares(), show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
+        let hovered = |panel: &mut Panel| {
+            panel.hover("Unite");
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+        };
+        let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        for (compound, mods, wanted) in [
+            (false, Modifiers::NONE, [1, 0]),
+            (true, Modifiers::NONE, [0, 1]),
+            // Alt turns what a click makes the other way.
+            (true, Modifiers::ALT, [1, 0]),
+            (false, Modifiers::ALT, [0, 1]),
+        ] {
+            panel.app().ui.shape_modes_compound = compound;
+            panel.frame_with(vec![egui::Event::ModifiersChanged(mods)]);
+            hovered(&mut panel);
+            let shown = [named.as_str(), "Unite"].map(|text| panel.painted(text).len());
+            assert_eq!(shown, wanted, "compound {compound}, {mods:?}: {:?}", panel.texts());
+        }
     }
 
     /// Whether the panel menu's Trap… row is enabled, as the panel menu shows it.

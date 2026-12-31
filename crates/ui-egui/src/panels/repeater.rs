@@ -41,6 +41,7 @@ use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
+use vectorcraft_doc::{Document, NodeId};
 #[cfg(test)]
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
@@ -138,9 +139,23 @@ thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cel
 /// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
 pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
 
+/// What the panel reads of the selection.
+#[derive(Clone, Default)]
+pub(crate) struct SelectionInfo {
+    /// The first selected Repeater's options ([`selected`]).
+    options: Option<Value>,
+    /// Whether more than one Repeat of any kind is selected.
+    multiple_repeats: bool,
+}
+
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
-    let st = app.session.active()?;
+    selection_info(app).options
+}
+
+/// The [`SelectionInfo`] of the active document, kept while its [`InfoKey`] stays the same.
+fn selection_info(app: &mut VectorcraftApp) -> SelectionInfo {
+    let Some(st) = app.session.active() else { return SelectionInfo::default() };
     let key = (st.uid, st.revision, st.selection.clone(), app.session.prefs.repeater_resize_changes_count);
     let preview = app.session.in_interaction();
     if !preview
@@ -152,8 +167,10 @@ pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
     app.canvas.repeater_info = None;
     #[cfg(test)]
     SELECTED_READS.with(|n| n.set(n.get() + 1));
-    let value = shown_id(app)
+    let repeats = vectorcraft_engine::cmd::selected_repeats(&app.session);
+    let options = first_repeater(&st.doc, &repeats)
         .and_then(|id| app.session.execute("object.repeater.info", &json!({ "ids": [id] })).ok()?["repeaters"].as_array()?.first().cloned());
+    let value = SelectionInfo { options, multiple_repeats: repeats.len() > 1 };
     if !preview {
         app.canvas.repeater_info = Some((key, value.clone()));
     }
@@ -523,8 +540,9 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(r) = selected(app) else {
-        idle(app, ui);
+    let SelectionInfo { options, multiple_repeats } = selection_info(app);
+    let Some(r) = options else {
+        idle(app, ui, multiple_repeats);
         return;
     };
     let num = |key: &str| r[key].as_f64().unwrap_or(0.0);
@@ -691,7 +709,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
         Divider::horizontal().show(ui);
-        run = action_row(ui, actions, make_reason.as_ref(), None);
+        run = action_row(app, ui, actions, make_reason.as_ref(), None, multiple_repeats);
     });
     for mut patch in edits {
         patch["ids"] = json!([r["id"]]);
@@ -707,7 +725,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// No Repeater selected: how to make one, the Repeater tool, what new Repeaters start with as their
 /// [`RESIZE_COUNT`] option and the footer's icon buttons.
-fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn idle(app: &mut VectorcraftApp, ui: &mut Ui, multiple_repeats: bool) {
     Text::new(tl!(
         "Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill."
     ))
@@ -740,7 +758,7 @@ fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("prefs.set", json!({ "key": "repeaterResizeChangesCount", "value": on })));
     }
     Divider::horizontal().show(ui);
-    let action = action_row(ui, actions, make_reason.as_ref(), no_document.as_deref());
+    let action = action_row(app, ui, actions, make_reason.as_ref(), no_document.as_deref(), multiple_repeats);
     if let Some((id, params)) = run {
         command(app, id, params);
     }
@@ -812,13 +830,23 @@ fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
 /// The footer's row of [`ACTIONS`], each on as `enabled` says. A dimmed button's tooltip gives the
 /// reason. The engine's `no_document` reason takes priority, followed for Make by the translated
 /// `make_reason` when the selection is refused or an active edit must finish. Returns the command
-/// of the button clicked, for the caller to run after the panel's rows.
-fn action_row(ui: &mut Ui, enabled: [bool; 5], make_reason: Option<&Label>, no_document: Option<&str>) -> Option<&'static str> {
+/// of the button clicked, for the caller to run after the panel's rows. With `multiple_repeats`
+/// selected, a shortcut acts on all of them and a click on the one shown ([`run_action`]), so only
+/// Make and Options… name their shortcuts.
+fn action_row(
+    app: &VectorcraftApp,
+    ui: &mut Ui,
+    enabled: [bool; 5],
+    make_reason: Option<&Label>,
+    no_document: Option<&str>,
+    multiple_repeats: bool,
+) -> Option<&'static str> {
     let mut clicked = None;
     Row::new().show(ui, |ui, _| {
         for ((label, icon, id), on) in ACTIONS.into_iter().zip(enabled) {
             let label = tl!(label);
-            let tip = TooltipSpec::new(label);
+            let names_shortcut = !multiple_repeats || matches!(id, MAKE | "object.repeat.options");
+            let tip = TooltipSpec::new(if names_shortcut { crate::menus::name_with_keys(app, label, id) } else { label.to_owned() });
             let tip = match (no_document, id, make_reason) {
                 (Some(reason), _, _) => tip.disabled_text(crate::i18n::msg(reason)),
                 (None, MAKE, Some(reason)) => tip.disabled_text(reason.clone()),
@@ -870,8 +898,14 @@ fn create_mode_ref(mode: &str) -> CommandRef {
 /// `object.repeater.info` lists them. The fields, the footer and the panel menu act on it.
 fn shown_id(app: &VectorcraftApp) -> Option<u64> {
     let doc = &app.session.active()?.doc;
-    vectorcraft_engine::cmd::selected_repeats(&app.session)
-        .into_iter()
+    first_repeater(doc, &vectorcraft_engine::cmd::selected_repeats(&app.session))
+}
+
+/// The id of the first of `repeats` that is a Repeater.
+fn first_repeater(doc: &Document, repeats: &[NodeId]) -> Option<u64> {
+    repeats
+        .iter()
+        .copied()
         .find(|id| {
             matches!(doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Repeat(spec)) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_)))
         })
@@ -1020,6 +1054,36 @@ mod tests {
         assert!(crate::panel_docking::visible(&app, ID));
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
         assert!(crate::panel_docking::visible(&app, ID));
+    }
+
+    /// Release names the shortcut of its command in its hover text while one Repeat is selected, alone or with other
+    /// objects. With several, a click releases the Repeater shown and the shortcut releases every one selected, so the
+    /// hover text names none.
+    #[test]
+    fn release_names_its_shortcut_while_one_repeat_is_selected() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = panel();
+        panel.app().run("shortcuts.set", json!({"id": "object.repeat.release", "shortcut": "Shift+F11", "force": true})).unwrap();
+        let named = crate::keymap::with_keys("Release", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        let repeater = selected(&mut panel.app()).unwrap()["id"].clone();
+        let shown = tip(&mut panel, "Release");
+        assert!(shown.lines().any(|line| line == named), "{named} in {shown:?}");
+        // The copy of the Repeater, then a rectangle, selected with it.
+        for (command, params, wanted) in [
+            ("edit.duplicate", json!({"dx": 200}), "Release"),
+            ("shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}), named.as_str()),
+        ] {
+            let mut app = panel.app();
+            app.run("select.set", json!({"ids": [repeater]})).unwrap();
+            app.run(command, params).unwrap();
+            let made = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).next().unwrap();
+            app.run("select.set", json!({"ids": [repeater, made]})).unwrap();
+            assert_eq!(selection_len(&app), 2, "after {command}");
+            drop(app);
+            panel.frame();
+            let shown = tip(&mut panel, "Release");
+            assert!(shown.lines().any(|line| line == wanted), "{wanted} after {command} in {shown:?}");
+        }
     }
 
     /// Whether node `id` of the active document is a Repeater.
@@ -1482,13 +1546,18 @@ mod tests {
 
     #[test]
     fn repeater_review_info_cache_tracks_selection_revision_and_previews() {
-        let panel = panel();
+        let mut panel = panel();
         let mut app = panel.app();
         let before = selected(&mut app).unwrap();
         assert!(app.canvas.repeater_info.is_some());
         let reads = SELECTED_READS.with(|n| n.get());
         assert_eq!(selected(&mut app), Some(before.clone()));
         SELECTED_READS.with(|n| assert_eq!(n.get(), reads));
+        drop(app);
+        panel.frame();
+        panel.frame();
+        SELECTED_READS.with(|n| assert_eq!(n.get(), reads, "unchanged frames reuse the Repeat count"));
+        let mut app = panel.app();
         let id = vectorcraft_doc::NodeId(before["id"].as_u64().unwrap());
         app.session.active_mut().unwrap().selection.target = Some(id);
         assert_eq!(selected(&mut app), Some(before.clone()));
@@ -1501,6 +1570,12 @@ mod tests {
         assert_eq!(selected(&mut app), Some(before));
         app.run("select.none", json!({})).unwrap();
         assert!(selected(&mut app).is_none());
+        let reads = SELECTED_READS.with(|n| n.get());
+        drop(app);
+        panel.frame();
+        panel.frame();
+        SELECTED_READS.with(|n| assert_eq!(n.get(), reads, "idle frames reuse the empty selection"));
+        let mut app = panel.app();
         app.run("file.new", json!({"width":100,"height":100})).unwrap();
         assert!(selected(&mut app).is_none());
     }

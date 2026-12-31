@@ -185,14 +185,17 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "interpolateControlPoints";
     let on = app.session.prefs.interpolate_control_points;
+    let name = tl!("Interpolate Control Points When Moving Anchors");
+    let chords = crate::menus::command_chords(app)(&crate::shortcuts::switches::toggle_command(KEY));
+    let tip = crate::keymap::with_keys(name, &chords);
     ranked(ui, rank::GROUP, |ui| {
         ranked(ui, rank::DETAIL, |ui| {
             Text::new(tl!("Interpolate:")).show(ui);
         });
-        let name = tl!("Interpolate Control Points When Moving Anchors");
-        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
-        preference_switch(app, ui, "interpolateControlPoints", on, switch);
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(tip.clone());
+        preference_switch(app, ui, KEY, on, switch);
     });
 }
 
