@@ -485,8 +485,8 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         if let Some(stamp) = stamp {
             note_other_file(&path, (stamp, settled), fingerprint());
         }
-    } else if p.link.hash.is_some() {
-        forget_other_file(&path, fingerprint());
+    } else {
+        forget_other_file(&path, fingerprint);
     }
     same.then_some(bytes)
 }
@@ -525,8 +525,14 @@ fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) 
 
 /// Let go of what [`note_other_file`] noted of the file at `path`, which was read again and has the fingerprint
 /// `hash`, unless it noted that one: the file can be put back with the size and time of the one it noted.
-fn forget_other_file(path: &str, hash: &str) {
-    let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+/// `hash` is only called for a file that was noted.
+fn forget_other_file<'a>(path: &str, hash: impl FnOnce() -> &'a String) {
+    let files = || OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !files().contains_key(path) {
+        return;
+    }
+    let hash = hash();
+    let mut files = files();
     if files.get(path).is_some_and(|(_, noted)| noted != hash) {
         files.remove(path);
     }
@@ -2754,6 +2760,15 @@ mod tests {
         assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "put back");
         let _known = KnownFiles::skip();
         assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a setting after that");
+        // The same, with the file read for a placed document that stores no fingerprint of it.
+        replace(b"other", 1_000_000_030);
+        assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 0)], "another file");
+        let unmarked = PlacedDocument { link: LinkInfo::new(path.as_str()), key: "replaced-unmarked".into(), ..shown.clone() };
+        assert_eq!(read_again(&unmarked), (Some(b"other".to_vec()), 1), "without a fingerprint");
+        assert_eq!(read_again(&shown), (None, 0), "still the other file");
+        replace(b"shown", 1_000_000_030);
+        assert_eq!(read_again(&unmarked), (Some(b"shown".to_vec()), 1), "put back");
+        assert_eq!(read_again(&shown), (Some(b"shown".to_vec()), 1), "a setting after the read without a fingerprint");
     }
 
     /// A linked file that was written less than two seconds before its read began is read again for a 3D
