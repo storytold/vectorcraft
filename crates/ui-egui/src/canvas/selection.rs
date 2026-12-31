@@ -274,6 +274,11 @@ const MOST_OBJECT_CENTERS: usize = 20_000;
 
 /// Centers and layer colors for visible art, scoped to `root` when given.
 fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(Point, Color32)> {
+    centers_by_object(doc, root, hides, opts).into_iter().map(|(_, at, color)| (at, color)).collect()
+}
+
+/// [`object_centers`], each with its object.
+fn centers_by_object(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: &RenderOptions) -> Vec<(NodeId, Point, Color32)> {
     fn shows_child_centers(node: &Node, opts: &RenderOptions) -> bool {
         // Envelopes and repeats draw evaluated art. A source-only trace draws no traced shapes.
         let view = opts.trace_view(node);
@@ -295,14 +300,12 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         if outline == opts.outline { std::borrow::Cow::Borrowed(opts) } else { std::borrow::Cow::Owned(RenderOptions { outline, ..opts.clone() }) }
     }
 
-    /// Drops the centers from `start` on that repeat one found since then: the passes of one view share most of them.
-    fn drop_repeats(centers: &mut Vec<(Point, Color32)>, start: usize) {
+    /// Drops the centers from `start` on of an object that has the same one since then: the passes of one view share
+    /// most of them. Other objects keep theirs, also at the same place.
+    fn drop_repeats(centers: &mut Vec<(NodeId, Point, Color32)>, start: usize) {
         let mut seen = std::collections::HashSet::new();
-        let mut index = 0;
-        centers.retain(|(at, color)| {
-            index += 1;
-            index <= start || seen.insert((at.x.to_bits(), at.y.to_bits(), *color))
-        });
+        let found = centers.split_off(start);
+        centers.extend(found.into_iter().filter(|(id, at, color)| seen.insert((*id, at.x.to_bits(), at.y.to_bits(), *color))));
     }
 
     // Each split excludes its source rectangle from the traced art.
@@ -314,7 +317,7 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         hides: ViewHides,
         opts: &RenderOptions,
         clips: &mut SourceClips,
-        out: &mut Vec<(Point, Color32)>,
+        out: &mut Vec<(NodeId, Point, Color32)>,
     ) {
         let color = if let NodeKind::Layer { color, .. } = &node.kind { c32(color.rgb()) } else { color };
         let split = opts.trace_split_source(node).map(|(xf, rect)| (xf.inverse(), rect));
@@ -325,7 +328,7 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
                 && !clips.iter().any(|clip| inside(at, clip))
                 && part.is_none_or(|part| inside(at, part))
             {
-                out.push((at, color));
+                out.push((node.id, at, color));
             }
         };
         mark(node, None);

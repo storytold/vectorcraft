@@ -264,6 +264,16 @@ fn hidden_guides_have_no_center_marks() {
     assert_eq!(centers_shown(&mut app, &ctx), both, "Show Guides");
 }
 
+/// The number of centers that the canvas gives a screen reader.
+fn centers_told(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<String> {
+    canvas_frame(app, ctx, vec![]);
+    let nodes = canvas_frame(app, ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+    nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| {
+        assert!(node.is_read_only());
+        node.value().unwrap().to_string()
+    })
+}
+
 /// A screen reader finds how many centers the canvas marks.
 #[test]
 fn canvas_accessibility_gives_the_number_of_object_centers() {
@@ -271,17 +281,27 @@ fn canvas_accessibility_gives_the_number_of_object_centers() {
     let (mut app, _) = mixed_art();
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
-    let count = |app: &mut VectorcraftApp| {
-        canvas_frame(app, &ctx, vec![]);
-        let nodes = canvas_frame(app, &ctx, vec![]).platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
-        nodes.iter().find(|(_, node)| node.label() == Some("Object Centers")).map(|(_, node)| {
-            assert!(node.is_read_only());
-            node.value().unwrap().to_string()
-        })
-    };
-    assert_eq!(count(&mut app), None, "off at first");
+    assert_eq!(centers_told(&mut app, &ctx), None, "off at first");
     app.ui.view.object_centers = true;
-    assert_eq!(count(&mut app).as_deref(), Some("4"));
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("4"));
+}
+
+/// Two objects around one center are two centers, also in an isolated group.
+#[test]
+fn objects_with_one_center_count_each() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = blank();
+    app.ui.task_bar = false;
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let (a, b) = (rectangle(&mut app, 100, 20, 40), rectangle(&mut app, 110, 30, 20));
+    let group = id_of(&app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    app.ui.view.object_centers = true;
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("2"));
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(centers_told(&mut app, &ctx).as_deref(), Some("2"));
 }
 
 #[test]
