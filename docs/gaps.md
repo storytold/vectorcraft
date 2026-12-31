@@ -358,8 +358,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of paths in solid fills and strokes along the
   path, and the path has no swatch stroke in Tints. With live effects it opens with both where the brush, drawn along the
-  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow, or a Transform that
-  makes copies, keeps the drawn look. A path that gives its brush settings of its own
+  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow keeps the drawn look.
+  With a Transform that makes copies, a path with a Calligraphic or Art brush opens with both where the drawn look
+  holds every copy. It keeps the drawn look in an opacity mask or with one, as part of a compound path, in a brush's
+  art, with a gradient, a pattern, a stroke whose variable width is one centered array or dashes aligned to corners,
+  beside a stroke with an arrowhead, or when its brushed
+  stroke is hidden. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
   or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
