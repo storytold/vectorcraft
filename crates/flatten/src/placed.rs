@@ -59,18 +59,24 @@ pub fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut
     Ok(changed)
 }
 
-/// Copies of `nodes` with ids of `d`, and the `threads` of their document among the copies. Each run
-/// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
+/// Copies of `nodes`, art of `src`, with ids of `d`, and the `threads` of `src` among the copies. Each
+/// run of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
 /// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
 /// installed fonts, which would take the carried font from them and move their text.
+///
+/// The copy of a symbol set has the Symbol Set Density that `src` records for the set.
 ///
 /// A connector among the copies is attached to the copies of its objects, and to nothing at an end
 /// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
 ///
 /// The copies take other random values than `nodes`: call [`settle_random`] on those first.
-pub fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
+pub fn copies(d: &mut Document, src: &Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
     let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
     let mut children = d.reid_connector_parts(&parts);
+    let densities = src.set_densities_of(nodes);
+    for (node, copy) in nodes.iter().zip(&children) {
+        d.carry_set_densities(node, copy, &densities);
+    }
     children.iter_mut().for_each(Node::keep_connector_routes);
     let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
     let mut frames = std::collections::HashMap::new();

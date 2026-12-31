@@ -764,6 +764,60 @@ fn a_copied_set_packs_from_the_density_of_its_source() {
     }
 }
 
+/// The symbol sets of a file placed without a link, or whose link is broken, pack from the densities the
+/// file records for them, and a set that it records none for packs from `from`.
+#[test]
+fn a_placed_set_packs_from_the_density_its_file_records() {
+    let dir = vectorcraft_testkit::TempDir::new("placed-set-density");
+    let path = dir.join("sets.vectorcraft").to_string_lossy().into_owned();
+    let mut source = session();
+    let sets = [60.0, 200.0].map(|y| {
+        let row: Vec<Value> = (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), y])).collect();
+        source.select(|_, sel| sel.clear()).unwrap();
+        let r = source.execute("symbol.spray", &json!({"name": "Dot", "points": row, "radius": 4, "density": 2})).unwrap();
+        r["id"].as_u64().unwrap()
+    });
+    source
+        .edit("Drop the Second Density", |d, _| {
+            if let Some(Value::Object(m)) = d.unknown.get_mut(Document::SYMBOL_SET_DENSITY_KEY) {
+                m.remove(&sets[1].to_string());
+            }
+            Ok(())
+        })
+        .unwrap();
+    source.execute("document.save", &json!({"path": path})).unwrap();
+
+    for link in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let placed = s.execute("file.place", &json!({"path": path, "link": link})).unwrap();
+        if link {
+            s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+        }
+        let mut found = vec![];
+        for layer in s.doc().unwrap().doc.layers.iter() {
+            layer.walk(&mut |n| {
+                if vectorcraft_engine::cmd::is_symbol_set(n) {
+                    found.push(n.id);
+                }
+            });
+        }
+        assert_eq!(found.len(), 2, "link {link}");
+        // The first set has density 2, whose spacing is 0.95. The second one packs from 5, whose spacing is 0.65.
+        for (set, spacing) in found.into_iter().zip([0.95, 0.65]) {
+            let ids = members(&s, set);
+            assert_eq!(ids.len(), 4, "link {link}");
+            let xs = |s: &Session| ids.iter().map(|id| center(s, *id).x).collect::<Vec<_>>();
+            let was = xs(&s);
+            let middle = was.iter().sum::<f64>() / 4.0;
+            s.execute("symbol.setDensity", &json!({"from": 5, "to": 9, "ids": [set.0]})).unwrap();
+            for (before, after) in was.iter().zip(xs(&s)) {
+                assert!((after - (middle + (before - middle) * 0.25 / spacing)).abs() < 1e-9, "link {link}: {before} -> {after}");
+            }
+        }
+    }
+}
+
 /// A set of one instance takes the new density without moving, as one undo step, so a later change
 /// packs it from that density; setting the density it already has adds no undo step.
 #[test]

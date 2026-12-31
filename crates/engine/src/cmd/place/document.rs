@@ -2306,7 +2306,7 @@ fn expand_copies(
     let mut fits = BTreeSet::new();
     for (id, at, clip) in copies {
         vectorcraft_doc::cancel::check()?;
-        let (children, threads) = super::copies(d, &nodes, &src.text_threads);
+        let (children, threads) = super::copies(d, &src, &nodes, &src.text_threads);
         let mut art: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
         fitted.show(at, &mut art);
         let mut children: Vec<Arc<Node>> = art.into_iter().map(Arc::new).collect();

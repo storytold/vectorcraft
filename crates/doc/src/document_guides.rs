@@ -1124,7 +1124,8 @@ impl Document {
 
     /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
     /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
-    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy.
+    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy, and a set
+    /// from a placed file the density the file records for it.
     pub const SYMBOL_SET_DENSITY_KEY: &'static str = "symbolSetDensity";
 
     /// The Symbol Set Densities recorded for `nodes` and their descendants, by id.
