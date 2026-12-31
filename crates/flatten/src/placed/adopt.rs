@@ -2677,6 +2677,19 @@ mod linked_swatch_tests {
             let file = with_brush(theirs);
             assert_eq!([place(&mut d, &file), place(&mut d, &file)], ["Nib 2", "Nib 2"], "{case}");
         }
+        // The path of an Objects on Path group in a key has no random value, so its id does not count.
+        let on_path = |path: u64| {
+            use vectorcraft_doc::objects_on_path::{CENTER, ObjectsOnPath};
+            let member = moving(702);
+            let record = ObjectsOnPath::new(NodeId(path), &[&member], CENTER, 0.0);
+            let mut key = Node::group(NodeId(701), vec![Arc::new(filled(path, Paint::None)), Arc::new(member)]);
+            key.extras_mut().objects_on_path = Some(Box::new(record));
+            Node::new(NodeId(700), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(moving(703))], spec: Box::default() })
+        };
+        for path in [500, 900] {
+            let mut d = with_brush(on_path(500));
+            assert_eq!(place(&mut d, &with_brush(on_path(path))), "Nib", "path {path}");
+        }
     }
 
     /// Placed objects that share an opacity mask go on sharing it with the links that placing it changes, and a

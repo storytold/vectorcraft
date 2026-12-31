@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::art_trees::replace_mask_art;
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
 use super::random_transform::{settle_own, takes_own_shares};
@@ -400,6 +401,32 @@ pub fn numbered_by_place(mut art: Arc<Node>) -> Arc<Node> {
     let mut next = MAX_NEXT_ID;
     renumber(&mut art, &|_| true, &mut || take_id(&mut next));
     art
+}
+
+/// Ids for copies that stand beside the art they are copied from in art to compare. They are above those of any
+/// document and of [`numbered_by_place`].
+pub(crate) struct ComparedCopyIds(u64);
+
+impl Default for ComparedCopyIds {
+    fn default() -> Self {
+        Self(2 * MAX_NEXT_ID)
+    }
+}
+
+impl ComparedCopyIds {
+    /// Gives the objects of `copy` ids of their own, and what names them by id in `copy` follows ([`renumber`]).
+    /// Opacity masks stay as they are and shared.
+    pub(crate) fn number(&mut self, copy: &mut Arc<Node>) {
+        let mut masks = vec![];
+        let empty = Arc::new(Node::group(NodeId(0), vec![]));
+        replace_mask_art(copy, &mut |art| {
+            masks.push(art);
+            Arc::clone(&empty)
+        });
+        renumber(copy, &|_| true, &mut || take_id(&mut self.0));
+        let mut masks = masks.into_iter();
+        replace_mask_art(copy, &mut |empty| masks.next().unwrap_or(empty));
+    }
 }
 
 /// Gives the blends of `n` and everything below it the matches they draw with, and drops what
