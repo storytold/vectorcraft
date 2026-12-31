@@ -24,6 +24,10 @@ const ROTATE_DRAG_HINT: &str = "rotate.drag";
 /// The hint of the Rotate tool while a drag turns only their bounding box.
 const ROTATE_DRAG_BOX_HINT: &str = "rotate.drag.box";
 
+/// The hint of the Rotate tool while a drag has no bounding box for B to turn: one of the reference point, a layer, a
+/// ruler guide or a part of a symbol.
+const ROTATE_NO_BOX_HINT: &str = "rotate.drag.noBox";
+
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
 /// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
@@ -462,7 +466,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Alt+Click", true),
             (" for exact values", false),
         ],
-        "reflect" | "scale" | "shear" => &[
+        "reflect" | "scale" | "shear" | ROTATE_NO_BOX_HINT => &[
             ("Click", true),
             (" to set the reference point  |  ", false),
             ("Drag", true),
@@ -883,6 +887,7 @@ pub fn hint_strings() -> Vec<&'static str> {
         REFLECT_AXIS_HINT,
         ROTATE_DRAG_HINT,
         ROTATE_DRAG_BOX_HINT,
+        ROTATE_NO_BOX_HINT,
     ]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
@@ -981,6 +986,7 @@ pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Co
                 "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
                 "rotate" if box_only == Some(true) => ROTATE_DRAG_BOX_HINT,
                 "rotate" if box_only.is_some() => ROTATE_DRAG_HINT,
+                "rotate" if app.session.tool_busy() => ROTATE_NO_BOX_HINT,
                 _ => tool,
             };
             hint_segments(app, hint)

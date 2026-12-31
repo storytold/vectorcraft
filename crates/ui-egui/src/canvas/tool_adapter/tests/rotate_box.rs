@@ -29,6 +29,11 @@ fn b_up() -> Event {
     key(Key::B, false, false, NONE)
 }
 
+/// The character B, which some keyboards send without a key press.
+fn typed_b() -> Event {
+    Event::Text("b".into())
+}
+
 fn escape() -> Vec<Event> {
     vec![key(Key::Escape, true, false, NONE), key(Key::Escape, false, false, NONE)]
 }
@@ -116,6 +121,11 @@ impl Rig {
     fn hint(&self) -> String {
         crate::chrome::bar_segments(&self.h.app, &self.h.ctx()).into_iter().map(|(text, _)| text).collect()
     }
+
+    /// Whether the Help Bar says that B turns only the bounding box, before a drag or during it.
+    fn hint_offers_the_box(&self) -> bool {
+        self.hint().contains(" to turn only the bounding box")
+    }
 }
 
 /// B leaves the art as it was and turns its bounding box, and B again turns the art by the same angle. The Help Bar and
@@ -149,10 +159,13 @@ fn text_only_b_switches_the_drag_to_the_bounding_box() {
     rig.drag(NONE);
     assert_ne!(rig.art().0, bounds);
 
-    rig.send(vec![Event::Text("b".into())]);
+    rig.send(vec![typed_b()]);
     let (boxed_bounds, boxed_angle) = rig.art();
     assert_eq!((rig.tool(), boxed_bounds), ("rotate", bounds));
     assert!((boxed_angle - angle).abs() > 1.0);
+
+    rig.send(vec![typed_b(), typed_b()]);
+    assert_eq!(rig.art(), (boxed_bounds, boxed_angle), "typed twice in one frame");
 }
 
 /// Before the first move a Rotate press takes the number keys of the perspective grid's planes as well as B.
@@ -303,11 +316,40 @@ fn b_does_nothing_while_the_reference_point_is_dragged() {
     let before = rig.art();
     let view = rig.h.app.canvas_view().unwrap();
     (rig.start, rig.end) = (view.to_screen(Point::new(180.0, 130.0)), view.to_screen(Point::new(200.0, 150.0)));
+    assert!(rig.hint_offers_the_box(), "{}", rig.hint());
     rig.drag(NONE);
+    assert!(!rig.hint_offers_the_box(), "{}", rig.hint());
     rig.send(vec![b_down(), b_up()]);
     assert!(rig.h.app.session.tool_busy());
     assert_eq!((rig.tool(), rig.art()), ("rotate", before));
     assert!(!rig.hint().contains(" to turn a copy") && !rig.hint().contains(" to turn the artwork again"), "{}", rig.hint());
+    assert!(!rig.hint_offers_the_box(), "{}", rig.hint());
+    rig.release(NONE);
+    assert!(rig.hint_offers_the_box(), "{}", rig.hint());
+}
+
+/// The Help Bar offers B while objects turn, and not while a layer or a ruler guide does, which have no box of their own.
+#[test]
+fn the_hint_offers_b_only_while_a_drag_has_a_box() {
+    let offered = |select: fn(&mut Harness)| {
+        let mut rig = Rig::new();
+        select(&mut rig.h);
+        rig.drag(NONE);
+        assert!(rig.h.app.session.tool_busy(), "the drag runs");
+        (rig.tool().to_owned(), rig.hint_offers_the_box())
+    };
+    let rotate = || "rotate".to_owned();
+    assert_eq!(offered(|_| {}), (rotate(), true), "an object");
+    let layer = |h: &mut Harness| {
+        let layer = h.app.session.doc().unwrap().doc.layers[0].id;
+        h.app.session.active_mut().unwrap().selection.set([layer]);
+    };
+    assert_eq!(offered(layer), (rotate(), false), "a layer");
+    let guide = |h: &mut Harness| {
+        h.app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        h.app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    };
+    assert_eq!(offered(guide), (rotate(), false), "a ruler guide");
 }
 
 /// A document window of its own takes B the same way.
@@ -343,7 +385,7 @@ fn b_switches_the_drag_in_a_floating_document_window() {
 }
 
 /// A frame can hold B and the release of the button: B counts when it came first, and chooses no tool when it came
-/// after.
+/// after. A B with no key press counts from its character, and one with a key press counts once.
 #[test]
 fn b_before_the_release_in_one_frame_still_switches() {
     let end_with = |events: fn(Event) -> Vec<Event>| {
@@ -357,6 +399,32 @@ fn b_before_the_release_in_one_frame_still_switches() {
         assert_eq!(rig.tool(), "rotate");
         (rig.art() == turned, rig.undo_steps())
     };
-    assert_eq!(end_with(|up| vec![b_down(), b_up(), up]), (false, vec!["Rotate Bounding Box".to_owned()]));
-    assert_eq!(end_with(|up| vec![up, b_down(), b_up()]), (true, vec!["Rotate".to_owned()]));
+    let the_box = || (false, vec!["Rotate Bounding Box".to_owned()]);
+    let the_art = || (true, vec!["Rotate".to_owned()]);
+    assert_eq!(end_with(|up| vec![b_down(), b_up(), up]), the_box());
+    assert_eq!(end_with(|up| vec![up, b_down(), b_up()]), the_art());
+
+    assert_eq!(end_with(|up| vec![typed_b(), up]), the_box(), "typed before the release");
+    assert_eq!(end_with(|up| vec![up, typed_b()]), the_art(), "typed after the release");
+    assert_eq!(end_with(|up| vec![typed_b(), typed_b(), up]), the_art(), "typed twice");
+    assert_eq!(end_with(|up| vec![b_down(), typed_b(), b_up(), up]), the_box(), "a key press and its character");
+    assert_eq!(end_with(|up| vec![typed_b(), b_down(), b_up(), up]), the_box(), "a character that comes before its key press");
+}
+
+/// On a layout where another key types B with Alt, a repeat of that key in the frame of the release switches nothing.
+#[test]
+fn a_held_key_that_types_b_does_not_switch_at_the_release() {
+    let mut rig = Rig::new();
+    let (bounds, angle) = rig.art();
+    let j = |repeat| key(Key::J, true, repeat, Modifiers::ALT);
+    rig.drag(Modifiers::ALT);
+    rig.send(vec![j(false), typed_b()]);
+    let boxed = rig.art();
+    assert_eq!((rig.objects(), boxed.0), (1, bounds));
+    assert!((boxed.1 - angle).abs() > 1.0, "the box turned: {}", boxed.1);
+
+    let up = button(rig.end, false, Modifiers::ALT);
+    rig.send(vec![j(true), typed_b(), up]);
+    assert_eq!((rig.objects(), rig.art()), (1, boxed));
+    assert_eq!(rig.undo_steps(), ["Rotate Bounding Box"]);
 }

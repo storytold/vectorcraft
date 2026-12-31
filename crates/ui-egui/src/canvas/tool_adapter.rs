@@ -500,22 +500,35 @@ impl<'a> SessionTool<'a> {
         }
         if !self.send_switches(|_, mods| (mods.shift, mods.alt) == (chord.mods.shift, chord.mods.alt)) {
             self.send_switch(chord.mods.shift, chord.mods.alt);
+            // The host hands over a chord once in a pass: the other times it was typed are still claimed.
+            while craft::ui::runtime::keys::take_claimed(&self.ctx, self.canvas, chord) {
+                self.send_switch(chord.mods.shift, chord.mods.alt);
+            }
         }
         true
     }
 
-    /// Gives a Rotate press the B that went down before the button came up in the same pass. The canvas gets a pass's
-    /// keys after its pointer, when the release has ended the drag.
+    /// Gives a Rotate press the B that was pressed or typed before the button came up in the same pass. The canvas gets a
+    /// pass's keys after its pointer, when the release has ended the drag.
     fn switch_before_release(&self) {
+        use craft::ui::runtime::keys;
         if !self.takes_switch() || !canvas_has_keys(&self.app(), self.canvas) {
             return;
         }
-        let up = craft::ui::runtime::keys::pass_events(&self.ctx).into_iter().find_map(|(place, event)| {
-            matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }).then_some(place)
+        let events = keys::pass_events(&self.ctx);
+        let up = events.iter().find_map(|(place, event)| {
+            matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }).then_some(*place)
         });
-        if let Some(up) = up {
-            self.send_samples();
-            self.send_switches(|place, _| place < up);
+        let Some(up) = up else { return };
+        self.send_samples();
+        self.send_switches(|place, _| place < up);
+        // The pass's events leave out text: a B typed with no press of B has only its claimed chord. The chord of a press
+        // of B has the press's place, and `send_switches` counted it. A key held down that types B switches nothing.
+        let pressed = |place: usize| events.iter().any(|(at, event)| *at == place && matches!(event, egui::Event::Key { key: egui::Key::B, .. }));
+        while let Some((chord, Some(place))) = keys::take_first_claimed_placed(&self.ctx, self.canvas, LETTER_B) {
+            if place < up && !pressed(place) && !keys::is_repeat(&self.ctx, Some(place)) {
+                self.send_switch(chord.mods.shift, chord.mods.alt);
+            }
         }
     }
 
