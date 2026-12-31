@@ -1049,6 +1049,7 @@ impl Interp<'_> {
             if draw == Draw::No {
                 return Ok(moved);
             }
+            // Each group is outlined alone, where `show` places it: past the joined letters before it.
             let (_, f1) = it.font()?;
             let size = t.runs.first().map_or(1.0, |r| r.style.size);
             let natural = advances(&typed, &layout, None, size);
@@ -3503,8 +3504,9 @@ impl MeasuredCodes {
         Self { advances, shared }
     }
 
-    /// Tracking for each measured cluster, copied to its characters so they shape in one style.
-    /// The shaper reads tracking from the first typed character and adds it once per cluster.
+    /// Tracking for each measured cluster, such as a ligature or a letter and its marks, copied to its
+    /// characters so they shape in one style. The shaper reads tracking from the first typed character
+    /// and adds it once per cluster.
     fn tracks(&self, target: &[f64], end: Option<usize>, size: f64) -> Vec<f64> {
         let mut tracks: Vec<_> = target.iter().zip(&self.advances).map(|(want, has)| want - has).collect();
         let mut last = end.map(|i| i..i + 1);

@@ -404,6 +404,26 @@ fn a_code_of_both_directions_is_tracked_after_its_rightmost_character() {
     assert_eq!(tracked, ["\u{5D0}"]);
 }
 
+/// A letter and the combining mark after it in one code are tracked together, whichever of them is drawn at
+/// the code's right end, and the next code starts where the file puts it.
+#[test]
+fn a_mark_in_a_code_is_tracked_with_its_letter() {
+    let cases = [
+        ("dup 200 /uni00410301 put dup 201 /B put", ["A\u{301}", "B"].as_slice(), 'A', 'B'),
+        ("dup 200 /uni05D005B7 put dup 201 /uni05D1 put", &["\u{5D1}", "\u{5D0}\u{5B7}"], '\u{5D0}', '\u{5D1}'),
+        // The second code has the letter with the mark at its right end.
+        ("dup 200 /uni05D0 put dup 201 /uni0061030105D1 put", &["a\u{301}", "\u{5D1}", "\u{5D0}"], '\u{5D0}', '\u{5D1}'),
+    ];
+    for (names, runs, first, second) in cases {
+        let t = texts(&helvetica_with(names, "10 20 moveto (\\310\\311) [30 40] xshow"));
+        let [t] = t.as_slice() else { panic!("{t:#?}") };
+        assert_eq!(t.runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), runs);
+        let drawn = drawn_at(t);
+        let x = |c: char| drawn.iter().find(|(d, _)| *d == c).unwrap().1;
+        assert!((x(second) - x(first) - 30.0).abs() < 0.05, "{drawn:?}");
+    }
+}
+
 /// Start a stretch at a mark that tracking cannot reach in either writing direction.
 #[test]
 fn a_mark_beyond_tracking_starts_a_stretch() {

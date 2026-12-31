@@ -58,11 +58,11 @@ pub(super) fn turned_brackets(text: &str) -> Vec<char> {
 const QUOTES: &str = "«»‹›";
 
 /// Types the brackets of a line that make pairs. `chars` are its characters as the file draws them, each with
-/// a value of the caller's, and `turned` says for each one in which stretch it is set right to left, if it is:
-/// the brackets of a pair in one such stretch change places, so each is typed as the other. A pair set left to
-/// right stays. Characters that are `authored` are typed already, but one can be the partner of a bracket that
-/// isn't. Returns which brackets are left: those without a partner that is set as they are ([`type_unpaired`]).
-pub(crate) fn type_pairs(chars: &mut [(char, usize)], turned: &[Option<usize>], authored: &[bool]) -> Vec<bool> {
+/// a value of the caller's, and `turned` says which of them are set right to left: the brackets of such a pair
+/// change places, so each is typed as the other. A pair set left to right stays. Characters that are `authored`
+/// are typed already and never `turned`, but one can be the partner of a bracket that isn't. Returns which
+/// brackets are left: those without a partner that is set as they are ([`type_unpaired`]).
+pub(crate) fn type_pairs(chars: &mut [(char, usize)], turned: &[bool], authored: &[bool]) -> Vec<bool> {
     let mut unpaired = vec![false; chars.len()];
     // The brackets that wait for the one that closes them, for each kind.
     let mut open: HashMap<char, Vec<usize>> = HashMap::new();
@@ -81,13 +81,13 @@ pub(crate) fn type_pairs(chars: &mut [(char, usize)], turned: &[Option<usize>], 
         }
     }
     for pair in pairs {
-        let [first, second] = pair.map(|i| turned.get(i).copied().flatten());
+        let [first, second] = pair.map(|i| turned.get(i) == Some(&true));
         if first != second {
             continue;
         }
         for i in pair {
             if let (Some((c, _)), Some(left)) = (chars.get_mut(i), unpaired.get_mut(i)) {
-                *c = paired(*c).filter(|_| first.is_some()).unwrap_or(*c);
+                *c = paired(*c).filter(|_| first).unwrap_or(*c);
                 *left = false;
             }
         }

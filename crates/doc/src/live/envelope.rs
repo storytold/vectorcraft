@@ -1855,6 +1855,31 @@ mod tests {
         }
     }
 
+    /// The visual box of an instance takes in symbol art that an envelope in its symbol draws past the
+    /// surface: moved, scaled and in a nested symbol, in boxes that measure exactly too.
+    #[test]
+    fn an_instance_is_measured_where_an_envelope_in_its_symbol_draws_symbol_art() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let mut doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let instance = |symbol: &str, xf| Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        // The surface is 0..40 each way, and the envelope draws the art at (60, 70) to (100, 110).
+        let envelope = mesh_node(1, points, vec![Arc::new(art_instance())]);
+        for (name, art) in [("Bent", envelope), ("Outer", instance("Bent", Affine::translate((0.0, 100.0))))] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        for (what, n, want) in [
+            ("moved", instance("Bent", Affine::translate((200.0, 0.0))), Rect::new(200.0, 0.0, 300.0, 110.0)),
+            ("scaled", instance("Bent", Affine::scale(2.0)), Rect::new(0.0, 0.0, 200.0, 220.0)),
+            ("nested", instance("Outer", Affine::translate((200.0, 0.0))), Rect::new(200.0, 100.0, 300.0, 210.0)),
+        ] {
+            for (boxes, symbols) in [("plain", doc.symbol_boxes()), ("exact", doc.symbol_boxes().with_exact_geometry())] {
+                let got = n.visual_bounds_with(&symbols).unwrap();
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+                assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, {boxes} boxes: {got:?}, not {want:?}");
+            }
+        }
+    }
+
     /// Art to fit a pattern tile to is measured where an envelope draws the symbol art it bends: on its
     /// own, in a group, a blend and a Repeat, and in the art of a symbol or of a symbol nested in one,
     /// moved, turned, in perspective and bent by another envelope.

@@ -115,6 +115,31 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
     assert_eq!(s.doc().unwrap().doc.art_bounds(), Some(artwork));
 }
 
+/// A brushed line in a repeat or a symbol instance, near the top edge of the page: art that ends on the
+/// page is not pasteboard art, and art that reaches past the edge is.
+#[test]
+fn a_repeat_and_an_instance_reach_the_pasteboard_where_their_brush_art_does() {
+    use vectorcraft_doc::NodeKind;
+    let cases = [("object.repeat.grid", json!({"rows": 1, "cols": 1})), ("symbol.new", json!({"name": "Nib"}))];
+    // The 3 pt nib paints 1.5 pt on each side of the line.
+    for ((command, params), (y, outside)) in cases.iter().flat_map(|case| [(case, (2.0, false)), (case, (0.5, true))]) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let line = s.execute("shape.line", &json!({"x1": 50, "y1": y, "x2": 150, "y2": y})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        s.execute("brush.apply", &json!({"name": "3 pt. Round"})).unwrap();
+        s.execute(command, params).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let made = doc.layers[0].children().unwrap()[0].as_ref();
+        assert!(matches!(made.kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. }), "{command}");
+        let room = vectorcraft_render::drawn_bounds(doc, made).unwrap();
+        assert!(room.y0 < doc.artboards[0].rect.y0, "{command}: the room for a brush crosses the edge at {y}: {room:?}");
+        assert_eq!(super::pdf::has_pasteboard_art(doc), outside, "{command}: a line at {y}");
+    }
+}
+
 #[test]
 fn an_editable_pdf_keeps_art_a_layer_effect_moves_to_the_pasteboard() {
     let mut s = Session::new();
