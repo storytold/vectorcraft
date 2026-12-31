@@ -38,7 +38,7 @@ pub(super) fn hits(v: &View) -> Vec<Hit> {
     let all = callables(m);
     let hit = |(a, name): (&MacroCall, String)| {
         let Array { len, start, .. } = array_of(m, &all, &name, a.at)?;
-        let compared = a.args.iter().take(guard_arg_count(&a.name)).last().copied()?;
+        let compared = a.args.iter().take(guard_arg_count(&a.name)).next_back().copied()?;
         let hit = v.hit_through(a.at, compared, Rule::FixedLength, format!("`{name}` is an array of {len}, whatever the code under test does"));
         let lines = &v.file.lines;
         let open = skip_ws(m, a.at + a.name.len() + 1);
@@ -126,7 +126,15 @@ fn array_of(m: &[u8], all: &[Callable], name: &str, at: usize) -> Option<Array> 
     }
     let mapped = only_maps(m, close + 1, to)?;
     let written = split_args(m, from + 1, close);
-    let is_filled_list = |entry: &str| entry.strip_prefix("vec!").unwrap_or(entry).strip_prefix('[').is_some_and(|inside| !inside.starts_with(']'));
+    let is_filled_list = |entry: &str| {
+        let list = entry.strip_prefix("vec!").unwrap_or(entry);
+        let whole = matching(list.as_bytes(), 0) == Some(list.len().saturating_sub(1));
+        let inside = list.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).filter(|_| whole);
+        inside.is_some_and(|inside| match inside.rsplit_once(';').filter(|_| has_top_level(inside.as_bytes(), b';')) {
+            Some((_, count)) => int_literal(count).is_some_and(|count| count > 0),
+            None => !inside.is_empty(),
+        })
+    };
     let nested = !mapped && written.iter().all(|&(from, to)| is_filled_list(&norm(&m[from..to])));
     let len = if has_top_level(entries, b';') { int_literal(norm(entries).rsplit_once(';')?.1)? } else { written.len() };
     Some(Array { len, nested, start })
@@ -240,6 +248,9 @@ mod tests {
                 "kept = [rows(1), rows(2)]",
                 "kept = [vec![1], rows(2)]",
                 "kept = [[], []]",
+                "kept = [vec![0; 0], vec![0; 0usize]]",
+                "kept = [vec![0; count()], vec![1]]",
+                "kept = [vec![1].split_off(1), vec![1]]",
                 "kept = [1, 2].map(rows)",
                 "kept: [Vec<u8>; 2] = rows()",
                 "kept: [[u8; 0]; 2] = rows()",
@@ -248,7 +259,7 @@ mod tests {
                 assert_eq!(lines(&format!("let {value};\nlet n = kept.len();\nassert_eq!(n, 2);\n{all}")), [6], "{value} {receiver}");
             }
             // The length of a list that the code under test makes counts as before.
-            assert_eq!(lines(&format!("let kept = rows();\nassert_eq!(kept.len(), 2);\n{all}")), [], "{receiver}");
+            assert_eq!(lines(&format!("let kept = rows();\nassert_eq!(kept.len(), 2);\n{all}")), [0; 0], "{receiver}");
         }
         for (value, receiver) in [
             ("[rows(1), rows(2)]", "kept.iter()"),
@@ -257,10 +268,11 @@ mod tests {
             ("[1, 2, 3]", "kept[1..].iter()"),
             ("[[1, 2], [3, 4]]", "kept.iter().flatten()"),
             ("[vec![1], vec![2]]", "kept[0].iter()"),
+            ("[vec![0; 2], vec![1]]", "kept.iter().flatten()"),
         ] {
             assert_eq!(
                 lines(&format!("let kept = {value};\nassert_eq!(kept.len(), 2);\nassert!({receiver}.all(|x| valid(x)));")),
-                [],
+                [0; 0],
                 "{value} {receiver}"
             );
         }
@@ -270,7 +282,7 @@ mod tests {
         for entry in ["assert_eq!(kept[0].len(), 4);", "assert!(kept.iter().any(|k| !k.is_empty()));", "assert_eq!(kept[0], first);"] {
             let body =
                 format!("let kept = [rows(1), rows(2)];\nassert_eq!(kept.len(), 2);\n{entry}\nassert!(kept.iter().flatten().all(|x| valid(x)));");
-            assert_eq!(lines(&body), [], "{entry}");
+            assert_eq!(lines(&body), [0; 0], "{entry}");
         }
     }
 }

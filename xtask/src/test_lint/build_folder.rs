@@ -92,12 +92,9 @@ fn is_fallback(before: &str, in_else: bool, in_first_arg: impl Fn() -> bool) -> 
         let Some((head, after)) = before.split_once(read.as_str()) else { return false };
         let mut rest = after;
         while let Some(call) = rest.strip_prefix('.') {
-            let Some((method, args)) = call.split_once('(') else {
+            let Some((_, args)) = call.split_once('(') else {
                 return FALLS_BACK.contains(&call) || MAPS_OR.contains(&call) && in_first_arg();
             };
-            if FALLS_BACK.contains(&method) {
-                return true;
-            }
             let Some(close) = matching(call.as_bytes(), call.len() - args.len() - 1) else { return false };
             rest = &call[close + 1..];
         }
@@ -138,6 +135,8 @@ mod tests {
             "let own = std::env::var_os(\"CARGO_MANIFEST_DIR\"); let dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
             "let (own, dir) = (std::env::var_os(\"CARGO_MANIFEST_DIR\"), PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
             "let dir = std::env::var_os(\"FIXTURES\").unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
+            // The call after the fallback also runs when the variable is set.
+            "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\").or_else(other).map(|_| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
         ] {
             assert_eq!(found(body), [3], "{body}");
         }
@@ -166,6 +165,7 @@ mod tests {
             "let dir = env::var(\"CARGO_MANIFEST_DIR\").unwrap_or_else(|_| { env!(\"CARGO_MANIFEST_DIR\").to_owned() });",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\")\n    .map_or_else(|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")), PathBuf::from);",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\").map(PathBuf::from).unwrap_or(PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
+            "let dir = env::var_os(\"CARGO_MANIFEST_DIR\").or_else(|| env::var_os(\"FIXTURES\")).unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = match std::env::var_os(\"CARGO_MANIFEST_DIR\") { Some(dir) => dir, None => env!(\"CARGO_MANIFEST_DIR\").into() };",
             "let dir = env::var(\"CARGO_MANIFEST_DIR\").ok().map(PathBuf::from).unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = if let Some(dir) = std::env::var_os(\"CARGO_MANIFEST_DIR\") { dir } else { env!(\"CARGO_MANIFEST_DIR\").into() };",
@@ -176,11 +176,11 @@ mod tests {
             "let text = \"env!(\\\"CARGO_MANIFEST_DIR\\\")\";",
             "// test-lint: allow build-folder the test compares the compiled text\nlet dir = env!(\"CARGO_MANIFEST_DIR\");",
         ] {
-            assert_eq!(found(body), [], "{body}");
+            assert_eq!(found(body), [0; 0], "{body}");
         }
         let read = "fn main() {\n    let dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"));\n}\n";
         for path in ["crates/x/build.rs", "crates/x/examples/bench.rs", "crates/x/src/lib.rs"] {
-            assert_eq!(lines_in(path, read), [], "{path}");
+            assert_eq!(lines_in(path, read), [0; 0], "{path}");
         }
     }
 }
