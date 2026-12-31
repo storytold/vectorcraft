@@ -176,7 +176,13 @@ mod tests {
             set(&app, dialog, key, value);
             assert_eq!(sizes(&app), now, "{key}");
         }
-        for (key, value) in [("diameter", json!(2_000_002)), ("diameter", json!(0.01)), ("radius", json!(1_000_001))] {
+        for (key, value) in [
+            ("diameter", json!(2_000_002)),
+            ("diameter", json!(0.01)),
+            ("radius", json!(1_000_001)),
+            ("diameter", json!("40")),
+            ("radius", json!("20")),
+        ] {
             assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx(&app), dialog, key, value)).is_err(), "{key}");
             assert_eq!(sizes(&app), (Some(0.02), Some(0.01)), "{key}");
         }

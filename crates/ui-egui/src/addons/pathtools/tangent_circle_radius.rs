@@ -1,8 +1,8 @@
-//! The Tangent Circle Tool's radius dialog, which a click on the second segment opens when the
-//! tool's Ask For Circle Radius option is on. Its Diameter and Radius, each of which updates the
+//! The Tangent Circle Tool's radius dialog, which opens when a click on the second segment finds a
+//! circle and Ask For Circle Radius is on. Its Diameter and Radius, each of which updates the
 //! other, start at the size of the circle the click found, and each radius previews on the canvas
-//! the circle of that radius touching the two segments nearest the click ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows
-//! the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
+//! the circle of that radius touching the two segments nearest the click
+//! ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
 //! the circle with `shape.circleThroughPoints` in one undo step, and with Auto-Update Default on
 //! also sets the tool's `radius` to the one given when it is in the tool's range; Cancel draws nothing.
 
@@ -67,8 +67,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
     }
     let lengths = general_lengths(app);
     let fields = DialogFields::from_pairs(size_fields(radius));
-    // The fields have no bounds: a diameter or radius typed outside the tool's range is kept as typed and shows
-    // [`RADIUS_RANGE`].
+    // The fields have no bounds, so an out-of-range value stays as typed and the dialog shows both field ranges.
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         ParamDialog::new(KIND, tl!("Tangent Circle"), size_rows(radius, lengths).to_vec()).values(Bind::bound(fields)).previews_on(true, canvas)
@@ -160,9 +159,8 @@ fn shown(why: &str) -> String {
 }
 
 /// The lines the dialog shows under its rows for `why`: a radius outside the tool's range gives the range of each field.
-fn note_lines(why: Option<&str>) -> Vec<String> {
-    let range = (why == Some(RADIUS_RANGE)).then(|| shown(DIAMETER_RANGE));
-    range.into_iter().chain(why.map(shown)).collect()
+fn note_lines(why: &str) -> Vec<String> {
+    if why == RADIUS_RANGE { vec![shown(DIAMETER_RANGE), shown(RADIUS_RANGE)] } else { vec![shown(why)] }
 }
 
 /// Once a frame: previews the circle of the radius the dialog holds, or rolls the preview back and shows why there
@@ -191,12 +189,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // A target layer locked or hidden after the circle previewed refuses the draw: OK stays off. The preview stays,
     // since rolling it back would also roll back the edit that locked or hid the layer.
     open.note = found.err().or_else(|| target_refusal(app));
-    let notes: Vec<Label> = note_lines(open.note.as_deref()).into_iter().map(Label::from).collect();
-    let ready = notes.last().map_or(Ok(()), |why| Err(why.clone()));
+    let notes = open.note.as_deref().map_or_else(Vec::new, note_lines);
+    let ready = if notes.is_empty() { Ok(()) } else { Err(Label::from(notes.join(" "))) };
     app.addon_dialogs.tangent_radius = Some(open);
     host.with(|h| {
         if let Some(d) = h.get_mut_by_id::<HostedParamDialog>(id) {
-            d.set_notes(notes);
+            d.set_notes(notes.into_iter().map(Label::from).collect());
             d.set_ready(ready);
         }
     });
@@ -210,7 +208,7 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
         Ok(found) => found,
         Err(why) => {
             app.addon_dialogs.tangent_radius = Some(open);
-            return Err(shown(&why));
+            return Err(note_lines(&why).join(" "));
         }
     };
     let auto = app.session.tool_options_of(tangent_circle::ID).get("autoUpdateDefault").and_then(Value::as_bool) == Some(true);
@@ -237,6 +235,7 @@ mod tests {
 
     use crate::VectorcraftApp;
     use crate::addons::dialogs::tests::{cancel, confirm, dialog_id, frame, read, set};
+    use crate::testing::panel_harness::Panel;
 
     fn count(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
@@ -368,9 +367,6 @@ mod tests {
             press_ok_while_off(&mut app);
             assert_eq!(count(&app), paths, "{bad}");
         }
-        // The dialog then names the range of each field; another reason is one line.
-        assert_eq!(super::note_lines(Some(super::RADIUS_RANGE)), [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown));
-        assert_eq!(super::note_lines(Some(tool::NO_CIRCLE)), [super::shown(tool::NO_CIRCLE)]);
         // Each field updates the other. Back at a radius of 20, previewed again; Cancel draws nothing and leaves no
         // undo step.
         set(&app, id, "radius", json!(15));
@@ -412,6 +408,27 @@ mod tests {
         assert!(press_ok(&mut app), "{}", app.ui.status);
         assert_eq!((count(&app), undo_steps(&app)), (paths + 2, steps + 2));
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(10.0));
+    }
+
+    #[test]
+    fn the_radius_dialog_shows_both_ranges_until_the_diameter_is_corrected() {
+        let mut panel = Panel::new(app_with_lines(&[100, 140]), crate::testing::picks::dialogs);
+        panel.room(egui::vec2(800.0, 600.0));
+        click(&mut panel.app(), 150.0, 100.0, false);
+        click(&mut panel.app(), 200.0, 140.0, false);
+        panel.frame();
+        let id = dialog_id(&panel.app());
+        set(&panel.app(), id, "diameter", json!(2_000_002));
+        panel.frame();
+        panel.frame();
+        for reason in [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown) {
+            assert!(!panel.painted(&reason).is_empty(), "missing dialog note {reason}");
+        }
+        assert!(!panel.enabled("OK"));
+        set(&panel.app(), id, "diameter", json!(40));
+        panel.frame();
+        panel.frame();
+        assert!(panel.enabled("OK"));
     }
 
     #[test]
