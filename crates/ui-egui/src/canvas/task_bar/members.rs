@@ -7,9 +7,8 @@ use craft::behavior::{IconId, Mixed, Proposal};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::theme::{Srgba, Variant};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Text;
-use craft::ui::layout_components::Row;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{IconSpec, MixedMark};
 use craft::ui::runtime::env::Env;
@@ -21,6 +20,7 @@ use vectorcraft_doc::NodeKind;
 
 use super::{Chip, Offer, TASK_BAR_CONSTRAIN, TASK_BAR_DIMENSION_TYPE, TASK_BAR_FIDELITY, TASK_BAR_TRANSFORM_MODE, icon_only};
 use crate::dock::inputs::generation;
+use crate::field_grid::bar_lines;
 use crate::panels::properties::{focus_off_canvas, previewing_type};
 use crate::panels::{character, color, color_key, paint_chip_for, stroke, task_bar_paint_popover_open};
 use crate::{VectorcraftApp, font_menu, free_transform};
@@ -210,7 +210,7 @@ fn show_members(p: &mut MembersProps<'_>, ui: &mut Ui) -> (f32, f32, bool) {
     if p.room.is_finite() {
         ui.set_max_width(p.room);
     }
-    let popover = Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| row(p, ui)).inner;
+    let popover = bar_lines(ui, |ui| row(p, ui));
     let size = ui.min_rect().size();
     (size.x, size.y, popover == Some(true))
 }
