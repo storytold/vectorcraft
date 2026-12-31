@@ -76,10 +76,9 @@ fn inside_or_near(p: Point, o: &Outer) -> bool {
 /// The most paths grouped.
 const MAX_GROUPED_PATHS: usize = 20_000;
 
-/// The most steps up the nesting all of one grouping's order checks take together ([`comes_after`]).
-/// Each check climbs at most the nesting depth, and 20,000 paths nested as deep as they can be
-/// would make billions of them. A drawing nests a few dozen deep; a grouping that spends this many
-/// steps leaves the paths it has not reached ungrouped, each as it was traced.
+/// The most steps that all the order checks of one grouping take together, one for each check and
+/// one for each step it climbs up the nesting ([`comes_after`]): 20,000 paths nested as deep as they can be would take more than a trillion.
+/// Once they are taken, the paths not reached yet stay ungrouped.
 const MAX_CLIMB: usize = 200_000_000;
 
 /// For each of `paths` (bottom-most first), the path it lies inside, if any: the smallest filled
@@ -90,6 +89,11 @@ const MAX_CLIMB: usize = 200_000_000;
 /// `paths` paints in its own order: where the paths can overlap (`stacked`), a path only gets a parent below it, and only
 /// if no path that would then come after it instead of before it shares any of its box.
 pub(crate) fn parents(paths: &[TracedPath], w: usize, h: usize, stacked: bool) -> Vec<Option<usize>> {
+    parents_within(paths, w, h, stacked, MAX_CLIMB)
+}
+
+/// [`parents`], with at most `max_climb` steps in its order checks ([`comes_after`]).
+fn parents_within(paths: &[TracedPath], w: usize, h: usize, stacked: bool, max_climb: usize) -> Vec<Option<usize>> {
     // Deeply nested paths are still tested against each other (quadratic): past this many, they stay ungrouped.
     if paths.len() > MAX_GROUPED_PATHS {
         return vec![None; paths.len()];
@@ -97,7 +101,7 @@ pub(crate) fn parents(paths: &[TracedPath], w: usize, h: usize, stacked: bool) -
     let outers: Vec<Option<Outer>> = paths.iter().map(outer).collect();
     let paper = Rect::new(1.0, 1.0, w as f64 - 1.0, h as f64 - 1.0);
     let mut parent: Vec<Option<usize>> = vec![None; paths.len()];
-    let climb = std::cell::Cell::new(MAX_CLIMB);
+    let climb = std::cell::Cell::new(max_climb);
     // How many paths each is inside of.
     let mut depth = vec![0usize; paths.len()];
     // The paths something can lie inside, by the area of their boxes.
@@ -122,6 +126,9 @@ pub(crate) fn parents(paths: &[TracedPath], w: usize, h: usize, stacked: bool) -
     let holders_at = grid.lists(&holder_boxes);
     let below_at = grid.lists(&below_boxes);
     for (x, ox) in outers.iter().enumerate() {
+        if climb.get() == 0 {
+            break;
+        }
         let Some(ox) = ox else { continue };
         // The paths whose box holds its own, smallest first.
         let candidates = holders_at.get(grid.cell(ox.bbox.center())).into_iter().flatten();
@@ -242,33 +249,35 @@ impl Grid {
 /// Whether `y` is drawn after `p` and all that is inside `p`: it is in another branch of the
 /// nesting, and that branch starts above the one `p` is in.
 ///
-/// Each step up the nesting is taken from `climb`; with none left the answer is `true`, which
-/// keeps `p` from being a parent.
+/// One step is taken from `climb` for the check and one for each step up the nesting. Once none is
+/// left the climb stops and the answer is `true`, which keeps `p` from being a parent.
 fn comes_after(parent: &[Option<usize>], depth: &[usize], y: usize, p: usize, climb: &std::cell::Cell<usize>) -> bool {
-    let deep = |i: usize| depth.get(i).copied().unwrap_or(0);
-    let (mut a, mut b) = (y, p);
-    // The most steps the walks below can take: down to the same depth, then up together.
-    let cost = deep(a).abs_diff(deep(b)).saturating_add(deep(a).min(deep(b))).saturating_add(1);
-    let Some(left) = climb.get().checked_sub(cost) else {
+    let mut left = climb.get().saturating_sub(1);
+    if left == 0 {
         climb.set(0);
         return true;
-    };
-    climb.set(left);
+    }
     let up = |i: usize| parent.get(i).copied().flatten();
-    while deep(a) > deep(b) {
+    let deep = |i: usize| depth.get(i).copied().unwrap_or(0);
+    let (mut a, mut b) = (y, p);
+    while left > 0 && deep(a) > deep(b) {
         let Some(q) = up(a) else { break };
         a = q;
+        left -= 1;
     }
-    while deep(b) > deep(a) {
+    while left > 0 && deep(b) > deep(a) {
         let Some(q) = up(b) else { break };
         b = q;
+        left -= 1;
     }
     // (Equal: one is the other, or inside it.)
-    while a != b && up(a) != up(b) {
+    while left > 0 && a != b && up(a) != up(b) {
         let (Some(qa), Some(qb)) = (up(a), up(b)) else { break };
         (a, b) = (qa, qb);
+        left -= 1;
     }
-    a > b
+    climb.set(left);
+    left == 0 || a > b
 }
 
 #[cfg(test)]
@@ -425,11 +434,54 @@ mod tests {
         let depth: Vec<usize> = (0..n).collect();
         let plenty = std::cell::Cell::new(usize::MAX);
         assert!(!comes_after(&parent, &depth, 10, 900, &plenty), "a chain is one branch");
-        assert!(plenty.get() < usize::MAX, "the climb was charged");
+        assert_eq!(usize::MAX - plenty.get(), 891, "the check and each step from path 900 up to path 10 are counted");
         let spent = std::cell::Cell::new(5);
         assert!(comes_after(&parent, &depth, 10, 900, &spent));
         assert_eq!(spent.get(), 0);
-        assert!(comes_after(&parent, &depth, 10, 900, &spent), "and stays that way");
+        assert!(comes_after(&parent, &depth, 10, 10, &spent), "a check without a climb gets the same answer from then on");
+
+        plenty.set(usize::MAX);
+        assert!(!comes_after(&parent, &depth, 900, 10, &plenty), "y climbs to path 10");
+        assert_eq!(usize::MAX - plenty.get(), 891);
+        spent.set(5);
+        assert!(comes_after(&parent, &depth, 900, 10, &spent));
+        assert_eq!(spent.get(), 0);
+
+        // The check climbs (5, 6) to (3, 4) to (1, 2), which share a parent.
+        let fork = [None, Some(0), Some(0), Some(1), Some(2), Some(3), Some(4)];
+        let depth = [0, 1, 1, 2, 2, 3, 3];
+        plenty.set(usize::MAX);
+        assert!(!comes_after(&fork, &depth, 5, 6, &plenty));
+        assert_eq!(usize::MAX - plenty.get(), 3);
+        spent.set(2);
+        assert!(comes_after(&fork, &depth, 5, 6, &spent));
+        assert_eq!(spent.get(), 0);
+    }
+
+    #[test]
+    fn paths_past_the_climb_allowance_stay_ungrouped() {
+        // 40 discs on one center, each smaller than the one below it.
+        let mut paths: Vec<TracedPath> = (0..40).map(|i| disc((100.0, 100.0), 95.0 - f64::from(i) * 2.0, 0)).collect();
+        // The line fits in the smallest disc. Its box has zero area, so it needs no order check.
+        let mut line = kurbo::BezPath::new();
+        line.move_to((100.0, 99.0));
+        line.line_to((100.0, 101.0));
+        paths.push(TracedPath {
+            path: PathData::from_bezpath(&line),
+            color: [0; 3],
+            pixels: 1,
+            stroke: Some(1.0),
+            widths: vec![],
+            shape: None,
+            gradient: None,
+            square_caps: false,
+        });
+        let chain: Vec<Option<usize>> = (0..paths.len()).map(|i| i.checked_sub(1)).collect();
+        assert_eq!(parents_within(&paths, 200, 200, true, usize::MAX), chain);
+        // The first seven nested discs use 84 steps. Disc 8 needs 36 steps and has 16 left.
+        let some = parents_within(&paths, 200, 200, true, 100);
+        assert_eq!(some.get(..8), chain.get(..8));
+        assert_eq!(some.get(8..), Some(&[None; 33][..]));
     }
 
     #[test]

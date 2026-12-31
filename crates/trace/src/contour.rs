@@ -48,7 +48,8 @@ fn step(d: u8) -> (i32, i32) {
 }
 
 /// 4-connected component labels (`u32::MAX` outside) and per-component pixel counts.
-pub(crate) fn label(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, Vec<usize>) {
+/// Returns `None` as soon as it finds a component past the limit.
+pub(crate) fn label(mask: &[bool], w: usize, h: usize, max_components: usize) -> Option<(Vec<u32>, Vec<usize>)> {
     let mut comp = vec![u32::MAX; w * h];
     let mut sizes = Vec::new();
     // (Indices as `u32`: a mask has at most 64 million pixels, and this stack can hold them all.)
@@ -56,6 +57,9 @@ pub(crate) fn label(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, Vec<usize>)
     for s in 0..w * h {
         if !mask[s] || comp[s] != u32::MAX {
             continue;
+        }
+        if sizes.len() == max_components {
+            return None;
         }
         let id = sizes.len() as u32;
         let mut n = 0usize;
@@ -86,7 +90,7 @@ pub(crate) fn label(mask: &[bool], w: usize, h: usize) -> (Vec<u32>, Vec<usize>)
         }
         sizes.push(n);
     }
-    (comp, sizes)
+    Some((comp, sizes))
 }
 
 /// Trace every component of `mask` (row-major, `w × h`; a mask of another length gives nothing).
@@ -101,18 +105,13 @@ pub fn trace_mask(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
     trace_mask_within(mask, w, h, usize::MAX).unwrap_or_default()
 }
 
-/// [`trace_mask`], or `None` when the mask has more than `max_components` components, before any
-/// of them is traced: each one gives at least one anchor, so a caller whose output may hold at
-/// most that many anchors is told as soon as the components are counted, not after the storage and
-/// loops of millions of specks have been allocated.
-pub fn trace_mask_within(mask: &[bool], w: usize, h: usize, max_components: usize) -> Option<Vec<Component>> {
+/// [`trace_mask`], or `None` at the first component past `max_components`. Counts components
+/// before storing any loops, which can take far more memory than a mask full of specks.
+pub(crate) fn trace_mask_within(mask: &[bool], w: usize, h: usize, max_components: usize) -> Option<Vec<Component>> {
     if w.checked_mul(h) != Some(mask.len()) {
         return Some(vec![]);
     }
-    let (comp, sizes) = label(mask, w, h);
-    if sizes.len() > max_components {
-        return None;
-    }
+    let (comp, sizes) = label(mask, w, h, max_components)?;
     let inside = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask.get(y as usize * w + x as usize) == Some(&true);
     // The pixels ahead of corner (x, y) going `d`: on the right of the way and on its left.
     let ahead = |x: i32, y: i32, d: u8| {
@@ -200,7 +199,7 @@ mod walk_tests {
     /// pass, then followed. Kept to check that [`trace_mask`] gives the same loops.
     fn trace_mask_stored(mask: &[bool], w: usize, h: usize) -> Vec<Component> {
         assert_eq!(mask.len(), w * h);
-        let (comp, sizes) = label(mask, w, h);
+        let (comp, sizes) = label(mask, w, h, usize::MAX).unwrap();
         let vw = w + 1;
         let mut dirs = vec![0u8; vw * (h + 1)];
         let inside = |x: isize, y: isize| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize];
