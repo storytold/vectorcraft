@@ -397,7 +397,8 @@ fn the_bar_gets_the_pack_for_the_documents_language() {
 }
 
 /// The bar names hyphenation only where the engine says that it needs the pack too. Which languages those are depends
-/// on the patterns in the build, so the test sets the engine's answer.
+/// on the patterns in the build, so the test sets the engine's answer. Where an installed pack spells the type already,
+/// the bar says that this one matches it better.
 #[test]
 fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
     if !crate::testing::in_own_process("language_packs::desktop::tests::the_bar_names_hyphenation_only_where_it_needs_the_pack") {
@@ -414,6 +415,11 @@ fn the_bar_names_hyphenation_only_where_it_needs_the_pack() {
     offers[0].hyphenation = true;
     let tree = frame(&mut a, vec![]);
     assert!(has(&tree, "spelling and hyphenation need a Language pack."), "{:?}", labels(&tree));
+    let (_, _, offers) = a.language_packs.missing.as_mut().expect("what the bar offers");
+    offers[0].replaces_pack = true;
+    let tree = frame(&mut a, vec![]);
+    assert!(has(&tree, "A Language pack matches this type better: Konkani"), "{:?}", labels(&tree));
+    assert!(!has(&tree, "yphenation need"), "{:?}", labels(&tree));
 }
 
 /// The list says a pack hyphenates only when it has patterns and its language reads them.

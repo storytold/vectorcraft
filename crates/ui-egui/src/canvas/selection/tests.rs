@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod object_centers;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");
@@ -1556,6 +1557,76 @@ fn eyedropper_hover_outline_follows_object_highlighting() {
     assert!(outline_box(&mut app, over, NO_KEYS).is_none(), "the option off");
     app.run("prefs.set", json!({"key": "objectHighlighting", "value": true})).unwrap();
     assert!(outline_box(&mut app, over, NO_KEYS).is_some(), "the option on");
+}
+
+/// Sends the active tool `kinds` of pointer events at `at`.
+fn send(app: &mut VectorcraftApp, kinds: &[vectorcraft_tools::PointerKind], at: Point) {
+    let view = app.view_info();
+    for kind in kinds {
+        crate::canvas::dispatch(app, &vectorcraft_tools::PointerEvent::new(*kind, at.x, at.y), view);
+    }
+}
+
+/// With Rotate, Reflect, Scale and Shear, Object Highlighting outlines the object whose path a click would snap to: a
+/// member of a group by itself, and a selected object too, but nothing inside a fill or over empty canvas. With Reflect
+/// the outline also shows while the axis waits for its second point, so one line can be the axis.
+#[test]
+fn transform_tools_outline_the_object_the_click_snaps_to() {
+    use vectorcraft_tools::PointerKind::{Down, Move, Up};
+    let mut app = blank();
+    let line = id_of(&app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap());
+    let other = id_of(&app.run("path.create", json!({"d": "M400 100 L400 300"})).unwrap());
+    app.run("select.set", json!({"ids": [line.0, other.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    let hover_box = |app: &mut VectorcraftApp, x: f64, y: f64| {
+        send(app, &[Move], Point::new(x, y));
+        outline_box(app, Point::new(x, y), NO_KEYS)
+    };
+    let (on_line, axis) = (Point::new(301.0, 150.0), rect(300.0, 100.0, 300.0, 300.0));
+    for tool in ["rotate", "reflect", "scale", "shear"] {
+        app.select_tool(tool);
+        assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis), "{tool}: the member of the group");
+        assert!(same_box(hover_box(&mut app, 201.0, 130.0), rect(100.0, 100.0, 200.0, 200.0)), "{tool}: the selected rectangle");
+        assert!(hover_box(&mut app, 125.0, 130.0).is_none(), "{tool}: inside the fill");
+        assert!(hover_box(&mut app, 250.0, 350.0).is_none(), "{tool}: empty canvas");
+    }
+    app.select_tool("reflect");
+    assert!(hover_box(&mut app, on_line.x, on_line.y).is_some());
+    app.session.prefs.object_highlighting = false;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "the option off");
+    app.session.prefs.object_highlighting = true;
+    app.ui.view.snap_to_grid = true;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Snap to Grid");
+    app.ui.view.snap_to_grid = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.ui.view.pixel_preview = true;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Pixel Preview");
+    app.ui.view.pixel_preview = false;
+    assert!(same_box(hover_box(&mut app, on_line.x, on_line.y), axis));
+    app.session.prefs.allow_snapping = false;
+    assert!(outline_box(&mut app, on_line, NO_KEYS).is_none(), "Allow Snapping off");
+    app.session.prefs.allow_snapping = true;
+    assert!(hover_target(&mut app, "reflect", on_line, NO_KEYS, 1.0, false).is_none(), "a moving view");
+    send(&mut app, &[Down, Up], on_line);
+    assert!(same_box(hover_box(&mut app, 301.0, 250.0), axis), "the axis waiting for its second point");
+}
+
+/// Drawing tools and the Dimension tool outline the object whose path the first point would snap to, and the
+/// Scissors the path that a click would cut.
+#[test]
+fn drawing_tools_outline_the_object_the_first_point_snaps_to() {
+    let mut app = blank();
+    app.run("path.create", json!({"d": "M300 100 L300 300"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    for tool in ["rectangle", "lineSegment", "arc", "pen", "smartPen", "curvature", "scissors", "dimension"] {
+        app.select_tool(tool);
+        for (at, outlined) in [(Point::new(301.0, 150.0), true), (Point::new(250.0, 350.0), false)] {
+            send(&mut app, &[vectorcraft_tools::PointerKind::Move], at);
+            let shown = outline_box(&mut app, at, NO_KEYS);
+            assert_eq!(same_box(shown, rect(300.0, 100.0, 300.0, 300.0)), outlined, "{tool} at {at:?}: {shown:?}");
+        }
+    }
 }
 
 /// The Eyedropper outlines the object its click there then acts on: the front object a plain click copies attributes

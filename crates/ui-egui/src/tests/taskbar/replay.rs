@@ -125,27 +125,62 @@ fn idle_frames_and_a_pan_replay_the_bar() {
     }
 }
 
-/// On canvases from wide to too narrow for one line, the bar takes the lines it needs, More Options stays beside
-/// them, and the replayed members are where a run puts them.
+/// On canvases from wide to too narrow for one line, the bar takes the lines its members need at their whole names, More
+/// Options stays beside them, and the replayed members are where a run puts them.
 #[test]
 fn the_members_wrap_on_a_narrow_canvas() {
-    let lines = [[1, 2, 3, 4], [1, 1, 2, 2], [1, 1, 1, 2], [1, 1, 1, 1]];
-    for ((case, mut app), lines) in selections().into_iter().zip(lines) {
-        for (width, lines) in [1000.0, 620.0, 520.0, 400.0].into_iter().zip(lines) {
-            on_canvas_of(&mut app, vec2(width, 600.0), |rig| {
-                rig.settle();
-                let shown = drawn(rig);
-                assert_eq!(shown, drawn_afresh(rig), "{case} on a canvas {width} wide");
-                assert_eq!((shown.bar.height() / 34.0).round(), lines as f32, "{case} on a canvas {width} wide: {:?}", shown.bar);
-                assert!(shown.bar.width() <= width, "{case} on a canvas {width} wide: {:?}", shown.bar);
-                let more = rig.target("More Options").expect("More Options shows").rect;
-                assert!(
-                    shown.bar.contains_rect(more) && (more.center().y - shown.bar.center().y).abs() <= 1.0,
-                    "{case} on a canvas {width} wide: {more:?}"
-                );
-            });
-        }
+    for (case, mut app) in selections() {
+        names_wrap_whole(case, &mut app);
     }
+}
+
+/// The bar's names stay whole in German too, whose names are longer.
+#[test]
+fn the_german_names_wrap_on_a_narrow_canvas() {
+    // The interface language is process-wide.
+    if !crate::testing::in_own_process("tests::taskbar::replay::the_german_names_wrap_on_a_narrow_canvas") {
+        return;
+    }
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").expect("de registered"));
+    let (case, mut app) = selections().swap_remove(0);
+    app.session.prefs.interface_language = "de".into();
+    names_wrap_whole(case, &mut app);
+}
+
+/// Shows the bar of `app` on canvases from wide to narrow: it takes one line first and more as the canvas narrows, and
+/// cuts none of its names.
+fn names_wrap_whole(case: &str, app: &mut VectorcraftApp) {
+    let mut lines = 1.0;
+    let mut on_one_line = Vec::new();
+    for width in [1600.0, 1000.0, 620.0, 520.0, 400.0] {
+        let (took, names) = on_canvas_of(app, vec2(width, 600.0), |rig| {
+            rig.settle();
+            let shown = drawn(rig);
+            assert_eq!(shown, drawn_afresh(rig), "{case} on a canvas {width} wide");
+            assert!(shown.bar.width() <= width, "{case} on a canvas {width} wide: {:?}", shown.bar);
+            let cut: Vec<_> = rig.fx.texts().iter().filter(|t| t.elided && shown.bar.intersects(t.rect)).map(|t| t.text.clone()).collect();
+            assert_eq!(cut, Vec::<String>::new(), "{case} on a canvas {width} wide: no name is cut");
+            let more = rig.target(tl!("More Options")).expect("More Options shows").rect;
+            assert!(
+                shown.bar.contains_rect(more) && (more.center().y - shown.bar.center().y).abs() <= 1.0,
+                "{case} on a canvas {width} wide: {more:?}"
+            );
+            let mut names: Vec<_> = shown.texts.into_iter().map(|(text, _)| text).collect();
+            names.sort();
+            ((shown.bar.height() / 34.0).round(), names)
+        });
+        if width == 1600.0 {
+            assert_eq!(took, 1.0, "{case}: one line on a wide canvas");
+            assert!(!names.is_empty(), "{case}: the bar shows its names");
+            on_one_line = names;
+        } else {
+            assert_eq!(names, on_one_line, "{case} on a canvas {width} wide: every name is in the bar");
+        }
+        assert!(took >= lines, "{case} on a canvas {width} wide: {took} lines after {lines}");
+        lines = took;
+    }
+    // The Smooth tool's few members fit one line on every canvas.
+    assert_eq!(lines > 1.0, case != "a path under the Smooth tool", "{case}: the narrowest bar takes {lines} lines");
 }
 
 /// Each value the bar shows changes what it draws in the next frames, with the pointer and the keyboard elsewhere.

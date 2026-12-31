@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Search Matches",
             [],
             None,
-            "{query: SearchQuery, index?: number} selects all matches (or the match at index % matched) with no undo entry → {matched, ids, selectedId?, bounds?}",
+            "{query: SearchQuery, index?: number} selects all matches (or the match at index % matched) with no undo entry → {matched, ids (all matches), selectedIds (actually selected after protection), selectedId?, bounds?}",
             has_doc,
             cmd_search_select
         ),
@@ -494,6 +494,14 @@ pub enum ReplaceAction {
     Text(String),
     FillColor(#[serde(with = "opt_color_serde")] Option<Color>),
     StrokeColor(#[serde(with = "opt_color_serde")] Option<Color>),
+    FillSwatch {
+        swatch: String,
+        tint: Option<f64>,
+    },
+    StrokeSwatch {
+        swatch: String,
+        tint: Option<f64>,
+    },
     StrokeWeight(f64),
     Opacity(f64),
     Font(String),
@@ -521,6 +529,11 @@ impl ReplaceAction {
                 Err(bad(cmd, format!("font size must be from {} to {}", TYPE_SIZES.0, TYPE_SIZES.1)))
             }
             Self::FillColor(Some(c)) | Self::StrokeColor(Some(c)) if !color_is_finite(c) => Err(bad(cmd, "color components must be finite")),
+            Self::FillSwatch { swatch, tint } | Self::StrokeSwatch { swatch, tint }
+                if swatch.trim().is_empty() || tint.is_some_and(|t| !t.is_finite() || !(0.0..=100.0).contains(&t)) =>
+            {
+                Err(bad(cmd, "swatch must be named and tint must be from 0 to 100"))
+            }
             _ => Ok(()),
         }
     }
@@ -1285,6 +1298,7 @@ struct NodeMatchInfo {
 fn apply_replace_to_node(
     n: &mut Node,
     replace: &ReplaceAction,
+    resolved_paint: Option<&Paint>,
     info: &NodeMatchInfo,
     mode: ColorMode,
     styles: &TypeStyles,
@@ -1303,8 +1317,14 @@ fn apply_replace_to_node(
             }
             _ => Ok(NodeReplaceOutcome::Skipped),
         },
-        ReplaceAction::FillColor(opt_color) => Ok(replace_paint_on_node(n, stored_paint(*opt_color, mode), true, run_mask)),
-        ReplaceAction::StrokeColor(opt_color) => Ok(replace_paint_on_node(n, stored_paint(*opt_color, mode), false, run_mask)),
+        ReplaceAction::FillColor(opt_color) => {
+            Ok(replace_paint_on_node(n, resolved_paint.cloned().unwrap_or_else(|| stored_paint(*opt_color, mode)), true, run_mask))
+        }
+        ReplaceAction::StrokeColor(opt_color) => {
+            Ok(replace_paint_on_node(n, resolved_paint.cloned().unwrap_or_else(|| stored_paint(*opt_color, mode)), false, run_mask))
+        }
+        ReplaceAction::FillSwatch { .. } => Ok(replace_paint_on_node(n, resolved_paint.cloned().unwrap_or(Paint::None), true, run_mask)),
+        ReplaceAction::StrokeSwatch { .. } => Ok(replace_paint_on_node(n, resolved_paint.cloned().unwrap_or(Paint::None), false, run_mask)),
         ReplaceAction::StrokeWeight(w) => replace_stroke_weight_on_node(n, *w, run_mask, cmd),
         ReplaceAction::Opacity(pct) => {
             let target = (pct / 100.0) as f32;
@@ -1495,15 +1515,19 @@ fn reuse_replacement_ids(
             }
         }
     }
+    if let (Some(source_mask), Some(replacement_mask), Some(target_mask)) =
+        (source.extras().mask.as_deref(), replacement.extras_if_any().and_then(|extras| extras.mask.as_deref_mut()), target.extras().mask.as_deref())
+    {
+        reuse_replacement_ids(&source_mask.art, std::sync::Arc::make_mut(&mut replacement_mask.art), &target_mask.art, copied_ids, source_ids);
+    }
 }
 
 fn restore_fitted_links(source: &Node, replacement: &mut Node, source_ids: &HashMap<NodeId, NodeId>) {
     if let (NodeKind::Text(source_text), NodeKind::Text(replacement_text)) = (&source.kind, &mut replacement.kind) {
-        replacement_text.fitted = source_text.fitted.clone().map(|mut fitted| {
-            if let Some(id) = source_ids.get(&fitted.path) {
-                fitted.path = *id;
-            }
-            fitted
+        replacement_text.fitted = source_text.fitted.clone().and_then(|mut fitted| {
+            let id = source_ids.get(&fitted.path)?;
+            fitted.path = *id;
+            Some(fitted)
         });
     }
 }
@@ -1527,6 +1551,7 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
     }
     let mut updated = 0usize;
     let mut skipped = 0usize;
+    let guides_locked = s.menu.guides_locked;
     super::overprint::edit_counted(s, "Search & Replace", |d: &mut Document| {
         let template_ancestry = d.ancestry(NodeId(template_id)).unwrap_or_default();
         let ancestries: HashMap<NodeId, Vec<NodeId>> = matches.iter().map(|info| (info.id, d.ancestry(info.id).unwrap_or_default())).collect();
@@ -1555,7 +1580,7 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             }
-            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards(), true));
+            let protected = d.node(info.id).is_some_and(|n| has_protected_descendant(n, &d.locked_artboards(), guides_locked));
             if protected {
                 skipped += 1;
                 continue;
@@ -1588,7 +1613,9 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
             if let Some(target) = d.node_mut(info.id) {
                 let mut copied_ids = HashMap::new();
                 let mut source_ids = HashMap::new();
-                reuse_replacement_ids(&template, &mut replacement, target, &mut copied_ids, &mut source_ids);
+                replacement.remap_blend_child_ids(|replacement| {
+                    reuse_replacement_ids(&template, replacement, target, &mut copied_ids, &mut source_ids);
+                });
                 replacement.visible = target.visible;
                 replacement.locked = target.locked;
                 replacement.set_clipping_path(target.is_clipping_path());
@@ -1645,23 +1672,46 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
                     let mut ranges = Vec::new();
                     let mut saw_text_cond = false;
                     for slice in &slices {
-                        for cond in &compiled[slice.clone()] {
+                        let group = &compiled[slice.clone()];
+                        let has_style_cond = group.iter().any(CompiledCond::is_per_run_style);
+                        let group_mask = matching_runs_for_text(t, &compiled, std::slice::from_ref(slice), mode);
+                        let mut group_ranges = Vec::new();
+                        for cond in group {
                             if matches!(cond, CompiledCond::Text { .. }) {
                                 saw_text_cond = true;
-                                ranges.extend(text_hit_ranges(t, cond));
+                                group_ranges.extend(text_hit_ranges(t, cond));
                             }
                         }
+                        if has_style_cond {
+                            if group_ranges.is_empty() {
+                                let mut offset = 0usize;
+                                for (index, run) in t.runs.iter().enumerate() {
+                                    let end = offset + run.text.len();
+                                    if group_mask[index] {
+                                        group_ranges.push((offset, end));
+                                    }
+                                    offset = end;
+                                }
+                            } else {
+                                group_ranges.retain(|(start, end)| {
+                                    let mut offset = 0usize;
+                                    t.runs.iter().enumerate().any(|(index, run)| {
+                                        let run_end = offset + run.text.len();
+                                        let contained = *start >= offset && *end <= run_end && group_mask.get(index).copied().unwrap_or(false);
+                                        offset = run_end;
+                                        contained
+                                    })
+                                });
+                            }
+                        }
+                        ranges.extend(group_ranges);
                     }
-                    ranges.retain(|(start, end)| {
-                        let mut offset = 0usize;
-                        t.runs.iter().enumerate().any(|(index, run)| {
-                            let run_end = offset + run.text.len();
-                            let contained = *start >= offset && *end <= run_end && mask.get(index).copied().unwrap_or(false);
-                            offset = run_end;
-                            contained
-                        })
-                    });
-                    (mask, saw_text_cond.then_some(ranges))
+                    if saw_text_cond && ranges.is_empty() {
+                        continue;
+                    }
+                    let scoped_to_runs =
+                        saw_text_cond || slices.iter().any(|slice| compiled[slice.clone()].iter().any(CompiledCond::is_per_run_style));
+                    (mask, scoped_to_runs.then_some(ranges))
                 }
                 _ => (Vec::new(), None),
             };
@@ -1678,6 +1728,14 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
         return execute_replace_with_shape(s, &matches, template_id, cmd);
     }
 
+    let replacement_paint = match replace {
+        ReplaceAction::FillSwatch { swatch, tint } | ReplaceAction::StrokeSwatch { swatch, tint } => Some(
+            super::paint::swatch_solid(&s.doc()?.doc, swatch, tint.map(|t| (t / 100.0) as f32))
+                .map_err(|e| bad(cmd, format!("replacement swatch: {e}")))?,
+        ),
+        _ => None,
+    };
+
     let ids: Vec<NodeId> = matches.iter().map(|m| m.id).collect();
     let mut updated = 0usize;
     let mut skipped = 0usize;
@@ -1688,7 +1746,7 @@ fn execute_search_replace_for(s: &mut Session, query: &SearchQuery, replace: &Re
         keeping_series_paint(d, &ids, |d| {
             for info in &matches {
                 let Some(n) = d.node_mut(info.id) else { continue };
-                match apply_replace_to_node(n, replace, info, mode, &styles, cmd)? {
+                match apply_replace_to_node(n, replace, replacement_paint.as_ref(), info, mode, &styles, cmd)? {
                     NodeReplaceOutcome::Updated => updated += 1,
                     NodeReplaceOutcome::Skipped => skipped += 1,
                     NodeReplaceOutcome::Unchanged => {}
@@ -1755,7 +1813,7 @@ fn cmd_search_select(s: &mut Session, p: &Value) -> Result<Value> {
         }))
     } else {
         select_whole(s, ids.iter().copied())?;
-        let selected_ids: Vec<u64> = s.doc()?.selection.objects.iter().copied().collect();
+        let selected_ids: Vec<u64> = s.doc()?.selection.objects.iter().map(|id| id.0).collect();
         Ok(json!({
             "matched": matched,
             "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(),
@@ -1830,6 +1888,31 @@ mod tests {
         s.execute("object.setProps", &json!({"ids": [t2.0], "name": "Body"})).unwrap();
 
         (s, r1, r2, t1, t2)
+    }
+
+    #[test]
+    fn replacement_keeps_spot_swatch_link() {
+        let (mut s, target, _, _, _) = setup_doc();
+        let spot = Color::from_hex("#00aa66").unwrap();
+        s.edit("Add spot swatch", |d, _| {
+            d.swatches.push(vectorcraft_doc::Swatch { name: "Spot Green".into(), paint: Paint::solid(spot), global: true, spot: true });
+            Ok(())
+        })
+        .unwrap();
+        let query = SearchQuery {
+            scope: SearchScope::Selection,
+            roots: Some(vec![target.0]),
+            conditions: vec![SearchCondition {
+                field: ConditionField::Name,
+                op: ConditionOp::Equals,
+                value: ConditionValue::Name { value: "Hero Rect".into() },
+            }],
+            ..Default::default()
+        };
+        let result = execute_search_replace(&mut s, &query, &ReplaceAction::FillSwatch { swatch: "Spot Green".into(), tint: None }).unwrap();
+        assert_eq!(result.updated, 1);
+        let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+        assert!(matches!(fill, Paint::Solid { swatch: Some(name), .. } if name == "Spot Green"));
     }
 
     #[test]
@@ -2550,6 +2633,10 @@ mod tests {
         assert_eq!(locked_out["matched"], json!(1));
         assert_eq!(locked_out["selectedId"], Value::Null);
         assert_eq!(locked_out["bounds"], Value::Null);
+        assert_eq!(locked_out["selectedIds"], json!([]));
+        let locked_all = s.execute("edit.searchSelect", &json!({ "query": locked_q })).unwrap();
+        assert_eq!(locked_all["ids"], json!([r.0]));
+        assert_eq!(locked_all["selectedIds"], json!([]));
     }
 
     #[test]
@@ -2684,6 +2771,7 @@ mod tests {
             joiners: vec![LogicOp::And],
             ..Default::default()
         };
+        assert!(evaluate_query(&s, &query).unwrap().is_empty());
         let result = execute_search_replace(&mut s, &query, &ReplaceAction::Name("incorrect match".into())).unwrap();
         assert_eq!(result.matched, 0);
         assert_eq!(s.doc().unwrap().doc.node(id).unwrap().name, None);

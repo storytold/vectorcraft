@@ -124,7 +124,7 @@ use app::bring_window_forward;
 use app::open_or_hold;
 use app::{NOT_UNICODE, report_not_unicode};
 use host_services::{file_service, services, start_pen};
-use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
+use prefs::{log_dir, open_store, prefs_enabled, start_app};
 
 /// The window's size when no saved placement overrides it, and the smallest it may be, in points.
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -337,7 +337,7 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 }
 
 struct App {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// The window's egui context, for the exit hook, which eframe gives none
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
@@ -1247,8 +1247,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 // Create Font installs fonts into the font store the Craft apps share.
                 prefs_dir::attach_own_fonts(&mut session);
-                let mut app = VectorcraftApp::new(session, services);
-                load_prefs(&mut app, &settings);
+                let mut app = start_app(session, services, prefs_enabled().then_some(&settings));
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 // The OpenGL renderer's window has no transparent background.
@@ -1376,13 +1375,7 @@ fn main() -> std::process::ExitCode {
                 };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
-                if previous_nightly_unclean {
-                    // A graphics, plug-in or hang message may be up already: keep it, as above.
-                    if app.ui.status.is_empty() {
-                        app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
-                        );
-                    }
+                if previous_nightly_unclean && nightly_session::show_notice(&mut app) {
                     nightly_session::mark_notice_shown();
                 }
                 let mut control_server = None;
@@ -1392,7 +1385,8 @@ fn main() -> std::process::ExitCode {
                             eprintln!("{notice}");
                             log::info!("control channel: {listening:?}");
                             control_server = Some(listening);
-                            app = app.with_control(rx).with_automation_roots(roots.clone());
+                            app.set_control(rx);
+                            app.set_automation_roots(roots.clone());
                             if let Some(roots) = &roots {
                                 // Everywhere the app doesn't say whose work it is (worker threads), the
                                 // roots hold: unconfined is only what the person at the keyboard does.
@@ -1410,12 +1404,12 @@ fn main() -> std::process::ExitCode {
                     && prefs_enabled()
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
-                    app = app.with_agents(agents);
+                    app.set_agents(agents);
                 }
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
-                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
+                    app.set_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);

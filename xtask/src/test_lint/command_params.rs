@@ -550,7 +550,9 @@ impl<'a> Walk<'a> {
             let last = |name: &str| object.fields.iter().rfind(|field| field.name == name);
             // `json!` keeps the last value of a key, and a key that is not a literal can be any of these.
             let value = |name: &str| last(name).filter(|field| object.unread.is_none_or(|unread| unread < field.at)).map(|field| field.value);
-            let effect = if last("effect").is_some() || object.unread.is_some() { "effect" } else { "id" };
+            // The command reads `id` when `effect` is not a text.
+            let effect = last("effect").is_some_and(|field| !is_no_text(&self.file.m, field.value));
+            let effect = if effect || object.unread.is_some() { "effect" } else { "id" };
             if let (Some(effect), Some(params)) = (value(effect), value("params"))
                 && let Some(id) = self.id(effect)
             {
@@ -1062,6 +1064,15 @@ pub(super) fn keys(file: &File, arg: Span) -> Option<Keys> {
     Some(object.fields.into_iter().map(|field| (field.at, field.name)).collect())
 }
 
+/// Whether a value in a `json!` is written out as something other than a text: `null`, a number, a truth
+/// value, a list or an object.
+fn is_no_text(m: &[u8], (from, to): Span) -> bool {
+    let value = norm(&m[from..to]);
+    let digits = value.strip_prefix('-').unwrap_or(&value);
+    let is_number = digits.starts_with(|c: char| c.is_ascii_digit()) && digits.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '_');
+    is_number || value.starts_with(['[', '{']) || matches!(value.as_str(), "null" | "true" | "false")
+}
+
 /// The object of a `json!`, or for `inside` also one without it, as a value in a `json!`. `None` for
 /// another expression.
 pub(super) fn object(src: &[u8], m: &[u8], arg: Span, inside: bool) -> Option<Object> {
@@ -1279,6 +1290,21 @@ pub fn specs() -> Vec<CommandSpec> {
             |params: &str| notes(&format!("{run}run(&mut s, \"effect.apply\", json!({{\"effect\": \"warp.arc\", \"params\": {params}}}));"));
         assert_eq!(through("{\"bend\": 1, \"arc\": 2}"), ["the effect `warp.arc` does not take `arc`"]);
         assert_eq!(through("{\"bend\": 1, \"style\": \"x\", \"horizontal\": 2}"), [""; 0], "the keys of the text and of the defaults");
+    }
+
+    #[test]
+    fn the_id_names_the_effect_when_effect_is_no_text() {
+        let given = |effect: &str| {
+            let params = format!("{{\"effect\": {effect}, \"id\": \"threeD.extrude\", \"params\": {{\"position\": 1}}}}");
+            notes(&format!("s.execute(\"effect.apply\", &json!({params})).unwrap();"))
+        };
+        for effect in ["null", "false", "3", "-1.5", "[\"warp.arc\"]", "{\"id\": \"warp.arc\"}"] {
+            assert_eq!(given(effect), ["the effect `threeD.extrude` does not take `position`"], "{effect}");
+        }
+        assert_eq!(given("\"warp.arc\""), ["the effect `warp.arc` does not take `position`"]);
+        for effect in ["effect", "name()", "1.to_string()"] {
+            assert_eq!(given(effect), [""; 0], "{effect} can be a text");
+        }
     }
 
     #[test]

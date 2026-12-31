@@ -421,6 +421,7 @@ pub(crate) fn follow_swatch_renames(app: &mut VectorcraftApp) {
         let uid = change.document;
         crate::panels::swatches::follow_swatch_edit(app, uid, &change.edit);
         crate::panels::find_replace_art::follow_swatch_edit(app, uid, &change.edit);
+        crate::panels::search_replace::follow_swatch_edit(app, uid, &change.edit);
         for open in &mut app.color_dialogs.pickers {
             if open.drawing == Some(uid) {
                 open.follow_listed_swatches(&change.edit);
@@ -2165,8 +2166,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         params.remove("tint");
         params.remove("none");
         params.insert("color".to_string(), color_json(&c));
-        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
-        return Ok(());
+        return crate::panels::action_studio::set_color(app, entry, Value::Object(params));
     }
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;

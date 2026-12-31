@@ -418,6 +418,7 @@ pub struct SearchReplaceUi {
     pub replace_manual: bool,
     pub replace_text: String,
     pub replace_color: Option<Color>,
+    replace_color_pick: Option<ColorPick>,
     pub replace_number: Option<f64>,
     pub replace_font: String,
     pub replace_name: String,
@@ -458,6 +459,7 @@ impl Default for SearchReplaceUi {
             replace_manual: false,
             replace_text: String::new(),
             replace_color: Some(Color::BLACK),
+            replace_color_pick: Some(ColorPick::color(Color::BLACK)),
             replace_number: Some(1.0),
             replace_font: String::new(),
             replace_name: String::new(),
@@ -687,8 +689,8 @@ impl SearchReplaceUi {
         Ok(match self.replace_field {
             ReplaceField::None => ReplaceAction::None,
             ReplaceField::Text => ReplaceAction::Text(self.replace_text.clone()),
-            ReplaceField::FillColor => ReplaceAction::FillColor(self.replace_color),
-            ReplaceField::StrokeColor => ReplaceAction::StrokeColor(self.replace_color),
+            ReplaceField::FillColor => self.replace_color_action(true),
+            ReplaceField::StrokeColor => self.replace_color_action(false),
             ReplaceField::StrokeWeight => {
                 ReplaceAction::StrokeWeight(self.replace_number.ok_or_else(|| tl!("Enter a replacement number").to_string())?)
             }
@@ -701,6 +703,17 @@ impl SearchReplaceUi {
                 ReplaceAction::Shape(id)
             }
         })
+    }
+
+    fn replace_color_action(&self, fill: bool) -> ReplaceAction {
+        if let Some((swatch, tint)) = self.replace_color_pick.as_ref().and_then(ColorPick::swatch_choice) {
+            let swatch = swatch.to_owned();
+            if fill { ReplaceAction::FillSwatch { swatch, tint } } else { ReplaceAction::StrokeSwatch { swatch, tint } }
+        } else if fill {
+            ReplaceAction::FillColor(self.replace_color)
+        } else {
+            ReplaceAction::StrokeColor(self.replace_color)
+        }
     }
 }
 
@@ -807,11 +820,29 @@ pub(crate) fn set_color(app: &mut VectorcraftApp, row_id: u64, replace: bool, pi
     let panel = &mut app.ui.search_replace_panel;
     if replace {
         panel.replace_color = color;
+        panel.replace_color_pick = Some(pick);
     } else if let Some(row) = panel.conditions.iter_mut().find(|r| r.id == row_id) {
         row.color = color;
         panel.invalidate_cache();
     }
     panel.status = None;
+}
+
+pub(crate) fn follow_swatch_edit(app: &mut VectorcraftApp, uid: u64, edit: &vectorcraft_engine::swatch_state::SwatchEdit) {
+    let panel = &mut app.ui.search_replace_panel;
+    if let Some(pick) = panel.replace_color_pick.as_ref().and_then(|pick| pick.after_swatch_edit(uid, edit)) {
+        panel.replace_color = pick.paint().color();
+        panel.replace_color_pick = Some(pick);
+    }
+}
+
+fn refresh_replace_swatch(app: &mut VectorcraftApp) {
+    let refreshed = app.ui.search_replace_panel.replace_color_pick.as_ref().and_then(|pick| pick.refreshed(app));
+    if let Some(pick) = refreshed {
+        let panel = &mut app.ui.search_replace_panel;
+        panel.replace_color = pick.paint().color();
+        panel.replace_color_pick = Some(pick);
+    }
 }
 
 /// The rows of the panel's (≡) menu.
@@ -1470,12 +1501,12 @@ fn run_select_all(app: &mut VectorcraftApp, active_artboard: usize) {
     match app.ui.search_replace_panel.build_query(active_artboard) {
         Ok(query) => match app.run("edit.searchSelect", json!({ "query": query })) {
             Ok(v) => {
-                let n = v["matched"].as_u64().unwrap_or(0);
+                let selected = v["selectedIds"].as_array().map_or(0, Vec::len) as u64;
                 if app.ui.search_replace_panel.scope == ScopeChoice::Selection {
-                    let ids: Vec<u64> = v["ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    let ids: Vec<u64> = v["selectedIds"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                     app.ui.search_replace_panel.last_panel_selection = Some(ids);
                 }
-                let msg = tn(n, "Selected {n} object.", "Selected {n} objects.");
+                let msg = tn(selected, "Selected {n} object.", "Selected {n} objects.");
                 app.ui.search_replace_panel.status = Some((Tone::Neutral, msg));
             }
             Err(e) => app.ui.search_replace_panel.status = Some((Tone::Bad, e)),
@@ -1512,6 +1543,7 @@ fn run_replace_all(app: &mut VectorcraftApp, active_artboard: usize) {
 
 /// Shows the **Advanced Search & Replace** panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    refresh_replace_swatch(app);
     let Some((doc_uid, doc_revision)) = app.session.active().map(|st| (st.uid, st.revision)) else {
         super::empty_state(ui, "search", tl!("No document"), tl!("Open a document to search and replace text and art."));
         return;
@@ -1846,6 +1878,20 @@ mod tests {
         }
         assert_eq!(ui.conditions.len(), 1);
         assert!(ui.joiners.is_empty());
+    }
+
+    #[test]
+    fn removing_middle_condition_preserves_or_joiner_for_all_pairs() {
+        for left in [LogicOp::And, LogicOp::Or] {
+            for right in [LogicOp::And, LogicOp::Or] {
+                let mut ui = SearchReplaceUi::default();
+                ui.add_condition();
+                ui.add_condition();
+                ui.joiners = vec![left, right];
+                ui.remove_condition(1);
+                assert_eq!(ui.joiners, vec![left]);
+            }
+        }
     }
 
     #[test]

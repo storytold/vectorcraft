@@ -5,9 +5,11 @@
 //! also sets Angle from the hexagon it repeats), Space, Shift,
 //! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
-//! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
+//! column, Copy Rotation (every layout), Clipped Content and Distorted. The Sources section lists the shapes the
+//! Repeater repeats, chooses which of them each copy shows (Selection), and adds, replaces, removes and moves them
+//! (`object.repeater.editSources`). The footer runs Make
 //! (`object.repeater.make`, on the selected shapes and a path, text object or image for them to fill), Release (`object.repeat.release`), Options…
-//! (the Repeater Style dialog), Expand (`object.repeat.expand`) and Convert to Symbol Set
+//! (Repeat Options, a dialog with a preview), Expand (`object.repeat.expand`) and Convert to Symbol Set
 //! (`object.repeater.toSymbolSet`): icon buttons that stay on the panel whether or not a Repeater
 //! is selected. All but Make act on the Repeater the panel shows. Make is dimmed when Make Repeater
 //! would refuse the selection. A Repeater that would go past the canvas range is refused after the
@@ -37,14 +39,16 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::sections::Section;
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
+use vectorcraft_doc::{Document, NodeId};
 #[cfg(test)]
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
 pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
-use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless};
+use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless, sources::selection_option};
 
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
@@ -134,13 +138,30 @@ fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'st
 #[cfg(test)]
 thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The key [`selected`] keeps its result for: document uid, revision, full selection and the preference
+/// The key [`selection_info`] keeps its result for: document uid, revision, full selection and the preference
 /// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
 pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
 
+/// What the panel reads of the selection.
+#[derive(Clone, Default)]
+pub(crate) struct SelectionInfo {
+    /// The first selected Repeater's options.
+    options: Option<Value>,
+    /// Whether more than one Repeat of any kind is selected.
+    multiple_repeats: bool,
+    /// Whether more than one Repeater is selected.
+    multiple_repeaters: bool,
+}
+
 /// The first selected Repeater's options as `object.repeater.info` reports them.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
-    let st = app.session.active()?;
+    selection_info(app).options
+}
+
+/// The [`SelectionInfo`] of the active document, kept while its [`InfoKey`] stays the same.
+fn selection_info(app: &mut VectorcraftApp) -> SelectionInfo {
+    let Some(st) = app.session.active() else { return SelectionInfo::default() };
     let key = (st.uid, st.revision, st.selection.clone(), app.session.prefs.repeater_resize_changes_count);
     let preview = app.session.in_interaction();
     if !preview
@@ -152,8 +173,14 @@ pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
     app.canvas.repeater_info = None;
     #[cfg(test)]
     SELECTED_READS.with(|n| n.set(n.get() + 1));
-    let value = shown_id(app)
-        .and_then(|id| app.session.execute("object.repeater.info", &json!({ "ids": [id] })).ok()?["repeaters"].as_array()?.first().cloned());
+    let repeats = vectorcraft_engine::cmd::selected_repeats(&app.session);
+    let (first, multiple_repeaters) = {
+        let mut repeaters = repeater_ids(&st.doc, &repeats);
+        (repeaters.next(), repeaters.next().is_some())
+    };
+    let options =
+        first.and_then(|id| app.session.execute("object.repeater.info", &json!({ "ids": [id] })).ok()?["repeaters"].as_array()?.first().cloned());
+    let value = SelectionInfo { options, multiple_repeats: repeats.len() > 1, multiple_repeaters };
     if !preview {
         app.canvas.repeater_info = Some((key, value.clone()));
     }
@@ -162,7 +189,7 @@ pub(crate) fn selected(app: &mut VectorcraftApp) -> Option<Value> {
 
 /// Whether a Repeater is selected.
 pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
-    selected(app).is_some()
+    selection_info(app).options.is_some()
 }
 
 /// Runs an engine command of the panel; its error shows in the status bar.
@@ -240,10 +267,16 @@ fn show_path_options(ui: &mut Ui, layout: &str, radial: bool, options: &Value, l
     // Sunflower does not read Mode.
     let by_nodes = (mode != "distance" && !sunflower).then(|| tl!("Set Mode to Distance to use this option."));
     let counted = (value("fixedCount") != 0.0).then(|| tl!("Set Fixed Count to 0 to use this option."));
+    // A fixed number of guides sets the distance between them.
+    let fitted = if layout == "offsetPath" && value("fixedStripes") != 0.0 {
+        Some(tl!("Set Fixed Stripes to 0 to use this option."))
+    } else {
+        (wave && value("fixedSegments") != 0.0).then(|| tl!("Set Fixed Segments to 0 to use this option."))
+    };
     let distance_fields = [
         ("shift", tl!("Shift:"), !sunflower, by_nodes, -1e6..=1e6),
         ("spacing", tl!("Spacing:"), true, by_nodes.or(counted), 0.001..=1e6),
-        ("gap", tl!("Gap:"), !along && !radial, None, min_gap..=1e6),
+        ("gap", tl!("Gap:"), !along && !radial, fitted, min_gap..=1e6),
         ("amplitude", tl!("Amplitude:"), wave, None, 0.0..=1e6),
     ];
     // A Gap typed in the same pass as a Fixed Segment Gap click is committed first.
@@ -516,9 +549,11 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
     edits.extend(out.events.committed().map(|on| json!({ "recursionOptions": { "sampleColors": on } })));
 }
 
+/// Shows the Repeater panel for the current selection.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(r) = selected(app) else {
-        idle(app, ui);
+    let selection = selection_info(app);
+    let Some(r) = selection.options.as_ref() else {
+        idle(app, ui, &selection);
         return;
     };
     let num = |key: &str| r[key].as_f64().unwrap_or(0.0);
@@ -534,6 +569,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The fields belong to this Repeater, so an unfinished value is dropped when the panel shows another one. In another
     // document, or after File › Revert, Undo, Redo or a rollback, the same id can name another Repeater.
     let shown = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, r["id"].as_u64()));
+    let drawing = app.session.active().zip(r["id"].as_u64()).map(|(st, id)| {
+        let restores = [st.reverts, st.history_restores, st.rollbacks];
+        (st.doc.clone(), (st.uid, vectorcraft_doc::NodeId(id), restores))
+    });
+    let mut source_list = std::mem::take(&mut app.canvas.repeater_sources);
+    let mut source_edit = None;
     FieldGroup::new(tl!("Repeater")).id_salt(shown).show(ui, |ui, _| {
         let layout = r["geometry"].as_str().unwrap_or("grid");
         let has_template = r["templateAreas"].as_u64().is_some_and(|count| count > 0);
@@ -633,7 +674,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 show_shape_options(ui, &r["shapeOptions"], lengths, &mut edits);
                 show_path_options(ui, layout, true, &r["pathOptions"], lengths, &mut edits);
             } else if layout == "recursion" {
-                show_recursion_options(ui, &r, lengths, &mut edits);
+                show_recursion_options(ui, r, lengths, &mut edits);
             } else if layout == "template" {
                 let label = tl!("Use Selected Template Group");
                 let off = template.is_none().then(|| tl!("Select one group that has named template areas."));
@@ -643,7 +684,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     edits.push(json!({ "templateId": id }));
                 }
             } else if geometry.is_scatter() {
-                show_scatter_options(ui, layout, &r, lengths, &mut edits);
+                show_scatter_options(ui, layout, r, lengths, &mut edits);
             } else {
                 let radial = geometry.is_radial();
                 show_path_options(ui, layout, radial, &r["pathOptions"], lengths, &mut edits);
@@ -659,8 +700,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         row(ui, tl!("Copy Rotation:"), |ui, name| {
             edits.extend(number(ui, name, num("copyRotation"), "°", -360.0..=360.0).map(|v| json!({ "copyRotation": v })));
         });
-        let clip = Checkbox::new(Bind::given(flag("clipped"))).label(tl!("Clipped Content")).id_salt("clipped").show(ui);
-        edits.extend(clip.events.committed().map(|on| json!({ "clipped": on })));
+        for (key, label) in [("clipped", tl!("Clipped Content")), ("distorted", tl!("Distorted"))] {
+            let check = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
+            edits.extend(check.events.committed().map(|on| json!({ key: on })));
+        }
         let modes = [Entry::new("none", tl!("None")), Entry::new("backdropContent", tl!("Backdrop Content"))];
         for (key, heading) in [("colorizer", tl!("Colorizer:")), ("scaling", tl!("Scaling:"))] {
             row(ui, heading, |ui, name| {
@@ -684,24 +727,37 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let copies = r["copies"].as_u64().unwrap_or(0);
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
+        // The group's id changes with the Repeater and with Undo, so the section keeps its open state outside it.
+        let mut open = !source_list.closed;
+        Section::new(tl!("Sources")).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+            if let Some((doc, repeater)) = &drawing {
+                source_edit = source_list.show(ui, doc, *repeater);
+            }
+            edits.extend(selection_option(ui, r));
+        });
+        source_list.closed = !open;
         Divider::horizontal().show(ui);
-        run = action_row(ui, actions, make_reason.as_ref(), None);
+        run = action_row(app, ui, actions, make_reason.as_ref(), None, &selection);
     });
+    app.canvas.repeater_sources = source_list;
     for mut patch in edits {
         patch["ids"] = json!([r["id"]]);
         command(app, "object.repeater.options", patch);
+    }
+    if let Some(edit) = source_edit {
+        command(app, "object.repeater.editSources", edit);
     }
     if let Some(on) = link {
         super::transform::set_pref(app, "constrainProportions", on);
     }
     if let Some(id) = run {
-        run_action(app, id, Some(&r));
+        run_action(app, id, Some(r));
     }
 }
 
 /// No Repeater selected: how to make one, the Repeater tool, what new Repeaters start with as their
 /// [`RESIZE_COUNT`] option and the footer's icon buttons.
-fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn idle(app: &mut VectorcraftApp, ui: &mut Ui, selection: &SelectionInfo) {
     Text::new(tl!(
         "Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill."
     ))
@@ -734,7 +790,7 @@ fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("prefs.set", json!({ "key": "repeaterResizeChangesCount", "value": on })));
     }
     Divider::horizontal().show(ui);
-    let action = action_row(ui, actions, make_reason.as_ref(), no_document.as_deref());
+    let action = action_row(app, ui, actions, make_reason.as_ref(), no_document.as_deref(), selection);
     if let Some((id, params)) = run {
         command(app, id, params);
     }
@@ -806,13 +862,25 @@ fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
 /// The footer's row of [`ACTIONS`], each on as `enabled` says. A dimmed button's tooltip gives the
 /// reason. The engine's `no_document` reason takes priority, followed for Make by the translated
 /// `make_reason` when the selection is refused or an active edit must finish. Returns the command
-/// of the button clicked, for the caller to run after the panel's rows.
-fn action_row(ui: &mut Ui, enabled: [bool; 5], make_reason: Option<&Label>, no_document: Option<&str>) -> Option<&'static str> {
+/// of the button clicked. A tooltip names the shortcut when it acts on the same objects as the click.
+fn action_row(
+    app: &VectorcraftApp,
+    ui: &mut Ui,
+    enabled: [bool; 5],
+    make_reason: Option<&Label>,
+    no_document: Option<&str>,
+    selection: &SelectionInfo,
+) -> Option<&'static str> {
     let mut clicked = None;
     Row::new().show(ui, |ui, _| {
         for ((label, icon, id), on) in ACTIONS.into_iter().zip(enabled) {
             let label = tl!(label);
-            let tip = TooltipSpec::new(label);
+            let names_shortcut = match id {
+                "object.repeat.release" | "object.repeat.expand" => !selection.multiple_repeats,
+                TO_SYMBOL_SET => !selection.multiple_repeaters,
+                _ => true,
+            };
+            let tip = TooltipSpec::new(if names_shortcut { crate::menus::name_with_keys(app, label, id) } else { label.to_owned() });
             let tip = match (no_document, id, make_reason) {
                 (Some(reason), _, _) => tip.disabled_text(crate::i18n::msg(reason)),
                 (None, MAKE, Some(reason)) => tip.disabled_text(reason.clone()),
@@ -827,7 +895,7 @@ fn action_row(ui: &mut Ui, enabled: [bool; 5], make_reason: Option<&Label>, no_d
     clicked
 }
 
-/// Runs the footer button command `id`: Make on the selection; Options… (the Repeater Style dialog),
+/// Runs the footer button command `id`: Make on the selection; Options… (the Repeat Options dialog),
 /// Release, Expand and Convert to Symbol Set on the Repeater the panel shows, `shown`.
 fn run_action(app: &mut VectorcraftApp, id: &str, shown: Option<&Value>) {
     match (id, shown) {
@@ -864,9 +932,15 @@ fn create_mode_ref(mode: &str) -> CommandRef {
 /// `object.repeater.info` lists them. The fields, the footer and the panel menu act on it.
 fn shown_id(app: &VectorcraftApp) -> Option<u64> {
     let doc = &app.session.active()?.doc;
-    vectorcraft_engine::cmd::selected_repeats(&app.session)
-        .into_iter()
-        .find(|id| {
+    repeater_ids(doc, &vectorcraft_engine::cmd::selected_repeats(&app.session)).next()
+}
+
+/// The ids of the Repeaters in `repeats`, in selection order.
+fn repeater_ids<'a>(doc: &'a Document, repeats: &'a [NodeId]) -> impl Iterator<Item = u64> + 'a {
+    repeats
+        .iter()
+        .copied()
+        .filter(move |id| {
             matches!(doc.node(*id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Repeat(spec)) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_)))
         })
         .map(|id| id.0)
@@ -1016,6 +1090,88 @@ mod tests {
         assert!(crate::panel_docking::visible(&app, ID));
     }
 
+    /// Release and Expand name their shortcuts while one Repeat is selected, alone or with other objects.
+    #[test]
+    fn release_and_expand_name_their_shortcuts_while_one_repeat_is_selected() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = panel();
+        let actions = [("Release", "object.repeat.release", "Shift+F11"), ("Expand", "object.repeat.expand", "Shift+F12")];
+        let tips = actions.map(|(label, id, shortcut)| {
+            panel.app().run("shortcuts.set", json!({"id": id, "shortcut": shortcut, "force": true})).unwrap();
+            (label, crate::keymap::with_keys(label, &[craft::keymap::Chord::parse(shortcut).unwrap()]))
+        });
+        let repeater = selected(&mut panel.app()).unwrap()["id"].clone();
+        for (label, named) in &tips {
+            let shown = tip(&mut panel, label);
+            assert!(shown.lines().any(|line| line == named.as_str()), "{named} in {shown:?}");
+        }
+        for (command, params, repeats) in
+            [("edit.duplicate", json!({"dx": 200}), 2), ("shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}), 1)]
+        {
+            let mut app = panel.app();
+            app.run("select.set", json!({"ids": [repeater]})).unwrap();
+            app.run(command, params).unwrap();
+            let made = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).next().unwrap();
+            app.run("select.set", json!({"ids": [repeater, made]})).unwrap();
+            assert_eq!(selection_len(&app), 2, "after {command}");
+            assert_eq!(vectorcraft_engine::cmd::selected_repeats(&app.session).len(), repeats, "after {command}");
+            drop(app);
+            panel.frame();
+            for (label, named) in &tips {
+                let shown = tip(&mut panel, label);
+                let wanted = if repeats == 1 { named.as_str() } else { *label };
+                assert!(shown.lines().any(|line| line == wanted), "{wanted} after {command} in {shown:?}");
+                if repeats == 2 {
+                    assert!(!shown.lines().any(|line| line == named.as_str()), "{named} after {command} in {shown:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn options_names_its_shortcut_with_several_repeats_selected() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = panel();
+        panel.app().run("edit.duplicate", json!({"dx": 200})).unwrap();
+        panel.app().run("select.all", json!({})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_repeats(&panel.app().session).len(), 2);
+        panel.app().run("shortcuts.set", json!({"id": "object.repeat.options", "shortcut": "Shift+F11", "force": true})).unwrap();
+        panel.frame();
+        let named = crate::keymap::with_keys("Options…", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        let shown = tip(&mut panel, "Options…");
+        assert!(shown.lines().any(|line| line == named), "{named} in {shown:?}");
+    }
+
+    #[test]
+    fn convert_names_its_shortcut_while_one_repeater_is_selected() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = panel();
+        let repeater = shown_id(&panel.app()).unwrap();
+        panel.app().run("shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10})).unwrap();
+        let radial = panel.app().run("object.repeat.radial", json!({"instances": 6, "radius": 60})).unwrap()["id"].clone();
+        panel.app().run("select.set", json!({"ids": [repeater, radial]})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_repeats(&panel.app().session).len(), 2);
+        panel.app().run("shortcuts.set", json!({"id": TO_SYMBOL_SET, "shortcut": "Shift+F11", "force": true})).unwrap();
+        panel.frame();
+        let named = crate::keymap::with_keys("Convert to Symbol Set", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+        let shown = tip(&mut panel, "Convert to Symbol Set");
+        assert!(shown.lines().any(|line| line == named), "{named} in {shown:?}");
+
+        let mut app = panel.app();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        app.run("edit.duplicate", json!({"dx": 200})).unwrap();
+        let copy = shown_id(&app).unwrap();
+        assert_ne!(copy, repeater);
+        assert!(is_repeater(&app, copy));
+        app.run("select.set", json!({"ids": [repeater, copy]})).unwrap();
+        assert_eq!(vectorcraft_engine::cmd::selected_repeats(&app.session).len(), 2);
+        drop(app);
+        panel.frame();
+        let shown = tip(&mut panel, "Convert to Symbol Set");
+        assert!(shown.lines().any(|line| line == "Convert to Symbol Set"), "{shown:?}");
+        assert!(!shown.lines().any(|line| line == named), "{named} in {shown:?}");
+    }
+
     /// Whether node `id` of the active document is a Repeater.
     fn is_repeater(app: &VectorcraftApp, id: u64) -> bool {
         let Some(st) = app.session.active() else { return false };
@@ -1098,7 +1254,7 @@ mod tests {
     }
 
     /// With two Repeaters and no path selected, Make is dimmed, Expand expands the Repeater the panel shows and leaves
-    /// the other, and Options… opens Repeater Style.
+    /// the other, and Options… opens Repeat Options.
     #[test]
     fn the_footer_buttons_act_on_the_shown_repeater() {
         let mut panel = panel();
@@ -1116,8 +1272,155 @@ mod tests {
         panel.app().run("select.set", json!({ "ids": [other] })).unwrap();
         panel.frame();
         panel.click("Options…");
-        let style = craft::ui::dialog::dialog_id(crate::dialogs::repeater_style::KEY);
-        assert!(panel.app().dialogs().unwrap().with(|host| host.open_serial(style).is_some()), "Options… opens Repeater Style");
+        let options = craft::ui::dialog::dialog_id(crate::dialogs::repeater_options::KEY);
+        assert!(panel.app().dialogs().unwrap().with(|host| host.open_serial(options).is_some()), "Options… opens Repeat Options");
+    }
+
+    include!("../tests/support/panels/repeater/sources.rs");
+
+    /// The shown Repeater's sources, in order.
+    fn sources(panel: &Panel) -> Vec<NodeId> {
+        let app = panel.app();
+        let repeater = NodeId(shown_id(&app).unwrap());
+        let doc = &app.session.active().unwrap().doc;
+        vectorcraft_ui_dialogs::panels::repeater::sources::repeated_art(doc, repeater).unwrap().iter().map(|source| source.id).collect()
+    }
+
+    /// Distorted is a check box of the panel, next to Clipped Content.
+    #[test]
+    fn distorted_is_set_in_the_panel() {
+        let mut panel = panel();
+        panel.click("Distorted");
+        assert_eq!(option(&panel, "distorted"), json!(true));
+        panel.click("Distorted");
+        assert_eq!(option(&panel, "distorted"), json!(false));
+    }
+
+    /// The Sources section stays closed after Undo, which gives the panel's fields new ids.
+    #[test]
+    fn a_closed_sources_section_stays_closed() {
+        let mut panel = sources_panel();
+        assert!(panel.shows("Add Symbol"));
+        panel.click_role("Sources", Role::BUTTON);
+        panel.advance(1.0);
+        panel.frame();
+        assert!(!panel.shows("Add Symbol"), "the header closes it");
+        panel.app().run("object.repeater.options", json!({"clipped": false})).unwrap();
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!panel.shows("Add Symbol"));
+    }
+
+    /// Each source button acts on the selected source, and changes nothing while it is dimmed.
+    #[test]
+    fn the_source_buttons_act_only_where_they_can() {
+        let mut panel = sources_panel();
+        let order = sources(&panel);
+        let reversed = [order[1], order[0]];
+        let press = |panel: &mut Panel, name: &str, on: bool| {
+            let undo = steps(panel);
+            assert_eq!(panel.enabled_role(name, Role::BUTTON), on, "{name}");
+            panel.click_role(name, Role::BUTTON);
+            panel.frame();
+            assert_eq!(steps(panel), undo + usize::from(on), "{name}");
+            sources(panel)
+        };
+        for name in ["Replace", "Remove", "Move Earlier", "Move Later"] {
+            assert_eq!(press(&mut panel, name, false), order, "no source is selected");
+        }
+        panel.click("First");
+        assert_eq!(press(&mut panel, "Replace", false), order);
+        assert_eq!(press(&mut panel, "Add Symbol", false), order);
+        assert_eq!(press(&mut panel, "Move Earlier", false), order);
+        assert_eq!(press(&mut panel, "Move Later", true), reversed);
+        assert_eq!(press(&mut panel, "Move Later", false), reversed);
+        assert_eq!(press(&mut panel, "Move Earlier", true), order);
+        assert_eq!(press(&mut panel, "Remove", true), [order[1]]);
+        panel.click("Second");
+        assert_eq!(press(&mut panel, "Remove", false), [order[1]], "a Repeater keeps its only source");
+    }
+
+    /// Add Symbol needs a symbol and puts it last. Replace needs a source too and puts the symbol where the source was.
+    #[test]
+    fn add_and_replace_use_the_chosen_symbol() {
+        /// Which of the Repeater's sources are instances of Dot.
+        fn dots(panel: &Panel) -> Vec<bool> {
+            let ids = sources(panel);
+            let app = panel.app();
+            let doc = &app.session.active().unwrap().doc;
+            ids.iter().map(|id| matches!(&doc.node(*id).unwrap().kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Dot")).collect()
+        }
+        let mut panel = sources_panel();
+        let repeater = shown_id(&panel.app()).unwrap();
+        let extra = panel.app().run("shape.rectangle", json!({"x": 185, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        panel.app().run("symbol.new", json!({"name": "Dot", "ids": [extra]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [repeater]})).unwrap();
+        panel.frame();
+        assert!(!panel.enabled_role("Add Symbol", Role::BUTTON), "no symbol is chosen");
+        panel.click("Symbol");
+        panel.click("Dot");
+        assert_eq!(source_buttons(&panel), [false; 4], "a symbol alone");
+        panel.click("First");
+        assert_eq!(source_buttons(&panel), [true, true, false, true], "a symbol and the first source");
+        panel.click_role("Replace", Role::BUTTON);
+        panel.frame();
+        assert_eq!(dots(&panel), [true, false]);
+        panel.click_role("Add Symbol", Role::BUTTON);
+        panel.frame();
+        assert_eq!(dots(&panel), [true, false, true]);
+    }
+
+    /// The selected source and the chosen symbol belong to the Repeater they were chosen for.
+    #[test]
+    fn another_repeater_starts_with_no_source_selected() {
+        let mut panel = sources_panel();
+        panel.click("First");
+        assert_eq!(source_buttons(&panel), [false, true, false, true]);
+        panel.app().run("edit.duplicate", json!({"dx": 200})).unwrap();
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [false; 4]);
+    }
+
+    /// After Undo an id can name another source or Repeater, so no source is selected and no symbol is chosen.
+    #[test]
+    fn undo_drops_the_selected_source_and_the_symbol() {
+        let mut panel = sources_panel();
+        let repeater = shown_id(&panel.app()).unwrap();
+        let extra = panel.app().run("shape.rectangle", json!({"x": 185, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        panel.app().run("symbol.new", json!({"name": "Dot", "ids": [extra]})).unwrap();
+        panel.app().run("select.set", json!({"ids": [repeater]})).unwrap();
+        panel.frame();
+        panel.click("Symbol");
+        panel.click("Dot");
+        panel.click("First");
+        panel.click_role("Move Later", Role::BUTTON);
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [true, true, true, false]);
+        assert!(panel.enabled_role("Add Symbol", Role::BUTTON));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(source_buttons(&panel), [false; 4]);
+        assert!(!panel.enabled_role("Add Symbol", Role::BUTTON));
+    }
+
+    /// Delete and Backspace in the list remove the selected source and never the Repeater.
+    #[test]
+    fn the_delete_keys_remove_the_selected_source() {
+        use egui::{Key, Modifiers};
+        for key in [Key::Delete, Key::Backspace] {
+            let mut panel = sources_panel();
+            let order = sources(&panel);
+            panel.click("First");
+            panel.key(key, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(sources(&panel), [order[1]], "{key:?}");
+            panel.click("Second");
+            panel.key(key, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(sources(&panel), [order[1]], "a Repeater keeps its only source");
+        }
     }
 
     /// Convert to Symbol Set in the footer and in the panel menu turns the Repeater the panel shows into a symbol set
@@ -1476,13 +1779,18 @@ mod tests {
 
     #[test]
     fn repeater_review_info_cache_tracks_selection_revision_and_previews() {
-        let panel = panel();
+        let mut panel = panel();
         let mut app = panel.app();
         let before = selected(&mut app).unwrap();
         assert!(app.canvas.repeater_info.is_some());
         let reads = SELECTED_READS.with(|n| n.get());
         assert_eq!(selected(&mut app), Some(before.clone()));
         SELECTED_READS.with(|n| assert_eq!(n.get(), reads));
+        drop(app);
+        panel.frame();
+        panel.frame();
+        SELECTED_READS.with(|n| assert_eq!(n.get(), reads, "unchanged frames reuse the Repeat count"));
+        let mut app = panel.app();
         let id = vectorcraft_doc::NodeId(before["id"].as_u64().unwrap());
         app.session.active_mut().unwrap().selection.target = Some(id);
         assert_eq!(selected(&mut app), Some(before.clone()));
@@ -1495,6 +1803,12 @@ mod tests {
         assert_eq!(selected(&mut app), Some(before));
         app.run("select.none", json!({})).unwrap();
         assert!(selected(&mut app).is_none());
+        let reads = SELECTED_READS.with(|n| n.get());
+        drop(app);
+        panel.frame();
+        panel.frame();
+        SELECTED_READS.with(|n| assert_eq!(n.get(), reads, "idle frames reuse the empty selection"));
+        let mut app = panel.app();
         app.run("file.new", json!({"width":100,"height":100})).unwrap();
         assert!(selected(&mut app).is_none());
     }

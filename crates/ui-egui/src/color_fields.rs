@@ -107,6 +107,11 @@ impl ColorPick {
         &self.paint
     }
 
+    /// The linked swatch, when the pick names one.
+    pub(crate) fn swatch_choice(&self) -> Option<(&str, Option<f64>)> {
+        self.swatch.as_ref().map(|swatch| (swatch.name.as_str(), swatch.tint.map(|tint| f64::from(tint) * 100.0)))
+    }
+
     /// The label shown for the pick: `none`, the name of a global or spot swatch, or the color's values in the
     /// form that commands read (`#ff0000`, `cmyk 0 100 100 0`).
     pub(crate) fn text(&self) -> String {

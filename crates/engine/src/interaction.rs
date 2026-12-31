@@ -145,6 +145,9 @@ pub struct Interaction {
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
+    /// The Caps Lock state ([`crate::Session::caps_lock`]) before a preview changed it, which a cancel puts
+    /// back. A `view.capsLock` call outside a preview keeps its state and clears this.
+    pub(crate) caps_lock: Option<bool>,
     /// The last Repeater made, changed or released by a preview or a command run directly in this
     /// interaction, or else the session's last Repeater once another command in it (a scale)
     /// changed it. Its settings are available within the interaction and are remembered for the
