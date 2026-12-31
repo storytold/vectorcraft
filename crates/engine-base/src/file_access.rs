@@ -64,6 +64,10 @@ pub struct AutomationRoots {
 #[derive(Clone)]
 struct StaysOn(Arc<dyn Fn() -> bool + Send + Sync>);
 
+// The function only answers yes or no, and a panic in it grants nothing, so roots may cross a caught panic.
+impl std::panic::UnwindSafe for StaysOn {}
+impl std::panic::RefUnwindSafe for StaysOn {}
+
 impl std::fmt::Debug for StaysOn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "StaysOn({})", (self.0)())
