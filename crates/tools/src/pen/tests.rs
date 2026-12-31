@@ -1786,6 +1786,41 @@ fn clicking_a_selected_blend_spine_adds_a_point() {
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 310.0)), vec![]);
 }
 
+/// A path end near a selected blend's spine pulls the point within reach of the spine: the press adds
+/// an anchor to the spine, so the hover does not name the path.
+#[test]
+fn the_hover_object_is_none_where_the_snapped_press_edits_a_spine() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let key = |id: NodeId, x: f64| {
+        let r = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 304.0, x + 4.0, 308.0));
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, r, vectorcraft_doc::Appearance::default_art()))
+    };
+    let (g, k1, k2, line) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let blend = NodeKind::Blend { children: vec![key(k1, 100.0), key(k2, 200.0)], spec: Default::default() };
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(g, blend)).unwrap();
+    let end = Point::new(160.0, 310.5);
+    let path = craft_geom::shapes::line(end, Point::new(160.0, 400.0));
+    d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    let at = Point::new(160.0, 313.5);
+    for (on_spine, want) in [(false, Some(line)), (true, None)] {
+        if on_spine {
+            s.set([g]);
+        }
+        let cx = cx(&d, &s, &p);
+        let mut pen = PenTool::default();
+        pen.pointer(&cx, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(pen.snap.landed(&cx, at), Some(end));
+        assert_eq!(pen.cursor(&cx, at, Mods::default()), Cursor::PenContinue);
+        assert_eq!(pen.hover_object(&cx, at, Mods::default()).map(|h| h.id), want, "spine selected: {on_spine}");
+        if on_spine {
+            let acts = pen.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            assert_eq!(acts, vec![Action::Exec("object.blend.spine.addAnchor".into(), json!({"id": g.0, "x": end.x, "y": end.y}))]);
+        }
+    }
+}
+
 fn click(t: &mut PenTool, cx: &ToolContext, x: f64, y: f64, m: Mods) -> Vec<Action> {
     let acts = t.pointer(cx, &PointerEvent::new(PointerKind::Down, x, y).with_mods(m));
     t.pointer(cx, &PointerEvent::new(PointerKind::Up, x, y).with_mods(m));
