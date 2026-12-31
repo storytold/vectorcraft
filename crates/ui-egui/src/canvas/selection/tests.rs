@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
+mod object_centers;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");

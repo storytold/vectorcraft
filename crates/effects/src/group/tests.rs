@@ -8627,7 +8627,7 @@ fn an_effect_without_its_raised_areas_is_incomplete() {
         let g = with_effect(g, effect(id, serde_json::json!({})));
         let nodes = SymbolNodes::default();
         nodes.compared.set(compared);
-        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_ok())
+        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_some())
     };
     for id in ["pathfinder.divide", crate::trap::TRAP] {
         assert_eq!(whole(id, &expanded, 0), Ok(true), "{id}");
@@ -10863,8 +10863,8 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
         .collect();
     let inner = with_effect(Node::group(NodeId(11), symbols), effect("pathfinder.add", serde_json::json!({})));
     // The operation and the geometry check each call the hook for the three symbols, and both stop at the
-    // first refused charge.
-    for (left, expected_calls, spent) in [(0, 1, true), (1, 2, true), (2, 3, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
+    // first refused charge. The members of a refused operation are gathered once more, which stops there too.
+    for (left, expected_calls, spent) in [(0, 2, true), (1, 4, true), (2, 6, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
         let nodes = SymbolNodes::default();
         nodes.restart_with(left);
         let calls = std::cell::Cell::new(0);
@@ -13105,7 +13105,7 @@ fn different_paths_with_the_same_ends_have_different_shape_keys() {
 }
 
 /// A group's own fill works out the compound shapes in the group once more, so nested ones count
-/// toward the budget of the evaluation, which stops them.
+/// toward the budget of the evaluation, which refuses the operation around them.
 #[test]
 fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
     let nested = |levels: usize| {
@@ -13117,11 +13117,12 @@ fn nested_compound_shapes_in_filled_groups_count_toward_the_budget() {
             Arc::new(shape)
         })
     };
-    for (levels, spent) in [(2, false), (6, true)] {
+    for (levels, refused) in [(2, false), (6, true)] {
         let nodes = SymbolNodes::default();
         nodes.restart_with(100);
-        operand_leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
-        assert_eq!(nodes.spent(), spent, "{levels} levels");
+        let gather = || operand_leaves(None, &nested(levels), None, &nodes, Some(&OwnPaint::default()), &mut vec![]);
+        let ((), incomplete) = crate::noting_incomplete_effects(gather);
+        assert_eq!(incomplete, refused, "{levels} levels");
     }
 }
 

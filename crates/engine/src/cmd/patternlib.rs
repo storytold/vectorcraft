@@ -14,8 +14,10 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, PatternDef, TileType};
 use super::Result;
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
+use super::graph::tile_fits_art;
 use super::swatchlib::LibraryInfo;
 use super::textwrap::AddedWrap;
+use super::tile_fit::{fits_here, may_fit_here, same_options};
 
 /// Names that swatches and patterns coming in under a numbered name skip, each with the library
 /// swatch it is reserved for ([`SwatchChoices::reserving`]).
@@ -244,8 +246,7 @@ pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
 /// `held` of `d`.
 pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
     let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
-    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    if ours.art.len() != def.art.len() || bare(ours) != bare(def) {
+    if ours.art.len() != def.art.len() || !(same_options(ours, def) || fits_here(d, ours, def)) {
         return None;
     }
     let mut lib = lib.clone();
@@ -269,11 +270,12 @@ pub(crate) fn is_name_or_copy(n: &str, name: &str) -> bool {
 }
 
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
-/// or a numbered copy of it with the same tile options and as many art objects.
+/// or a numbered copy of it with the same tile options, or a tile fitted to its art here ([`fits_here`]),
+/// and as many art objects.
 pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
     let Some(def) = lib.pattern(name) else { return false };
-    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && bare(p) == bare(def))
+    let same = |p: &PatternDef| same_options(p, def) || fits_here(d, p, def);
+    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && same(p))
 }
 
 /// Import `gathered`, which paints with pattern `name` of `lib`, into a copy of `d` → the swatch
@@ -353,17 +355,21 @@ fn probe_skipping(
 
 /// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
 /// (whatever ids the objects of each have) under that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
-/// Of several patterns with one name the first counts, which is the one that name paints with.
+/// Of several patterns with one name the first counts, which is the one that name paints with. One whose tile
+/// is another because the document fitted it to its art ([`fits_here`]) comes last.
 pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
     let def = lib.pattern(name)?;
-    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
     let copy = |n: &str| {
         n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
     let mut named = std::collections::HashSet::new();
     let firsts = d.patterns.iter().filter(|p| copy(&p.name) && named.insert(p.name.as_str()));
-    let mut found: Vec<&PatternDef> = firsts.filter(|p| bare(p) == bare(def) && same_definition(&p.art, &def.art)).collect();
-    found.sort_by_key(|p| p.name != name);
+    let same = |p: &PatternDef| {
+        let options = same_options(p, def);
+        (options || may_fit_here(d, p, def)) && same_definition(&p.art, &def.art) && (options || tile_fits_art(d, p))
+    };
+    let mut found: Vec<&PatternDef> = firsts.filter(|p| same(p)).collect();
+    found.sort_by_key(|p| (p.tile != def.tile, p.name != name));
     found.first().map(|p| p.name.clone())
 }
 

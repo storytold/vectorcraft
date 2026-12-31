@@ -2071,7 +2071,12 @@ fn character_sets_ui(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::
 fn show_set_coverage(ui: &mut egui::Ui, glyphs: &[(char, usize)], custom: &std::collections::BTreeMap<String, String>, lang: crate::i18n::Lang) {
     section(ui, crate::i18n::tr(lang, "Character set coverage"), |ui| {
         for row in character_set_coverage(glyphs, custom) {
-            let name = if row.custom { row.name.as_str() } else { crate::i18n::tr(lang, &row.name) };
+            // The mark tells a custom set from a built-in one with its name.
+            let name = if row.custom {
+                crate::i18n::tr(lang, "{name} (custom)").replace("{name}", &row.name)
+            } else {
+                crate::i18n::tr(lang, &row.name).to_owned()
+            };
             let mapped = crate::i18n::tr(lang, "{mapped} of {total} mapped, {missing} missing")
                 .replace("{mapped}", &row.mapped.to_string())
                 .replace("{total}", &row.total.to_string())
@@ -3957,7 +3962,7 @@ mod tests {
         assert!(panel.shows("Click Save Settings to keep custom character sets with the document."));
         open_section(&mut panel, "Character set coverage");
         assert!(panel.shows("Digits: 1 of 10 mapped, 9 missing"));
-        assert!(panel.shows("Mine: 0 of 3 mapped, 3 missing"));
+        assert!(panel.shows("Mine (custom): 0 of 3 mapped, 3 missing"));
         edit(&mut panel, remove_character_set);
         {
             let app = panel.app();

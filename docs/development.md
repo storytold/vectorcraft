@@ -952,6 +952,12 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Art that replaces an object in an envelope
+
+An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.
+
+`kept-box` reads the commands of `crates/engine`. It reports `s.edit(…)`, `s.edit_keeping_template_sources(…)` and `s.edit_with_placed_backdrops(…)` in a function whose name has the word `expand`, `outline`, `outlines`, `rasterize` or `flatten`, when neither the function nor a function of the same file that the edit calls uses `keep_envelope_sources`, `keep_envelope_sources_each` or `keep_envelope_source`. The rule does not check which objects are given, and it does not find a command with another kind of name. When the edit leaves the bounds of the object as they are, or a function in another file keeps the box, write `// test-lint: allow kept-box <reason>` on the line above.
+
 ### Messages with a count
 
 `spliced-plural` reads the code of `crates` that ships. It reports an `if` or a `match` that gives the singular or the plural of a word, such as `if n == 1 { "" } else { "s" }` or `if n == 1 { "was" } else { "were" }`, when the value goes into the text of a `format!`, `format_args!`, `write!` or `writeln!`. The catalogs translate a message as a whole, and the list for translators shows the texts in the source. Write two whole sentences, both with the count:
@@ -1065,6 +1071,18 @@ With Smart Guides › Object Highlighting on, the canvas outlines the object tha
 
 `local-tag-length` reads the code that ships and reports `len()` of `tag_name().name()`, also through locals. Measure the text after the `<`, up to whitespace, `/` or `>`. If the length is no offset into the text, write `// test-lint: allow local-tag-length <reason>` on the line above.
 
+### Clickable areas without a name
+
+A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.
+
+`unnamed-area` reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports unnamed areas from `interact`, `interact_opt`, `allocate_response`, `allocate_rect`, `allocate_exact_size`, `allocate_at_least` and `allocate_painter` when they take clicks, drags or keyboard focus. The rule follows a sense through at most four locals. After `response.interact(Sense::click())`, a hover area counts only if it came from one of these calls.
+
+The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call on the node that the closure in `accesskit_node_builder` gets. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself. The rule does not check that the naming call runs on every path of the function.
+
+Keep an id from `next_auto_id` or `auto_id_with` in a local because the rule counts each call as another id. After `id = id.with("a")` the local holds another id too.
+
+The rule skips a sense supplied by the caller and a response that the function returns, stores or passes on. It does not follow a response from a block, an `if` or a `match`. A hit on an unchanged line also fails the lint when the base did not have it. Removing `widget_info` can cause such a hit. When another control has the same action and a name, write `// test-lint: allow unnamed-area <reason>` on the line above the call.
+
 ### Command params of the wrong type
 
 `str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type. When a command that is recorded in actions read a param without this check in an earlier version, use `recorded_switch_or`, `recorded_text`, `recorded_number_or`, `recorded_index`, `trimmed_param` or `list_param`: they give the same error, and a saved step still plays with the default. For a list of texts, use `recorded_texts` when the earlier version left out the entries that are not strings: a saved step still leaves them out. `texts_param` refuses such an entry in a saved step too, and takes only a value that is not a list as left out. A check of the same param before one of these readers has to let the saved step through as well, unless the earlier version had that check too. A command with a parameter schema needs none of them: `Session::execute` checks new calls and saved steps against the schema before the command runs.
@@ -1105,7 +1123,7 @@ The rule also reports a call that returns no error, such as a function that only
 
 ### Code that the pull request's checks refuse
 
-Seven rules read the source for faults that the compiler, Clippy or a test finds only in a build of the whole workspace. The lint fails on a hit of any of them.
+Eight rules read the source for faults that the compiler, Clippy or a test finds only in a build of the whole workspace. The lint fails on a hit of any of them.
 
 - `complex-type` reports a type that Clippy's `type_complexity` refuses, with its score. The highest score that Clippy accepts is 250. A named type, a tuple, a slice and an array count 10 times their depth, a function pointer 50 times and a `dyn` 20 times. A `dyn` whose trait takes a reference without a lifetime also counts 50 times. Give a part of the type a name with a `type` alias or a struct.
 - `fixed-chunks` reports `chunks_exact(4)` and `chunks_exact_mut(4)`, also with a constant of the file in the block that declares it, which Clippy's `chunks_exact_to_as_chunks` refuses. Use `as_chunks::<4>().0` or `as_chunks_mut::<4>().0`, and `.1` for the bytes that are left over.
@@ -1114,6 +1132,7 @@ Seven rules read the source for faults that the compiler, Clippy or a test finds
 - `dev-dependency` reports a `use`, an `extern crate` or a path of a crate in code that ships, when the `Cargo.toml` of the package has that crate only under `[dev-dependencies]`. The tests build with it, and the build without them does not find the crate. The rule reads all the code of the packages in `crates` and `apps` that have a changed source file or a changed `Cargo.toml`. A binding such as `use eframe::wgpu;` hides the crate name in relative paths, including when the binding comes from a file behind a `*` import. An `extern crate eframe as wgpu;` in the root of a library or a program hides it in all of its modules, also in `::wgpu`. A file outside `src` can be a module of the build script, so its uses of the crates of `[build-dependencies]` are not reported. It goes by the name in the manifest, so it misses a crate whose library has another name than its package.
 - `missing-param` reports a run of a command in a test that leaves out a parameter the command needs, such as `s.execute("graph.create", &json!({"type": "pie"})).unwrap()` without `x` and `y`. A command needs the keys that its function reads with a `…_req` function and a `?` before anything that can end it without an error. The rule reads the runs that `unlisted-param` reads, when the `json!` is written out.
 - `missing-field` reports a struct or a variant written without a field that the change adds to it, in any file of the workspace. Outside GitHub Actions it also compares the lines that the change adds with `upstream/main`, or with `origin/main` when there is no `upstream`: fetch that branch first, and merge it when the rule names a field that only it has. `--all` leaves this rule out.
+- `name-clash` reports a name that a module declares twice, imports twice, or both imports and declares, such as a second `use super::pathops::Beside;` or a second `fn sized`. It reads each file, each inline module, and each `impl` and `trait`, and counts a change of either of the two. The items of an `extern "C"` block count with those of the module around it. A module and a function can share a name, and so can two items under different `cfg` attributes. Two imports of the same path always count. An import such as `use a::size::{self};` brings a module or a type, so it also counts beside a declaration of one and beside another `{self}` import of that name. The text of any other import does not say whether it brings a type, a function or a macro, so the rule leaves it out: it does not report `struct Beside;` below `use super::pathops::Beside;`. It misses a clash that a macro makes, and one in the body of a function.
 
 To keep such code, write `// test-lint: allow <rule> <reason>` on the line above it. For `complex-type`, an `#[allow(clippy::type_complexity)]` on the item is enough, and for `test-only-fn` an `#[allow(dead_code)]`. Both also count on the `mod` that loads the file, and at the top of a file above it. An `allow` of a group that has the lint counts too, such as `clippy::all`, `unused` or `warnings`. When a change removes such an `allow` from a file above, neither rule reports the types and functions that the change leaves as they are.
 

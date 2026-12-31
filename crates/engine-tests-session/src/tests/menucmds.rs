@@ -6698,9 +6698,12 @@ fn ruler_guides_live_on_layers() {
     s.execute("guide.setLayer", &json!({"index": 1, "layer": second.0})).unwrap();
     assert!(s.execute("guide.setLayer", &json!({"index": 1, "layer": 99999})).is_err());
     // Several at once, as dragging their rows onto a layer's row does.
+    let undo = s.doc().unwrap().history.undo.len();
     s.execute("guide.setLayer", &json!({"indexes": [0, 1], "layer": first.0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     assert!(s.doc().unwrap().doc.ruler_guides().iter().all(|g| g.layer == Some(first)));
     s.execute("guide.setLayer", &json!({"indexes": [1], "layer": second.0})).unwrap();
+    assert!(s.execute("guide.setLayer", &json!({"indexes": [], "layer": first.0})).is_err());
     assert!(s.execute("guide.setLayer", &json!({"indexes": [7], "layer": first.0})).is_err());
     // `indexes` that is not a list, or given with `index`, is an error; an index given twice counts once.
     assert!(s.execute("guide.setLayer", &json!({"indexes": 0, "layer": first.0})).is_err());
