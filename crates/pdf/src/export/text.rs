@@ -215,10 +215,11 @@ impl Exporter<'_> {
                     self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, None, None, false);
                     s.pop();
                 });
-            } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
-                // Glyphs bent along a path were drawn as their outlines (text is set straight):
-                // they are written again as invisible text, straight where they stand, so they can
-                // still be selected, searched and copied.
+            } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| written_unseen(g))) {
+                // Glyphs bent along a path were drawn as their outlines (text is set straight), and
+                // those that show another glyph's picture as images: they are written again as
+                // invisible text, straight where they stand, so they can still be selected,
+                // searched and copied.
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
@@ -348,8 +349,8 @@ impl Exporter<'_> {
     }
 
     /// End the type object that [`Self::start_tag`] started, `outer` being what it returned. When
-    /// its characters aren't all written as text in character order, are bent along a path, or
-    /// stand in an inline graphic, its element spells them all out ([`shown_text`]).
+    /// its characters aren't all written as text in character order, are bent along a path, show
+    /// another glyph's picture, or stand in an inline graphic, its element spells them all out ([`shown_text`]).
     fn end_tag(&mut self, s: &mut Surface, outer: Tagging, id: NodeId, t: &TextObject, layout: &TextLayout) {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
@@ -493,7 +494,8 @@ impl Exporter<'_> {
     /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
     /// COLR, SVG), where `shown` is given, are written as text too, which draws their images or layers; the
-    /// indices of those it can't write or draw (SVG glyphs) are returned with the outlines. The
+    /// indices of those it can't write or draw (SVG glyphs, and bitmaps that are another glyph's
+    /// picture) are returned with the outlines. The
     /// hyphen the layout adds where it breaks a line inside a word ([`break_hyphen`]) is written
     /// as the character its glyph stands for, on its own after the glyphs before it. The glyphs of
     /// a list marker are written as the marker's characters ([`marker_chars`]), apart from the
@@ -507,8 +509,10 @@ impl Exporter<'_> {
     /// text is then filled, then stroked).
     ///
     /// `bent`: `Some(false)` writes the glyphs bent along a path ([`vectorcraft_text::GlyphBend`])
-    /// as outlines, not text (text is set straight); `Some(true)` writes only those, as text where
-    /// they stand straight; `None` writes all of them as text.
+    /// as outlines, not text (text is set straight), and leaves those that show another glyph's
+    /// picture to be drawn; `Some(true)` writes only those two ([`written_unseen`]), as text where
+    /// they stand straight; `None` writes all of them as text. With any `bent`, a pass without
+    /// `shown` leaves out glyphs the font itself paints, except those that show another glyph's picture.
     ///
     /// `stands_in`: the text stands in for the object's own paint, drawn as outlines otherwise: a
     /// line it leaves out ([`Self::draw_glyph_line`]) comes back as its glyphs' outlines too.
@@ -552,13 +556,18 @@ impl Exporter<'_> {
         };
         for (gi, g) in glyphs.of(run) {
             let coloured = g.image.is_some() || g.colour.is_some();
-            if coloured && shown.is_none() {
+            // Invisible text leaves out the glyphs that would show in it (their font's own glyphs
+            // hold their colours).
+            if coloured && shown.is_none() && !shows_other_glyph(g) {
                 continue;
             }
-            match (bent, g.bend.is_some()) {
+            match (bent, written_unseen(g)) {
                 (Some(false), true) => {
                     // The invisible text pass handles these glyphs.
                     rest.extend(g.outline.iter());
+                    if coloured {
+                        unwritten.push(gi);
+                    }
                     continue;
                 }
                 (Some(true), false) => continue,
@@ -883,6 +892,17 @@ fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
     vectorcraft_text::FontDb::global().is_svg_glyph(g.font_id, g.gid)
 }
 
+/// Does `g` show a bitmap that its font keeps for another glyph, perhaps mirrored? The PDF writer
+/// doesn't draw one as a font's glyph: its text would show the font's plain outline, if it has one.
+fn shows_other_glyph(g: &PositionedGlyph) -> bool {
+    g.image.as_ref().is_some_and(|image| image.from_other_glyph)
+}
+
+/// Is `g` drawn beside the text, its characters written as invisible text?
+fn written_unseen(g: &PositionedGlyph) -> bool {
+    g.bend.is_some() || shows_other_glyph(g)
+}
+
 /// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
 /// ([`Exporter::writes_as_text`]).
 fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
@@ -1000,7 +1020,7 @@ fn glyphs_in_reading_order(layout: &TextLayout, runs: usize) -> bool {
     let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
     let mut previous = None;
     for (_, g) in (0..runs).flat_map(|i| glyphs.of(i)).filter(|(_, g)| !g.off_path) {
-        if g.bend.is_some() {
+        if written_unseen(g) {
             return false;
         }
         if g.len > 0 {
