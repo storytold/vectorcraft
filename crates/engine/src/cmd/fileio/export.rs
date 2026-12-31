@@ -1049,10 +1049,19 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
 
 /// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them. Of what follows
 /// it, only what `shows_file` tells stays, without its own effects, as the art of placed files is baked before all
-/// the layers. `clip` is the clipping path among `nodes`, which stays.
+/// the layers. `clip` is the clipping path among `nodes`, which keeps its place. Where all of `nodes` follow the last
+/// object, a plain path stands for it.
 fn through_last(nodes: &[Arc<Node>], clip: Option<NodeId>, ids: &HashSet<NodeId>, shows_file: &dyn Fn(&Node) -> bool) -> Vec<Arc<Node>> {
     let last = nodes.iter().rposition(|n| ids.contains(&n.id));
     let keep = |(at, n): (usize, &Arc<Node>)| {
+        if clip == Some(n.id) && last.is_none() {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let mut path = Node::path(n.id, square, vectorcraft_doc::Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut path.kind {
+                *clipping = true;
+            }
+            return Some(Arc::new(path));
+        }
         if last.is_some_and(|last| at < last) || clip == Some(n.id) {
             return Some(n.clone());
         }

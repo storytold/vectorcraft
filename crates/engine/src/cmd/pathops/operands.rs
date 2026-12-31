@@ -428,7 +428,7 @@ pub enum OperandTaker {
 const MAX_COUNTED_GRAPHICS: usize = 256;
 
 /// The most answers that [`draws_bars`] keeps.
-const MAX_KEPT_BARS: usize = 16;
+const MAX_KEPT_BARS: usize = 4;
 
 /// Does the laid-out `t` draw an underline or strikethrough of a run that is not an inline graphic? The last
 /// answers are kept, as the panel asks every frame.
