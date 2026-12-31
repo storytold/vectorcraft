@@ -1730,7 +1730,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap.into();
+            to.replace_look(ap);
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned_with(to, &mut masks);
@@ -3318,7 +3318,7 @@ impl Picked {
                 super::typecmd::refresh_bounds(t);
             }
             if let Some(look) = look {
-                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
+                n.replace_look(rebased(&look.stack, look.bounds, n.geometric_bounds()));
                 return;
             }
             if !(own_fill || own_stroke) {
@@ -3329,7 +3329,7 @@ impl Picked {
                 // The picked rows all paint below the characters.
                 let mut stack = rows;
                 stack.set_contents_at(stack.items.len());
-                n.appearance = stack.into();
+                n.replace_look(stack);
             } else {
                 let only = AppearanceAttrs {
                     transparency: false,
