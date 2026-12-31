@@ -130,7 +130,7 @@ mod tests {
         let digit = Event::Key { key: Key::Num0, physical_key: Some(Key::Numpad0), pressed: true, repeat: false, modifiers: Modifiers::ALT };
         let backspace = Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
         // The main window's frame comes first, with an Alt and keypad digit of its own.
-        assert_eq!(frame(&mut windows, ViewportId::ROOT, vec![digit.clone()]), [digit.clone()]);
+        assert_eq!(frame(&mut windows, ViewportId::ROOT, vec![digit.clone()]), std::slice::from_ref(&digit));
         assert_eq!(frame(&mut windows, floating, vec![digit, backspace.clone()]), [Event::Text("\u{F0E3}".into()), backspace]);
         assert!(frame(&mut windows, floating, vec![]).is_empty(), "nothing carries over to a later frame");
     }
