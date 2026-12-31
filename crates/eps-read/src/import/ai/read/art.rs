@@ -181,20 +181,25 @@ pub(super) struct PlacedPdfImages {
     pub(super) free_of_checks: usize,
     /// The keys of the images counted, which the document has once, each with `bytes` before it.
     images: BTreeMap<String, usize>,
+    /// While the reader of a definition has this count, the images of the document that each reader
+    /// around it reads, those of its symbols included. The outermost is first.
+    around: Vec<BTreeMap<String, ImageBlob>>,
 }
 
 impl Default for PlacedPdfImages {
     fn default() -> Self {
-        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeMap::new() }
+        Self { bytes: 0, free_of_checks: MAX_SYMBOL_PDF_BYTES, images: BTreeMap::new(), around: vec![] }
     }
 }
 
 impl PlacedPdfImages {
     /// Counts the images `read` from a placed PDF that are neither counted yet nor among the document's
-    /// images `kept`. Returns whether the document can keep them; it counts none of them when it can't.
-    /// They are in memory already, so only the memory to spare must be free.
+    /// images `kept` or those of the readers around this one. Returns whether the document can keep them;
+    /// it counts none of them when it can't. They are in memory already, so only the memory to spare must
+    /// be free.
     fn takes(&mut self, read: &BTreeMap<String, ImageBlob>, kept: &BTreeMap<String, ImageBlob>) -> bool {
-        let new: Vec<_> = read.iter().filter(|(key, _)| !self.images.contains_key(key.as_str()) && !kept.contains_key(key.as_str())).collect();
+        let has = |key: &str| self.images.contains_key(key) || self.around.iter().chain([kept]).any(|images| images.contains_key(key));
+        let new: Vec<_> = read.iter().filter(|(key, _)| !has(key)).collect();
         let bytes = new.iter().fold(self.bytes, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
         if bytes > self.bytes && bytes > self.free_of_checks && free_memory().is_some_and(|free| free < SPARE_MEMORY) {
             return false;
@@ -204,6 +209,22 @@ impl PlacedPdfImages {
             self.bytes = self.bytes.saturating_add(blob.bytes.len());
         }
         true
+    }
+
+    /// Holds `images`, those of the document of a reader that lends this count to the reader of a
+    /// definition, until [`Self::give_back`].
+    pub(super) fn hold(&mut self, images: BTreeMap<String, ImageBlob>) {
+        self.around.push(images);
+    }
+
+    /// The image `key` of a reader around this one, which shares its bytes with that one.
+    fn held(&self, key: &str) -> Option<ImageBlob> {
+        self.around.iter().find_map(|images| images.get(key)).cloned()
+    }
+
+    /// The images held last ([`Self::hold`]).
+    pub(super) fn give_back(&mut self) -> BTreeMap<String, ImageBlob> {
+        self.around.pop().unwrap_or_default()
     }
 
     /// Takes the images counted since `bytes` were counted off the count: those of a definition that
@@ -596,6 +617,7 @@ impl<'a> Reader<'a> {
         }
         self.reid_imported(&mut art);
         for (key, blob) in read.document.images {
+            let blob = self.placed_images.held(&key).unwrap_or(blob);
             self.doc.images.entry(key).or_insert(blob);
         }
         let gs = self.gs.clone();
@@ -2208,6 +2230,29 @@ mod tests {
         assert!(takes(&second, &none, low), "an image counts once past the first bytes");
         assert!(!takes(&third, &none, low), "no memory to spare for another");
         assert!(takes(&third, &none, None), "the free memory isn't known");
+    }
+
+    /// The images that the readers around the one of a definition hold need no memory there, and the
+    /// definition shares their bytes. They count as before once they are given back.
+    #[test]
+    fn a_definition_shares_the_images_held_around_it() {
+        use vectorcraft_doc::source::with_free;
+
+        let pdf = |name: &str| BTreeMap::from([(name.to_owned(), ImageBlob::new("image/png", vec![0; 2]))]);
+        let (outer, inner, none) = (pdf("outer"), pdf("inner"), BTreeMap::new());
+        let bytes = Arc::clone(&outer["outer"].bytes);
+        let mut images = PlacedPdfImages { free_of_checks: 0, ..PlacedPdfImages::default() };
+        images.hold(outer);
+        images.hold(inner);
+        for (name, takes) in [("outer", true), ("inner", true), ("other", false)] {
+            assert_eq!(with_free(Some(SPARE_MEMORY - 1), None, || images.takes(&pdf(name), &none)), takes, "{name}");
+        }
+        assert_eq!(images.bytes, 0);
+        assert!(images.held("outer").is_some_and(|b| Arc::ptr_eq(&b.bytes, &bytes)));
+        assert!(images.give_back().contains_key("inner"));
+        assert!(images.held("inner").is_none());
+        assert!(!with_free(Some(SPARE_MEMORY - 1), None, || images.takes(&pdf("inner"), &none)));
+        assert!(images.give_back().contains_key("outer"));
     }
 
     /// The objects in the tiles of a placed PDF's patterns count as the art's do, and a symbol keeps
