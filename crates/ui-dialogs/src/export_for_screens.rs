@@ -1593,9 +1593,9 @@ impl ExportForScreensDialog {
             ("assets", tl!("All Assets"), all, checked_assets(doc, fields).len(), no_assets())
         };
         let state = if checked > 0 && checked < all.len() { Mixed::Mixed } else { Mixed::Same(checked > 0) };
-        let check = Checkbox::new(Bind::given(state)).label(label);
         // A drag across check boxes sets those of one group: a group of its own leaves Use Artboard Size out of this one's.
         Stack::new().toggle_sweep().show(ui, |ui, _| {
+            let check = Checkbox::new(Bind::given(state)).label(label);
             let out = screen_formats::off_for(check, all.is_empty().then_some(empty)).show(ui);
             if let Some(&on) = out.events.committed() {
                 fields.insert(key.into(), if on { json!(all) } else { json!([]) });
@@ -2058,8 +2058,9 @@ impl StackDialog for ExportForScreensDialog {
                 tl!("Selected: {n}, Total number of files to export: {m}"),
                 &[("n", &picked.to_string()), ("m", &files.to_string())],
             );
-            // A measuring run announces nothing, so it leaves the counts for the run that draws.
-            if !measure::active(ui.ctx()) && std::mem::take(&mut self.announce_counts) {
+            // A measuring run announces nothing, so it leaves the counts for the run that draws. After another pick in this
+            // pass the file count is still that of the last one.
+            if !measure::active(ui.ctx()) && !self.bulk_picked && std::mem::take(&mut self.announce_counts) {
                 announce(ui.ctx(), status.clone(), Politeness::Polite);
             }
             Row::new().wrap(true).show(ui, |ui, _| {
