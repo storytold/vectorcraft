@@ -81,6 +81,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.addFontFiles",
         "text.findFontFiles",
         "text.rescanFonts",
+        "text.retryHostFont",
         "text.useDocumentFonts",
         "text.spelling.addWord",
         "text.spelling.removeWord",

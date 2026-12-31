@@ -91,6 +91,7 @@ mod printtiling;
 mod rastersettings;
 mod recovery;
 mod registration;
+mod retry_host_font;
 mod save;
 mod saveoptions;
 mod shadow_attributes;

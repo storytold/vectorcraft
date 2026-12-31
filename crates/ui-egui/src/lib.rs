@@ -353,6 +353,8 @@ pub struct VectorcraftApp {
     pub(crate) kept_fonts: kept_fonts::KeptFonts,
     /// Web: the line about missing fonts in the status bar, while it is up to date.
     pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
+    /// The fonts a host supplies that failed, and the Missing Fonts dialogs the person closed.
+    pub(crate) host_font_failures: dialogs::missing_fonts::HostFontFailures,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,

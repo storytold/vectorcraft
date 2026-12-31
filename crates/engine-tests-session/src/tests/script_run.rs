@@ -1024,6 +1024,7 @@ fn commands_outside_the_documents_are_refused_in_a_batch_too() {
         "vc.run('view.proofSetup', {});",
         "vc.run('view.overprintPreview', {on: true});",
         "vc.run('view.separationsPreview', {});",
+        "vc.run('text.retryHostFont', {family: 'Any'});",
         "vc.run('command.batch', {commands: [{command: 'prefs.reset', params: {}}]});",
     ] {
         let e = run(&mut s, source).unwrap_err().to_string();
