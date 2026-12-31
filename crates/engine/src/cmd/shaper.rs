@@ -1076,6 +1076,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.expand")?;
+    // test-lint: allow kept-box the box of a Shaper Group does not hold the original shapes, which are removed
     s.edit_keeping_template_sources("Expand Shaper Group", &[id], |d, sel| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = None;

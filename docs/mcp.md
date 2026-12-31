@@ -10434,9 +10434,14 @@ Crop Marks, a visible Vector Halftone or a visible live-effect plug-in that pain
 Transform effect, or a visible Rasterize effect or
 color adjustment, such as Brightness/Contrast, also listed before that Transform effect. Expand Appearance and vector
 exports apply color adjustments first, so an adjustment alone does not keep those effects around all the copies there. The
-overlap areas are found before the group's own effects, so `at` and `area`, and the
-Intertwine tool, take places on the objects as they are without them. A Transform effect with `random` on moves, scales
-and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
+overlap areas are found before the group's own effects, so `at` and `area` take places on the objects as they are
+without them. The Intertwine tool, its highlight and its right-click menu work where the canvas draws the areas when the
+effects that reshape the group and the groups and layers around it are Transform effects without copies. With another
+geometry effect, a 3D effect or a Transform effect with copies on one of these objects, with Transform effects that
+flatten the art to a line or a point (such as `scaleH` 0), in Outline view and in a layer whose Preview is off, they
+too take places on the objects as they are without the effects. The areas of strokes scale
+with the Transform effect, also when it leaves the stroke widths as they are. A Transform effect with `random` on moves,
+scales and turns the parts of an object drawn over others by the same values as the object, and `object.expand` keeps the
 values that are drawn. The exception is a blend whose keys have such an effect and whose keys and steps do not fit the
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
@@ -10458,7 +10463,12 @@ opacity and blend mode as the art in it. An image also needs the same changes to
 same stroke scale, Repeater color and changes to the objects in it (their fill, stroke, opacity and blend mode). The clip
 group is drawn only where the operation leaves the members as they
 are, as Trap does. Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip
-group like any other.
+group like any other. Inside such an object the clip group adds its shape once it is moved, reshaped or repainted without
+its member, gets a geometry effect or another object, or is copied to another place by itself, and once the member that
+it draws like is deleted or moved to another object. This also holds when it is in a group without its member and that
+group is moved, reshaped or duplicated or gets a geometry effect. It stays without a shape when an edit changes only its
+member, both of them together, or only the stacking order, and so does the new one when it is duplicated together with
+another object, also in a group.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
@@ -14969,8 +14979,10 @@ discard overprints too, and with `overprints: "simulate"` the colors are process
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
 gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, and those with
-raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
+with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
+than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
+objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
@@ -15279,7 +15291,9 @@ made for the edit, it removes the pattern and every swatch of it, a color group'
 pattern becomes no paint: on art outside the editing layer, in opacity mask art, type runs, symbol definitions, graph
 designs, the series and label paints a graph keeps for its next redraw, other patterns' tiles, graphic and character
 styles and brush art, and in the fill, stroke and appearance new art takes. A pattern that `object.pattern.saveCopy` saved during the edit stays, with those paints cleared in its tile.
-For an existing pattern, Cancel puts the definition back as it was when editing started; when `pattern.options` renamed
+For an existing pattern, Cancel puts the definition back as it was when editing started, except that a tile with `sizeTileToArt`
+on is sized to its art when an edit gave a symbol that it shows another size meanwhile. When its type was measured
+again with other fonts, a tile that fitted its art before is sized to it too. When `pattern.options` renamed
 it during the edit, the old name comes back with its swatches and paints, unless another pattern, swatch or color group
 has taken that name. `pattern.delete {name}` clears the paints of the pattern in the same places and returns
 `{unpainted}`, the number of document paints it cleared; `names: [..]` deletes several patterns in one undo step. A `pattern.options` rename renames the paints in the same
@@ -15296,7 +15310,9 @@ keeps its default. In `pattern.options` and `object.repeat.options`, omitting a 
 the pattern's or the repeat's current value, with two exceptions. A brick `tileType` in `pattern.options` with
 `brickOffset` omitted sets the offset to 0.5; a brick `gridType` in `object.repeat.options` with `brickOffset` omitted
 keeps each selected brick grid's own offset and gives any other grid 0.5. While `sizeTileToArt` is on, each `pattern.options` call sizes the tile to the art plus `hSpacing` and `vSpacing` again and ignores `width`
-and `height`, so a new `hSpacing` changes the tile's width. The size of the art is that of its geometric bounds: paths
+and `height`, so a new `hSpacing` changes the tile's width. An edit that gives a symbol in the tile another size sizes
+the tile again as part of the same undo step. Measuring type again, for example after the fonts change, sizes it again too
+if it fitted its art before. The size of the art is that of its geometric bounds: paths
 without their strokes, the boxes of type and the frames of images. A symbol instance counts by its symbol's art, also in
 an envelope that draws that art past its own shape. Art too complex to measure that way is measured by the boxes of its
 symbols' art, and when that is too much work as well, an envelope counts by its shape. A side that is shorter than
@@ -32313,7 +32329,8 @@ A command that replaces an object in an envelope by its art keeps the box that t
 place and size that the object had: `symbol.breakLink`, `symbol.delete` when it expands the instances, `links.embed` for placed
 documents (also those in the art of a symbol, graph design, pattern or opacity mask), `object.blend.expand`, `object.repeat.expand`, `object.repeater.toSymbolSet`, `object.envelope.expand`,
 `object.mesh.expand`, `object.expand`, `effect.expandAppearance`, `object.path.outlineStroke`, `type.createOutlines`,
-`object.rasterize` and `object.flattenTransparency`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
+`object.rasterize`, `object.flattenTransparency`, `object.expandBrush`, `object.compoundShape.expand`, `livePaint.expand`,
+`imageTrace.expand`, `addon.pathtools.expandDashes` and `effect.expandAsWireframes`. When the art has other bounds than the object, native files hold the difference as `boundsShift`,
 and `object.envelope.info` reports it: `[top, bottom, left, right]`, how far the box, which the margins
 then grow, reaches past the content's geometric bounds, along the envelope's own axes. A side past them has points, and a
 side inside them has a negative share of their height or width, as margins have, or points for point-sized bounds.

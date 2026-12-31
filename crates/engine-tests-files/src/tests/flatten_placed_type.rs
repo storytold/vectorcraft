@@ -1040,6 +1040,36 @@ fn flattening_keeps_the_size_of_a_linked_file_in_an_envelope() {
     assert!(moved.iter().all(|d| d.abs() < 0.01), "{before:?} became {after:?}");
 }
 
+/// An envelope in the art of a placed document maps a symbol instance from the 20 × 20 square that stands for
+/// it, and so it does the outlines of the type in the symbol.
+#[test]
+fn flattening_the_type_of_an_instance_in_an_envelope_of_a_linked_file_keeps_the_box_of_the_envelope() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_source};
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-instance-in-envelope");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-instance-in-envelope", |d| {
+        let art = letters(d);
+        let content = vec![Arc::new(instance(d, "Word", art))];
+        let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
+        let envelope = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options: EnvelopeOptions::NEW, frame: Default::default() };
+        vec![Node::new(d.alloc_id(), envelope)]
+    });
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default(), "the file and the instance are art, with outlined type");
+    let mut boxes = vec![];
+    doc(&s).walk(|n| {
+        if let NodeKind::Envelope { options, .. } = &n.kind {
+            assert_ne!(options.bounds_shift, [0.0; 4], "the letters are larger than the square");
+            boxes.push(envelope_source(n).unwrap().bounds);
+        }
+    });
+    let [kept] = boxes[..] else { panic!("one envelope: {boxes:?}") };
+    assert!((kept.width() - 20.0).abs() < 1e-6 && (kept.height() - 20.0).abs() < 1e-6, "{kept:?}");
+}
+
 /// The copies of a Repeat are placed before the link they show, selected alone, is opened for its
 /// strokes: the art measures less than the box of the link, and copies placed by it would move.
 #[test]
