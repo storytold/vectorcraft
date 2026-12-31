@@ -104,14 +104,14 @@ fn keep_original(report: &LoadReport) -> Option<PathBuf> {
         return None;
     }
     let dir = report.dir.as_deref()?;
-    copy_original(dir).inspect_err(|e| log::warn!("the preferences file with unread settings could not be copied ({})", e.kind())).ok()
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    copy_original(dir, seconds).inspect_err(|e| log::warn!("the preferences file with unread settings could not be copied ({})", e.kind())).ok()
 }
 
 /// Copies the `config.toml` in `dir` to a new file beside it, which only its owner can read. The name is the one the
-/// settings store gives a damaged file.
-fn copy_original(dir: &Path) -> io::Result<PathBuf> {
+/// settings store gives a file damaged at `seconds` after the Unix epoch.
+fn copy_original(dir: &Path, seconds: u64) -> io::Result<PathBuf> {
     let text = DiskFiles.read(&dir.join(CONFIG_FILE))?.ok_or(io::ErrorKind::NotFound)?;
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let mut names = std::iter::once(format!("config.broken-{seconds}.toml")).chain((1..1000).map(|n| format!("config.broken-{seconds}-{n}.toml")));
     let path = names.find_map(|name| Some(dir.join(name)).filter(|path| !path.exists())).ok_or(io::ErrorKind::AlreadyExists)?;
     DiskFiles.write(&path, &text)?;
@@ -184,7 +184,8 @@ fn unread(report: &LoadReport) -> (Vec<&SectionError>, Vec<&SectionError>) {
     report.section_errors.iter().partition(|e| import && Path::new(&e.section).ends_with(LEGACY_FILE))
 }
 
-/// Shows what the start reset ([`reset_notice`]) before the notices the status bar shows now.
+/// Shows what the start reset ([`reset_notice`]) before the notices the status bar shows now. `original` is the copy
+/// [`open_store`] returned with `report`: without one, the notice about unread settings says that the copy failed.
 pub(crate) fn tell_reset(app: &mut VectorcraftApp, report: &LoadReport, original: Option<&Path>) {
     if let Some(notice) = reset_notice(report, original) {
         app.status_first(notice);
@@ -623,13 +624,12 @@ mod tests {
     #[test]
     fn a_second_copy_of_the_settings_replaces_no_earlier_one() {
         let dir = temp();
-        for text in ["one", "two"] {
+        let copies = ["one", "two"].map(|text| {
             std::fs::write(dir.path().join("config.toml"), text).unwrap();
-            copy_original(dir.path()).unwrap();
-        }
-        let mut texts: Vec<String> = kept_files(dir.path()).iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
-        texts.sort();
-        assert_eq!(texts, ["one", "two"]);
+            copy_original(dir.path(), 7).unwrap()
+        });
+        assert_eq!(copies.each_ref().map(|path| file_name(path)), ["config.broken-7.toml", "config.broken-7-1.toml"]);
+        assert_eq!(copies.map(|path| std::fs::read_to_string(path).unwrap()), ["one", "two"]);
     }
 
     /// The status bar names a few settings and counts the others.
