@@ -413,30 +413,30 @@ pub mod prefs {
     }
 
     /// The elements of the saved array `value` that `read` can read, as [`part`] does. A missing array has none.
-    fn parts<T>(value: Option<&Value>, unread: &mut bool, mut read: impl FnMut(&Value, &mut bool) -> Option<T>) -> Vec<T> {
-        let items = part(value, unread, Value::as_array).into_iter().flatten();
-        items
-            .filter_map(|item| {
-                let part = read(item, unread);
-                *unread |= part.is_none();
-                part
-            })
-            .collect()
+    fn parts<T>(value: Option<&Value>, unread: &mut bool, read: impl FnMut(&Value) -> Option<T>) -> Vec<T> {
+        let items = part(value, unread, Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let parts: Vec<T> = items.iter().filter_map(read).collect();
+        *unread |= parts.len() < items.len();
+        parts
     }
 
-    fn step_of(value: &Value, unread: &mut bool) -> Option<ActionStep> {
+    /// The step a saved value holds. None when its params cannot be read: a step does not play with other ones.
+    fn step_of(value: &Value) -> Option<ActionStep> {
         let pair = value.as_array()?;
         let command = pair.first()?.as_str()?;
-        let encoded = part(pair.get(2), unread, |text| serde_json::from_str(text.as_str()?).ok());
-        Some(ActionStep::new(command, encoded.or_else(|| pair.get(1).cloned()).unwrap_or(Value::Null)))
+        let params = match pair.get(2).filter(|text| !text.is_null()) {
+            Some(text) => serde_json::from_str(text.as_str()?).ok()?,
+            None => pair.get(1).cloned().unwrap_or(Value::Null),
+        };
+        Some(ActionStep::new(command, params))
     }
 
     /// The saved array `value` of steps, and the place in the array of each step that could be read.
     fn steps_of(value: Option<&Value>, unread: &mut bool) -> (Vec<ActionStep>, Vec<usize>) {
         let mut place = 0..;
-        let steps = parts(value, unread, |step, unread| {
+        let steps = parts(value, unread, |step| {
             let place = place.next()?;
-            Some((step_of(step, unread)?, place))
+            Some((step_of(step)?, place))
         });
         steps.into_iter().unzip()
     }
@@ -444,7 +444,7 @@ pub mod prefs {
     /// The steps that the saved array `value` numbers. `places` are the saved places of the steps that could be read, in
     /// order, so a number still means the same step when one before it was left out.
     fn step_numbers(value: Option<&Value>, places: &[usize], unread: &mut bool) -> BTreeSet<usize> {
-        let numbers = parts(value, unread, |number, _| places.binary_search(&usize::try_from(number.as_u64()?).ok()?).ok());
+        let numbers = parts(value, unread, |number| places.binary_search(&usize::try_from(number.as_u64()?).ok()?).ok());
         numbers.into_iter().collect()
     }
 
@@ -473,10 +473,6 @@ pub mod prefs {
     fn read_set(list: &mut ActionList, entry: &Value, unread: &mut bool) -> Option<()> {
         let set = free_set_name(list, entry.get("name")?.as_str()?.trim());
         let saved_actions = part(entry.get("actions"), unread, Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        // A set with an empty name is refused.
-        if saved_actions.is_empty() {
-            return list.new_set(&set).ok();
-        }
         for value in saved_actions {
             let added = action_of(value, &set, unread).and_then(|mut action| {
                 action.name = list.unique_name(&action.name);
@@ -485,7 +481,8 @@ pub mod prefs {
             });
             *unread |= added.is_none();
         }
-        Some(())
+        // A set without a readable action stays as an empty one. One with an empty name is refused.
+        if list.sets().contains(&set.as_str()) { Some(()) } else { list.new_set(&set).ok() }
     }
 
     /// Reads the list in order: a repeated set name takes a free one, a repeated action name too. What cannot be read

@@ -2,8 +2,9 @@
 //! The UI state is the one saved section; the engine preferences ride in `UiState::engine_prefs`.
 
 use craft::settings::{MergeRule, SectionError, Settings};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
 
@@ -218,19 +219,17 @@ impl Serialize for AppSettings {
 /// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
 /// into the engine preferences. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
 impl<'de> Deserialize<'de> for AppSettings {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Saved {
-            ui: Option<Value>,
+            ui: SavedUi,
             #[serde(rename = "fontsFolderConfined")]
             fonts: Option<Value>,
             #[serde(rename = "pluginsFolderConfined")]
             plugins: Option<Value>,
         }
-        let Saved { ui: mut saved, fonts, plugins } = Saved::deserialize(d)?;
-        let sets = saved.as_mut().and_then(|ui| ui.as_object_mut()?.remove(ACTION_SETS));
-        let mut ui: UiState = saved.map(serde_json::from_value).transpose().map_err(serde::de::Error::custom)?.unwrap_or_default();
+        let Saved { ui: SavedUi { mut ui, sets }, fonts, plugins } = Saved::deserialize(d)?;
         let mut unread_actions = false;
         if let Some(sets) = sets {
             (ui.actions, unread_actions) = prefs::read(&sets);
@@ -242,6 +241,60 @@ impl<'de> Deserialize<'de> for AppSettings {
             }
         }
         Ok(Self { ui, unread_actions })
+    }
+}
+
+/// The saved UI state without its [`ACTION_SETS`], and the value saved under that key.
+#[derive(Default)]
+struct SavedUi {
+    ui: UiState,
+    sets: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for SavedUi {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(SavedUiVisitor)
+    }
+}
+
+/// Reads a [`SavedUi`] from the map of the UI state.
+struct SavedUiVisitor;
+
+impl<'de> Visitor<'de> for SavedUiVisitor {
+    type Value = SavedUi;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the UI state")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SavedUi, A::Error> {
+        let mut sets = None;
+        let ui = UiState::deserialize(MapAccessDeserializer::new(WithoutSets { map, sets: &mut sets }))?;
+        Ok(SavedUi { ui, sets })
+    }
+}
+
+/// The entries of `map` without [`ACTION_SETS`], whose value goes into `sets`.
+struct WithoutSets<'a, A> {
+    map: A,
+    sets: &'a mut Option<Value>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutSets<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
+        while let Some(key) = self.map.next_key::<String>()? {
+            if key != ACTION_SETS {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            *self.sets = Some(self.map.next_value()?);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.map.next_value_seed(seed)
     }
 }
 
@@ -359,11 +412,27 @@ mod tests {
         }
         assert!(read(&json!(7)).unread_actions);
         assert!(!read(&Value::Null).unread_actions);
-        // The excluded step and the one with its dialog are still those steps when the one before them is left out.
-        let steps = with("steps", json!([[7], ["edit.undo"], ["edit.redo"]]));
-        let action = |sets: &Value| read(sets).ui.actions.action(0).unwrap().clone();
-        assert_eq!((action(&steps).disabled, action(&steps).dialogs), ([].into(), [0].into()));
-        assert_eq!(action(&steps).steps[0].command, "edit.undo");
+        // A set stays when none of its actions can be read.
+        assert_eq!(read(&json!([{"name": "Mine", "actions": [7]}])).ui.actions.sets(), ["Mine"]);
+        // An excluded step and one with its dialog are still those steps when one before them is left out.
+        let mut sets = with("steps", json!([[7], ["edit.undo"], ["edit.redo"]]));
+        sets[0]["actions"][0]["excluded_steps"] = json!([0, 2]);
+        let settings = read(&sets);
+        let action = settings.ui.actions.action(0).unwrap();
+        assert_eq!(action.steps.iter().map(|step| step.command.as_str()).collect::<Vec<_>>(), ["edit.undo", "edit.redo"]);
+        assert_eq!((&action.disabled, &action.dialogs), (&[1].into(), &[0].into()));
+    }
+
+    /// The settings beside the action sets are read as their own types: a number that JSON cannot hold is not taken for
+    /// a value the file does not have.
+    #[test]
+    fn a_setting_of_another_type_is_reported_beside_the_action_sets() {
+        let dir = TempDir::new("settings-not-a-number");
+        std::fs::write(dir.join("config.toml"), "schema_version = 1\n[ui]\ndocument_bar = nan\naction_sets = []\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(&*dir);
+        assert_eq!(report.section_errors.iter().map(|e| e.section.as_str()).collect::<Vec<_>>(), ["ui.document_bar"]);
+        assert!(!store.get().unread_actions);
+        assert!(store.get().ui.actions.sets().is_empty());
     }
 
     /// An object that lacks a value it needs keeps the others and gets that default. A map loses its
