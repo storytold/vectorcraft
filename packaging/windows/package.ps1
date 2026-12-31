@@ -180,12 +180,11 @@ foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE'
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Docs }
 }
-# With CRAFT_FONTS_DIR set, the package carries the craft-fonts fonts' licenses.
-if ($env:CRAFT_FONTS_DIR) {
-  foreach ($ofl in Get-ChildItem -Path (Join-Path $env:CRAFT_FONTS_DIR 'fonts\*\OFL.txt') -ErrorAction SilentlyContinue) {
-    Copy-Item $ofl.FullName (Join-Path $Docs "OFL-$($ofl.Directory.Name).txt")
-  }
-}
+# The fonts' licenses: the assets/fonts ones at the paths that NOTICE names.
+. (Join-Path $PSScriptRoot 'font-licenses.ps1')
+New-Item -ItemType Directory -Force -Path (Join-Path $Docs 'assets\fonts') | Out-Null
+Copy-BundledFontLicenses $Root (Join-Path $Docs 'assets\fonts\OFL-')
+if ($env:CRAFT_FONTS_DIR) { Copy-CraftFontLicenses (Join-Path $env:CRAFT_FONTS_DIR 'fonts') $Docs }
 if (Test-Path (Join-Path $Root 'licenses')) {
   Copy-Item -Recurse (Join-Path $Root 'licenses') $Docs
 }

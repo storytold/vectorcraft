@@ -49360,6 +49360,28 @@ fn dynamic_instance_changes_follow_art_when_the_reader_puts_the_clipping_path_fi
     assert_eq!(doc.layers[0].children().unwrap()[0].extras().symbol_overrides, source_changes);
 }
 
+/// A clipping group stays a group when an empty path in it is left out, so a change of its clipping
+/// path still finds it and the instance stays live.
+#[test]
+fn a_dynamic_instance_of_a_clipping_group_that_loses_an_empty_path_stays_live() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let mut mask = square(doc, Rect::new(0.0, 0.0, 15.0, 15.0), LEAF);
+            mask.set_clipping_path(true);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            group(doc, vec![mask, empty], true)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let back = read_back(&doc);
+    let instance = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(instance.kind, NodeKind::SymbolInstance { .. }), "{:?}", instance.kind);
+    let changes = &instance.extras().symbol_overrides;
+    assert_eq!(changes.iter().map(|o| o.path.clone()).collect::<Vec<_>>(), [vec![0]]);
+    let target = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &changes[0].path).unwrap();
+    assert_eq!(target.geometric_bounds().unwrap().width(), 15.0);
+}
+
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
 /// returns the fills of the paths and characters it reads back as and the opacities of all its objects.
 fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {

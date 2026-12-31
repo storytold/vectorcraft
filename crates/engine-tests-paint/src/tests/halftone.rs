@@ -1193,6 +1193,26 @@ fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() 
     }
 }
 
+/// Repeating a value of a stored CMYK halftone with every ink hidden, or showing an ink that it draws anyway, changes
+/// nothing: no undo step, and the stored settings stay.
+#[test]
+fn repeating_a_value_of_stored_cmyk_with_every_ink_hidden_records_no_step() {
+    let hidden =
+        json!({"mode": "cmyk", "frequency": 30, "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    let mut s = session();
+    let id = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = steps(&s);
+    for same in [json!({"frequency": 30}), json!({"cyanVisible": true})] {
+        s.execute("effect.setParams", &json!({"index": 0, "params": same})).unwrap();
+        assert_eq!((steps(&s), &node(&s, id).appearance.effects[0].params), (n, &hidden), "{same}");
+    }
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"cyanVisible": false}})).unwrap();
+    assert_eq!(steps(&s), n + 1, "hiding an ink that is drawn is a change");
+}
+
 /// `effect.setParams` with `params: {}` and a `visible` across several effects keeps the stored inks
 /// of an effect whose visibility it leaves as it was, while it shows another one.
 #[test]

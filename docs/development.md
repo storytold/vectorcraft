@@ -222,8 +222,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
-- Web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the uncompressed file) and a few
-  characters of Noto Sans CJK SC for the language names (see Localisation below), to stay well under
+- Of the craft-fonts faces, web (wasm32) builds embed only BIZ UDPGothic Regular (4.7 MB for the
+  uncompressed file) and a few characters of Noto Sans CJK SC for the language names (see
+  Localisation below), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
 - Document text: the Japanese faces join the font database after the bundled fonts (Mincho first),

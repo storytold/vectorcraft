@@ -14,6 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'build-stage.ps1')
+. (Join-Path $PSScriptRoot 'font-licenses.ps1')
 
 function Get-NightlyArchiveSpec([string] $Version, [string] $Arch) {
   if ($Arch -ne 'x64') { throw 'nightly-v1 supports only Windows x86_64' }
@@ -63,11 +64,10 @@ function Copy-NightlyNotices([string] $RepositoryRoot, [string] $FontRepository,
   if ($FontRepository) {
     $fonts = Join-Path $FontRepository 'fonts'
     if (-not (Test-Path -LiteralPath $fonts -PathType Container)) { throw 'CRAFT_FONTS_DIR has no fonts directory for the bundled notices' }
-    foreach ($family in Get-ChildItem -LiteralPath $fonts -Directory) {
-      $license = Join-Path $family.FullName 'OFL.txt'
-      if (Test-Path -LiteralPath $license) { Copy-Item -LiteralPath $license -Destination (Join-Path $Destination "OFL-$($family.Name).txt") }
-    }
+    Copy-CraftFontLicenses $fonts $Destination
   }
+  # The archive is flat, and craft-fonts can have a family of the same name.
+  Copy-BundledFontLicenses $RepositoryRoot (Join-Path $Destination 'OFL-bundled-')
 }
 
 if ($FunctionsOnly) { return }
