@@ -481,6 +481,21 @@ fn script_eval_file_keeps_the_refusal_when_no_uri_form_is_read() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A URI form that names a folder leaves the next form to be read: the decoded name is a folder here,
+/// and the name with its `%20` is the script.
+#[cfg(windows)]
+#[test]
+fn script_eval_file_tries_the_next_uri_form_after_one_that_cannot_be_read() {
+    let base = folder("eval uri folder");
+    std::fs::create_dir_all(base.join("main/a b.jsx")).unwrap();
+    write(&base.join("main/a%20b.jsx"), "vc.log('read');");
+    let path = base.join("main/a%20b.jsx").to_string_lossy().replace('\\', "/");
+    let (drive, rest) = path.split_once(":/").unwrap();
+    let r = run(&base, &format!("$.evalFile({});", js_string(&format!("/{drive}/{rest}")))).unwrap();
+    assert_eq!(r["log"], json!(["read"]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn script_directives_in_strings_and_block_comments_are_inert() {
     let mut s = Session::new();

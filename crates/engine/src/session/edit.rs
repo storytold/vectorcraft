@@ -143,7 +143,9 @@ pub(super) fn refresh_repeater_dependents(
         let mask_changed = editing && cmd::maskedit::sync(doc);
         // Opening the editor can resample the placed copy. Only edits within that session write back.
         let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, doc, wrap)?;
-        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed {
+        // The next pass samples art painted with the tiles that show a changed symbol.
+        let tile_changed = cmd::tile_fit::follow_edit_in(&laid_out, doc);
+        if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !tile_changed {
             return Ok(());
         }
         previous = Some(before_inline);
@@ -587,12 +589,23 @@ fn refresh_after_edit(
     synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
-    let before_samples = doc.clone();
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
-    // A connector that follows a new sample can be in a blend key.
-    if !Arc::ptr_eq(&before_samples, doc) {
+    // Before the Repeaters sample art painted with the patterns.
+    cmd::tile_fit::follow_edit(before, doc);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let before_samples = doc.clone();
+        refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
+        if Arc::ptr_eq(&before_samples, doc) {
+            break;
+        }
+        // The tiles fit the symbols of `sampled`, not those of `before`.
+        let sampled = doc.clone();
+        // A connector that follows a new sample can be in a blend key.
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
         cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&sampled, doc) {
+            break;
+        }
     }
     let warnings = wrap_dropped.then_some(vectorcraft_flatten::wraps::WRAPS_DROPPED).into_iter().chain(wrap.warning()).collect();
     Ok((resolved, snapped, warnings))
@@ -2249,6 +2262,7 @@ impl Session {
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
+            caps_lock: None,
             repeater_last: None,
             copies: None,
             preview_copied: false,
@@ -2708,6 +2722,10 @@ impl Session {
             ("Copy Guide", "guide.move", false) => it.label = "Move Guide".into(),
             ("Width Point", "stroke.widthPoint.copy", _) => it.label = "Copy Width Point".into(),
             ("Copy Width Point", "stroke.widthPoint.set", _) => it.label = "Width Point".into(),
+            // The dialog's Direction can change after its first preview.
+            ("Group by Row" | "Group by Column", "addon.arrange.groupRows", _) => {
+                it.label = if preview.1["direction"] == "column" { "Group by Column" } else { "Group by Row" }.into();
+            }
             _ => {}
         }
         // A preview that left the document as it was records no Transform Again either (as
@@ -2952,6 +2970,9 @@ impl Session {
             self.paint = paint;
         } else {
             self.take_back_new_art_weight();
+        }
+        if let Some(on) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.caps_lock) {
+            self.caps_lock = on;
         }
         let menu = self.menu.clone();
         let uid = self.doc()?.uid;

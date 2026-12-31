@@ -698,7 +698,14 @@ fn raster_channels(h: &Host, a: &[Data]) -> Answer {
 
 fn raster_transparent(h: &Host, a: &[Data]) -> Answer {
     use craft_image_codecs::RasterColorType as T;
-    header(h, a, |i| Data::Bool(matches!(i.color_type, T::GrayAlpha | T::Rgba | T::CmykAlpha) || i.transparent_index.is_some()))
+    read_image(h, a, "RasterItem", |st, _, im| {
+        let blob = blob_of(st, im)?;
+        let header = raster_header(blob)?;
+        let alpha = matches!(header.color_type, T::GrayAlpha | T::Rgba | T::CmykAlpha) || header.transparent_index.is_some();
+        // The header leaves out the one transparent color a gray or RGB PNG can name.
+        let png = blob.bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+        Ok(Data::Bool(alpha || (png && crate::doc::decode::png_transparency(&blob.bytes))))
+    })
 }
 
 fn raster_color_space(h: &Host, a: &[Data]) -> Answer {

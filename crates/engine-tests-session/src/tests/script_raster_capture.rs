@@ -365,6 +365,21 @@ fn script_rasterize_rejects_bad_options() {
     }
 }
 
+/// A misspelled option is an error, as it is for the options of `saveAs`, and the three options
+/// that are not available yet are taken when they are false.
+#[test]
+fn raster_options_refuse_a_name_their_class_does_not_have() {
+    let (mut s, ..) = doc();
+    let rasterize = "var d = app.activeDocument, o = new RasterizeOptions(); o.resolutoin = 72; d.rasterize(d.pageItems[0], undefined, o);";
+    refused(&mut s, rasterize, "RasterizeOptions has no option resolutoin");
+    let capture = "var o = new ImageCaptureOptions(); o.antialias = true; app.activeDocument.imageCapture(new File('/tmp/never.png'), undefined, o);";
+    refused(&mut s, capture, "ImageCaptureOptions has no option antialias");
+    let given =
+        "var o = new RasterizeOptions(); o.resolution = 72; o.convertSpotColors = false; o.convertTextToOutlines = false; o.includeLayers = false;";
+    log(&mut s, &format!("{given} var d = app.activeDocument; d.rasterize(d.pageItems[0], undefined, o);"));
+    assert_eq!(images(&s).len(), 1);
+}
+
 #[test]
 fn script_rasterize_rejects_bad_clip_bounds() {
     let (mut s, ..) = doc();

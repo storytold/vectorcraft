@@ -696,6 +696,74 @@ fn lines_join_where_one_object_draws_what_they_did() {
     assert_eq!(plain(&texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap())), ["Tackle", "Hooks\nSwivels\nLeads"]);
 }
 
+/// Type near the page's edge is clipped to the page where its letters or their strokes reach past the
+/// edge, and not where only the box of its line does, also in a group and when the strokes' miter
+/// limit would let sharper corners reach past. An artboard on the art's bounds stays on the page.
+#[test]
+fn type_is_clipped_to_the_page_by_what_it_paints() {
+    let group = crate::tests_import_fidelity::stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>",
+        "0 0 5 5 re f BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET",
+    );
+    let state = format!("/ExtGState << /H << /ca 0.5 >> /K << /ca 0.5 /CA 0.5 >> >> /XObject << /X0 {} 0 R >> {SOURCE_SANS_H}", first_extra(1));
+    let clipped = |content: &str, crop: CropTo| {
+        let page = PdfPage { resources: state.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let bytes = vectorcraft_testkit::pdf::pdf_with(&[page], &[&group], None);
+        let r = import_with_report(&bytes, &ImportOptions { crop, ..Default::default() }).unwrap();
+        let mut clips = 0;
+        r.document.walk(|n| clips += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+        assert_eq!(clips > 0, r.warnings.iter().any(|w| w == PAST_PAGE_NOTE), "{content}: {:?}", r.warnings);
+        (clips, r.document.artboards[0].rect)
+    };
+    let stroked = |y: f64, pen: &str| format!("0 0 1 RG 2 w {pen} BT 2 Tr /F1 10 Tf 20 {y} Td (HHH) Tj ET");
+    let replaced = |text: &str| format!("/Span << /ActualText ({text}) >> BDC BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET EMC");
+    let stroked_replacement = |y: f64| format!("/H gs 0 0 1 RG 2 w /Span << /ActualText (HHH) >> BDC BT 2 Tr /F1 10 Tf 20 {y} Td (HHH) Tj ET EMC");
+    for (what, content, want) in [
+        ("letters on the page", "BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET".to_string(), 0),
+        ("letters past the edge", "BT /F1 10 Tf 20 -1 Td (HHH) Tj ET".to_string(), 1),
+        ("strokes on the page", stroked(1.5, ""), 0),
+        ("dashed strokes on the page", stroked(1.5, "[3 2] 0 d"), 0),
+        ("strokes past the edge", stroked(0.5, ""), 1),
+        ("slanted letters on the page", "BT /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 0),
+        ("strokes on slanted letters", "0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 0),
+        ("strokes on slanted letters past the edge", "0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 0.5 Tm (HHH) Tj ET".to_string(), 1),
+        // The pen leans with the letters, so the box of the line tells.
+        ("see-through strokes on slanted letters", "/K gs 0 0 1 RG 2 w BT 2 Tr /F1 10 Tf 1 0 0.5 1 20 1.5 Tm (HHH) Tj ET".to_string(), 1),
+        ("a group on the page", "/H gs /X0 Do".to_string(), 0),
+        ("replacement text that the glyphs draw", replaced("HHH"), 0),
+        ("strokes taken off replacement text on the page", stroked_replacement(1.5), 0),
+        ("strokes taken off replacement text past the edge", stroked_replacement(0.5), 1),
+        // Its letters are not those the file draws, so the box of the line tells.
+        ("other replacement text", replaced("WWW"), 1),
+    ] {
+        assert_eq!(clipped(&content, CropTo::Crop).0, want, "{what}");
+    }
+    let (clips, artboard) = clipped("BT /F1 10 Tf 20 1.5 Td (HHH) Tj ET", CropTo::Bounding);
+    assert_eq!(clips, 0);
+    assert!((artboard.y1 - 100.0).abs() < 1e-6 && artboard.width() < 50.0, "{artboard:?}");
+}
+
+/// A line that a page draws for the next one is kept on it where its letters reach the page, and not
+/// where only the box of its line does, also in a group.
+#[test]
+fn a_line_on_two_pages_is_kept_where_its_ink_reaches() {
+    for (baseline, expected) in [(-8.5, vec!["HHH"]), (-3.0, vec!["HHH", "HHH"])] {
+        let line = format!("BT /F1 10 Tf 20 {baseline} Td (HHH) Tj ET");
+        let group = crate::tests_import_fidelity::stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 -50 100 100] /Group << /S /Transparency >> /Resources << {SOURCE_SANS_H} >>"),
+            &format!("0 -20 5 5 re f {line}"),
+        );
+        let resources = format!("/ExtGState << /H << /ca 0.5 >> >> /XObject << /X0 {} 0 R >> {SOURCE_SANS_H}", first_extra(2));
+        for drawn in [line.as_str(), "/H gs /X0 Do"] {
+            let first = format!("10 10 20 20 re f {drawn}");
+            let pages = [first.as_str(), "BT /F1 10 Tf 20 50 Td (HHH) Tj ET"]
+                .map(|content| PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) });
+            let d = import(&vectorcraft_testkit::pdf::pdf_with(&pages, &[&group], None)).unwrap();
+            assert_eq!(plain(&texts(&d)), expected, "{drawn}, baseline on page 1: {baseline}");
+        }
+    }
+}
+
 /// Lines at the page's edge join as other lines do, in one clip to the page: where only the second
 /// reaches past the edge, and where see-through lines lie within the page but their strokes, drawn
 /// after both, reach past it.
@@ -703,8 +771,8 @@ fn lines_join_where_one_object_draws_what_they_did() {
 fn lines_at_the_pages_edge_join_in_one_clip_to_the_page() {
     let fade = "/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> >> ";
     for (what, content) in [
-        ("the second line past the edge", "20 14 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
-        ("strokes past the edge", "/G0 gs 0 0 1 RG 2 w 1 j 0.5 60 Td (HHH) Tj 0 -12 Td (HHH) Tj 1 Tr 0 12 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
+        ("the second line past the edge", "20 11 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
+        ("strokes past the edge", "/G0 gs 0 0 1 RG 2 w 1 j -0.2 60 Td (HHH) Tj 0 -12 Td (HHH) Tj 1 Tr 0 12 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
     ] {
         let content = format!("BT /F1 10 Tf {content} ET");
         let page = PdfPage { resources: format!("{fade}{SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
@@ -803,7 +871,7 @@ fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
 
 /// A stroke drawn as outlines over (or under) see-through type keeps its own opacity: the type's
 /// opacity goes to a fill of the object's own, not to the stroke too. At the page's edge, where the
-/// type and its stroke reach past it, the one object is in one clip to the page.
+/// stroke reaches past it, the one object is in one clip to the page.
 #[test]
 fn a_stroke_on_the_glyph_outlines_of_see_through_type_keeps_its_opacity() {
     let resources = format!("/ExtGState << /G0 << /ca 0.5 >> /G1 << /ca 1 >> >> {HELVETICA}");
