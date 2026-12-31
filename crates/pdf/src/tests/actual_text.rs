@@ -914,6 +914,23 @@ fn spans_of_right_to_left_letters_with_marks_make_one_line_in_reading_order() {
     assert_eq!(texts(&report).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["a", "b"]);
 }
 
+/// A later stroke over the mark of a letter alone, or over the letter alone, is of the part of the replacement
+/// that its glyph takes. One over both strokes the whole text.
+#[test]
+fn a_stroke_over_a_mark_or_its_letter_alone_starts_a_style() {
+    let map = stream("", to_unicode(&[("6D", "0301"), ("6E", "0061")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 109 /LastChar 110 /Widths [0 500] /ToUnicode 6 0 R >>";
+    let cases = [("30 700 Tm (m)", ["two"].as_slice()), ("20 700 Tm (n)", &["one "]), ("20 700 Tm (nm)", &["one two"])];
+    for (stroke, want) in cases {
+        let content = format!("/Span << /ActualText (one two) >> BDC 0 Tr (nm) Tj 1 Tr 1 0 0 1 {stroke} Tj EMC");
+        let report = import_with_report(&custom_pdf(&content, font, "", std::slice::from_ref(&map)), &ImportOptions::default()).unwrap();
+        assert_eq!(plain(&report), "one two", "{stroke}");
+        let read = texts(&report);
+        let stroked: Vec<_> = read.iter().flat_map(|t| &t.runs).filter(|run| run.style.has_stroke()).map(|run| run.text.as_str()).collect();
+        assert_eq!(stroked, want, "{stroke}");
+    }
+}
+
 /// Two glyphs with the same outline, one a zero-width mark and the other a letter.
 fn open_mark_before_letter(content: &str) -> ImportReport {
     let map = stream("", to_unicode(&[("48", "05BC"), ("49", "05D1")]).as_bytes());

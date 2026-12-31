@@ -3342,6 +3342,7 @@ fn track(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, moves: &[Move],
         {
             *last = 0.0;
         }
+        typed.track_with_marks(&mut tracks);
         tracks
     };
     let mut tracks = tracks_over(natural);

@@ -1146,9 +1146,13 @@ fn letter_before_marks(waiting: &mut [SpanGlyph], changes: &[(usize, Change)]) {
     }
 }
 
-/// Notes which of the glyphs `waiting` are marks of a letter before them, painted as it is, with no change
-/// between that can end the line.
+/// Notes which of the glyphs `waiting` are marks of a letter before them, painted as it is and under the
+/// same stroke, if any, with no change between that can end the line.
 fn note_marks(waiting: &mut [SpanGlyph]) {
+    if !waiting.iter().any(SpanGlyph::mark) {
+        return;
+    }
+    let strokes = strokes_over(waiting);
     let mut letter: Option<usize> = None;
     for i in 0..waiting.len() {
         let Some(g) = waiting.get(i) else { return };
@@ -1158,8 +1162,10 @@ fn note_marks(waiting: &mut [SpanGlyph]) {
             }
             continue;
         }
-        let of_letter =
-            letter.and_then(|at| waiting.get(at)).is_some_and(|letter| g.stretch == letter.stretch && g.marks(letter) && g.painted_as(letter));
+        let stroke = |at: usize| strokes.get(at).copied().flatten().and_then(|over| waiting.get(over));
+        let of_letter = letter
+            .and_then(|at| Some((waiting.get(at)?, stroke(at))))
+            .is_some_and(|(letter, over)| g.stretch == letter.stretch && g.marks(letter) && g.painted_as(letter) && stroked_alike(over, stroke(i)));
         if let Some(g) = waiting.get_mut(i) {
             g.of_letter = of_letter;
         }
@@ -1323,6 +1329,14 @@ fn strokes_over(waiting: &[SpanGlyph]) -> Vec<Option<usize>> {
     over
 }
 
+/// Whether two glyphs are under like strokes, those of the glyphs `a` and `b`, or both under none.
+fn stroked_alike(a: Option<&SpanGlyph>, b: Option<&SpanGlyph>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.strokes_like(b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// The stroke over the glyphs of a span in one style.
 #[derive(Default)]
 struct Stroked<'a> {
@@ -1336,10 +1350,7 @@ impl<'a> Stroked<'a> {
     /// Where a glyph is next to the one before it, which `start` tells without the `stroke` over it:
     /// one that `shows` something under another stroke starts another style.
     fn start(&mut self, start: Start, shows: bool, stroke: Option<&'a SpanGlyph>) -> Start {
-        let unlike = self.stroke.is_some_and(|before| match (before, stroke) {
-            (Some(before), Some(stroke)) => !before.strokes_like(stroke),
-            (before, stroke) => before.is_some() || stroke.is_some(),
-        });
+        let unlike = self.stroke.is_some_and(|before| !stroked_alike(before, stroke));
         let start = if start == Start::No && unlike && shows { Start::Along } else { start };
         if start != Start::No {
             self.shown = false;
