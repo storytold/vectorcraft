@@ -4,8 +4,9 @@
 //! already uses for something different gets a free variant (`Star 2`, `pdf-image-1 2`…) and the
 //! art's references follow, as does a design whose name a graph of the document gives for a design
 //! that the document lacks; a colour linked to a swatch the document defines differently keeps its
-//! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Text
-//! styles are left as they are: the art carries its own formatting.
+//! colour, unlinked, and a graph lets go of a design that its file lacks and the document has. Likewise
+//! art that names another resource that its file lacks and the document has gets a free variant of the
+//! name, which defines nothing. Text styles are left as they are: the art carries its own formatting.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -263,7 +264,9 @@ fn image_names<'a>(key: &str, embedded: bool, images: &'a Renames, rasters: &'a 
 }
 
 /// Names in `dst` for the `used` definitions of `src`: the same name when `dst` has none
-/// (copied) or one that is the `same` (shared), else a free variant (copied).
+/// (copied) or one that is the `same` (shared), else a free variant (copied). A name that `src` does
+/// not define shows nothing in its art: when `dst` defines it, it becomes a free variant that `dst`
+/// does not define either.
 fn names<'a, T>(
     used: impl Iterator<Item = &'a String> + Clone,
     src: &Definitions<'_, T>,
@@ -273,11 +276,12 @@ fn names<'a, T>(
     let mut out = Renames::new();
     let mut claimed: BTreeSet<String> = used.clone().cloned().collect();
     for name in used {
-        let Some(d) = src.get(name) else { continue };
-        let entry = match dst.get(name) {
-            None => (Some(name.clone()), true),
-            Some(e) if same(e, d) => (Some(name.clone()), false),
-            Some(_) => (Some(free_name(name, &mut claimed, dst)), true),
+        let entry = match (src.get(name), dst.get(name)) {
+            (None, None) => continue,
+            (None, Some(_)) => (Some(free_name(name, &mut claimed, dst)), false),
+            (Some(_), None) => (Some(name.clone()), true),
+            (Some(d), Some(e)) if same(e, d) => (Some(name.clone()), false),
+            (Some(_), Some(_)) => (Some(free_name(name, &mut claimed, dst)), true),
         };
         out.insert(name.clone(), entry);
     }
@@ -1439,13 +1443,18 @@ fn held_names(
 /// Names in `dst` for the swatches the art uses. One that the document holds as its copy would be,
 /// with the links that a copy drops or renames (a tint or gradient whose base swatch `dst` defines
 /// differently), is shared. Another one that a raster prints goes by an alias, and the links to any
-/// other are dropped.
+/// other are dropped, as are those to a swatch that `dst` has and `src` does not.
 fn swatch_names(dst: &Document, src: &Document, used: &Used, plates: &mut PlateAliases, cmd: &str) -> Result<Renames> {
     let mut swatches = Renames::new();
     let mut waiting = vec![];
     for name in &used.swatches {
-        let Some(source) = src.swatch(name) else { continue };
         let held = dst.swatch(name);
+        let Some(source) = src.swatch(name) else {
+            if held.is_some() {
+                swatches.insert(name.clone(), (None, false));
+            }
+            continue;
+        };
         let ink = plates.inks.contains(name);
         let occupied = held.is_some() || (ink && (dst.swatch_name_taken(name) || plates.destination.contains(name)));
         if !occupied {
@@ -1875,6 +1884,13 @@ pub(super) fn adopt_beside(
     let RasterInks { swatches, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let [src_images, dst_images] = [src, &*dst].map(|d| Definitions::new(d.images.iter().map(|(key, blob)| (key.as_str(), blob))));
     let mut images = names(listed(&used.images), &src_images, &dst_images, |a, b| a == b);
+    // A key made from an image's bytes names the same image in every document, so an image that the source
+    // lacks is the document's image of that key.
+    for (key, (new, _)) in images.iter_mut().filter(|(key, _)| src_images.get(key).is_none()) {
+        if dst_images.get(key).is_some_and(|blob| blob.content_key() == *key) {
+            *new = Some(key.clone());
+        }
+    }
     reuse_image_copies(&src_images, &dst_images, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
@@ -3392,6 +3408,61 @@ mod reference_tests {
             adopt(&mut target, &with_photo(3), &mut [node], "file.place").unwrap();
             assert_eq!((target.images.len(), target.images.get("photo 3")), (3, Some(&photo(3))), "{kind}: other pixels stay apart");
         }
+    }
+
+    /// Placed art does not take the document's symbol, brush, image or swatch for one its file lacks: it
+    /// names one that the document lacks too, or drops the link of a swatch and keeps the color.
+    #[test]
+    fn placed_art_does_not_take_the_documents_definitions_for_those_its_file_lacks() {
+        let source = Document::new(10.0, 10.0);
+        let mut target = holding(Color::BLACK, 1, 2);
+        let before = target.clone();
+        for time in 1..=2 {
+            let mut art = art();
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            assert_eq!(names_in(&art), ["-", "-", "Nib 2", "Leaf 2", "texture 2"], "time {time}");
+            let graph = art[1].extras().graph.clone().unwrap();
+            let Some(Paint::Solid { color, .. }) = &graph.series_paints[0].fill else { panic!("a solid fill") };
+            assert_eq!(*color, Color::rgb8(255, 0, 0), "time {time}");
+            assert_eq!(held(&target), held(&before), "time {time}");
+            assert_eq!((&target.images, &target.swatches), (&before.images, &before.swatches), "time {time}");
+        }
+    }
+
+    /// A symbol of the file whose art shows a symbol that the file lacks does not show the document's of
+    /// that name. It is found again when the file is placed again.
+    #[test]
+    fn a_placed_symbol_does_not_show_the_documents_symbol_for_one_its_file_lacks() {
+        let shown = |name: &str| Node::new(NodeId(910), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY });
+        let mut source = Document::new(10.0, 10.0);
+        source.symbols.push(Symbol { dynamic: false, name: "Card".into(), art: Arc::new(shown("Leaf")) });
+        let mut target = holding(Color::BLACK, 1, 2);
+        for time in 1..=2 {
+            let mut art = [shown("Card")];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            assert!(matches!(&art[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card"), "time {time}: {:?}", art[0].kind);
+            assert_eq!(held(&target).1, ["Leaf", "Card"], "time {time}");
+            let card = &target.symbols[1].art.kind;
+            assert!(matches!(card, NodeKind::SymbolInstance { symbol, .. } if symbol == "Leaf 2"), "time {time}: {card:?}");
+        }
+    }
+
+    /// An image key made from the bytes of the image, and the built-in Registration swatch, mean the same
+    /// in every document: art keeps them when its file does not hold them.
+    #[test]
+    fn placed_art_keeps_names_that_mean_the_same_in_every_document() {
+        let blob = ImageBlob::new("image/png", vec![7]);
+        let key = blob.content_key();
+        let mut target = Document::new(10.0, 10.0);
+        target.images.insert(key.clone(), blob);
+        let [.., mut solid] = art();
+        solid.appearance.effects[0].params = json!({"material": {"maps": {"baseColor": {"key": key}}}});
+        let marks =
+            Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::registration(), Paint::None, 0.0));
+        let mut placed = [solid, marks];
+        adopt(&mut target, &Document::new(10.0, 10.0), &mut placed, "file.place").unwrap();
+        assert_eq!(placed[0].appearance.material_texture_keys().next(), Some(key.as_str()));
+        assert!(placed[1].appearance.fill().unwrap().paint.is_registration());
     }
 
     /// A graph lets go of a design its file lacks when the document has one of that name, and
