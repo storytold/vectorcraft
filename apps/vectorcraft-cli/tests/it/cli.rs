@@ -17,6 +17,21 @@ fn empty_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
     dir
 }
 
+/// `--version` prints one line with the version the build script picked: the package version unless
+/// this is a Nightly build.
+#[test]
+fn version_is_the_one_of_the_build() {
+    let version = env!("VECTORCRAFT_BUILT_VERSION");
+    if !version.contains("-nightly.") {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    for flag in ["--version", "-V"] {
+        let out = Command::new(crate::bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("vectorcraft-cli {version}\n"), "{flag}");
+    }
+}
+
 /// `run` refuses `plugin.install` with this param unless the process was started with
 /// `--allow-plugin-grants`, and `mcp` always does.
 fn approval_param_needs_the_start_up_flag(key: &str, value: Value) {
@@ -263,6 +278,14 @@ fn run_refuses_malformed_commands_naming_the_step() {
     bad("params-array.json", br#"[{"command":"select.all","params":[1]}]"#, &["`params` of select.all must be a JSON object"]);
     bad("typo.json", br#"[{"command":"select.all","param":{}}]"#, &["unknown key `param`"]);
     bad("broken.json", b"[{\"command\":", &["--commands", "broken.json"]);
+    // JSON has no number that is not finite, and one too large for a double is refused.
+    bad("huge-number.json", br#"[{"command":"shape.rectangle","params":{"x":1e999}}]"#, &["huge-number.json", "number out of range"]);
+    bad("nan.json", br#"[{"command":"shape.rectangle","params":{"x":NaN}}]"#, &["nan.json", "expected value"]);
+    for params in [r#"{"x":1e999}"#, r#"{"x":NaN}"#] {
+        let (e, printed) = fails(&["run", "--cmd", "shape.rectangle", "--params", params]);
+        assert!(e.contains(&format!("--params {params}")), "{e}");
+        assert_eq!(printed, 0, "{params}: nothing runs");
+    }
     bad("lines.jsonl", b"{\"command\":\"select.all\"}\n\n{oops}\n", &["step 2 (line 3)"]);
     bad("line-array.jsonl", b"{\"command\":\"select.all\"}\n[1]\n", &["step 2 (line 2)"]);
     bad("latin1.json", b"[{\"command\":\"select.all\",\"params\":{\"name\":\"\xe9\"}}]", &["not UTF-8"]);

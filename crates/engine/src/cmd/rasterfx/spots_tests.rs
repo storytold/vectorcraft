@@ -1184,6 +1184,64 @@ fn symbols_in_text_keep_their_ink() {
     assert!(Spots::of(&d, &masked).is_none());
 }
 
+/// A live blend of `keys` with one step, which copies what it cannot interpolate from the second key.
+fn one_step(keys: [Node; 2]) -> Node {
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), no_spine: true, ..Default::default() };
+    Node::new(NodeId(120), NodeKind::Blend { children: keys.map(Arc::new).to_vec(), spec: Box::new(spec) })
+}
+
+/// The step between hidden keys or guides draws their symbols and patterns, which are on the plate of
+/// their ink and leave the process colors empty.
+#[test]
+fn a_blend_step_keeps_the_ink_that_only_its_undrawn_keys_show() {
+    let mut d = document();
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(square(ink())), dynamic: false });
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(ink()))]));
+    let hidden = |mut n: Node| {
+        n.visible = false;
+        n
+    };
+    let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let guide = || {
+        let mut n = square(pattern());
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+        *guide = true;
+        n
+    };
+    let grouped = |id| Node::group(NodeId(id), vec![Arc::new(hidden(instance(id + 1)))]);
+    for (what, keys) in [
+        ("hidden instances", [101, 102].map(|id| hidden(instance(id)))),
+        ("hidden pattern fills", [hidden(square(pattern())), hidden(square(pattern()))]),
+        ("hidden members of groups", [grouped(103), grouped(105)]),
+        ("guides", [guide(), guide()]),
+    ] {
+        let art = one_step(keys);
+        let found = Spots::of(&d, &art).unwrap_or_else(|| panic!("{what}: the ink of the step"));
+        let (plate, plate_art) = found.plate(&d, &art, "Ink");
+        assert!(coverage_at(&plate, plate_art) > 240, "{what}: the plate of the ink");
+        let (process, process_art) = found.process(&d, &art);
+        assert_eq!(coverage_at(&process, process_art), 0, "{what}: the process colors");
+    }
+}
+
+/// A hidden key whose blending mode mixes the inks leaves them in process colors only when a step copies
+/// that key.
+#[test]
+fn a_hidden_blend_key_counts_only_when_a_step_copies_it() {
+    let d = document();
+    let mixing = || {
+        let mut n = square(ink());
+        (n.blend, n.visible) = (BlendMode::Screen, false);
+        n
+    };
+    let keeps = |keys: [Node; 2]| {
+        let art = one_step(keys);
+        [Spots::of(&d, &art).is_some(), matches!(FlattenedSpots::of(&d, &art, &BTreeSet::new()), FlattenedSpots::Kept(_))]
+    };
+    assert_eq!(keeps([mixing(), square(ink())]), [true, true], "the step copies the visible key");
+    assert_eq!(keeps([square(ink()), mixing()]), [false, false], "the step copies the hidden key");
+}
+
 fn pixels(rgba: [u8; 4]) -> ImageBlob {
     let img = craft_image_codecs::Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, rgba.to_vec()).unwrap();
     ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap())
