@@ -971,8 +971,9 @@ pub(crate) fn repeats_artboards(command: &str) -> bool {
 /// the options of `artboard.move`, with the values that the move used. A move by zero without `copy` leaves the
 /// last transform as it was. During a drag, the repeat waits until the drag is committed.
 pub(crate) fn repeat_artboards(s: &mut Session, index: &[usize], dv: Vec2, mut params: Value) -> Result<()> {
+    let copy = super::switch_or(&params, "copy", false, "artboard.move")?;
     let st = s.doc_mut()?;
-    let again = (dv != Vec2::ZERO || bool_or(&params, "copy", false)).then(|| {
+    let again = (dv != Vec2::ZERO || copy).then(|| {
         (params["dx"], params["dy"]) = (json!(dv.x), json!(dv.y));
         let ids = index.iter().filter_map(|i| st.doc.artboards.get(*i)).map(|a| a.id).collect();
         crate::ArtboardsAgain::new(st, ids, params)
