@@ -1911,7 +1911,7 @@ fn an_overprinting_paint_of_a_blending_object_sets_only_its_own_inks() {
 
 /// An opaque gradient without ink is written as an image where it is dithered or freeform. In an overprinting
 /// fill of an object with a blend mode it is a solid color instead, because an image would knock out the inks
-/// below. One that fades knocks them out, with a warning.
+/// below.
 #[test]
 fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_object() {
     let kind = |kind| paint(Gradient { kind, dither: true, ..ramp(NONE, NONE) });
@@ -1940,11 +1940,90 @@ fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_obje
         let pdf = text(&written(&own, false));
         assert!(!pdf.contains("0 0 0 0 k") && pdf.contains("/Subtype/Image"), "{case}, knocks out: {pdf}");
     }
+}
+
+/// A gradient of `kind` without ink whose second stop is clear.
+fn fading(kind: GradientKind) -> Gradient {
+    let mut g = Gradient { kind, ..ramp(NONE, NONE) };
+    g.stops[1].opacity = 0.0;
+    g
+}
+
+/// The page with `n` in Screen over magenta, and how often it warns that a gradient knocks out.
+fn screened(mut n: Node) -> (String, usize) {
+    n.blend = BlendMode::Screen;
+    let mut d = magenta(ColorMode::Cmyk);
+    add(&mut d, n);
+    let r = export_with_report(&d, &options()).unwrap();
+    (text(&r), count(&r, GRADIENTS_KNOCK_OUT))
+}
+
+/// In an overprinting fill of an object with a blend mode, a gradient without ink that fades is a solid color
+/// without ink through a soft mask of its opacities. The mask is a shading where one can hold the gradient,
+/// also for a dithered one, and an image otherwise.
+#[test]
+fn a_fading_inkless_gradient_of_a_blending_object_is_a_color_through_a_mask() {
+    let points = [(30.0, 1.0), (70.0, 0.0)].map(|(at, opacity)| FreeformPoint { opacity, ..FreeformPoint::new(Point::new(at, at), NONE) });
+    let mut freeform = GradientPaint::new(fading(GradientKind::Freeform));
+    freeform.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    for (case, own, image) in [
+        ("linear", paint(fading(GradientKind::Linear)), false),
+        ("radial", paint(fading(GradientKind::Radial)), false),
+        ("dithered", paint(Gradient { dither: true, ..fading(GradientKind::Linear) }), false),
+        ("repeating", paint(Gradient { spread: GradientSpread::Repeat, ..fading(GradientKind::Linear) }), false),
+        ("diamond", paint(fading(GradientKind::Diamond)), true),
+        ("freeform", Paint::Gradient(Box::new(freeform)), true),
+    ] {
+        let written = |overprint: bool| {
+            let mut n = square(20.0, 60.0, own.clone());
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            screened(n)
+        };
+        let (pdf, knock_outs) = written(true);
+        assert!(pdf.contains("0 0 0 0 k") && pdf.contains("/S/Alpha"), "{case}: {pdf}");
+        assert_eq!((pdf.contains("/Subtype/Image"), knock_outs), (image, 0), "{case}: {pdf}");
+        let (pdf, _) = written(false);
+        assert!(!pdf.contains("0 0 0 0 k") && !pdf.contains("/S/Alpha"), "{case}, knocks out: {pdf}");
+    }
+}
+
+/// The stroke of an object with a blend mode and its characters keep the inks below a gradient without ink
+/// that fades, as its fill does: also a gradient along the stroke, and characters stay type.
+#[test]
+fn a_fading_inkless_gradient_in_a_stroke_or_type_of_a_blending_object_is_a_color_through_a_mask() {
+    for mode in [StrokeGradientMode::Within, StrokeGradientMode::Along] {
+        let mut n = square(20.0, 60.0, Paint::None);
+        n.appearance = Appearance::basic(Paint::None, paint(fading(GradientKind::Linear)), 8.0).into();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (mode, true);
+        let (pdf, knock_outs) = screened(n);
+        assert!(pdf.contains("0 0 0 0 K") && pdf.contains("/S/Alpha"), "{mode:?}: {pdf}");
+        assert_eq!(knock_outs, 0, "{mode:?}");
+    }
     for dither in [false, true] {
-        let mut fading = Gradient { dither, ..ramp(NONE, NONE) };
-        fading.stops[1].opacity = 0.0;
-        let r = written(&paint(fading), true);
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "dither: {dither}: {:?}", r.warnings);
+        let fill = paint(Gradient { dither, ..fading(GradientKind::Linear) });
+        let style = CharStyle { size: 40.0, fill, overprint_fill: true, ..Default::default() };
+        let (pdf, knock_outs) = screened(Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "M", style)))));
+        assert!(pdf.contains("0 0 0 0 k") && pdf.contains("/S/Alpha") && pdf.contains("/ToUnicode"), "dither: {dither}: {pdf}");
+        assert_eq!(knock_outs, 0, "dither: {dither}");
+    }
+}
+
+/// A fill or stroke below 100% opacity in an object with a blend mode keeps the inks below a gradient without
+/// ink too, where the gradient is drawn in a clipped area or in slices.
+#[test]
+fn a_see_through_paint_of_an_inkless_gradient_in_a_blending_object_does_not_knock_out() {
+    let mut filled = square(20.0, 60.0, paint(Gradient { dither: true, ..ramp(NONE, NONE) }));
+    let fill = filled.appearance.fill_mut().unwrap();
+    (fill.opacity, fill.overprint) = (0.5, true);
+    let mut stroked = square(20.0, 60.0, Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, paint(ramp(NONE, NONE)), 8.0).into();
+    let stroke = stroked.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.opacity, stroke.overprint) = (StrokeGradientMode::Along, 0.5, true);
+    for (case, n, color) in [("a fill", filled, "0 0 0 0 k"), ("a stroke", stroked, "0 0 0 0 K")] {
+        let (pdf, knock_outs) = screened(n);
+        assert!(pdf.contains(color) && !pdf.contains("/Subtype/Image") && !pdf.contains("/ShadingType"), "{case}: {pdf}");
+        assert_eq!(knock_outs, 0, "{case}");
     }
 }
 

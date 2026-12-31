@@ -24,7 +24,7 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "some overprinting gradients knock out the process inks below them: ones with colors that are written in RGB or Lab, ",
     "ones in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
-    "or in a clipped area, ones without ink that have see-through stops in an object with a blend mode, ",
+    "or in a clipped area, ones without ink whose see-through stops can't be drawn as a soft mask in an object with a blend mode, ",
     "ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
     "below 100% opacity or a gradient in it covers other art of it, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
@@ -829,34 +829,36 @@ impl Exporter<'_> {
         paint.into()
     }
 
-    /// The solid color of gradient `g`, opaque and without ink, in an overprinting paint of an object with a
-    /// blend mode ([`Self::inkless_blends`]). It keeps the inks below, which an image in a process color space
-    /// sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image knocks out.
-    pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<krilla::color::Color> {
-        if !self.inkless_blends || !self.image_keeps_inks_below() || self.prints_spot(&g.gradient) {
+    /// Whether gradient `g`, without ink, is in an overprinting paint of an object with a blend mode
+    /// ([`Self::inkless_blends`]) and written as the solid color [`NO_INK`]: `Some(true)` when stops or points
+    /// of it are see-through. The solid color keeps the inks below, which a shading or an image in a process
+    /// color space sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image
+    /// knocks out.
+    pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
+        if !self.inkless_blends || !self.image_keeps_inks_below() || g.contour().is_some() || self.prints_spot(&g.gradient) {
             return None;
         }
         let cmyk = |c: &Color| matches!(c, Color::Cmyk { .. });
         let points = g.freeform.as_ref().map(|f| &f.points).filter(|_| g.gradient.kind == GradientKind::Freeform && g.has_freeform_points());
-        let (inkless, inks) = match points {
-            Some(points) => (points.iter().all(|p| p.opacity >= 1.0 && paper(&p.color)), points.iter().any(|p| cmyk(&p.color))),
+        let (inkless, inks, fades) = match points {
+            Some(points) => (points.iter().all(|p| paper(&p.color)), points.iter().any(|p| cmyk(&p.color)), points.iter().any(|p| p.opacity < 1.0)),
             None => {
                 let stops = &g.gradient.stops;
                 let drawn = g.gradient.drawn_stops();
-                let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| s.opacity >= 1.0 && (!draws || self.inkless_stop(s)));
-                (inkless && !stops.is_empty(), stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color)))
+                let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| !draws || self.inkless_stop(s));
+                let inks = stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color));
+                (inkless && !stops.is_empty(), inks, stops.iter().any(|s| s.opacity < 1.0))
             }
         };
-        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
         // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
         // white ink.
         let written_in_inks = inks || self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        (inkless && written_in_inks && self.process_inks([none]) == Some([false; 4])).then(|| self.solid(&none, None, 1.0))
+        (inkless && written_in_inks && self.process_inks([NO_INK]) == Some([false; 4])).then_some(fades)
     }
 
     /// The stops of an inkless gradient that covers earlier art and fades: paper white with the opacity
     /// of each stop. It sets every process plate, with a warning where the inks below should blend with
-    /// themselves ([`Self::inkless_blends`]).
+    /// themselves ([`Self::inkless_blends`]), as they do through a soft mask ([`Self::without_ink`]).
     fn fading_cover(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
         if !g.stops.iter().any(|s| s.opacity < 1.0) {
             return None;
@@ -3359,6 +3361,27 @@ fn shading_reach(kind: GradientKind, geom: &vectorcraft_color::GradientGeom) -> 
 fn padded_paint(g: &vectorcraft_color::GradientPaint, padded: vectorcraft_color::gradient::Padded) -> Paint {
     let geom = padded.geom;
     Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), ..g.clone() }))
+}
+
+/// No ink on any process plate.
+pub(super) const NO_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+
+/// Gradient `g` in one color ([`NO_INK`]) with the opacities it has, for a mask of them. It has no dither,
+/// which changes colors alone.
+pub(super) fn opacities(g: &vectorcraft_color::GradientPaint) -> vectorcraft_color::GradientPaint {
+    let mut fade = g.clone();
+    fade.gradient.dither = false;
+    for stop in &mut fade.gradient.stops {
+        *stop = vectorcraft_color::GradientStop {
+            opacity: stop.opacity,
+            midpoint: stop.midpoint,
+            ..vectorcraft_color::GradientStop::new(stop.offset, NO_INK)
+        };
+    }
+    for point in fade.freeform.iter_mut().flat_map(|f| &mut f.points) {
+        point.color = NO_INK;
+    }
+    fade
 }
 
 /// Is `c` paper white: no ink in CMYK or gray, white in RGB or Lab?
