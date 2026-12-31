@@ -729,7 +729,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some((doc, repeater)) = &drawing {
                 source_edit = source_list.show(ui, doc, *repeater);
             }
-            edits.extend(selection_option(ui, &r));
+            edits.extend(selection_option(ui, r));
         });
         source_list.closed = !open;
         Divider::horizontal().show(ui);
