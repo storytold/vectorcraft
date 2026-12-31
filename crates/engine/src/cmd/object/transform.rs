@@ -1666,13 +1666,14 @@ pub(super) fn can_transform_again(s: &Session) -> std::result::Result<(), String
 /// the batch that the journal makes of the two. `inBatch: true` outside a batch is an error.
 fn repeats_batch_step(s: &mut Session, p: &Value) -> Result<bool> {
     let in_batch = s.batch_stash.is_some();
-    if !in_batch && bool_or(p, "inBatch", false) {
+    let asked = crate::cmd::switch_or(p, "inBatch", in_batch, "object.transformAgain")?;
+    if asked && !in_batch {
         return Err(bad("object.transformAgain", "`inBatch: true` needs a step of a batch or an action"));
     }
     if !in_batch && !s.previewing && s.doc()?.interaction.is_some() {
         s.note_journal("inBatch", json!(false));
     }
-    Ok(in_batch && bool_or(p, "inBatch", true))
+    Ok(asked)
 }
 
 /// Object → Transform → Transform Again (⌘D): the last move or copy of artboards on those artboards, else the last
@@ -1680,7 +1681,7 @@ fn repeats_batch_step(s: &mut Session, p: &Value) -> Result<bool> {
 /// objects before it. As a step of a batch or an action, it repeats the last transform of the steps before it, if any.
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon", "artboards", "lockedAndHidden", "inBatch"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon", "artboards", "lockedAndHidden"], "object.transformAgain")?;
     let in_batch = repeats_batch_step(s, p)?;
     let (last, perspective) = s.doc()?.transform_to_repeat(in_batch);
     let (mut last, mut perspective) = (last.cloned(), perspective.cloned());
