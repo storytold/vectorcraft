@@ -1206,6 +1206,125 @@ fn colour_bitmap_glyphs_export_as_images() {
     }
 }
 
+/// A bitmap glyph that is another glyph's picture mirrored is drawn as a mirrored image, and its
+/// character is written as invisible text: the font's plain outline doesn't show.
+#[test]
+fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, COLOUR_SMALL, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdfflip Emoji";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E')), ('H', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global()
+        .add_font(sbix_font(FAMILY, &[(COLOUR_PPEM / 2, &[('H', SbixRecord::Png(&small, (0, 0)))]), (COLOUR_PPEM, &records)]).unwrap());
+    let exported = |text: &str, fill: Paint| {
+        let mut d = doc(300.0, 100.0);
+        let st = CharStyle { font_family: FAMILY.into(), size: 24.0, fill, ..CharStyle::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), text, st)))));
+        export(&d, &PdfOptions::uncompressed()).unwrap()
+    };
+    let imported = |bytes: &[u8]| {
+        let r = import_with_report(bytes, &ImportOptions::default()).unwrap();
+        let (mut mirrored, mut characters) = (vec![], vec![]);
+        for n in leaves(&r.document) {
+            match &n.kind {
+                NodeKind::Image(im) => mirrored.push(im.xf.determinant() < 0.0),
+                NodeKind::Text(t) => characters.extend(t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.fill.is_none())))),
+                _ => panic!("neither an image nor text: {n:?}"),
+            }
+        }
+        mirrored.sort_unstable();
+        characters.sort_unstable();
+        (mirrored, characters)
+    };
+    let black = Paint::solid(Color::BLACK);
+    assert_eq!(imported(&exported("FG", black.clone())), (vec![true], vec![('F', true), ('G', false)]), "each character is text, F without paint");
+    // Type without paint draws its images once, and the glyphs that would show stay out of its text.
+    assert_eq!(imported(&exported("EFG", Paint::None)), (vec![false, true], vec![('F', true), ('G', true)]));
+    // Krilla takes H's own PNG from the smaller strike.
+    let pdf = exported("H", black);
+    let text = String::from_utf8_lossy(&pdf).replace(' ', "");
+    assert!(text.contains("/Type3") && text.contains("/Subtype/Image"), "H is an image in a Type 3 glyph");
+    assert_eq!(imported(&pdf), (vec![false], vec![]), "one unmirrored image");
+}
+
+/// A glyph whose bitmap is larger than the layout takes, or whose COLR layers don't read, is drawn as
+/// its outline in the text's paint, if it has one, and stays out of the visible and the invisible text.
+/// The export warns either way.
+#[test]
+fn a_glyph_whose_colours_are_left_out_exports_as_its_outline() {
+    use vectorcraft_text::test_fonts::{
+        COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, colour_bitmap_font_without_outline, colr_loop_font, solid_png,
+    };
+    // One pixel more than the longest side the layout takes.
+    let png = solid_png(1025, COLOUR_LARGE);
+    let (sbix, cbdt, colr, bare) = ("Pdfoversized Sbix", "Pdfoversized Cbdt", "Pdflooped Colr", "Pdfoversized Bare");
+    let fonts = [
+        (sbix, colour_bitmap_font_as(sbix, true, &png), 1),
+        (cbdt, colour_bitmap_font_as(cbdt, false, &png), 1),
+        (colr, colr_loop_font(colr), 1),
+        (bare, colour_bitmap_font_without_outline(bare, &png), 0),
+    ];
+    for (family, font, filled) in fonts {
+        vectorcraft_text::FontDb::global().add_font(font.unwrap());
+        for (fill, outlines) in [(Paint::solid(Color::rgb8(0, 255, 0)), filled), (Paint::None, 0)] {
+            let mut d = doc(300.0, 100.0);
+            let st = CharStyle { font_family: family.into(), size: 24.0, fill: fill.clone(), ..CharStyle::default() };
+            let t = TextObject::point(Point::new(10.0, 50.0), &format!("{COLOUR_CHAR}F"), st);
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let exported = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+            let warned: Vec<_> = exported.warnings.iter().map(|w| w.contains(family)).collect();
+            assert_eq!(warned, [true], "one warning names the font: {:?}", exported.warnings);
+            let text = String::from_utf8_lossy(&exported.bytes).replace(' ', "");
+            assert!(!text.contains("/Type3") && !text.contains("/Subtype/Image"), "{family}, {fill:?}: no bitmap");
+            let r = import_with_report(&exported.bytes, &ImportOptions::default()).unwrap();
+            let (mut paths, mut characters) = (vec![], String::new());
+            for n in leaves(&r.document) {
+                match &n.kind {
+                    NodeKind::Path { .. } | NodeKind::Compound { .. } => paths.push(n.appearance.fill_paint().color().unwrap().to_hex()),
+                    NodeKind::Text(t) => characters += &t.plain_text(),
+                    _ => panic!("neither an outline nor text: {n:?}"),
+                }
+            }
+            assert_eq!((paths, characters.as_str()), (vec!["#00ff00".to_string(); outlines], "F"), "{family}, {fill:?}");
+        }
+    }
+}
+
+/// Type drawn as outlines alone, with `outlineText` or a stroke and no fill, warns of such a glyph too. A
+/// joiner, which draws nothing, gives no warning. A list's number E warns, and its tab does not.
+#[test]
+fn a_glyph_whose_colours_are_left_out_warns_in_outlined_type() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdfoutlined Bare";
+    let font = colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap();
+    vectorcraft_text::FontDb::global().add_font(font);
+    let black = Paint::solid(Color::BLACK);
+    let filled = CharStyle { font_family: FAMILY.into(), size: 24.0, fill: black.clone(), ..CharStyle::default() };
+    let stroked = CharStyle { fill: Paint::None, stroke: black, stroke_width: 1.0, ..filled.clone() };
+    for (style, outline_text) in [(filled, true), (stroked, false)] {
+        // Number 5 of a list in capital letters is E, and 6 is F.
+        let numbered = |start| Some(ParaList::numbered(NumberStyle::UpperLetters).starting_at(Some(start)));
+        for (text, list, warnings) in [
+            (format!("{COLOUR_CHAR}F"), None, 1),
+            (format!("{COLOUR_CHAR}\u{200D}F"), None, 1),
+            ("\u{200D}F".to_string(), None, 0),
+            ("F".to_string(), numbered(5), 1),
+            ("F".to_string(), numbered(6), 0),
+        ] {
+            let mut d = doc(300.0, 100.0);
+            let mut t = TextObject::point(Point::new(10.0, 50.0), &text, style.clone());
+            t.para.list = list;
+            add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+            let mut options = PdfOptions::uncompressed();
+            options.settings.advanced.outline_text = outline_text;
+            let report = export_with_report(&d, &options).unwrap();
+            assert_eq!(report.warnings.iter().filter(|w| w.contains(FAMILY)).count(), warnings, "{text:?}: {:?}", report.warnings);
+        }
+    }
+}
+
 fn tiny_png() -> Vec<u8> {
     let mut img = image::RgbaImage::new(4, 2);
     for (x, _, p) in img.enumerate_pixels_mut() {
