@@ -502,7 +502,7 @@ fn persp_edit(
     let attaches = fallback.filter(|_| ids.iter().any(|id| g.attachment_of(d, *id).is_none()));
     let kept = if copy && !stores_attachments(&s.doc()?.doc) { crate::cmd::object::preview_copies(s, ids, false, false)? } else { None };
     let before = s.doc()?.doc.clone();
-    let symbols = before.symbol_boxes();
+    let boxes = before.node_boxes();
     let edited = s.edit(label, |d, sel| {
         g.adopt_stored_attachments(d);
         let targets = match &kept {
@@ -519,18 +519,19 @@ fn persp_edit(
         let mut first = None;
         let corners = d.corner_placements(targets.iter().copied());
         for id in &targets {
+            let symbols = boxes.of(d.node(*id).ok_or(EngineError::NoNode(*id))?);
             let (plane, depth) = match g.attachment_of(d, *id) {
                 Some(a) => a,
                 None => {
                     let pl = fallback.ok_or_else(|| EngineError::Other("the object isn't on a perspective plane".into()))?;
-                    attach_in(d, &symbols, &corners, &mut g, *id, pl, None)?;
+                    attach_in(d, symbols, &corners, &mut g, *id, pl, None)?;
                     (pl, g.offset(pl))
                 }
             };
             first.get_or_insert((plane, depth));
             let from = g.homography_at(plane, depth);
             let (h, depth) = step(&g, plane, depth)?;
-            warp_checked(d, &symbols, &corners, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
+            warp_checked(d, symbols, &corners, *id, &h, Planes { from, to: g.homography_at(plane, depth) })?;
             persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, depth);
         }
         store_grid(d, &g);
@@ -574,11 +575,12 @@ fn with_fallback<'a>(d: &'a Document, ids: &[NodeId], fallback: Option<Plane>) -
     let mut g = grid_of(d)?;
     let loose: Vec<NodeId> = ids.iter().copied().filter(|id| g.attachment_of(d, *id).is_none()).collect();
     let Some(plane) = fallback.filter(|_| !loose.is_empty()) else { return Ok(std::borrow::Cow::Borrowed(d)) };
-    let symbols = d.symbol_boxes();
+    let boxes = d.node_boxes();
     let mut out = d.clone();
     let corners = d.corner_placements(loose.iter().copied());
     for id in loose {
-        if attach_in(&mut out, &symbols, &corners, &mut g, id, plane, None).is_err() {
+        let Some(node) = d.node(id) else { return Ok(std::borrow::Cow::Borrowed(d)) };
+        if attach_in(&mut out, boxes.of(node), &corners, &mut g, id, plane, None).is_err() {
             return Ok(std::borrow::Cow::Borrowed(d));
         }
     }

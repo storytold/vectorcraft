@@ -939,6 +939,38 @@ impl<'a> KeptBoxes<'a> {
     }
 }
 
+/// Measures document objects with plain boxes until a node shows a symbol instance.
+/// Then it uses boxes that reuse symbol measurements. Create it with [`Document::node_boxes`].
+pub struct NodeBoxes<'a> {
+    /// For objects measured before the kept boxes are opened.
+    plain: SymbolBoxes<'a>,
+    /// Opened for the first object that shows a symbol instance and reused for later objects.
+    kept: OnceCell<KeptBoxes<'a>>,
+}
+
+impl<'a> NodeBoxes<'a> {
+    /// Returns the kept boxes if they are already open. Otherwise, walks `n` and opens them only
+    /// if it finds a symbol instance. Plain boxes correctly measure instances the walk misses,
+    /// such as those in opacity masks, without reusing stored measurements.
+    pub fn of(&self, n: &Node) -> &SymbolBoxes<'a> {
+        if let Some(kept) = self.kept.get() {
+            kept
+        } else if shows_symbol_instance(n) {
+            self.kept.get_or_init(|| self.plain.document().kept_symbol_boxes())
+        } else {
+            &self.plain
+        }
+    }
+}
+
+fn shows_symbol_instance(node: &Node) -> bool {
+    node.try_walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 impl Drop for KeptBoxes<'_> {
     /// Keeps the measurements, adding them to those kept for the same symbols by other boxes alive
     /// at the same time. Art boxes of symbols whose art holds instances of symbols with 9-slice
@@ -1101,6 +1133,13 @@ impl Document {
         self.kept_boxes(false)
     }
 
+    /// The boxes to measure objects of this document by when they are measured again and again, such
+    /// as for each pointer move. The art of the symbols they show is measured once on a thread, and
+    /// again when the symbols, or what their art is measured by, change.
+    pub fn node_boxes(&self) -> NodeBoxes<'_> {
+        NodeBoxes { plain: self.symbol_boxes(), kept: OnceCell::new() }
+    }
+
     /// Do this document and `other` measure the instances of a symbol by the same art? Compares what
     /// the measurements of [`Self::kept_symbol_boxes`] depend on, the art by identity, and measures
     /// nothing.
@@ -1114,11 +1153,7 @@ impl Document {
     /// thread for the same symbols kept, and keep theirs when dropped. Past [`MAX_ART_WORK`], turned
     /// and slanted instances are measured by their art's box as placed, which can be larger than the art.
     pub fn symbol_boxes_for<'a>(&'a self, art: &Node) -> Option<impl Deref<Target = SymbolBoxes<'a>> + use<'a>> {
-        let instance = art.try_walk(&mut |n| match n.kind {
-            NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        });
-        instance.is_break().then(|| {
+        shows_symbol_instance(art).then(|| {
             let kept = self.kept_symbol_boxes();
             kept.geometric_work.set(Some(MAX_ART_WORK));
             kept
@@ -6291,6 +6326,25 @@ mod tests {
         d.symbols[1].art = Arc::new(layer);
         assert!(d.kept_symbol_boxes().outlines_a_layer("S 1"), "the changed art is walked again");
         assert!(!d.kept_symbol_boxes().outlines_a_layer("S 2"));
+    }
+
+    /// [`Document::node_boxes`] opens the kept boxes when it finds a symbol instance and reuses
+    /// its art measurement across calls. A path and a group containing only that path use plain boxes first.
+    #[test]
+    fn node_boxes_open_kept_boxes_only_when_they_find_a_symbol_instance() {
+        let mut d = ten_symbols();
+        let path = rect(&mut d, Rect::new(0.0, 0.0, 30.0, 20.0), 0.0);
+        let group = Node::group(d.alloc_id(), vec![Arc::new(path.clone())]);
+        let at = instance(&mut d, "S 3", Affine::translate((140.0, 20.0)));
+        let boxes = d.node_boxes();
+        assert_eq!(path.geometric_bounds_with(boxes.of(&path)), Some(Rect::new(0.0, 0.0, 30.0, 20.0)));
+        assert!(boxes.kept.get().is_none(), "a path uses the plain boxes");
+        assert_eq!(group.geometric_bounds_with(boxes.of(&group)), path.geometric_bounds_with(boxes.of(&path)));
+        assert!(boxes.kept.get().is_none(), "a group without symbol instances uses the plain boxes");
+        drop(boxes);
+        let measure = || assert_eq!(at.geometric_bounds_with(d.node_boxes().of(&at)), Some(Rect::new(135.0, 15.0, 145.0, 25.0)));
+        assert_eq!(art_boxes_measured(measure), 1);
+        assert_eq!(art_boxes_measured(measure), 0, "the next boxes use the measurements of the last");
     }
 
     #[test]
