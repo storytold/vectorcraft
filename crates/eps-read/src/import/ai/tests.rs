@@ -16275,6 +16275,33 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// Non-native art that reaches past its PDF's page is drawn at its size, clipped to the page, whether
+/// `/Bounds` measures the art or the page. A 10 × 6 point rectangle starts 5 points left of a 10-point
+/// page: its box is at 5..15 across and 63..69 down in the document, and the page's at 10..20 and 60..70.
+/// Larger art in a clip of its own on the page counts as its clip does.
+#[test]
+fn non_native_art_past_its_page_is_drawn_at_its_size() {
+    let data = ascii85_comment_lines(&tiny_pdf(10.0, "1 0 0 rg -5 1 10 6 re f q 1 2 m 4 2 l 2 5 l h W n 0 0 1 rg 0 0 9 9 re f Q"));
+    for bounds in ["-5 1 5 7", "0 0 10 10"] {
+        let foreign = format!(
+            "/ForeignObject :\n1 /Version ,\n1 0 0 -1 0 50  /RTransform ,\n10 20  /Origin ,\n{bounds}  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
+        );
+        let s = read_ok(&layer(&foreign));
+        assert!(s.warnings.is_empty(), "{bounds}: {:?}", s.warnings);
+        let objects = art(&s.doc);
+        let [group] = &objects[..] else { panic!("{bounds}: {objects:?}") };
+        assert_eq!(group.name.as_deref(), Some(read::NON_NATIVE_ART), "{bounds}");
+        let clipped = &group.children().unwrap()[0];
+        let NodeKind::Group { children, clip: true } = &clipped.kind else { panic!("{bounds}: {clipped:?}") };
+        let boxes: Vec<Rect> = children.iter().filter_map(|c| c.geometric_bounds()).collect();
+        let [page, path] = boxes[..] else { panic!("{bounds}: {children:?}") };
+        for (got, want) in [(page, Rect::new(10.0, 60.0, 20.0, 70.0)), (path, Rect::new(5.0, 63.0, 15.0, 69.0))] {
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+            assert!(off.into_iter().fold(0.0, f64::max) < 1e-6, "{bounds}: {got:?} for {want:?}");
+        }
+    }
+}
+
 /// The strokes of non-native art are kept within the range a document takes at the size the art is
 /// drawn at. The object's box is `scale` times 10 points: a 1-point square whose stroke stays on
 /// the PDF's 10-point page is drawn 10 times `scale` as large, and one whose stroke reaches past
@@ -24436,6 +24463,105 @@ fn a_warp_envelope_opens_live() {
     }
 }
 
+/// The warp envelope with bend 50 of the symbol instance `placed`, whose drawn art is `drawn`, in a file
+/// with the symbol definitions `defs`.
+fn bent_instance(defs: &str, placed: &str, drawn: &str) -> Structure {
+    let body = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), placed, 1, drawn);
+    read_ok(&format!("{}{}", symbols(defs), layer(&body)))
+}
+
+/// The warp of [`bent_instance`], with the bend `bend`.
+fn arc_bent(bend: f64) -> vectorcraft_doc::live::EnvelopeKind {
+    vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET }
+}
+
+/// An envelope around a symbol instance opens live where its drawn art is the symbol's art bent from
+/// the box of that art, and maps from that box, in a group too. It also opens where the art is bent from
+/// the 20 pt square that a document measures an instance by. Drawn art bent another way stays, and so
+/// does that of a symbol with type, which isn't made yet.
+#[test]
+fn an_envelope_around_a_symbol_instance_opens_live() {
+    // The dot is 4 pt wide, so its instance fills 40 20 160 80, and the square fills -200 -100 400 200.
+    let placed = instance("Dot", [30.0, 0.0, 0.0, -15.0, 100.0, 50.0]);
+    let grouped = format!("u\n{placed}U\n9 () XW\n{RED}{}f\n", rect_path(90.0, 40.0, 110.0, 60.0));
+    let (art_box, square) = (Rect::new(40.0, 20.0, 160.0, 80.0), Rect::new(-200.0, -100.0, 400.0, 200.0));
+    let defs = symbol("Dot", &dot(), 5);
+    for (what, content, source) in [("the art", &placed, art_box), ("a group", &grouped, art_box), ("the square", &placed, square)] {
+        let r = bent_instance(&defs, content, &drawn_box(&arc_bent(50.0), source, art_box));
+        let a = art(&r.doc);
+        let (members, ..) = live_envelope(&a[0]);
+        let mut shown = vec![];
+        for n in members {
+            n.walk(&mut |n| shown.extend(if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.clone()) } else { None }));
+        }
+        assert_eq!(shown, ["Dot"], "{what}");
+        let got = vectorcraft_doc::live::envelope_source(&a[0]).expect("a source").bounds;
+        let off = [got.x0 - source.x0, got.y0 - source.y0, got.x1 - source.x1, got.y1 - source.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}");
+        assert!(r.warnings.is_empty(), "{what}: {:?}", r.warnings);
+    }
+    let typed = symbol("Dot", &(dot() + &slot_object(0)), 5);
+    // Another dot 400 pt above the drawn one, which that drawn art doesn't have.
+    let two = symbol("Dot", &format!("{}{RED}{}f\n", dot(), rect_path(-2.0, -31.0, 2.0, -27.0)), 5);
+    let square_art = drawn_box(&arc_bent(50.0), square, art_box);
+    let bent = |bend: f64| drawn_box(&arc_bent(bend), art_box, art_box);
+    for (what, defs, drawn) in [("another bend", &defs, bent(-50.0)), ("type", &typed, bent(50.0)), ("a dot left out", &two, square_art)] {
+        let r = bent_instance(defs, &placed, &drawn);
+        assert!(matches!(art(&r.doc)[0].kind, NodeKind::Group { .. }), "{what}");
+        assert!(r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// An envelope around an instance that can't be drawn takes one of the import's checks: with one left the
+/// next envelope opens live, and with none it keeps its drawn art.
+#[test]
+fn an_envelope_around_an_undrawable_instance_takes_a_check() {
+    let defs = symbol("Dot", &dot(), 5) + &symbol("Typed", &(dot() + &slot_object(0)), 5);
+    let art_box = Rect::new(40.0, 20.0, 160.0, 80.0);
+    let bent = |name: &str| {
+        let placed = instance(name, [30.0, 0.0, 0.0, -15.0, 100.0, 50.0]);
+        envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &placed, 1, &drawn_box(&arc_bent(50.0), art_box, art_box))
+    };
+    for (refused, live) in [(super::envelope::MAX_CHECKED - 1, true), (super::envelope::MAX_CHECKED, false)] {
+        let r = read_ok(&format!("{}{}", symbols(&defs), layer(&(bent("Typed").repeat(refused) + &bent("Dot")))));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), refused + 1);
+        assert_eq!(matches!(a[refused].kind, NodeKind::Envelope { .. }), live, "after {refused}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_envelope_keeps_its_drawn_look_when_only_that_look_has_an_undrawable_instance() {
+    let defs = symbol("Dot", &(dot() + &slot_object(0)), 5);
+    let placed = instance("Dot", [0.1, 0.0, 0.0, -0.1, 100.0, 50.0]);
+    let drawn = drawn_content(&arc_bent(50.0)) + &placed;
+    let r = bent_instance(&defs, &envelope_content(), &drawn);
+    let a = art(&r.doc);
+    assert!(matches!(a[0].kind, NodeKind::Group { .. }));
+    assert!(a[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert!(r.warnings.iter().any(|w| w == super::envelope::DRAWN), "{:?}", r.warnings);
+}
+
+/// An envelope around an instance of a symbol with 9-slice guides opens live where the corners of the
+/// symbol's art keep their size in its drawn art, and keeps drawn art with the corners scaled.
+#[test]
+fn an_envelope_around_a_sliced_symbol_instance_opens_live() {
+    // The blue corner, 5 pt wide, is the part above and to the left of the guides.
+    let tile = format!("{RED}{}f\n{BLUE}{}f\n", rect_path(-10.0, -10.0, 10.0, 10.0), rect_path(-10.0, -10.0, -5.0, -5.0));
+    let guides = "%_1 /Bool (AI13PatternEnableGuides) ,\n%_5 15 15 5 0 0 /RealMatrix\n%_ (AI13Pattern9SliceScalingGridKey) ,\n";
+    let defs = symbol("Tile", &tile, 5).replacen("%_;\n", &format!("{guides}%_;\n"), 1);
+    assert!(defs.contains(guides), "{defs}");
+    let placed = instance("Tile", [6.0, 0.0, 0.0, -3.0, 100.0, 50.0]);
+    let whole = Rect::new(40.0, 20.0, 160.0, 80.0);
+    for (corner, live) in [((5.0, 5.0), true), ((30.0, 15.0), false)] {
+        let blue = drawn_box(&arc_bent(50.0), whole, Rect::new(40.0, 20.0, 40.0 + corner.0, 20.0 + corner.1)).replacen(RED, BLUE, 1);
+        let r = bent_instance(&defs, &placed, &(drawn_box(&arc_bent(50.0), whole, whole) + &blue));
+        assert_eq!(matches!(art(&r.doc)[0].kind, NodeKind::Envelope { .. }), live, "{corner:?}: {:?}", r.warnings);
+        assert!(r.doc.symbol_nine_slice("Tile").is_none(), "{corner:?}: the document gets its guides after its type is made");
+        assert_eq!(r.symbol_guides, [("Tile".to_string(), Some([5.0, 15.0, 15.0, 5.0]))], "{corner:?}");
+    }
+}
+
 /// The contents of a live envelope painted before any color operator, and the drawn art kept to
 /// check the envelope with, are both in the document's black. So are the contents of an envelope
 /// that waits for its type.
@@ -32282,7 +32408,8 @@ fn an_art_brush_in_tints_and_shades_opens_with_effects_where_its_look_has_its_co
 
 /// A drawn look that holds the shadow as an image is compared with the path drawn with its shadow: the
 /// path opens with its Art brush and the shadow where the image is where the shadow falls, and keeps
-/// the look where the image is elsewhere, or the brush's colors are others than the look's.
+/// the look where the image is elsewhere, the shadow's blend mode draws otherwise than the image over
+/// colored art, or the brush's colors are others than the look's.
 #[test]
 fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
     // The ribbon is 24 pt high around the line at y 40, so its shadow fills 23 to 103 across and 16
@@ -32301,17 +32428,58 @@ fn an_art_brushed_path_whose_look_has_an_image_of_its_shadow_opens_where_they_ma
     assert_ne!(linked, shaded);
     let (there, elsewhere) = (shadow_at(40.0), shadow_at(90.0));
     let clear = format!("0 0 0 0 0 Xy\n{elsewhere}0 1 0 0 0 Xy\n");
+    // Blend modes: 0 Normal, 1 Multiply, 2 Screen. The image is in Normal, which draws black as Multiply
+    // does and not as Screen does.
     let cases = [
-        ("tints", &tints, &tints_style, &there, &tinted, shadow.clone()),
-        ("tints, the shadow elsewhere", &tints, &tints_style, &elsewhere, &tinted, None),
-        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, &clear, &tinted, shadow.clone()),
-        ("tints and shades", &shades, &shades_style, &there, &shaded, shadow),
-        ("tints and shades, the look in tints", &shades, &shades_style, &there, &tinted, None),
-        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, &there, &linked, None),
+        ("tints", &tints, &tints_style, 1, &there, &tinted, shadow.clone()),
+        ("tints, the shadow in Normal", &tints, &tints_style, 0, &there, &tinted, shadow.clone()),
+        ("tints, the shadow in Screen", &tints, &tints_style, 2, &there, &tinted, None),
+        ("tints, the shadow elsewhere", &tints, &tints_style, 1, &elsewhere, &tinted, None),
+        ("tints, an image with an opacity of 0 elsewhere", &tints, &tints_style, 2, &clear, &tinted, shadow.clone()),
+        ("tints and shades", &shades, &shades_style, 1, &there, &shaded, shadow),
+        ("tints and shades, the shadow in Screen", &shades, &shades_style, 2, &there, &shaded, None),
+        ("tints and shades, the look in tints", &shades, &shades_style, 1, &there, &tinted, None),
+        ("tints and shades, a color of the look in a swatch", &shades, &shades_style, 1, &there, &linked, None),
     ];
-    for (what, def, style, image, ribbon, want) in cases {
+    for (what, def, style, blend, image, ribbon, want) in cases {
         let look = format!("{image}{ribbon}");
-        assert_eq!(ribbon_line_effects(def, &with_effects(style, SHARP_SHADOW), &look), want, "{what}");
+        let effect = SHARP_SHADOW.replace("2 /Int (blnd)", &format!("{blend} /Int (blnd)"));
+        assert_eq!(ribbon_line_effects(def, &with_effects(style, &effect), &look), want, "{what}");
+    }
+}
+
+/// An image with a Transform and a shadow opens with both whether its drawn look holds the shadow as an
+/// image or leaves it out, and keeps a look whose shadow is elsewhere.
+#[test]
+fn an_image_whose_look_has_an_image_of_its_shadow_opens_where_they_match() {
+    let image = |x: f64| raster7("", &format!("[ 40 0 0 40 {x} 60 ]"), (1, 1), "XI", "%FF0000\n") + "N\n";
+    // The image moves to 40 to 80 across and 20 to 60 up the page, so its shadow fills 43 to 83 across
+    // and 8 to 48 up, drawn here in pixels of half a point.
+    let shadow_at = |x: f64, top: f64| {
+        let row = |sample: &str| format!("%{}\n", sample.repeat(80));
+        let (color, alpha) = (row("000000").repeat(80), row("BF").repeat(80));
+        format!("%AI5_File:\n%AI5_BeginRaster\n[ 0.5 0 0 0.5 {x} {top} ] 0 0 80 80 80 80 8 3 1 0 0 0 XI\n{color}{alpha}%AI5_EndRaster\nF\n")
+    };
+    // Blend modes: 0 Normal, 1 Multiply, 2 Screen. The drawn shadow is in Normal, which draws black as
+    // Multiply does and not as Screen does.
+    let cases = [
+        ("the shadow where it falls", shadow_at(43.0, 48.0), 0, true),
+        ("a shadow in Multiply", shadow_at(43.0, 48.0), 1, true),
+        ("a shadow in Screen", shadow_at(43.0, 48.0), 2, false),
+        ("no shadow", String::new(), 1, true),
+        ("the shadow above the image", shadow_at(43.0, 90.0), 0, false),
+        ("the shadow of the image that isn't moved", shadow_at(23.0, 48.0), 0, false),
+    ];
+    for (what, shadow, blend, live) in cases {
+        let effect = SHARP_SHADOW.replace("2 /Int (blnd)", &format!("{blend} /Int (blnd)"));
+        let styles = with_effects(&distort_styles("Adobe Transform", MOVE_20, None), &effect);
+        let r = read_ok(&format!("{styles}{}", layer(&bent(&format!("{shadow}{}", image(40.0)), &image(20.0)))));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        let ids: Vec<_> = object.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        let want: &[&str] = if live { &["stylize.dropShadow", "distort.transform"] } else { &[] };
+        assert_eq!((matches!(object.kind, NodeKind::Image(_)), ids.as_slice()), (live, want), "{what}: {:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("drawn look")), !live, "{what}: {:?}", r.warnings);
     }
 }
 
@@ -32381,6 +32549,98 @@ fn a_calligraphic_brushed_path_opens_with_zig_zag_where_the_brush_draws_its_look
     };
     assert_eq!([live(ONE_RIDGE, &RIDGED), live(ONE_RIDGE, &LEVEL)], [true, false]);
     assert_eq!([live(&hidden, &RIDGED), live(&hidden, &LEVEL)], [false, true], "a hidden Zig Zag");
+}
+
+/// The filter of a Transform on the whole object that makes `copies` copies, each `step` pt to the right
+/// of the last.
+fn copying(copies: usize, step: f64) -> String {
+    let name = "Adobe Transform"; // brand-ok: the filter's name in the files
+    format!("/BasicFilter :\n({name}) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{}; /Dict ;\n /Part ,\n", copied(copies, step))
+}
+
+/// How often the Transform of the one object `n` copies it, when it opened as a path with a brush.
+fn brushed_copies(n: &Node) -> Option<f64> {
+    n.appearance.stroke().filter(|s| matches!(n.kind, NodeKind::Path { .. }) && s.brush.is_some())?;
+    let [transform] = n.appearance.effects.as_slice() else { return None };
+    transform.params["copies"].as_f64()
+}
+
+/// A path with a Calligraphic or an Art brush opens with a Transform that makes copies where its drawn
+/// look holds each copy. A look without the last copy, or with it at another place, stays, also where
+/// the last of many copies is a small part of the look.
+#[test]
+fn a_brushed_path_opens_with_the_copies_its_drawn_look_holds() {
+    let calligraphic = (plugin_object(CALLIGRAPHIC, "Six D", SIX_D), brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0));
+    for (brush, (def, style)) in [("Six D", calligraphic), ("Ribbon", ribbon_with(&[]))] {
+        let copies = |copies: usize, places: &[f64]| {
+            let along = |by: &f64| drawn_along(&lines_through(&LEVEL.map(|(x, y)| (x + by, y))), &def, brush, &serde_json::json!({}), None);
+            let look: String = places.iter().rev().map(along).collect();
+            let r = read_ok(&format!("{def}{}{}", with_effects(&style, &copying(copies, 90.0)), layer(&level_line_as(&look))));
+            let a = art(&r.doc);
+            assert_eq!(a.len(), 1, "{brush}: {a:#?}");
+            brushed_copies(&a[0])
+        };
+        assert_eq!(copies(2, &[0.0, 90.0, 180.0]), Some(2.0), "{brush}: every copy");
+        assert_eq!(copies(2, &[0.0, 90.0]), None, "{brush}: no last copy");
+        assert_eq!(copies(2, &[0.0, 90.0, -90.0]), None, "{brush}: the last copy on the other side");
+        if brush == "Six D" {
+            let places: Vec<f64> = (0..=12).map(|n| 90.0 * f64::from(n)).collect();
+            assert_eq!([copies(12, &places), copies(12, &places[..12])], [Some(12.0), None], "every one of twelve copies, and eleven");
+        }
+    }
+}
+
+/// In an opacity mask, a brushed path whose Transform makes a copy keeps its drawn look, also where the
+/// look holds the copy and the same path outside a mask opens with its brush and the Transform.
+#[test]
+fn a_brushed_path_with_a_copy_in_an_opacity_mask_keeps_its_look() {
+    use crate::import::tests_native::{masked_by, private};
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let along = |by: f64| drawn_along(&lines_through(&LEVEL.map(|(x, y)| (x + by, y))), &def, "Six D", &serde_json::json!({}), None);
+    let object = level_line_as(&(along(90.0) + &along(0.0)));
+    let setup = format!("{def}{}", with_effects(&brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0), &copying(1, 90.0)));
+    let outside = read_ok(&format!("{setup}{}", layer(&object)));
+    assert_eq!(art(&outside.doc).iter().map(|n| brushed_copies(n)).collect::<Vec<_>>(), [Some(1.0)], "outside a mask");
+    // Everything in a mask is on `%_` lines, which `masked_by` writes.
+    let file = stream(&(setup + &layer(&masked_by(&object.replace("%_", "")))));
+    let (d, notes) = crate::ai_alone(&private(&file)).unwrap();
+    let objects = art(&d);
+    let [owner] = objects.as_slice() else { panic!("{objects:#?}") };
+    let mask = &owner.extras().mask.as_ref().unwrap_or_else(|| panic!("{owner:#?}")).art;
+    assert!(matches!(mask.kind, NodeKind::Group { .. }), "{mask:#?} {notes:?}");
+    assert_eq!((brushed_copies(mask), mask.appearance.effects.len()), (None, 0), "{mask:#?}");
+}
+
+/// The copies of a brushed path with a fill lie one below another, the path on top: a look with them in
+/// that order opens as the path with its Transform. One with them the other way round stays, and so does
+/// one of twelve copies whose last has only its fill.
+#[test]
+fn a_filled_brushed_path_opens_with_copies_below_it() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let blue = "0 0 0 0 0 0 1 Xa\n";
+    let style = brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0).replace("0 0 0 0 k\n0 0 Xd", &format!("{blue}0 1 Xd"));
+    let filled = |by: f64| {
+        let (left, right) = (20.0 + by, 60.0 + by);
+        format!("{blue}{left} 20 m\n{left} 60 L\n{right} 60 L\n{right} 20 L\nf\n")
+    };
+    let whole = |by: f64| {
+        let (left, right) = (20.0 + by, 60.0 + by);
+        let outline = lines_through(&[(left, 80.0), (left, 40.0), (right, 40.0), (right, 80.0)]);
+        filled(by) + &drawn_along(&outline, &def, "Six D", &serde_json::json!({}), None)
+    };
+    let opened = |copies: usize, look: &str| {
+        let style = with_effects(&style, &copying(copies, 25.0));
+        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n%_20 60 L\n%_60 60 L\n%_60 20 L\n%_N\n1 (Inked) XW\n");
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        brushed_copies(&a[0])
+    };
+    assert_eq!(opened(2, &[50.0, 25.0, 0.0].map(whole).concat()), Some(2.0), "the path on top");
+    assert_eq!(opened(2, &[0.0, 25.0, 50.0].map(whole).concat()), None, "the path at the bottom");
+    let above: String = (0..12).rev().map(|n| whole(25.0 * f64::from(n))).collect();
+    assert_eq!(opened(12, &(whole(300.0) + &above)), Some(12.0), "every copy whole");
+    assert_eq!(opened(12, &(filled(300.0) + &above)), None, "the last copy without its stroke");
 }
 
 /// Each path with an Art brush and effects takes one of the checks an import has for brushed paths, and

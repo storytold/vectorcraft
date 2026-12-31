@@ -3365,6 +3365,7 @@ impl<'a> Reader<'a> {
                 dash_checks: self.dash_checks,
                 masked: self.masked_looks,
                 alpha_masked: self.alpha_masked,
+                shadows_in_look: self.shadows_in_look,
                 envelopes: self.typed_envelopes,
                 checks: self.envelope_checks,
                 spent: self.envelope_spent,

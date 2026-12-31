@@ -5404,8 +5404,10 @@ pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     }
 }
 
-/// [`place_instances_by`] for an object that isn't shared.
+/// [`place_instances_by`] for an object that isn't shared. The art of the instances stays where it is,
+/// so an envelope around them keeps the box it maps from, which a document measures by their transforms.
 pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
+    let source = vectorcraft_doc::live::envelope_source(n);
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf *= m;
     }
@@ -5417,6 +5419,7 @@ pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
             place_instances_by(c, m);
         }
     }
+    vectorcraft_doc::live::keep_envelope_source(n, source);
 }
 
 /// [`scale_wrap_offsets`] for the art of the opacity masks on `n` and in it that is scaled with the
@@ -6239,6 +6242,35 @@ mod candidate_tests {
             drawing.anchors[2].h_out = craft_geom::Point::new(0.0, 90.0);
             let mut work = FrameWork { left: 0, skipped: false };
             assert!(draws_frame(&path(drawing), &frame, 0.5, &mut work), "{points:?}");
+        }
+    }
+
+    /// Instances placed for art drawn twice as large show it where it was, so an envelope around one
+    /// still maps from the box it mapped from, whichever box that is.
+    #[test]
+    fn an_envelope_keeps_its_source_when_its_instances_are_placed_again() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, EnvelopeSource, WARP_NET, envelope_source, keep_envelope_source};
+        let xf = Affine::translate((100.0, 50.0));
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(instance)],
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        let square = Rect::new(90.0, 40.0, 110.0, 60.0);
+        for bounds in [square, Rect::new(70.0, 45.0, 140.0, 58.0)] {
+            let mut n = Node::new(NodeId(2), envelope.clone());
+            keep_envelope_source(&mut n, Some(EnvelopeSource { bounds, edit_margin: false }));
+            place_instances_in(&mut n, Affine::scale(0.5));
+            let source = envelope_source(&n).unwrap().bounds;
+            let off = [source.x0 - bounds.x0, source.y0 - bounds.y0, source.x1 - bounds.x1, source.y1 - bounds.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{bounds:?}: {source:?}");
+            let NodeKind::SymbolInstance { xf: placed, .. } = &n.children().unwrap()[0].kind else { panic!("{n:?}") };
+            assert_eq!(*placed, xf * Affine::scale(0.5));
         }
     }
 

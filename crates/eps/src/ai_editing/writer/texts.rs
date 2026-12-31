@@ -710,7 +710,8 @@ pub(super) fn hides_paint(n: &Node) -> bool {
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
 /// are ([`vectorcraft_doc::text::resolve_wrap`], which the reader runs on what it reads): the
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
-/// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
+/// as itself and read back with the same outline and options ([`wrap_source_held`]), or is a blend
+/// that reads back with the same bounds and options ([`wrap_blend_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects that may be written
 /// with an art style, and `has_style` whether one of them is, asked at most once for each on the
 /// layers. Empty when the shapes of the area type on the layers, or those of the type found there as
@@ -739,8 +740,10 @@ pub(in crate::ai_editing) fn wraps_held(
         if t.wrap.is_empty() || shapes != t.wrap || !plain_in.contains(&n.id) {
             return;
         }
-        let ok = sources.iter().all(|s| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled, has_style)));
-        if ok {
+        let mut sure = |s: &Node| {
+            *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && (wrap_source_held(s, styled, has_style) || wrap_blend_held(s, styled)))
+        };
+        if sources.iter().all(|s| sure(s)) {
             held.insert(n.id);
             for (s, shape) in sources.iter().zip(&shapes) {
                 let subpaths = &shape.path.subpaths;
@@ -832,10 +835,12 @@ fn plain_containers(n: &Node, top: bool, out: &mut HashSet<NodeId>) {
     }
 }
 
-/// Has object `n` no effects, graphic style, opacity mask or graph, and isn't it a ruler guide? A
-/// group that is so is written without an art style ([`super::styles::styled_objects`]).
+/// Has object `n` no effects, graphic style, opacity mask or graph, and is it no ruler guide and no
+/// compound shape, which is written as the area it draws? A group that is so is written without an
+/// art style ([`super::styles::styled_objects`]).
 fn own_plain(n: &Node) -> bool {
-    n.appearance.effects.is_empty()
+    !n.is_compound_shape()
+        && n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| i.effects().is_empty())
         && n.extras().graphic_style.is_none()
         && n.extras().mask.is_none()
@@ -848,6 +853,22 @@ fn own_plain(n: &Node) -> bool {
 /// ([`plain_wrap_art`])?
 fn wrap_source_held(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut dyn FnMut(&Node) -> bool) -> bool {
     n.extras().wrap.is_some_and(|w| w.offset.is_finite() && w.offset.abs() <= 1000.0) && plain_wrap_art(n, styled, has_style)
+}
+
+/// Is wrap object `n` a blend on the layers that area type wraps around by the same bounds after
+/// reopening: one without a spine of its own, whose key objects are all shown and plain
+/// ([`plain_wrap_art`]) without an art style, with an offset the writer and the reader keep as it is?
+/// Written live, it reads back with those key objects, whose bounds are the blend's. Written as its
+/// steps, its options are on the rectangle of its bounds ([`Writer::wrap_on_bounds`]).
+fn wrap_blend_held(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
+    let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
+    let key_held = |k: &Node| k.visible && k.extras().wrap.is_none() && !styled.contains_key(&k.id) && plain_wrap_art(k, styled, &mut |_| false);
+    n.extras().wrap.is_some_and(|w| w.offset.is_finite() && w.offset.abs() <= 1000.0)
+        && n.appearance.items.is_empty()
+        && own_plain(n)
+        && spec.spine.is_none()
+        && n.geometric_bounds().is_some_and(|b| b.is_finite() && b.width() > 0.0 && b.height() > 0.0)
+        && keys.iter().all(|k| key_held(k))
 }
 
 /// Does the reader read `n`, written with an art style, as the object with that style whatever else
