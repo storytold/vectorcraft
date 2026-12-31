@@ -20,7 +20,8 @@ fn json2_file() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("VECTORCRAFT_JSON2") {
         return Some(PathBuf::from(path));
     }
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/json2");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let corpus = Path::new(&krate).join("../../corpus/json2");
     let mut dirs: Vec<PathBuf> =
         std::fs::read_dir(corpus).ok()?.filter_map(|e| e.ok().map(|e| e.path().join("json2.js"))).filter(|p| p.is_file()).collect();
     dirs.sort();

@@ -6,7 +6,8 @@ use super::ops::{OwnBrushes, StyleBrushes, StyleParts, appearance_from_art_style
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
 use super::types::{
-    APPEARANCE_LEFT_OUT, FLIP, FirstColors, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black,
+    APPEARANCE_LEFT_OUT, FLIP, FirstColors, GState, Kind, LayerMark, MAX_DEPTH, STYLES_PAST_LIMIT, STYLES_UNREAD, TypeLeftPlain, default_black,
+    settle_black,
 };
 use super::{
     Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
@@ -45,7 +46,7 @@ fn has_wrap_outline(n: &Node) -> bool {
         NodeKind::Path { path, guide: false, .. } => path.subpaths.iter().any(|sp| sp.closed || sp.anchors.len() > 2),
         NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && has_wrap_outline(c)),
         NodeKind::Group { clip: true, .. } => vectorcraft_doc::text::wrap_outline_units(n) != 0,
-        _ => n.geometric_bounds().is_some(),
+        _ => !n.holds_only_guides() && n.geometric_bounds().is_some(),
     }
 }
 
@@ -740,13 +741,47 @@ fn pattern_names_read<'a>(added: &'a [PatternDef], renamed: &'a std::collections
     (names, paints)
 }
 
-/// The appearance loss note when one of the kept patterns has an incomplete tile.
-fn pattern_appearance_note(r: &Reader<'_>, kept: &[PatternDef], renamed: &std::collections::BTreeMap<String, String>) -> Option<&'static str> {
-    if kept.is_empty() || r.pattern_appearance_left_out.is_empty() {
-        return None;
+/// Whether one of the kept patterns is among `lost`, the names from before `renamed`.
+fn keeps_lost_pattern(lost: &std::collections::HashSet<String>, kept: &[PatternDef], renamed: &std::collections::BTreeMap<String, String>) -> bool {
+    if kept.is_empty() || lost.is_empty() {
+        return false;
     }
     let kept: std::collections::HashSet<&str> = kept.iter().map(|p| p.name.as_str()).collect();
-    r.pattern_appearance_left_out.iter().any(|name| kept.contains(renamed.get(name).unwrap_or(name).as_str())).then_some(APPEARANCE_LEFT_OUT)
+    lost.iter().any(|name| kept.contains(renamed.get(name).unwrap_or(name).as_str()))
+}
+
+/// The appearance loss note when one of the kept patterns has an incomplete tile.
+fn pattern_appearance_note(r: &Reader<'_>, kept: &[PatternDef], renamed: &std::collections::BTreeMap<String, String>) -> Option<&'static str> {
+    keeps_lost_pattern(&r.pattern_appearance_left_out, kept, renamed).then_some(APPEARANCE_LEFT_OUT)
+}
+
+/// The note [`STYLES_PAST_LIMIT`] when objects in the tile of a kept pattern, or in a symbol that is an
+/// arrowhead there, didn't take their styles.
+fn pattern_styles_note(r: &Reader<'_>, kept: &[PatternDef], renamed: &std::collections::BTreeMap<String, String>) -> Option<&'static str> {
+    let lost = keeps_lost_pattern(&r.pattern_styles_past_limit, kept, renamed)
+        || art_has_head_of(r, &r.symbol_styles_past_limit, kept.iter().flat_map(|p| &p.art).map(|n| &**n));
+    lost.then_some(STYLES_PAST_LIMIT)
+}
+
+/// Whether a stroke among `items` has an arrowhead of a symbol among `lost`.
+fn has_head_of(r: &Reader<'_>, lost: &std::collections::HashSet<String>, items: &[AppearanceItem]) -> bool {
+    !lost.is_empty()
+        && items.iter().any(|item| {
+            let AppearanceItem::Stroke(stroke) = item else { return false };
+            [&stroke.start_arrow, &stroke.end_arrow].into_iter().flatten().any(|arrow| {
+                matches!(arrow, Arrowhead::Custom(head)
+                    if r.symbol_names.get(&head.name).is_some_and(|name| lost.contains(name)))
+            })
+        })
+}
+
+/// [`has_head_of`] for the strokes of `art`, its opacity masks included.
+fn art_has_head_of<'a>(r: &Reader<'_>, lost: &std::collections::HashSet<String>, art: impl Iterator<Item = &'a Node>) -> bool {
+    let mut found = false;
+    if !lost.is_empty() {
+        art.for_each(|n| vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| found |= has_head_of(r, lost, &n.appearance.items)));
+    }
+    found
 }
 
 /// Keep notes on the names in use: the objects' names `used`, the links `paints` with the names the file
@@ -885,6 +920,7 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         .into_iter()
         .chain(pattern_appearance_note(&r, &added, &renamed))
         .chain(r.definitions_note())
+        .chain(pattern_styles_note(&r, &added, &renamed))
         .map(str::to_owned)
         .collect();
     Some(PaletteSwatches { swatches, groups, patterns: added, images, notes })
@@ -952,6 +988,10 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
         notes.extend(pattern_appearance_note(&r, &added, &renamed).map(str::to_owned));
     }
     notes.extend(r.definitions_note().map(str::to_owned));
+    if !notes.iter().any(|w| w == STYLES_PAST_LIMIT) {
+        let head = art_has_head_of(&r, &r.symbol_styles_past_limit, lib.iter().flat_map(|b| b.art())).then_some(STYLES_PAST_LIMIT);
+        notes.extend(head.or_else(|| pattern_styles_note(&r, &added, &renamed)).map(str::to_owned));
+    }
     Some(Brushes { brushes: lib, patterns: added, images, notes })
 }
 
@@ -1017,7 +1057,8 @@ pub struct GraphicStyles {
     pub own_size: bool,
     /// Why no style is read, or the patterned styles that aren't.
     pub warning: Option<String>,
-    /// The styles without a pattern that aren't read, or only in part ([`StyleLosses::notes`]).
+    /// Notes on unread or partial styles without a pattern, and [`STYLES_PAST_LIMIT`] for a kept tile or
+    /// arrowhead.
     pub notes: Vec<String>,
     /// The note when a recovered tile or arrowhead has incomplete appearance.
     pub appearance_note: Option<&'static str>,
@@ -1027,7 +1068,8 @@ pub struct GraphicStyles {
 /// style library has none), as [`read`] makes them, with ids from 1, and the data's declared large
 /// canvas scale (1 when it declares none). `large_canvas`: as [`read`] takes it. The styles are
 /// those the list names before reading stops, and none when the data has no style list or lists no
-/// style this reads. The notes name the styles read in part and those that aren't read.
+/// style this reads. The notes name unread and partial styles and include [`STYLES_PAST_LIMIT`] when it
+/// applies to a kept tile or arrowhead.
 /// `visible_space` is the transform to an EPS's interpreted page, when present.
 /// `pattern_placement_known` allows reusable patterns when the visible pages have a common basis.
 /// `mode`: as [`palette`] takes it. If a nonempty style list yields no styles, the result carries
@@ -1140,15 +1182,11 @@ pub fn graphic_styles(
     paints.extend(styles.iter().flat_map(|s| s.appearance.items.iter().flat_map(|item| paint_links(item.paint()))));
     paints.extend(swatches.iter().map(|s| (None, s.name.as_str())));
     absorb_used(names, &mut r, &used, &paints, &[]);
-    let arrow_appearance_left_out = !r.symbol_appearance_left_out.is_empty()
-        && styles.iter().flat_map(|style| &style.appearance.items).any(|item| {
-            let AppearanceItem::Stroke(stroke) = item else { return false };
-            [&stroke.start_arrow, &stroke.end_arrow].into_iter().flatten().any(|arrow| {
-                matches!(arrow, Arrowhead::Custom(head)
-                    if r.symbol_names.get(&head.name).is_some_and(|name| r.symbol_appearance_left_out.contains(name)))
-            })
-        });
-    let appearance_note = arrow_appearance_left_out.then_some(APPEARANCE_LEFT_OUT).or_else(|| pattern_appearance_note(&r, &shown.patterns, &renamed));
+    let arrow_of = |lost| styles.iter().any(|style| has_head_of(&r, lost, &style.appearance.items));
+    let appearance_note =
+        arrow_of(&r.symbol_appearance_left_out).then_some(APPEARANCE_LEFT_OUT).or_else(|| pattern_appearance_note(&r, &shown.patterns, &renamed));
+    let styles_note =
+        arrow_of(&r.symbol_styles_past_limit).then_some(STYLES_PAST_LIMIT).or_else(|| pattern_styles_note(&r, &shown.patterns, &renamed));
     GraphicStyles {
         styles,
         patterns: shown.patterns,
@@ -1157,7 +1195,7 @@ pub fn graphic_styles(
         canvas_scale: r.canvas_scale,
         own_size: r.symbols_own_size,
         warning,
-        notes,
+        notes: notes.into_iter().chain(styles_note.map(str::to_owned)).collect(),
         appearance_note,
     }
 }
@@ -1218,7 +1256,7 @@ pub struct Symbols {
     pub blends_drawn: bool,
     /// The note when definitions of symbols, patterns or brush art were left out for a limit.
     pub limit_note: Option<&'static str>,
-    /// The notes on the look of type in the definitions that was left out for a limit.
+    /// Notes on text appearance left out of definitions, and [`STYLES_PAST_LIMIT`] for the symbols kept.
     pub text_notes: Vec<&'static str>,
 }
 
@@ -1332,7 +1370,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: i
     absorb_used(names, &mut r, &used, &paints, &[]);
     let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
     let appearance_note = symbols.iter().any(|(s, _)| r.symbol_appearance_left_out.contains(&s.name)).then_some(APPEARANCE_LEFT_OUT);
-    let text_notes = r.definition_text_notes().collect();
+    let styles_note = symbols.iter().any(|(s, _)| r.symbol_styles_past_limit.contains(&s.name)).then_some(STYLES_PAST_LIMIT);
+    let text_notes = r.definition_text_notes().chain(styles_note).collect();
     Some(Symbols {
         symbols,
         guides_warning,
@@ -2702,20 +2741,21 @@ impl<'a> Reader<'a> {
         let settings_unread = brush::settings_unread(&drafts, &self.brushes_kept.taken, &self.brush_art);
         let (lib, left_out) = brush::finish_brushes(drafts, &self.brushes_kept.taken, &self.brush_art, self.brush_order.as_deref());
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
-        let mut appearance_left_out = false;
+        let (mut appearance_left_out, mut styles_past_limit) = (false, false);
         for (name, art) in &self.brush_art {
             if used.contains(&art.id) {
                 self.drawn_looks += self.brush_art_looks.get(name).copied().unwrap_or(0);
                 appearance_left_out |= self.brush_art_appearance_left_out.contains(name);
+                styles_past_limit |= self.brush_art_styles_past_limit.contains(name);
             }
         }
         let left_out = left_out + self.brushes_unread;
         let mut notes = vec![];
-        if appearance_left_out {
-            if self.defs_only {
-                notes.push(APPEARANCE_LEFT_OUT.to_owned());
-            } else {
-                self.warn(APPEARANCE_LEFT_OUT);
+        for (lost, note) in [(appearance_left_out, APPEARANCE_LEFT_OUT), (styles_past_limit, STYLES_PAST_LIMIT)] {
+            if lost && self.defs_only {
+                notes.push(note.to_owned());
+            } else if lost {
+                self.warn(note);
             }
         }
         if left_out > 0 {
@@ -3040,6 +3080,20 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Give the document its assets, with the art of waiting envelopes and drawn blend steps counted as present.
+    fn apply_assets(&mut self) {
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        let mut held = std::collections::HashSet::new();
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
+            self.warn(super::assets::CUT);
+        }
+    }
+
     pub(super) fn finish(mut self) -> Result<Structure, Unread> {
         self.settle_unclosed();
         // A pending record can move an owner out of the frame that would have dropped it.
@@ -3078,16 +3132,7 @@ impl<'a> Reader<'a> {
         self.settle_waiting_groups();
         self.note_lost_type_masks();
         self.finish_perspective();
-        let mut held = std::collections::HashSet::new();
-        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
-            held.insert(n.id);
-            n.children().into_iter().flatten().for_each(|c| hold(c, held));
-        }
-        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
-        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
-        if super::assets::apply(&mut self.doc, &self.assets, &held) {
-            self.warn(super::assets::CUT);
-        }
+        self.apply_assets();
         self.read_arrowheads(true);
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
@@ -3263,6 +3308,9 @@ impl<'a> Reader<'a> {
         let untagged = self.put_in_profile(&mut doc, brushes.as_mut().map(|(lib, _)| lib), &mut graph_labels.patterns);
         if !self.pattern_appearance_left_out.is_empty() {
             self.warn(APPEARANCE_LEFT_OUT);
+        }
+        if !self.pattern_styles_past_limit.is_empty() {
+            self.warn(STYLES_PAST_LIMIT);
         }
         let mut warnings = self.warnings;
         if let Some((lib, notes)) = brushes {
@@ -4237,6 +4285,25 @@ fn read_variable_sets(sets: &Obj) -> VariableRead {
 
 #[cfg(test)]
 mod tests {
+    /// A guide with text wrap options is no wrap object, on its own or as all that a live object holds.
+    #[test]
+    fn a_guide_is_no_wrap_object() {
+        use super::*;
+
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
+        let mut guide = square(1);
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        let holding = |n: &Node| Node::new(NodeId(9), NodeKind::Intertwine { children: vec![std::sync::Arc::new(n.clone())] });
+        let wraps = |mut n: Node| {
+            n.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            is_wrap_object(&n)
+        };
+        assert_eq!([wraps(holding(&guide)), wraps(holding(&square(2)))], [false, true]);
+        assert_eq!([wraps(guide), wraps(square(2))], [false, true]);
+    }
+
     #[test]
     fn a_large_linked_gradient_keeps_a_placement_beyond_file_rounding() {
         use super::*;

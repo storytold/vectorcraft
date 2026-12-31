@@ -469,22 +469,22 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let requests = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, requests);
     let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
-        app.status(tl!("Cancel did not undo the repeat because another document is active."));
+        app.status("Cancel did not undo the repeat because another document is active.");
         return;
     };
     if st.reverts != reverts {
         return;
     }
     if st.history.step() != step {
-        app.status(tl!("Cancel did not undo the repeat because the history changed after it was made."));
+        app.status("Cancel did not undo the repeat because the history changed after it was made.");
         return;
     }
     if st.undo_group.is_some() || st.interaction.is_some() {
-        app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
+        app.status("Cancel did not undo the repeat because another edit is in progress.");
         return;
     }
     if in_action {
-        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+        app.status("Cancel did not undo the repeat because an Action has recorded it.");
         return;
     }
     let undo_at = app.session.journal.len();
@@ -1015,7 +1015,7 @@ fn previews(command: &str) -> bool {
 /// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
 /// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid, Radial or Mirror repeat
 /// does. The public page for the grid options lists a Preview checkbox; the one for radial and mirror repeats is
-/// VectorCraft's own. A Repeater does not: its options are in Repeater Style.
+/// VectorCraft's own. A Repeater does not: it has a dialog of its own (`repeater_options`).
 fn first_selected_previews(app: &VectorcraftApp) -> bool {
     let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
     let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };

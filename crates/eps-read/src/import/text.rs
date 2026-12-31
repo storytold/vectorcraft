@@ -5,6 +5,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
+use std::str::Chars;
 
 use std::sync::Arc;
 use vectorcraft_color::Paint;
@@ -20,6 +21,7 @@ use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Live, Obj, Op, PsError, Res, ps_err};
 use super::predefined_cmap::Decoded;
 use super::type1::Embedded;
+use super::typed::{Typed, code_groups, mark_codes};
 
 /// The font a program uses before it sets one.
 const DEFAULT_FONT: &str = "Helvetica";
@@ -235,27 +237,38 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 }
 
 /// The installed face for PostScript name `name` (without a subset prefix). The initial lookup's
-/// face wins if its primary PostScript name matches exactly and it matches the supplied `version`
-/// or, when no version is supplied, the supplied page `widths`. With neither, the name suffices.
-/// Otherwise, among [`FontDb::postscript_faces`], prefer faces with any exact PostScript name
+/// face wins if its primary PostScript name matches exactly and it matches what is supplied of
+/// `version` and the page's `widths`. With neither, the name suffices. Otherwise, among [`FontDb::postscript_faces`], prefer faces with any exact PostScript name
 /// match, then faces with any match ignoring ASCII case. If neither group exists, a name that
 /// differs in punctuation is another font (`Machine-Bold` isn't the face named `MachineBold`):
 /// admit only faces that match `version` or match nonempty page `widths` ([`sets_page_widths`],
-/// which compares up to 512 characters). In the selected group, take the first face in `version` if available, or the
-/// first matching `widths` when no version is supplied. Otherwise, take the first face in the group.
+/// which compares up to 512 characters). In the selected group, take the first face in `version`
+/// if available. A later face of that version can replace it if it alone matches `widths` and the
+/// candidate search is complete and its family, style, and version resolve to that face
+/// ([`only_on_page`]). When no version is supplied, take the first face matching `widths`.
+/// If neither rule picks a face, take the first face in the group.
 /// Returns `None` if no face qualifies.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
 pub fn postscript_face(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> Option<Arc<vectorcraft_text::FontFace>> {
-    let db = vectorcraft_text::FontDb::global();
+    postscript_face_in(vectorcraft_text::FontDb::global(), name, version, widths)
+}
+
+/// [`postscript_face`] among the fonts of `db`.
+pub(super) fn postscript_face_in(
+    db: &vectorcraft_text::FontDb,
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
     let found = db.find_postscript(name)?;
     let page = widths.filter(|w| !w.is_empty());
-    let widths = widths.filter(|_| version.is_none());
-    let on_page = |f: &vectorcraft_text::FontFace| widths.is_none_or(|w| sets_page_widths(f, w));
+    let on_page = |f: &vectorcraft_text::FontFace| page.is_none_or(|w| sets_page_widths(f, w));
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let faces = db.postscript_faces(name);
+    let candidates = db.postscript_candidates(name);
+    let faces = candidates.faces();
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
     let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
     let pool = if !named.is_empty() {
@@ -264,15 +277,39 @@ pub fn postscript_face(name: &str, version: Option<&str>, widths: Option<&vector
         in_case
     } else {
         let same_font = |f: &vectorcraft_text::FontFace| version.is_some_and(|v| v == f.version) || page.is_some_and(|w| sets_page_widths(f, w));
-        let confirmed: Vec<_> = faces.into_iter().filter(|f| same_font(f)).collect();
+        let confirmed: Vec<_> = faces.iter().filter(|f| same_font(f)).cloned().collect();
         if confirmed.is_empty() {
             return None;
         }
         confirmed
     };
-    let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
-    let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
-    in_version.or_else(by_widths).or_else(|| pool.into_iter().next())
+    let chosen = match version {
+        Some(version) => {
+            let in_version: Vec<_> = pool.iter().filter(|f| f.version == version).collect();
+            page.and_then(|w| only_on_page(db, &in_version, w, || candidates.is_complete(db))).or_else(|| in_version.first().copied().cloned())
+        }
+        None => pool.iter().find(|f| on_page(f)).cloned(),
+    };
+    chosen.or_else(|| pool.into_iter().next())
+}
+
+/// The only one of `faces` that sets the characters at the page's `widths` ([`sets_page_widths`]).
+/// Returns a later face only when its family, style, and version resolve to that face in `db`
+/// and the search is `complete` ([`vectorcraft_text::PostscriptCandidates::is_complete`]).
+fn only_on_page(
+    db: &vectorcraft_text::FontDb,
+    faces: &[&Arc<vectorcraft_text::FontFace>],
+    widths: &vectorcraft_pdf::FontWidths,
+    complete: impl FnOnce() -> bool,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
+    let (first, others) = faces.split_first()?;
+    let mut fitting = others.iter().filter(|f| sets_page_widths(f, widths));
+    let only = fitting.next()?;
+    if fitting.next().is_some() || sets_page_widths(first, widths) {
+        return None;
+    }
+    let resolved = db.face_version(&only.family, &only.style, Some(&only.version))?;
+    (resolved.id() == only.id() && complete()).then(|| Arc::clone(only))
 }
 
 /// A font's family and style from its PostScript name, without a subset prefix (`ABCDEF+`) or the
@@ -487,40 +524,7 @@ impl Interp<'_> {
                 let proc = self.pop_proc()?;
                 self.holding_codes(&s, |it| it.cshow(&s, &proc))?;
             }
-            GlyphShow => {
-                let name = self.pop()?;
-                self.spend_bytes(name.text_len())?;
-                let name = name.text().unwrap_or_else(|| Rc::from(""));
-                match self.type3_font() {
-                    Some(font) => {
-                        let start = self.out.drawn.len();
-                        let at = self.user_point()?;
-                        let w = self.type3_glyph(&font, Glyph::Name(name.clone()), at, true)?;
-                        self.g.cur = Some(self.xf() * (at + w));
-                        self.group_glyphs(start, &name);
-                    }
-                    None => {
-                        let ch = if &*name == ".notdef" { None } else { any_char(&name) };
-                        // In a CIDFont only named, the character is set as it is, not read through
-                        // the CMap: one code, in a copy of the composite font.
-                        let named = self.holding_codes(&[0], |it| {
-                            let Some(mut named) = it.named_cid_font()? else { return Ok(false) };
-                            if ch.is_none() && &*name != ".notdef" {
-                                // A glyph that is left out doesn't move the point, also down a column.
-                                it.user_point()?;
-                                it.note_unnamed(&name, ch);
-                                return Ok(true);
-                            }
-                            named.codes.push(0, ch.filter(|c| !c.is_control()));
-                            it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
-                            Ok(true)
-                        })?;
-                        if !named {
-                            self.show_glyph(&name, ch)?;
-                        }
-                    }
-                }
-            }
+            GlyphShow => self.glyph_show()?,
             StringWidth => {
                 let s = self.pop_shown()?;
                 let v = self.width_of(&s)?;
@@ -533,9 +537,15 @@ impl Interp<'_> {
                 self.char_path(&s)?;
             }
             // A glyph procedure gives its width (`w0x w0y` first).
-            SetCacheDevice => self.glyph_width = Some(self.nums::<6>()?[..2].try_into().unwrap_or_default()),
+            SetCacheDevice => {
+                let [x, y, ..] = self.nums::<6>()?;
+                self.glyph_width = Some([x, y]);
+            }
             SetCharWidth => self.glyph_width = Some(self.nums::<2>()?),
-            SetCacheDevice2 => self.glyph_width = Some(self.nums::<10>()?[..2].try_into().unwrap_or_default()),
+            SetCacheDevice2 => {
+                let [x, y, ..] = self.nums::<10>()?;
+                self.glyph_width = Some([x, y]);
+            }
             RootFont => {
                 // Inside a `cshow` procedure the composite font, unless the procedure set a font.
                 let root = match (&self.cshow, &self.g.font) {
@@ -554,10 +564,39 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// Show a glyph by its PostScript name.
+    fn glyph_show(&mut self) -> Res {
+        let name = self.pop()?;
+        self.spend_bytes(name.text_len())?;
+        let name = name.text().unwrap_or_else(|| Rc::from(""));
+        if let Some(font) = self.type3_font() {
+            let start = self.out.drawn.len();
+            let at = self.user_point()?;
+            let w = self.type3_glyph(&font, Glyph::Name(name.clone()), at, true)?;
+            self.g.cur = Some(self.xf() * (at + w));
+            self.group_glyphs(start, &name);
+            return Ok(());
+        }
+        let said = any_text(0, &name);
+        // A named CID font shows these characters without mapping them through the CMap.
+        self.holding_codes(&[0], |it| {
+            it.holding_glyph_chars(said.as_deref(), |it| {
+                let Some(mut named) = it.named_cid_font()? else { return it.show_glyph(&name, said.as_deref()) };
+                if said.is_none() && &*name != ".notdef" {
+                    it.user_point()?;
+                    it.note_unnamed(&name, false);
+                    return Ok(());
+                }
+                named.codes.push(0, shown_chars(said.as_deref()));
+                it.show_named_cid(&named, &Spacing::Plain, Draw::Fill)
+            })
+        })
+    }
+
     /// `f` run with what the show operators hold of string `s` in the current font counted against
     /// the memory budget until `f` returns: the copy of the string, its decoded codes and their
-    /// moves, which stay while the procedure of `cshow` or `kshow` runs. Counted before the string
-    /// is decoded, so a huge one stops the program with an error.
+    /// moves, which stay during `cshow` or `kshow`. Reserve one character per byte before decoding.
+    /// [`Self::with_named_chars`] accounts for expanded glyph names.
     fn holding_codes<T>(&mut self, s: &[u8], f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         let composite = self.g.font.as_ref().is_some_and(|font| font_type(&font.borrow()) == Some(0.0));
         let (code, copy) = match self.named_cid_parts() {
@@ -571,6 +610,18 @@ impl Interp<'_> {
         let r = f(self);
         self.unalloc(held);
         r
+    }
+
+    /// Hold the extra characters of a glyph shown by name.
+    fn holding_glyph_chars<T>(&mut self, text: Option<&str>, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let bytes = extra_char_bytes(shown_chars(text).count());
+        if bytes == 0 {
+            return f(self);
+        }
+        self.alloc(bytes)?;
+        let result = f(self);
+        self.unalloc(bytes);
+        result
     }
 
     /// `cshow`: procedure `proc` run for each character of `s`, which it shows or places: it gets
@@ -693,7 +744,7 @@ impl Interp<'_> {
                 let (_, f1) = self.font()?;
                 return Ok(glyphs.iter().map(|g| f1 * Point::new(g.width, 0.0) - f1 * Point::ZERO).sum());
             }
-            return Ok(self.set_type(s, Point::ZERO)?.2);
+            return self.set_type(s, Point::ZERO, Draw::No);
         };
         let mut w = Vec2::ZERO;
         for &code in s {
@@ -877,7 +928,8 @@ impl Interp<'_> {
     /// up there to learn whether the font has it (`/CharStrings get /Agrave known`). It lists
     /// `.notdef` and the names of [`GlyphNames`] whose character the face type in the font is set in
     /// has a glyph for, each with an empty string. Each font has a dictionary of its own, as a
-    /// program can change it.
+    /// program can change it. The thousands of names that only the Adobe Glyph List has are found when a
+    /// program asks for one ([`Self::glyph_listed`]).
     fn char_strings(&mut self, name: &str) -> Res<DictRef> {
         // Finding the font costs about what it does when type is laid out in it (`set_text_in`), and
         // finding the family and the style in its name reads each byte many times.
@@ -893,7 +945,30 @@ impl Interp<'_> {
         });
         let d = d.clone();
         self.alloc(d.capacity() * std::mem::size_of::<(Key, Obj)>())?;
-        Ok(DictRef::new(d))
+        let d = DictRef::new(d);
+        if let Some(face) = face.filter(|_| names == GlyphNames::Any) {
+            self.alloc(std::mem::size_of::<(DictRef, Arc<vectorcraft_text::FontFace>, DictRef)>())?;
+            self.named_faces.push((d.clone(), face, DictRef::new(Dict::new())));
+        }
+        Ok(d)
+    }
+
+    /// Does dictionary `d`, which lacks key `key`, stand for the `CharStrings` of a font that the file only
+    /// names ([`Self::char_strings`]) and that has a glyph of that name in the Adobe Glyph List? `known`,
+    /// `get`, `load` and `where` find such a name; `forall` and `length` don't count it. The dictionary returned is where
+    /// `undef` puts the name to remove it.
+    pub(super) fn glyph_listed(&mut self, d: &DictRef, key: &Key) -> Res<Option<DictRef>> {
+        let Key::Name(name) = key else { return Ok(None) };
+        if self.named_faces.is_empty() || too_long(name) {
+            return Ok(None);
+        }
+        self.spend(1 + self.named_faces.len().div_ceil(16) as u64)?;
+        let Some((_, face, removed)) = self.named_faces.iter().find(|(strings, ..)| strings.same(d)) else { return Ok(None) };
+        // The dictionary was made with those of these names that the font has: one it lacks, the font
+        // lacks or the program has removed.
+        let made_with = READ_NAMES.binary_search_by(|(listed, _)| (*listed).cmp(&**name)).is_ok();
+        let listed = !made_with && !removed.borrow().contains_key(key) && super::glyph_list::char_named(name).is_some_and(|c| face.covers(c));
+        Ok(listed.then(|| removed.clone()))
     }
 
     /// Font name `name` as a CIDFont's name and the name of a predefined CMap other than a Unicode
@@ -960,53 +1035,125 @@ impl Interp<'_> {
         Ok((name, font_matrix(&f, 0.001) * Affine::scale(units(&f))))
     }
 
-    /// `s` (read as Latin-1) set in the current font at user point `at`: point type placed there,
-    /// its layout in text space, and how far it moves the current point (user space).
-    fn set_type(&mut self, s: &[u8], at: Point) -> Res<(TextObject, TextLayout, Vec2)> {
-        // Every byte is read, also the control codes left out of the type (a new string's zeros).
+    /// Measure or outline named-font text, keeping groups in the file's order. It moves the point as far as
+    /// showing the text does, which measures the letters as they join.
+    fn set_type(&mut self, s: &[u8], at: Point, draw: Draw) -> Res<Vec2> {
         self.spend(s.len() as u64)?;
-        let text: String = self.named_chars(s).into_iter().filter(|c| !c.is_control()).collect();
-        self.set_text(&text, at)
+        self.with_named_chars(s, |it, codes| {
+            let typed = Typed::of(&codes.text, &codes.codes, false);
+            if typed.in_place {
+                return it.set_type_part(&typed, at, draw);
+            }
+            let (t, layout, moved) = it.set_text(&typed, at)?;
+            if draw == Draw::No {
+                return Ok(moved);
+            }
+            // Each group is outlined alone, where `show` places it: past the joined letters before it.
+            let (_, f1) = it.font()?;
+            let size = t.runs.first().map_or(1.0, |r| r.style.size);
+            let natural = advances(&typed, &layout, None, size);
+            drop(layout);
+            let mut pen = at;
+            let mut natural = natural.iter();
+            let mut chars = codes.text.chars();
+            for (range, n) in code_groups(&codes.text, &codes.codes) {
+                let part = take_chars(&mut chars, n);
+                let own = codes.codes.get(range).unwrap_or_default();
+                it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
+                let along = natural.by_ref().take(n).sum::<f64>() / size;
+                pen += f1 * Point::new(along, 0.0) - f1 * Point::ZERO;
+            }
+            it.g.cur = Some(it.xf() * (at + moved));
+            Ok(moved)
+        })
     }
 
-    /// The character each code of `s` stands for in the current font (one found by name, whose
-    /// program isn't in the file): the one its glyph name says (the standard encodings by their
-    /// codes' names; Symbol's and ITC Zapf Dingbats' names as [`super::symbol`] lists them), else the
-    /// code read as Latin-1.
-    fn named_chars(&self, s: &[u8]) -> Vec<char> {
-        let Some(font) = self.g.font.clone() else { return s.iter().map(|b| char::from(*b)).collect() };
+    /// Lay out one part and add its outlines when requested.
+    fn set_type_part(&mut self, typed: &Typed, at: Point, draw: Draw) -> Res<Vec2> {
+        let set = self.set_text(typed, at)?;
+        let moved = set.2;
+        if draw == Draw::Path {
+            self.outline_type(set, at)?;
+        }
+        Ok(moved)
+    }
+
+    /// Hold decoded characters and their buffers until the operation returns.
+    fn with_named_chars<T>(&mut self, s: &[u8], f: impl FnOnce(&mut Self, &Decoded) -> Res<T>) -> Res<T> {
+        let mut extra = 0;
+        let result = self.named_chars(s, &mut extra).and_then(|codes| f(self, &codes));
+        self.unalloc(extra);
+        result
+    }
+
+    /// The codes of `s` with the characters each stands for in the current font (one found by name, whose
+    /// program isn't in the file): those its glyph name says ([`any_text`]; the standard encodings by
+    /// their codes' names), none for the name of a character that never shows
+    /// ([`super::glyph_list::never_shows`]), else the code read as Latin-1. Control characters are left out.
+    fn named_chars(&mut self, s: &[u8], extra: &mut usize) -> Res<Decoded> {
+        let mut codes = Decoded { text: String::with_capacity(s.len()), codes: Vec::with_capacity(s.len()) };
+        let latin = |code: u8| Some(char::from(code)).filter(|c| !c.is_control());
+        let Some(font) = self.g.font.clone() else {
+            for &code in s {
+                codes.push(u32::from(code), latin(code));
+            }
+            return Ok(codes);
+        };
         let f = font.borrow();
         let standard = f.get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         // Symbol and ITC Zapf Dingbats show nothing for the codes their encoding leaves out.
         let left_out = super::symbol::left_out(&f);
-        s.iter()
-            .map(|&code| {
-                let mut name = glyph_name(&f, code);
-                if &*name == ".notdef"
-                    && let Some(iso) = standard
-                {
-                    name = Rc::from(standard_name(code, iso));
-                }
-                match &*name {
-                    ".notdef" if left_out.is_some_and(|gaps| gaps[usize::from(code)]) => '\0',
-                    ".notdef" => char::from(code),
-                    n => named_char(code, n).or_else(|| super::symbol::char_named(n)).unwrap_or(char::from(code)),
-                }
-            })
-            .collect()
+        for &code in s {
+            let mut name = glyph_name(&f, code);
+            if &*name == ".notdef"
+                && let Some(iso) = standard
+            {
+                name = Rc::from(standard_name(code, iso));
+            }
+            let value = u32::from(code);
+            match &*name {
+                ".notdef" if left_out.is_some_and(|gaps| gaps.get(usize::from(code)) == Some(&true)) => codes.push(value, None),
+                ".notdef" => codes.push(value, latin(code)),
+                n => match any_text(code, n) {
+                    Some(text) => {
+                        let chars = shown_chars(Some(&text));
+                        let bytes = extra_char_bytes(chars.clone().count());
+                        if bytes != 0 {
+                            self.alloc(bytes)?;
+                            *extra += bytes;
+                        }
+                        codes.push(value, chars);
+                    }
+                    // The name says a character, but none that shows.
+                    None if glyph_char(n).is_some() => codes.push(value, None),
+                    None => codes.push(value, latin(code)),
+                },
+            }
+        }
+        Ok(codes)
     }
 
-    /// [`Self::set_type`] for the characters `text`.
-    fn set_text(&mut self, text: &str, at: Point) -> Res<(TextObject, TextLayout, Vec2)> {
-        self.set_text_in(text, at, false)
+    /// Lay out the characters for measuring or outlining.
+    fn set_text(&mut self, typed: &Typed, at: Point) -> Res<(TextObject, TextLayout, Vec2)> {
+        // Match how `show` places reordered letters and letters that share a code.
+        let placed = typed.is_turned() || typed.codes.iter().any(|&(_, n)| n > 1);
+        let (mut t, layout, moved) = if placed { self.set_placed_text(typed, at, false) } else { self.set_text_in(typed, at, false) }?;
+        // The layout sets the spaces at the left end of a right-to-left line before its start.
+        let left = layout.glyphs.iter().map(|g| g.origin.x).fold(0.0, f64::min);
+        if typed.is_right_to_left() && left < 0.0 {
+            t.xf *= Affine::translate((-left, 0.0));
+        }
+        Ok((t, layout, moved))
     }
 
-    /// [`Self::set_text`], as vertical type when `vertical`: a column anchored at `at`, the top
+    /// The characters `typed` as [`Self::set_text`] sets them, as vertical type when `vertical`: a column
+    /// anchored at `at`, the top
     /// center of its first em box, that moves the current point down the column by the layout's
     /// advances. In vertical writing the current point is a glyph's origin 1, by default half its
     /// width across and 880 units of 1000 above its origin 0 (PDF Reference 1.7, §5.6.3 "Glyph
     /// Metrics in CIDFonts", `DW2`).
-    fn set_text_in(&mut self, text: &str, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
+    fn set_text_in(&mut self, typed: &Typed, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
+        let text = typed.text.as_str();
         self.spend(layout_work(text.len()))?;
         self.spend_bytes(super::graphics::paint_bytes(&self.g.paint))?;
         let (name, f1) = self.font()?;
@@ -1020,12 +1167,12 @@ impl Interp<'_> {
         let style = CharStyle { font_family, font_style, font_version, font_postscript, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
+        typed.direct(&mut t);
         let layout = self.lay_out(&mut t)?;
         t.xf = m * Affine::scale_non_uniform(1.0 / size, -1.0 / size);
         t.cached_bounds = Some(layout.bounds);
-        let adv: f64 = layout.glyphs.iter().map(|g| g.advance).sum();
-        let moved = if vertical { Point::new(0.0, -adv / size) } else { Point::new(adv / size, 0.0) };
-        Ok((t, layout, f1 * moved - f1 * Point::ZERO))
+        let moved = layout_move(f1, &layout, size, vertical);
+        Ok((t, layout, moved))
     }
 
     /// The layout of point type `t` with each character as wide as its font says: a font program's
@@ -1047,17 +1194,21 @@ impl Interp<'_> {
     /// [`Self::set_text_in`] for characters the file places one by one: where the layout joins
     /// characters in a ligature, the type is set without ligatures, so each character has its own
     /// advance.
-    fn set_placed_text(&mut self, text: &str, at: Point, vertical: bool) -> Res<(TextObject, TextLayout)> {
-        let (mut t, mut layout, _) = self.set_text_in(text, at, vertical)?;
-        let glyph_starts: std::collections::HashSet<usize> = layout.glyphs.iter().map(|g| g.byte).collect();
-        if text.char_indices().any(|(b, _)| !glyph_starts.contains(&b)) {
+    fn set_placed_text(&mut self, typed: &Typed, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
+        let (mut t, mut layout, mut moved) = self.set_text_in(typed, at, vertical)?;
+        let size = t.runs.first().map_or(1.0, |run| run.style.size);
+        for feature in ["-liga", "-rlig"] {
+            if !has_ligature(typed, &layout, feature == "-rlig") {
+                break;
+            }
             for run in &mut t.runs {
-                run.style.features.push("-liga".into());
+                run.style.features.push(feature.into());
             }
             layout = self.lay_out(&mut t)?;
             t.cached_bounds = Some(layout.bounds);
+            moved = layout_move(self.font()?.1, &layout, size, vertical);
         }
-        Ok((t, layout))
+        Ok((t, layout, moved))
     }
 
     /// `show`: point type at the current point, which moves past it.
@@ -1080,25 +1231,25 @@ impl Interp<'_> {
         self.spend(s.len() as u64)?;
         let plain = self.type42_plain(s)?;
         // Each code's character, if it has one that shows (control codes don't).
-        let chars = match &plain {
-            Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
-            None => self.named_chars(s).into_iter().map(Some).collect(),
-        };
-        self.show_chars(plain, chars, s, spacing)
+        if let Some((_, glyphs)) = &plain {
+            let codes = plain_codes(glyphs, s);
+            return self.show_chars(plain, &codes, s, spacing);
+        }
+        self.with_named_chars(s, |it, codes| it.show_chars(None, codes, s, spacing))
     }
 
-    /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
-    /// the glyph of that name in the font program the file carries, else `ch` as it is. A name that says no
+    /// `glyphshow` of glyph `name`, which says characters `text`, in a font that isn't a Type 3 font:
+    /// the glyph of that name in the font program the file carries, else `text` as it is. A name that says no
     /// character is left out there, with a warning.
-    fn show_glyph(&mut self, name: &str, ch: Option<char>) -> Res {
+    fn show_glyph(&mut self, name: &str, text: Option<&str>) -> Res {
         self.spend(16)?;
         let carried = match self.g.font.clone() {
             Some(font) => self.embedded(&font)?.map(|data| (font, data)),
             None => None,
         };
         let Some((font, data)) = carried else {
-            self.show_chars(None, vec![ch], &[0], &Spacing::Plain)?;
-            self.note_unnamed(name, ch);
+            self.show_chars(None, &one_code(text), &[0], &Spacing::Plain)?;
+            self.note_unnamed(name, text.is_some());
             return Ok(());
         };
         let said = named_char(0, name);
@@ -1108,21 +1259,22 @@ impl Interp<'_> {
         };
         let glyph = Plain { ch: said.or_else(|| data.char_of(gid)), gid, width: data.advance(gid) };
         self.spend(data.take_work())?;
-        let ch = glyph.ch;
-        self.show_chars(Some((data, vec![glyph])), vec![ch], &[0], &Spacing::Plain)
+        let glyphs = vec![glyph];
+        let codes = plain_codes(&glyphs, &[0]);
+        self.show_chars(Some((data, glyphs)), &codes, &[0], &Spacing::Plain)
     }
 
-    /// Glyph `name`, shown by name in a font that the file only names, is left out when it says no character
-    /// (`ch`). `.notdef` gives no warning.
-    fn note_unnamed(&mut self, name: &str, ch: Option<char>) {
-        if ch.is_none() && name != ".notdef" {
+    /// Glyph `name`, shown by name in a font that the file only names, is left out unless it says a character
+    /// (`said`). `.notdef` gives no warning.
+    fn note_unnamed(&mut self, name: &str, said: bool) {
+        if !said && name != ".notdef" {
             self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, Draw::Fill);
         }
     }
 
-    /// [`Self::show_plain`] for codes `s` that stand for `chars`, with the glyphs of the font
+    /// [`Self::show_plain`] for `codes`, which are those of `s` with their characters, with the glyphs of the font
     /// program the font carries, if it carries one.
-    fn show_chars(&mut self, plain: Option<(Embedded, Vec<Plain>)>, chars: Vec<Option<char>>, s: &[u8], spacing: &Spacing) -> Res {
+    fn show_chars(&mut self, plain: Option<(Embedded, Vec<Plain>)>, codes: &Decoded, s: &[u8], spacing: &Spacing) -> Res {
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         if let Some((data, glyphs)) = &plain
@@ -1141,13 +1293,9 @@ impl Interp<'_> {
             },
             None => None,
         };
-        let mut codes = Decoded::default();
-        for (c, &code) in chars.into_iter().zip(s) {
-            codes.push(u32::from(code), c.filter(|c| !c.is_control()));
-        }
         let widths: Option<Vec<Option<f64>>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| Some(g.width)).collect());
         let made = Made { draw: Draw::Fill, shown: &mut vec![] };
-        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept: kept.as_deref() }), spacing, false, s, made).map(drop)
+        self.show_codes(codes, widths.as_deref().map(|of| Widths { of, kept: kept.as_deref() }), spacing, false, s, made).map(drop)
     }
 
     /// Whether some of `glyphs` in font program `data` stand for no character, so that only their
@@ -1279,7 +1427,8 @@ impl Interp<'_> {
         let (_, f1) = self.font()?;
         let text = &codes.text;
         let xf = self.xf();
-        let (mut t, layout) = self.set_placed_text(text, at, vertical)?;
+        let typed = Typed::of(text, &codes.codes, vertical);
+        let (mut t, layout, _) = self.set_placed_text(&typed, at, vertical)?;
         if kept && !widths.is_some_and(|w| w.falls_back(&codes.codes)) {
             // The font kept from the file has its glyphs' widths and no kerning. Characters shown in
             // the fallback font keep the Kerning of 0 their widths are measured with.
@@ -1289,7 +1438,7 @@ impl Interp<'_> {
         let shading = self.g.shading.clone();
         let paints = !self.g.paint.is_none() && !self.g.null;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
-        let natural = advances(text, &layout, &codes.codes, widths, size);
+        let natural = advances(&typed, &layout, widths, size);
         // Not held while `kshow`'s procedure runs.
         drop(layout);
         // Each code's move (user space) and that move in text space, along the baseline (down the
@@ -1332,116 +1481,157 @@ impl Interp<'_> {
         let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
         // Codes without a character are missing where the string shows.
         shown.extend(codes.codes.iter().enumerate().filter(|(_, (_, n))| painted && !across && *n == 0).map(|(i, _)| i..i + 1));
-        // What the copy of its paint that each run of a type object has takes.
-        let paint_of_run = |t: &TextObject| t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill));
-        // How many text objects this adds to the art.
-        let mut pushed = 0;
-        if across {
-            // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
-            let mut pen = at;
-            let mut chars = text.chars();
-            for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
-                let c: String = chars.by_ref().take(n).collect();
-                let mut place = |interp: &mut Self| -> Res<bool> {
-                    let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
-                    painted |= visible;
-                    if !visible || c.trim().is_empty() {
-                        return Ok(visible && n == 0);
-                    }
-                    let (mut t, ..) = interp.set_text_in(&c, pen, vertical)?;
-                    if draw == Draw::Path {
-                        interp.type_path(&t)?;
-                        return Ok(true);
-                    }
-                    if kept {
-                        super::file_fonts::mark(&mut t);
-                    }
-                    let bytes = paint_of_run(&t);
-                    interp.keep(bytes)?;
-                    let added = interp.push_type(t, interp.g.shading.clone())?;
-                    if added {
-                        pushed += 1;
-                    } else {
-                        interp.unalloc(bytes);
-                    }
-                    Ok(added)
-                };
-                let placed = match appearances.next() {
-                    Some(appearance) => appearance.apply(self, place),
-                    None => place(self),
-                }?;
-                if placed {
-                    shown.push(i..i + 1);
-                }
-                pen += *d;
-            }
+        let line = CodeLine { at, vertical, widths, moves: &moves, xf };
+        let made = Made { draw, shown };
+        let pushed = if across {
+            self.place_codes_across(codes, line, appearances, made, &mut painted)?
         } else if painted && !text.trim().is_empty() {
             drop(appearances);
-            let stretches = stretches(&codes.codes, &moves, &natural, size);
-            // Each stretch has a copy of the paint.
-            let copied = paint_of_run(&t);
-            // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
-            // have changed the paint and the matrix since.
-            let (mut whole, blank) = if stretches.len() == 1 {
-                (Some((t, natural)), None)
-            } else {
-                let mut t = t;
-                for run in &mut t.runs {
-                    run.text.clear();
-                }
-                (None, Some(t))
-            };
-            let mut chars = text.chars();
-            for stretch in stretches {
-                let part: String = chars.by_ref().take(stretch.chars).collect();
-                if part.trim().is_empty() {
-                    continue;
-                }
-                let own = codes.codes.get(stretch.codes.clone()).unwrap_or_default();
-                self.keep(copied)?;
-                let (mut t, natural) = match (whole.take(), &blank) {
-                    (Some(set), _) => set,
-                    (None, Some(blank)) => {
-                        self.spend(layout_work(part.len()))?;
-                        self.spend_bytes(copied)?;
-                        let mut t = blank.clone();
-                        if let Some(run) = t.runs.first_mut() {
-                            run.text.clone_from(&part);
-                        }
-                        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
-                        t.cached_bounds = Some(layout.bounds);
-                        let widths = widths.map(|w| w.part(stretch.codes.clone()));
-                        (t, advances(&part, &layout, own, widths, size))
-                    }
-                    (None, None) => break,
-                };
-                let mut kept_bytes = copied;
-                let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
-                if kept {
-                    super::file_fonts::mark(&mut t);
-                }
-                let lead = stretch.lead + track(self, &mut t, own, own_moves, &natural, size, &mut kept_bytes)?;
-                if lead != Vec2::ZERO {
-                    t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
-                }
-                if draw == Draw::Path {
-                    self.type_path(&t)?;
-                    // The path has only the outlines of the type.
-                    self.unalloc(kept_bytes);
-                    shown.push(stretch.codes);
-                } else if self.push_type(t, shading.clone())? {
-                    pushed += 1;
-                    shown.push(stretch.codes);
-                } else {
-                    self.unalloc(kept_bytes);
-                }
-            }
-        }
+            self.place_code_stretches(line, (t, natural, typed), shading, made)?
+        } else {
+            0
+        };
         if let Some(after) = self.out.drawn.get_mut(start..) {
             after.rotate_right(pushed);
         }
         self.g.cur = Some(self.xf() * (at + total));
         Ok(painted)
+    }
+
+    /// Place codes whose moves cross the baseline.
+    fn place_codes_across(
+        &mut self,
+        codes: &Decoded,
+        line: CodeLine<'_>,
+        mut appearances: KernAppearances,
+        made: Made,
+        painted: &mut bool,
+    ) -> Res<usize> {
+        let CodeLine { at, vertical, widths, moves, .. } = line;
+        let Made { draw, shown } = made;
+        let kept = widths.is_some_and(|w| w.kept.is_some());
+        let mut pushed = 0;
+        // Moves across the baseline (`yshow`, `xyshow`): each character where the file puts it.
+        let mut pen = at;
+        let mut chars = codes.text.chars();
+        for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
+            let c: String = chars.by_ref().take(n).collect();
+            let mut place = |interp: &mut Self| -> Res<bool> {
+                let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
+                *painted |= visible;
+                if !visible || c.trim().is_empty() {
+                    return Ok(visible && n == 0);
+                }
+                let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &[(0, n)], vertical), pen, vertical)?;
+                if draw == Draw::Path {
+                    interp.type_path(&t)?;
+                    return Ok(true);
+                }
+                if kept {
+                    super::file_fonts::mark(&mut t);
+                }
+                let bytes = run_paint_bytes(&t);
+                interp.keep(bytes)?;
+                let added = interp.push_type(t, interp.g.shading.clone())?;
+                if added {
+                    pushed += 1;
+                } else {
+                    interp.unalloc(bytes);
+                }
+                Ok(added)
+            };
+            let placed = match appearances.next() {
+                Some(appearance) => appearance.apply(self, place),
+                None => place(self),
+            }?;
+            if placed {
+                shown.push(i..i + 1);
+            }
+            pen += *d;
+        }
+        Ok(pushed)
+    }
+
+    /// Place stretches along the baseline.
+    fn place_code_stretches(
+        &mut self,
+        line: CodeLine<'_>,
+        set: (TextObject, Vec<f64>, Typed<'_>),
+        shading: Option<(DictRef, Affine)>,
+        made: Made,
+    ) -> Res<usize> {
+        let CodeLine { vertical, widths, moves, xf, .. } = line;
+        let Made { draw, shown } = made;
+        let kept = widths.is_some_and(|w| w.kept.is_some());
+        let (t, natural, typed) = set;
+        let size = t.runs.first().map_or(1.0, |r| r.style.size);
+        let typed_text = typed.shown();
+        let codes = typed.codes;
+        let stretches = ordered_stretches(&typed, moves, &natural, size, vertical, kept);
+        let mut pushed = 0;
+        // Each stretch has a copy of the paint.
+        let copied = run_paint_bytes(&t);
+        // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
+        // have changed the paint and the matrix since.
+        let (mut whole, blank) = if stretches.len() == 1 {
+            (Some((t, natural, typed)), None)
+        } else {
+            let mut t = t;
+            for run in &mut t.runs {
+                run.text.clear();
+            }
+            (None, Some(t))
+        };
+        let mut chars = typed_text.chars();
+        for stretch in stretches {
+            let part = take_chars(&mut chars, stretch.chars);
+            if part.trim().is_empty() {
+                continue;
+            }
+            let own = codes.get(stretch.codes.clone()).unwrap_or_default();
+            self.keep(copied)?;
+            let (mut t, natural, typed) = match (whole.take(), &blank) {
+                (Some(set), _) => set,
+                (None, Some(blank)) => {
+                    self.spend(layout_work(part.len()))?;
+                    self.spend_bytes(copied)?;
+                    let mut t = blank.clone();
+                    let typed = Typed::of(part, own, vertical);
+                    if let Some(run) = t.runs.first_mut() {
+                        run.text.clone_from(&typed.text);
+                    }
+                    typed.direct(&mut t);
+                    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+                    t.cached_bounds = Some(layout.bounds);
+                    let widths = widths.map(|w| w.part(stretch.codes.clone()));
+                    let natural = advances(&typed, &layout, widths, size);
+                    (t, natural, typed)
+                }
+                (None, None) => break,
+            };
+            let mut kept_bytes = copied;
+            let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
+            if kept {
+                super::file_fonts::mark(&mut t);
+            }
+            let over_spaces = typed.before_start(own_moves.iter().map(|m| m.0));
+            let lead = stretch.lead + over_spaces + track(self, &mut t, &typed, own_moves, &natural, size, &mut kept_bytes)?;
+            if lead != Vec2::ZERO {
+                t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
+            }
+            if draw == Draw::Path {
+                self.type_path(&t)?;
+                // The path has only the outlines of the type.
+                self.unalloc(kept_bytes);
+                shown.push(stretch.codes);
+            } else if self.push_type(t, shading.clone())? {
+                pushed += 1;
+                shown.push(stretch.codes);
+            } else {
+                self.unalloc(kept_bytes);
+            }
+        }
+        Ok(pushed)
     }
 
     /// Adds type `t`, painted as in the document, to the art: the gradients and patterns of
@@ -1672,8 +1862,7 @@ impl Interp<'_> {
             return Ok(());
         }
         let at = self.user_point()?;
-        let set = self.set_type(s, at)?;
-        self.outline_type(set, at)
+        self.set_type(s, at, Draw::Path).map(drop)
     }
 
     /// The glyph outlines of type set at user point `at` ([`Self::set_text`]) added to the path, and the current
@@ -1687,6 +1876,30 @@ impl Interp<'_> {
         self.g.cur = Some(self.xf() * (at + moved));
         Ok(())
     }
+}
+
+/// Find letters that share a glyph, optionally only across code boundaries.
+fn has_ligature(typed: &Typed, layout: &TextLayout, across_codes: bool) -> bool {
+    use vectorcraft_text::retype::is_nonspacing_mark;
+
+    let starts: HashSet<usize> = layout.glyphs.iter().map(|g| g.byte).collect();
+    let mut letters = typed.text.char_indices().skip(1);
+    if !across_codes {
+        return letters.any(|(byte, c)| !is_nonspacing_mark(c) && !starts.contains(&byte));
+    }
+    let mut crossed = false;
+    letters.zip(typed.code_starts().skip(1)).any(|((byte, c), start)| {
+        crossed = (crossed || start) && !starts.contains(&byte);
+        crossed && !is_nonspacing_mark(c)
+    })
+}
+
+/// How far type at size `size` in a font of matrix `f1`, laid out as `layout`, moves the current point (user
+/// space): by its advances, down the column when `vertical`.
+fn layout_move(f1: Affine, layout: &TextLayout, size: f64, vertical: bool) -> Vec2 {
+    let adv = layout.glyphs.iter().map(|g| g.advance).sum::<f64>() / size;
+    let moved = if vertical { Point::new(0.0, -adv) } else { Point::new(adv, 0.0) };
+    f1 * moved - f1 * Point::ZERO
 }
 
 /// The operations laying out type of `len` bytes counts as. It costs about as much as 300, and 64
@@ -2631,7 +2844,7 @@ impl Interp<'_> {
             (false, Ems::All) => Point::new(n, 0.0),
             (false, _) => {
                 let blank: f64 = codes.codes.iter().filter_map(|&(_, n)| ems.width(n)).sum();
-                let (t, layout) = self.set_placed_text(&codes.text, Point::ZERO, false)?;
+                let (t, layout, _) = self.set_placed_text(&Typed::of(&codes.text, &codes.codes, false), Point::ZERO, false)?;
                 let size = t.runs.first().map_or(1.0, |r| r.style.size);
                 Point::new(layout.glyphs.iter().map(|g| g.advance).sum::<f64>() / size + blank, 0.0)
             }
@@ -2683,7 +2896,7 @@ impl Interp<'_> {
             }
             // A CID stands for no character (its code is only the CID's low byte).
             if g.cid.is_none() {
-                text.extend(g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), any_char));
+                text.extend(g.name.as_deref().map_or_else(|| code_text(&g.font.borrow(), g.code), |name| any_text(0, name)));
             }
         }
         let name = self.glyph_group_name(text);
@@ -2734,9 +2947,9 @@ impl Interp<'_> {
             self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
             return Ok(Vec2::ZERO);
         }
-        // Set as type in the descendant's font, under the composite font's matrix: the character that the
-        // glyph name says, else the one that the descendant's encoding gives the code.
-        let said = g.name.as_deref().map(|n| named_char(0, n).or_else(|| super::symbol::char_named(n)));
+        // Set as type in the descendant's font, under the composite font's matrix: the characters that the
+        // glyph name says, else those that the descendant's encoding gives the code.
+        let said = g.name.as_deref().map(|name| any_text(0, name));
         if said == Some(None) {
             self.note_left_out(Unsure { no_glyph: true, ..Unsure::default() }, paint);
             return Ok(Vec2::ZERO);
@@ -2745,7 +2958,7 @@ impl Interp<'_> {
         let held = font_bytes(&g.font);
         let saved = self.g.font.replace(sized);
         let r = match said.flatten() {
-            Some(c) => self.named_glyph(c, at, paint),
+            Some(text) => self.holding_glyph_chars(Some(&text), |it| it.named_glyph(&text, at, paint)),
             None => self.coded_glyph(g.code, at, paint),
         };
         self.g.font = saved;
@@ -2765,21 +2978,20 @@ impl Interp<'_> {
                 self.g.cur = Some(self.xf() * at);
                 self.char_path(&[code])?;
             }
-            Draw::No => return self.set_type(&[code], at).map(|t| t.2),
+            Draw::No => return self.set_type(&[code], at, Draw::No),
         }
         Ok(self.user_point()? - at)
     }
 
-    /// [`Self::coded_glyph`] for character `c`, which the font's encoding may have no code for.
-    fn named_glyph(&mut self, c: char, at: Point, paint: Draw) -> Res<Vec2> {
+    /// [`Self::coded_glyph`] for a glyph of characters `text`, which the font's encoding may have no code for.
+    fn named_glyph(&mut self, text: &str, at: Point, paint: Draw) -> Res<Vec2> {
+        let codes = one_code(Some(text));
         if paint == Draw::Fill {
             self.g.cur = Some(self.xf() * at);
-            self.show_chars(None, vec![Some(c)], &[0], &Spacing::Plain)?;
+            self.show_chars(None, &codes, &[0], &Spacing::Plain)?;
             return Ok(self.user_point()? - at);
         }
-        // A control character has no glyph.
-        let text = if c.is_control() { String::new() } else { c.to_string() };
-        let set = self.set_text(&text, at)?;
+        let set = self.set_text(&Typed::of(&codes.text, &codes.codes, false), at)?;
         let moved = set.2;
         if paint == Draw::Path {
             self.outline_type(set, at)?;
@@ -3017,6 +3229,20 @@ struct Made<'a> {
 /// along the baseline and across it.
 type Move = (Vec2, f64, f64);
 
+/// The geometry of a show operator after its code moves are known.
+struct CodeLine<'a> {
+    at: Point,
+    vertical: bool,
+    widths: Option<Widths<'a>>,
+    moves: &'a [Move],
+    xf: Affine,
+}
+
+/// Count the bytes of paint in a copy of the first run.
+fn run_paint_bytes(t: &TextObject) -> usize {
+    t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill))
+}
+
 /// Codes [`Interp::show_codes`] sets as one text object ([`stretches`]).
 struct Stretch {
     codes: std::ops::Range<usize>,
@@ -3029,19 +3255,26 @@ struct Stretch {
 /// The codes `codes` (each a value and how many characters it stands for), moving the point as
 /// `moves` says, in stretches whose characters tracking keeps in their places at size `size`:
 /// another starts at a character farther from the one before it than [`TRACKING`] reaches.
-/// `natural` are the characters' advances ([`advances`]).
-fn stretches(codes: &[(u32, usize)], moves: &[Move], natural: &[f64], size: f64) -> Vec<Stretch> {
+/// In text with right-to-left characters, split after a backward move.
+fn stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64) -> Vec<Stretch> {
     let mut out = Vec::new();
     let mut stretch = Stretch { codes: 0..0, chars: 0, lead: Vec2::ZERO };
     let mut pen = Vec2::ZERO;
     // The characters before this code, and how far the last one's place is from its advance.
     let (mut k, mut extra) = (0, 0.0);
-    for (i, (&(_, n), &(d, along, _))) in codes.iter().zip(moves).enumerate() {
+    let mut group_along = 0.0;
+    for (i, ((n, mark), &(d, along, _))) in mark_codes(typed.shown(), typed.codes).zip(moves).enumerate() {
         if n > 0 {
-            if stretch.chars > 0 && !TRACKING.contains(&tracking(extra, size)) {
+            let joins_mark = typed.is_turned() && mark;
+            let back = typed.is_turned() && !mark && group_along < 0.0;
+            if stretch.chars > 0 && (back || !TRACKING.contains(&tracking(extra, size))) {
                 out.push(std::mem::replace(&mut stretch, Stretch { codes: i..i, chars: 0, lead: pen }));
             }
-            extra = along - natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>());
+            if !joins_mark || stretch.chars == 0 {
+                (group_along, extra) = (0.0, 0.0);
+            }
+            group_along += along;
+            extra += along - natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>());
             stretch.chars += n;
             k += n;
         } else {
@@ -3054,26 +3287,69 @@ fn stretches(codes: &[(u32, usize)], moves: &[Move], natural: &[f64], size: f64)
     out
 }
 
+/// Split reordered stretches into groups that can keep their drawn order.
+fn ordered_stretches(typed: &Typed, moves: &[Move], natural: &[f64], size: f64, vertical: bool, kept: bool) -> Vec<Stretch> {
+    let stretches = stretches(typed, moves, natural, size);
+    if !typed.is_turned() {
+        return stretches;
+    }
+    let mut chars = typed.shown().chars();
+    let mut ordered = Vec::with_capacity(stretches.len());
+    for stretch in stretches {
+        let part = take_chars(&mut chars, stretch.chars);
+        let own = typed.codes.get(stretch.codes.clone()).unwrap_or_default();
+        let typed = Typed::of(part, own, vertical);
+        if typed.in_place && !(kept && typed.mirrors) {
+            ordered.push(stretch);
+        } else {
+            ordered.extend(one_by_one(stretch, part, own, moves));
+        }
+    }
+    ordered
+}
+
+/// Take up to `n` characters as a slice of the original string.
+fn take_chars<'a>(chars: &mut Chars<'a>, n: usize) -> &'a str {
+    let rest = chars.as_str();
+    chars.by_ref().take(n).for_each(drop);
+    rest.get(..rest.len() - chars.as_str().len()).unwrap_or_default()
+}
+
+/// Split a stretch into groups without joining codes across its boundaries.
+fn one_by_one<'a>(stretch: Stretch, part: &'a str, codes: &'a [(u32, usize)], moves: &'a [Move]) -> impl Iterator<Item = Stretch> + 'a {
+    let mut lead = stretch.lead;
+    let start = stretch.codes.start;
+    code_groups(part, codes).map(move |(own, chars)| {
+        let codes = start + own.start..start + own.end;
+        let moved: Vec2 = moves.get(codes.clone()).unwrap_or_default().iter().map(|m| m.0).sum();
+        let stretch = Stretch { codes, chars, lead };
+        lead += moved;
+        stretch
+    })
+}
+
 /// `extra` (text space) as tracking of type at size `size`, in hundredths of a thousandth of an
 /// em: no drift along a line, no noise in the panels.
 fn tracking(extra: f64, size: f64) -> f64 {
     (extra / size * 1000.0 * 100.0).round() / 100.0
 }
 
-/// The advance of each character of `text` in its layout `layout` (text space), at size `size`;
-/// for a code of one character among `codes`, its width in `widths` when that character is drawn in a
+/// The advance of each character of `typed` in its layout `layout` (text space), at size `size`, in the
+/// order the characters are shown in;
+/// for a code of one character, its width in `widths` when that character is drawn in a
 /// font kept from the file ([`Widths`]).
-fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], widths: Option<Widths>, size: f64) -> Vec<f64> {
-    let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+fn advances(typed: &Typed, layout: &TextLayout, widths: Option<Widths>, size: f64) -> Vec<f64> {
+    let starts: Vec<usize> = typed.text.char_indices().map(|(b, _)| b).collect();
     let mut natural = vec![0.0; starts.len()];
     for g in &layout.glyphs {
         if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| natural.get_mut(k)) {
             *n += g.advance;
         }
     }
+    let mut natural = typed.as_shown(natural);
     if let Some(Widths { of, kept: Some(kept) }) = widths {
         let mut k = 0;
-        for (i, &(_, n)) in codes.iter().enumerate() {
+        for (i, &(_, n)) in typed.codes.iter().enumerate() {
             if n == 1
                 && kept.get(i) == Some(&true)
                 && let Some(slot) = natural.get_mut(k)
@@ -3086,44 +3362,22 @@ fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], widths: Opt
     natural
 }
 
-/// Type `t`, at size `size`, tracked so that the codes `codes` its characters come from move the
-/// point as `moves` says, not by the characters' advances `natural` → how far the codes before its
+/// Type `t`, the characters `typed` at size `size`, tracked so that the codes they come from move the
+/// point as `moves` says, not by the characters' advances `natural` (in the order they are shown in) →
+/// how far the codes before its
 /// first character move it (user space). A move past [`TRACKING`] after the last character is
 /// left out: no character follows it. The copies of its paint that its runs have are counted
 /// ([`Interp::keep`]) and added to `kept_bytes`, which holds that of its one run.
-fn track(
-    it: &mut Interp<'_>,
-    t: &mut TextObject,
-    codes: &[(u32, usize)],
-    moves: &[Move],
-    natural: &[f64],
-    size: f64,
-    kept_bytes: &mut usize,
-) -> Res<Vec2> {
-    // The moves of codes before the first character move the type; those of codes after a
-    // character, before the next, are that character's.
-    let mut lead = Vec2::ZERO;
-    let mut target: Vec<f64> = Vec::with_capacity(natural.len());
-    for (&(d, along, _), &(_, n)) in moves.iter().zip(codes) {
-        if n > 0 {
-            // A code of several characters: those before its last keep their advances.
-            let before = natural.get(target.len()..target.len() + n - 1).unwrap_or_default().to_vec();
-            let rest = along - before.iter().sum::<f64>();
-            target.extend(before);
-            target.push(rest);
-        } else if let Some(last) = target.last_mut() {
-            *last += along;
-        } else {
-            lead += d;
-        }
-    }
+fn track(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, moves: &[Move], natural: &[f64], size: f64, kept_bytes: &mut usize) -> Res<Vec2> {
+    let (lead, target, end) = tracking_targets(typed, moves, natural);
     let tracks_over = |natural: &[f64]| -> Vec<f64> {
         let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
-        if let Some(last) = tracks.last_mut()
+        if let Some(last) = end.and_then(|at| tracks.get_mut(at))
             && !TRACKING.contains(last)
         {
             *last = 0.0;
         }
+        typed.track_with_marks(&mut tracks);
         tracks
     };
     let mut tracks = tracks_over(natural);
@@ -3131,11 +3385,10 @@ fn track(
     // that takes less tracking than their plain widths do. `advances` measures them in the installed or
     // fallback font alone, not in one kept from the file.
     if t.file_fonts.is_none() && !untracked(&tracks) && t.runs.iter().any(|r| r.style.kerning.is_some()) {
-        let text = t.plain_text();
-        it.spend(layout_work(text.len()))?;
+        it.spend(layout_work(typed.text.len()))?;
         set_kerning(t, None);
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let over = tracks_over(&advances(&text, &layout, codes, None, size));
+        let over = tracks_over(&advances(typed, &layout, None, size));
         let fewer = untracked(&over) || (!even(&tracks) && (even(&over) || changes(&over) < changes(&tracks)));
         if fewer && over.iter().all(|t| TRACKING.contains(t)) {
             tracks = over;
@@ -3144,13 +3397,46 @@ fn track(
             set_kerning(t, Some(0.0));
         }
     }
+    apply_tracking(it, t, typed, tracks, kept_bytes)?;
+    Ok(lead)
+}
+
+/// Assign each code move to its characters in drawn order.
+fn tracking_targets(typed: &Typed, moves: &[Move], natural: &[f64]) -> (Vec2, Vec<f64>, Option<usize>) {
+    // The moves of codes before the first character move the type; those of codes after a
+    // character, before the next, are that character's.
+    let mut lead = Vec2::ZERO;
+    let mut target: Vec<f64> = Vec::with_capacity(natural.len());
+    // The character at the right end of the codes so far.
+    let mut end = None;
+    for (&(d, along, _), &(_, n)) in moves.iter().zip(typed.codes) {
+        if n > 0 {
+            // A code of several characters: those before the one at its right end keep their advances.
+            let own = target.len()..target.len() + n;
+            let at = typed.right_end(own.clone());
+            let advances = natural.get(own).unwrap_or_default();
+            target.extend(advances);
+            if let Some(slot) = target.get_mut(at) {
+                *slot += along - advances.iter().sum::<f64>();
+            }
+            end = Some(at);
+        } else if let Some(last) = end.and_then(|at| target.get_mut(at)) {
+            *last += along;
+        } else {
+            lead += d;
+        }
+    }
+    (lead, target, end)
+}
+
+/// Apply tracking in typing order and count copied paint.
+fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks: Vec<f64>, kept_bytes: &mut usize) -> Res {
     if tracks.iter().any(|t| *t != 0.0)
         && let Some(run) = t.runs.first().cloned()
     {
         let copied = super::graphics::paint_bytes(&run.style.fill);
-        let text = t.plain_text();
         let mut runs: Vec<vectorcraft_doc::TextRun> = Vec::new();
-        for (c, tr) in text.chars().zip(&tracks) {
+        for (c, tr) in typed.text.chars().zip(typed.as_typed(tracks)) {
             // The other characters are within reach, but for how the stretch is laid out alone.
             let tr = tr.clamp(*TRACKING.start(), *TRACKING.end());
             match runs.last_mut() {
@@ -3173,7 +3459,7 @@ fn track(
         *kept_bytes -= copied;
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     }
-    Ok(lead)
+    Ok(())
 }
 
 /// A character code of a font carrying its program: the character it stands for (`None` when
@@ -3283,6 +3569,35 @@ fn any_char(name: &str) -> Option<char> {
     named_char(0, name).or_else(|| super::symbol::char_named(name))
 }
 
+/// The characters glyph name `name` says at code `code` of an encoding: the one [`named_char`], Symbol or
+/// ITC Zapf Dingbats has, else those of a ligature's name and of a name with a suffix
+/// ([`super::glyph_list::chars_named`]).
+fn any_text(code: u8, name: &str) -> Option<String> {
+    let one = named_char(code, name).or_else(|| super::symbol::char_named(name));
+    one.map(String::from).or_else(|| super::glyph_list::chars_named(name))
+}
+
+/// The characters of `text` that show: control characters have no glyph.
+fn shown_chars(text: Option<&str>) -> impl Iterator<Item = char> + Clone {
+    text.unwrap_or_default().chars().filter(|c| !c.is_control())
+}
+
+/// One code of characters `text`, for a glyph shown by name.
+fn one_code(text: Option<&str>) -> Decoded {
+    let mut codes = Decoded::default();
+    codes.push(0, shown_chars(text));
+    codes
+}
+
+/// The codes of `s` with the characters of their glyphs `glyphs` in a font the file carries.
+fn plain_codes(glyphs: &[Plain], s: &[u8]) -> Decoded {
+    let mut codes = Decoded::default();
+    for (glyph, &code) in glyphs.iter().zip(s) {
+        codes.push(u32::from(code), glyph.ch.filter(|c| !c.is_control()));
+    }
+    codes
+}
+
 /// Which of [`READ_NAMES`] a font can have, by its name: Symbol and dingbats fonts have no Latin
 /// letters, whatever font stands in for them. `Own` has the font's table in [`super::symbol`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -3328,7 +3643,13 @@ const DECODED_BYTES: usize = 64;
 /// Most bytes a show operator holds for each code it sets as type, in any font: the code with its
 /// number of characters (16, twice that while the list grows), its character and glyph (up to 32),
 /// its width (16), its move (40) and whether the font kept from the file has its character (1).
+/// Reordered text shares this allowance between its character and layout preparation buffers.
 const SHOWN_BYTES: usize = 128;
+
+/// Reserve decoded UTF-8 and working buffers for characters beyond the first in a code.
+fn extra_char_bytes(chars: usize) -> usize {
+    chars.saturating_sub(1) * SHOWN_BYTES
+}
 
 /// The warning for type in a predefined CMap whose mappings VectorCraft doesn't have.
 pub(super) const UNREAD_CMAP: &str = "type in a CMap that couldn't be read was left out";
@@ -3364,7 +3685,11 @@ pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
 
 /// The warnings that say the document lacks characters or glyphs the file shows, or may show other
 /// ones ([`crate::is_loss`]).
-pub(super) const LOSSES: [&str; 7] = [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, TOO_MANY_TABLES, OTHER_OUTLINES];
+pub(super) const LOSSES: [&str; 8] =
+    [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, UNREAD_NAMES, TOO_MANY_TABLES, OTHER_OUTLINES];
+
+/// The warning for type of a legacy `.ai` file whose encoding has glyph names that say no letter.
+pub(super) const UNREAD_NAMES: &str = "type whose glyph names couldn't be read may show other characters";
 
 /// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
 pub(super) const TOO_MANY_TABLES: &str =
@@ -3376,13 +3701,13 @@ pub(super) const OTHER_OUTLINES: &str = "some glyph outlines in the file cannot 
 /// Most Type 42 fonts whose TrueType data is kept between glyphs.
 const MAX_TYPE42: usize = 16;
 
-/// The character code `code` of font `f` stands for: its glyph name's, or the code read as
+/// The characters code `code` of font `f` stands for: its glyph name's, or the code read as
 /// Latin-1 when the font names no glyph for it (a font found by name, whose program isn't run).
 /// `None` for a name that says no character and a code Symbol or ITC Zapf Dingbats leaves out.
-fn code_char(f: &Dict, code: u8) -> Option<char> {
+fn code_text(f: &Dict, code: u8) -> Option<String> {
     match &*glyph_name(f, code) {
-        ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| !gaps[usize::from(code)]).then_some(char::from(code)),
-        name => named_char(code, name).or_else(|| super::symbol::char_named(name)),
+        ".notdef" => super::symbol::left_out(f).is_none_or(|gaps| gaps.get(usize::from(code)) != Some(&true)).then(|| String::from(char::from(code))),
+        name => any_text(code, name),
     }
 }
 
@@ -3427,10 +3752,11 @@ fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
 }
 
 /// Decode a glyph name directly or look it up in the printable ASCII range of the standard
-/// encoding (PLRM 3rd ed., Appendix E.6) or among the Windows-1252 names at code `code`.
+/// encoding (PLRM 3rd ed., Appendix E.6), among the Windows-1252 names at code `code` or in the
+/// Adobe Glyph List ([`super::glyph_list`]). A name of a character that never shows says none.
 pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
     if let Some(c) = glyph_char(name) {
-        return Some(c);
+        return Some(c).filter(|c| !super::glyph_list::never_shows(*c));
     }
     use skrifa::raw::ps::encoding::PredefinedEncoding;
     if let Some(c) = (0x20u8..0x7F).find(|c| PredefinedEncoding::Standard.name(*c) == name) {
@@ -3441,7 +3767,7 @@ pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
             c => char::from(c),
         });
     }
-    crate::latin::glyph(code, name)
+    crate::latin::glyph(code, name).or_else(|| super::glyph_list::char_named(name))
 }
 
 /// The entries [`Interp::transformed`] and [`Interp::named_cid_font`] set in a font's copy.
@@ -3470,11 +3796,15 @@ fn font_bytes(font: &DictRef) -> usize {
 }
 
 /// The character a glyph name stands for (`A`, `space`, `uni20AC`), or `None` for a name that says no
-/// character this way.
+/// character this way. Eight digits after `uni` are two characters
+/// ([`chars_named`](super::glyph_list::chars_named)).
 pub(super) fn glyph_char(name: &str) -> Option<char> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return Some(c);
+    }
+    if name.strip_prefix("uni").is_some_and(|hex| hex.len() == 8) {
+        return None;
     }
     if let Some(hex) = name.strip_prefix("uni").or_else(|| name.strip_prefix('u'))
         && hex.len() <= 8
@@ -3492,7 +3822,26 @@ pub(super) fn glyph_char(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_KEYS, Dict, DictRef, Key, Obj, copied, font_bytes, glyph_char};
+    use super::{COPY_KEYS, Dict, DictRef, Key, Obj, Op, PsError, SHOWN_BYTES, copied, extra_char_bytes, font_bytes, glyph_char};
+    use crate::import::tests_strings::after;
+
+    /// Release the bytes charged for the first code when the second code cannot fit.
+    #[test]
+    fn expanded_glyph_names_release_memory_when_decoding_runs_out() {
+        let mut it = after(
+            b"/Helvetica findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall\n\
+              /Encoding StandardEncoding 256 array copy dup 200 /uni00410042 put def\n\
+              currentdict end /TestEncoding exch definefont pop /TestEncoding 20 selectfont <c8c8>",
+        );
+        let room = 2 * (1 + SHOWN_BYTES) + extra_char_bytes(2);
+        it.alloc((1 << 30) - it.allocated() - room).unwrap();
+        let before = it.allocated();
+        it.peak = before;
+        assert_eq!(it.op(Op::StringWidth), Err(PsError::Limit("the program uses too much memory")));
+        assert_eq!(it.peak, before + room);
+        assert_eq!(it.allocated(), before);
+        it.release();
+    }
 
     /// A copy of a font's dictionary takes no more memory than [`font_bytes`] counts for it, also
     /// when the program has removed most of the dictionary's entries.
@@ -3522,6 +3871,8 @@ mod tests {
     fn glyph_char_rejects_plus_in_hex() {
         assert_eq!(glyph_char("uni20AC"), Some('€'));
         assert_eq!(glyph_char("u1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni00010041"), None, "two groups of four digits");
         assert_eq!(glyph_char("uni+041"), None);
         assert_eq!(glyph_char("u+41"), None);
     }

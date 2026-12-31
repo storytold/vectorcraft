@@ -843,6 +843,8 @@ mod tests {
             reader.live_paint.work = Work(spent);
             reader.run().unwrap();
             assert!(reader.live_paint.work.0 > spent);
+            // The notes on a symbol's art come once the symbols are checked.
+            reader.check_symbols();
             assert_eq!(reader.warnings.iter().any(|w| w == DRAWN), spent == MAX_WORK);
         }
     }

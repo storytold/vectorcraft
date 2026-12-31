@@ -16,7 +16,7 @@ use vectorcraft_doc::overprint::{
 use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, stain};
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
-use super::exporter::{address, covers};
+use super::exporter::{address, covers, rects_share_area};
 use super::nodes::{OPACITY_KNOCKS_OUT, character_overprints};
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::parts::{Whole, marker_runs, run_paints};
@@ -84,7 +84,7 @@ impl Exporter<'_> {
         let characters = art.painted_box(|run| {
             own || art.text.runs.get(run).is_none_or(|r| {
                 let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
-                self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
+                self.paint_shows(&r.style.fill, r.style.fill_opacity) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
             })
         });
         let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
@@ -156,6 +156,13 @@ impl Exporter<'_> {
     /// the paint opens none for it. Paint that overprints with Darken blends, so it opens one there too.
     pub(super) fn groups_overprints(&self) -> bool {
         !self.pdf13 && (self.darken_overprints || (self.overprint && !self.flattened))
+    }
+
+    /// Whether the one paint `found` that a pattern is written as overprints the art below the fill, as its
+    /// art does. The overprint of art that isolates blending stays inside it where the file has a group for
+    /// it ([`Self::groups_overprints`]).
+    pub(super) fn stand_in_overprints(&self, found: &StandIn) -> bool {
+        found.overprint && !(found.isolated && self.groups_overprints())
     }
 
     /// What the isolated group of `n` keeps from the art below it. Paint that overprints in the group
@@ -333,12 +340,23 @@ fn paints_brushed_stroke(art: &Node, instance: &Node) -> bool {
     })
 }
 
-fn transparent_gradient(p: &Paint) -> bool {
-    vectorcraft_doc::coverage::paint_shows_below(p)
+/// The box of the path that the fills and strokes of `n` paint on, for a path or compound path without
+/// effects of its own.
+fn plain_path_box(n: &Node) -> Option<Rect> {
+    if !n.appearance.effects.is_empty() {
+        return None;
+    }
+    vectorcraft_brush::node_bezpath(n).map(|path| path.bounding_box())
+}
+
+/// Whether a fill or stroke with paint `p` at `opacity` shows what is below it.
+fn transparent_paint(p: &Paint, opacity: f32) -> bool {
+    (opacity < 1.0 && !p.is_none()) || vectorcraft_doc::coverage::paint_shows_below(p)
 }
 
 fn transparent_run(r: &vectorcraft_doc::TextRun) -> bool {
-    transparent_gradient(&r.style.fill) || (r.style.stroke_width > 0.0 && transparent_gradient(&r.style.stroke))
+    transparent_paint(&r.style.fill, r.style.fill_opacity)
+        || (r.style.stroke_width > 0.0 && transparent_paint(&r.style.stroke, r.style.stroke_opacity))
 }
 
 fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
@@ -774,8 +792,9 @@ impl<'s, 'a> Search<'s, 'a> {
     /// ([`Exporter::char_overprinting`]).
     fn style_overprints(&mut self, c: &vectorcraft_doc::CharStyle) -> bool {
         let ex = self.ex;
-        let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
-        inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke))
+        let mut inks =
+            |on, p: &Paint, opacity| ex.paint_shows(p, opacity) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
+        inks(c.overprint_fill, &c.fill, c.fill_opacity) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke, c.stroke_opacity))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.
@@ -1180,12 +1199,13 @@ impl<'s, 'a> Search<'s, 'a> {
             let bounds = outline.bounding_box();
             // Cover projecting caps and miter spikes, including an outside-aligned stroke.
             let reach = (r.style.stroke_width + r.style.stroke.contour_outset()) * r.style.stroke_miter_limit.max(std::f64::consts::SQRT_2);
-            let paint =
-                |search: &mut Self, p: &Paint| (search.sought == Sought::Transparency && transparent_gradient(p)) || search.paint(p, 1.0, inside);
+            let paint = |search: &mut Self, p: &Paint, opacity: f32| {
+                (search.sought == Sought::Transparency && transparent_paint(p, opacity)) || search.paint(p, opacity, inside)
+            };
             // An outward contour gradient paints around the outline.
             let outset = r.style.fill.contour_outset();
-            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill))
-                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke))
+            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill, r.style.fill_opacity))
+                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke, r.style.stroke_opacity))
         };
         if art.outlines().any(|(run, outline)| paints(self, run, outline)) {
             return true;
@@ -1259,11 +1279,24 @@ impl<'s, 'a> Search<'s, 'a> {
     fn rows(&mut self, n: &Node, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
         // A paint at opacity 0 draws nothing that blends or overprints.
         let shown = self.sought == Sought::Transparency;
+        let path = std::cell::LazyCell::new(|| if text.is_none() { plain_path_box(n) } else { None });
+        // A row of a path counts where it paints, within `reach` of the path. The box of the object holds
+        // all of them.
+        let path_reaches = |reach: f64| page.is_none_or(|page| (*path).is_none_or(|path| rects_share_area(path.inflate(reach, reach), page)));
         n.appearance.items.iter().filter(|i| i.visible() && (shown || i.opacity() > 0.0)).any(|i| match i {
             AppearanceItem::Fill(fl) => {
-                matches!(fl.paint, Paint::Pattern { .. }) && text.is_none_or(|text| text.reaches(page, 0.0)) && self.paint(&fl.paint, fl.opacity, at)
+                matches!(fl.paint, Paint::Pattern { .. })
+                    && text.is_none_or(|text| text.reaches(page, 0.0))
+                    && (!fl.effects.is_empty() || path_reaches(0.0))
+                    && self.paint(&fl.paint, fl.opacity, at)
             }
-            AppearanceItem::Stroke(st) => !st.paint.is_none() && st.width > 0.0 && self.stroke(n, st, page, at, text),
+            // Brush art counts where its pieces are.
+            AppearanceItem::Stroke(st) => {
+                !st.paint.is_none()
+                    && st.width > 0.0
+                    && (st.brush.is_some() || (matches!(st.paint, Paint::Pattern { .. }) && (!st.effects.is_empty() || path_reaches(st.reach()))))
+                    && self.stroke(n, st, page, at, text)
+            }
         })
     }
 
@@ -1387,9 +1420,9 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Whether the one paint written for a fill of `def` at `opacity`, nested too deep or too dense for
-    /// its tiles, shows what is sought. It overprints as its art does, and blends as its art does only
-    /// where the fill is opaque. The search of its art for that paint is made once, and charged as
-    /// [`Self::charge`] does.
+    /// its tiles, shows what is sought. It overprints as its art does
+    /// ([`Exporter::stand_in_overprints`]), and blends as its art does only where the fill is opaque. The
+    /// search of its art for that paint is made once, and charged as [`Self::charge`] does.
     fn stand_in(&mut self, def: &PatternDef, opacity: f32) -> bool {
         let ex = self.ex;
         let found = match self.stand_ins.entry(std::ptr::from_ref(def).addr()) {
@@ -1402,13 +1435,14 @@ impl<'s, 'a> Search<'s, 'a> {
         };
         let Some(found) = found.as_ref().filter(|found| !found.paint.is_none()) else { return false };
         let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
+        let overprints = ex.overprint && ex.stand_in_overprints(found);
         let discard_white = &mut self.discard_white;
         let mut discards = |p: &Paint| is_white(p) && discard_white.get_or_insert_with(|| DiscardWhite::of(ex.doc)).discards(p);
         match self.sought {
             Sought::Transparency => blends || found.opacity < 1.0,
             Sought::Blending => blends,
-            Sought::Mixing => blends || (found.overprint && ex.overprint && !discards(&found.paint)),
-            Sought::Overprinting => found.overprint && ex.overprint && !discards(&found.paint),
+            Sought::Mixing => blends || (overprints && !discards(&found.paint)),
+            Sought::Overprinting => overprints && !discards(&found.paint),
         }
     }
 
@@ -1655,7 +1689,8 @@ mod tests {
 
     /// The one paint of a pattern past the deepest nesting overprints as the fill it comes from does, at
     /// any opacity. So does the one of a pattern that is not a tiling pattern, whose tiles can be too
-    /// many to place, in a see-through fill and where the tiles isolate their blending.
+    /// many to place, in a see-through fill. The overprint of an object that isolates blending stays
+    /// inside it (ISO 32000-1, 11.7.4), and does not reach the art below the one paint either.
     #[test]
     fn the_one_paint_of_a_pattern_overprints_as_its_art() {
         let square = |color: Color, overprint: bool| {
@@ -1683,28 +1718,35 @@ mod tests {
                 let tiles = Paint::Pattern { pattern: name.into(), xf: Affine::translate((x, 0.0)) };
                 search.paint(&tiles, opacity, At { paints: PaintTransforms::Stored, ..At::default() })
             };
-            for (name, mixes) in [("inks", true), ("inks above", false), ("discarded white", false), ("isolated inks", true)] {
+            for (name, mixes) in [("inks", true), ("inks above", false), ("discarded white", false), ("isolated inks", false)] {
                 // A transform past the PDF number limits writes no tiling pattern.
                 for (how, depth, x, opacity) in [("deep", limit, 0.0, 1.0), ("deep and see-through", limit, 0.0, 0.5), ("see-through", 0, 2e9, 0.5)] {
                     assert_eq!(shows(name, depth, x, opacity), mixes && overprints, "{name}, {how}, overprints {overprints}");
                 }
             }
-            assert_eq!(shows("isolated inks", 0, 2e9, 1.0), overprints, "opaque, overprints {overprints}");
+            assert!(!shows("isolated inks", 0, 2e9, 1.0), "opaque, overprints {overprints}");
+            // A flattened page opens no group for the object, so the paint overprints as its art does there.
+            ex.flattened = true;
+            let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
+            search.pattern_depth = limit;
+            let tiles = Paint::Pattern { pattern: "isolated inks".into(), xf: Affine::IDENTITY };
+            assert_eq!(search.paint(&tiles, 1.0, At::default()), overprints, "flattened, overprints {overprints}");
         }
     }
 
-    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is that of the one
-    /// paint that a pattern across many tiles may be written as.
+    /// The overprint of an isolated object stays in the cell of a tiling pattern, and is left out of the
+    /// one paint that a pattern across many tiles may be written as. Without the setting it reaches the
+    /// art below.
     #[test]
-    fn a_tiling_patterns_stand_in_can_overprint_when_its_cell_cannot() {
+    fn a_tiling_pattern_keeps_the_overprint_of_an_isolated_object_inside() {
         let mut doc = Document::new(100.0, 100.0);
-        for (name, width) in [("Near", 10.0), ("Wide", 500.0)] {
+        for (name, width, isolate) in [("Near", 10.0, true), ("Wide", 500.0, true), ("Open", 500.0, false)] {
             let mut art = Node::path(
                 NodeId(0),
                 shapes::rectangle(Rect::new(0.0, 0.0, width, 4.0)),
                 Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
             );
-            art.isolate = true;
+            art.isolate = isolate;
             art.appearance.fill_mut().unwrap().overprint = true;
             let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
             doc.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
@@ -1721,9 +1763,8 @@ mod tests {
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
         let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
-        let mixes =
-            ["Near", "Wide", "Refused"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
-        assert_eq!(mixes, [false, true, false]);
+        let mut mixes = |name: &str| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default());
+        assert_eq!(["Near", "Wide", "Open", "Refused"].map(&mut mixes), [false, false, true, false]);
     }
 
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so
@@ -1849,6 +1890,30 @@ mod tests {
         ] {
             ex.shown = shown;
             assert_eq!((ex.shows_transparency(page, room), ex.blends_with_paper(page, room)), expected, "shown: {shown:?}");
+        }
+    }
+
+    /// Tiles count on the pages that the fill or stroke they paint reaches. A wider stroke of the same object
+    /// can reach another page.
+    #[test]
+    fn a_pattern_counts_where_the_fill_or_stroke_with_it_paints() {
+        let mut d = Document::new(200.0, 200.0);
+        let tile = Node { blend: BlendMode::Multiply, ..painted(Paint::solid(Color::BLACK)) };
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let tiles = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let look = |fill: Paint| Appearance::basic(fill, Paint::solid(Color::BLACK), 40.0);
+        let mut narrow = look(Paint::None);
+        let stroke = StrokeLayer { paint: tiles.clone(), width: 2.0, ..narrow.stroke().unwrap().clone() };
+        narrow.items.push(AppearanceItem::Stroke(stroke));
+        let set = crate::PdfSettings::default();
+        for (case, look) in [("fill", look(tiles)), ("narrow stroke", narrow)] {
+            let mut d = d.clone();
+            let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look);
+            d.insert(d.default_layer(), 0, n).unwrap();
+            let ex = Exporter::new(&d, &set);
+            let blends = [(40.0, 60.0), (62.0, 80.0), (100.0, 200.0)]
+                .map(|(x0, x1)| ex.blends_with_paper(Rect::new(x0, 0.0, x1, 50.0), vectorcraft_doc::MAX_SYMBOL_NODES));
+            assert_eq!(blends, [true, false, false], "{case}");
         }
     }
 

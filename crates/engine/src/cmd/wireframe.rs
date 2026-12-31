@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::appearance::AppearanceItem;
-use vectorcraft_doc::{Appearance, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{Appearance, Document, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer};
 use vectorcraft_render::effects::{self, WireStrokes};
 
 use super::edit::check_editable;
@@ -118,7 +118,8 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
     if wires.is_empty() {
         return Err(bad(C, "no selected or given object has a visible 3D effect"));
     }
-    let ids: Vec<NodeId> = s.edit(LABEL, |d, sel| {
+    let drawn: Vec<NodeId> = wires.iter().map(|(id, _)| *id).collect();
+    let replace = |d: &mut Document, sel: &mut Selection| {
         let mut out = vec![];
         let mut selected = vec![];
         for (id, wire) in wires {
@@ -173,8 +174,10 @@ fn expand_as_wireframes(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         sel.set(selected);
-        Ok(out)
-    })?;
+        out
+    };
+    // The edges reach past the outline that a 3D effect is on.
+    let ids = s.edit(LABEL, |d, sel| Ok(d.keep_envelope_sources(&drawn, |d| replace(d, sel))))?;
     Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
 }
 

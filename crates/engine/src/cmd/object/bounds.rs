@@ -9,8 +9,8 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    ExtentUse, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
-    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
+    ExtentUse, KEY_OBJECT_EACH, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
+    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_each_by, transforms_objects,
     transforms_ruler_guides, trial_scaling,
 };
 use super::{
@@ -21,7 +21,7 @@ use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
-    let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
+    let fit = selection_bounds_transform(s, p, 0.0)?;
     // Replaying a size that scales nothing here can scale objects of another size.
     if fit.sizing.is_some() {
         scaling(s, p);
@@ -214,7 +214,7 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
         }
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
-    let fit = bounds_transform(s, params, selected_roots_to_transform(s)?, least, true)?;
+    let fit = selection_bounds_transform(s, params, least)?;
     if fit.anchors {
         return Ok(None);
     }
@@ -266,6 +266,16 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
         options.insert("repeaterExtent".into(), json!(false));
     }
     bounds_transform(s, &p, vec![id], least, false).map(|fit| fit.xf)
+}
+
+/// How `object.setBounds` with params `p` changes the selection ([`bounds_transform`]). When each object
+/// transforms about its own center ([`transforms_each_by`]), the values are the key object's, and every
+/// selected object takes the transform that gives the key object those bounds.
+fn selection_bounds_transform(s: &Session, p: &Value, least: f64) -> Result<Bounds> {
+    let ids = selected_roots_to_transform(s)?;
+    let Some(key) = transforms_each_by(s, p, &ids)? else { return bounds_transform(s, p, ids, least, true) };
+    let fit = bounds_transform(s, p, vec![key], least, true)?;
+    Ok(Bounds { ids, ..fit })
 }
 
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
@@ -667,7 +677,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview", KEY_OBJECT_EACH], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");

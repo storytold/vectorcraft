@@ -108,7 +108,7 @@ struct Unit {
 /// group has no paint of its own to give: a group of outlined type made a compound path that drew
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
 /// takes that transparency too (see [`take_group_transparency`]). A shown path has the text wrap
-/// options of the outermost object it is in that has some to give it ([`Node::text_wrap_to_give`]),
+/// options of the outermost object it is in that has some to give it ([`Node::parts_with_text_wrap`]),
 /// else its own. `around` tells whether all the objects searched around `n` are shown: type does not
 /// wrap around what a hidden object holds, so neither that object nor a plain group in it gives its
 /// options. A shown compound path or live object there does, since its options stand in for those of the
@@ -138,11 +138,13 @@ fn compound_members(n: &Node, around: bool, backmost: &mut Option<Node>, out: &m
     if !shown && !(n.visible && live()) {
         return;
     }
+    if n.extras().wrap.is_none() {
+        return;
+    }
     let taken = &mut out[first..];
-    if let Some(wrap) = n.text_wrap_to_give(taken.iter().flat_map(|u| &u.paths).map(Arc::as_ref)) {
-        for p in taken.iter_mut().flat_map(|u| &mut u.paths) {
-            *p = Node::with_text_wrap(p, Some(wrap));
-        }
+    let given = n.parts_with_text_wrap(taken.iter().flat_map(|u| &u.paths).cloned().collect());
+    for (p, given) in taken.iter_mut().flat_map(|u| &mut u.paths).zip(given) {
+        *p = given;
     }
 }
 
@@ -233,7 +235,7 @@ thread_local! {
 fn copy_mask_art(d: &mut Document, art: &Node) -> Arc<Node> {
     #[cfg(test)]
     MASKS_COPIED.with(|c| c.set(c.get() + 1));
-    Arc::new(d.reid_with_connectors(art))
+    Arc::new(d.reid_stored(art))
 }
 
 /// How many objects a copy of `n`'s opacity mask makes, 0 without a mask: all that its art holds, the
@@ -631,7 +633,14 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Whether Release Clipping Mask can act on an outermost selected object.
 pub fn selection_has_clipping_release_target(s: &Session) -> bool {
-    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| releases_clipping_mask(&st.doc, id))))
+    can_release_clipping_selection(s).is_ok()
+}
+
+/// [`selection_has_clipping_release_target`], with the reason when there is none.
+pub(crate) fn can_release_clipping_selection(s: &Session) -> std::result::Result<(), String> {
+    let ids = selected_roots(s).map_err(|error| error.to_string())?;
+    let d = &s.doc().map_err(|error| error.to_string())?.doc;
+    if ids.iter().any(|id| releases_clipping_mask(d, *id)) { Ok(()) } else { Err("select a clip group".into()) }
 }
 
 fn releases_clipping_mask(d: &Document, id: NodeId) -> bool {

@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
+use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place, resized};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
 use super::edit::{check_editable, editable_roots, not_editable, selected_roots};
@@ -455,6 +455,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("ids").is_some_and(|ids| !ids.is_null()) {
         check_editable(&s.doc()?.doc, &groups, C)?;
     }
+    // test-lint: allow kept-box the group keeps its objects where they are
     s.edit("Expand Objects on Path", |d, sel| {
         for g in &groups {
             d.node_mut(*g).ok_or(EngineError::NoNode(*g))?.extras_mut().objects_on_path = None;
@@ -482,6 +483,43 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
         }
     }
     super::fitted_text::refresh(before, doc);
+    placed
+}
+
+/// The Objects on Path groups on the layers of `doc` that hold a symbol instance or type with inline graphics
+/// of another size than in `measured` ([`resized`]).
+pub(crate) fn resized_groups(measured: &Document, doc: &Document) -> Vec<NodeId> {
+    let mut groups = vec![];
+    if super::same_symbols(measured, doc) {
+        changed_groups(&measured.layers, &doc.layers, &mut groups);
+    } else {
+        // Art that stayed the same can show a symbol that did not.
+        doc.walk(|n| {
+            if is_objects_on_path(n) {
+                groups.push(n.id);
+            }
+        });
+    }
+    if !groups.is_empty() {
+        let (was, now) = (measured.symbol_boxes(), doc.symbol_boxes());
+        groups.retain(|id| doc.node(*id).is_some_and(|n| resized(n, measured.node(*id), &was, &now)));
+    }
+    groups
+}
+
+/// Puts the objects of the [`resized_groups`] back on their paths, and those of the groups around them. Returns
+/// the groups that placing changed.
+pub(crate) fn place_resized(measured: &Document, doc: &mut Arc<Document>) -> Vec<NodeId> {
+    let groups = resized_groups(measured, doc);
+    if groups.is_empty() {
+        return groups;
+    }
+    let before = doc.clone();
+    let doc = Arc::make_mut(doc);
+    let mut placed = place_groups(doc, &groups);
+    if !placed.is_empty() {
+        placed.extend(refresh(&before, doc));
+    }
     placed
 }
 
