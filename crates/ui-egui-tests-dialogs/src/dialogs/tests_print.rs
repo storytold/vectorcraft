@@ -132,6 +132,27 @@ fn done_replaces_a_saved_width_that_is_not_a_number() {
     assert_eq!((setup["media"].as_str(), setup["width"].as_f64()), (Some("a3"), Some(612.0)));
 }
 
+/// Where A4 is in use, saved settings that can't be read open on A4, and a saved Width that is not a number becomes
+/// A4's.
+#[test]
+fn saved_settings_that_cannot_be_read_take_the_paper_of_the_region() {
+    let (mut app, _) = app();
+    app.session.use_print_region(&vectorcraft_engine::cmd::print::Region::from_tag("de-DE"));
+    app.run("print.setup", json!({"settings": {"media": "legal"}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.print_setup.as_mut().unwrap()["width"] = json!("wide");
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "a4");
+    set(&mut app, "media", json!("a3"));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app), "Done is accepted");
+    let setup = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    let (width, _) = vectorcraft_pdf::Media::A4.size().unwrap();
+    assert_eq!((setup["media"].as_str(), setup["width"].as_f64()), (Some("a3"), Some(width)));
+}
+
 /// Under Custom, another Width is another setting: the preset is no longer named.
 #[test]
 fn another_custom_width_leaves_the_preset() {
