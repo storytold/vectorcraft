@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Politeness, Props as _, Show as _, ShowContainer as _, clicked};
-use craft::ui::dialog::{DialogId, FieldRefusal, dialog_id};
+use craft::ui::dialog::FieldRefusal;
 use craft::ui::display::{Progress as ProgressBar, Shade, Text};
 use craft::ui::layout_components::Row;
 use craft::ui::notices::Notice;
@@ -26,7 +26,7 @@ use craft::ui::patterns::language_packs::{injected, shown, shown_error, size_tex
 use egui::Ui;
 use serde_json::{Value, json};
 
-use super::{FoundFiles, KIND, MissingFontsDialog, POLL, State, missing_rows};
+use super::{FoundFiles, MissingFontsDialog, POLL, State, close_open, missing_rows};
 use crate::VectorcraftApp;
 use crate::font_downloads::{self, Access, Caller, End, Font, Offer, Progress};
 
@@ -411,7 +411,7 @@ fn start(app: &mut VectorcraftApp, state: &mut State, caller: Caller, mut wanted
 }
 
 /// Lists `fonts` in the dialog; the files found for fonts that are gone go with them.
-fn set_fonts(state: &mut State, fonts: Vec<Value>) {
+pub(super) fn set_fonts(state: &mut State, fonts: Vec<Value>) {
     let listed: HashSet<Font> = fonts.iter().map(font_of).collect();
     let gone: Vec<&Value> = state.fonts.iter().filter(|old| !listed.contains(&font_of(old))).collect();
     let found = FoundFiles::new(&state.found);
@@ -426,11 +426,16 @@ fn set_fonts(state: &mut State, fonts: Vec<Value>) {
     state.fonts = fonts;
 }
 
+/// Whether a download ended whose fonts the documents have not taken up ([`finish`]).
+pub(super) fn ended(app: &VectorcraftApp) -> bool {
+    app.font_downloads.ended()
+}
+
 /// After a download ended: the open documents are laid out in the fonts it installed, as after Add Fonts, and the
-/// dialog lists the fonts still missing, or closes when none is. While a script or a plug-in holds the documents, the
-/// ended download waits.
+/// dialog lists the fonts still missing, or closes when none is. The ended download waits while
+/// [`VectorcraftApp::fonts_held`], and [`follow`] asks for the frames meanwhile.
 pub(super) fn finish(app: &mut VectorcraftApp) {
-    if app.session.script_running() || app.session.plugin_calls_open() {
+    if app.fonts_held() {
         return;
     }
     let Some(End { id, fonts, stopped }) = app.font_downloads.take_end() else { return };
@@ -474,22 +479,12 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
             }
         }
     });
-    let ctx = app.ui_ctx.clone();
-    if let (true, Some(ctx)) = (empty, &ctx) {
-        // The answer is taken here: the next document's dialog may open in this frame.
-        dialogs.with(|h| {
-            h.cancel_by_id(ctx, own_id());
-            let _ = h.take::<MissingFontsDialog>();
-        });
-        app.ui.pending_font_answer = None;
+    if empty {
+        close_open(app);
     }
-    if let Some(ctx) = ctx {
+    if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();
     }
-}
-
-fn own_id() -> DialogId {
-    dialog_id(KIND)
 }
 
 /// Reports the download outcome. Returns `None` when every font was downloaded and the rescan left a warning,

@@ -467,6 +467,62 @@ fn a_download_that_ends_during_a_script_waits_for_it() {
     assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
 }
 
+/// Laying the document out again would drop the result of a filter that runs on it. The filter ends first, although
+/// the dialog is open, and then the document takes up the downloaded font.
+#[test]
+fn a_download_that_ends_during_a_filter_waits_for_its_result() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_download_that_ends_during_a_filter_waits_for_its_result") {
+        return;
+    }
+
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("during-filter"), &store);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Scripts Sans3"})).unwrap();
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let before = steps(&app);
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Scripts Sans3"]);
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"), "the dialog still lists the font");
+    assert!(app.font_downloads.progress().is_some(), "the ended download is kept");
+
+    jobs.run_all();
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app), "the open dialog does not hold the filter");
+    assert_eq!(steps(&app), before + 1, "the filter's result is applied: {}", app.ui.status);
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
+    assert_eq!(steps(&app), before + 1, "the new layout is not an edit");
+}
+
+/// Without fonts that wait for it, a filter's result waits until the dialog closes.
+#[test]
+fn a_filter_that_ends_under_the_dialog_waits_for_it() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::download::tests::a_filter_that_ends_under_the_dialog_waits_for_it") {
+        return;
+    }
+
+    let mut app = app_with(&folder("filter-alone"), &Fake::new(Access::On));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Filters Alone"})).unwrap();
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    listed(&mut app);
+
+    jobs.run_all();
+    crate::plugin_runs::poll(&mut app);
+    assert!(crate::plugin_runs::any_running(&app), "the result waits");
+    answer_cancel(&mut app);
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app));
+}
+
 /// A file that installs but doesn't have the style the document names is not reported as a success.
 #[test]
 fn a_font_still_missing_after_its_download_says_so() {

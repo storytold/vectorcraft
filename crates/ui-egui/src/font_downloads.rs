@@ -635,6 +635,11 @@ impl Runtime {
         }
     }
 
+    /// Whether a download ended that [`Self::take_end`] has not taken.
+    pub(crate) fn ended(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.worker.is_finished())
+    }
+
     /// The download that ended since the last call.
     pub(crate) fn take_end(&mut self) -> Option<End> {
         let Job { id, fonts, shared, worker, .. } = self.job.take_if(|job| job.worker.is_finished())?;

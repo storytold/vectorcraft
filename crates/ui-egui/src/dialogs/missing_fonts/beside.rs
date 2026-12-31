@@ -18,6 +18,7 @@ use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::documentfonts::{self, Found, Search};
 use vectorcraft_engine::file_access::ScopeHandle;
 
+use super::POLL;
 use crate::VectorcraftApp;
 
 const READING: &str = "Reading the fonts next to the document…";
@@ -125,10 +126,17 @@ fn read(app: &mut VectorcraftApp, uid: u64, reverts: u64, search: Search, scope:
     app.document_fonts.push(Reading { uid, reverts, status_sets: app.ui.status_sets, search, scope, done });
 }
 
-/// Once per frame: use the fonts read for their documents and return the open documents whose
-/// reads finished so they can ask again about fonts that are still missing.
+/// Apply completed font reads and return the UIDs of the open documents whose reads finished.
+/// The caller uses them to refresh the open dialog and queue documents that may still need one.
+/// Reads are held while [`VectorcraftApp::fonts_held`] is true.
 pub(super) fn finish(app: &mut VectorcraftApp) -> Vec<u64> {
     let mut finished = vec![];
+    if app.fonts_held() {
+        if let Some(ctx) = app.ui_ctx.as_ref().filter(|_| !app.document_fonts.is_empty()) {
+            ctx.request_repaint_after(POLL);
+        }
+        return finished;
+    }
     for reading in std::mem::take(&mut app.document_fonts) {
         let found = match reading.done.try_recv() {
             Err(TryRecvError::Empty) => {

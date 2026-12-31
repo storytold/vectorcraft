@@ -201,6 +201,95 @@ fn a_font_change_restarts_the_pending_read() {
     assert_eq!(missing(&mut app), json!(0));
 }
 
+/// The fonts read for a document wait for a filter that runs on it, and the open dialog does not hold the filter then.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fonts_read_during_a_filter_wait_for_its_result() {
+    if !crate::testing::in_own_process("dialogs::missing_fonts::beside::tests::fonts_read_during_a_filter_wait_for_its_result") {
+        return;
+    }
+
+    let (_root, mut app, _) = opened("filter", &["Besidefilt AA"], &["Besidefilt AA"], false);
+    let uid = app.session.active().unwrap().uid;
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    start(&mut app, uid).unwrap();
+    assert!(fields(&app).is_some(), "the dialog is open");
+    jobs.run_all();
+    assert!(finish(&mut app).is_empty());
+    assert_eq!((app.document_fonts.len(), missing(&mut app)), (1, json!(1)), "the fonts wait");
+
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app), "the open dialog does not hold the filter");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), 1, "the filter's result is applied: {}", app.ui.status);
+    pump(&mut app);
+    assert!(app.document_fonts.is_empty());
+    assert_eq!(missing(&mut app), json!(0));
+    assert!(fields(&app).is_none(), "the dialog closes: no font is missing");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fonts_read_for_another_document_refresh_the_open_dialog_after_a_filter() {
+    if !crate::testing::in_own_process(
+        "dialogs::missing_fonts::beside::tests::fonts_read_for_another_document_refresh_the_open_dialog_after_a_filter",
+    ) {
+        return;
+    }
+
+    let (shared, missing_family) = ("Besidecross A", "Besidecross B");
+    let (_root, mut app, _) = opened("cross-filter", &[shared], &[shared], false);
+    let uid = app.session.active().unwrap().uid;
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(host(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND))));
+    pump(&mut app);
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    for (i, family) in [shared, missing_family].into_iter().enumerate() {
+        app.run("text.create", json!({"x": 10, "y": 40 + 40 * i, "text": "Type", "font": family})).unwrap();
+    }
+    let active = app.session.active().unwrap();
+    assert_ne!(active.uid, uid);
+    let undo = active.history.undo.len();
+    let jobs = crate::tests::plugin_runs::start_held_filter(&mut app);
+    crate::dialogs::missing_fonts::open_command(&mut app, None).unwrap();
+    assert_eq!(fields(&app).unwrap()["fonts"].as_array().unwrap().len(), 2);
+    start(&mut app, uid).unwrap();
+    jobs.run_all();
+    assert!(finish(&mut app).is_empty());
+    assert_eq!((app.document_fonts.len(), missing(&mut app)), (1, json!(2)), "the fonts wait");
+
+    crate::plugin_runs::poll(&mut app);
+    assert!(!crate::plugin_runs::any_pending(&app), "the open dialog does not hold the filter");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the filter's result is applied: {}", app.ui.status);
+    pump(&mut app);
+    assert!(app.document_fonts.is_empty());
+    assert!(FontDb::global().has_family(shared));
+    let f = fields(&app).expect("the active document's dialog stays open");
+    assert_eq!((f["fonts"].as_array().unwrap().len(), &f["fonts"][0]["family"]), (1, &json!(missing_family)), "{f}");
+}
+
+/// A dialog opened again while the fonts are read lists the ones the document still misses once they are used.
+#[test]
+fn a_dialog_opened_during_the_read_lists_the_fonts_still_missing() {
+    let (_root, mut app, _) = opened("reopened", &["Besidereop AA", "Besidereop BB"], &["Besidereop AA"], false);
+    let held = Arc::new(Held::default());
+    with_jobs(&mut app, held.clone());
+    ask(&app, json!(true)).unwrap();
+    confirm(&mut app);
+    assert_eq!(app.document_fonts.len(), 1, "the read is under way");
+    crate::dialogs::missing_fonts::open_command(&mut app, None).unwrap();
+    assert_eq!(fields(&app).unwrap()["fonts"].as_array().unwrap().len(), 2);
+    ask(&app, json!(true)).unwrap();
+
+    held.run_one();
+    pump(&mut app);
+    let f = fields(&app).expect("one font is still missing");
+    assert_eq!((f["fonts"].as_array().unwrap().len(), &f["fonts"][0]["family"]), (1, &json!("Besidereop BB")), "{f}");
+    assert_eq!(f["canUseForDocument"], json!(false), "the folder was looked in");
+    assert_eq!(f["useForDocument"], json!(true));
+    assert!(app.ui.pending_fonts.is_empty(), "the document does not ask twice");
+}
+
 #[test]
 fn saving_in_a_different_folder_restarts_the_pending_read_there() {
     let family = "Besidesave AA";

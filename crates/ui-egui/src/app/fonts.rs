@@ -5,6 +5,9 @@ use super::VectorcraftApp;
 /// The most fonts Type › Recent Fonts lists (Preferences › Type › Number of Recent Fonts).
 pub const MAX_RECENT_FONTS: usize = 15;
 
+/// How often a frame looks whether the wheel run that fonts wait for has ended.
+const HELD_FONTS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl VectorcraftApp {
     /// Type › Recent Fonts: the fonts used last, newest first, as many as Preferences › Type ›
     /// Number of Recent Fonts says.
@@ -125,6 +128,13 @@ impl VectorcraftApp {
             self.fonts_changed.store(true, Ordering::Release);
         }
         if self.fonts_held() {
+            // A wheel run ends in several places, none of which asks for the frame that takes up the fonts.
+            if self.fonts_waiting()
+                && crate::font_menu::wheel_previews(self)
+                && let Some(ctx) = &self.ui_ctx
+            {
+                ctx.request_repaint_after(HELD_FONTS_POLL);
+            }
             return;
         }
         // Fonts added in the browser: picked, kept from an earlier visit, or given by the page.
@@ -137,18 +147,23 @@ impl VectorcraftApp {
     }
 
     /// Whether new fonts wait, so that the layout stays as it is: while a script or a plug-in holds the documents, a filter
-    /// runs, or a font menu shows its preview on the selected type.
-    fn fonts_held(&self) -> bool {
+    /// runs, or a font menu or a wheel run over a font field shows its preview on the selected type.
+    pub(crate) fn fonts_held(&self) -> bool {
         self.session.script_running()
             || self.session.plugin_calls_open()
             || crate::plugin_runs::any_running(self)
             || crate::font_menu::owns_preview(self)
+            || crate::font_menu::wheel_previews(self)
+    }
+
+    /// Whether fonts arrived that the documents have not taken up.
+    fn fonts_waiting(&self) -> bool {
+        self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes()
     }
 
     /// Asks for the frame that takes up the fonts that waited, once nothing holds them.
     pub(crate) fn wake_waiting_fonts(&self, ctx: &egui::Context) {
-        let waiting = self.fonts_changed.load(std::sync::atomic::Ordering::Acquire) || self.session_fonts_seen != crate::session_fonts::changes();
-        if waiting && !self.fonts_held() {
+        if self.fonts_waiting() && !self.fonts_held() {
             ctx.request_repaint();
         }
     }

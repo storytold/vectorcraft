@@ -308,6 +308,42 @@ fn a_font_that_arrives_during_a_preview_waits_for_its_end() {
     assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
 }
 
+/// A document font that arrives between two steps of a wheel run over a font field waits for the end of the run. The
+/// frames go on meanwhile, so the one after the run lays the documents out.
+#[test]
+fn a_font_that_arrives_during_a_wheel_run_waits_for_its_end() {
+    use std::sync::atomic::Ordering;
+
+    if !crate::testing::in_own_process("tests::font_menu::a_font_that_arrives_during_a_wheel_run_waits_for_its_end") {
+        return;
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let wheel = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    let next_frame = |app: &mut VectorcraftApp| {
+        let mut frame = ctx.run_ui(Default::default(), |_| app.follow_fonts());
+        frame.textures_delta.clear();
+        frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    assert!((0..8).any(|_| next_frame(&mut app) == std::time::Duration::MAX), "the window settles");
+    app.note_document_fonts_changed();
+    assert!(next_frame(&mut app) <= std::time::Duration::from_millis(100), "a frame looks for the end of the run");
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the run");
+    apply_family(&mut app, EditEvent::update(wheel, "JetBrains Mono".into()), None);
+    app.follow_fonts();
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the next step too");
+
+    apply_family(&mut app, EditEvent::commit(wheel, Mixed::Same("Inter".into()), "JetBrains Mono".into()), None);
+    assert_eq!(font_of(&app, id), "JetBrains Mono");
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
 #[test]
 fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
     for event in ["leave row", "remove picker", "hover another row"] {

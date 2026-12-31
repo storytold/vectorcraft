@@ -66,6 +66,13 @@ impl FontPreviewOwner {
 pub(crate) fn owns_preview(app: &VectorcraftApp) -> bool {
     app.font_preview_owner.is_some_and(|owner| owner.owns(app))
 }
+
+/// Whether a wheel run over a font family field ([`apply_family`]) previews on the text and made the last preview.
+pub(crate) fn wheel_previews(app: &VectorcraftApp) -> bool {
+    app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|edit| edit.label == PREVIEW_LABEL)
+        && app.edit_previews.keys().any(|id| edits::removed_preview_may_commit(app, *id))
+}
+
 /// The sample a row shows when its family lacks the characters of the text.
 const FALLBACK_SAMPLE: &str = "Sample";
 /// What a sample is drawn on with Show samples on white.

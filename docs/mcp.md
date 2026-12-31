@@ -31804,7 +31804,8 @@ into the font store the Craft apps share. The list is the one the Fonts panel sh
 Font Sources; `addedSource` marks their fonts. Looking the fonts up makes no request. Only the person using a Craft app turns
 font downloads on, with their own click. After that, a download starts when Download is pressed or, in an app without
 automation roots, when automation sets the dialog's `download` field and confirms it (`answer_dialog`). With automation
-roots, only the person's own click downloads. `docs/control-protocol.md` lists the dialog's fields. These are
+roots, only the person's own click downloads. The open documents take up the downloaded fonts once no script, plug-in
+filter or font preview is running. `docs/control-protocol.md` lists the dialog's fields. These are
 VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every

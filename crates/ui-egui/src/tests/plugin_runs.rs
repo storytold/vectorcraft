@@ -24,11 +24,20 @@ include!("../tests/support/tests/plugin_runs.rs");
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn filter_waiting_for_fonts() -> (VectorcraftApp, Arc<ManualJobs>) {
     let mut app = app();
-    let jobs = hold_jobs(&mut app);
-    let id = "test.ui.heavy.fonts";
-    install(&mut app, id, 1, "{}");
-    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    let jobs = start_held_filter(&mut app);
     (app, jobs)
+}
+
+/// Starts the filter of [`filter_waiting_for_fonts`] on the active document of `app`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn start_held_filter(app: &mut VectorcraftApp) -> Arc<ManualJobs> {
+    app.session.allow_plugin_grants_from_requests();
+    let jobs = hold_jobs(app);
+    let id = "test.ui.heavy.fonts";
+    install(app, id, 1, "{}");
+    app.run("plugin.dialog", json!({"id": id})).unwrap();
+    assert!(plugin_runs::any_running(app));
+    jobs
 }
 
 /// Releases the button [`press`] holds.
