@@ -1,0 +1,1 @@
+A JPEG whose JFIF density cannot be used (an axis is 0, or the density is outside 1 to 100,000 ppi) takes the resolution of its EXIF block when it is opened or placed. Before, such an image was sized at 72 ppi. A usable JFIF density still comes before the EXIF resolution. Test: `jpeg_resolution_uses_exif_when_jfif_density_is_unusable`.

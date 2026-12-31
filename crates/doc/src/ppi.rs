@@ -19,7 +19,8 @@ pub fn reads(bytes: &[u8]) -> bool {
 /// The resolution a PNG, JPEG, TIFF, WebP or BMP file declares as (horizontal, vertical) ppi, each
 /// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files. A
 /// TIFF's is that of the image it is shown as: the first with a size that is not a reduced copy or
-/// a mask, or the first directory's when there is none.
+/// a mask, or the first directory's when there is none. A JPEG's is its JFIF density, or that of its
+/// EXIF block when the JFIF density is missing or out of that range.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes)

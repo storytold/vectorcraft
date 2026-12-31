@@ -794,6 +794,9 @@ fn equivalent_scale_and_ppi_rows_still_export_one_file() {
     let r = export(&mut s, p);
     assert_eq!(names(&r), expected);
     assert_eq!(size(&files(&r)[0].1), (80, 60));
+    // 72 × 0.3 is not exactly 21.6 in floating point.
+    let p = json!({"formats": [{"format": "png", "scale": "0.3x"}, {"format": "png", "scale": "21.6ppi"}]});
+    assert_eq!(super::screen_file_names(&s, &p).unwrap(), ["Artboard-1@0.3x.png"]);
 }
 
 /// Names and folders that differ only in case match when a letter's lower case depends on where

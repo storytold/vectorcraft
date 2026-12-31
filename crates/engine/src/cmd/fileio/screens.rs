@@ -418,16 +418,18 @@ impl Row {
     /// What makes two rows the same file: two rows that would write the same bytes under the same
     /// name are one file.
     fn file_key(&self) -> String {
-        // Labels round to three decimals. Match the encoder's scale-to-ppi conversion only
-        // for valid scales, so out-of-range requests stay distinct even if multiplication would overflow.
-        let (unit, value) = match self.size {
-            ScreenSize::Scale(s) if (0.01..=64.0).contains(&s) => ("ppi", 72.0 * s),
-            ScreenSize::Scale(s) => ("scale", s),
-            ScreenSize::Ppi(p) => ("ppi", p),
-            ScreenSize::Width(w) => ("width", w),
-            ScreenSize::Height(h) => ("height", h),
+        // A valid scale counts as its resolution, as the encoder reads it; one out of range stays
+        // apart, because the export refuses it. Nine decimals of a resolution keep apart the sizes a
+        // label rounds together, and still make `0.3x` (72 × 0.3 is 21.599999999999998) the same
+        // file as `21.6ppi`.
+        let size = match self.size {
+            ScreenSize::Scale(s) if (0.01..=64.0).contains(&s) => format!("{:.9}ppi", 72.0 * s),
+            ScreenSize::Scale(s) => format!("{s}x"),
+            ScreenSize::Ppi(p) => format!("{p:.9}ppi"),
+            ScreenSize::Width(w) => format!("{w}w"),
+            ScreenSize::Height(h) => format!("{h}h"),
         };
-        format!("{}|{unit}:{:016x}|{}|{}", self.format.id, value.to_bits(), self.suffix, self.options)
+        format!("{}|{size}|{}|{}", self.format.id, self.suffix, self.options)
     }
 
     /// Formats that hold a whole document to edit (native, Illustrator, EPS): written from a
