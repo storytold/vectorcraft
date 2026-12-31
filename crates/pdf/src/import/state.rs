@@ -507,8 +507,9 @@ struct Turns {
 
 impl Turns {
     /// The most lines that [`Self::of`] looks at for each element of an outline, counted each time it looks at
-    /// them, so that the work for a file grows with the length of its outlines only.
-    const MAX_WORK: usize = 1 << 11;
+    /// them, so that the work for a file grows with the length of its outlines only. A letter drawn with few long
+    /// curves needs the most: an O of 12 elements about 3,500, an at or a copyright sign about 5,500.
+    const MAX_WORK: usize = 1 << 13;
 
     /// The longest outline that [`Self::of`] looks at, in path elements.
     const MAX_LENGTH: usize = 1 << 10;
@@ -1725,6 +1726,39 @@ mod glyph_run_tests {
         };
         assert!(Turns::of(&grid(5)).one_way());
         assert!(!Turns::of(&grid(100)).one_way());
+    }
+
+    /// Letters drawn with four long curves for each contour, as many fonts draw an O and a copyright sign, are
+    /// not too long to look at: they share the path of the glyphs beside them.
+    #[test]
+    fn round_letters_of_few_long_curves_share_a_path() {
+        // A circle round (20, 20), as four curves.
+        let ring = |r: f64| {
+            let k = r * 0.5523;
+            let at = |x: f64, y: f64| Point::new(20.0 + x, 20.0 + y);
+            let mut path = BezPath::new();
+            path.move_to(at(r, 0.0));
+            path.curve_to(at(r, k), at(k, r), at(0.0, r));
+            path.curve_to(at(-k, r), at(-r, k), at(-r, 0.0));
+            path.curve_to(at(-r, -k), at(-k, -r), at(0.0, -r));
+            path.curve_to(at(k, -r), at(r, -k), at(r, 0.0));
+            path.close_path();
+            path
+        };
+        let mut o = ring(10.0);
+        o.extend(ring(6.0).reverse_subpaths().iter());
+        let mut sign = ring(10.0);
+        sign.extend(ring(8.0).reverse_subpaths().iter());
+        sign.extend(ring(6.0).iter());
+        for (name, letter) in [("an O", o), ("a sign in a ring", sign)] {
+            for path in [letter.clone(), letter.reverse_subpaths()] {
+                let mut kept = KeptGlyphs::default();
+                kept.start(glyph(0.0, None), false);
+                kept.join(GlyphRun { path, ..glyph(0.0, None) }, false);
+                kept.join(glyph(40.0, None), false);
+                assert_eq!(starts(&kept), [vec![(0.0, false)]], "{name}: one path");
+            }
+        }
     }
 
     /// A contour in another one that turns the other way is a counter: glyphs with one share a path, in
