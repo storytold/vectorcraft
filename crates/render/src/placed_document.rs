@@ -2312,7 +2312,7 @@ impl PastBitmap {
     /// Count the files it was measured from in the measurement under way.
     fn count_depth(&self) {
         let outside = MEASURED.with_borrow(Vec::len);
-        FILES_DEEP.set(FILES_DEEP.get().max(outside + self.files));
+        MOST_FILES.set(MOST_FILES.get().max(outside + self.files));
     }
 }
 
@@ -2323,7 +2323,7 @@ thread_local! {
     /// How many times this thread skipped measuring a file already on the stack or past [`MAX_DEPTH`].
     static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
     /// The most files deep that the measurement under way went, counted as [`MEASURED`] counts them.
-    static FILES_DEEP: Cell<usize> = const { Cell::new(0) };
+    static MOST_FILES: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static CROP_MEASUREMENTS: Cell<usize> = const { Cell::new(0) };
 }
@@ -2341,7 +2341,7 @@ impl Measuring {
                 return None;
             }
             files.push(key.to_owned());
-            FILES_DEEP.set(FILES_DEEP.get().max(files.len()));
+            MOST_FILES.set(MOST_FILES.get().max(files.len()));
             Some(Self)
         })
     }
@@ -2469,10 +2469,10 @@ fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
     let left_out = LEFT_OUT.get();
-    let deepest = FILES_DEEP.replace(outside);
+    let most = MOST_FILES.replace(outside);
     let measured = if few && p.bounding { measured_past_crop(p, read) } else { Some(None) };
-    let files = FILES_DEEP.get() - outside;
-    FILES_DEEP.set(FILES_DEEP.get().max(deepest));
+    let files = MOST_FILES.get() - outside;
+    MOST_FILES.set(MOST_FILES.get().max(most));
     let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten(), files };
     // A nested result can miss art skipped because of a cycle or the depth limit.
     let lacks = LEFT_OUT.get() != left_out && outside > 0;
