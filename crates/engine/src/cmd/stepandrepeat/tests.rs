@@ -350,7 +350,7 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
     }
 }
 
-/// A misspelled setting of the bridges is an error, not left out.
+/// A misspelled setting of the bridges is an error, not left out. A saved step still leaves it out.
 #[test]
 fn cut_bridges_refuse_a_key_they_do_not_have() {
     let (mut s, cut) = setup();
@@ -360,6 +360,8 @@ fn cut_bridges_refuse_a_key_they_do_not_have() {
         bridges[key] = json!("extremes");
         let error = s.execute(CMD, &json!({"cutId": cut, "bridges": bridges})).unwrap_err().to_string();
         assert!(error.contains(&format!("unknown key `{key}`")), "{error}");
+        let saved = crate::cmd::reading_saved_step(true, || super::bridge_params(&json!({"bridges": bridges}))).unwrap().unwrap();
+        assert!((saved.width - 2.25).abs() < 1e-9 && !saved.at_extremes, "{key}");
     }
     assert_eq!(undo_steps(&s), steps);
 }
