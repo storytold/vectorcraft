@@ -65,18 +65,38 @@ fn visit() {
 /// The warning about the `<foreignObject>`s of `xml` that a browser shows and import leaves out;
 /// `None` when there are none.
 pub(super) fn note(xml: &roxmltree::Document) -> Option<String> {
-    warning(shown(xml).into_iter().filter(|v| *v).count())
+    warning(shown(xml).into_iter().filter(|v| *v != Placement::Hidden).count())
+}
+
+/// A switch may draw its SVG fallback even when a use elsewhere shows the label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    Hidden,
+    Inline,
+    ReferenceOnly,
 }
 
 /// Which objects need text or a warning, in document order. The prepass can change node ids
 /// and reveal hidden groups, so decide visibility before it runs.
-pub(super) fn shown(xml: &roxmltree::Document) -> Vec<bool> {
+pub(super) fn shown(xml: &roxmltree::Document) -> Vec<Placement> {
     if !xml.descendants().any(is_foreign) {
         return vec![];
     }
     let shown = Shown { measure: Measure::new(xml), drawn: RefCell::default() };
-    let found = shown.foreign_objects(xml.root_element());
-    xml.descendants().filter(|n| is_foreign(*n)).map(|n| found.contains(&n.id())).collect()
+    let mut selected = HashSet::new();
+    let found = shown.foreign_objects(xml.root_element(), &mut selected);
+    xml.descendants()
+        .filter(|n| is_foreign(*n))
+        .map(|n| {
+            if !found.contains(&n.id()) {
+                Placement::Hidden
+            } else if n.parent_element().and_then(svg_name) == Some("switch") && !selected.contains(&n.id()) {
+                Placement::ReferenceOnly
+            } else {
+                Placement::Inline
+            }
+        })
+        .collect()
 }
 
 pub(super) fn warning(count: usize) -> Option<String> {
@@ -120,7 +140,7 @@ struct Shown<'a, 'i> {
 impl<'a, 'i> Shown<'a, 'i> {
     /// The `<foreignObject>`s that import doesn't replace and a browser shows, from `root` down.
     /// Each element is looked at once for each [`Place`] it has, however many `<use>`s show it.
-    fn foreign_objects(&self, root: XNode<'a, 'i>) -> HashSet<roxmltree::NodeId> {
+    fn foreign_objects(&self, root: XNode<'a, 'i>, selected: &mut HashSet<roxmltree::NodeId>) -> HashSet<roxmltree::NodeId> {
         let mut found = HashSet::new();
         let mut seen = HashSet::new();
         let mut todo = vec![(root, ROOT)];
@@ -141,8 +161,13 @@ impl<'a, 'i> Shown<'a, 'i> {
                     let browser = readable(n).find(|c| browser_shows(*c));
                     let import = imported_child(n);
                     // Other art that import draws stands in for what the browser shows.
-                    if browser == import || !import.is_some_and(|c| self.draws(c, place, 0)) {
-                        todo.extend(browser.map(|c| (c, place)));
+                    if let Some(c) = browser
+                        && (browser == import || !import.is_some_and(|i| self.draws(i, place, 0)))
+                    {
+                        if is_foreign(c) {
+                            selected.insert(c.id());
+                        }
+                        todo.push((c, place));
                     }
                 }
                 Some("use") => todo.extend(self.linked(n).map(|l| (l, place))),
@@ -312,6 +337,10 @@ pub(super) fn simplifies_box(declared: &HashMap<String, String>) -> bool {
         || has_shadow(declared)
         || declared.iter().any(|(key, value)| match key.as_str() {
             "display" => matches!(value.as_str(), "flex" | "inline-flex" | "grid" | "inline-grid"),
+            "opacity" => {
+                let (number, full) = value.strip_suffix('%').map_or((value.as_str(), 1.0), |v| (v, 100.0));
+                number.parse::<f64>().is_ok_and(|v| v > 0.0 && v < full)
+            }
             "position" => !matches!(value.as_str(), "static" | "initial" | "unset"),
             k if k.starts_with("padding") || k.starts_with("margin") => !unset(value) && !value.split_whitespace().all(is_zero),
             _ => false,

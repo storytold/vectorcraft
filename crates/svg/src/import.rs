@@ -361,7 +361,7 @@ fn import_after(
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     warnings.extend(found.warnings);
-    if !foreign.contains(&true) {
+    if foreign.iter().all(|v| *v == foreign_object::Placement::Hidden) {
         warnings.extend(before.foreign);
     }
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;

@@ -54,7 +54,7 @@ pub(super) use copies::needs_inline_styles;
 use super::budget::first_ids;
 use super::convert::made_up;
 use super::css::{self, Styles, XNode};
-use super::foreign_object::{self, is_foreign, usvg_reads};
+use super::foreign_object::{self, Placement, is_foreign, usvg_reads};
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
 use crate::chunks::{self, Past};
 use crate::xml_escape;
@@ -640,6 +640,8 @@ pub(super) struct PendingText {
     pub under: Option<(StrokeLayer, Option<usize>)>,
     /// The placeholder rectangle in the element's user space.
     marker: Rect,
+    /// Visible XHTML text that overrides inherited visibility.
+    force_visible: bool,
 }
 
 /// The texts [`prepare`] replaced, by placeholder index.
@@ -708,7 +710,7 @@ pub(super) fn prepare<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
-    foreign: &[bool],
+    foreign: &[Placement],
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
     let mut found = vec![];
@@ -751,7 +753,7 @@ fn replaced<'s>(
     xml: &roxmltree::Document,
     original_xml: Option<&roxmltree::Document>,
     dpi: f64,
-    foreign: &[bool],
+    foreign: &[Placement],
     copying: bool,
     warnings: &mut Vec<String>,
 ) -> (Cow<'s, str>, TextSlots) {
@@ -767,12 +769,14 @@ fn replaced<'s>(
     let mut copied = 0;
     // The slot of each text, by element, for the `<use>` elements below.
     let mut slot_of = HashMap::new();
+    let mut reference_only = HashSet::new();
     let mut inst = Instances::default();
-    let mut missing = foreign.iter().filter(|v| **v).count();
+    let mut missing = foreign.iter().filter(|v| **v != Placement::Hidden).count();
     let mut shown = foreign.iter();
     for (t, style_t) in xml.descendants().filter(is_text).zip(style_xml.descendants().filter(is_text)) {
         let html = is_foreign(t);
-        if html && (shown.next() != Some(&true) || t.ancestors().skip(1).any(|a| a.is_element() && !usvg_reads(a))) {
+        let placement = if html { shown.next().copied().unwrap_or(Placement::Hidden) } else { Placement::Inline };
+        if html && (placement == Placement::Hidden || t.ancestors().skip(1).any(|a| a.is_element() && !usvg_reads(a))) {
             continue;
         }
         let label = text_label(t);
@@ -804,20 +808,26 @@ fn replaced<'s>(
         let Some((text, paints)) = built else { continue };
         let mut out = String::new();
         let index = slots.texts.len();
-        if clip_child {
+        if placement == Placement::ReferenceOnly {
+            // Leave the foreignObject untouched so usvg still selects the SVG fallback.
+            // Each use of this id will emit its own placeholder, even with unchanged styles.
+            reference_only.insert(t.id());
+        } else if clip_child {
             let id = format!("{}{index}-c", slots.prefix);
             let props = clip_props(&cx.css, Some(style_t), None);
             clip_placeholder(&mut out, q, &id, &own_transform(&cx.css, style_t), &props, t, text.marker);
             // A `<use>` elsewhere can still show the text by its id: the clip path leaves out this
             // group (a group isn't clip path content), but the `<use>` finds it.
             if t.attribute("id").is_some() {
-                placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, text.marker, &paints, true);
+                placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
             }
         } else {
-            placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, text.marker, &paints, true);
+            placeholder(&mut out, q, &cx.css, t, style_t, &slots.prefix, index, &text, &paints, true);
         }
         copied = r.end;
-        edits.push((r, out));
+        if placement != Placement::ReferenceOnly {
+            edits.push((r, out));
+        }
         slot_of.insert(t.id(), index);
         // Where a `<use>` passes on the same as is passed on here, this slot serves.
         if let Some(around) = style_t.parent_element() {
@@ -828,7 +838,7 @@ fn replaced<'s>(
     }
     if !slots.texts.is_empty() {
         clip_uses(svg, xml, style_xml, &cx, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
-        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, &mut slots, &mut inst, &mut edits, warnings);
+        copies::text_uses(svg, xml, style_xml, &cx, copying, &slot_of, reference_only, &mut slots, &mut inst, &mut edits, warnings);
     }
     warnings.extend(foreign_object::warning(missing));
     match inst.simplified.len() {
@@ -1115,10 +1125,13 @@ fn instance_slot(
     let built = if is_foreign(style_t) {
         // If the instance cannot fit, keep the shared label and report the lost styling.
         let built = shown.label(style_t);
-        if built
-            .as_ref()
-            .map_or_else(|| !matches!(shown.prop(style_t, "visibility").as_deref(), Some("hidden" | "collapse")), |(_, simplified)| *simplified)
-        {
+        if built.as_ref().map_or_else(
+            || {
+                slots.texts.get(shared).is_some_and(|t| t.force_visible)
+                    || !matches!(shown.prop(style_t, "visibility").as_deref(), Some("hidden" | "collapse"))
+            },
+            |(_, simplified)| *simplified,
+        ) {
             inst.simplified.insert(shared);
         }
         built.map(|(text, _)| (text, vec![]))
@@ -1128,11 +1141,13 @@ fn instance_slot(
         shown.build(style_xml, style_t, &label, &mut found)
     };
     let differs = |(text, paints): &(PendingText, Vec<String>)| {
-        slots
-            .texts
-            .get(shared)
-            .is_none_or(|old| old.obj != text.obj || old.servers != text.servers || old.rest != text.rest || old.under != text.under)
-            || inst.paints.get(shared) != Some(paints)
+        slots.texts.get(shared).is_none_or(|old| {
+            old.force_visible != text.force_visible
+                || old.obj != text.obj
+                || old.servers != text.servers
+                || old.rest != text.rest
+                || old.under != text.under
+        }) || inst.paints.get(shared) != Some(paints)
     };
     let slot = built.filter(differs).map(|(text, paints)| {
         for w in found {
@@ -1302,7 +1317,7 @@ fn placeholder(
     style_t: XNode,
     prefix: &str,
     index: usize,
-    b: Rect,
+    text: &PendingText,
     paints: &[String],
     with_id: bool,
 ) {
@@ -1326,12 +1341,13 @@ fn placeholder(
     }
     // Only explicit visibility inside the label overrides a hidden ancestor. Other
     // placeholders must still inherit visibility from each use.
-    if is_foreign(t) && style_t.descendants().skip(1).any(|n| n.is_element() && css.own(n, "visibility").as_deref() == Some("visible")) {
+    if text.force_visible {
         style.push_str("visibility:visible;");
     } else if let Some(v) = css.own(style_t, "visibility") {
         let _ = write!(style, "visibility:{v};");
     }
     let _ = write!(out, " style=\"{}display:inline\">", xml_escape(&style));
+    let b = text.marker;
     let d = format!("M{} {}H{}V{}H{}Z", b.x0, b.y0, b.x1, b.y1, b.x0);
     const REST: &str = "stroke:none;opacity:1;display:inline;marker:none;clip-path:none;mask:none;filter:none";
     let _ = write!(out, "<{q}path id=\"{prefix}{index}\" style=\"fill:#{:06x};{REST}\" d=\"{d}\"/>", index & 0xff_ffff);
@@ -2267,7 +2283,7 @@ impl Ctx {
         }
         let marker = Rect::new(b.x0, b.y0, b.x1.max(b.x0 + 1.0), b.y1.max(b.y0 + 1.0));
         let name = t.attribute("id").unwrap_or("").to_string();
-        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker }, Vec::new()))
+        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker, force_visible: false }, Vec::new()))
     }
 
     /// Read one `<text>`: the pending text and its `url(#…)` paints.
@@ -2573,7 +2589,7 @@ impl Ctx {
         let marker = Rect::new(b.x0, b.y0, b.x1.max(b.x0 + 1.0), b.y1.max(b.y0 + 1.0));
         let name = t.attribute("id").unwrap_or("").to_string();
         let non_scaling = vector_effect::is_non_scaling(&self.css, t);
-        Some((PendingText { name, obj, servers, rest, paints: paints.len(), non_scaling, under, marker }, paints))
+        Some((PendingText { name, obj, servers, rest, paints: paints.len(), non_scaling, under, marker, force_visible: false }, paints))
     }
 }
 

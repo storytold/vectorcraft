@@ -71,6 +71,7 @@ pub(super) fn text_uses(
     cx: &Ctx,
     copying: bool,
     slot_of: &HashMap<roxmltree::NodeId, usize>,
+    reference_only: HashSet<roxmltree::NodeId>,
     slots: &mut TextSlots,
     inst: &mut Instances,
     edits: &mut Vec<(Range<usize>, String)>,
@@ -95,6 +96,7 @@ pub(super) fn text_uses(
         styled,
         slot_of,
         reader: Reader {
+            reference_only,
             slot_of,
             css: if std::ptr::addr_eq(xml, style_xml) { cx.css.clone() } else { Rc::new(Styles::new(xml)) },
             displayed: RefCell::default(),
@@ -216,6 +218,8 @@ fn displayed<'a, 'i>(
 
 /// What of the XML usvg's text comes from is read and shows.
 struct Reader<'r> {
+    /// Labels shown by a use but replaced by fallback art in their switch.
+    reference_only: HashSet<roxmltree::NodeId>,
     slot_of: &'r HashMap<roxmltree::NodeId, usize>,
     /// The styles of the XML as usvg reads it.
     css: Rc<Styles>,
@@ -252,7 +256,7 @@ impl Reader<'_> {
         let holds = name.is_some_and(|name| name != "use" && !SHAPES.contains(&name));
         let is_switch = name == Some("switch");
         n.children()
-            .filter(move |c| holds && self.reads(c) && (!is_switch || self.accepts(*c)))
+            .filter(move |c| holds && self.reads(c) && (!is_switch || !self.reference_only.contains(&c.id()) && self.accepts(*c)))
             .take(if is_switch { 1 } else { usize::MAX })
             .filter(|c| !is_definition(c.tag_name().name()) && self.accepts(*c))
     }
@@ -390,7 +394,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
         let Some(&shared) = self.slot_of.get(&target.id()) else { return self.copy(cx, u, target).map(Shown::Copy) };
         let (style_u, style_t) = (*self.styled.get(&u.id())?, *self.styled.get(&target.id())?);
         let i = use_slot(cx, self.style_xml, self.slots, self.inst, shared, style_t, style_u, self.warnings);
-        (i != shared).then_some(Shown::Text(i))
+        (i != shared || self.reader.reference_only.contains(&target.id())).then_some(Shown::Text(i))
     }
 
     /// Can `<use>` `u` show its text otherwise in the styles `cx` than where it stands? For one that
@@ -419,7 +423,7 @@ impl<'r, 'a, 'i> Uses<'r, 'a, 'i, '_, '_> {
     fn text(&self, q: &str, t: XNode<'a, 'i>, i: usize) -> Option<String> {
         let mut out = String::new();
         let (text, paints) = (self.slots.texts.get(i)?, self.inst.paints.get(i)?);
-        placeholder(&mut out, q, &self.cx.css, t, *self.styled.get(&t.id())?, &self.slots.prefix, i, text.marker, paints, false);
+        placeholder(&mut out, q, &self.cx.css, t, *self.styled.get(&t.id())?, &self.slots.prefix, i, text, paints, false);
         Some(out)
     }
 
@@ -704,7 +708,7 @@ mod tests {
             style_ids: first_ids(&xml),
             styled: HashMap::from([(text.id(), text), (use_node.id(), use_node)]),
             slot_of: &slot_of,
-            reader: Reader { slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
+            reader: Reader { reference_only: HashSet::new(), slot_of: &slot_of, css: cx.css.clone(), displayed: RefCell::default() },
             slots: &mut slots,
             inst: &mut inst,
             edits: &mut edits,

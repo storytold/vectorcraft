@@ -7,14 +7,16 @@ use std::str::FromStr;
 use vectorcraft_doc::AreaFit;
 
 impl Ctx {
-    /// Each nested SVG establishes its own percentage basis in local user units.
+    /// Nested SVG viewports and symbol view boxes set the percentage basis in local units.
     fn label_viewport(&self, n: XNode) -> (f64, f64) {
-        let ancestors: Vec<_> = self.lineage(n).skip(1).filter(|a| a.has_tag_name((super::SVG_NS, "svg"))).collect();
+        let ancestors: Vec<_> =
+            self.lineage(n).skip(1).filter(|a| a.has_tag_name((super::SVG_NS, "svg")) || a.has_tag_name((super::SVG_NS, "symbol"))).collect();
         let mut size = self.viewport;
         for svg in ancestors.into_iter().rev().skip(1) {
             let dimension = |key, basis| self.css.own(svg, key).and_then(|v| self.length(&v, self.font_size(svg), basis)).unwrap_or(basis);
             size = match svg.attribute("viewBox").and_then(|v| svgtypes::ViewBox::from_str(v).ok()) {
                 Some(vb) if vb.w > 0.0 && vb.h > 0.0 => (vb.w, vb.h),
+                _ if svg.has_tag_name("symbol") => size,
                 _ => (dimension("width", size.0), dimension("height", size.1)),
             };
         }
@@ -54,7 +56,10 @@ impl Ctx {
         let marker = Rect::new(x, y, x + w, y + h);
         let servers = vec![(None, None); obj.runs.len()];
         let name = n.attribute("id").unwrap_or("").to_string();
-        Some((PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker }, label.simplified))
+        Some((
+            PendingText { name, obj, servers, rest: vec![], paints: 0, non_scaling: false, under: None, marker, force_visible: label.force_visible },
+            label.simplified,
+        ))
     }
 }
 
@@ -66,6 +71,7 @@ struct Label {
     align: Vec<(usize, Justify)>,
     paragraph: usize,
     simplified: bool,
+    force_visible: bool,
     pending: Option<char>,
 }
 
@@ -167,6 +173,14 @@ impl Label {
         if is_foreign(parent) {
             return None;
         }
+        // Only a wrapper that contributed text can override a hidden SVG ancestor.
+        if !self.force_visible {
+            self.force_visible =
+                parent.ancestors().take_while(|a| !is_foreign(*a)).any(|a| cx.css.own(a, "visibility").as_deref() == Some("visible"));
+        }
+        // Native auto leading does not reproduce CSS line boxes. Check the effective
+        // value on the text so a descendant can reset inherited spacing to normal.
+        self.simplified |= cx.prop(parent, "line-height").is_some_and(|v| !matches!(v.as_str(), "normal" | "initial"));
         // HTML glyphs take color, never an inherited SVG fill or stroke.
         let mut style = cx.elem(parent).style.clone();
         let color = cx.prop(parent, "color").unwrap_or_else(|| "black".into());
