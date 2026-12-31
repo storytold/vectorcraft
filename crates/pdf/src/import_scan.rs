@@ -2518,20 +2518,25 @@ impl<'p> Walker<'_, 'p> {
 
     /// The XObject `name` that the interpreter draws. Notes when the one the innermost resources with that
     /// name hold has its data in another file, which the interpreter leaves out or draws an outer one of the
-    /// same name for. `visible`: whether the content that draws it shows in this pass.
-    fn xobject(&mut self, name: &Name<'_>, res: &Resources<'p>, visible: bool) -> Option<Stream<'p>> {
+    /// same name for. `visible`: whether the content that draws it shows in this pass. `forms`: whether the
+    /// interpreter draws forms there ([`Self::skips_forms`]).
+    fn xobject(&mut self, name: &Name<'_>, res: &Resources<'p>, visible: bool, forms: bool) -> Option<Stream<'p>> {
         if let Some(own) = res.x_objects.get::<Stream<'_>>(&**name) {
             return Some(own);
         }
         if visible && !self.out.external_data {
-            self.note_external_data(name, res);
+            self.note_external_data(name, res, forms);
         }
         res.parent().and_then(|outer| outer.get_x_object(name))
     }
 
-    /// Notes that the XObject `name`, if it shows, has its data in another file (`/F`).
-    fn note_external_data(&mut self, name: &Name<'_>, res: &Resources<'p>) {
+    /// Notes that the XObject `name`, if it shows, has its data in another file (`/F`). Forms show only where
+    /// `forms` is set. An image in clips that leave no area counts, since the import reads images there.
+    fn note_external_data(&mut self, name: &Name<'_>, res: &Resources<'p>, forms: bool) {
         let Some(dict) = std::iter::successors(Some(res), |r| r.parent()).find_map(|r| r.x_objects.get::<Dict<'_>>(&**name)) else { return };
+        if !forms && dict.get::<Name<'_>>(b"Subtype").as_deref() == Some(b"Form") {
+            return;
+        }
         let shows = dict.get::<Dict<'_>>(b"OC").is_none_or(|oc| {
             let id = dict.get_ref(b"OC").map(ObjectIdentifier::from);
             self.optional_content_visible(&oc, id)
@@ -2548,7 +2553,7 @@ impl<'p> Walker<'_, 'p> {
         state: &ImageState<'p>,
         visible: (bool, bool),
     ) {
-        let Some(st) = self.xobject(name, res, visible.0) else { return };
+        let Some(st) = self.xobject(name, res, visible.0, true) else { return };
         let dict = st.dict();
         match dict.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") if self.note_xobject_visibility(dict, visible) => {
@@ -3373,7 +3378,8 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
                     let visible = self.is_visible();
-                    let Some(s) = self.xobject(x.0, res, visible) else { continue };
+                    let forms = !self.skips_forms();
+                    let Some(s) = self.xobject(x.0, res, visible, forms) else { continue };
                     self.walk_xobject(&s, res, depth);
                     if self.out.cut.is_some() {
                         return;

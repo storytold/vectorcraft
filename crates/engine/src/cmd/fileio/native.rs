@@ -218,7 +218,7 @@ const HALFTONE_LIMITED: &str =
     "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
 
 /// The warning of a file with something beyond the canvas, which opening it removes or resets.
-const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
+pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
 
 /// A warning for each kind of effect setting that the version of a file can't hold, and one for what
 /// lies beyond the canvas.

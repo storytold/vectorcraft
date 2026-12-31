@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::fileio::{BEYOND_CANVAS, EDITING_LEFT_OUT};
 
 /// A saved two-rectangle document as JSON, with its first rectangle 1e17 pt down when `far_object`.
 fn document(far_object: bool) -> Value {
@@ -77,18 +78,14 @@ fn an_artboard_larger_than_the_canvas_is_not_saved_to_a_native_file() {
     std::fs::write(&native, "as before").unwrap();
     let mut s = opened_svg(5e6, 10.0);
     let e = s.execute("document.save", &json!({"path": native})).unwrap_err().to_string();
-    assert!(e.contains("every artboard reaches beyond the canvas"), "{e}");
+    let refused = vectorcraft_format::FormatError::ArtboardsBeyondCanvas(vectorcraft_doc::MAX_COORD).to_string();
+    assert!(e.contains(&refused), "{e}");
     assert_eq!(std::fs::read(&native).unwrap(), b"as before");
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
     let r = s.execute("document.export", &json!({"path": svg, "format": "svg", "preserveEditing": true})).unwrap();
     let svg = std::fs::read_to_string(&svg).unwrap();
     assert!(vectorcraft_svg::editing_data(&svg).is_none());
-    assert!(
-        r["warnings"].as_array().unwrap().iter().any(|w| {
-            w.as_str().is_some_and(|w| w.starts_with("Editing data was left out:") && w.contains("every artboard reaches beyond the canvas"))
-        }),
-        "{r}"
-    );
+    assert!(r["warnings"].as_array().unwrap().contains(&json!(format!("{EDITING_LEFT_OUT}{refused}"))), "{r}");
 }
 
 /// Saving art beyond the canvas gives a warning: opening the file removes it.
@@ -111,9 +108,7 @@ fn packaging_warns_about_the_drawing_area_center_beyond_the_canvas() {
     assert_canvas_warnings(&s.execute("file.package", &params).unwrap(), 0);
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     doc.canvas_center = Some(craft_geom::Point::new(9e6, 0.0));
-    let r = s.execute("file.package", &params).unwrap();
-    assert_canvas_warnings(&r, 1);
-    assert!(r["warnings"].to_string().contains("the center of the drawing area"), "{r}");
+    assert_canvas_warnings(&s.execute("file.package", &params).unwrap(), 1);
 }
 
 #[test]
@@ -163,7 +158,7 @@ fn exporting_several_eps_files_warns_once_about_a_ruler_origin_beyond_the_canvas
 
 fn assert_canvas_warnings(reply: &Value, expected: usize) {
     let warnings = reply["warnings"].as_array().unwrap();
-    assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("beyond the canvas")).count(), expected, "{warnings:?}");
+    assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains(BEYOND_CANVAS)).count(), expected, "{warnings:?}");
 }
 
 #[test]

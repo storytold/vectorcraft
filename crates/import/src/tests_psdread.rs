@@ -107,6 +107,11 @@ fn a_merged_image_cut_short_is_noted() {
         let none = &whole[..whole.len() - image.len()];
         assert!(!merged_cut_short(none).unwrap(), "{what}");
     }
+    // Zipped data that ends early in a picture larger than decoding may take, which is not decoded.
+    let huge = psd(1, 4, (30_000, 30_000), 8, 3, &[], &[], &[], &zipped);
+    assert!(u64::from(30_000u32).pow(2) * 4 > PsdSource::from(&huge).raster_allowance());
+    assert!(merged_cut_short(&huge).unwrap());
+
     // Cut inside the row lengths.
     let whole = psd(1, 4, (2, 2), 8, 3, &[], &[], &[], &packed);
     assert!(merged_cut_short(&whole[..whole.len() - packed.len() + 6]).unwrap());

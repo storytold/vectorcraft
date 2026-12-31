@@ -5688,7 +5688,8 @@ volume without hard links the save first creates an empty file at the name; what
 between the check of that empty file and the rename over it is replaced. Reading a file left things out when one of its
 import warnings says that art, text, a layer, an image or a part of the picture is missing from the document or was
 changed, which PDF, DXF, DWG, HP-GL, EMF, WMF, PICT, TIFF, PNG, JPEG, GIF and PSD files can give as SVG, EPS and `.ai`
-files do. The engine's `document.exportForScreens`, `assets.export`,
+files do. The PDF warnings that text was converted to outlines and that mixed inks were imported as RGB, and the PSD
+warnings that type layers came in as pixels and that CMYK layers came in as RGB, do not count. The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard
@@ -25337,6 +25338,7 @@ A native file is not written when every artboard reaches beyond the canvas, sinc
 is an error, and a file already at the path stays as it is. When only some artboards, or objects, guides, the ruler
 origin or the center of the drawing area lie beyond the canvas, the file is written with a warning that opening it
 removes or resets them, including when an AI, PDF, SVG, SVGZ or EPS file carries the native document as editing data.
+An exporter plug-in is given the JSON of such a document in both cases.
 
 `document.save` / `file.saveAs` / `file.saveCopy` to a native (`.vectorcraft`, `.vctemplate`) or `.ai` file take, flat
 or in `options` (`file.formatOptions {format}` lists them with their values):

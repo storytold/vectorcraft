@@ -61,6 +61,10 @@ fn a_document_whose_artboards_all_reach_beyond_the_canvas_is_not_saved() {
     assert!(load_file(&save_to_end(&d).unwrap()).is_ok(), "an artboard that ends at the limit");
     d.artboards[0].rect.x1 = MAX_COORD + 1.0;
     assert!(matches!(save_to_end(&d), Err(FormatError::ArtboardsBeyondCanvas(limit)) if limit == MAX_COORD));
+    // For a program that takes the JSON itself.
+    let kept = save_with(&d, &SaveOptions { artboards_beyond_canvas: true, ..SaveOptions::default() }).unwrap();
+    let json: Value = serde_json::from_slice(vectorcraft_format::json_part(&kept)).unwrap();
+    assert_eq!(json["document"]["artboards"][0]["rect"]["x1"], MAX_COORD + 1.0);
 
     let mut near = d.artboards[0].clone();
     near.id += 1;

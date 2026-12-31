@@ -1443,24 +1443,22 @@ fn note(out: &mut Vec<String>, n: usize, (one, many): (&str, &str)) {
     }
 }
 
-const ADJUSTMENTS_LEFT_OUT: (&str, &str) = ("1 adjustment layer was not applied", "{n} adjustment layers were not applied");
-const FILLS_LEFT_OUT: (&str, &str) = (
-    "1 fill layer was not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
-    "{n} fill layers were not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
+const TYPE_AS_PIXELS: (&str, &str) =
+    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable");
+const INKS_AS_RGB: (&str, &str) = (
+    "1 CMYK layer came in as RGB: its inks need more memory than allowed",
+    "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
 );
-const HIDDEN_LEFT_OUT: (&str, &str) = (
-    "1 layer was left out (hidden layers and the layers clipped to them)",
-    "{n} layers were left out (hidden layers and the layers clipped to them)",
-);
-const CLIPPED_LEFT_OUT: (&str, &str) =
-    ("1 layer clipped to a fill layer that wasn't drawn was left out", "{n} layers clipped to fill layers that weren't drawn were left out");
 
 /// The layer warnings in English, the form for one layer and the form for more, in the order a
 /// file's warnings list them.
 pub const LAYER_WARNINGS: [(&str, &str); 14] = [
-    ("1 type layer came in as pixels: the text isn't editable", "{n} type layers came in as pixels: the text isn't editable"),
-    ADJUSTMENTS_LEFT_OUT,
-    FILLS_LEFT_OUT,
+    TYPE_AS_PIXELS,
+    ("1 adjustment layer was not applied", "{n} adjustment layers were not applied"),
+    (
+        "1 fill layer was not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
+        "{n} fill layers were not drawn (a gradient or pattern fill, a color that can't be read, or a shape that stores no pixels)",
+    ),
     ("the layer effects of 1 layer weren't drawn", "the layer effects of {n} layers weren't drawn"),
     ("the vector masks of 1 layer weren't applied", "the vector masks of {n} layers weren't applied"),
     ("the stroke of 1 shape layer wasn't drawn", "the strokes of {n} shape layers weren't drawn"),
@@ -1470,8 +1468,11 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
         "the mask density of {n} layers wasn't applied: the masks need more memory than allowed",
     ),
     ("the knockout of 1 layer wasn't applied", "the knockout of {n} layers wasn't applied"),
-    HIDDEN_LEFT_OUT,
-    CLIPPED_LEFT_OUT,
+    (
+        "1 layer was left out (hidden layers and the layers clipped to them)",
+        "{n} layers were left out (hidden layers and the layers clipped to them)",
+    ),
+    ("1 layer clipped to a fill layer that wasn't drawn was left out", "{n} layers clipped to fill layers that weren't drawn were left out"),
     (
         "1 layer in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed",
         "{n} layers in blend modes VectorCraft doesn't have came in as Normal: the merge needs more memory than allowed",
@@ -1480,23 +1481,22 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
         "1 layer clipped to the layer below came in unclipped: the merge needs more memory than allowed",
         "{n} layers clipped to the layer below came in unclipped: the merge needs more memory than allowed",
     ),
-    (
-        "1 CMYK layer came in as RGB: its inks need more memory than allowed",
-        "{n} CMYK layers came in as RGB: their inks need more memory than allowed",
-    ),
+    INKS_AS_RGB,
 ];
 
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
 pub const MERGED_WARNING: &str = "layers in blend modes VectorCraft doesn't have ({modes}) were merged with the layers below them";
 
-/// Does the warning report layers left out or merged?
+/// Does the warning report layers left out, merged or drawn without a part of their look? Type that came in
+/// as pixels and CMYK layers that came in as RGB do not count.
 pub fn is_loss(note: &str) -> bool {
     fn matches_template(note: &str, template: &str, field: &str, valid: impl FnOnce(&str) -> bool) -> bool {
         template.split_once(field).and_then(|(start, end)| note.strip_prefix(start)?.strip_suffix(end)).is_some_and(valid)
     }
 
-    [ADJUSTMENTS_LEFT_OUT, FILLS_LEFT_OUT, HIDDEN_LEFT_OUT, CLIPPED_LEFT_OUT]
+    LAYER_WARNINGS
         .into_iter()
+        .filter(|w| ![TYPE_AS_PIXELS, INKS_AS_RGB].contains(w))
         .any(|(one, many)| note == one || matches_template(note, many, "{n}", |count| count.parse::<usize>().is_ok_and(|n| n > 1)))
         || matches_template(note, MERGED_WARNING, "{modes}", |modes| !modes.is_empty())
         || note == vectorcraft_doc::depth::merged_note()

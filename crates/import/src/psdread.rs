@@ -829,8 +829,8 @@ pub fn merged_cut_short<'a>(file: impl Into<PsdSource<'a>>) -> Result<bool, canc
 }
 
 /// Is the merged image of the file with header `h` shorter than its header and row lengths say? An error
-/// when it ends inside the row lengths, or its zipped data is damaged. Zipped data of more than `allowance`
-/// bytes is not checked.
+/// when it ends inside the row lengths, or its zipped data is damaged. Of zipped data, the first `allowance`
+/// bytes it unpacks to are checked.
 fn merged_ends_early(h: &Header<'_>, allowance: u64) -> Result<bool, String> {
     let (method, data) = h.merged.split_u16()?;
     let (channels, rows) = (h.channels as u64, u64::from(h.height));
@@ -838,7 +838,7 @@ fn merged_ends_early(h: &Header<'_>, allowance: u64) -> Result<bool, String> {
     match method {
         0 => Ok(data.len() < samples),
         // Zipped data is unpacked to find its end, up to what decoding the file may take.
-        2 | 3 if samples <= allowance => data.inflates_short_of(samples),
+        2 | 3 => data.inflates_short_of(samples.min(allowance)),
         1 => {
             let size = if h.psb { 4 } else { 2 };
             let mut r = data.scan_samples();

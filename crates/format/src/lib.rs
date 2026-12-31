@@ -260,6 +260,10 @@ pub struct SaveOptions {
     /// Settles the groups that placed documents become in a version older than [`PLACED_SINCE`]
     /// ([`placed_as_groups_settled`]). `None` leaves out the Pathfinder effects of those with a 3D effect.
     pub settle_groups: Option<fn(&mut Document)>,
+    /// Write a document whose artboards all reach beyond its canvas too, for a program that takes the
+    /// JSON itself, as an exporter plug-in does. [`load_file`] refuses such a file, so without this
+    /// writing it is the error [`FormatError::ArtboardsBeyondCanvas`].
+    pub artboards_beyond_canvas: bool,
 }
 
 /// The most decimal places [`SaveOptions::precision`] rounds path geometry to.
@@ -278,6 +282,7 @@ impl Default for SaveOptions {
             pdf_compatible: None,
             precision: None,
             settle_groups: None,
+            artboards_beyond_canvas: false,
         }
     }
 }
@@ -368,13 +373,14 @@ pub struct Limited {
 /// documents as their art for older versions, path geometry rounded to `o.precision`, and its
 /// images taken out. An infinite canvas is refused for a version older than
 /// [`INFINITE_CANVAS_SINCE`]: apps of those versions would remove its far art. A document whose
-/// artboards all reach beyond its canvas is refused too, since reading refuses it.
+/// artboards all reach beyond its canvas is refused too, since reading refuses it, unless
+/// `o.artboards_beyond_canvas` is set.
 fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     let version = o.version;
     if doc.canvas.is_infinite() && version < INFINITE_CANVAS_SINCE {
         return Err(FormatError::InfiniteCanvasTooOld(version));
     }
-    if !doc.artboards.is_empty() && !doc.artboards.iter().any(|a| doc.canvas.contains_rect(a.rect)) {
+    if !o.artboards_beyond_canvas && !doc.artboards.is_empty() && !doc.artboards.iter().any(|a| doc.canvas.contains_rect(a.rect)) {
         return Err(FormatError::ArtboardsBeyondCanvas(doc.coord_limit()));
     }
     let mut d = doc.without_edit_modes().into_owned();
