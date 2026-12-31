@@ -692,6 +692,32 @@ fn smart_blur_averages_only_the_neighbours_within_the_threshold() {
     assert_eq!(at(&d, w, 4, 0), at(&src, w, 4, 0));
 }
 
+/// Each channel counts against the threshold on its own: a step in red, green or blue alone that is past
+/// it stays as sharp as it was, and a step within it is smoothed.
+#[test]
+fn smart_blur_keeps_a_step_in_one_channel_alone() {
+    let (w, h) = (20, 6);
+    for channel in 0..3 {
+        let step = |to: u8| {
+            image(w, h, |x, _| {
+                let mut px = [100, 100, 100, 255];
+                if x >= 10 {
+                    px[channel] = to;
+                }
+                px
+            })
+        };
+        let blurred = |src: &[u8]| {
+            let mut d = src.to_vec();
+            fx("blur.smart", json!({"radius": 3, "threshold": 30})).apply(&mut d, w, h, &space(w, h));
+            d
+        };
+        assert_eq!(blurred(&step(200)), step(200), "channel {channel}");
+        let smoothed = blurred(&step(115));
+        assert!((101..115).contains(&at(&smoothed, w, 9, 3)[channel]), "channel {channel}: {:?}", at(&smoothed, w, 9, 3));
+    }
+}
+
 /// Smart Blur at radius 12 keeps a step from gray 100 to gray 200 as sharp as it was, at thresholds
 /// 30 and 50 and at each quality.
 #[test]
