@@ -378,7 +378,9 @@ fn visual_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<Rect
     if let Some(group) = effects::placed_image_group(n) {
         return cull_bounds_in(symbols, &group, true, false, false, &OutputWork::measuring(drawn));
     }
-    if let Some(art) = painted_art(symbols, n) {
+    if !effects::copies_carry_raster(n)
+        && let Some(art) = painted_art(symbols, n)
+    {
         return art.visual_bounds_with(symbols).map(|r| with_raster_reach(symbols, n, r));
     }
     // A Rasterize image moved or copied by the Transform effects after it reaches as far as the
@@ -564,7 +566,8 @@ pub(super) fn each_brushed_piece(art: &Node, paints: bool, f: &mut impl FnMut(&N
 /// ([`painted_art`]), with room for brush art past each piece's brushed strokes
 /// ([`crate::brush_fx::pad`] of that piece, from the piece's own stroke widths) and the reach of
 /// `n`'s raster effects past them. `None` when the renderer measures `n` otherwise: it has no such
-/// pieces, or has Crop Marks, Vector Halftone or a 3D effect.
+/// pieces, or has Crop Marks around its whole art, Vector Halftone or a 3D effect. Copies that each
+/// carry the raster effects of `n` are measured with their own ([`copies_bounds_past`]).
 pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
     painted_bounds_past(symbols, n, crate::brush_fx::pad)
 }
@@ -572,7 +575,7 @@ pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Opt
 /// [`painted_cull_bounds`] with the room `pad` gives past each piece.
 fn painted_bounds_past(symbols: &SymbolBoxes, n: &Node, pad: fn(&SymbolBoxes, &Node) -> f64) -> Option<Option<Rect>> {
     if !effects::has_painted_effects(n)
-        || effects::has_crop_marks(n)
+        || effects::has_outer_crop_marks(n)
         || effects::has_vector_bevel(n)
         || effects::addons::halftone::has_halftone(n)
         || effects::has_revolve(n)
@@ -581,12 +584,29 @@ fn painted_bounds_past(symbols: &SymbolBoxes, n: &Node, pad: fn(&SymbolBoxes, &N
         return None;
     }
     let art = painted_art(symbols, n)?;
+    if effects::copies_carry_raster(n) {
+        return Some(copies_bounds_past(symbols, &art, pad));
+    }
     let mut b = art.visual_bounds_with(symbols);
     each_brushed_piece(&art, true, &mut |p, _| {
         let pad = pad(symbols, p);
         b = craft_geom::union_opt(b, p.visual_bounds_with(symbols).map(|r| r.inflate(pad, pad)));
     });
     Some(b.map(|b| with_raster_reach(symbols, n, b)))
+}
+
+/// The bounds of `art`, an object in the art of an object whose copies each carry raster effects
+/// ([`effects::copies_carry_raster`]): each group and piece with the reach of its own raster effects, and
+/// each piece with the room `pad` gives past its brushed strokes.
+fn copies_bounds_past(symbols: &SymbolBoxes, art: &Node, pad: fn(&SymbolBoxes, &Node) -> f64) -> Option<Rect> {
+    if let NodeKind::Group { children, .. } = &art.kind {
+        let shown = children.iter().filter(|c| c.visible);
+        let b = shown.fold(None, |b, c| craft_geom::union_opt(b, copies_bounds_past(symbols, c, pad)))?;
+        return Some(with_own_raster_reach(symbols, art, b));
+    }
+    let b = art.visual_bounds_with(symbols)?;
+    let room = if art.opacity > 0.0 && vectorcraft_brush::has_brush(art) { pad(symbols, art) } else { 0.0 };
+    Some(with_raster_reach(symbols, art, b.inflate(room, room)))
 }
 
 /// The widest stroke of the pieces with a visible brushed stroke that live-effect plug-ins paint
@@ -684,8 +704,9 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     drawn_bounds_ran(symbols, n, None, None)
 }
 
-/// The art of `n`, a path or compound path whose copies carry crop marks, or carry raster effects into
-/// the image of a later Rasterize effect ([`effects::images_copies`]) that no Transform effect moves:
+/// The art of `n`, a path or compound path whose copies carry crop marks, carry raster effects around the
+/// pieces that a live-effect plug-in paints ([`effects::has_painted_effects`]), or carry raster effects
+/// into the image of a later Rasterize effect ([`effects::images_copies`]) that no Transform effect moves:
 /// a group of the copies and their marks with the effects around all of them. `None` for any other
 /// object: the art that other objects are measured by has their copies' marks in it. An object with
 /// crop marks around its whole art is drawn and measured as [`effects::crop_marks_art`], and the object
@@ -694,7 +715,8 @@ fn marked_path_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let marked = path && effects::has_crop_marks(n) && !effects::has_outer_crop_marks(n);
     let imaged = || path && effects::images_copies(n) && effects::rasterize_stage(n).is_none() && effects::placed_image_group(n).is_none();
-    (marked || imaged()).then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
+    let painted = || effects::has_painted_effects(n) && !effects::has_outer_crop_marks(n) && effects::copies_carry_raster(n);
+    (marked || painted() || imaged()).then(|| effects::reshape(Some(symbols.document()), n, None)).flatten()
 }
 
 /// [`drawn_bounds`] of `n` without the view `items` in it, which the frame that draws it leaves out.

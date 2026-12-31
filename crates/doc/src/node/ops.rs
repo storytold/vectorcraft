@@ -1921,6 +1921,15 @@ impl Node {
         }
     }
 
+    /// Gives the object `look` in place of its whole appearance. The raster effects of the new look run around
+    /// each copy or all of them as its own effects say ([`crate::NodeExtras::copies_together`]).
+    pub fn replace_look(&mut self, look: impl Into<crate::Shared<Appearance>>) {
+        self.appearance = look.into();
+        if self.extras().copies_together {
+            self.extras_mut().copies_together = false;
+        }
+    }
+
     /// The separated clipping paint this group or layer excludes from its effect bounds.
     pub fn clip_paint_bounds(&self) -> Option<&crate::ClipPaintBounds> {
         if !matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) {

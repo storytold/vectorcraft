@@ -1678,7 +1678,7 @@ fn top_row_kind(ap: &Appearance, at: usize) -> Option<bool> {
 /// Clear Appearance on `n`: no fill, no stroke, and the object's Opacity row back to Default. A
 /// group or blend keeps no fill or stroke rows of its own.
 fn clear(n: &mut Node) {
-    n.appearance = if is_group(n) { Appearance::default().into() } else { Appearance::basic(Paint::None, Paint::None, 1.0).into() };
+    n.replace_look(if is_group(n) { Appearance::default() } else { Appearance::basic(Paint::None, Paint::None, 1.0) });
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
 }
@@ -1730,7 +1730,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
             if to.contents_label().is_none() {
                 ap.contents_index = None;
             }
-            to.appearance = ap.into();
+            to.replace_look(ap);
             (to.opacity, to.blend, to.isolate, to.knockout, to.knockout_shape) =
                 (src.opacity, src.blend, src.isolate, src.knockout, src.knockout_shape);
             super::object::snap_if_aligned_with(to, &mut masks);
@@ -1797,7 +1797,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
                 // keeps the rows it had.
                 let fill =
                     (fill.is_some() || !is_group(n)).then(|| AppearanceItem::Fill(FillLayer::new(fill.map_or(Paint::None, |f| f.paint().clone()))));
-                n.appearance = Appearance { items: fill.into_iter().collect(), ..Default::default() }.into();
+                n.replace_look(Appearance { items: fill.into_iter().collect(), ..Default::default() });
                 if let Some(AppearanceItem::Stroke(mut st)) = stroke {
                     st.effects.clear();
                     st.opacity = 1.0;
@@ -3318,7 +3318,7 @@ impl Picked {
                 super::typecmd::refresh_bounds(t);
             }
             if let Some(look) = look {
-                n.appearance = rebased(&look.stack, look.bounds, n.geometric_bounds()).into();
+                n.replace_look(rebased(&look.stack, look.bounds, n.geometric_bounds()));
                 return;
             }
             if !(own_fill || own_stroke) {
@@ -3329,7 +3329,7 @@ impl Picked {
                 // The picked rows all paint below the characters.
                 let mut stack = rows;
                 stack.set_contents_at(stack.items.len());
-                n.appearance = stack.into();
+                n.replace_look(stack);
             } else {
                 let only = AppearanceAttrs {
                     transparency: false,
@@ -3346,7 +3346,7 @@ impl Picked {
             if n.contents_label().is_none() {
                 placed.contents_index = None;
             }
-            n.appearance = placed.into();
+            n.replace_look(placed);
         } else {
             focal_attrs(&mut n.appearance, &placed, ap, focal);
         }
