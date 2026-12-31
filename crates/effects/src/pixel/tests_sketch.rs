@@ -273,6 +273,7 @@ fn conte_crayon_params_take_defaults_and_stay_in_range() {
         relief: 4.0,
         light: Light::Top,
         invert: false,
+        basis: Affine::IDENTITY,
     };
     assert_eq!(fx("sketch.conteCrayon", json!({})), defaults);
     assert_eq!(
@@ -287,7 +288,8 @@ fn conte_crayon_params_take_defaults_and_stay_in_range() {
             scaling: 0.5,
             relief: 50.0,
             light: Light::BottomRight,
-            invert: true
+            invert: true,
+            basis: Affine::IDENTITY
         }
     );
     for junk in [

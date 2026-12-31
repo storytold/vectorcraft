@@ -922,6 +922,13 @@ pub fn shared_art_in_images(art: &Node, n: &Node) -> Option<Node> {
     Some(counted)
 }
 
+/// Count passes that redraw an image without adding another image level.
+pub fn count_image_passes(art: &mut Arc<Node>, passes: usize) {
+    if passes > 1 && holds_image_places(art) {
+        count_images_in(Arc::make_mut(art), &ImageMarks { draws: passes, ..Default::default() });
+    }
+}
+
 /// Whether `inst` is in images that Transform effects place and either `art` can place images of its
 /// own or the instance has a fill or stroke Rasterize effect to pass on. Those effects also use the instance's
 /// image counts when attached to paths. Instances with different image counts cannot share the art

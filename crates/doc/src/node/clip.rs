@@ -699,17 +699,14 @@ impl Node {
     /// This group of a clipping path's pieces, in which each group with a visible effect that changes its
     /// shape keeps a copy of itself with all its pieces ([`crate::NodeExtras::measured_as`]). The
     /// effect then has the same reference box for the region, the fills and the strokes of the pieces.
-    /// The copy leaves out guides and symbol instances because they clip nothing. Trap preserves the
-    /// member shapes. Other visible Pathfinder effects and compound shapes combine the pieces of each
-    /// part first, so those groups keep no copy. Returns `None` when every group that needs a copy
-    /// already has one or no group needs one.
+    /// The copy leaves out guides and symbol instances because they clip nothing. The copy of a group with
+    /// Pathfinder effects has them too: they combine its pieces before that effect runs. Compound shapes
+    /// keep no copy. Returns `None` when every group that needs a copy already has one or no group needs
+    /// one.
     pub fn with_whole_pieces(&self) -> Option<Node> {
         fn needs(n: &Node) -> bool {
             let effects = &n.appearance.effects;
-            n.extras().measured_as.is_none()
-                && effects.iter().any(|e| e.visible && reshapes_path(&e.id))
-                && !effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap")
-                && !n.is_compound_shape()
+            n.extras().measured_as.is_none() && effects.iter().any(|e| e.visible && reshapes_path(&e.id)) && !n.is_compound_shape()
         }
         fn holds(n: &Node) -> bool {
             matches!(&n.kind, NodeKind::Group { children, clip: false } if needs(n) || children.iter().any(|c| holds(c)))
