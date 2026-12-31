@@ -715,6 +715,31 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     files_that_fit(|| with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
 }
 
+/// The art of [`expand_live_deep`] for a writer that looks at it and does not write it, so making it
+/// gives no warnings. Its objects and anchors come off `left`, copies and the objects of placed files
+/// before they are made. `None` when they do not fit.
+pub fn expand_live_deep_to_check(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+    let most = *left;
+    let expand = || {
+        // The limit counts the art of a placed file once it is made, so what a hook is asked for has
+        // the same room of its own. A request past it refuses all the art.
+        let room = Cell::new(most);
+        let reserve = |count: usize| {
+            let rest = room.get().checked_sub(count);
+            room.set(rest.unwrap_or(0));
+            live::fits_placement_work(if rest.is_some() { 0 } else { usize::MAX })
+        };
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { reserve: Some(&reserve), ..h }))
+    };
+    let mut art = None;
+    // An attempt that fails takes back the warnings it gave.
+    let _: Result<(), ()> = undoing(|| {
+        art = live::with_placement_size(left, || files_that_fit(expand, |_| true));
+        Err(())
+    });
+    art
+}
+
 /// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
 /// pattern's tile that scales it): the distorted images in it are cut as finely on the page as
 /// ones placed directly.

@@ -335,6 +335,9 @@ pub struct Renderer {
     /// How many outlines of such art `strokes` has been given since they were last let go
     /// ([`Self::forget_made`]).
     made_strokes: usize,
+    /// Whether the art being drawn is that of a brush on a stroke that shows overprinting: the inline graphics
+    /// and color glyphs of its type then darken what is below them ([`Self::draw_type_picture`]).
+    brush_overprints: bool,
     /// Whether the art being drawn was made by a live object or an effect.
     in_made_art: bool,
     /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].

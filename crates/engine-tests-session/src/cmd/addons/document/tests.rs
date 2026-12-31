@@ -1047,6 +1047,26 @@ fn export_all_open_documents_writes_each_and_reports_failures() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The copies of a document without a file have valid file names whatever its title holds: the
+/// characters Windows does not allow become `-`, a device name gets a `-` and a long title is cut.
+#[test]
+fn copies_of_an_unsaved_document_have_valid_file_names() {
+    let long = format!("project.{}", "a".repeat(250));
+    let cut = format!("project.{}", "a".repeat(192));
+    for (at, (title, stem)) in [("project.v2?", "project.v2-"), ("nul", "nul-"), (long.as_str(), cut.as_str())].into_iter().enumerate() {
+        let dir = folder(&format!("valid-names-{at}"));
+        let mut s = session();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).title = title.into();
+        stamp(&mut s, json!({"time": TIME, "folder": dir, "format": "svg"})).unwrap();
+        let r = s.execute("addon.document.exportAllOpen", &json!({"folder": dir, "format": "svg"})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{title}");
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [format!("{stem}.svg"), format!("{stem}_2026-10-05_14-03.svg")], "{title}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// An SVG document last saved with linked images exports as one SVG with its images embedded: no
 /// image file is written beside the copies (#4920 review).
 #[test]

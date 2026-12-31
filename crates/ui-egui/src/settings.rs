@@ -175,6 +175,7 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
     // A setting that a held key inverts is saved with its own value.
     crate::shortcuts::switches::own_values(app, &mut ui);
+    crate::workspaces::options::prepare_save(&mut ui);
     AppSettings { ui }
 }
 

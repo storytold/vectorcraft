@@ -12,6 +12,11 @@ workspace = true
 craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
+# The boxes of the type in brush art, which place the copies and tiles of a brush.
+vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+vectorcraft-text = { workspace = true, features = ["bundled-fonts"] }

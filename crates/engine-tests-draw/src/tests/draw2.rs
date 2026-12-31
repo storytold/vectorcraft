@@ -6157,6 +6157,7 @@ fn path_commands_refuse_a_boolean_given_as_text() {
         ("path.freehand", json!({"points": stroke, "keepSelected": "false"}), "keepSelected"),
         ("path.freehand", json!({"points": stroke, "fill": [true]}), "fill"),
         ("path.curvature", json!({"points": stroke, "closed": "true"}), "closed"),
+        ("path.curvature", json!({"points": stroke, "id": id.0, "cornerToggled": "true"}), "cornerToggled"),
         ("path.curvature", json!({"points": [{"x": 100, "y": 300, "corner": "true"}, [150, 340], [200, 300]]}), "corner"),
         ("path.curvatureEdit", json!({"id": id.0, "op": "move", "anchor": 1, "x": 300, "y": 150, "corner": "true"}), "corner"),
         ("path.reshapeSegment", json!({"id": id.0, "segment": 0, "dy": 20, "perpendicular": "true"}), "perpendicular"),

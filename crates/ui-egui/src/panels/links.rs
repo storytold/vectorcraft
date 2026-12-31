@@ -1276,6 +1276,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 row.trailing_icon(IconId::new(status_icon(r["status"].as_str().unwrap_or_default())), tip)
             });
+            crate::graphics::note_drawing(ui.ctx(), out.response.id);
             for event in out.events {
                 match event {
                     CollectionEvent::Activate(id) => activated = Some(id),

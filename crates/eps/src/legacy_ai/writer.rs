@@ -16,7 +16,7 @@ use super::{
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
-use crate::scene::{PATTERN_TILES, SYMBOLS_LEFT_OUT, colorized_coverage, joined_page_pieces};
+use crate::scene::{PATTERN_TILES, SYMBOLS_LEFT_OUT, TYPE_GRAPHICS, colorized_coverage, joined_page_pieces};
 use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
@@ -503,7 +503,7 @@ impl<'a> Writer<'a> {
     /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
     /// `n` without it. The effects of the document's own objects are images by then where they fit, but
     /// those in the art of live objects are not.
-    fn note_raster_effects(&mut self, n: &Node) {
+    pub(super) fn note_raster_effects(&mut self, n: &Node) {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
             self.warn(RASTER_FX);
@@ -1199,6 +1199,7 @@ impl<'a> Writer<'a> {
             type_strokes: TypeStrokes::Outlined,
             conic_wedges: CONIC_WEDGES,
             diamond_quadrants: true,
+            inline_depth: vectorcraft_doc::MAX_INLINE_DEPTH,
             ..TileWriter::default()
         }
         .drawn_under(placed);
@@ -1643,7 +1644,7 @@ impl<'a> Writer<'a> {
                 self.warn(ROTATED_TYPE);
             }
         }
-        self.outlines(t);
+        self.outlines(n, t);
     }
 
     /// A text object (§15): `type To`, the text path (`a b c d tx ty startPt Tp`, an area's frame
@@ -2016,8 +2017,11 @@ impl<'a> Writer<'a> {
     }
 
     /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
-    /// paths of each run ([`Self::run_art`]) over the run's color glyphs.
-    fn outlines(&mut self, t: &TextObject) {
+    /// paths of each run ([`Self::run_art`]) over the run's color glyphs, then the art of the inline
+    /// graphics over the characters ([`Self::inline_graphics`]). `n` is the object that holds `t`.
+    fn outlines(&mut self, n: &Node, t: &TextObject) {
+        let resolved = self.doc.inline_resolved(t);
+        let t = &*resolved;
         let db = vectorcraft_text::FontDb::global();
         let layout = vectorcraft_text::layout(db, t);
         let carried = carried_styles(t);
@@ -2059,7 +2063,30 @@ impl<'a> Writer<'a> {
                 self.run_art(PathData::from_bezpath(outlined.stroke()), &stroke, layout.bounds, t.xf);
             }
         }
+        self.inline_graphics(n);
         self.line("U");
+    }
+
+    /// The art of the symbols that type `n` shows as inline graphics, where the type places it
+    /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
+    /// graphics of `n` are written, with a warning.
+    fn inline_graphics(&mut self, n: &Node) {
+        if vectorcraft_effects::inline_symbols(n).next().is_none() {
+            return;
+        }
+        let Some(graphics) = vectorcraft_effects::inline_graphics_art(self.doc, n) else {
+            self.warn(TYPE_GRAPHICS);
+            return;
+        };
+        let locked = self.locked;
+        for mut art in graphics {
+            self.warn(LIVE);
+            if self.brush_overprints {
+                vectorcraft_brush::mark_brush_overprints(&mut art);
+            }
+            self.node(&art, locked);
+        }
+        self.lock(locked);
     }
 
     // ---------- images ----------

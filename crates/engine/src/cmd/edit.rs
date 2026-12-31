@@ -93,7 +93,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch Units",
             [],
             Some("Cmd+Alt+Shift+U"),
-            "{} the document's units become the next of Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters, Yards and Feet (the order a right-click on a ruler lists them), Feet going back to Points; one undo step → {units}",
+            "{} the document's units become the next of Points, Picas, Inches, Millimeters, Centimeters, Pixels, Feet & Inches, Meters, Yards and Feet (the order a right-click on a ruler lists them), Feet going back to Points; one undo step. In the window, while the current workspace sets the General unit, this changes the workspace's unit until Reset and leaves the document's units as they were → {units}",
             has_doc,
             switch_units
         ),

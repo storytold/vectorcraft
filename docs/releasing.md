@@ -345,11 +345,15 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for
   upgrades in `HKLM` or `HKCU\Software\VectorCraft\InstallDir` according to scope),
-  Shortcuts (a ticked "Create a desktop shortcut" box), Ready, a progress page, and a Finish page
+  Shortcuts (a "Create a desktop shortcut" box, ticked for a first install), Ready, a progress page, and a Finish page
   that says where to find the app, with a ticked "Launch VectorCraft" box. The pages name the full
   version (`vectorcraft.en-us.wxl`). `package.ps1` draws the wizard's banner and side bitmaps from
-  the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
-  shortcut unless `INSTALLDESKTOPSHORTCUT=""` is passed. Building needs the WiX UI and Util
+  the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently. A first
+  install creates the desktop shortcut unless `INSTALLDESKTOPSHORTCUT=0` is passed;
+  `INSTALLDESKTOPSHORTCUT=""` counts as not passed. An update without the property, such as the ArtCraft
+  Launcher's `msiexec /passive`, keeps the desktop shortcut only if `VectorCraft.lnk` is still on the
+  desktop of the install's scope (#13157). `INSTALLDESKTOPSHORTCUT=1` creates it in any case, and any
+  value but `0` and `1` stops the installer. Building needs the WiX UI and Util
   extensions: `wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2`.
 - Releases build the ARM64 packages on `windows-11-arm`. `.github/workflows/windows-arm64.yml`
   tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11

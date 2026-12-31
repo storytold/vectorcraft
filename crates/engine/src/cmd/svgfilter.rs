@@ -307,8 +307,10 @@ fn apply_as_given(s: &mut Session, p: &Value, q: &Value, replaces: bool, copy: O
     if let Some(f) = copy {
         // The copy joins the step that applied it, under that step's name. That step is found by
         // its document, not its place: in an undo group both edits join the group's one step.
-        let h = &s.doc()?.history;
-        let applied = h.undo.last().filter(|_| h.step().0 != newest).map(|step| (step.label.clone(), step.doc.clone()));
+        // When the filter was there already, a new step is the typing's that the command ended.
+        let st = s.doc()?;
+        let recorded = st.history.step().0 != newest && !st.last_edit_unchanged();
+        let applied = st.history.undo.last().filter(|_| recorded).map(|step| (step.label.clone(), step.doc.clone()));
         let label = applied.as_ref().map_or_else(|| "SVG Filter".to_string(), |(l, _)| l.clone());
         s.edit(&label, |d, _| {
             update_users(d, &f.name, &f.xml);

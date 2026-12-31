@@ -3016,6 +3016,38 @@ fn modified_plane_keys_keep_their_commands() {
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
 }
 
+/// B while a Rotate drag runs switches it to the bounding box, with Alt held for a copy too: the release leaves the art
+/// where it was and makes no copy.
+#[test]
+fn b_turns_only_the_bounding_box_of_a_rotate_drag() {
+    for alt in [false, true] {
+        let mut s = server();
+        let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 80, "height": 40}));
+        assert_eq!(r["isError"], false, "{r}");
+        let bounds = |s: &mut Server| {
+            let doc: Value = serde_json::from_str(&text_of(&call(s, 9, "inspect_document", json!({})))).unwrap();
+            doc["layers"][0]["children"].as_array().unwrap().iter().map(|child| child["bounds"].clone()).collect::<Vec<_>>()
+        };
+        let before = bounds(&mut s);
+        assert_eq!((before.len(), before[0].is_null()), (1, false));
+        let mods = json!({"alt": alt});
+        let drag = json!([{"kind": "down", "x": 180, "y": 120, "mods": mods.clone()}, {"kind": "drag", "x": 150, "y": 190, "mods": mods.clone()}]);
+        let r = call(&mut s, 2, "pointer_gesture", json!({"tool": "rotate", "events": drag}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_ne!(bounds(&mut s), before);
+        let r = call(&mut s, 3, "press_key", json!({"key": "b", "mods": mods.clone()}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+        let r = call(&mut s, 4, "pointer_gesture", json!({"events": [{"kind": "up", "x": 150, "y": 190, "mods": mods}]}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(bounds(&mut s), before, "alt {alt}");
+        let doc: Value = serde_json::from_str(&text_of(&call(&mut s, 10, "inspect_document", json!({})))).unwrap();
+        assert!(doc["layers"][0]["children"][0]["rotation"].as_f64().is_some_and(|angle| angle != 0.0), "alt {alt}: {doc}");
+        // With no drag, B chooses the Paintbrush.
+        let r = call(&mut s, 5, "press_key", json!({"key": "b"}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["tool"], "paintbrush", "{r}");
+    }
+}
+
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies
 /// with it as `key` and `inspect_document` lists it, and a click on the key again lets it go.
 #[test]

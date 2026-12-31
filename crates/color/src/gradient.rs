@@ -11,6 +11,7 @@ use crate::{Color, ContourGradient};
 mod image;
 pub use image::{image_area, shown_area};
 mod inks;
+mod links;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
 mod pieces;
@@ -1684,13 +1685,20 @@ impl GradientGeom {
     /// `overlap` (opaque stops), each wedge runs on to the seam and the next is drawn over it, so
     /// no hairline of what lies below shows between neighbors and the seam stays sharp.
     pub fn conic_wedges(&self, b: Rect, n: usize, overlap: bool) -> Vec<(Vec<Point>, f64)> {
+        self.conic_wedges_until(b, n, |k, n| if overlap { n as f64 } else { (k + 1) as f64 })
+    }
+
+    /// [`Self::conic_wedges`], where wedge `k` of `n` ends at `end(k, n)`, counted in wedges.
+    /// It covers its own part of the turn at least. NaN and negative infinity end at the wedge's
+    /// own edge. Positive infinity extends to the seam.
+    pub fn conic_wedges_until(&self, b: Rect, n: usize, end: impl Fn(usize, usize) -> f64) -> Vec<(Vec<Point>, f64)> {
         let n = n.clamp(1, MAX_CONIC_WEDGES);
         let frame = self.conic_frame();
         let r = fan_radius(frame, b);
         (0..n)
             .map(|k| {
                 let from = k as f64 / n as f64;
-                let to = if overlap { 1.0 } else { (k + 1) as f64 / n as f64 };
+                let to = end(k, n).max((k + 1) as f64).min(n as f64) / n as f64;
                 (fan(frame, r, from, to), (k as f64 + 0.5) / n as f64)
             })
             .collect()

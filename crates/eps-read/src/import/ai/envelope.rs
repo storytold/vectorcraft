@@ -186,7 +186,7 @@ pub fn copies(appearance: &Appearance) -> usize {
 }
 
 /// [`copies`] for the Transforms among `effects`, those of an object or of one fill or stroke.
-fn copies_by(effects: &[Effect]) -> usize {
+pub(super) fn copies_by(effects: &[Effect]) -> usize {
     // A cast from a float past the range of `usize` gives its end.
     let made = effects.iter().filter(|e| transforms(e)).filter_map(|e| e.params["copies"].as_f64());
     made.fold(1usize, |all, n| all.saturating_mul((n as usize).saturating_add(1))) - 1
@@ -3093,21 +3093,52 @@ pub(super) fn copied_alike(
         return false;
     }
     let Some(fewer) = with_one_copy_fewer(live) else { return false };
-    if ![(live, drawn), (live, &fewer), (&original, &original)].into_iter().all(|(a, b)| spent.pays(a, b, shared.patterns)) {
-        return false;
+    copies_shown(live, drawn, &CopiesDrawn { copies, fewer, original }, None, layer, shared, spent)
+        .is_some_and(|region| heads_alike(live, drawn, region, layer, shared, spent))
+}
+
+/// An object whose Transforms make copies, drawn without some of them, to see each copy in its drawn
+/// look ([`copies_shown`]).
+pub(super) struct CopiesDrawn {
+    /// How many copies its Transforms make.
+    pub(super) copies: usize,
+    /// The object without the last copy.
+    pub(super) fewer: Node,
+    /// The object without its Transforms.
+    pub(super) original: Node,
+}
+
+/// The region `live` and its drawn look `drawn` are compared over, if they differ there by no more
+/// pixels than [`copied_alike`] allows an object that makes the copies of `parts`, whose last one
+/// shows. With `weighed`, the strokes that brushes draw beside other paint, they also differ by at most
+/// half of one object's even share of the pixels where those strokes show, so that a copy with its
+/// other paint alone is seen.
+pub(super) fn copies_shown(
+    live: &Node,
+    drawn: &Node,
+    parts: &CopiesDrawn,
+    weighed: Option<&WeighedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    spent: &mut Spent,
+) -> Option<Rect> {
+    let (fewer, original) = (&parts.fewer, &parts.original);
+    if ![(live, drawn), (live, fewer), (original, original)].into_iter().all(|(a, b)| spent.pays(a, b, shared.patterns)) {
+        return None;
     }
-    let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
-    let [whole, look, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
+    if weighed.is_some_and(|w| !spent.pays(&w.with, &w.without, shared.patterns)) {
+        return None;
+    }
+    let region = compared_region(effects_reach(live, layer, shared), drawn)?;
+    let [whole, look, fewer, original] = [live, drawn, fewer, original].map(|n| alone(n, layer, shared));
     let differing = |a: &Document, b: &Document| differing(a, b, region, compare_scale(region), None);
-    let (Some((any, _, inked)), Some((added, ..)), Some((_, _, first))) =
-        (differing(&whole, &look), differing(&whole, &fewer), differing(&original, &original))
-    else {
-        return false;
-    };
-    added > 0
-        && any.saturating_mul(2) <= first.min(added)
-        && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
-        && heads_alike(live, drawn, region, layer, shared, spent)
+    let (any, _, inked) = differing(&whole, &look)?;
+    let (added, ..) = differing(&whole, &fewer)?;
+    let (_, _, first) = differing(&original, &original)?;
+    let shared_out = weighed.map_or(inked, |w| w.shown(layer, shared, region, compare_scale(region)).min(inked));
+    let alike =
+        added > 0 && any.saturating_mul(2) <= first.min(added) && any.saturating_mul(2).saturating_mul(parts.copies.saturating_add(1)) <= shared_out;
+    alike.then_some(region)
 }
 
 /// The least area, in pixels, of an arrowhead that [`head_alike`] takes as covered by other art where
@@ -3373,14 +3404,14 @@ fn transforms(e: &Effect) -> bool {
 }
 
 /// `live` without the visible Transforms on the whole object.
-fn without_transforms(live: &Node) -> Node {
+pub(super) fn without_transforms(live: &Node) -> Node {
     let mut original = live.clone();
     original.appearance.effects.retain(|e| !transforms(e));
     original
 }
 
 /// `live` without the last copy of its last visible Transform that makes any. `None` when none does.
-fn with_one_copy_fewer(live: &Node) -> Option<Node> {
+pub(super) fn with_one_copy_fewer(live: &Node) -> Option<Node> {
     let mut fewer = live.clone();
     fewer.appearance.effects.iter_mut().rev().filter(|e| transforms(e)).find_map(|e| {
         let n = e.params["copies"].as_f64().filter(|n| *n >= 1.0)? as u64;

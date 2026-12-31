@@ -18,10 +18,11 @@ use skrifa::MetadataProvider;
 use skrifa::instance::Size;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::text::{INLINE_CHAR, MAX_AKI, MAX_TSUME};
-use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextRun};
+use vectorcraft_doc::{CharStyle, Digits, InlineArt, OpticalSpacing, SourceSpacing, TextObject, TextRun};
 
 use crate::features::{OtFeatures, ligatures_suppressed_by};
 use crate::fontdb::{FontDb, FontFace};
+use crate::layout::MirroredBytes;
 use crate::shaper_rules::ShaperRules;
 
 /// A shaped glyph with all character-style effects resolved, in points (y down).
@@ -1513,6 +1514,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken,
         font_family,
         font_style,
         file_font_id,
@@ -1615,6 +1617,7 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         && style_name == &b.style_name
         && overprint_fill == &b.overprint_fill
         && overprint_stroke == &b.overprint_stroke
+        && outlines_darken == &b.outlines_darken
         && stroke_cap == &b.stroke_cap
         && stroke_join == &b.stroke_join
         && stroke_miter_limit == &b.stroke_miter_limit
@@ -1666,6 +1669,7 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,
@@ -1789,6 +1793,8 @@ pub(crate) struct Piece<'a> {
     /// The style of the first run in this piece.
     pub st: &'a CharStyle,
     text: Cow<'a, str>,
+    /// Where the piece starts in the text of all the runs.
+    start: usize,
     /// Where each run after the first starts in `text`.
     starts: Vec<usize>,
     /// Whether this piece draws an inline graphic.
@@ -1798,14 +1804,17 @@ pub(crate) struct Piece<'a> {
 /// `runs` in the pieces of [`shaped_texts`], inline graphics included.
 pub(crate) fn shaped_pieces(runs: &[TextRun]) -> Vec<Piece<'_>> {
     let mut pieces: Vec<Piece<'_>> = vec![];
+    let mut end = 0;
     for r in runs.iter().filter(|r| !r.text.is_empty()) {
+        let start = end;
+        end += r.text.len();
         let inline = r.inline.is_some();
         match pieces.last_mut() {
             Some(last) if !last.inline && !inline && shapes_alike(last.st, &r.style) => {
                 last.starts.push(last.text.len());
                 last.text.to_mut().push_str(&r.text);
             }
-            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), starts: vec![], inline }),
+            _ => pieces.push(Piece { st: &r.style, text: Cow::Borrowed(&r.text), start, starts: vec![], inline }),
         }
     }
     pieces
@@ -1822,15 +1831,20 @@ fn starts_inside<T>(runs: &[T], start: impl Fn(&T) -> usize, cluster: &Range<usi
 /// of them without a face). A letter and its marks need no glyphs of their own in a face that has
 /// the composed letter: `e` and U+0301 are drawn with the glyph of `é`. A U+FFFD that starts
 /// `text` and that the face draws with a chosen glyph ([`CharStyle::glyph_alternate`]) needs none.
+/// The text has no paragraph, so its brackets are taken as set left to right ([`undrawn_in_text`]).
 pub fn undrawn_chars(face: Option<&FontFace>, text: &str, st: &CharStyle) -> Vec<char> {
     let Some(face) = face else { return cased_chars(text, st).collect() };
-    undrawn_in(face, face.character_map().as_ref(), text, &[], st).collect()
+    undrawn_in(face, face.character_map().as_ref(), text, &[], st, |_| false).collect()
 }
 
 impl Piece<'_> {
-    /// Each grapheme cluster of the piece as typed, and whether one run holds all of it.
-    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.text.grapheme_indices(true).map(move |(at, cluster)| (cluster, !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()))))
+    /// Each grapheme cluster of the piece as typed, whether one run holds all of it, and where it starts
+    /// in the text of all the runs.
+    pub(crate) fn clusters(&self) -> impl Iterator<Item = (&str, bool, usize)> {
+        self.text.grapheme_indices(true).map(move |(at, cluster)| {
+            let whole = !starts_inside(&self.starts, |s| *s, &(at..at + cluster.len()));
+            (cluster, whole, self.start + at)
+        })
     }
 
     /// `cluster`, one of [`Self::clusters`], as the shaper reads it ([`cased_text`]).
@@ -1839,13 +1853,18 @@ impl Piece<'_> {
     }
 }
 
-/// [`undrawn_chars`] of each of [`shaped_texts`] of `runs`, in the face that `face_of` gives for its
-/// style. A letter and a mark in two runs each need a glyph, also when they are in one text.
-pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
+/// [`undrawn_chars`] of each of [`shaped_texts`] of the runs of `t`, in the face that `face_of` gives for
+/// its style. A letter and a mark in two runs each need a glyph, also when they are in one text. A bracket
+/// set right to left needs its own glyph or that of the one that mirrors it ([`MirroredBytes`]).
+pub fn undrawn_in_text(t: &TextObject, face_of: impl Fn(&CharStyle) -> Option<Arc<FontFace>>) -> Vec<char> {
+    let mirrored = MirroredBytes::of(t);
     let mut undrawn = vec![];
-    for Piece { st, text, starts, .. } in shaped_pieces(runs).into_iter().filter(|p| !p.inline) {
+    for Piece { st, text, start, starts, .. } in shaped_pieces(&t.runs).into_iter().filter(|p| !p.inline) {
         match face_of(st) {
-            Some(face) => undrawn.extend(undrawn_in(&face, face.character_map().as_ref(), &text, &starts, st)),
+            Some(face) => {
+                let map = face.character_map();
+                undrawn.extend(undrawn_in(&face, map.as_ref(), &text, &starts, st, |at| mirrored.holds(start + at)));
+            }
             None => undrawn.extend(cased_chars(&text, st)),
         }
     }
@@ -1853,17 +1872,19 @@ pub fn undrawn_in_runs(runs: &[TextRun], face_of: impl Fn(&CharStyle) -> Option<
 }
 
 /// [`undrawn_chars`] of `text`, whose runs after the first start at `starts`, in `face`, whose
-/// character map is `map`.
+/// character map is `map`. `mirrored` says whether a bracket at a byte of `text` is drawn as the one that
+/// mirrors it.
 fn undrawn_in<'a>(
     face: &'a FontFace,
     map: Option<&'a CharacterMap<'_>>,
     text: &'a str,
     starts: &'a [usize],
     st: &'a CharStyle,
+    mirrored: impl Fn(usize) -> bool + 'a,
 ) -> impl Iterator<Item = char> {
     let has = move |c| in_face(map, c);
     text.grapheme_indices(true).flat_map(move |(at, cluster)| {
-        if cluster_chars(cluster, st).all(has) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
+        if cluster_chars(cluster, st).all(|c| draws(map, c, mirrored(at))) || drawn_by_choice(&[(0..text.len(), st)], at, cluster, face) {
             return vec![];
         }
         let whole = !starts_inside(starts, |s| *s, &(at..at + cluster.len()));
@@ -1925,7 +1946,7 @@ fn in_face(map: Option<&CharacterMap<'_>>, c: char) -> bool {
 /// Does the face with character map `map` draw `c`, `mirrored` or not? The shaper draws a bracket that is set
 /// right to left with the glyph of the one that mirrors it, so the face needs either of the two. A complex
 /// script that isn't shaped is drawn with the glyphs of its own characters.
-fn draws(map: Option<&CharacterMap<'_>>, c: char, mirrored: bool) -> bool {
+pub(crate) fn draws(map: Option<&CharacterMap<'_>>, c: char, mirrored: bool) -> bool {
     in_face(map, c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| in_face(map, mirror)))
 }
 
@@ -1936,12 +1957,14 @@ fn takes_unseen(face: &FontFace, cluster: &str) -> bool {
     cluster.chars().all(|c| crate::coverage::is_hidden(c) && (has(c) || crate::coverage::hides(c, has)))
 }
 
-/// Does shaping `piece` with primary face `face` send a visible character to a fallback face, because
-/// `face` has no glyph for it ([`undrawn_chars`])? White space and format controls
-/// ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining mark does.
-pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>) -> bool {
+/// Does shaping `piece`, of a text with the bytes `mirrored`, with primary face `face` send a visible
+/// character to a fallback face, because `face` has no glyph for it ([`undrawn_in_text`])? White space and
+/// format controls ([`crate::justify::is_format_control`]) show nothing, so they don't count; a combining
+/// mark does.
+pub(crate) fn lacks_a_glyph(face: &FontFace, piece: &Piece<'_>, mirrored: &MirroredBytes) -> bool {
     let map = face.character_map();
-    undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
+    let mut undrawn = undrawn_in(face, map.as_ref(), &piece.text, &piece.starts, piece.st, |at| mirrored.holds(piece.start + at));
+    undrawn.any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cased_text`]) that the primary face

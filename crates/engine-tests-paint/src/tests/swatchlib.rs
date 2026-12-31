@@ -130,6 +130,26 @@ fn reset_defaults_restores_missing_swatches_or_replaces_them() {
     assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#abcdef").unwrap()), "the default fill is unlinked too");
 }
 
+/// Default Swatches with replace makes an undo step in a document that already has the default swatches only
+/// when it unlinks the fill for new art, and Undo links that fill again.
+#[test]
+fn reset_defaults_makes_a_step_for_the_fill_of_new_art_alone() {
+    let mut s = session();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    run(&mut s, "swatch.resetDefaults", json!({"replace": true}));
+    let count = steps(&s);
+    run(&mut s, "swatch.resetDefaults", json!({"replace": true}));
+    assert_eq!(steps(&s), count, "nothing changes");
+
+    let color = Color::from_hex("#abcdef").unwrap();
+    let linked = Paint::Solid { color, swatch: Some("Gone".into()), tint: 1.0 };
+    s.paint.fill = linked.clone();
+    run(&mut s, "swatch.resetDefaults", json!({"replace": true}));
+    assert_eq!((steps(&s), s.paint.fill.clone()), (count + 1, Paint::solid(color)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((steps(&s), s.paint.fill.clone()), (count, linked));
+}
+
 /// Default Swatches with replace unlinks the art and the fill for new art painted with a gradient
 /// swatch it removes, and keeps the links to the default gradient swatches.
 #[test]

@@ -57,7 +57,7 @@ use super::{FEEDBACK, blob_area, blob_tip, eraser_tip, points_json, polyline};
 use crate::guides::DrawSnap;
 use crate::join_ends::{self, JoinEnds, Landing, PathEnd};
 use crate::select::past_mark;
-use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
+use crate::{Action, ContinuedEnd, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview, StepTips};
 use line::LinePreview;
 use settle::{Settle, settle_ends};
@@ -2081,6 +2081,20 @@ impl Tool for GestureTool {
     }
     fn busy(&self) -> bool {
         self.active
+    }
+    /// The path end the stroke being drawn continues: without Join to Open Path Ends, an end of the
+    /// path's last open subpath. None once Alt has turned the stroke into one that smooths.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if !self.active || self.smoothing {
+            return None;
+        }
+        if let Some(end) = self.continues {
+            return end.continued(cx);
+        }
+        let (id, at_first) = self.extend?;
+        let before = cx.interaction_doc.unwrap_or(cx.doc);
+        let subpath = before.node(id)?.path_data()?.subpaths.iter().rposition(|sp| !sp.closed && !sp.anchors.is_empty())?;
+        PathEnd { id, subpath, at_first, at: self.extend_from? }.continued(cx)
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
