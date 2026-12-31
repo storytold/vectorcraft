@@ -3643,8 +3643,9 @@ A step comes from the `<filter>` element whose region, color space, primitives a
 several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
-any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. A side of a primitive's subregion
-that is a percentage or has a unit is written in user units too. If a region cannot be rewritten, a
+any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. When `primitiveUnits` is
+`userSpaceOnUse`, its default, a side of a primitive's subregion that is a percentage or has a unit is written in user
+units too. With `objectBoundingBox`, such a side stays in units of the object's box. If a region cannot be rewritten, a
 list of only `url()` filters keeps it as written, and a list with a CSS function uses the fallback. A list with a CSS
 function also uses the fallback in an alpha mask. SVGs shown as images cannot keep `svg.filter` effects, except those
 of an Inner Glow or a Feather that SVG export wrote from the path of an object, as for a stroked object or a group
@@ -17413,8 +17414,10 @@ and no other effect that is drawn as pixels, such as Radial Blur or a second SVG
 group that places the filter's user space and such a region written in user units. A filter with an `feDropShadow` and
 `primitiveUnits="objectBoundingBox"` is kept in the same cases as one with such a region, with its lengths in user
 units too. When those are past the import limits below, an object that paints no farther than its shape keeps them in
-units of its box. The filter of another one, such as an object with strokes, is still written in user units and is
-left out with a warning when the SVG is opened again. When `scale` isn't 1
+units of its box, and the sides that its floods and images leave out are written as those of the filter's region. The
+filter of another one, such as an object with strokes, is still written in user units and is left out with a warning
+when the SVG is opened again. If it can't be written in user units, because it gets longer than the import limit or a
+number is too large, SVG export leaves the filter out with a warning. When `scale` isn't 1
 or the effect has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
 group inside the filter whose transform is the inverse, so its strokes keep their widths; SVG import reads that back
 as the same `scale`, `origin` and `axes`. The filter is written in SVG 1.1
