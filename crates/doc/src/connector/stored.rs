@@ -179,16 +179,14 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         }
         let actual = self.space.actual;
         let at = ends(path)?.map(|end| actual * end);
-        let [start, end] = [(connector.start, at[0]), (connector.end, at[1])].map(|(binding, at)| self.end(id, binding?, at, before));
-        let any = |is: fn(&RouteEnd) -> bool| [&start, &end].into_iter().flatten().any(is);
+        let attached = self.attached(id, connector, at, before);
+        let any = |is: fn(&RouteEnd) -> bool| attached.iter().flatten().any(is);
         let away = any(|end| end.away);
         let turned = any(|end| end.turned) || (any(|_| true) && before.is_some_and(|before| self.was_turned(id, path, before)));
         if !away && !turned {
             return None;
         }
-        let (a, a_dir) = start.map_or((at[0], Vec2::ZERO), |end| (end.port, end.dir));
-        let (b, b_dir) = end.map_or((at[1], Vec2::ZERO), |end| (end.port, end.dir));
-        let mut route = connector.route.path(a, b, a_dir, b_dir);
+        let mut route = between(connector, at, &attached);
         if !away && same_path(&route, &path.transformed(actual)) {
             return None;
         }
@@ -196,6 +194,26 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
             route.transform(actual.inverse());
         }
         Some((route, turned))
+    }
+
+    /// [`Self::moved_route`], or the route of a connector that is placed along another one, or attached to an
+    /// object that is, between its ports as they are turned now.
+    pub fn placed_route(&self, id: NodeId, connector: Connector, path: &PathData) -> Option<PathData> {
+        if let Some(route) = self.moved_route(id, connector, path) {
+            return Some(route);
+        }
+        let mut objects = [connector.start, connector.end].into_iter().flatten().map(|binding| binding.object).chain([id]);
+        if self.circular.contains(&id) || !objects.any(|id| self.guided.0.contains_key(&id)) {
+            return None;
+        }
+        let actual = self.space.actual;
+        let at = ends(path)?.map(|end| actual * end);
+        Some(between(connector, at, &self.attached(id, connector, at, None)).transformed(actual.inverse()))
+    }
+
+    /// The attached ends of the connector `id`, whose path has its ends at `at`.
+    fn attached(&self, id: NodeId, connector: Connector, at: [Point; 2], before: Option<&Before>) -> [Option<RouteEnd>; 2] {
+        [(connector.start, at[0]), (connector.end, at[1])].map(|(binding, at)| self.end(id, binding?, at, before))
     }
 
     /// The end of the connector `id` at `at`, which is attached by `binding`.
@@ -226,6 +244,14 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
             !same_path(&old.transformed(Affine::translate(by)), path)
         })
     }
+}
+
+/// The route of `connector` between the ports of its ends `attached`, or `at` for an end that has none.
+fn between(connector: Connector, at: [Point; 2], attached: &[Option<RouteEnd>; 2]) -> PathData {
+    let [start, end] = attached;
+    let (a, a_dir) = start.as_ref().map_or((at[0], Vec2::ZERO), |end| (end.port, end.dir));
+    let (b, b_dir) = end.as_ref().map_or((at[1], Vec2::ZERO), |end| (end.port, end.dir));
+    connector.route.path(a, b, a_dir, b_dir)
 }
 
 /// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].

@@ -14,6 +14,7 @@
 //! Behavior: <https://helpx.adobe.com/illustrator/using/objects-on-path.html>.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point};
@@ -504,6 +505,27 @@ pub fn place(g: &mut Node, symbols: &SymbolBoxes) -> bool {
         return true;
     }
     moved
+}
+
+/// Whether an object of the Objects on Path group `g` has another size with the boxes `now` than with `was`, as
+/// [`place`] measures it. That is so for an object with an instance of a symbol whose art changed its size.
+pub fn resized(g: &Node, was: &SymbolBoxes, now: &SymbolBoxes) -> bool {
+    let Some(rec) = g.extras().objects_on_path.as_deref() else { return false };
+    let frames: HashMap<NodeId, Affine> = rec.members.iter().map(|m| (m.id, m.frame)).collect();
+    let holds_instance = |n: &Node| {
+        n.try_walk(&mut |n| match n.kind {
+            NodeKind::SymbolInstance { .. } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    };
+    g.children().into_iter().flatten().filter(|c| holds_instance(c)).any(|c| {
+        frames.get(&c.id).is_some_and(|frame| {
+            let mut local = (**c).clone();
+            local.transform(frame.inverse(), false);
+            local.geometric_bounds_with(was) != local.geometric_bounds_with(now)
+        })
+    })
 }
 
 /// Puts the objects of the Objects on Path group `group` back on its path ([`place`]), which has another route

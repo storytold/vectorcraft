@@ -11422,7 +11422,7 @@ already walks Image Trace. Short agent entry points:
   added, removed or moved, a symbol that its art shows is redefined at another size, or the replacement symbol is
   redefined to hold it. Fourth, when `file.place` places a file in which a connector in the instance has a route that is
   neither the one in the dynamic symbol nor the one an edit of a symbol gives it, or in which the new route of a
-  connector changes how area type wraps in the instance.
+  connector changes how area type wraps, or the result of a Shaper Group, in the instance.
   `symbol.instance.reset {ids?|id?}` drops the selected instances' changes and brings their nested symbols back (the
   Properties panel's Reset). Without `ids` or `id` it is refused while an object of an instance's art is selected, as a
   nested instance selected with Direct Selection still is after `symbol.replace`: select the whole instance first, or
@@ -34555,7 +34555,9 @@ recoloring and placing that art, and bringing it in from a library, keep the att
 Redefining or editing a symbol moves the ports of its instances. The connectors attached to them in opacity masks and in
 the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
 So do the objects of an Objects on Path group whose path is such a connector. A connector there that is attached to an
-object on it, also by way of other connectors, keeps its route.
+object on it, also by way of other connectors, keeps its route. A Shaper Group with such a connector among its
+originals is made again, but a connector there that is attached to one of its faces keeps its route. On the layers, the
+objects of an Objects on Path group go back to their places on the path when a symbol in them changes size.
 In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement goes to the
 port of the replacement, also when that has another size, and follows when its symbol is redefined or edited.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach

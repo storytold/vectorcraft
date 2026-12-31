@@ -3973,6 +3973,120 @@ fn a_new_route_in_a_symbol_moves_what_depends_on_the_size_of_the_symbol() {
     assert!(now.0 < was.0 - 1.0 && now.1 < was.1 - 1.0, "{was:?} to {now:?}");
 }
 
+/// The id in the result of a command.
+fn made(r: Value) -> NodeId {
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// A connector on the layer from `start` to the right port of the object `to`.
+fn wire_to_right(s: &mut Session, start: [i32; 2], to: NodeId) -> NodeId {
+    made(s.execute("connector.create", &json!({"start": start, "end": {"object": to.0, "port": "right"}})).unwrap())
+}
+
+/// A session with an instance of symbol Badge, which holds a square of symbol Dot from x 80 to x 120 and a
+/// connector from x 20 to its right port. [`redefine_dot`] makes Badge narrower.
+fn session_with_badge() -> (Session, NodeId) {
+    let mut s = session();
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    let inner = wire_to_right(&mut s, [20, 40], dot);
+    let badge = made(s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot.0, inner.0]})).unwrap());
+    (s, badge)
+}
+
+/// Redefine symbol Dot as a square of half its width.
+fn redefine_dot(s: &mut Session) {
+    let narrow = rect(s, 300.0, 200.0, 20.0, 40.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
+}
+
+/// The right port of the object `to` on the layers, where the connector `wire` ends.
+fn port_with_wire(s: &Session, wire: NodeId, to: NodeId) -> craft_geom::Point {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let d = &s.doc().unwrap().doc;
+    let (port, _) = Binding { object: to, port: Port::Right }.resolve(d, &d.symbol_boxes()).unwrap();
+    let end = node(s, wire).path_data().unwrap().subpaths[0].anchors.last().unwrap().p;
+    assert!(end.distance(port) < 1e-6, "the connector ends at {end:?}, not at the port {port:?}");
+    port
+}
+
+/// A new route in symbol Badge changes its size, and with it the type in symbol Label that Badge is an inline
+/// graphic in. A connector on the layer that is attached to an instance of Label follows without a symbol
+/// being edited.
+#[test]
+fn a_new_route_in_a_symbol_moves_a_connector_to_type_with_the_symbol_in_it() {
+    let (mut s, _) = session_with_badge();
+    let text = made(s.execute("text.create", &json!({"x": 20, "y": 250, "text": "ab", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Badge", "scale": 1})).unwrap();
+    let label = made(s.execute("symbol.new", &json!({"name": "Label", "ids": [text.0]})).unwrap());
+    let wire = wire_to_right(&mut s, [380, 40], label);
+    let was = port_with_wire(&s, wire, label);
+    redefine_dot(&mut s);
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+    let now = port_with_wire(&s, wire, label);
+    assert!(now.distance(was) > 1.0, "{was:?} to {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(port_with_wire(&s, wire, label), was);
+}
+
+/// In the art of a symbol, a Shaper Group with a connector among its originals is made again from the route that
+/// the connector gets when a symbol is redefined. Its faces and strokes keep their ids.
+#[test]
+fn a_shaper_group_in_stored_art_follows_the_new_route_of_its_connector() {
+    let mut s = session();
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    let frame = rect(&mut s, 30.0, 10.0, 30.0, 60.0);
+    let wire = wire_to_right(&mut s, [20, 40], dot);
+    // The scribble takes the face above the connector away.
+    let scribble = json!({"points": [[35, 15], [55, 30]], "ids": [frame.0, wire.0]});
+    let shaper = made(s.execute("shaper.scribble", &scribble).unwrap());
+    s.execute("symbol.new", &json!({"name": "Hub", "ids": [dot.0, shaper.0]})).unwrap();
+    // The right end of the faces and strokes, which is that of the connector, and their ids.
+    let result = |s: &Session| {
+        let hub = s.doc().unwrap().doc.symbol("Hub").unwrap().art.clone();
+        let group = hub.children().unwrap().iter().find(|n| n.extras().shaper.is_some()).unwrap();
+        let (originals, shown) = group.children().unwrap().split_first().unwrap();
+        let connector = originals.children().unwrap().iter().find(|n| n.extras().connector.is_some()).unwrap();
+        let end = connector.path_data().unwrap().subpaths[0].anchors.last().unwrap().p.x;
+        let right = shown.iter().filter_map(|n| n.geometric_bounds()).map(|b| b.x1).fold(f64::MIN, f64::max);
+        assert!((right - end).abs() < 1e-6, "the strokes end at {right}, the connector at {end}");
+        (right, shown.iter().map(|n| n.id).collect::<Vec<_>>())
+    };
+    let was = result(&s);
+    redefine_dot(&mut s);
+    let now = result(&s);
+    assert!(now.0 < was.0 - 1.0, "{} to {}", was.0, now.0);
+    assert_eq!(now.1, was.1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(result(&s), was);
+}
+
+/// A new route in a symbol changes the size of an instance in an Objects on Path group on the layer. The
+/// instance goes back to its place on the path, and a connector attached to it follows.
+#[test]
+fn an_object_on_a_path_goes_back_when_a_new_route_changes_its_symbol() {
+    use craft_geom::Point;
+    let (mut s, badge) = session_with_badge();
+    let path = made(s.execute("shape.line", &json!({"x1": 100, "y1": 250, "x2": 350, "y2": 250})).unwrap());
+    s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [badge.0]})).unwrap();
+    let wire = wire_to_right(&mut s, [380, 40], badge);
+    // The box of the instance, with its middle at the start of the path.
+    let placed = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let bounds = d.node(badge).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(bounds.center().distance(Point::new(100.0, 250.0)) < 1e-6, "{bounds:?}");
+        port_with_wire(s, wire, badge);
+        bounds
+    };
+    let was = placed(&s);
+    redefine_dot(&mut s);
+    let now = placed(&s);
+    assert!(now.width() < was.width() - 1.0, "{was:?} to {now:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(placed(&s), was);
+}
+
 /// While symbol Outer is edited, a redefined symbol moves a connector in the art of Badge, and with it the
 /// connector to Badge on the editing layer, which is on the outside of Outer. A connector on another layer that
 /// is attached to an instance of Outer follows.
