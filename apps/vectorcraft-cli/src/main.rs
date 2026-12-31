@@ -530,7 +530,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--scale" | "-s" => size.scale = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--scale needs a number")?),
+            "--scale" | "-s" => size.scale = Some(positive("--scale", it.next())?),
             "--ppi" => size.ppi = Some(positive("--ppi", it.next())?),
             "--width" => size.width = Some(positive("--width", it.next())?),
             "--height" => size.height = Some(positive("--height", it.next())?),
@@ -650,7 +650,7 @@ struct RasterSize {
     background: Option<String>,
 }
 
-/// A pixel size or resolution flag's value: a positive finite number.
+/// The value of a scale, pixel size or resolution flag: a positive finite number.
 fn positive(flag: &str, raw: Option<&String>) -> Result<f64, String> {
     raw.and_then(|v| v.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 0.0)
@@ -978,23 +978,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 params_for = None;
             }
             "--allow-plugin-grants" => allow_grants = true,
-            "--scale" | "-s" => {
-                let raw = val("a number")?;
-                size.scale = Some(raw.parse::<f64>().map_err(|_| format!("--scale {raw}: not a number"))?);
-            }
-            "--ppi" | "--width" | "--height" => {
-                let raw = val("a number")?;
-                let n = raw
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .ok_or_else(|| format!("{a} {raw}: needs a positive finite number"))?;
-                match a.as_str() {
-                    "--ppi" => size.ppi = Some(n),
-                    "--width" => size.width = Some(n),
-                    _ => size.height = Some(n),
-                }
-            }
+            "--scale" | "-s" => size.scale = Some(positive("--scale", it.next())?),
+            "--ppi" => size.ppi = Some(positive("--ppi", it.next())?),
+            "--width" => size.width = Some(positive("--width", it.next())?),
+            "--height" => size.height = Some(positive("--height", it.next())?),
             "--background" => size.background = Some(background_flag(Some(&val("a background")?))?),
             other => return Err(format!("unknown run option `{other}`")),
         }
