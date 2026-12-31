@@ -1077,7 +1077,7 @@ impl<'a> Reader<'a> {
             self.symbol_appearance_left_out.insert(named.clone());
         }
         note_loss(&mut self.symbol_styles_past_limit, &named, sub.styles_past_limit());
-        self.symbol_names.entry(name).or_insert(named);
+        self.symbol_names.entry(name).or_insert_with(|| named.clone());
         self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -1089,8 +1089,16 @@ impl<'a> Reader<'a> {
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
-        for w in &sub.warnings {
-            self.warn(w);
+        self.symbol_notes.push((named, sub.warnings));
+    }
+
+    /// Adds the notes on the art of the symbols that are kept, once the symbols read are checked
+    /// ([`Self::check_symbols`]). Those on the art of symbols that went are dropped.
+    pub(super) fn note_kept_symbols(&mut self) {
+        let notes = std::mem::take(&mut self.symbol_notes);
+        let kept: HashSet<String> = self.doc.symbols.iter().map(|s| s.name.clone()).collect();
+        for note in notes.iter().filter(|(named, _)| kept.contains(named)).flat_map(|(_, notes)| notes) {
+            self.warn(note);
         }
     }
 
@@ -1529,8 +1537,8 @@ impl<'a> Reader<'a> {
         DEFINITION_TEXT_NOTES.into_iter().filter(|note| self.warnings.iter().any(|w| w.as_str() == *note))
     }
 
-    /// Whether objects this reader read itself, or those of its symbols, didn't take their styles for a
-    /// limit ([`STYLES_PAST_LIMIT`]). The patterns and brush art it defines have their own record.
+    /// Whether objects this reader read itself, or those of the symbols kept once they are checked, didn't
+    /// take their styles for a limit ([`STYLES_PAST_LIMIT`]). The patterns and brush art it defines have their own record.
     pub(super) fn styles_past_limit(&self) -> bool {
         self.warnings.iter().any(|w| w == STYLES_PAST_LIMIT)
     }
@@ -2650,7 +2658,8 @@ mod tests {
             assert_eq!(reader.style_room.held(), 0);
             let past_limit = if brush { &reader.brush_art_styles_past_limit } else { &reader.symbol_styles_past_limit };
             assert!(past_limit.contains("Art"), "brush: {brush}");
-            // No brush uses the art yet.
+            assert!(!reader.styles_past_limit(), "the symbol may still go, and no brush uses the art yet: {brush}");
+            reader.check_symbols();
             assert_eq!(reader.styles_past_limit(), !brush, "brush: {brush}");
         }
     }
@@ -2735,6 +2744,8 @@ mod tests {
             let read: Vec<Option<usize>> = reader.doc.symbols.iter().map(|s| links(&s.art)).collect();
             assert_eq!(read, linked, "{left} bytes left");
             assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - left + spent);
+            // The notes on the symbols' art come once the symbols are checked.
+            reader.check_symbols();
             let warned = reader.warnings.iter().any(|w| w == MESH_LINKS_LIMIT);
             assert_eq!(warned, spent == one, "{:?}", reader.warnings);
         }

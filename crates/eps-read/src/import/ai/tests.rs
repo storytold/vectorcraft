@@ -17526,13 +17526,37 @@ fn libraries_note_the_style_limit_only_for_what_they_bring() {
         assert_eq!((heads, past_style_limit(&read.notes)), (1, notes), "a brush: {:?}", read.notes);
     }
 
-    // A symbol that holds an instance of a missing one isn't brought.
-    let lost = format!("{}{}", styled_square("Blue"), instance("Missing", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+    // A symbol that holds an instance of a missing one isn't brought. The template box places the instance.
+    let lost = format!("{}{}", styled_square("Blue"), instance("Missing", [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
     let defs = [symbol("Lost", &lost, 5), symbol("Kept", &format!("{RED}{square}f\n"), 5)];
-    let data = stream(&format!("{ART_STYLES}{}", symbols(&defs.concat())));
+    let data = stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{ART_STYLES}{}", symbols(&defs.concat())));
     let read = with_style_limit(0, || super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), names, |_| None)).expect("the symbol");
     let kept: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!((kept, read.text_notes), (vec!["Kept"], vec![]));
+}
+
+/// A file read with its layers notes what the art of its symbols lost only for the symbols that stay: one
+/// that holds an instance of a missing symbol goes, and so does one that holds an instance of that one.
+#[test]
+fn a_read_file_notes_losses_only_for_the_symbols_that_stay() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let whole = format!("{RED}{square}f\n");
+    let use_of = |name: &str| instance(name, [1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+    for (art, note) in [(styled_square("Blue"), read::STYLES_PAST_LIMIT), (format!("{whole}{square}n\n0 (Undefined) XW\n"), APPEARANCE_LEFT_OUT)] {
+        for (inner, used, kept, notes) in [
+            (whole.clone(), "Inner", vec!["Kept", "Inner", "Outer"], 1),
+            (whole.clone(), "Missing", vec!["Kept", "Inner"], 0),
+            (use_of("Missing"), "Inner", vec!["Kept"], 0),
+        ] {
+            let defs = [symbol("Kept", &whole, 5), symbol("Inner", &inner, 5), symbol("Outer", &format!("{art}{}", use_of(used)), 5)];
+            let body = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{ART_STYLES}{}{}", symbols(&defs.concat()), layer(""));
+            let r = with_style_limit(0, || read_ok(&body));
+            let mut names: Vec<&str> = r.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+            names.sort_by_key(|name| ["Kept", "Inner", "Outer"].iter().position(|n| n == name));
+            assert_eq!(names, kept, "{note}");
+            assert_eq!(r.warnings.iter().filter(|w| *w == note).count(), notes, "{kept:?}: {:?}", r.warnings);
+        }
+    }
 }
 
 #[test]

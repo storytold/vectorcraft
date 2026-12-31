@@ -1224,6 +1224,9 @@ struct Reader<'a> {
     step_copies: Vec<(NodeId, NodeId)>,
     /// The document's names of the symbols read that hold a blend that kept its drawn steps.
     symbol_blends_drawn: std::collections::HashSet<String>,
+    /// The document's names of the symbols read, each with the notes on its art, until the symbols are
+    /// checked ([`Reader::note_kept_symbols`]).
+    symbol_notes: Vec<(String, Vec<String>)>,
     /// The symbol names whose artwork lost appearance.
     symbol_appearance_left_out: HashSet<String>,
     /// The names of the symbols with objects past the limit of [`Self::style_room`].
@@ -1909,6 +1912,7 @@ impl<'a> Reader<'a> {
             barred_steps: Default::default(),
             step_copies: vec![],
             symbol_blends_drawn: Default::default(),
+            symbol_notes: vec![],
             symbol_appearance_left_out: HashSet::new(),
             symbol_styles_past_limit: HashSet::new(),
             blend_art: BlendArt::default(),
