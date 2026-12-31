@@ -12439,6 +12439,50 @@ fn brush_art_of_all_strokes_shares_one_limit() {
     assert_eq!(untouched, plain());
 }
 
+/// The reach of live effects in brush art is their distance at the size of each copy: a half-size stamp is
+/// offset as far as a whole one. It counts for a stroke in a group and in the art of a symbol too, and a
+/// stamped symbol counts with the effects in its own art. Art without effects adds nothing.
+#[test]
+fn live_effects_in_brush_art_reach_past_the_stroke() {
+    use vectorcraft_brush::{Brush, BrushKind, BrushLookup, Scatter};
+    let square = |effects: Vec<Effect>| {
+        let mut n = Node::path(
+            NodeId(0),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.appearance.effects = effects;
+        n
+    };
+    let offset = || square(vec![fx("path.offsetPath", json!({"offset": 40}))]);
+    let stamp = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let line = || {
+        let path = shapes::line(Point::new(100.0, 200.0), Point::new(140.0, 200.0));
+        let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        n
+    };
+    let reach = |art: Node, size: f64, n: Node| {
+        let mut d = doc_with(square(vec![]));
+        d.symbols.extend([symbol("Stamp", offset()), symbol("Line", line())]);
+        vectorcraft_brush::store(
+            &mut d,
+            &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, size: (size, size), ..Default::default() }) }],
+        );
+        BrushArtBaker::default().reach(&d.symbol_boxes(), &BrushLookup::default(), &n)
+    };
+    // The stroke is 1 pt wide, and its box can end at the ends of the line.
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 0.6, "{what}: {got}, not {want}");
+    near(reach(offset(), 100.0, line()), 44.5, "a whole stamp");
+    near(reach(offset(), 50.0, line()), 42.0, "a half-size stamp");
+    near(reach(stamp, 100.0, line()), 44.5, "a stamped symbol");
+    near(reach(offset(), 100.0, Node::group(NodeId(2), vec![Arc::new(line())])), 44.5, "a group");
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::IDENTITY });
+    near(reach(offset(), 100.0, instance), 44.5, "a symbol instance");
+    assert_eq!(reach(square(vec![]), 100.0, line()), 0.0, "art without effects");
+    assert_eq!(reach(offset(), 100.0, square(vec![])), 0.0, "an object without a brush");
+}
+
 /// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
 /// adds to it.
 #[test]

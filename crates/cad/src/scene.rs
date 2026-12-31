@@ -979,14 +979,17 @@ impl<'a> Scene<'a> {
     }
 
     /// Can the brush art along the strokes in `n` reach the region
-    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// ([`vectorcraft_brush::reach_within`], `brushed_symbols` for symbol art, and
+    /// [`vectorcraft_effects::BrushArtBaker::reach`] for live effects)? Along glyphs
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one. Only [`Preserve::Appearance`] writes brush art.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
         if self.o.preserve != Preserve::Appearance {
             return false;
         }
-        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n)
+            + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n)
+            + self.brush_effects.reach(&self.brushed_symbols, &self.brushes, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 

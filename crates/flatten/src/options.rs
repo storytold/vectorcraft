@@ -612,6 +612,9 @@ pub(super) struct Painters<'a> {
     converts: bool,
     converted_spots: &'a BTreeSet<String>,
     symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// Measures the live effects in brush art.
+    brush_effects: effects::BrushArtBaker,
 }
 
 impl<'a> Painters<'a> {
@@ -630,6 +633,8 @@ impl<'a> Painters<'a> {
             converts,
             converted_spots,
             symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
+            brushes: Default::default(),
+            brush_effects: Default::default(),
         };
         let knocks = d.layers_in_knockout_page();
         for layer in d.layers.iter().filter(|l| !draws_nothing(l, knocks(l.id))) {
@@ -641,17 +646,19 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path), and for
-    /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
-    /// draws it, geometry effects included.
+    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path, and the live
+    /// effects in that art), and for art drawn from elsewhere (symbol instances and the like) or with
+    /// effects, where the renderer draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
         let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
+        let live = if brush_pad > 0.0 || drawn_elsewhere { self.brush_effects.reach(&self.symbols, &self.brushes, n) } else { 0.0 };
+        let brush_pad = brush_pad + live;
         let own = reach(n).map(|r| r.inflate(brush_pad, brush_pad));
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
         if !drawn_elsewhere && !effects {
             return own;
         }
-        let drawn = vectorcraft_render::effect_bounds(&self.symbols, n).map(|b| b.inflate(1.0, 1.0));
+        let drawn = vectorcraft_render::effect_bounds(&self.symbols, n).map(|b| b.inflate(1.0 + live, 1.0 + live));
         match (own, drawn) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),

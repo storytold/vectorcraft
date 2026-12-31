@@ -1987,6 +1987,30 @@ fn a_live_effect_in_a_brush_is_written_as_it_draws() {
     }
 }
 
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+    let params = r#"{"offset": 70}"#.parse().unwrap();
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+    let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let along = shapes::line(Point::new(-60.0, 20.0), Point::new(-60.0, 80.0));
+    let mut line = path(along.clone(), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let none = Document::new(100.0, 100.0);
+    let pieces = vectorcraft_brush::stroke_pieces(&none, &brush, &along.to_bezpath(), line.appearance.stroke().unwrap());
+    let mut live = doc_with(100.0, 100.0, vec![line]);
+    vectorcraft_brush::store(&mut live, &[brush]);
+    let plain = doc_with(100.0, 100.0, pieces);
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+        assert!(bytes(&live) == bytes(&plain), "{kind:?}");
+        assert!(bytes(&live) != bytes(&none), "{kind:?} holds the art");
+    }
+}
+
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
 /// and a gradient-filled one, and every second one an instance of a symbol whose art has a Zig
 /// Zag too; `boards` regions, one over each square.

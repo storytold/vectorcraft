@@ -24,7 +24,7 @@ mod copies;
 mod graphics;
 mod left_clips;
 mod made;
-pub use brush_art::BrushArtBaker;
+pub use brush_art::{BrushArtBaker, draws_live_brush_art};
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};

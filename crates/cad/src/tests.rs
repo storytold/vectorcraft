@@ -3347,6 +3347,27 @@ fn a_live_effect_in_a_brush_is_written_as_it_draws() {
     }
 }
 
+/// A drawing cropped to its region holds brush art that reaches the region only by its live effects.
+#[test]
+fn live_effects_bring_brush_art_into_a_cropped_drawing() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let entities_with = |offset: f64| {
+        let d = doc_with(|d| {
+            let mut art = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let params = serde_json::json!({"offset": offset});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+            vectorcraft_brush::store(d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let line = shapes::line(Point::new(-60.0, 20.0), Point::new(-60.0, 80.0));
+            let mut n = path(d, line, Paint::None, Paint::solid(Color::BLACK), 1.0);
+            n.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+            vec![n]
+        });
+        kinds(&export_baking_alone(&d, &DxfOptions { crop: true, preserve: Preserve::Appearance, ..opts(&d) })).len()
+    };
+    assert_eq!(entities_with(5.0), 0, "the art ends off the region");
+    assert!(entities_with(70.0) > 0);
+}
+
 /// One drawing written by applying the live effects for it alone and walking the result, as each
 /// drawing of a multi-drawing export was written before [`export_drawings`].
 fn export_baking_alone(doc: &Document, opts: &DxfOptions) -> DxfOutput {

@@ -5773,6 +5773,18 @@ fn live_art_in_brushes_is_written_as_it_draws() {
     }
 }
 
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_testkit::fixtures::{brushed_from_off_the_page, path_lines};
+    for (kind, live, pieces) in brushed_from_off_the_page() {
+        let (page, want) = (page_of(&live, &opts(&live)), page_of(&pieces, &opts(&pieces)));
+        assert!(!path_lines(&want).is_empty(), "{kind}: {want}");
+        assert_eq!(path_lines(&page), path_lines(&want), "{kind}");
+    }
+}
+
 #[test]
 fn eps_contour_retries_with_the_whole_image_when_the_page_image_exceeds_the_budget() {
     let bounds = Rect::new(100.0, -100.0, 51_300.0, 300.0);

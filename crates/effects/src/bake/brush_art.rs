@@ -10,7 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeKind};
+use craft_geom::{BezPath, Rect};
+use vectorcraft_brush::BrushLookup;
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+use vectorcraft_doc::{AppearanceItem, Document, Effect, MAX_COORD, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{
     ArtAllowance, WrittenLayers, bake, bake_art_for_export_within, discarding_losses, drawn_symbols, graphics, item_effects, keeping_spot_blends,
@@ -85,6 +88,43 @@ impl BrushArtBaker {
     /// limits and leaves the warning counts unchanged.
     pub fn measure(&self, doc: &Document, pieces: Vec<Node>) -> Vec<Node> {
         discarding_losses(|| self.baked(doc, pieces, false))
+    }
+
+    /// The box of what the brush of `stroke` draws along `path` ([`BrushLookup::box_along`]), with the live
+    /// effects in its art and the room of the raster effects among them. The pieces come off `left`.
+    pub fn box_along(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Rect> {
+        let doc = symbols.document();
+        let (brush, stroke) = brushes.resolved_stroke(doc, stroke)?;
+        if !has_live_art(&brush) {
+            return brushes.box_along(symbols, path, &stroke, left);
+        }
+        let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, &stroke, left);
+        // Pieces that already hold too much are measured as they are.
+        let pieces = if *left == 0 { pieces } else { self.measure(doc, pieces) };
+        pieces.iter().filter_map(|piece| painted_box(symbols, piece)).reduce(|a, b| a.union(b))
+    }
+
+    /// How far past the box of `n` that `symbols` gives the brush art of `n` and of the objects in it paints,
+    /// when a brush it draws with has live effects in its art. [`vectorcraft_brush::reach`] measures that art
+    /// without them, so a writer that culls or crops by it adds this. 0 when no such brush is drawn, and
+    /// [`MAX_COORD`] when the art can't be measured.
+    pub fn reach(&self, symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> f64 {
+        if !draws_live_brush_art(symbols, brushes, n) {
+            return 0.0;
+        }
+        let Some(b) = n.visual_bounds_with(symbols) else { return 0.0 };
+        let mut left = crate::MAX_LOOKED_AT;
+        let mut brush = |path: &BezPath, stroke: &StrokeLayer, left: &mut usize| self.box_along(symbols, brushes, path, stroke, left);
+        let grow = |b: Rect, effects: &[Effect], seed: u64| {
+            let room = crate::raster::outset(effects, b, seed);
+            b.inflate(room, room)
+        };
+        let art = discarding_losses(|| crate::brush_box::brush_art_box_grown(symbols.document(), n, &mut left, &mut brush, &grow));
+        match art {
+            Ok(Some(Some(art))) => [b.x0 - art.x0, b.y0 - art.y0, art.x1 - b.x1, art.y1 - b.y1].into_iter().fold(0.0, f64::max).min(MAX_COORD),
+            Ok(Some(None)) => 0.0,
+            Ok(None) | Err(_) => MAX_COORD,
+        }
     }
 
     fn baked(&self, doc: &Document, pieces: Vec<Node>, counts: bool) -> Vec<Node> {
@@ -242,6 +282,70 @@ pub(super) fn key(pieces: &[Node]) -> u64 {
 /// Can `piece` need baking, as far as it tells without the symbols of the document?
 fn may_need_baking(piece: &Node) -> bool {
     needs_bake(piece) || any_with_masks(piece, &mut |n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.extras().mask.is_some())
+}
+
+/// Does the art of `brush` have a visible live effect, or a symbol instance, whose art can have one?
+fn has_live_art(brush: &vectorcraft_brush::Brush) -> bool {
+    let live = |art: &Node| {
+        any_with_masks(art, &mut |n| {
+            let mut effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(item_effects));
+            matches!(n.kind, NodeKind::SymbolInstance { .. }) || effects.any(|e| e.visible)
+        })
+    };
+    brush.art().into_iter().any(|art| needs_bake(art) || live(art))
+}
+
+/// Can `n`, an object in it or the art of a symbol or placed file they show draw with a brush whose art has
+/// live effects, or symbol instances, whose art can have them? True past the depth that art is drawn to.
+pub fn draws_live_brush_art(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node) -> bool {
+    draws_live_brush_art_at(symbols, brushes, n, 0)
+}
+
+/// [`draws_live_brush_art`] of `n` in the art of `depth` symbols, one inside another.
+fn draws_live_brush_art_at(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, depth: usize) -> bool {
+    if depth >= MAX_DRAWN_DEPTH {
+        return true;
+    }
+    let doc = symbols.document();
+    let in_symbol = |name: &str| {
+        let looked = || symbols.symbol(name).is_some_and(|s| draws_live_brush_art_at(symbols, brushes, &s.art, depth + 1));
+        *symbols.kept("live brush art of a symbol", name, looked)
+    };
+    let live = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() => brushes.stroke(doc, s).is_some_and(|brush| has_live_art(&brush)),
+        _ => false,
+    };
+    any_with_masks(n, &mut |n| {
+        n.appearance.items.iter().any(live)
+            || match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => in_symbol(symbol),
+                NodeKind::Text(t) => {
+                    t.type_path_appearance().is_some_and(|a| a.items.iter().any(live))
+                        || t.runs.iter().filter_map(|run| run.inline.as_ref()).any(|art| in_symbol(&art.symbol))
+                }
+                NodeKind::PlacedDocument(p) => {
+                    let looked = || {
+                        let read = p.art_read(Some(doc)).0;
+                        read.is_some_and(|read| read.doc.has_placed() || vectorcraft_brush::library(&read.doc).iter().any(has_live_art))
+                    };
+                    *symbols.kept("live brush art of a placed file", &p.key, looked)
+                }
+                _ => false,
+            }
+    })
+}
+
+/// The box of `piece` with the room of the raster effects in it.
+fn painted_box(symbols: &SymbolBoxes, piece: &Node) -> Option<Rect> {
+    fn room(n: &Node, b: Rect) -> f64 {
+        let outset = |effects: &[Effect]| crate::raster::outset(effects, b, n.id.0);
+        let items = n.appearance.items.iter().map(|i| outset(item_effects(i))).fold(0.0, f64::max);
+        let members = n.children().into_iter().flatten().map(|c| room(c, b)).fold(0.0, f64::max);
+        outset(&n.appearance.effects) + items + members
+    }
+    let b = piece.visual_bounds_with(symbols)?;
+    let room = room(piece, b);
+    Some(b.inflate(room, room))
 }
 
 /// Is `found` true of `n` or of anything in it, the art of its opacity masks included?

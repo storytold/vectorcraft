@@ -124,12 +124,26 @@ pub fn masked(art: Node) -> Document {
 /// their effects live, as objects in place of the path. Symbol "Zig" has art with a live Zig Zag. Only a
 /// Scatter brush draws a symbol instance, so `art` that is one gives no other brush.
 pub fn brushed(art: &Node) -> Vec<(&'static str, Document, Document)> {
+    brushed_along(art, "M30 100H170")
+}
+
+/// [`brushed`] with a square whose Offset Path is wide enough for its brush art to reach the page from a path
+/// 60 pt to the left of it. Without the effect none of it does.
+pub fn brushed_from_off_the_page() -> Vec<(&'static str, Document, Document)> {
+    let look = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.8, 0.2)), Paint::None, 0.0);
+    let mut art = Node::path(NodeId(500), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 50.0)), look);
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 70}), visible: true });
+    brushed_along(&art, "M-60 20V180")
+}
+
+/// [`brushed`] with a path from the SVG path data `path`.
+fn brushed_along(art: &Node, path: &str) -> Vec<(&'static str, Document, Document)> {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
     let scatter = Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() };
     let along = ArtBrush { art: art.clone(), colorization: Colorization::None, ..Default::default() };
     let tiles = PatternBrush { side: art.clone(), scale: 50.0, colorization: Colorization::None, ..Default::default() };
     let kinds = [("Scatter", BrushKind::Scatter(scatter)), ("Art", BrushKind::Art(along)), ("Pattern", BrushKind::Pattern(tiles))];
-    let line = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M30 100H170").unwrap());
+    let line = PathData::from_bezpath(&craft_geom::BezPath::from_svg(path).unwrap());
     let one = |(name, kind): (&'static str, BrushKind)| {
         let brush = Brush { name: name.into(), kind };
         let mut brushed = Document::new(200.0, 200.0);

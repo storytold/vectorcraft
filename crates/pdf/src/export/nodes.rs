@@ -2009,19 +2009,24 @@ impl Exporter<'_> {
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
     /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
-    /// starts where they end, so the box grows by both together. The box of a piece of a mesh-warped
+    /// starts where they end, so the box grows by both together, and by what live effects in brush art
+    /// add ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped
     /// image also holds the outline it can knock out ([`vectorcraft_effects::knockout_outline_box`]).
     fn measure(&self, n: &Node) -> Measured {
+        let effects = || self.brush_effects.reach(&self.symbols, &self.brushes, n);
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n) + effects();
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
             let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
             return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        // The members' boxes have the room for their own brush art.
+        let own = vectorcraft_brush::reach(&self.symbols, n);
+        let reach = if own > 0.0 { own + effects() } else { own };
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), reach);
         Measured { bounds, members, layers: vec![] }
     }
 

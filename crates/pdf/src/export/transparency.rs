@@ -902,6 +902,10 @@ impl<'s, 'a> Search<'s, 'a> {
         if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().perspective.is_some() {
             return true;
         }
+        // The room for brush art past the glyphs doesn't count what live effects in it add.
+        if vectorcraft_effects::draws_live_brush_art(&self.ex.symbols, &self.ex.brushes, n) {
+            return true;
+        }
         if let Some(shape) = n.type_path_shape()
             && self.ex.painted_box(&shape).is_none_or(meets)
         {

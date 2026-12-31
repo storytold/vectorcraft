@@ -91,6 +91,8 @@ struct Measure<'a> {
     /// Symbol boxes with room for brush art ([`SymbolBoxes::with_brush_art`]).
     roomy: SymbolBoxes<'a>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Measures brush art with the live effects in it.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// What is left of [`MAX_BRUSH_ART`].
     left: Cell<usize>,
     /// The brush art measured, by the object's address: each object is measured once for all the
@@ -107,6 +109,7 @@ impl<'a> Measure<'a> {
             symbols: doc.symbol_boxes(),
             roomy: doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
             brushes: Default::default(),
+            brush_effects: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
             has_placed: doc.has_placed(),
@@ -121,7 +124,8 @@ impl<'a> Measure<'a> {
         }
         let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
         let mut left = most;
-        let mut brush = |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brushes.box_along(&self.symbols, path, st, left);
+        let mut brush =
+            |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
         let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
         self.left.set(self.left.get().saturating_sub(most - left));
         self.measured.borrow_mut().insert(n, art);
@@ -140,6 +144,11 @@ impl<'a> Measure<'a> {
         shows.then(|| self.brush_art(n)).flatten().flatten()
     }
 
+    /// How far the live effects in the brush art of `n` and of the objects in it paint past its box.
+    fn effects_reach(&self, n: &Node) -> f64 {
+        self.brush_effects.reach(&self.roomy, &self.brushes, n)
+    }
+
     /// The glyphs of unprojected text can draw past the box of its frame or path.
     fn glyphs(&self, n: &Node) -> Option<Rect> {
         let NodeKind::Text(t) = &n.kind else { return None };
@@ -151,8 +160,8 @@ impl<'a> Measure<'a> {
 }
 
 /// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
-/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]):
-/// visible, not on a template layer and not a guide (layers are already picked by the Print
+/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]),
+/// the live effects in that art included: visible, not on a template layer and not a guide (layers are already picked by the Print
 /// Layers option). Symbol instances are measured by their art.
 fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     if !n.visible {
@@ -167,12 +176,17 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
         }
         _ => {
             if let Some(b) = n.visual_bounds_with(&measure.symbols) {
-                let reach = vectorcraft_brush::reach_within(&measure.roomy, n);
-                let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
-                f(n, b, if reach > 0.0 { room.inflate(reach, reach) } else { room });
+                f(n, b, brush_room(n, b, measure.effects_reach(n), measure));
             }
         }
     }
+}
+
+/// `b`, the box of `n`, with the room that brush art can paint past it, and `effects` more.
+fn brush_room(n: &Node, b: Rect, effects: f64, measure: &Measure) -> Rect {
+    let reach = vectorcraft_brush::reach_within(&measure.roomy, n) + effects;
+    let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
+    if reach > 0.0 { room.inflate(reach, reach) } else { room }
 }
 
 /// Does the box `b` of an object, which can have no area, reach into the region `r`?
@@ -335,7 +349,8 @@ impl<'a> Blanks<'a> {
                 // The brush art of the paint follows the shapes, whose lengths and corners set its room.
                 let mut styled = n.clone();
                 styled.appearance = container.appearance.clone();
-                let reach = vectorcraft_brush::reach(&self.measure.roomy, &styled);
+                let own = vectorcraft_brush::reach(&self.measure.roomy, &styled);
+                let reach = if own > 0.0 { own + self.measure.effects_reach(&styled) } else { own };
                 shapes.iter().any(|c| self.member_paint_reaches(c, &container.appearance, reach, r)) && self.art_draws(&container)
             }) {
                 return true;
@@ -682,7 +697,8 @@ fn art_bounds(doc: &Document) -> Option<Rect> {
             let b = measure.placed_brush_art(n).map_or(b, |art| b.union(art));
             let b = match brush {
                 Some(Some(Some(art))) => b.union(art),
-                Some(None) => b.union(room),
+                // The reach of live effects in brush art that can't be measured is no size for a page.
+                Some(None) => b.union(brush_room(n, b, 0.0, &measure)),
                 _ => b,
             };
             all = Some(all.map_or(b, |a| a.union(b)));
