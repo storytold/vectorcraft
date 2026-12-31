@@ -202,7 +202,8 @@ fn between(v: &[f32], (w, h): (usize, usize), (x, y): (usize, usize), by: Vec2) 
 const MOST_BESIDE: f64 = 8.0;
 
 /// The mean of `v` (`w` × `h` pixels of `px` points) along a line through each pixel, `length` points
-/// long, that runs `way` pixels a point: that of an odd number of places on it about a pixel apart.
+/// long, that runs `way` pixels a point: that of an odd number of places on it about a pixel apart,
+/// or farther where the line is longer than 17 pixels.
 fn means_along(v: &[f32], (w, h): (usize, usize), way: Vec2, length: f64, px: f64) -> Vec<f32> {
     let beside = (0.5 * (length / px - 1.0)).round().clamp(0.0, MOST_BESIDE) as i32;
     if beside == 0 {
