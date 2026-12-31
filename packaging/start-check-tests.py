@@ -114,7 +114,7 @@ class StartCheck(unittest.TestCase):
 
     def test_a_request_after_opening_has_a_shorter_retry_limit(self):
         with patch.object(start_check, "INSPECT_RETRY_SECONDS", 0):
-            self.assertIn("ui.inspect failed: timeout: not run", self.failure("busy-later"))
+            self.assertRegex(self.failure("busy-later"), r"ui\.inspect failed: timeout: not run.* \(2 s after a document opened\)")
 
     def test_an_app_that_ends_is_reported_with_the_moment_and_the_code(self):
         self.assertIn("the app ended during start (exit code 7)", self.failure("crash-at-start"))
