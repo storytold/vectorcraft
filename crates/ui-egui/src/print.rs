@@ -331,11 +331,22 @@ pub struct Paper {
     pub width: f64,
     /// Height in points.
     pub height: f64,
+    /// Width and height in hundredths of an inch, for a paper of a Windows driver ([`windows_papers`]).
+    pub hundredths: Option<(u32, u32)>,
     /// Whether the user saved it in macOS ([`add_saved_papers`]); a driver's paper otherwise.
     pub saved: bool,
 }
 
 impl Paper {
+    /// Whether `self` and `other` have the same size, so that one of the dialog's own papers can stand for both in the
+    /// Size list: in hundredths of an inch for two papers of a Windows driver, and in points otherwise.
+    pub fn one_size_with(&self, other: &Self) -> bool {
+        match (self.hundredths, other.hundredths) {
+            (Some(a), Some(b)) => a == b,
+            _ => (self.width, self.height) == (other.width, other.height),
+        }
+    }
+
     /// CUPS's keyword (`Custom.144x216`) for a size the user saved in macOS; `None` for a driver's paper.
     pub fn saved_keyword(&self) -> Option<&str> {
         let (keyword, _) = self.key.split_once('\t').filter(|_| self.saved)?;
@@ -365,7 +376,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 /// names stay two choices.
 pub fn add_saved_papers(papers: &mut Vec<Paper>, saved: impl IntoIterator<Item = (String, f64, f64)>) {
     for (label, width, height) in saved {
-        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, saved: true });
+        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, hundredths: None, saved: true });
     }
 }
 
@@ -389,7 +400,7 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
         } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
             let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
             let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
-            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, saved: false });
+            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, hundredths: None, saved: false });
         }
     }
     for p in &mut papers {
@@ -407,8 +418,14 @@ fn paper_hundredths(um: u32) -> u32 {
     (um / 100 * 100).saturating_add(127) / 254
 }
 
-/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), in hundredths of an inch
-/// ([`paper_hundredths`]). The same limits as [`ppd_papers`] apply. A name
+/// A paper side of `um` micrometers in points, to a hundredth of a point.
+fn paper_points(um: u32) -> f64 {
+    (f64::from(um) * 7200.0 / 25_400.0).round() / 100.0
+}
+
+/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), each as wide and high as the
+/// driver gives it, so that a job on it asks for a size the driver has. The same limits as [`ppd_papers`] apply. The
+/// list tells sizes apart in hundredths of an inch ([`paper_hundredths`]). A name
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
@@ -417,22 +434,22 @@ pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
         let label = size.name.trim();
         if !label.is_empty() {
             let (w, h) = (paper_hundredths(size.width), paper_hundredths(size.height));
-            let (width, height) = (f64::from(w) * 0.72, f64::from(h) * 0.72);
+            let (width, height) = (paper_points(size.width), paper_points(size.height));
             let key = format!("{label}\t{w}x{h}");
-            push_paper(&mut papers, Paper { key, label: label.into(), width, height, saved: false });
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height, hundredths: Some((w, h)), saved: false });
         }
     }
     // Sizes that share a name show their size in inches after it.
     // A shown name that is still another paper's gets a number after it.
     let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
-    let inches = |pt: f64| (pt / 0.72).round() / 100.0;
+    let inches = |hundredths: u32| f64::from(hundredths) / 100.0;
     for i in 0..papers.len() {
         if names.iter().filter(|n| **n == names[i]).count() < 2 {
             papers[i].key = names[i].clone();
             continue;
         }
-        let p = &papers[i];
-        let suffix = format!(" ({} x {} {})", inches(p.width), inches(p.height), tl!("in"));
+        let Some((w, h)) = papers[i].hundredths else { continue };
+        let suffix = format!(" ({} x {} {})", inches(w), inches(h), tl!("in"));
         let with_suffix = |suffix: &str| {
             let name: String = names[i].chars().take(MAX_PAPER_LABEL.saturating_sub(suffix.chars().count())).collect();
             format!("{name}{suffix}")
@@ -469,7 +486,7 @@ pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
             }
             let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
             if let Some((width, height)) = size {
-                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, saved: false });
+                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, hundredths: None, saved: false });
             }
         }
     }
@@ -583,7 +600,7 @@ pub fn ipp_papers(out: &str) -> Vec<Paper> {
                 continue;
             }
             if let Some((width, height)) = pwg_size(name) {
-                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, saved: false });
+                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, hundredths: None, saved: false });
             }
         }
     }

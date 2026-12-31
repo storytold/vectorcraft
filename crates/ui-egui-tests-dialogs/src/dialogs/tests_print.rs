@@ -428,7 +428,14 @@ impl PrintService for PaperPrint {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper {
+            key: key.into(),
+            label: label.into(),
+            width,
+            height,
+            hundredths: None,
+            saved: false,
+        };
         Papers::Ready(match printer {
             "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
             _ => vec![],
@@ -594,7 +601,7 @@ impl PrintService for CardPrinters {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
-        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height, saved: false }])
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height, hundredths: None, saved: false }])
     }
 }
 
@@ -635,7 +642,7 @@ impl PrintService for NearLetter {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let width = if printer == "Far" { 611.6 } else { 611.2 };
-        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0, saved: false }])
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0, hundredths: None, saved: false }])
     }
 }
 
@@ -842,7 +849,7 @@ fn driver_sizes(out: &str) -> Vec<craft::print::WindowsPaperSize> {
 }
 
 #[test]
-fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
+fn windows_papers_have_the_size_the_driver_gives() {
     let sizes = [
         driver_size("Letter", 215_900, 279_400),
         driver_size("Card", 54_000, 85_600),
@@ -858,7 +865,8 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     assert_eq!((got[0].0, got[0].1), ("Letter", "Letter"));
     assert!((got[0].2 - 612.0).abs() < 1e-9 && (got[0].3 - 792.0).abs() < 1e-9);
     assert_eq!((got[1].0, got[1].1), ("Card", "Card"));
-    assert!((got[1].2 - 213.0 * 0.72).abs() < 1e-9 && (got[1].3 - 337.0 * 0.72).abs() < 1e-9, "{:?}", got[1]);
+    // 54 x 85.6 mm, not the 54.1 x 85.6 mm of 213 x 337 hundredths of an inch.
+    assert!((got[1].2 - 153.07).abs() < 1e-9 && (got[1].3 - 242.65).abs() < 1e-9, "{:?}", got[1]);
     assert_eq!((got[2].0, got[2].1), ("Banner", "Banner"));
     // A tenth of an inch (7.2 pt) is listed.
     assert_eq!((got[3].0, got[3].1), ("Tiny", "Tiny"));
@@ -878,6 +886,80 @@ fn a_windows_paper_side_is_cut_to_tenths_of_a_millimeter_before_it_is_rounded() 
     let papers = crate::print::windows_papers(&sizes);
     let keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
     assert_eq!(keys, ["Envelope\t412x950", "Envelope\t387x750", "Envelope\t827x1169", "Envelope\t850x1100"]);
+    // The size after the name is the one in the key.
+    assert_eq!(papers[0].label, "Envelope (4.12 x 9.5 in)");
+}
+
+#[test]
+fn a_job_on_a_windows_paper_asks_for_the_size_the_driver_lists() {
+    // 420 mm is 1654 hundredths of an inch, which are 420.116 mm.
+    let sizes = vec![driver_size("Poster", 300_000, 420_000), driver_size("Envelope", 104_775, 241_300)];
+    let mut app = driver_papers_app(&sizes);
+    for size in &sizes {
+        let jobs = PaperSizes::default();
+        app.services.print = Some(Box::new(DriverPapers(sizes.clone(), jobs.clone())));
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "autoRotate", json!(false));
+        set(&mut app, "media", json!(format!("printer:{}", size.name)));
+        pump(&mut app);
+        confirm(&mut app);
+        let sent = jobs.borrow().clone();
+        assert_eq!(sent.len(), 1, "{}: {sent:?}", size.name);
+        // The size in points is kept to a hundredth, which is 3.5 µm.
+        let off = |pt: f64, listed: u32| (pt * 25_400.0 / 72.0 - f64::from(listed)).abs();
+        assert!(off(sent[0].0, size.width) < 4.0 && off(sent[0].1, size.height) < 4.0, "{}: {sent:?}", size.name);
+    }
+}
+
+#[test]
+fn windows_sizes_that_are_the_same_in_hundredths_of_an_inch_are_one_built_in_size() {
+    // Both have 827 x 1169 hundredths of an inch, and each paper keeps the size its driver gives.
+    let sizes = [driver_size("A4", 210_000, 297_000), driver_size("A4 Borderless", 210_000, 297_040)];
+    let papers = crate::print::windows_papers(&sizes);
+    let got: Vec<(f64, f64)> = papers.iter().map(|p| (p.width, p.height)).collect();
+    assert_eq!(got, [(595.28, 841.89), (595.28, 842.0)]);
+    let mut app = driver_papers_app(&sizes);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("a4"));
+    assert!(try_set(&mut app, "media", json!("printer:A4 Borderless")).is_err(), "the list has A4 once");
+    // A size that differs in hundredths of an inch keeps both under their names.
+    let mut app = driver_papers_app(&[sizes[0].clone(), driver_size("A4 Long", 210_000, 297_150)]);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:A4"));
+    set(&mut app, "media", json!("printer:A4 Long"));
+}
+
+/// The page size of each job sent, in points.
+type PaperSizes = Rc<RefCell<Vec<(f64, f64)>>>;
+
+/// One printer, Office, whose Windows driver lists these sizes, and the page size of each job sent to it.
+struct DriverPapers(Vec<craft::print::WindowsPaperSize>, PaperSizes);
+
+/// A document open in an app that prints to [`DriverPapers`] of these sizes.
+fn driver_papers_app(sizes: &[craft::print::WindowsPaperSize]) -> VectorcraftApp {
+    let services = Services { print: Some(Box::new(DriverPapers(sizes.to_vec(), PaperSizes::default()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app
+}
+
+impl PrintService for DriverPapers {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Office").is_default(true)]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        let pages = vectorcraft_pdf::info(job.pdf, None).unwrap().pages;
+        self.1.borrow_mut().extend(pages.iter().map(|p| (p.width, p.height)));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, _printer: &str, _fresh: bool) -> Papers {
+        Papers::Ready(crate::print::windows_papers(&self.0))
+    }
 }
 
 #[test]
@@ -1004,7 +1086,14 @@ impl PrintService for KeywordPrint {
         if printer == "Slow" {
             return Papers::Pending;
         }
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper {
+            key: key.into(),
+            label: label.into(),
+            width,
+            height,
+            hundredths: None,
+            saved: false,
+        };
         Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
     }
 }
@@ -1519,7 +1608,14 @@ fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
         fn papers(&mut self, _: &str, _: bool) -> Papers {
             Papers::Ready(
                 ["CR80", "CR80Alt"]
-                    .map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0, saved: false })
+                    .map(|key| crate::print::Paper {
+                        key: key.into(),
+                        label: key.into(),
+                        width: 153.0,
+                        height: 243.0,
+                        hundredths: None,
+                        saved: false,
+                    })
                     .to_vec(),
             )
         }
@@ -1711,8 +1807,9 @@ impl PrintService for SheetPrint {
         if !self.0.listed.get() {
             return Papers::Pending;
         }
-        let paper = |key: &str, width, height| crate::print::Paper { key: key.into(), label: key.into(), width, height, saved: false };
-        // Windows lists sizes in hundredths of an inch: A4 is 827 x 1169, and a 54 x 86 mm card 213 x 339.
+        let paper =
+            |key: &str, width, height| crate::print::Paper { key: key.into(), label: key.into(), width, height, hundredths: None, saved: false };
+        // A driver that rounds to hundredths of an inch: A4 is 827 x 1169, and a 54 x 86 mm card 213 x 339.
         Papers::Ready(vec![paper("Letter", 612.0, 792.0), paper("A4", 595.44, 841.68), paper("CR80", 153.36, 244.08)])
     }
 
