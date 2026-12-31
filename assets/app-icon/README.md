@@ -24,13 +24,13 @@ artwork. Licence: see `LICENSE.txt`.
 | File | What | Used by |
 |---|---|---|
 | `vectorcraft.svg` | master vector (traced at 2048 px, about 700 KB) | source for everything below |
-| `vectorcraft-small.svg` | lighter vector (traced at 1024 px, about 370 KB) | `hicolor/scalable` |
+| `vectorcraft-small.svg` | lighter vector (traced at 1024 px, about 370 KB) | `packaging/macos/dmg/background.svg` |
 | `vectorcraft-1024.png` | full tile, 1024 px | docs, store listings |
 | `vectorcraft-macos-512.png` | tile with Apple margin, 512 px | runtime Dock icon (`apps/vectorcraft/src/main.rs`) |
 | `vectorcraft.icns` | macOS icon set, 16 to 1024 px | `cargo xtask bundle` (`CFBundleIconFile`) |
 | `vectorcraft.ico` | Windows icon, 16 to 256 px | `apps/vectorcraft/build.rs` (embedded in the `.exe`) |
 | `hicolor/<size>/apps/ai.storyteller.vectorcraft.png` | Linux theme icons, 16 to 512 px; the 256 one is also the runtime icon on Windows and Linux, the 128 one the brand mark in the app bar and About box (`crates/ui-egui/src/brand.rs`) | `packaging/linux/ai.storyteller.vectorcraft.desktop` |
-| `hicolor/scalable/apps/ai.storyteller.vectorcraft.svg` | Linux scalable icon | as above |
+| `hicolor/scalable/apps/ai.storyteller.vectorcraft.svg` | Linux scalable icon: the 512 px render in an SVG, because QtSvg cuts off the ink path of the trace | as above; the browser tab icon (`apps/vectorcraft-web/index.html`) |
 | `vectorcraft-nightly.png` | the full tile with a deeper field, 1024 px | the Nightly feed's art (`packaging/nightly-icons.py`) |
 | `vectorcraft-nightly-1024.png` | the same tile with Apple's margin, 1024 px | the Nightly `.app` master |
 | `vectorcraft-nightly.ico` | Windows icons for the Nightly executable, 16 to 256 px | `apps/vectorcraft/build.rs` when built for `nightly-v1` |
@@ -48,9 +48,11 @@ artwork. Licence: see `LICENSE.txt`.
 
 ## Regenerate
 
-Edit or replace `vectorcraft.svg` (and `vectorcraft-small.svg`), then run `packaging/icons.sh`
-(needs `resvg`; `iconutil` on macOS for the `.icns`). It writes every PNG, the `.ico` (via
-`cargo xtask ico`) and the `.icns`.
+Edit or replace `vectorcraft.svg`, then run `packaging/icons.sh` (needs `resvg`; `iconutil` on macOS
+for the `.icns`). It writes every stable PNG, the scalable icon, the `.ico` (via `cargo xtask ico`)
+and the `.icns`. `packaging/icons-tests.py` checks the scalable icon. The DMG background links
+`vectorcraft-small.svg`: replace that file too, then run `python3 packaging/macos/dmg/generate.py`
+(its requirements are in `packaging/macos/dmg/README.md`).
 
 The Nightly art comes from the committed stable art, not from a new drawing: `python3
 packaging/nightly-icons.py` solves each pixel's field contribution from the three-colour palette

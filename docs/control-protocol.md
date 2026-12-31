@@ -56,7 +56,10 @@ authenticate before anything else is answered, with the token in `agent-control.
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
-`prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
+as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
+`--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -177,6 +180,9 @@ Each root flag may be given more than once, a path inside any of its folders bei
 command line's folders of a kind replace its environment default. Missing or empty values and another
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
+
+An app reached through `vectorcraft-cli mcp --connect` needs both root flags, except as
+[Files outside the agent folders](mcp.md#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
@@ -516,10 +522,12 @@ My Themes tab lists the saved themes; every action runs a command (`colorTheme.s
 Color Wheel panel (`window.panel {panel: "colorWheel"}`): a hue ring around a saturation and brightness square. A
 pick runs the commands the Color panel's sliders run: `paint.setFill` or `paint.setStroke` with `keepModel`,
 `paint.editGradient` for a gradient's selected stop, and `paint.freeform.setPoint` for a freeform gradient's selected
-point (the first stop or point when none is selected). `ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?,
-harmonyRule?, opacity?, hexField?, vision?}` shows the wheel or the box (a color field with a channel strip at its right), picks the box's
-channel, shows OKLCH Sliders, HSL Sliders or neither, grays out the colors the CMYK space cannot print, shows the
-other colors of a harmony rule as markers on the wheel's ring, checks or unchecks Show Opacity (an opacity row under
+point (the first stop or point when none is selected). A hue picked on the ring or the box's hue strip for
+black, white, a gray or None is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray.
+`ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?, harmonyRule?, opacity?, hexField?, vision?}` shows the
+wheel or the box (a color field with a channel strip at its right), picks the box's channel, shows OKLCH Sliders, HSL
+Sliders or neither, grays out the colors the CMYK space cannot print, shows the other colors of a harmony rule as
+markers on the wheel's ring, checks or unchecks Show Opacity (an opacity row under
 the wheel or the box) and Show Hex Field (a field for a hex or CSS color), and shows or hides the color vision row; it
 returns the settings, and `ui.inspect` reports them as `ui.color_wheel`.
 The key `sliders` takes (`"oklch"`, `"hsl"` or `"none"`; `"oklch"` is an error while the active document's RGB space, its assigned

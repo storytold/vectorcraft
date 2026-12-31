@@ -507,6 +507,8 @@ pub struct VectorcraftApp {
     /// (`--automation-read-root`, `--automation-write-root`); `None`: anywhere. See
     /// [`Self::with_automation_roots`].
     automation_roots: Option<Arc<AutomationRoots>>,
+    /// Whether [`Self::automation_roots`] grants any file now, for an agent started without folders.
+    outside: app::OutsideFolders,
     /// The files the OS dropped in a pass that carried injected input, while the drag session holds them: every pass
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).

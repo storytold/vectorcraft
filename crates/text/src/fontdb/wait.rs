@@ -269,6 +269,23 @@ mod tests {
         });
     }
 
+    /// An installed font can have the name too, which isn't known before the scan ends.
+    #[test]
+    fn faces_found_without_the_installed_fonts_are_not_all_the_faces_of_a_name() {
+        let (db, held) = held("candidates");
+        assert_eq!(db.add_font(named_copy(false, ("Heldscan Copy", "Regular", "Version 1.000", POSTSCRIPT)).unwrap()), 1);
+        let found = || FontWait::default().not_waiting().run(|| db.postscript_candidates(POSTSCRIPT));
+        let families = |found: &super::super::PostscriptCandidates| found.faces().iter().map(|f| f.family.clone()).collect::<Vec<_>>();
+        let early = found();
+        assert_eq!(families(&early), ["Heldscan Copy"]);
+        assert!(!early.is_complete(&db));
+        drop(held);
+        db.ensure_catalog();
+        let late = found();
+        assert_eq!(families(&late), ["Heldscan Copy", FAMILY]);
+        assert!(late.is_complete(&db));
+    }
+
     /// Drawing type looks fonts up all the time: that must not run a scan that keeps failing over and
     /// over.
     #[test]

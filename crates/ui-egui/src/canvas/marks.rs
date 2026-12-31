@@ -204,6 +204,7 @@ pub(crate) struct WindowMemos {
     hidden_chars: HiddenChars,
     spelling: SpellingMarks,
     selection_marks: Option<super::selection::SelectionMarks>,
+    object_centers: Option<super::selection::ObjectCenters>,
 }
 
 impl WindowMemos {
@@ -213,6 +214,7 @@ impl WindowMemos {
         swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
         swap(&mut self.spelling, &mut canvas.spelling);
         swap(&mut self.selection_marks, &mut canvas.selection_marks);
+        swap(&mut self.object_centers, &mut canvas.object_centers);
     }
 }
 

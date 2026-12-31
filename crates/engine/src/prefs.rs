@@ -413,6 +413,9 @@ pub struct Prefs {
     /// use the displayed unit's step with this preference on or off. They step by 0.1 in Inches,
     /// Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
     pub transform_unit_steps: bool,
+    /// Right-Click W or H to Choose a Unit (VectorCraft's own, off by default): the context menu of W and H lists the
+    /// units in place of the text editing commands, and both fields show in the one picked. The document keeps its units.
+    pub size_unit_menu: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
@@ -1374,6 +1377,7 @@ impl Default for Prefs {
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
             transform_unit_steps: false,
+            size_unit_menu: false,
             dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
