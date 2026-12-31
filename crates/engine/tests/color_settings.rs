@@ -4447,6 +4447,83 @@ fn an_svg_links_only_to_files_that_show_the_colors_of_the_document() {
     }
 }
 
+#[test]
+fn shared_link_previews_recover_each_color_rule() {
+    use vectorcraft_doc::{LinkedPixels, NodeKind};
+    let _restore = restored_settings();
+    let dir = fresh_dir("shared-link-preview-colors");
+    let path = dir.join("green.png");
+    let icc = cms::icc_bytes(cms::SRGB).unwrap();
+    std::fs::write(&path, tagged_png(&image::RgbImage::from_pixel(300, 40, image::Rgb(GREEN)).into(), &icc)).unwrap();
+
+    let mut s = session();
+    exec(&mut s, "file.new", json!({"width": 700, "height": 400}));
+    for (policy, x) in [("preserveEmbedded", 150), ("off", 350), ("off", 550)] {
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy, "rgb": cms::SRGB}));
+        exec(&mut s, "file.place", json!({"path": path, "at": [x, 200]}));
+    }
+    let mut images = image_nodes(&s);
+    images.sort_by_key(|n| n.id);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Image(im) = &mut doc.node_mut(images[2].id).unwrap().kind else { panic!("an image") };
+    im.link.as_mut().unwrap().pixels = LinkedPixels::Numbers { rgb: cms::DISPLAY_P3.to_owned() };
+    let original_key = im.key.clone();
+    assert_eq!(doc.images.len(), 1, "all three links start with shared pixels");
+
+    let opened = opened_again(&mut s, &dir);
+    let doc = &opened.doc().unwrap().doc;
+    let mut images = image_nodes(&opened);
+    images.sort_by_key(|n| n.id);
+    let keys: Vec<_> = images
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(&im.key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys[0], &original_key);
+    assert_eq!(keys[0], keys[1], "equal colors share an image");
+    assert_ne!(keys[0], keys[2], "different colors have a separate image");
+    assert_ne!(doc.images[keys[0]].bytes, doc.images[keys[2]].bytes);
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let blob = doc.images.get_mut(&original_key).unwrap();
+    blob.bytes = blob.proxy.as_ref().unwrap().clone();
+    assert!(blob.is_proxy());
+    let reply = exec(&mut s, "document.serialize", json!({"format": "svg", "images": "embed", "preserveEditing": false}));
+    let embedded: std::collections::BTreeSet<_> = reply["text"]
+        .as_str()
+        .unwrap()
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|href| href.starts_with("data:image/"))
+        .collect();
+    assert_eq!(embedded.len(), 2, "output holds both sets of colors");
+}
+
+#[test]
+fn svg_embeds_a_color_policy_link_when_the_source_changes() {
+    let _restore = restored_settings();
+    let dir = fresh_dir("svg-changed-policy-source");
+    let path = dir.join("green.png");
+    let green =
+        |profile: &str, width| tagged_png(&image::RgbImage::from_pixel(width, 40, image::Rgb(GREEN)).into(), &cms::icc_bytes(profile).unwrap());
+    std::fs::write(&path, green(cms::SRGB, 300)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "off", "rgb": cms::SRGB}));
+    exec(&mut s, "file.place", json!({"path": path}));
+    let svg = |s: &mut Session| exec(s, "document.serialize", json!({"format": "svg", "images": "link", "preserveEditing": false}));
+    let unchanged = svg(&mut s);
+    assert!(unchanged["text"].as_str().unwrap().contains("green.png\""), "an unchanged file supplies the same colors");
+    std::fs::write(&path, green(cms::WIDE_GAMUT_RGB, 320)).unwrap();
+    let changed = svg(&mut s);
+    let sidecar = changed["linked"][0]["name"].as_str().unwrap();
+    let markup = changed["text"].as_str().unwrap();
+    assert!(markup.contains(sidecar), "the SVG uses the exported pixels");
+    assert!(!markup.contains("green.png\""), "the changed file supplies different colors");
+}
+
 /// Under Off, a linked image whose file has the document's profile keeps showing its numbers when the
 /// file is saved with another one, and Update Links reports a JPEG whose pixels are cut short.
 #[test]

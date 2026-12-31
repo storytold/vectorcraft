@@ -730,16 +730,21 @@ impl<'a> Writer<'a> {
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
     /// are missing. `None` when the file holds its pixels, as it does with [`ImageMode::Link`] for an
-    /// image whose link makes its colors from the file's ([`vectorcraft_doc::LinkedPixels`]) and whose
-    /// key is not that of the file's own bytes. SVG Source names the file of every linked image.
+    /// image whose link makes its colors from the file's ([`vectorcraft_doc::LinkedPixels`]).
+    /// A verified file with the same colors can still be linked. SVG Source names every linked file.
     pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
+        let blob = self.doc.image_blob(im);
         let as_file = || {
             self.opts.editor_markers
                 || link.pixels == vectorcraft_doc::LinkedPixels::File
-                || link.hash.as_deref().is_some_and(|hash| im.key.split(' ').next() == Some(hash))
+                || (self.verified_image_link.is_some_and(|verified| verified(link))
+                    && link.hash.as_deref().is_some_and(|hash| {
+                        im.key.split(' ').next() == Some(hash)
+                            && blob.is_none_or(|blob| blob.bytes.is_empty() || blob.is_proxy() || blob.content_key() == hash)
+                    }))
         };
-        let external = self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty()) || (self.opts.images == ImageMode::Link && as_file());
+        let external = blob.is_none_or(|blob| blob.bytes.is_empty()) || (self.opts.images == ImageMode::Link && as_file());
         external.then_some(link)
     }
 

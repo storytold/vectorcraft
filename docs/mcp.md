@@ -5328,9 +5328,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   when they are read. The link keeps this choice, the name of the profile the document had then and, for `convert`, the
   intent and black point compensation, and the document saves them. Each read of the file, as by `links.update` or on opening, makes the colors again, also after the policies
   or the document's profile change. When a profile of that name is not loaded any more, the working space takes its
-  place, with a warning. The canvas, print and every export use the same colors, and an SVG
-  export with linked images writes the pixels of an image whose colors were made this way instead of a link to its
-  file, or its saved preview, with a warning, while the file can't be read. A `.ai` file keeps the
+  place, with a warning. Linked images that share a saved preview each recover the colors their link specifies.
+  An SVG export with linked images uses the original file for a link with a stored color rule only if the file
+  matches the recorded hash and supplies the same colors. Otherwise the export writes the image's pixels, or its
+  saved preview with a warning when only the preview is available. A `.ai` file keeps the
   link without the choice. That is VectorCraft's own rule. When `convert` applies to a linked RGB image, or in an RGB
   document to a linked CMYK one, the image
   keeps its file's pixels and shows the colors of the file's profile: `links.embed` applies the policy in force, and
