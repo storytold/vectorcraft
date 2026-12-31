@@ -2019,6 +2019,27 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+/// The fills of a clipping path whose Crop Marks go with its strokes keep their raster effects around all their
+/// copies when a document with them as an object of its own is saved and opened. Other objects have no such field.
+#[test]
+fn fills_without_their_crop_marks_keep_their_copies_together_when_saved() {
+    use vectorcraft_color::{Color, Paint};
+
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+    let mut clip = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), look);
+    let effect = |id: &str, params: serde_json::Value| crate::Effect { id: id.into(), params, visible: true };
+    let offset = effect("path.offsetPath", serde_json::json!({"offset": 4}));
+    clip.appearance.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| i.effects_mut().push(offset.clone()));
+    clip.appearance.effects.push(effect(crate::marks::CROP_MARKS, serde_json::json!({})));
+    clip.set_clipping_path(true);
+
+    let fill = clip.clip_paint().fill.expect("the fill");
+    assert!(fill.extras().copies_together && !fill.appearance.has_crop_marks());
+    let saved = serde_json::to_value(&fill).unwrap();
+    assert!(Node::from_value(saved).unwrap().extras().copies_together);
+    assert_eq!(serde_json::to_value(&clip).unwrap().get("copies_together"), None);
+}
+
 #[test]
 fn clip_paint_keeps_the_identity_of_frames_with_no_fill_copy() {
     use crate::text::{CharStyle, TextKind, TextObject};

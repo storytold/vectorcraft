@@ -1109,7 +1109,9 @@ impl Measure<'_, '_> {
     /// strokes and members.
     fn painted_object(&self, n: &Node) -> Option<Rect> {
         let doc = self.symbols.document();
+        // Copies that carry raster effects are measured below, each with its own.
         if effects::has_painted_effects(n)
+            && !effects::copies_carry_raster(n)
             && let Some(art) = self.made(|| painted_art(self.symbols, n))?
         {
             // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.

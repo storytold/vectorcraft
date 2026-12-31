@@ -2177,6 +2177,21 @@ fn graphic_style_apply_replaces_the_stack() {
     assert!(s.execute("graphicStyle.apply", &json!({"name": "nope"})).is_err());
 }
 
+/// An object whose raster effects run around all its copies gives that up with the appearance it was for.
+#[test]
+fn a_replaced_appearance_does_not_keep_the_copies_together() {
+    let mut s = session();
+    rect(&mut s, 100.0);
+    let name = run(&mut s, "graphicStyle.new", json!({"name": "Plain"}))["name"].clone();
+    let b = rect(&mut s, 250.0);
+    for (id, p) in [("appearance.clear", json!({})), ("graphicStyle.apply", json!({ "name": name }))] {
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
+        n.extras_mut().copies_together = true;
+        run(&mut s, id, p);
+        assert!(!node(&s, b).extras().copies_together, "{id}");
+    }
+}
+
 #[test]
 fn an_active_row_of_the_other_kind_leaves_edits_on_the_painted_leaves() {
     let mut s = session();
