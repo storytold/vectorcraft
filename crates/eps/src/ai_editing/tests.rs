@@ -32258,28 +32258,18 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
 
 /// A Gaussian Blur before what VectorCraft draws before it, or in a way the file doesn't, isn't
 /// written on an image, and the save warns: before a Transform that scales more one way than the
-/// other, that makes copies of an image with a linked opacity mask or that scales the blur past the
-/// largest radius drawn, and a Warp.
+/// other or that scales the blur past the largest radius drawn, and a Warp.
 #[test]
 fn a_blur_drawn_in_another_order_than_the_files_is_left_out_with_the_warning() {
     use serde_json::json;
     let blur = |radius: f64| fx("blur.gaussian", json!({"radius": radius}));
-    let copied = || fx("distort.transform", json!({"moveH": 20.0, "copies": 1}));
     let cases = [
-        ("scaled one way", vec![blur(2.5), fx("distort.transform", json!({"scaleH": 50.0}))], false),
-        ("copied under a mask", vec![blur(2.5), copied()], true),
-        ("scaled past the largest radius", vec![blur(600.0), fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}))], false),
-        ("before a warp", vec![blur(2.5), fx("warp.arc", json!({"bend": 40.0}))], false),
+        ("scaled one way", vec![blur(2.5), fx("distort.transform", json!({"scaleH": 50.0}))]),
+        ("scaled past the largest radius", vec![blur(600.0), fx("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0}))]),
+        ("before a warp", vec![blur(2.5), fx("warp.arc", json!({"bend": 40.0}))]),
     ];
-    for (what, effects, masked) in cases {
-        let doc = photo_doc(|d| {
-            let mut n = warped_photo(d, effects);
-            if masked {
-                let white = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::WHITE);
-                n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, false)));
-            }
-            n
-        });
+    for (what, effects) in cases {
+        let doc = photo_doc(|d| warped_photo(d, effects));
         let out = export_ai_editing(&doc, &opts()).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
         assert!(!shown(&out.program).contains("1 (Anon"), "{what}");
@@ -32437,9 +32427,10 @@ fn an_image_whose_transform_draws_otherwise_than_its_look_keeps_its_look() {
 }
 
 /// An image opens as its drawn look where the file's Gaussian Blur before a Transform isn't one
-/// VectorCraft draws in that order: with the opacity mask of an image with copies linked in the file,
-/// or the blur made so large there that the Transform scales it past the largest radius drawn. A blur
-/// scaled to just that radius is kept, at a raster effects resolution that rounds it in the file.
+/// VectorCraft draws in that order: with the blur made so large there that the Transform scales it past
+/// the largest radius drawn. A blur scaled to just that radius is kept, at a raster effects resolution
+/// that rounds it in the file, and so is one before copies under an opacity mask, unlinked or linked in
+/// the file.
 #[test]
 fn a_file_with_a_blur_drawn_in_another_order_opens_as_its_look() {
     use serde_json::json;
@@ -32454,9 +32445,10 @@ fn a_file_with_a_blur_drawn_in_another_order_opens_as_its_look() {
         n
     });
     let small = photo_doc(|d| warped_photo(d, vec![fx("blur.gaussian", json!({"radius": 100.0})), scaled()]));
-    for (what, doc, from, to) in
-        [("a linked mask", unlinked, "0 /Bool (Linked)", "1 /Bool (Linked)"), ("a larger blur", small, "\n50 /Real (blur)", "\n400 /Real (blur)")]
-    {
+    for (what, doc, from, to, changed) in [
+        ("a linked mask", unlinked, "0 /Bool (Linked)", "1 /Bool (Linked)", 1),
+        ("a larger blur", small, "\n50 /Real (blur)", "\n400 /Real (blur)", 0),
+    ] {
         let written = export_ai_editing(&doc, &opts()).unwrap().program;
         let mut other = written.clone();
         let places: Vec<usize> = (0..written.len()).filter(|&at| written[at..].starts_with(from.as_bytes())).collect();
@@ -32464,7 +32456,7 @@ fn a_file_with_a_blur_drawn_in_another_order_opens_as_its_look() {
         for at in places.into_iter().rev() {
             other.splice(at..at + from.len(), to.bytes());
         }
-        for (file, live) in [(written, 1), (other, 0)] {
+        for (file, live) in [(written, 1), (other, changed)] {
             let (back, _) = crate::ai_alone(&file).unwrap();
             let found = images_under(&back.layers[0]);
             assert!(!found.is_empty(), "{what}: {:#?}", lines(&back));
@@ -49943,6 +49935,28 @@ fn dynamic_instance_changes_follow_art_when_the_reader_puts_the_clipping_path_fi
     assert_eq!(source_clip.clipping_path_index(), Some(1));
     assert_eq!(source_clip.children().unwrap()[0].name.as_deref(), Some("Changed art"));
     assert_eq!(doc.layers[0].children().unwrap()[0].extras().symbol_overrides, source_changes);
+}
+
+/// A clipping group stays a group when an empty path in it is left out, so a change of its clipping
+/// path still finds it and the instance stays live.
+#[test]
+fn a_dynamic_instance_of_a_clipping_group_that_loses_an_empty_path_stays_live() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let mut mask = square(doc, Rect::new(0.0, 0.0, 15.0, 15.0), LEAF);
+            mask.set_clipping_path(true);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            group(doc, vec![mask, empty], true)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let back = read_back(&doc);
+    let instance = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(instance.kind, NodeKind::SymbolInstance { .. }), "{:?}", instance.kind);
+    let changes = &instance.extras().symbol_overrides;
+    assert_eq!(changes.iter().map(|o| o.path.clone()).collect::<Vec<_>>(), [vec![0]]);
+    let target = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &changes[0].path).unwrap();
+    assert_eq!(target.geometric_bounds().unwrap().width(), 15.0);
 }
 
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and

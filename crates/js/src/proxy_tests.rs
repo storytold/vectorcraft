@@ -1167,6 +1167,17 @@ fn non_enumerable_names_retained_from_proxy_prototypes_count_against_the_heap_li
     assert_eq!(limit(&src, walk_limits()), LimitKind::Heap);
 }
 
+/// A proxy the prototype chain comes back to is one entry of the list, however often it is met.
+#[test]
+fn a_proxy_met_again_on_the_prototype_chain_is_charged_once() {
+    let src = "var hops = 0, p = new Proxy({}, {
+            ownKeys: function () { return []; },
+            getPrototypeOf: function () { hops++; return hops < 60000 ? p : null; }
+        });
+        for (var k in p) {} hops";
+    assert_eq!(Realm::with_options(es_options(), walk_limits()).run(src), Ok(JsValue::Number(60000.0)));
+}
+
 #[test]
 fn transparent_builtin_constructors_read_the_proxy_new_target_prototype() {
     truth(
@@ -2583,4 +2594,79 @@ fn json_transparent_host_proxies_skip_indexers_but_call_get_traps() {
     assert_eq!(*calls.borrow(), 0);
     assert_eq!(realm.run("var caught = false; try { p.missing; } catch (e) { caught = true; } caught"), Ok(JsValue::Bool(true)));
     assert_eq!(*calls.borrow(), 1);
+}
+
+#[test]
+fn array_prototype_lists_its_unscopable_methods() {
+    let names = crate::builtins::iterator::UNSCOPABLES.join(",");
+    truth(&format!(
+        "var u = Array.prototype[Symbol.unscopables], all = true;
+         for (var k in u) all = all && u[k] === true;
+         var d = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables);
+         all && Object.getPrototypeOf(u) === null && Object.keys(u).join() === '{names}'
+             && !d.writable && !d.enumerable && d.configurable",
+    ));
+    truth(
+        "var values = 'outer values', keys = 'outer keys', entries = 'outer entries', seen;
+         with ([1, 2]) { seen = [values, keys, entries, length].join(); }
+         seen === 'outer values,outer keys,outer entries,2'",
+    );
+}
+
+/// A bound function passes its arguments on without fuel, so the list made for the trap takes it.
+#[test]
+fn the_arguments_a_call_trap_is_given_take_fuel() {
+    for (trap, call) in [("apply", "b()"), ("construct", "new b()")] {
+        let src = format!(
+            "var args = [null]; for (var i = 0; i < 20000; i++) args.push(0);
+             var p = new Proxy(function () {{}}, {{ {trap}: function () {{ return {{}}; }} }});
+             var b = Function.prototype.bind.apply(p, args);
+             for (var j = 0; j < 300; j++) {call};"
+        );
+        assert_eq!(limit(&src, Limits { fuel: 4_000_000, ..Limits::default() }), LimitKind::Fuel, "{trap}");
+    }
+}
+
+#[test]
+fn the_reservation_of_a_revocable_proxy_covers_what_it_makes() {
+    let mut realm = es();
+    let made = |realm: &mut Realm, src: &str| {
+        let before = realm.interp().heap.bytes;
+        realm.run(src).unwrap();
+        realm.interp().heap.bytes - before
+    };
+    // Two functions compiled before, called by scripts of one length, so only what they make differs.
+    made(&mut realm, "var t = {}, h = {}, a = null; function one() { return new Proxy(t, h); } function two() { return Proxy.revocable(t, h); }");
+    let proxy = made(&mut realm, "a = one();");
+    let pair = made(&mut realm, "a = two();");
+    let reserved = crate::builtins::reflect::revocable_bytes();
+    assert!(pair > proxy && pair - proxy <= reserved, "{pair} - {proxy} > {reserved}");
+}
+
+/// The constructor of a new target is asked for its prototype only after the target itself accepts the call.
+#[test]
+fn a_constructor_that_refuses_new_throws_before_the_prototype_is_read() {
+    for target in ["Symbol", "Object.getPrototypeOf(Int8Array)"] {
+        truth(&format!(
+            "var read = 0, nt = new Proxy(function () {{}}, {{ get: function (t, k) {{ if (k === 'prototype') {{ read++; throw 'read'; }} return t[k]; }} }});
+             type_error(function () {{ Reflect.construct({target}, [], nt); }}) && read === 0"
+        ));
+    }
+}
+
+#[test]
+fn define_properties_takes_no_error_from_a_descriptor_proxy_revoked_with_no_keys() {
+    truth(
+        "var pair = Proxy.revocable({}, { ownKeys: function () { pair.revoke(); return []; } }), o = {};
+         Object.defineProperties(o, pair.proxy) === o",
+    );
+}
+
+#[test]
+fn promise_statics_make_promises_through_a_proxy_of_the_constructor() {
+    truth(
+        "var P = new Proxy(Promise, {}), one = Promise.resolve.call(P, 1);
+         one instanceof Promise && Promise.reject.call(P, 1).then(null, function () {}) instanceof Promise
+             && Promise.all.call(P, []) instanceof Promise && Promise.race.call(P, []) instanceof Promise",
+    );
 }

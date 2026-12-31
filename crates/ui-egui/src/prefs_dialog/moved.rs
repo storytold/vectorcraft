@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::prefscmds::spec;
 pub(super) use vectorcraft_ui_dialogs::prefs_dialog::moved::of;
 pub(crate) use vectorcraft_ui_dialogs::prefs_dialog::moved::{MOVED, Moved, description};
+use vectorcraft_ui_dialogs::prefs_dialog::placement;
 
 use super::model::{Live, intern, keywords};
 use crate::VectorcraftApp;
@@ -25,8 +26,9 @@ pub(crate) fn set(app: &mut VectorcraftApp, key: &str, value: impl Into<Value>) 
     Ok(set)
 }
 
-/// The param of `window.panel` that names the preference whose control a command search result opens.
-const SETTING: &str = "setting";
+/// The param of `window.panel` and `edit.preferences` that names the preference whose control a command search result
+/// opens.
+pub(super) const SETTING: &str = "setting";
 
 /// The command of the search result for the setting `english` of the panel `target`, when it is a control that not every
 /// page of the panel shows: the panel's own command with the preference to show ([`of_command`]). `english` is the
@@ -46,10 +48,22 @@ pub(crate) fn of_command(command: &CommandRef) -> Option<&'static Moved> {
     of(command.params.get(SETTING)?.as_str()?)
 }
 
-/// The command of the panel that `command` opens, for the recent picks and the count of picks, which hold a setting's
-/// window; any other command as it is.
+/// The command of the panel or Preferences page that `command` opens at a setting, for the recent picks and the count of
+/// picks, which hold a setting's window; any other command as it is.
 pub(crate) fn window_command(command: &CommandRef) -> CommandRef {
-    of_command(command).map_or_else(|| command.clone(), |moved| crate::keymap::command_of(moved.target))
+    match of_command(command) {
+        Some(moved) => crate::keymap::command_of(moved.target),
+        None => page_command(command).unwrap_or_else(|| command.clone()),
+    }
+}
+
+/// The command that opens the page of the setting that `command` opens Preferences at ([`super::setting_command`]).
+fn page_command(command: &CommandRef) -> Option<CommandRef> {
+    if command.id != "edit.preferences" {
+        return None;
+    }
+    let (page, _) = placement::place(command.params.get(SETTING)?.as_str()?)?;
+    Some(CommandRef::with_params("edit.preferences", json!({ "category": page.id })))
 }
 
 /// Can the panel or dialog open now? No panel can in Presentation Mode, which hides them all.

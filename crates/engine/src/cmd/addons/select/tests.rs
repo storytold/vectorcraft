@@ -95,6 +95,34 @@ mod edit_points_only {
         assert_eq!(picked(&s), (vec![a, b], BTreeMap::new()));
     }
 
+    /// A targeted layer is no longer the target, so a later change goes to the paths.
+    #[test]
+    fn a_targeted_layer_is_let_go_when_only_whole_paths_are_selected() {
+        let (mut s, a, b) = two();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.target, Some(layer));
+        assert_eq!(s.execute(C, &json!({})).unwrap(), json!({"changed": true, "count": 2, "points": 8}));
+        assert_eq!(s.doc().unwrap().selection.target, None);
+        assert_eq!(picked(&s), (vec![a, b], BTreeMap::new()));
+        assert_eq!(s.execute(C, &json!({})).unwrap(), json!({"changed": false, "count": 2, "points": 8}));
+    }
+
+    /// With New Art Has Basic Appearance off, new art takes the look of the path left selected.
+    #[test]
+    fn new_art_takes_the_look_of_the_paths_left_selected() {
+        let (mut s, a, b) = two();
+        s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [b.0], "color": "#0000ff"})).unwrap();
+        s.execute("prefs.set", &json!({"key": "newArtBasic", "value": false})).unwrap();
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+        s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
+        s.execute(C, &json!({})).unwrap();
+        assert_eq!(picked(&s).0, [b]);
+        let fill = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+        assert_eq!(s.paint.fill, fill(&s, b));
+    }
+
     #[test]
     fn explicit_anchor_picks_override_group_expansion_in_either_order() {
         for group_first in [true, false] {

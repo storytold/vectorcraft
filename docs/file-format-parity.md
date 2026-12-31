@@ -222,7 +222,7 @@ private editing data. VectorCraft:
   and its instances as symbol instances with their matrix, name, hide, lock, opacity, blending mode and opacity
   mask; instances with a fill, appearance changes (a dynamic symbol's instance only when its changes take more than
   1 MiB, or omitting paths or compound paths without anchors removes a changed part, shifts its index or leaves a
-  root group with one kept child, regardless of its state or the override path), isolation, knockout or knockout
+  root group that does not clip with one kept child, regardless of its state or the override path), isolation, knockout or knockout
   shape of their own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of overprinting
   strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose 9-slice guides are left out,
   that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
@@ -243,10 +243,10 @@ private editing data. VectorCraft:
   art when it otherwise qualifies: it stays a live instance. The symbol's dynamic type and the instance's changes
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by
-  their place, so they are reproduced only where the editing copy keeps the symbol's parts as they are: fill and
-  stroke changes to type that the copy holds as outlines are not reproduced (opacity and blend changes are), and
-  when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
-  changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
+  their place, so they are written only where the editing copy keeps the symbol's parts as they are. When the copy
+  leaves out an earlier part, such as an empty path, or the instance's changes together take more than 1 MiB, the
+  instance is written as its art instead, and the save report says so. Fill and stroke changes to type that the copy
+  holds as outlines are not reproduced (opacity and blend changes are). Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
   itself and the style it names, for fills and strokes in solid colors and gradient fills of different gradients (a stroke on a path or compound path
   with its variable-width profile and its alignment inside or outside the path), filled by the non-zero or the even-odd rule, with Drop Shadow, Inner Glow, Outer Glow, Feather,
   Round Corners, Scribble, Convert to Shape, Offset Path, Outline Object or Outline Stroke, and groups with a
@@ -699,6 +699,9 @@ private editing data. VectorCraft:
   soft hyphens and its hyphenation language (`XL`). Import warns once if it drops a line breaking value (`TG`) used by
   visible East Asian type, and warns once if it drops active Japanese layout rules (`Xu`, `Tu`). Legacy `.ai` saves write
   manual kerning as `Tk` and soft hyphens as `T+`.
+  A legacy `.ai` or EPS font's encoding by glyph name (not one by a CMap, or by GBK or Big5) gives its codes the
+  characters of its names, with those of the [Adobe Glyph List](https://github.com/adobe-type-tools/agl-aglfn)
+  (Cyrillic `afii10049`, Central European `ccaron`). The list's Hebrew, Arabic and Indic names aren't read.
   Legacy `.ai` type keeps its paragraphs' letter and word spacing (`TC`, `TW`), hanging punctuation (`Tq`) and
   hyphenation (`Th`); its tab definitions (`Xb` … `XB`) set its paragraphs' tab stops. Paragraphs in a row with
   the same attributes share one copy of them while the text object is read, and those copies hold at most
