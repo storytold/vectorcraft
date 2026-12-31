@@ -528,6 +528,24 @@ mod tests {
         }
     }
 
+    /// An object in an opacity mask with the id of a stored set does not get the density of that set.
+    #[test]
+    fn an_object_in_a_mask_never_takes_the_density_of_a_stored_set() {
+        let rect = |id: u64| Node::clone(&symbol_set(100, id).children().unwrap()[0]);
+        let mut masked = rect(5);
+        masked.extras_mut().mask =
+            Some(Box::new(vectorcraft_doc::OpacityMask { art: Arc::new(rect(6)), clip: true, invert: false, disabled: false, linked: true }));
+        let clip = Clipboard {
+            nodes: vec![masked],
+            symbols: vec![vectorcraft_doc::Symbol { name: "Row".into(), art: Arc::new(symbol_set(6, 8)), dynamic: false }],
+            stored_set_densities: BTreeMap::from([(NodeId(6), Value::from(2.0))]),
+            ..Clipboard::default()
+        };
+        let made = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(made.set_densities, BTreeMap::new());
+        assert_eq!(made.stored_set_densities, BTreeMap::from([(made.symbols[0].art.id, Value::from(2.0))]));
+    }
+
     /// A copy whose document has no densities, as earlier versions write it, gives those of its side record.
     #[test]
     fn a_copy_with_densities_in_its_side_record_only_keeps_them() {

@@ -1213,9 +1213,16 @@ impl Clipboard {
     fn set_densities_from(&self, d: &Document, brushes: &[Brush]) -> [BTreeMap<NodeId, Value>; 2] {
         let mut placed = d.layers.first().map(|layer| d.set_densities_of(std::slice::from_ref(&**layer))).unwrap_or_default();
         // `d` has one record for both, which keeps the old id of a stored set that got a new one. An object on the
-        // layer can have that id.
-        let is_set = |id: NodeId| d.node(id).is_none_or(vectorcraft_doc::is_symbol_set);
-        placed.retain(|id, _| self.set_densities.contains_key(id) || (!self.stored_set_densities.contains_key(id) && is_set(*id)));
+        // layer, or in an opacity mask there, can have that id.
+        let mut others = BTreeSet::new();
+        if let Some(layer) = d.layers.first().filter(|_| !placed.is_empty()) {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                if placed.contains_key(&n.id) && !vectorcraft_doc::is_symbol_set(n) {
+                    others.insert(n.id);
+                }
+            });
+        }
+        placed.retain(|id, _| self.set_densities.contains_key(id) || (!self.stored_set_densities.contains_key(id) && !others.contains(id)));
         let symbols = d.symbols.iter().map(|s| &*s.art);
         let patterns = d.patterns.iter().flat_map(|p| p.art.iter().map(|art| &**art));
         let designs = d.graph_designs.iter().map(|g| &*g.art);
