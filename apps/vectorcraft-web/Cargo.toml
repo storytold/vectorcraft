@@ -28,10 +28,10 @@ serde_json = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 vectorcraft-overlay-gpu = { workspace = true }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "312a851337095d60968fef8b93d1c3e53f0c0bf5", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "af552becc0299ab8cb6ab6b28b5cbb55417e3e81", version = "0.1.0" }
 # The host messages a page that runs the app exchanges with it (storytold/craft-libs#358): files
 # in, saves out, unsaved changes; `host`.
-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "312a851337095d60968fef8b93d1c3e53f0c0bf5", version = "0.1.0" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "af552becc0299ab8cb6ab6b28b5cbb55417e3e81", version = "0.1.0" }
 
 # The browser supplies randomness for PDF encryption and scripts.
 getrandom = { version = "0.4", features = ["wasm_js"] }
