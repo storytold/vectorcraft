@@ -899,6 +899,61 @@ fn a_graph_drawn_with_a_set_adds_no_densities() {
     }
 }
 
+/// Sprays a set of four instances of Dot at density 2, whose spacing is 0.95, and selects nothing.
+fn sparse_set(s: &mut Session) -> NodeId {
+    let row: Vec<Value> = (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), 60.0])).collect();
+    let r = s.execute("symbol.spray", &json!({"name": "Dot", "points": row, "radius": 4, "density": 2})).unwrap();
+    s.select(|_, sel| sel.clear()).unwrap();
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+/// The symbol sets on the layers.
+fn layer_sets(s: &Session) -> Vec<NodeId> {
+    let mut found = vec![];
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |n| {
+            if vectorcraft_engine::cmd::is_symbol_set(n) {
+                found.push(n.id);
+            }
+        });
+    }
+    found
+}
+
+/// Gives `set`, which has the density [`sparse_set`] sprays at, density 9, whose spacing is 0.25.
+fn assert_packs_from_density_2(s: &mut Session, set: NodeId, case: &str) {
+    let ids = members(s, set);
+    assert_eq!(ids.len(), 4, "{case}");
+    let centers = |s: &Session| ids.iter().map(|id| center(s, *id)).collect::<Vec<_>>();
+    let was = centers(s);
+    let middle = Point::new(was.iter().map(|p| p.x).sum::<f64>() / 4.0, was.iter().map(|p| p.y).sum::<f64>() / 4.0);
+    s.execute("symbol.setDensity", &json!({"from": 5, "to": 9, "ids": [set.0]})).unwrap();
+    for (before, after) in was.iter().zip(centers(s)) {
+        assert!(after.distance(middle + (*before - middle) * (0.25 / 0.95)) < 1e-6, "{case}: {before:?} -> {after:?}");
+    }
+}
+
+/// The sets in the marks and columns of an ungrouped graph have the density of the set in their design.
+#[test]
+fn the_sets_of_an_ungrouped_graph_have_the_density_of_their_design() {
+    for (ty, command) in [("line", "graph.marker"), ("column", "graph.column")] {
+        let mut s = session();
+        let set = sparse_set(&mut s);
+        s.execute("graph.design", &json!({"new": "Row", "ids": [set.0]})).unwrap();
+        let data = json!({"type": ty, "x": 20, "y": 100, "width": 300, "height": 150, "rows": [[3], [5], [2]]});
+        let graph = NodeId(s.execute("graph.create", &data).unwrap()["id"].as_u64().unwrap());
+        s.execute(command, &json!({"id": graph.0, "design": "Row"})).unwrap();
+        s.select(|_, sel| sel.set([graph])).unwrap();
+        s.execute("object.ungroup", &json!({})).unwrap();
+
+        let drawn: Vec<NodeId> = layer_sets(&s).into_iter().filter(|id| *id != set).collect();
+        assert!(drawn.len() >= 3, "{ty}: {drawn:?}");
+        for id in drawn {
+            assert_packs_from_density_2(&mut s, id, ty);
+        }
+    }
+}
+
 /// A set of one instance takes the new density without moving, as one undo step, so a later change
 /// packs it from that density; setting the density it already has adds no undo step.
 #[test]

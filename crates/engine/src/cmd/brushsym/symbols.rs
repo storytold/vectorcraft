@@ -16,6 +16,8 @@ use crate::cmd::textwrap_results::{
     append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
+pub(crate) use vectorcraft_doc::SYMBOL_SET;
+pub use vectorcraft_doc::is_symbol_set;
 use vectorcraft_doc::{ChangedMasks, VariantBases, VariantLookup, live::max_generated};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget, edited_layer_with_overrides};
 pub(crate) use vectorcraft_flatten::symbols::{
@@ -1920,16 +1922,8 @@ pub(super) fn jitter(i: usize, q: Point) -> (f64, f64, f64) {
     (f(0), f(1), f(2))
 }
 
-/// The name that makes a group a symbol set ([`is_symbol_set`]).
-pub(crate) const SYMBOL_SET: &str = "Symbol Set";
-
 /// The Symbol Set Density the Symbol Sprayer gives a new set when none is given.
 pub(crate) const DEFAULT_SPRAY_DENSITY: f64 = 5.0;
-
-/// Whether `n` is a symbol set: the group the Symbol Sprayer sprays instances into.
-pub fn is_symbol_set(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.name.as_deref() == Some(SYMBOL_SET)
-}
 
 pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.spray";

@@ -252,7 +252,7 @@ pub use canvas_range::BeyondCanvas;
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
-pub use document_guides::{AngledGuides, GuideTransform};
+pub use document_guides::{AngledGuides, GuideTransform, SYMBOL_SET, is_symbol_set};
 pub use graphic_style::{DEFAULT_GRAPHIC_STYLE, GraphicStyle};
 pub use guides::{GridPrefs, Guide, RulerMode};
 #[cfg(test)]

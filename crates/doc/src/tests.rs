@@ -1024,6 +1024,31 @@ fn reid_copies_a_density_only_to_a_set_spaced_as_the_one_it_is_recorded_for() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// Art that a document stores with the ids of its source gets new ids for its symbol sets alone, with the
+/// densities given under the old ones. The document's own set with that id keeps its density.
+#[test]
+fn stored_art_gets_symbol_sets_of_its_own() {
+    let (mut d, a, b) = doc_with_rects();
+    let set = |id: NodeId, child: u64| {
+        let mut set =
+            Node::group(id, vec![Arc::new(Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0 }));
+    let art = Node::group(NodeId(500), vec![Arc::new(set(a, 501)), Arc::new(set(b, 502))]);
+    let given = [(a, serde_json::json!(2.0))].into_iter().collect();
+    let own = d.with_own_symbol_sets(&art, &given).unwrap();
+    let [first, second] = own.children().unwrap().as_slice() else { panic!("two sets") };
+    assert_eq!((own.id, first.children().unwrap()[0].id, second.children().unwrap()[0].id), (NodeId(500), NodeId(501), NodeId(502)));
+    // Neither id is one that the art or the document has.
+    assert!(first.id.0 > 502 && second.id.0 > 502 && first.id != second.id, "{:?} {:?}", first.id, second.id);
+    let record = serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0, first.id.0.to_string(): 2.0 });
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+    // Without a symbol set the art stays as it is.
+    assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
+}
+
 /// The copy of a set in an object's opacity mask takes the density recorded for the set.
 #[test]
 fn carry_set_densities_follows_an_opacity_mask() {
