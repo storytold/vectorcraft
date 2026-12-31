@@ -2665,6 +2665,8 @@ mod tests {
         assert_eq!(reader.style_room.held(), 0);
         assert_eq!(reader.styles_note(), None);
 
+        // The art is read as a definition's is, in a group of its own.
+        reader.subreader_depth = 1;
         reader.open(Kind::Group, false).unwrap();
         reader.run().unwrap();
         let [look] = reader.frames.last().unwrap().children.as_slice() else { panic!("expected one look") };
