@@ -3610,8 +3610,8 @@ fn staged_symbol(out: &mut Document, art: &Node, report: &mut FlattenReport) -> 
     made
 }
 
-/// The names of the symbols whose instances in `d` change parts of their art
-/// ([`vectorcraft_doc::SymbolOverride`]) or recolor it, and of the symbols that the art of those
+/// The names of the symbols whose instances in `d`, in the files placed in it or in brush art change parts of
+/// their art ([`vectorcraft_doc::SymbolOverride`]) or recolor it, and of the symbols that the art of those
 /// shows, which takes the new colors too.
 fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     fn collect(n: &Node, sampled: bool, names: &mut BTreeSet<String>) {
@@ -3646,6 +3646,20 @@ fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     let art = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
     for root in art {
         collect(root, false, &mut names);
+    }
+    // The art of a placed file, and that of its brushes, takes the names that this document has for the file's
+    // symbols once it is taken out.
+    let changes = |art: &Node| {
+        let mut found = BTreeSet::new();
+        collect(art, false, &mut found);
+        !found.is_empty()
+    };
+    for art in d.placed_files_where(changes).iter().filter_map(|key| d.placed_file_art(key)) {
+        collect(&art, false, &mut names);
+    }
+    let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
+    for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
+        brush.art().into_iter().for_each(|art| collect(art, false, &mut names));
     }
     // Reversed: the first symbol of a name stays in the map.
     let art_of: HashMap<&str, &Node> = d.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
@@ -5408,27 +5422,12 @@ mod tests {
     /// images are made.
     #[test]
     fn a_symbol_with_changed_parts_keeps_its_adjusted_groups() {
-        use std::sync::Arc;
-        use vectorcraft_doc::{Appearance, Document, Effect, Node, Symbol, SymbolOverride};
+        use vectorcraft_doc::Document;
         use vectorcraft_render::effects;
 
         for changed in [true, false] {
             let mut doc = Document::new(100.0, 100.0);
-            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
-            let mut turned = Node::path(doc.alloc_id(), square.clone(), Appearance::default_art());
-            turned.appearance.effects = vec![
-                Effect { id: "rasterize".into(), params: json!({}), visible: true },
-                Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
-            ];
-            let plain = Node::path(doc.alloc_id(), square, Appearance::default_art());
-            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(plain)]);
-            art.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
-            doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
-            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
-            if changed {
-                let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
-                instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill, ..Default::default() }];
-            }
+            let instance = instance_of_an_adjusted_symbol(&mut doc, changed);
             doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
 
             let mut report = super::FlattenReport::new(super::Which::All, &doc);
@@ -5441,6 +5440,52 @@ mod tests {
             assert_eq!(matches!(shown.kind, NodeKind::Group { .. }), changed);
             assert_eq!((images_and_effects(shown).0, adjusted_containers(shown)), (usize::from(changed), 0), "changed: {changed}");
         }
+    }
+
+    /// An instance that changes a part of its symbol counts in a placed file and in the art of a brush too: the
+    /// adjusted group in the symbol stays live for it.
+    #[test]
+    fn instances_in_placed_files_and_brush_art_keep_the_changed_parts_of_their_symbol() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_doc::Document;
+
+        for (bytes, changed) in [(71, true), (72, false)] {
+            let mut file = Document::new(100.0, 100.0);
+            let instance = instance_of_an_adjusted_symbol(&mut file, changed);
+            let (placed, _) = placing(&format!("engine-changed-parts-{changed}"), bytes, file.clone(), vec![instance.clone()]);
+            let kind = BrushKind::Scatter(Scatter { art: instance, ..Default::default() });
+            vectorcraft_brush::store(&mut file, &[Brush { name: "Dots".into(), kind }]);
+            for (what, doc) in [("a placed file", placed), ("a brush", file)] {
+                let mut report = super::FlattenReport::new(super::Which::All, &doc);
+                let out = super::staged_document(&doc, &mut report).unwrap();
+                let symbol = out.symbols.iter().find(|s| s.name.ends_with('S')).expect("the symbol of the instance");
+                assert_eq!(vectorcraft_render::effects::has_adjustment(&symbol.art), changed, "{what}, changed: {changed}");
+            }
+        }
+    }
+
+    /// An instance of a new symbol of `doc`, a group with Invert that holds a square with a turned Rasterize
+    /// image and a plain square. With `changed`, the instance gives the plain square another fill.
+    fn instance_of_an_adjusted_symbol(doc: &mut vectorcraft_doc::Document, changed: bool) -> vectorcraft_doc::Node {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, Symbol, SymbolOverride};
+
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        let mut turned = Node::path(doc.alloc_id(), square.clone(), Appearance::default_art());
+        turned.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"rotate": 45}), visible: true },
+        ];
+        let plain = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(plain)]);
+        art.appearance.effects.push(Effect { id: "addon.color.invert".into(), params: json!({}), visible: true });
+        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(art) });
+        let mut instance = instance_of(doc, "S");
+        if changed {
+            let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+            instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill, ..Default::default() }];
+        }
+        instance
     }
 
     /// How many images `n` holds, and the ids of the effects in it.
