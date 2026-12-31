@@ -377,43 +377,85 @@ fn a_screen_gradient_along_a_stroke_draws_in_cmyk_with_overprint_enabled() {
 }
 
 #[test]
-fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb_or_spot_ink() {
-    for (mode, end, spot) in [(ColorMode::Rgb, Color::rgb(1.0, 0.0, 0.0), false), (ColorMode::Cmyk, YELLOW, true)] {
-        let mut d = magenta(mode);
-        let mut gradient = ramp(CYAN, end);
-        gradient.stops[0].offset = 0.6;
-        if spot {
-            d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(end), global: true, spot: true });
-            // The last side of the square is entirely in the spot ink.
-            gradient.stops[1].offset = 0.7;
-            gradient.stops[1].swatch = Some("Stroke Ink".into());
-        }
-        let mut n = square(20.0, 60.0, Paint::None);
-        n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
-        let stroke = n.appearance.stroke_mut().unwrap();
-        (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+fn flat_cyan_stroke_slices_use_cmyk_when_the_ramp_mixes_cyan_with_rgb() {
+    let mut d = magenta(ColorMode::Rgb);
+    let mut gradient = ramp(CYAN, Color::rgb(1.0, 0.0, 0.0));
+    gradient.stops[0].offset = 0.6;
+    add(&mut d, overprinting_along(gradient));
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("/C0[1 0 0 0]/C1[1 0 0 0]"), "{pdf}");
+    assert!(!pdf.contains("/DeviceN"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
+}
+
+/// The outline of a square of 60 points in `gradient`, which overprints and runs along it.
+fn overprinting_along(gradient: Gradient) -> Node {
+    let mut n = square(20.0, 60.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(gradient), 8.0).into();
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, true);
+    n
+}
+
+/// Adds the spot swatch "Stroke Ink" of `color`.
+fn add_stroke_ink(d: &mut Document, color: Color) {
+    d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+}
+
+/// Every slice along a stroke is written in the inks of the whole gradient, the ones between two stops and
+/// the ones in one color too.
+#[test]
+fn the_slices_of_a_spot_gradient_along_a_stroke_are_in_the_inks_of_the_whole_gradient() {
+    let mut d = magenta(ColorMode::Cmyk);
+    add_stroke_ink(&mut d, YELLOW);
+    // The first two sides of the square are cyan alone, and the last one is the spot ink alone.
+    let mut gradient = ramp(CYAN, YELLOW);
+    gradient.stops[0].offset = 0.6;
+    gradient.stops[1] = GradientStop { offset: 0.7, ..spot_stop("Stroke Ink", 1.0, 1.0) };
+    add(&mut d, overprinting_along(gradient));
+    let r = export_with_report(&d, &options()).unwrap();
+    let pdf = text(&r);
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Stroke#20Ink"]), "{pdf}");
+    assert!(pdf.contains("/C0[1 0]/C1[1 0]") && pdf.contains("/C0[0 1]/C1[0 1]"), "{pdf}");
+    assert!(!pdf.contains("/C0[1 0 0 0]"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
+/// A side of a square stroke that ends between two stops has the tints of the ink there. The ends of the
+/// slices across it have the tint of the ink at a midpoint off center.
+#[test]
+fn the_slices_of_a_spot_gradient_have_its_tints_between_the_stops() {
+    let stops = vec![spot_stop("Stroke Ink", 0.0, 1.0), spot_stop("Stroke Ink", 1.0, 0.5)];
+    let mut moved = stops.clone();
+    moved[0].midpoint = 0.25;
+    for (mode, stops, tints) in [
+        (StrokeGradientMode::Along, stops, vec!["/C0[1]/C1[0.875]", "/C0[0.875]/C1[0.75]", "/C0[0.75]/C1[0.625]", "/C0[0.625]/C1[0.5]"]),
+        (StrokeGradientMode::Across, moved, vec!["/Bounds[0.25]", "/C0[1]/C1[0.75]", "/C0[0.75]/C1[0.5]"]),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        add_stroke_ink(&mut d, YELLOW);
+        let mut n = overprinting_along(Gradient { stops, ..ramp(YELLOW, YELLOW) });
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
         add(&mut d, n);
         let r = export_with_report(&d, &options()).unwrap();
         let pdf = text(&r);
-        assert!(pdf.contains("/ColorSpace/DeviceCMYK") && pdf.contains("/C0[1 0 0 0]/C1[1 0 0 0]"), "{pdf}");
-        assert!(!pdf.contains(CYAN_ALONE), "{pdf}");
-        if spot {
-            assert!(pdf.contains("/Separation/Stroke#20Ink"), "{pdf}");
-        } else {
-            assert!(!pdf.contains("/DeviceN"), "{pdf}");
-        }
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "spot ink: {spot}: {:?}", r.warnings);
+        let missing: Vec<_> = tints.into_iter().filter(|tint| !pdf.contains(tint)).collect();
+        assert!(missing.is_empty(), "{mode:?}: {missing:?} in {pdf}");
+        assert!(pdf.contains("/Separation/Stroke#20Ink"), "{mode:?}: {pdf}");
+        assert!(!pdf.contains("/ColorSpace/DeviceCMYK"), "{mode:?}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{mode:?}: {:?}", r.warnings);
     }
 }
 
-/// Every slice across a stroke has all the stops, so it is written in the spot ink. Along a stroke, the
-/// sides of a square between two stops are in process colors.
+/// The slices of a spot gradient along or across a stroke are in the spot ink. They knock out where the
+/// stroke is translucent.
 #[test]
-fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_translucent_one() {
+fn a_spot_gradient_overprints_along_and_across_a_stroke_and_warns_in_a_translucent_one() {
     for (case, mode, opacity, start, warnings) in [
         ("across", StrokeGradientMode::Across, 1.0, CYAN, 0),
         ("translucent across", StrokeGradientMode::Across, 0.5, CYAN, 1),
-        ("along, tints of the spot ink alone", StrokeGradientMode::Along, 1.0, YELLOW, 1),
+        ("along, tints of the spot ink alone", StrokeGradientMode::Along, 1.0, YELLOW, 0),
     ] {
         let mut d = magenta(ColorMode::Cmyk);
         d.swatches.push(Swatch { name: "Stroke Ink".into(), paint: Paint::solid(YELLOW), global: true, spot: true });
@@ -432,7 +474,7 @@ fn a_spot_gradient_overprints_across_a_stroke_and_warns_along_one_or_in_a_transl
         assert!(pdf.contains("/Stroke#20Ink"), "{case}: {pdf}");
         // The process inks beside a spot ink name their own color space in the attributes of a DeviceN one.
         let shadings = pdf.replace("/Process<</ColorSpace/DeviceCMYK", "");
-        assert_eq!(shadings.contains("/ColorSpace/DeviceCMYK"), mode == StrokeGradientMode::Along, "{case}: {pdf}");
+        assert!(!shadings.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
         assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), warnings, "{case}: {:?}", r.warnings);
     }
 }
@@ -1231,7 +1273,7 @@ fn gradients_and_meshes_over_other_brush_art_cover_its_spot_inks() {
         ("an image of another spot ink", square(0.0, 10.0, paint(Gradient { dither: true, ..spot_ramp("Ink") })), vec![spot]),
         ("the same spot ink", square(0.0, 10.0, paint(spot_ramp("Under"))), vec![process]),
         ("across a stroke", outlined(ramp(CYAN, TINT), StrokeGradientMode::Across), vec![process]),
-        ("along a stroke", outlined(spot_ramp("Ink"), StrokeGradientMode::Along), vec![spot, process]),
+        ("along a stroke", outlined(spot_ramp("Ink"), StrokeGradientMode::Along), vec![spot]),
         ("a mesh", two_patches(&clear, &Paint::solid(CYAN), 1.0), vec![process]),
         ("a see-through mesh", two_patches(&clear, &Paint::solid(CYAN), half), vec![process]),
         ("a see-through mesh of another spot ink", two_patches(&clear, &full("Ink"), half), vec![spot]),
