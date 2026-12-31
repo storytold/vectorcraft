@@ -1069,7 +1069,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = art.geometric_bounds_with(&symbols) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
-    let densities = d.set_densities_in(b.art());
+    let densities = b.art().into_iter().flat_map(|art| d.set_densities_for_brush(art)).collect();
     let parent = s.doc()?.target_parent()?;
     let tiles = matches!(b.kind, BrushKind::Pattern(_));
     let id = s.edit("Place Brush Art", |d, sel| {

@@ -668,6 +668,8 @@ struct Ranked {
     id: NodeId,
     /// Whether it is a symbol set of the document's own, whose density the document records by id.
     own_set: bool,
+    /// Where the object is in memory: objects that share the art of an opacity mask have one in it at one place.
+    node: *const Node,
 }
 
 /// Whether `n`, an object under `root`, is a symbol set of the document's own and not of a placed document
@@ -1163,7 +1165,7 @@ impl Document {
                     (true, true, true) => Rank::PlacedInLayers,
                     (true, true, false) => Rank::PlacedOutsideLayers,
                 };
-                stored.push(Ranked { rank, root: index, at, id: n.id, own_set: is_own_set(n, r, placed) });
+                stored.push(Ranked { rank, root: index, at, id: n.id, own_set: is_own_set(n, r, placed), node: n });
                 at += 1;
             });
         }
@@ -1212,14 +1214,18 @@ impl Document {
     }
 
     /// The Symbol Set Densities of the document's own symbol sets that take new ids: those at the places `fresh`
-    /// has for each root. A density stays with the id when a symbol set keeps that id.
+    /// has for each root. A density stays with the id when a symbol set keeps that id. A set that takes a new id
+    /// because another object shares the mask art it is in is that same set, and has the density too.
     fn densities_to_move(&self, stored: &[Ranked], fresh: &[HashSet<usize>]) -> PlacedDensities {
         let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return HashMap::new() };
         let moves = |s: &Ranked| fresh.get(s.root).is_some_and(|places| places.contains(&s.at));
-        let kept: HashSet<NodeId> = stored.iter().filter(|s| s.own_set && !moves(s)).map(|s| s.id).collect();
+        let mut kept: HashMap<NodeId, HashSet<*const Node>> = HashMap::new();
+        for s in stored.iter().filter(|s| s.own_set && !moves(s)) {
+            kept.entry(s.id).or_default().insert(s.node);
+        }
         stored
             .iter()
-            .filter(|s| s.own_set && moves(s) && !kept.contains(&s.id))
+            .filter(|s| s.own_set && moves(s) && kept.get(&s.id).is_none_or(|nodes| nodes.contains(&s.node)))
             .filter_map(|s| Some(((s.root, s.at), record.get(&s.id.0.to_string())?.clone())))
             .collect()
     }
@@ -1557,6 +1563,28 @@ mod tests {
         assert_eq!((d.symbols[0].art.id, d.graph_designs[0].art.id), (NodeId(12), NodeId(13)));
         let density = |n: &Node| d.set_densities_in([n]).get(&n.id).and_then(serde_json::Value::as_f64);
         assert_eq!([&d.graph_designs[0].art, &d.patterns[0].art[0], &d.patterns[0].art[1]].map(|n| density(n)), [Some(5.0), Some(2.0), None]);
+    }
+
+    /// Two objects that share the art of an opacity mask get a symbol set each in it, both with its density.
+    #[test]
+    fn fix_next_id_keeps_the_density_of_a_set_in_a_mask_that_objects_share() {
+        let mut set = Node::group(NodeId(20), vec![]);
+        set.name = Some(crate::SYMBOL_SET.into());
+        let art = Arc::new(set);
+        let masked = |id: u64| {
+            let mut n = rect(id);
+            n.extras_mut().mask = Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true }));
+            Arc::new(n)
+        };
+        let mut d = doc([12, 13, 14]);
+        d.patterns[0].art = vec![masked(30), masked(31)];
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"20": 2.0}));
+        d.fix_next_id();
+        let sets: Vec<&Node> = d.patterns[0].art.iter().map(|n| &*n.extras().mask.as_ref().unwrap().art).collect();
+        assert_ne!(sets[0].id, sets[1].id);
+        for set in sets {
+            assert_eq!(d.set_densities_in([set]).get(&set.id), Some(&serde_json::json!(2.0)), "{:?}", set.id);
+        }
     }
 
     /// The art of a placed document as a save for an older version holds it: a group in a group that
