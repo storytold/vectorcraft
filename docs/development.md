@@ -752,6 +752,18 @@ A new document has the default swatches of `base_swatches` in `crates/color/src/
 
 The rule does not report an assertion about the name of the entry, a list that the test has changed, or an entry that it has replaced. Apart from such an `if let`, it also leaves out the library of a document that it cannot follow to `Document::new` or in which the test has stored brushes. To exempt a line, write `// test-lint: allow default-brush <reason>` on it or on the line above.
 
+### Brushes a test stands in for
+
+`BrushPieces` in `crates/effects/src/addons/halftone/outline.rs` gives the art that a brush paints along a path, and `None` for a stroke without a brush. The strokes in that art are drawn as well, so they come back to the same function. The lint also fails on a hit of `unread-stroke`, which reports a closure in test code such as `|path: &PathData, _: &StrokeLayer, _: &mut usize| Some(vec![…])`. It makes art for every stroke, also for those in the art, and the test passes with a stroke that has no brush. Start the closure with `stroke.brush.as_ref()?;`, and give the stroke of the test a brush.
+
+The rule does not report a closure that reads the stroke or one whose body does not end with `Some(…)`. It does not read a closure without the types of its parameters, or a function. To exempt a closure, write `// test-lint: allow unread-stroke <reason>` on the line above it.
+
+### Workspaces a test saves
+
+The app refuses to save a workspace under the name of a built-in one, so `app.run("window.workspace.new", json!({"name": "Tracing"})).unwrap()` panics each time the test runs. It compiles, so only a run of the test shows it. The lint also fails on a hit of `builtin-workspace`, which reports such a call with a built-in name written out, and also `save_as(&mut app.ui, "Tracing").unwrap()`. It takes the names from `builtins` in `crates/ui-egui/src/workspaces.rs`. Use a name that no built-in workspace has, such as "Mine".
+
+The rule does not report a call whose error the test checks, such as one with `is_err()` or `unwrap_err()`, or a call with `?`. It does not find a name that comes from a local or that a function of the test gets. To exempt a line, write `// test-lint: allow builtin-workspace <reason>` on it or on the line above.
+
 ### Lists that count their rows
 
 Two changes that each add a row to `let changes: [(&str, Change); 33] = [ … ]` both write 34. Git merges them without a conflict, and the merged list has 35 rows and does not compile. The lint also fails on a hit of `counted-rows`, which reports a `let`, `const` or `static` in test code whose array type has a number as its length, when 8 or more rows of the list start on lines of their own. Let the compiler count the rows of a local: `let changes: [(&str, Change); _] = [ … ]`. A constant cannot have `_` there, so make it a slice: `const CHANGES: &[(&str, Change)] = &[ … ]`.
@@ -799,6 +811,18 @@ Three rules read the code that ships instead of the tests. They report loops who
 - `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
 
 None of these rules reads code that only test builds have, and none follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+
+### Print settings of a region
+
+`PrintSettings::default()` is on Letter paper. The session knows the paper of the system's region, which is A4 in most of the world.
+
+- `letter-paper` reports `PrintSettings::default`, called or passed on as a function, in the code that ships outside `crates/pdf`. Take the settings from `Session::default_print_settings`, or from `Session::first_print_settings` for a document that was never set up for printing. The rule does not report `..Default::default()` in a `PrintSettings { … }`, which can be there for another option than the paper. It does not find a default that only a type names, such as `let set: PrintSettings = Default::default();` or `serde_json::from_value(v).unwrap_or_default()`. When only options other than the paper are read, write `// test-lint: allow letter-paper <reason>` on the line above.
+
+### Image files that can be a TIFF
+
+A TIFF file can hold several images, and the first of them can be a small preview. It can also ask a decoder for much more memory than the file has bytes. `cmyk::shown_image` in `crates/doc` gives the bytes with the image that the app shows first, and `None` for a TIFF that asks for too much.
+
+- `bare-decoder` reports a decoder in the code that ships that gets the bytes of a file as they are and can open a TIFF: `image::load_from_memory(bytes)`, `ImageReader::new(Cursor::new(bytes))`, `TiffDecoder::new(Cursor::new(bytes))`, `tiff::decoder::Decoder::new(Cursor::new(bytes))`, and `load_from_memory_with_format`, `image::load` or `ImageReader::with_format` with `ImageFormat::Tiff`. Use `cmyk::image_reader(bytes)`, or give the decoder `cmyk::shown_image(bytes)?`. Where the bytes are always of one other format, name it, as in `ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)`: such a call refuses a TIFF and is not reported. The rule does not find a cursor or a format that comes from a local or from another function. When the bytes can be read as they are, write `// test-lint: allow bare-decoder <reason>` on the line above.
 
 ### Outlines that a clipping mask cuts
 
