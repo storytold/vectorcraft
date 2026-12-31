@@ -55,6 +55,16 @@ fn names_other_format(format: &str) -> bool {
     parts.next() == Some("ImageFormat") && variant != "Tiff" && !variant.is_empty() && variant.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+/// Whether `reader` names another value at `at` than at `from`: a `let` between the two, in a block around `at`,
+/// gives the name a value that is not made from the reader.
+fn names_another(m: &[u8], reader: &str, from: usize, at: usize) -> bool {
+    words(m, b"let", from, at).into_iter().any(|again| {
+        let other =
+            plain_let(m, again).is_some_and(|(name, (from, to))| name == reader && to < at && words(m, reader.as_bytes(), from, to).is_empty());
+        other && enclosing_open(m, again).and_then(|open| matching(m, open)).is_some_and(|close| close > at)
+    })
+}
+
 /// Whether the reader made at `start..at` is the value of a `let`, as it is or after `with_guessed_format`, that is
 /// followed in its block by a `set_format` with a format other than TIFF, and by none with another argument.
 fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
@@ -79,6 +89,7 @@ fn sets_other_format(m: &[u8], start: usize, at: usize) -> bool {
             let (from, to) = receiver(m, call);
             method && name == "set_format" && &m[from..to] == reader.as_bytes()
         })
+        .filter(|&(call, _, _)| !names_another(m, &reader, to + 1, call))
         .map(|(call, _, _)| call)
         .collect();
     let other = |call: usize| {
@@ -203,10 +214,19 @@ mod tests {
             "    img.set_format(ImageFormat::Tiff);\n",
             "    if deep {\n        img.set_format(ImageFormat::Tiff);\n    }\n",
             "    img.set_format(found);\n",
+            "    let mut img = img;\n    img.set_format(ImageFormat::Tiff);\n",
+            "    {\n        let mut img = ImageReader::open(path)?;\n    }\n    img.set_format(ImageFormat::Tiff);\n",
         ] {
             let changed = png.replace("    Some(", &format!("{again}    Some("));
             assert_eq!(hits_in(FILE, &changed).iter().map(|h| h.line).collect::<Vec<_>>(), [2], "{again}");
         }
+        // The reader in the block is another one with the same name.
+        let shadowed = png.replace(
+            "    Some(",
+            "    {\n        let mut img = ImageReader::open(path)?;\n        img.set_format(ImageFormat::Tiff);\n    }\n    Some(",
+        );
+        assert_ne!(shadowed, png);
+        assert_eq!(hits_in(FILE, &shadowed), []);
         let other = png.replace("img.set_format", "other.set_format");
         assert_eq!(hits_in(FILE, &other).iter().map(|h| h.line).collect::<Vec<_>>(), [2]);
         let outside = format!("{src}\nfn another() {{ img.set_format(ImageFormat::Png); }}");
