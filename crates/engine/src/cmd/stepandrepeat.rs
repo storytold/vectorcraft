@@ -7,7 +7,7 @@ use craft_geom::{PathData, Rect, Vec2, rotate_deg};
 use serde_json::{Value, json};
 
 use super::edit::selected_roots;
-use super::object::group_nodes;
+use super::object::{group_nodes, has_whole_clip, take_clips_whole};
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, check_switches, cmd, has_selection, switch_or};
 use crate::EngineError;
 use vectorcraft_addons::cutting::{bridges, contour};
@@ -389,6 +389,42 @@ impl<'a> CutOutput<'a> {
     }
 }
 
+/// A copy of the document with the artwork grouped as the edit groups it, and the group, for measuring it. `None`
+/// when `roots` hold no whole clip: the objects then measure the same ungrouped.
+fn trial_artwork(doc: &Document, roots: &[NodeId], output: Option<&CutOutput<'_>>) -> Result<Option<(Document, NodeId)>> {
+    // A separate cut is outside clipping containers, so extraction cannot make a clip whole.
+    if !has_whole_clip(doc, roots) {
+        return Ok(None);
+    }
+    let mut trial = doc.clone();
+    let mut roots = roots.to_vec();
+    if let Some(output) = output {
+        output.extract(&mut trial, &mut roots)?;
+    }
+    let roots = take_clips_whole(&mut trial, &roots)?;
+    let group = if roots.len() == 1 { roots[0] } else { group_nodes(&mut trial, &roots)? };
+    Ok(Some((trial, group)))
+}
+
+/// The artboard that holds the center of the artwork `art`, else the first. `cell`: the bounds that set the pitch,
+/// which count too for a separate cut that a trial took out of `art`.
+fn fill_sheet(doc: &Document, art: Option<Rect>, cell: Rect, separate_trial_cut: bool) -> Option<Rect> {
+    let bounds = if separate_trial_cut { craft_geom::union_opt(art, Some(cell)) } else { art };
+    let center = bounds.unwrap_or(cell).center();
+    doc.artboards.iter().find(|a| a.rect.contains(center)).or_else(|| doc.artboards.first()).map(|a| a.rect)
+}
+
+/// The Transform Patterns setting for the objects that are repeated.
+fn repeat_patterns(s: &mut Session, p: &Value, roots: &[NodeId], trial: Option<&(Document, NodeId)>, output: Option<&CutOutput<'_>>) -> Result<bool> {
+    match trial {
+        Some((doc, art)) => {
+            let cut = output.map(|output| output.cut);
+            super::object::transform_patterns_with_trial(s, p, doc, *art, cut.as_slice())
+        }
+        None => super::object::transform_patterns(s, p, roots),
+    }
+}
+
 fn apply_bridged_cut(
     doc: &mut Document,
     roots: &mut Vec<NodeId>,
@@ -407,6 +443,7 @@ fn apply_bridged_cut(
     }
     // Check inherited paint where the cut will be repeated, inside the rollbackable edit.
     if output.is_none() && roots.len() > 1 {
+        *roots = take_clips_whole(doc, roots)?;
         super::intertwine::check_joining(doc, roots, CMD)?;
         *roots = vec![group_nodes(doc, roots)?];
     }
@@ -489,8 +526,10 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let mut cut_output = CutOutput::from_params(s, p, cut)?;
-    let measured = cut.map_or_else(|| roots.clone(), |id| vec![id]);
-    let b = d.bounds_of(&measured, false);
+    let grouped = trial_artwork(d, &roots, cut_output.as_ref())?;
+    let (art_doc, art_roots) = grouped.as_ref().map_or((d.as_ref(), roots.as_slice()), |(doc, group)| (doc, std::slice::from_ref(group)));
+    let art_bounds = if cut.is_none() || (fill && sheet.is_none()) { art_doc.bounds_of(art_roots, false) } else { None };
+    let b = cut.map_or(art_bounds, |id| d.bounds_of(&[id], false));
     let b = b.ok_or_else(|| EngineError::Other("the selection has no bounds".into()))?;
     let (w, h) = (b.width(), b.height());
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
@@ -500,10 +539,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "a negative gap must be smaller than the width or height it is between"));
     }
     let anchor = if fill {
-        let sheet = sheet.or_else(|| {
-            let c = d.bounds_of(&roots, false).unwrap_or(b).center();
-            d.artboards.iter().find(|a| a.rect.contains(c)).or_else(|| d.artboards.first()).map(|a| a.rect)
-        });
+        let sheet = sheet.or_else(|| fill_sheet(d, art_bounds, b, grouped.is_some() && cut_output.is_some()));
         let sheet = sheet.ok_or_else(|| EngineError::Other("no sheet to fill".into()))?;
         Some((sheet, margin.max(0.0)))
     } else {
@@ -514,8 +550,8 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     // copy keep their places against each other.
     // The pitch and the first cell's place are rounded up, so neighbors never come closer than asked
     // and the first cell stays inside the sheet.
-    let symbols = super::object::aligned_symbols(d);
-    let aligned = roots.iter().filter_map(|r| d.node(*r)).any(|n| super::object::snaps_after_edit(n, &symbols));
+    let symbols = super::object::aligned_symbols(art_doc);
+    let aligned = art_roots.iter().filter_map(|r| art_doc.node(*r)).any(|n| super::object::snaps_after_edit(n, &symbols));
     let whole = |v: f64| if aligned { (v - GRID_EPS).ceil() } else { v };
     // A half turn about the center maps x to 2 × center − x. On the pixel grid, twice the center is
     // rounded up to whole points, so a turned copy also moves its objects by whole points; it then
@@ -622,7 +658,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.saturating_mul(cols) > MAX_CELLS {
         return Err(bad(CMD, format!("more than {MAX_CELLS} copies")));
     }
-    let sc = Scaling { patterns: super::object::transform_patterns(s, p, &roots)?, ..Scaling::default() }.for_edit();
+    let sc = Scaling { patterns: repeat_patterns(s, p, &roots, grouped.as_ref(), cut_output.as_ref())?, ..Scaling::default() }.for_edit();
     if bridges.is_none() && cut_output.is_none() && rows == 1 && cols == 1 && origin == Vec2::ZERO && roots.len() == 1 {
         let selection = &s.doc()?.selection;
         let mut next_selection = selection.clone();
@@ -647,6 +683,9 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             apply_bridged_cut(d, &mut roots, cut, cells.iter().map(place), bridges, &mut cut_output)?;
         }
         let cut = cut_output.as_ref().map(|output| output.extract(d, &mut roots).map(|cut| (output, cut))).transpose()?;
+        if roots.len() > 1 {
+            roots = take_clips_whole(d, &roots)?;
+        }
         // Count the artwork left after extraction, the cut placed separately, and any wrapper
         // the remaining artwork needs. A limit error rolls back extraction with the rest of the edit.
         let objects = roots
