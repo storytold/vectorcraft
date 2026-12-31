@@ -684,14 +684,15 @@ pub fn draws_geometry_for_resize(symbols: &SymbolBoxes, n: &Node) -> bool {
 
 /// Whether the box of `n` with Use Preview Bounds takes in brush art, or `n` holds a brushed stroke whose
 /// art it can take in at another size: a short path can have none of the copies that a scatter brush
-/// draws along a longer one.
+/// draws along a longer one. Brush art past the limits of [`BrushBoxes`], as in the art of a symbol,
+/// counts although the box leaves it out.
 pub fn shows_brush_art(symbols: &SymbolBoxes, n: &Node) -> bool {
     use std::ops::ControlFlow::{Break, Continue};
 
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some() && paints(i));
     let holds = n.try_walk(&mut |c| if c.appearance.items.iter().any(brushed) { Break(()) } else { Continue(()) }).is_break();
     let brushes = BrushBoxes::default();
-    holds || Drawn::with_brushes(symbols, &brushes).shown_brush_box(n, Affine::IDENTITY).is_some()
+    holds || Drawn::with_brushes(symbols, &brushes).shown_brush_box(n, Affine::IDENTITY).is_some() || brushes.spent()
 }
 
 /// Whether `n` is visible and, when it is a group, layer or other container, holds a visible member

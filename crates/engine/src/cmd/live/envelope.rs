@@ -427,8 +427,11 @@ fn reshaped_envelopes(d: &Document, envs: &[NodeId]) -> Vec<NodeId> {
         Some(member_shapes(Some(d), &Node::group(NodeId(0), vec![Arc::new(n)])))
     };
     let mut expanded = d.clone();
-    // The command fails at an envelope that can't be expanded.
-    painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    // The command fails at an envelope that can't be expanded. Only the expansion that is kept warns of untrimmed
+    // loops.
+    vectorcraft_doc::stroke_geometry::without_lobe_fallback(|| {
+        painted.retain(|id| expand_envelope(&mut expanded, *id).is_ok() && shapes(d, *id) != shapes(&expanded, *id));
+    });
     painted
 }
 

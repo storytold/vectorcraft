@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::action_art::document_of;
 use crate::cmd::actionstudio::StrokeSelectionSnapshot;
 use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
@@ -305,8 +306,8 @@ impl Session {
         // results may be used as dialog parameters, so even an object reply to a read must keep
         // its exact schema.
         if self.depth == 0
-            && let Some(uid) = self.active().map(|st| st.uid)
-            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&uid))
+            && let Some((uid, key)) = self.active().map(|st| (st.uid, document_of(st)))
+            && (self.font_reflow_selection_lost.contains(&uid) || self.type_wrap_warnings.contains_key(&key))
             && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
@@ -314,8 +315,8 @@ impl Session {
             if self.font_reflow_selection_lost.contains(&uid) && add_warning(fields, cmd::FONT_REFLOW_SELECTION_WARNING) {
                 self.font_reflow_selection_lost.remove(&uid);
             }
-            if self.type_wrap_warnings.get(&uid).is_some_and(|warning| add_warning(fields, warning)) {
-                self.type_wrap_warnings.remove(&uid);
+            if self.type_wrap_warnings.get(&key).is_some_and(|warning| add_warning(fields, warning)) {
+                self.type_wrap_warnings.remove(&key);
             }
         }
         r
@@ -967,9 +968,14 @@ impl Session {
         let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
             .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
         let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
-        // Origins are recorded relative to the object instead of in artboard coordinates, so playing
-        // them on another object acts about the same place of that object.
-        let (rec_id, recorded_params) = crate::cmd::actionstudio::recorded_entry(id, params, &origins);
+        let (rec_id, recorded_params) = if self.updating_changed_links && id == "links.update" {
+            // Played back, it looks for what has changed then.
+            ("links.updateChanged", serde_json::json!({}))
+        } else {
+            // Origins are recorded relative to the object instead of in artboard coordinates, so playing
+            // them on another object acts about the same place of that object.
+            crate::cmd::actionstudio::recorded_entry(id, params, &origins)
+        };
         // Coalesce repeated setter updates inside one open undo scope (e.g. dragging Opacity in
         // Properties): take back the previous intermediate entry (restoring anything it evicted)
         // before recording the latest value, so a drag leaves one entry and never pushes out old ones.

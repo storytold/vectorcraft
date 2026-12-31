@@ -121,7 +121,7 @@ fn opens_or_activates(id: &str) -> bool {
 }
 
 /// Whether the command can open, activate, or close a document.
-pub(crate) fn can_switch_document(id: &str) -> bool {
+pub fn can_switch_document(id: &str) -> bool {
     opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll" | "document.close")
 }
 
@@ -799,14 +799,6 @@ fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u6
         o.insert("index".into(), json!(0));
     }
     fit_unnamed
-}
-
-/// The steps of a batch as the Action Studio list records them.
-#[derive(Default)]
-struct LiveSteps {
-    commands: Vec<Value>,
-    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
-    made: Vec<vectorcraft_doc::MadeArt>,
 }
 
 /// Run the steps → their results. Each runs inside an interaction of the document active when it

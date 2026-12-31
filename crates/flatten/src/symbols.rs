@@ -93,8 +93,8 @@ pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
 }
 
 /// [`take_instance_wrap`] for `art` with instances that the command expands too. `settled` gives a copy of
-/// `art` with those expanded, in which the objects keep their ids and the art of an instance has the options
-/// of the instance. The limits go by that copy. Without one they go by `art`.
+/// `art` with those expanded, in which the objects keep their ids and the art of an instance, or each member
+/// when they share options, has the options of the instance. The limits go by that copy. Without one they go by `art`.
 pub fn take_nested_instance_wrap(art: &mut Node, inst: &Node, settled: impl FnOnce(&Node) -> Option<Node>) {
     let Some(wrap) = inst.extras().wrap else { return };
     let found = art.found_text_wrap();

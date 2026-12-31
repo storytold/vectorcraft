@@ -494,6 +494,23 @@ fn an_inline_graphic_is_underlined_as_the_letters_beside_it_are() {
     }
 }
 
+/// An underlined inline graphic in a warichu block has the bar that the letters of the block have, at
+/// each Warichu Settings Scale.
+#[test]
+fn a_warichu_inline_graphic_is_underlined_at_the_size_it_is_set_at() {
+    for percent in [30.0, 50.0, 100.0] {
+        let mut t = text("a", art(1.0), "b", 40.0);
+        for r in &mut t.runs {
+            (r.style.underline, r.style.warichu, r.style.warichu_lines, r.style.warichu_scale) = (true, true, 1, percent);
+        }
+        let l = layout(db(), &t);
+        let bars: Vec<(usize, Rect)> = decorations(&l, db(), &t).iter().map(|(run, bar)| (*run, bar.bounding_box())).collect();
+        assert_eq!(bars.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [0, 1, 2], "{percent}%");
+        let (letter, graphic) = (bars[0].1, bars[1].1);
+        assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "{percent}%: {graphic:?}, {letter:?}");
+    }
+}
+
 #[test]
 fn inline_art_moves_with_vertically_aligned_lines() {
     use vectorcraft_doc::text::{AreaOptions, VerticalAlign};
