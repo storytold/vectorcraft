@@ -1196,7 +1196,8 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId, pres
 }
 
 /// [`outline_children`], or for type whose letters a Pathfinder effect combines
-/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Returns an
+/// ([`Node::combines_letters`]) the shapes that effect leaves, as the canvas draws them. Type that draws
+/// one solid in its own fills and strokes gives one path for it ([`one_solid`]). Returns an
 /// error when the effect is past its limits.
 fn outline_shapes(
     d: &mut Document,
@@ -1214,7 +1215,10 @@ fn outline_shapes(
     } else {
         None
     };
-    let Some(mut g) = combined else { return Ok(outline_children(d, n, t, lay, letters, clipping)) };
+    let Some(mut g) = combined else {
+        let outlines = outline_children(d, n, t, lay, letters, clipping);
+        return Ok(if clipping { outlines.children } else { one_solid(d, n, t, lay, outlines) });
+    };
     // The frame of type on a perspective plane is not among its outlines.
     if n.extras().perspective.is_some()
         && let Some(frame) = n.type_path_shape()
@@ -1225,6 +1229,55 @@ fn outline_shapes(
     effects::fresh_ids(d, &mut g, &mut HashSet::from([n.id]));
     d.adopt_pixels(&mut g);
     Ok(g.children_mut().map(std::mem::take).unwrap_or_default())
+}
+
+/// `outlines`, those of type `n` (`t`, laid out as `lay`), as the canvas builds a solid from them
+/// for a 3D effect on the type itself: where the type has fills or strokes of its own, they paint one
+/// solid of its painted frame and all of its characters, and the paints of the characters and the frame
+/// don't show. The paths become that one path then, which has the type's own fills and strokes. It covers
+/// the character strokes that became filled paths too. Inline graphics and color glyphs stay. The outlines
+/// stay as they are where the 3D effect draws nothing, where all the characters are color glyphs, with
+/// underline and strikethrough bars too, and beside an image, also one in the symbol of an inline graphic,
+/// which leaves the effect on the group without solids.
+fn one_solid(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlines: TypeOutlines) -> Vec<Arc<Node>> {
+    use vectorcraft_render::effects;
+
+    let TypeOutlines { children, graphics, strokes } = outlines;
+    let items = &n.appearance.items;
+    let turns = n.appearance.effects.iter().any(|e| e.visible && (effects::is_three_d(&e.id) || effects::is_revolve(&e.id)));
+    if !turns || !items.iter().any(effects::paints) || !super::effectcmd::draws_solids(d, n) {
+        return children;
+    }
+    // Spaces and inline graphics have no outline either.
+    let mut glyphs = lay.glyphs.iter().chain(&lay.ruby);
+    let colored = glyphs.clone().any(|g| g.colour.is_some() || g.image.is_some());
+    if colored && glyphs.all(|g| g.outline.elements().is_empty()) {
+        return children;
+    }
+    let bars = vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t);
+    let all = effects::whole_type_outline_of(lay, &bars, items, &n.appearance);
+    if all.is_empty() {
+        return children;
+    }
+    let rows = all.rows(items);
+    // Fills and strokes that need a path each share the one that the strokes follow.
+    let outline = if let [(path, _)] = rows.as_slice() { *path } else { all.stroke() };
+    let mut path = effects::painted_type_path(n).unwrap_or_default();
+    path.subpaths.extend(PathData::from_bezpath(outline).transformed(t.xf).subpaths);
+    for stroke in children.iter().filter(|c| strokes.contains(&c.id)) {
+        // These paths are placed in the document already.
+        stroke.walk(&mut |c| path.subpaths.extend(c.path_data().into_iter().flat_map(|area| area.subpaths.iter().cloned())));
+    }
+    let mut look = Appearance { items: items.clone(), ..Default::default() };
+    look.pin_gradients(t.xf.transform_rect_bbox(lay.bounds));
+    let mut joined: Vec<Arc<Node>> = children.iter().filter(|c| graphics.contains(&c.id)).cloned().collect();
+    // Own fills and strokes that paint above the characters are above the inline graphics too.
+    let above = n.appearance.split_contents().1.iter().any(effects::paints);
+    let at = if above { joined.len() } else { 0 };
+    joined.insert(at, Arc::new(Node::path(d.alloc_id(), path, look)));
+    let mut group = Node::group(n.id, joined.clone());
+    group.appearance.effects = n.appearance.effects.clone();
+    if effects::takes_three_d_art(Some(d), &group) { joined } else { children }
 }
 
 /// The letters and ruby glyphs of `t`, laid out as `lay`, on one path that paints nothing, as clipping
@@ -1240,16 +1293,28 @@ fn letters_on_one_path(d: &mut Document, t: &TextObject, lay: &vectorcraft_text:
     Some(unpainted(shape_node(d, whole, None)))
 }
 
+/// What [`outline_children`] makes of type.
+#[derive(Default)]
+struct TypeOutlines {
+    /// The outlines from the bottom up.
+    children: Vec<Arc<Node>>,
+    /// The inline graphics and the art of the color glyphs among `children`.
+    graphics: HashSet<NodeId>,
+    /// The character strokes among `children` that became filled paths ([`type_piece`]).
+    strokes: HashSet<NodeId>,
+}
+
 /// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
 /// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
 /// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
 /// region to clip by ([`letters_on_one_path`] where those paths cover more). Type in a clipping path
 /// (`clipping`) gives no inline graphics and no frame.
-fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> TypeOutlines {
     if letters && let Some(whole) = letters_on_one_path(d, t, lay) {
-        return vec![whole];
+        return TypeOutlines { children: vec![whole], ..Default::default() };
     }
     let mut children = vec![];
+    let (mut graphics, mut strokes) = (HashSet::new(), HashSet::new());
     // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
     // run, before the runs after it, so its outlines go there too.
     let mut run_end: std::collections::BTreeMap<usize, usize> = Default::default();
@@ -1269,21 +1334,23 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
                 }
                 let id = d.alloc_id();
                 let placement = d.inline_placement(&art.symbol, t.xf * ig.xf);
-                children.push(Arc::new(d.inline_instance(id, &art.symbol, placement)));
+                let instance = d.inline_instance(id, &art.symbol, placement);
+                graphics.insert(instance.id);
+                children.push(Arc::new(instance));
                 break 'glyph;
             }
             // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
             // taken into the document: glyphs that show the same image share them.
-            if let Some(image) = g.placed_image_node(t.xf) {
-                children.push(Arc::new(d.reid(&image)));
+            // COLR and SVG glyphs become their art, in place, with ids of the document's.
+            if let Some(glyph) = g.placed_image_node(t.xf).or_else(|| g.placed_colour(t.xf)) {
+                let glyph = d.reid(&glyph);
+                graphics.insert(glyph.id);
+                children.push(Arc::new(glyph));
                 break 'glyph;
             }
-            // COLR glyphs become groups of their layers, in place, with ids of the document's.
-            if let Some(art) = g.placed_colour(t.xf) {
-                children.push(Arc::new(d.reid(&art)));
-                break 'glyph;
-            }
-            children.extend(type_piece(d, n, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
+            let piece = type_piece(d, n, t, lay.bounds, g.run, &g.outline);
+            strokes.extend(piece.iter().skip(1).map(|stroke| stroke.id));
+            children.extend(piece.into_iter().map(Arc::new));
         }
         run_end.insert(g.run, children.len());
     }
@@ -1294,11 +1361,12 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     for g in &lay.ruby {
         // After the glyphs of its run and of the runs before it.
         let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
-        let piece = type_piece(d, n, t, lay.bounds, g.run, &g.outline).into_iter();
+        let piece = type_piece(d, n, t, lay.bounds, g.run, &g.outline);
         if letters {
-            ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
+            ruby.extend(piece.into_iter().take(1).map(|node| (at, unpainted(node))));
         } else {
-            ruby.extend(piece.map(|node| (at, Arc::new(node))));
+            strokes.extend(piece.iter().skip(1).map(|stroke| stroke.id));
+            ruby.extend(piece.into_iter().map(|node| (at, Arc::new(node))));
         }
     }
     ruby.sort_by_key(|(at, _)| *at);
@@ -1313,12 +1381,14 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     placed.extend(ruby.map(|(_, r)| r));
     let mut children = placed;
     if letters {
-        return children;
+        return TypeOutlines { children, ..Default::default() };
     }
     // Underline and strikethrough bars become paths of their run's paint too (#847).
     let bars = vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t);
     for (run, bar) in &bars {
-        children.extend(type_piece(d, n, t, lay.bounds, *run, bar).into_iter().map(Arc::new));
+        let piece = type_piece(d, n, t, lay.bounds, *run, bar);
+        strokes.extend(piece.iter().skip(1).map(|stroke| stroke.id));
+        children.extend(piece.into_iter().map(Arc::new));
     }
     // The object's own fills and strokes (not its characters') paint the whole outline:
     // those below the Characters row under the characters, the others over them, with
@@ -1357,7 +1427,7 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
         path.id = d.alloc_id();
         children.insert(0, Arc::new(path));
     }
-    children
+    TypeOutlines { children, graphics, strokes }
 }
 
 /// Give `piece`, a part of `text` as it is separated, the attributes of `text` when it is `owner`, and
@@ -1471,7 +1541,7 @@ fn outline_filled_type(d: &mut Document, id: NodeId) -> Result<Option<bool>> {
         letters.appearance.items = first.appearance.items.clone();
         1 + glyphs.filter(|piece| piece.appearance.items == letters.appearance.items).count()
     });
-    let dropped = outline_children(d, &n, t, &lay, false, false).len() != kept;
+    let dropped = outline_children(d, &n, t, &lay, false, false).children.len() != kept;
     if reshaped && dropped {
         return Err(EngineError::Other(REPEATER_OUTLINE_EFFECTS.into()));
     }
