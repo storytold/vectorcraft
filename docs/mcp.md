@@ -10811,7 +10811,7 @@ the first, or at the end without `at`. `command` is a Command Palette result's i
 `plugin:<id>`, `effect:<id>` or `panel:<id>`. It can also be a menu bar item's: a command's id, a space and the item's
 params as JSON with no spaces (`object.align {"horizontal":"left"}`), or, for an item that is not built yet, `menu:`
 and its English menu path (`menu:Object › Path › New Item…`), whose button is dimmed until the item is built. The Add Menu Item
-submenu of the Add Tool… menu lists the menu bar's items. `toolbar.removeCommand {command, toolbar}` takes a button off. Both
+submenu of the Add Tool… menu lists the menu bar's items in the groups the menu bar has them in. `toolbar.removeCommand {command, toolbar}` takes a button off. Both
 answer with the toolbar's command buttons, and `window.toolbar.list` reports `commands` for each toolbar. A missing
 `toolbar` is an error for both and changes nothing. For `toolbar.addCommand`, an unknown command, a tool, a command
 that needs params a click does not give (`toolbar.addTool`) or an `at` past the end is also an error and changes
@@ -10854,8 +10854,8 @@ The Properties panel keeps its Quick Actions for each kind of selection: `multip
 (a path or a compound path), `group`, `type`, `image` (an image or a placed document), `blend`, `symbol` and `other`.
 A kind the user has not changed shows the default Quick Actions. The More Quick Actions button (…) after them opens
 a menu. The menu lists the default Quick Actions the selection offers that were removed, then every Object menu item,
-and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar. Each
-command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
+and Type menu item for a selection that holds type, that acts on the selection and is on in the menu bar, with the
+menu bar's dividers between their groups. Each command appears once. The Image Trace button of one image and the Embed and Unembed… buttons of several images
 stand before the Quick Actions.
 The Global Edit controls stand after the Quick Actions. These fixed controls can't be moved or removed, and
 `ui.quickActions.list` leaves them out of `actions`. More Quick Actions leaves out the Type menu's font lists and

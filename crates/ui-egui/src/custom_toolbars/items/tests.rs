@@ -594,6 +594,148 @@ fn the_rows_are_the_platforms() {
     }
 }
 
+/// The groups of rows between the dividers of each menu and submenu, by its path. A heading's text starts with `#`.
+type Groups = Vec<(String, Vec<Vec<String>>)>;
+
+/// Adds the groups of the menu bar's rows `nodes` at `path` to `out`, without the items that are not in `held` and the
+/// groups that hold none. Returns whether the menu holds one.
+fn bar_groups(nodes: &[Node], held: &HashMap<String, usize>, path: &str, out: &mut Groups) -> bool {
+    let mut groups = Vec::new();
+    for group in nodes.split(|node| matches!(node, Node::Separator)) {
+        let mut names = Vec::new();
+        let mut entries = 0;
+        for node in group {
+            let (name, entry) = match node {
+                Node::Item(item) if held.contains_key(&item.command.key()) => (item.label.clone(), 1),
+                Node::Submenu { label, children, .. } if bar_groups(children, held, &format!("{path} › {label}"), out) => (label.clone(), 1),
+                Node::Heading(label) => (format!("#{label}"), 0),
+                _ => continue,
+            };
+            names.push(name);
+            entries += entry;
+        }
+        if entries > 0 {
+            groups.push(names);
+        }
+    }
+    let holds = !groups.is_empty();
+    if holds {
+        out.push((path.to_string(), groups));
+    }
+    holds
+}
+
+/// Adds the groups of Add Menu Item's rows `rows` at `path` to `out`: a group with no row stands for a divider that is
+/// first, last or next to another.
+fn shown_groups(rows: &[Row], path: &str, out: &mut Groups) {
+    let mut groups = vec![Vec::new()];
+    for row in rows {
+        let name = match row {
+            Row::Item(_, label) => label.clone(),
+            Row::Menu(title, inner) => {
+                shown_groups(inner, &format!("{path} › {title}"), out);
+                title.clone()
+            }
+            Row::Heading(label) => format!("#{label}"),
+            Row::Divider => {
+                groups.push(Vec::new());
+                continue;
+            }
+        };
+        groups.last_mut().expect("a group").push(name);
+    }
+    out.push((path.to_string(), groups));
+}
+
+/// Every menu and submenu of Add Menu Item has the groups of the platform's menu bar, in its order and under its
+/// headings, with a divider between two groups and none before the first or after the last.
+#[test]
+fn the_rows_keep_the_groups_of_the_menu_bar() {
+    for target in [Target::Mac, Target::Windows, Target::Linux, Target::Web] {
+        let items = MenuBarItems::of(menus::menu_tree(), target);
+        let menus = menus::menu_tree().into_iter().map(|(title, nodes)| Menu::new(title, nodes).role(menus::model::role(title))).collect();
+        let mut expected = Groups::new();
+        for menu in layout(&MenuBar::new(menus), target, &LayoutOptions::new(menus::model::APP_NAME)).bar.menus {
+            bar_groups(&menu.children, &items.by_command, &menu.title, &mut expected);
+        }
+        let mut shown = Groups::new();
+        for row in &items.rows {
+            let Row::Menu(title, inner) = row else { panic!("{target:?}: {row:?} is not a menu") };
+            shown_groups(inner, title, &mut shown);
+        }
+        assert_eq!(shown, expected, "{target:?}");
+        let groups_of = |path: &str| shown.iter().find(|(at, _)| at == path).map(|(_, groups)| groups.as_slice()).unwrap_or_default();
+        let arrange = groups_of("Object › Arrange");
+        assert_eq!(arrange.last(), Some(&vec!["Send to Current Layer".to_string()]), "{target:?}: {arrange:?}");
+        assert_eq!(arrange.len(), 2, "{target:?}: {arrange:?}");
+        let effects = groups_of("Effect");
+        assert!(effects.iter().any(|group| group[0] == "#Vector Effects"), "{target:?}: {effects:?}");
+    }
+}
+
+/// A divider or heading that has lost its entries goes: at either end, beside another divider, and above an empty group.
+#[test]
+fn dividers_and_headings_stay_only_with_entries() {
+    let part = |row: &&str| match *row {
+        "-" => Part::Divider,
+        heading if heading.starts_with('#') => Part::Heading,
+        _ => Part::Entry,
+    };
+    let cases: [(&[&str], &[&str]); _] = [
+        (&[], &[]),
+        (&["-", "#x", "-"], &[]),
+        (&["-", "a", "-", "-", "b", "-"], &["a", "-", "b"]),
+        (&["#x", "-", "a"], &["a"]),
+        (&["a", "-", "#x", "b", "#y"], &["a", "-", "#x", "b"]),
+        (&["a", "-", "#x", "-", "b"], &["a", "-", "b"]),
+        (&["a", "#x", "b"], &["a", "#x", "b"]),
+    ];
+    for (rows, kept) in cases {
+        assert_eq!(grouped(rows.to_vec(), part), kept, "{rows:?}");
+    }
+}
+
+/// A submenu with dividers but no item that a toolbar can hold is left out with the divider beside it, and a Scripts
+/// subfolder with a divider between its scripts keeps its own name.
+#[test]
+fn a_submenu_with_only_dividers_is_left_out_and_a_script_folder_keeps_its_name() {
+    let script = |name: &'static str| menus::cp(name, crate::scripts_menu::COMMAND, json!({"script": format!("Layers/{name}.jsx")}));
+    let object = vec![
+        menus::c("Group", "object.group"),
+        Node::Separator,
+        menus::sub("Lists", vec![menus::placeholder("None"), Node::Separator, menus::placeholder("Nothing")]),
+        Node::Separator,
+        menus::sub("Layers", vec![script("one"), Node::Separator, script("two")]),
+    ];
+    let items = MenuBarItems::of(vec![("Object", object)], Target::Linux);
+    let rows = items.rows.iter().find_map(|row| match row {
+        Row::Menu(title, rows) if title == "Object" => Some(rows.as_slice()),
+        _ => None,
+    });
+    let Some([Row::Item(_, group), Row::Divider, Row::Menu(folder, scripts)]) = rows else { panic!("{rows:?}") };
+    assert_eq!((group.as_str(), folder.as_str()), ("Group", "Layers"));
+    assert!(matches!(scripts.as_slice(), [Row::Item(..), Row::Divider, Row::Item(..)]), "{scripts:?}");
+    let german = Lang::all().find(|lang| lang.code() == "de").expect("German");
+    assert_ne!(crate::i18n::tr(german, "Layers"), "Layers");
+    assert_eq!(items.shown_title(folder, scripts, german), "Layers");
+}
+
+/// The open Add Menu Item menu draws its dividers: the rows on both sides of one are farther apart than two rows of a
+/// group.
+#[test]
+fn add_menu_item_draws_the_dividers() {
+    let mut panel = shown(&[], draw);
+    panel.click("Add Tool…");
+    for row in ["Add Menu Item", "Object", "Align"] {
+        panel.click_menu_item(row);
+        panel.frame();
+    }
+    let rows = ["Vertical Align Center", "Vertical Align Bottom", "Align to Selection", "Align to Key Object"];
+    let [center, bottom, selection, key] = rows.map(|row| panel.menu_item_center(row).y);
+    assert!(selection - bottom > bottom - center + 1.0, "a divider is between the groups: {center} {bottom} {selection}");
+    assert!((key - selection - (bottom - center)).abs() < 1.0, "none is inside a group: {center} {bottom} {selection} {key}");
+}
+
 /// The button of Settings' first page shows the shortcut its menu item shows.
 #[test]
 fn a_settings_page_shows_the_preferences_shortcut() {

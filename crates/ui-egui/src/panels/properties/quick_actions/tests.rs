@@ -795,6 +795,49 @@ fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
     assert_eq!(ids(&mut app).last().map(String::as_str), Some("ui.flattenTransparencyDialog"));
 }
 
+/// The Object menu in More Quick Actions keeps the menu bar's dividers between the groups that still have a row. No menu
+/// starts or ends with a divider or has two in a row, and the open menu draws them.
+#[test]
+fn the_more_menu_keeps_the_menu_bars_dividers() {
+    fn assert_grouped(title: &str, rows: &[MoreRow]) {
+        let groups: Vec<&[MoreRow]> = rows.split(|row| matches!(row, MoreRow::Divider)).collect();
+        assert!(!groups.iter().any(|group| group.is_empty()), "{title}: a divider has no row beside it: {rows:?}");
+        for row in rows {
+            if let MoreRow::Menu(title, inner) = row {
+                assert_grouped(title, inner);
+            }
+        }
+    }
+    let mut app = new_app();
+    front_rect(&mut app);
+    let shown = shown(&mut app);
+    let more = more_rows(&mut app, &shown);
+    assert_grouped("More Quick Actions", &more);
+    let object = more.iter().find_map(|row| match row {
+        MoreRow::Menu(title, inner) if title == "Object" => Some(inner),
+        _ => None,
+    });
+    let object = object.expect("the Object menu");
+    let arrange = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Arrange")).expect("Object › Arrange");
+    let flatten = object.iter().position(|row| matches!(row, MoreRow::Item(entry, _) if entry.id == "ui.flattenTransparencyDialog"));
+    let between = &object[arrange..flatten.expect("Object › Flatten Transparency…")];
+    let dividers = between.iter().filter(|row| matches!(row, MoreRow::Divider)).count();
+    assert!(dividers > 0, "Arrange and Flatten Transparency… are in groups of their own: {object:?}");
+    let transform = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Transform")).expect("Object › Transform");
+    assert_eq!(transform + 1, arrange, "Transform and Arrange are in one group: {object:?}");
+
+    let mut panel = Panel::new(app, super::super::quick_action_buttons);
+    panel.room(egui::vec2(1200.0, 5000.0));
+    panel.frame();
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Object");
+    panel.frame();
+    let [first, second, last] = ["Transform", "Arrange", "Flatten Transparency…"].map(|row| panel.menu_item_center(row).y);
+    let rows = between.len() - dividers;
+    let undivided = (second - first) * rows as f32;
+    assert!(last - second > undivided + 1.0, "the dividers take room between the groups: {} for {rows} rows of {}", last - second, second - first);
+}
+
 /// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
 /// an error that leaves the arrangement unchanged.
 #[test]
