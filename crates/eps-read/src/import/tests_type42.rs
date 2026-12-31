@@ -78,19 +78,32 @@ fn a_glyph_name_says_its_character_whatever_its_code() {
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "€-");
 }
 
+/// A name of the Adobe Glyph List that `CharStrings` doesn't have finds its letter's glyph in the
+/// font's character map: the string is as wide as that glyph, not as `.notdef`.
+#[test]
+fn a_listed_name_without_a_char_string_finds_its_glyph_by_its_letter() {
+    let (h, _) = glyph('H');
+    let (_, caron) = glyph('č');
+    let program = font(&[h]).replace("Encoding 1 /g1 put", "Encoding 1 /ccaron put");
+    let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto (\\001) show 0 0 (\\001) stringwidth pop 10 rectfill"));
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "č");
+    let o = objects(&r.document);
+    let bar = o.iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).unwrap();
+    let notdef = super::type42::advance(FONT, 0);
+    assert!((notdef - caron).abs() > 0.01, "the font's .notdef is as wide as the letter");
+    assert!((bounds(bar).width() - 40.0 * caron).abs() < 0.05, "{o:#?}");
+}
+
 /// A glyph of the bundled font with an outline that the character map doesn't reach (an
 /// alternate form) and whose name says no character.
 fn alternate_glyph() -> u32 {
     let f = FontRef::new(FONT).unwrap();
     let mapped: std::collections::HashSet<u32> = f.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
     let names = f.glyph_names();
-    (1..f.glyph_names().num_glyphs())
-        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
-        .and_then(|g| {
-            // One with an outline.
-            let (o, _) = super::type42::glyph(FONT, g)?;
-            (!o.elements().is_empty()).then_some(g)
-        })
+    (1..names.num_glyphs())
+        .filter(|g| !mapped.contains(g))
+        .filter(|g| super::type42::post_name_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
+        .find(|g| super::type42::glyph(FONT, *g).is_some_and(|(o, _)| !o.elements().is_empty()))
         .unwrap()
 }
 
@@ -570,7 +583,9 @@ fn private_use_glyph_names_stand_for_no_character() {
     assert_eq!(post_name_char("uni20AC"), Some('€'));
     assert_eq!(post_name_char("A"), Some('A'));
     assert_eq!(["bullet", "uni2022", "u2022"].map(post_name_char), [Some('\u{2022}'); 3]);
-    assert_eq!(post_name_char("g12"), None);
+    assert_eq!(["eacute", "afii10017", "afii57664"].map(post_name_char), [Some('é'), Some('А'), Some('\u{5D0}')]);
+    // The replacement character, a bidirectional control and another form of a letter.
+    assert_eq!(["g12", "uniFFFD", "uni202E", "a.sc"].map(post_name_char), [None; 4]);
 }
 
 /// A glyph the character map doesn't reach is looked up by its glyph name once: the first lookup

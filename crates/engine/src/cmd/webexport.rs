@@ -754,6 +754,7 @@ pub struct WebRender {
 /// `include_artboard_fill` is off). With `rich_black`, pure CMYK black is drawn as RGB black
 /// (Appearance of Black › Printing / Exporting).
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
     let (art, region_warning) = super::rasterfx::with_opened_clip_warning(|| art_measured(&drawn, s));
@@ -1325,6 +1326,7 @@ pub fn export_files(
     }
     // Read first: a background file that cannot be used stops the export before the drawing.
     let background = if html { s.output_settings.read_background().map_err(|e| e.to_string())? } else { None };
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let r = render(doc, s, rich_black)?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, s, &r));
     let cells = cells(&areas, selected, s, &r)?;
@@ -1446,6 +1448,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
     warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
@@ -1616,6 +1619,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let look_up = count_images || slice.is_some();
     let measured = || if look_up { slice_areas(doc, settings, &r) } else { vec![] };
@@ -2061,6 +2065,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let (areas, slice_warning) = super::rasterfx::with_opened_clip_warning(|| slice_areas(doc, &settings, &r));
     let selected = super::slices::selected_slices(doc, &st.selection);

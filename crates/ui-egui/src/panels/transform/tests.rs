@@ -11,6 +11,13 @@ fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     object_bar_fields(app, ui, panel_groups());
 }
 
+/// The Control bar's X, Y, W and H for the active artboard.
+fn bar_artboard(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if let Some((i, r)) = tool_artboard(app) {
+        artboard_bar_fields(app, ui, i, r);
+    }
+}
+
 /// The state of panel-menu row `id`, as the panel menus' states give it.
 fn row_state(app: &VectorcraftApp, id: &str) -> Option<CommandState> {
     let mut states = CommandStates::new();
@@ -481,6 +488,48 @@ fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
     }
 }
 
+/// The wheel over an unfocused Control bar field leaves the object or artboard unchanged.
+#[test]
+fn the_wheel_over_an_unfocused_control_bar_field_changes_nothing() {
+    let mut object = new_app();
+    object.run("shape.rectangle", json!({"x": 80, "y": 90, "width": 100, "height": 50})).unwrap();
+    let mut artboard = new_app();
+    artboard.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    for (app, draw, width) in [(object, bar as Draw, 100.0), (artboard, bar_artboard, 300.0)] {
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 400.0));
+        p.frame();
+        let depth = undo_depth(&p.app());
+        let at = p.rect("Width").center();
+        p.frame_with(vec![egui::Event::PointerMoved(at)]);
+        p.wheel_on("Width", 2);
+        p.end_wheel();
+        assert_eq!(p.value("Width"), Some(pt(width)));
+        assert_eq!(undo_depth(&p.app()), depth);
+    }
+}
+
+/// An interaction that follows an artboard's X gesture with no frame between them counts from the live ruler origin.
+#[test]
+fn a_new_interaction_after_an_artboard_x_gesture_reads_the_live_origin() {
+    let mut app = new_app();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let zero = app.ruler_origin();
+    let mut p = panel(app);
+    let at = p.rect("X position").center();
+    p.frame_with(vec![egui::Event::PointerMoved(at)]);
+    p.wheel_on("X position", 2);
+
+    let mut app = p.app();
+    assert!(app.session.in_interaction());
+    assert_eq!(artboard_zero(&app), zero);
+    assert_ne!(app.ruler_origin(), zero);
+    // Replace the interaction between frames so the panel never sees an idle pass.
+    app.session.commit_interaction().unwrap();
+    app.session.begin_interaction("Another edit").unwrap();
+    assert_eq!(artboard_zero(&app), app.ruler_origin());
+}
+
 /// #1597: with only ruler guides selected the panel shows their X or Y, and nothing of the art.
 #[test]
 fn selected_guides_show_their_position() {
@@ -819,11 +868,6 @@ fn a_target_change_during_a_size_edit_keeps_another_preview_open() {
 #[test]
 fn an_artboard_change_during_a_size_edit_drops_the_value() {
     use egui::{Key, Modifiers};
-    let bar_artboard: Draw = |app, ui| {
-        if let Some((i, r)) = tool_artboard(app) {
-            artboard_bar_fields(app, ui, i, r);
-        }
-    };
     // How the other artboard comes under the fields, and its number afterward.
     let switches: [(&str, Value, usize); 2] =
         [("tool.setOption", json!({"tool": "artboard", "values": {"active": 1}}), 1), ("artboard.reorder", json!({"index": 0, "to": 1}), 0)];
@@ -1889,6 +1933,253 @@ fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revisio
     p.frame();
     let shown = degrees(&p, "Rotate").unwrap();
     assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
+}
+
+/// Right-clicks W and picks `unit` from its menu.
+fn pick_size_unit(p: &mut Panel, unit: Unit) {
+    p.secondary_click_role("Width", craft::ui::contract::Role::SPIN_BUTTON);
+    p.click_menu_item(unit.label());
+}
+
+/// Picking a unit changes only W and H, and a screen reader hears it. A bare number typed next counts in that unit and
+/// follows the link. Undo keeps the unit, and another selection shows the General unit.
+#[test]
+fn a_unit_picked_for_w_and_h_lasts_with_the_selection_in_the_panel_and_control_bar() {
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        set_pref(&mut app, "sizeUnitMenu", true);
+        set_pref(&mut app, "constrainProportions", true);
+        app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 500.0));
+        let xy = (p.value("X position"), p.value("Y position"));
+        let revision = p.app().session.active().unwrap().revision;
+        let depth = undo_depth(&p.app());
+        p.take_said();
+        pick_size_unit(&mut p, Unit::Inches);
+        let said = p.take_said();
+        assert!(said.iter().any(|text| text.contains("Width and Height in Inches")), "{name}: {said:?}");
+        assert_eq!((p.value("Width"), p.value("Height")), (Some(Unit::Inches.format(144.0)), Some(Unit::Inches.format(72.0))), "{name}");
+        assert_eq!((p.value("X position"), p.value("Y position")), xy);
+        assert_eq!(p.app().session.general_unit(), Unit::Points);
+        assert_eq!(p.app().session.active().unwrap().revision, revision);
+        assert_eq!(undo_depth(&p.app()), depth);
+
+        p.type_into("Height", "1.5");
+        let size = p.app().selection_box().unwrap().rect.size();
+        assert!((size.width - 216.0).abs() < 1e-6 && (size.height - 108.0).abs() < 1e-6, "{name}: {size:?}");
+        assert_eq!(p.value("Width"), Some(Unit::Inches.format(216.0)));
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.frame();
+        assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)), "{name}: Undo keeps the unit");
+        p.app().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 144, "height": 72})).unwrap();
+        p.frame();
+        assert_eq!(p.value("Width"), Some(pt(144.0)), "{name}: the new selection uses General");
+    }
+}
+
+/// The panel and the bar share one choice. The app's Control bar setting picks which of the two is drawn.
+#[test]
+fn the_control_bar_shows_the_unit_picked_in_the_transform_panel() {
+    let mut app = new_app();
+    app.ui.control_bar = false;
+    set_pref(&mut app, "sizeUnitMenu", true);
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+    let mut p = Panel::new(app, |app, ui| if app.ui.control_bar { bar(app, ui) } else { show(app, ui) });
+    p.room(egui::vec2(1600.0, 500.0));
+
+    pick_size_unit(&mut p, Unit::Inches);
+    p.app().ui.control_bar = true;
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)));
+    assert_eq!(p.value("Height"), Some(Unit::Inches.format(72.0)));
+}
+
+/// A frame without size fields ends the choice when its selection, preference, or General unit changes.
+#[test]
+fn a_hidden_control_bar_size_choice_expires_between_draws() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap()["id"].as_u64().unwrap();
+    let mut p = Panel::new(app, bar);
+    p.room(egui::vec2(1600.0, 500.0));
+
+    for (command, before, after) in [
+        ("select.none", json!({}), ("select.set", json!({"ids": [id]}))),
+        ("document.setUnits", json!({"units": "Millimeters"}), ("document.setUnits", json!({"units": "Points"}))),
+    ] {
+        pick_size_unit(&mut p, Unit::Inches);
+        assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)));
+        {
+            let mut app = p.app();
+            app.run(command, before).unwrap();
+            sync_size_units(&mut app);
+            app.run(after.0, after.1).unwrap();
+        }
+        p.frame();
+        assert_eq!(p.value("Width"), Some(pt(144.0)), "{command}");
+    }
+
+    pick_size_unit(&mut p, Unit::Inches);
+    {
+        let mut app = p.app();
+        set_pref(&mut app, "sizeUnitMenu", false);
+        sync_size_units(&mut app);
+        set_pref(&mut app, "sizeUnitMenu", true);
+    }
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(144.0)));
+}
+
+/// The selection and the artboard each keep their own picked unit.
+#[test]
+fn the_selection_and_artboard_keep_separate_size_units() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)));
+
+    p.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    p.frame();
+    pick_size_unit(&mut p, Unit::Millimeters);
+    assert_eq!(p.value("Width"), Some(Unit::Millimeters.format(300.0)));
+
+    p.app().run("tool.select", json!({"tool": "selection"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(144.0)));
+    pick_size_unit(&mut p, Unit::Points);
+    assert_eq!(p.value("Width"), Some(pt(144.0)));
+
+    p.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Millimeters.format(300.0)));
+}
+
+/// The artboards' unit lasts while one of the selected artboards is locked, and ends when a locked one joins them.
+#[test]
+fn the_artboards_unit_follows_the_selected_artboards_and_not_their_locks() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    for x in [400, 800] {
+        app.run("artboard.new", json!({"x": x, "y": 0, "width": 300, "height": 150})).unwrap();
+    }
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    app.session.set_tool_option("selected", &json!([0, 1]));
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+
+    p.app().run("artboard.setProps", json!({"index": 1, "locked": true})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+
+    p.app().run("artboard.setProps", json!({"index": 2, "locked": true})).unwrap();
+    p.app().session.set_tool_option("selected", &json!([0, 1, 2]));
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(300.0)));
+}
+
+/// Reading the document again ends the artboards' unit, although the artboards keep their ids.
+#[test]
+fn a_document_read_again_shows_its_artboards_in_the_general_unit() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    let saved = (*app.session.active().unwrap().doc).clone();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(300.0)));
+    assert!(p.app().session.replace_document(0, saved));
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(300.0)));
+}
+
+/// Other anchors of the same path are another selection, whose W and H show in the General unit.
+#[test]
+fn a_unit_picked_for_some_anchors_does_not_carry_to_others() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    let corners = [[50, 100], [150, 100], [150, 200], [30, 250]].map(|[x, y]| json!({"x": x, "y": y}));
+    let id = app.run("path.create", json!({"anchors": corners, "closed": false})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_eq!(p.value("Width"), Some(Unit::Inches.format(100.0)));
+    p.app().run("select.anchors", json!({"id": id, "anchors": [[0, 2], [0, 3]], "mode": "set"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(120.0)));
+    p.app().run("select.anchors", json!({"id": id, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(100.0)), "the first selection does not get the unit back");
+}
+
+/// Shift+F10 in the Artboard tool's H field opens the units, and a pick there leaves the artboard's size.
+#[test]
+fn the_artboard_tools_height_offers_units_from_the_keyboard() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+    use egui::{Key, Modifiers};
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let mut p = panel(app);
+    p.access_role("Height", Role::SPIN_BUTTON, AccessActionKind::Focus);
+    p.key(Key::F10, Modifiers::SHIFT);
+    p.click_menu_item("Millimeters");
+    assert_eq!(p.value("Height").as_deref(), Some("105.8333 mm"));
+    assert_eq!(p.app().session.active().unwrap().doc.artboards[0].rect.height(), 300.0);
+}
+
+/// Picking the General unit from the menu, Feet & Inches too, ends the choice. So does another General unit: going back
+/// to the first one does not bring the picked unit back.
+#[test]
+fn picking_the_general_unit_or_changing_it_ends_the_choice() {
+    let mut app = new_app();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    app.run("document.setUnits", json!({"units": "Feet & Inches"})).unwrap();
+    assert_eq!(app.session.general_unit(), Unit::FeetInches);
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 1000, "height": 72})).unwrap();
+    let mut p = panel(app);
+    let general = p.value("Width");
+    // Feet and Feet & Inches show the same text, so another unit has to show the choice.
+    pick_size_unit(&mut p, Unit::Yards);
+    assert_ne!(p.value("Width"), general);
+    pick_size_unit(&mut p, Unit::FeetInches);
+    assert_eq!(p.value("Width"), general);
+
+    pick_size_unit(&mut p, Unit::Inches);
+    assert_ne!(p.value("Width"), general);
+    for units in ["Millimeters", "Feet & Inches"] {
+        p.app().run("document.setUnits", json!({"units": units})).unwrap();
+        p.frame();
+    }
+    assert_eq!(p.value("Width"), general);
+}
+
+/// With Right-Click W or H to Choose a Unit off, the default, a right click on W opens the text editing commands. Turning
+/// it off ends a choice made while it was on.
+#[test]
+fn w_and_h_keep_their_edit_menu_with_the_unit_preference_off() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    assert!(!app.session.prefs.size_unit_menu, "off by default");
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+    let mut p = panel(app);
+    p.secondary_click_role("Width", Role::SPIN_BUTTON);
+    p.frame();
+    assert!(p.shows_role("Select All", Role::MENU_ITEM), "the text editing commands");
+    assert!(!p.shows_role("Inches", Role::MENU_ITEM_RADIO), "no units");
+
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+    set_pref(&mut app, "sizeUnitMenu", true);
+    let mut p = panel(app);
+    pick_size_unit(&mut p, Unit::Inches);
+    set_pref(&mut p.app(), "sizeUnitMenu", false);
+    p.frame();
+    assert_eq!(p.value("Width"), Some(pt(144.0)));
 }
 
 /// #11356: X, Y, W and H show a length with the document unit's decimals, three in points and four in millimeters, in

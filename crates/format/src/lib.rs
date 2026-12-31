@@ -28,8 +28,9 @@
 //! the bytes, and such an entry says where they are (`"blob": [offset, length]`) instead of giving
 //! `data`; v5 may hold live stars; v6 may hold a document on an infinite canvas
 //! (`document.canvas`, [`INFINITE_CANVAS_SINCE`]), which no older version is written for. A save
-//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, 5 for a
-//! standard one, so apps that read version 5 open it. Every
+//! writes [`version_for`] the document unless told a version: 6 for an infinite canvas, a Pucker &
+//! Bloat amount past 100% either way or a Mojikumi set that VectorCraft 0.28 added, 5 for any other
+//! document, so apps that read version 5 open it. Every
 //! version loads, and [`save_with`] writes any of them for older apps (under the
 //! format name `drawcraft`, which every version reads). Readers reject files whose `version` is
 //! newer than they support.
@@ -43,7 +44,7 @@
 //! its Pucker & Bloat amounts halved when it opens
 //! ([`vectorcraft_doc::Document::migrate_pucker_bloat`]); [`save_with`] writes a version 3 document
 //! (version 1 with the Twist angles) with them doubled back for a file version older than
-//! [`LIVE_STAR_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
+//! [`EFFECT_VALUES_SINCE`]. A document before version 5 has its Scribble angles, which turned clockwise,
 //! negated when it opens ([`vectorcraft_doc::Document::migrate_scribble_angles`]), and they are
 //! negated back for the same file versions.
 #![forbid(unsafe_code)]
@@ -76,8 +77,8 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, sync_file, write_atomic,
-    write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
+    OverwriteError, keep_permissions, name_taken, overwrite_cut_short, parent_flushed, put_in_place, read_only_location, rename_no_replace,
+    sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
@@ -98,6 +99,17 @@ pub const VERSION: u32 = INFINITE_CANVAS_SINCE;
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
 /// show, the radius in points and Twist angles negated back, as apps of those versions read them.
 pub const PLACED_SINCE: u32 = 4;
+
+/// The first version whose files keep Pucker & Bloat amounts and Scribble angles as they are.
+/// VectorCraft 0.25.3 to 0.27 open version 5 files without looking at the document's own version,
+/// move an anchor half its amount and turn the angles clockwise. A save for an older version than
+/// this writes both values as those apps read them, in a version 3 document. Version 5 files that
+/// hold a version 5 document (release candidates of 0.28 wrote them) open with their values as they
+/// are.
+///
+/// A change to what a stored value means needs a new document version, its conversion both ways,
+/// and a file version that apps reading the value the old way refuse or get converted.
+pub const EFFECT_VALUES_SINCE: u32 = INFINITE_CANVAS_SINCE;
 
 /// The most pixels on the longer side of the preview VectorCraft embeds ([`SaveOptions::preview`]):
 /// the largest thumbnail size of the freedesktop.org thumbnail specification (xx-large). Files saved
@@ -310,8 +322,8 @@ impl SaveOptions {
 }
 
 /// Is the document in `b` at most `limit` bytes as pretty-printed JSON, indented as a pretty file
-/// holds it? Serializing stops as soon as it is past the limit, so a large document costs no more
-/// than `limit` bytes of work.
+/// holds it? Serializing stops when a buffer of it passes the limit, so most of a large document is
+/// not serialized.
 fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
     struct Capped {
         left: usize,
@@ -326,7 +338,7 @@ fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
         }
     }
     // The document is a member of the file's top-level object, indented one level more.
-    write_body(Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
+    write_body(&mut Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
 }
 
 /// The document as [`save_to`] writes it, with the images it lists outside the document.
@@ -340,17 +352,20 @@ struct Body {
     limited: Limited,
 }
 
-/// The effect settings, a hidden effect's too, that the version [`save_to`] wrote can't hold: the
-/// file has the nearest value the apps of that version take, so its art looks different there and
-/// when it opens here again.
+/// The settings of effects (a hidden effect's too) and paragraphs that the version [`save_to`] wrote
+/// can't hold: the file has the nearest value the apps of that version take, so its art looks
+/// different there and when it opens here again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limited {
-    /// A Pucker & Bloat amount past 100% either way, before version [`LIVE_STAR_SINCE`]
+    /// A Pucker & Bloat amount past 100% either way, before version [`EFFECT_VALUES_SINCE`]
     /// ([`Document::store_legacy_pucker_bloat`]).
     pub pucker_bloat: bool,
     /// A Color Halftone radius outside 4 to 127 pt, before version [`PLACED_SINCE`]
     /// ([`Document::halftone_radii_to_points`]).
     pub halftone_radius: bool,
+    /// A Mojikumi set that apps before version [`EFFECT_VALUES_SINCE`] don't know
+    /// ([`Document::store_known_mojikumi`]).
+    pub mojikumi: bool,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
@@ -392,14 +407,15 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < 3 {
         d.store_legacy_color_profiles();
     }
-    // Every app that doesn't read version 5 moves an anchor half its Pucker & Bloat amount. (So do
-    // VectorCraft 0.25.3 to 0.27.0, which read version 5 with the amounts as they are.) Before the
-    // conversions below, which mark the document a still earlier version. Those apps also turn a
+    // Every app that doesn't read version 6 moves an anchor half its Pucker & Bloat amount. Before
+    // the conversions below, which mark the document a still earlier version. Those apps also turn a
     // Scribble's lines clockwise, whose conversion comes first: it leaves an earlier document alone.
     let mut limited = Limited::default();
-    if version < LIVE_STAR_SINCE {
+    if version < EFFECT_VALUES_SINCE {
         d.store_legacy_scribble_angles();
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
+        // Those apps refuse a file that names a Mojikumi set they don't know.
+        limited.mojikumi = d.store_known_mojikumi();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
@@ -530,11 +546,21 @@ pub fn save(doc: &Document, pretty: bool) -> Vec<u8> {
     save_with(doc, &SaveOptions { pretty, version: version_for(doc), ..SaveOptions::default() }).unwrap_or_default()
 }
 
-/// The version a save writes `doc` in when no version is asked for: [`INFINITE_CANVAS_SINCE`] for
-/// a document on an infinite canvas, and [`LIVE_STAR_SINCE`] for one on a standard canvas, which
-/// holds everything such a document has and which apps that read version 5 open.
+/// The version a save writes `doc` in when no version is asked for: the lowest from
+/// [`LIVE_STAR_SINCE`] that holds everything the document has, so that apps that read version 5 open
+/// it when they can show it. It is [`INFINITE_CANVAS_SINCE`] for a document on an infinite canvas and
+/// [`EFFECT_VALUES_SINCE`] for one with a Pucker & Bloat amount past 100% either way or a Mojikumi
+/// set that apps of version 5 don't know. The working copy of an opacity mask or a symbol being
+/// edited isn't saved and doesn't count.
 pub fn version_for(doc: &Document) -> u32 {
-    if doc.canvas.is_infinite() { INFINITE_CANVAS_SINCE } else { LIVE_STAR_SINCE }
+    let doc = doc.without_edit_modes();
+    if doc.canvas.is_infinite() {
+        INFINITE_CANVAS_SINCE
+    } else if doc.has_uncapped_pucker_bloat() || doc.has_late_mojikumi() {
+        EFFECT_VALUES_SINCE
+    } else {
+        LIVE_STAR_SINCE
+    }
 }
 
 /// Documents up to this many objects are saved pretty-printed (readable, diffable); larger ones
@@ -679,7 +705,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
     let mut images = None;
     if !blobs.is_empty() && (!o.profiles.is_empty() || o.pdf.is_some()) {
         let mut scan = KeyScan::new(std::io::sink());
-        write_body(std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan), v1.as_ref(), &d, pretty)?;
+        write_body(&mut scan, v1.as_ref(), &d, pretty).map_err(encode_err)?;
         images = Some(entries.images(&scan.keys, &mut out_blobs));
     }
     let profiles: BTreeMap<&str, Image> = o.profiles.iter().map(|(name, icc)| (name.as_str(), out_blobs.image(ICC_MIME, icc, false))).collect();
@@ -699,26 +725,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
         let mut scan = KeyScan::new(document);
         // Without blobs no key matters.
         scan.active = images.is_none() && !blobs.is_empty();
-        let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan);
-        match v1.as_ref() {
-            Some(v) => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, v)
-                } else {
-                    serde_json::to_writer(&mut buffered, v)
-                }
-            }
-            None => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, &d)
-                } else {
-                    serde_json::to_writer(&mut buffered, &d)
-                }
-            }
-        }
-        .map_err(std::io::Error::other)?;
-        buffered.flush()?;
-        drop(buffered);
+        write_body(&mut scan, v1.as_ref(), &d, pretty)?;
         let used = std::mem::take(&mut scan.keys);
         Ok(images.unwrap_or_else(|| entries.images(&used, &mut out_blobs)))
     })
@@ -769,17 +776,21 @@ fn encode_err(e: impl std::fmt::Display) -> FormatError {
     FormatError::Encode(e.to_string())
 }
 
-/// The document's JSON: its version 1 form `v1`, else `d` (generic, not `dyn Write`: serde_json
-/// writes token by token).
-fn write_body(w: impl Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> Result<(), FormatError> {
+/// The document's JSON: its version 1 form `v1`, else `d`, through a buffer of [`JSON_CHUNK`] bytes.
+/// `w` is a `dyn Write`, because the program holds a copy of the code that writes a document for each
+/// type of writer.
+fn write_body(w: &mut dyn Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> std::io::Result<()> {
+    let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, w);
     match v1 {
-        Some(v) => write_json(w, v, pretty),
-        None => write_json(w, d, pretty),
+        Some(v) => write_json(&mut buffered, v, pretty),
+        None => write_json(&mut buffered, d, pretty),
     }
+    .map_err(std::io::Error::other)?;
+    buffered.flush()
 }
 
-fn write_json(w: impl Write, v: &impl Serialize, pretty: bool) -> Result<(), FormatError> {
-    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }.map_err(encode_err)
+fn write_json(w: &mut std::io::BufWriter<&mut dyn Write>, v: &impl Serialize, pretty: bool) -> serde_json::Result<()> {
+    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }
 }
 
 pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {
@@ -844,7 +855,11 @@ pub fn load_file_from(file: Source<'_>) -> Result<NativeFile, FormatError> {
 
 /// [`load_file`] with a compressed file refused when its JSON, or the data after it (images,
 /// profiles, the preview), unpacks to more than `max` bytes (at most [`MAX_JSON`] and
-/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does.
+/// [`MAX_BLOBS`]), or, when it lacks the marker after its JSON, when all of it does. Finding the
+/// entries has one budget, the limits of the JSON and the data together. An entry that starts
+/// inside another reads the file again from the start, and each such read counts the bytes
+/// unpacked or the compressed bytes, whichever are more. The last pass to the end of the file,
+/// which checks it, isn't counted.
 pub fn load_file_capped(bytes: &[u8], max: u64) -> Result<NativeFile, FormatError> {
     let caps = Limits::capped(max);
     let file = unpack::Unpacked::within_capped(bytes, caps.json, caps.whole, caps.blobs)?;
@@ -963,6 +978,9 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // limit.
     let current_file = f.version >= PLACED_SINCE;
     f.document.migrate_twist_angles(|| current_file && vectorcraft_doc::twist::written_clockwise(generator(file.json()).as_deref()));
+    // Saved by VectorCraft 0.27 or earlier: art with a built-in painted style takes the look the style
+    // has today, as today's filters draw its earlier settings black, white or flat.
+    f.document.migrate_painted_styles(|| generator(file.json()));
     // The bytes after the JSON, read in one pass: the images' first, then the profiles'.
     let entries: Vec<[u64; 2]> = f.images.values().chain(f.profiles.values()).filter_map(|i| i.blob).collect();
     let tail = file.entries(&entries)?;
@@ -1000,6 +1018,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
     // before the radii, whose conversion marks the document today's version.
     doc.migrate_pucker_bloat();
     doc.migrate_scribble_angles();
+    // A file for an earlier app holds a known preset beside a paragraph style's custom Mojikumi set.
+    doc.restore_style_mojikumi();
     // A document before version 3: Color Halftone's Max Radius in points becomes pixels (#3260).
     doc.migrate_halftone_radii();
     doc.fix_next_id();
@@ -2416,7 +2436,7 @@ mod tests {
             let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
             let at = json.find("\"amount\":").unwrap() + "\"amount\":".len();
             let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-            assert_eq!(saved, if version < LIVE_STAR_SINCE { 80.0 } else { 40.0 }, "file version {version}");
+            assert_eq!(saved, if version < 6 { 80.0 } else { 40.0 }, "file version {version}");
             assert_eq!(amount(&load(&bytes).unwrap()), 40.0, "file version {version} opens as it was");
         }
         for version in 1..4 {
@@ -2424,6 +2444,77 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, amount(&old)), (vectorcraft_doc::FORMAT_VERSION, 20.0), "document version {version}");
         }
+    }
+
+    /// Without a version asked for, a document is written as version 5 while that holds its Pucker &
+    /// Bloat amounts and Mojikumi sets, and as version 6 when it doesn't. A version 5 file asked for
+    /// has the nearest values and is reported.
+    #[test]
+    fn a_save_without_a_version_writes_6_for_values_that_5_cannot_hold() {
+        use vectorcraft_doc::{CharStyle, Mojikumi, NodeKind, TextObject};
+        let doc = |amount: f64, mojikumi: Mojikumi| {
+            let mut d = Document::new(100.0, 100.0);
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let mut type_object = TextObject::point(craft_geom::Point::new(10.0, 10.0), "「あ」", CharStyle::default());
+            type_object.para.mojikumi = mojikumi;
+            let mut n = Node::new(id, NodeKind::Text(Box::new(type_object)));
+            let params = serde_json::json!({"amount": amount});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible: true });
+            d.insert(Some(l), 0, n).unwrap();
+            d
+        };
+        let mojikumi = Limited { mojikumi: true, ..Limited::default() };
+        for (d, version, limited, set) in [
+            (doc(100.0, Mojikumi::YakumonoHankaku), 5, Limited::default(), Mojikumi::YakumonoHankaku),
+            (doc(-100.5, Mojikumi::LineEndHalf), 6, Limited { pucker_bloat: true, ..Limited::default() }, Mojikumi::LineEndHalf),
+            (doc(50.0, Mojikumi::TsumeGumi), 6, mojikumi, Mojikumi::YakumonoHankaku),
+            (doc(50.0, Mojikumi::GyomatsuYakumonoZenkakuOrHankaku), 6, mojikumi, Mojikumi::LineEndHalf),
+        ] {
+            assert_eq!(load_info(&save(&d, false)).unwrap().1.version, version, "{limited:?}");
+            assert_eq!(save_to(&d, &SaveOptions { version: 6, ..SaveOptions::default() }, Vec::new()).unwrap(), Limited::default());
+            let mut five = Vec::new();
+            assert_eq!(save_to(&d, &SaveOptions { version: 5, ..SaveOptions::default() }, &mut five).unwrap(), limited);
+            let back = load(&five).unwrap();
+            assert_eq!(version_for(&back), 5, "the values it was given fit");
+            let NodeKind::Text(type_object) = &back.layers[0].children().unwrap()[0].kind else { panic!("the type") };
+            assert_eq!(type_object.para.mojikumi, set, "a set earlier apps know");
+        }
+    }
+
+    /// The working copy of an opacity mask being edited isn't saved, so its values don't ask for
+    /// version 6.
+    #[test]
+    fn the_layer_of_a_mask_being_edited_does_not_choose_the_version() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.alloc_id();
+        let mut copy = Node::layer(layer, "Mask", vectorcraft_doc::LayerColor::Preset(1));
+        let params = serde_json::json!({"amount": 150.0});
+        copy.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.puckerBloat".into(), params, visible: true });
+        d.layers.push(std::sync::Arc::new(copy));
+        assert_eq!(version_for(&d), 6, "an ordinary layer");
+        d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: vectorcraft_doc::NodeId(99), layer });
+        assert_eq!(version_for(&d), 5);
+        assert_eq!(load_info(&save(&d, false)).unwrap().1.version, 5);
+    }
+
+    /// Release candidates of 0.28 wrote version 5 files with a version 5 document, whose values are
+    /// those of today: they open as they are.
+    #[test]
+    fn a_version_5_file_with_a_version_5_document_keeps_its_values() {
+        let mut d = Document::new(100.0, 100.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut look = Appearance::default_art();
+        for (effect, params) in
+            [("distort.puckerBloat", serde_json::json!({"amount": 150.0})), ("stylize.scribble", serde_json::json!({"angle": 40.0}))]
+        {
+            look.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        }
+        d.insert(Some(l), 0, Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), look.clone())).unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+        assert_eq!((&file["version"], &file["document"]["version"]), (&6.into(), &5.into()));
+        file["version"] = 5.into();
+        let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(back.node(id).unwrap().appearance.effects, look.effects);
     }
 
     /// A Scribble's angle turns counterclockwise since document version 5: a document from before
@@ -2443,7 +2534,7 @@ mod tests {
             let json = String::from_utf8(unpack::Unpacked::new(&bytes).unwrap().json().to_vec()).unwrap();
             let at = json.find("\"angle\":").unwrap() + "\"angle\":".len();
             let saved: f64 = json[at..].split([',', '}']).next().unwrap().trim().parse().unwrap();
-            assert_eq!(saved, if version < LIVE_STAR_SINCE { -40.0 } else { 40.0 }, "file version {version}");
+            assert_eq!(saved, if version < 6 { -40.0 } else { 40.0 }, "file version {version}");
             let back = load(&bytes).unwrap();
             assert_eq!((back.version, angle(&back)), (vectorcraft_doc::FORMAT_VERSION, 40.0), "file version {version} opens as it was");
         }
@@ -2452,6 +2543,43 @@ mod tests {
             let old = load(&save(&d, false)).unwrap();
             assert_eq!((old.version, angle(&old)), (vectorcraft_doc::FORMAT_VERSION, -40.0), "document version {version}");
             assert_eq!(angle(&load(&save(&old, false)).unwrap()), -40.0, "saved again, it is not turned twice");
+        }
+    }
+
+    /// Art with a built-in painted style saved by 0.27 opens with the style's look of today, still linked to it.
+    #[test]
+    fn painted_styles_of_an_earlier_app_open_with_their_looks_of_today() {
+        use serde_json::json;
+        use vectorcraft_doc::{Effect, GraphicStyle};
+        let library = vectorcraft_doc::style_libs::builtin_style_library("painted-sketched").unwrap();
+        let watercolor = json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0});
+        let pastels = json!({
+            "strokeLength": 8.0,
+            "strokeDetail": 9.0,
+            "texture": "canvas",
+            "scaling": 100.0,
+            "relief": 5.0,
+            "lightDirection": "topLeft",
+            "invert": false
+        });
+        for (name, effect, params) in [("Washed Blue", "artistic.watercolor", watercolor), ("Pastel Heather", "artistic.roughPastels", pastels)] {
+            let today = library.style(name).unwrap().appearance.clone();
+            let before = Appearance { effects: vec![Effect { id: effect.into(), params, visible: true }], ..today.clone() };
+            let mut d = Document::new(100.0, 100.0);
+            d.version = 3;
+            d.graphic_styles.push(GraphicStyle { id: 7, ..GraphicStyle::new(name, before.clone()) });
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let mut node = Node::path(id, shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0)), before.clone());
+            node.extras_mut().graphic_style = Some(7);
+            d.insert(Some(l), 0, node).unwrap();
+            let mut file: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
+            for (app, want) in [("VectorCraft 0.27.0", &today), ("VectorCraft 0.28.0", &before)] {
+                file["generator"] = app.into();
+                let back = load(&serde_json::to_vec(&file).unwrap()).unwrap();
+                let style = back.graphic_style(name).unwrap();
+                let node = back.node(id).unwrap();
+                assert_eq!((&*node.appearance, &style.appearance, node.extras().graphic_style), (want, want, Some(style.id)), "{name}, {app}");
+            }
         }
     }
 
@@ -2933,7 +3061,7 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let (document, saved) = match version {
                 ..4 => (1, r#""angle":-30.0"#),
-                4 => (3, r#""angle":30.0"#),
+                4 | 5 => (3, r#""angle":30.0"#),
                 _ => (now, r#""angle":30.0"#),
             };
             assert_eq!(v["document"]["version"], document, "file version {version}");
@@ -2956,7 +3084,7 @@ mod tests {
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
     }
 
-    /// A standard canvas is saved as version 5, which VectorCraft 0.25 and 0.26 read, and a
+    /// A standard canvas is saved as version 5, which VectorCraft 0.25.3 to 0.27 read, and a
     /// version 6 file reads, in each form a reader takes, with every version newer than 6 refused.
     #[test]
     fn standard_files_are_version_5_and_version_6_files_read() {

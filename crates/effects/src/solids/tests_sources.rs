@@ -1232,6 +1232,38 @@ fn a_flat_gradient_beside_a_solid_of_type_lies_as_on_flat_type() {
     }
 }
 
+/// The outline that the 3D effects build the solid of area type from has its painted frame after the
+/// frame's own Offset Path or Transform, and the frame's gradient fits the box of that. The effect does
+/// not reshape the letters, and a hidden one reshapes nothing.
+#[test]
+fn the_solid_of_type_takes_its_frame_after_the_frames_own_effects() {
+    let type_with = |effect: Option<(&str, Value)>, visible: bool| {
+        let mut paint = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+        paint.effects.extend(effect.map(|(id, p)| vectorcraft_doc::Effect { visible, ..crate::new_effect(id, &p).unwrap() }));
+        let mut text = area_type();
+        text.type_path_paint = Some(Box::new(paint));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(text)))
+    };
+    let plain = profile(&type_with(None, true)).unwrap().0;
+    // The type of `area_type` is placed at (20, 60).
+    let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
+    let cases = [
+        ("path.offsetPath", json!({"offset": 10.0, "joins": "miter"}), frame.inflate(10.0, 10.0)),
+        ("distort.transform", json!({"moveH": 200.0}), frame + Vec2::new(200.0, 0.0)),
+    ];
+    for (id, params, want) in cases {
+        let n = type_with(Some((id, params.clone())), true);
+        let shape = profile(&n).unwrap().0;
+        assert_eq!(shape.subpaths.len(), plain.subpaths.len(), "{id}");
+        let frames = shape.subpaths.iter().filter(|s| PathData::new(vec![(*s).clone()]).bounds().is_some_and(|b| close(b, want, 0.01))).count();
+        assert_eq!(frames, 1, "{id}: the frame after its effect");
+        let kept = plain.subpaths.iter().filter(|s| shape.subpaths.contains(s)).count();
+        assert_eq!(kept, plain.subpaths.len() - 1, "{id}: the letter as it is");
+        assert!(super::mesh_paint::type_frame(&n).and_then(|p| p.bounds()).is_some_and(|b| close(b, want, 0.01)), "{id}: the box of the gradient");
+        assert_eq!(profile(&type_with(Some((id, params)), false)).unwrap().0, plain, "{id}, hidden");
+    }
+}
+
 /// The group Warp reshapes the fitted frame left by the type's Offset Path.
 #[test]
 fn a_group_warp_refits_the_gradient_of_an_offset_type_frame() {
@@ -3192,6 +3224,25 @@ fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
     assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
 }
 
+/// The document that commands build the solids of an object in holds the file that the object shows, in a
+/// group too, and those placed in the symbols. A file that only another object places is left out.
+#[test]
+fn only_the_files_that_the_objects_show_are_mounted_for_their_solids() {
+    let mut d = document();
+    let [shown, other, held] =
+        [("mounted-shown", 20), ("mounted-other", 21), ("mounted-symbol", 22)].map(|(key, id)| placed_document(&mut d, id, key));
+    d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(held) });
+    let shown = with(Node::group(NodeId(23), vec![Arc::new(shown)]), EXTRUDE, json!({}));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, shown.clone()).unwrap();
+    d.insert(Some(layer), 1, other).unwrap();
+    let mounted =
+        |within: &Document| ["mounted-shown", "mounted-other", "mounted-symbol"].map(|key| within.mounted_placement(&placement(key)).is_some());
+    assert_eq!(mounted(&three_d_document(&d, [&shown])), [true, false, true]);
+    assert_eq!(mounted(&d.with_placed_art()), [true; 3], "output mounts all of them");
+    assert_eq!(mounted(&three_d_document(&d, [&rect(24, 0.0, 0.0, 10.0, 10.0, 0.0)])), [false; 3], "nothing for an object without a file");
+}
+
 /// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
 /// of their art.
 #[test]
@@ -3420,7 +3471,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
 #[test]
 fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
     let d = document();
-    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let counted = |n: Node| vectorcraft_doc::fewest_solid_members(Some(&d), &[Arc::new(n)], 0, false).0;
     let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
     let smooth = || {
         let mut n = blend(30, 3);

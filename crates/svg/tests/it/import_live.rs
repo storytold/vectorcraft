@@ -2070,18 +2070,27 @@ fn css_functions_in_a_list_with_a_kept_filter_are_live() {
             assert!(largest_difference(got, want) <= 16, "{first} {then} at {x}: {got:?}, want {want:?}");
         }
     }
-    let other = r#"<filter id="other"><feDropShadow result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#;
-    let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(effect_ids(&d), ["stylize.dropShadow", "svg.filter"]);
+    // A filter with a primitive like that of a function is not taken for it: the numbers, the region or the
+    // color space differ.
+    let as_wide = r#"x="-0.5" y="-0.5" width="2" height="2""#;
+    let same = r#"<feDropShadow result="result" dx="60" dy="0" stdDeviation="1" flood-color="red"/>"#;
     for other in [
-        r#"<filter id="other" primitiveUnits="objectBoundingBox"><feDropShadow result="result" dx="-0.2" dy="0" stdDeviation="0.01"/></filter>"#,
-        r#"<filter id="other"><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#,
+        r#"<filter id="other"><feDropShadow result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#.to_string(),
+        r#"<filter id="other" primitiveUnits="objectBoundingBox"><feDropShadow result="result" dx="-0.2" dy="0" stdDeviation="0.01"/></filter>"#
+            .into(),
+        r#"<filter id="other"><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#.into(),
+        format!(r#"<filter id="other" color-interpolation-filters="sRGB">{same}</filter>"#),
+        format!(r#"<filter id="other" {as_wide}>{same}</filter>"#),
     ] {
         let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
-        assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{other}: {warnings:?}");
-        assert!(effect_ids(&d).is_empty(), "{other}");
+        assert!(warnings.is_empty(), "{other}: {warnings:?}");
+        assert_eq!(effect_ids(&d), ["stylize.dropShadow", "svg.filter"], "{other}");
     }
+    // A style of the document can give this one the numbers of the function.
+    let other = format!(r#"<filter id="other" {as_wide}><feDropShadow class="tint" result="result" dx="-20" dy="0" stdDeviation="1"/></filter>"#);
+    let (d, warnings) = open(&format!("{defs}{other}{}", rect(&format!("{shadow} url(#s)"))));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{warnings:?}");
+    assert!(effect_ids(&d).is_empty());
     // A later filter uses the original bounds in both kinds of list.
     let moved = r#"<filter id="moved" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><feOffset dx="60"/></filter>"#;
     for (list, expected) in [
@@ -2094,23 +2103,34 @@ fn css_functions_in_a_list_with_a_kept_filter_are_live() {
         assert_eq!(render_artboard(&d).over_white(110, 60), [255; 3], "{list} cuts off the moved art");
     }
     // An unsupported mixed list is left out with a warning.
-    let prefixed = format!(
-        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="prefixed" filterUnits="userSpaceOnUse" width="50%" {}"#,
-        hue.replace("</filter>", "</svg:filter>")
-    );
     let masked =
         format!(r#"<mask id="m" mask-type="alpha">{}</mask><rect width="200" height="120" mask="url(#m)"/>"#, rect(&format!("{shadow} url(#s)")));
-    for body in [
-        format!(r#"<g transform="scale(2 1)">{}</g>"#, rect("blur(2px) url(#s)")),
-        rect("blur(2px) url(#units)"),
-        rect("blur(2px) url(#prefixed)"),
-        rect("url(#prefixed) blur(2px)"),
-        masked,
-    ] {
-        let (d, warnings) = open(&format!("{defs}{prefixed}{body}"));
+    for body in [format!(r#"<g transform="scale(2 1)">{}</g>"#, rect("blur(2px) url(#s)")), rect("blur(2px) url(#units)"), masked] {
+        let (d, warnings) = open(&format!("{defs}{body}"));
         assert!(matches!(warnings.as_slice(), [w] if w.contains("isn't supported")), "{body}: {warnings:?}");
         assert_eq!(effect_ids(&d), Vec::<String>::new(), "{body}");
         assert_eq!(filters_in_masks(&d), 0, "{body}");
+    }
+}
+
+/// A filter element with a namespace prefix gets its region as resolved too, the first in a list and a later one.
+#[test]
+fn a_kept_filter_with_a_namespace_prefix_uses_the_viewport() {
+    let filter = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="50%"><svg:feColorMatrix type="hueRotate" values="120"/></svg:filter>"#;
+    for (list, expected) in [
+        ("url(#f)", ["svg.filter"].as_slice()),
+        ("url(#f) blur(2px)", ["svg.filter", "blur.gaussian"].as_slice()),
+        ("blur(2px) url(#f)", ["blur.gaussian", "svg.filter"].as_slice()),
+    ] {
+        let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><rect x="60" y="30" width="100" height="60" fill="red" filter="{list}"/>"#));
+        assert!(warnings.is_empty(), "{list}: {warnings:?}");
+        let fx = effects(&d);
+        assert_eq!(fx.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), expected, "{list}");
+        let kept: Vec<_> = fx.iter().filter_map(|e| e.params["xml"].as_str()).collect();
+        assert!(
+            matches!(kept.as_slice(), [xml] if xml.starts_with("<svg:filter ") && xml.contains(r#"width="100""#) && !xml.contains('%')),
+            "{list}: {kept:?}"
+        );
     }
 }
 
@@ -2135,6 +2155,69 @@ fn the_first_kept_filter_uses_the_viewport_for_percentages() {
             let outside = if tail.is_empty() { 100 } else { 115 };
             assert_eq!(canvas.over_white(outside, 60), [255; 3], "{region}{tail} cuts the rectangle");
         }
+    }
+}
+
+/// A side of a primitive's subregion that has a unit is written as resolved against the viewport of the element,
+/// and the filter's region stays as written.
+#[test]
+fn a_kept_filter_uses_the_viewport_for_percentages_in_a_subregion() {
+    let filter = r#"<filter id="f" color-interpolation-filters="sRGB"><feColorMatrix x="0" y="0%" width="50%" height="100" type="hueRotate" values="120"/></filter>"#;
+    let rect = |at: &str| format!(r#"<rect {at} fill="red" filter="url(#f)"/>"#);
+    let nested = format!(r#"<svg width="200" height="120" viewBox="0 0 100 60">{}</svg>"#, rect(r#"x="30" y="15" width="50" height="30""#));
+    for (shape, width) in [(rect(r#"x="60" y="30" width="100" height="60""#), "100"), (nested, "50")] {
+        let (d, warnings) = open(&format!("<defs>{filter}</defs>{shape}"));
+        assert!(warnings.is_empty(), "{shape}: {warnings:?}");
+        let fx: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).collect();
+        let [e] = fx.as_slice() else { panic!("{shape}: {fx:?}") };
+        let xml = e.params["xml"].as_str().unwrap();
+        assert!(xml.contains(&format!(r#"x="0" y="0" width="{width}" height="100""#)) && !xml.contains("filterUnits"), "{xml}");
+        let canvas = render_artboard(&d);
+        assert!(canvas.over_white(90, 60)[0] < 200, "{shape} keeps paint left of x = 100");
+        assert_eq!(canvas.over_white(110, 60), [255; 3], "{shape} is cut");
+    }
+    // The width of this flood is lost in rounding beside its x, so it paints nothing.
+    for (width, opacity) in [("0.0000000001px", "1"), ("0.0000000001px", "0"), ("0.0000000001%", "0")] {
+        let thin = format!(r#"<feFlood x="100" y="0" width="{width}" height="50" flood-opacity="{opacity}" result="thin"/>"#);
+        let turned = r#"<feColorMatrix in="SourceGraphic" type="hueRotate" values="120" result="art"/>"#;
+        let merged = |primitives: &str, art: &str| {
+            let filter = format!(r#"<filter id="f">{primitives}<feMerge><feMergeNode in="{art}"/><feMergeNode in="thin"/></feMerge></filter>"#);
+            open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)))
+        };
+        let (d, warnings) = merged(&format!("{thin}{turned}"), "art");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
+        assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{width}, {opacity}: {kept:?}");
+        let canvas = render_artboard(&d);
+        let (beside, over) = (canvas.over_white(80, 40), canvas.over_white(130, 40));
+        assert!(beside == over && over[0] < 200 && over[1] > 0, "{width}, {opacity}: the flood paints nothing: {beside:?}, {over:?}");
+        // Merged with the art alone, it leaves the art as it is, which opens without an effect.
+        let (d, warnings) = merged(&thin, "SourceGraphic");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(effect_ids(&d).is_empty(), "{width}, {opacity}");
+        assert_eq!(render_artboard(&d).over_white(130, 40), [255, 0, 0], "{width}, {opacity}");
+    }
+}
+
+/// A primitive that covers the filter's region and paints nothing keeps its subregion, which the primitive
+/// after it takes.
+#[test]
+fn a_clear_primitive_with_percentages_keeps_its_subregion() {
+    let sides = r#"x="0%" y="0%" width="100%" height="100%""#;
+    for clear in [
+        format!(r#"<feFlood flood-opacity="0" {sides}/>"#),
+        format!("<feDiffuseLighting {sides}/>"),
+        format!(r#"<feFlood width="0" result="empty"/><feTile in="empty" {sides}/>"#),
+    ] {
+        let opaque = r#"<feComponentTransfer><feFuncA type="linear" slope="0" intercept="1"/></feComponentTransfer>"#;
+        let filter = format!(r#"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120">{clear}{opaque}</filter>"#);
+        let (d, warnings) = open(&format!(r#"<defs>{filter}</defs><rect x="60" y="30" width="100" height="60" fill="red" filter="url(#f)"/>"#));
+        assert!(warnings.is_empty(), "{clear}: {warnings:?}");
+        let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
+        let written = clear.replace(sides, r#"x="0" y="0" width="200" height="120""#);
+        assert!(matches!(kept.as_slice(), [xml] if xml.contains(&written)), "{clear}: {kept:?}");
+        let canvas = render_artboard(&d);
+        assert_eq!([canvas.over_white(30, 60), canvas.over_white(110, 60)], [[0; 3]; 2], "{clear} is made opaque in the whole region");
     }
 }
 
@@ -2397,25 +2480,85 @@ fn shared_box_unit_filters_with_a_primitive_without_a_size_stay_svg_filters() {
     }
 }
 
-#[test]
-fn a_box_unit_filter_copy_with_ambiguous_primitive_names_is_left_out() {
-    let body = r##"<defs>
-        <filter id="f" primitiveUnits="objectBoundingBox">
-            <feTile width="0" height="1"/><feOffset in="SourceGraphic" dx="0.1"/>
-        </filter>
-        <filter id="g" primitiveUnits="objectBoundingBox">
-            <feFlood flood-color="#00ff00"/><feOffset in="SourceGraphic" dx="0.1"/>
-        </filter>
-        </defs>
-        <rect x="20" y="40" width="40" height="40" filter="url(#f)"/>
-        <rect id="second" x="110" y="30" width="60" height="60" filter="url(#f)"/>
-        <rect x="20" y="85" width="40" height="30" filter="url(#g)"/>"##;
-    let (d, warnings) = open(body);
-    assert!(matches!(warnings.as_slice(), [w] if w.contains("'second'") && w.ends_with("drawn without it")), "{warnings:?}");
+/// The names of the SVG filters that the objects of `d` have, in order.
+fn kept_names(d: &Document) -> Vec<&str> {
+    art(d).into_iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == "svg.filter").map(|e| e.params["name"].as_str().unwrap()).collect()
+}
 
-    let xml: Vec<_> =
-        art(&d).into_iter().flat_map(|n| &n.appearance.effects).filter(|e| e.id == "svg.filter").map(|e| e.params["xml"].as_str().unwrap()).collect();
-    assert!(matches!(xml.as_slice(), [f, g] if f.contains(r#"id="f""#) && g.contains(r#"id="g""#)), "{xml:?}");
+/// The filter of a second object is told from others with the same primitives by what it does to that object.
+/// It is left out only when it can be one of two that draw differently.
+#[test]
+fn a_box_unit_filter_copy_is_found_by_its_lengths_on_the_object() {
+    let filter = |id: &str, primitives: &str| format!(r#"<filter id="{id}" primitiveUnits="objectBoundingBox">{primitives}</filter>"#);
+    let squares = r##"<rect x="20" y="40" width="40" height="40" filter="url(#f)"/><rect id="second" x="110" y="30" width="40" height="60" filter="url(#f)"/>
+        <rect x="20" y="85" width="40" height="30" filter="url(#g)"/>"##;
+    let moved = |by: &str| format!(r#"<feOffset in="SourceGraphic" dx="{by}"/>"#);
+    for (f, g) in [
+        // On a box 40 wide the first is as long as the second on one 10 wide.
+        (moved("0.25"), moved("1")),
+        (format!(r#"<feTile width="0" height="1"/>{}"#, moved("0.1")), format!(r##"<feFlood flood-color="#00ff00"/>{}"##, moved("0.1"))),
+    ] {
+        let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("f", &f), filter("g", &g)));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(kept_names(&d), ["f", "f", "g"], "{f} {g}");
+    }
+    // Lengths in user units and in the box that are the same on this object: either filter draws it.
+    let user = r#"<filter id="g"><feOffset in="SourceGraphic" dx="10"/></filter>"#;
+    let (d, warnings) = open(&format!("<defs>{}{user}</defs>{squares}", filter("f", &moved("0.25"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The canvas measures the box with the strokes, so on stroked objects only the one in user units moves by 10.
+    let line = r#"fill="red" stroke="black" stroke-width="8" filter="url(#g)""#;
+    let stroked = format!(r#"<rect x="20" y="40" width="40" height="40" {line}/><rect x="110" y="30" width="40" height="60" {line}/>"#);
+    let (d, warnings) = open(&format!("<defs>{}{user}</defs>{stroked}", filter("f", &moved("0.25"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["g", "g"]);
+    // The primitives of these two are cut to different subregions, in units of the box as the region is.
+    let cut = |width: &str| format!(r#"<feOffset in="SourceGraphic" dx="0.1" width="{width}"/>"#);
+    let cut_filters = format!("{}{}", filter("f", &cut("0.5")), filter("g", &cut("0.25")));
+    let (d, warnings) = open(&format!("<defs>{cut_filters}</defs>{squares}"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The first of these two is not cut, and two of the squares use the second one.
+    let uncut = r#"<feOffset in="SourceGraphic" dx="0.1"/>"#;
+    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("g", uncut), filter("f", &cut("0.5"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The last primitive of these two reads the flood of another color.
+    let floods = |red: &str, blue: &str| {
+        filter(
+            red,
+            &format!(r#"<feFlood flood-color="red" result="{red}"/><feFlood flood-color="blue" result="{blue}"/><feOffset in="f" dx="0.1"/>"#),
+        )
+    };
+    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", floods("g", "f"), floods("f", "g")));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // With the region in user units, the sides that are left out are not measured against the box.
+    let page = r#"primitiveUnits="objectBoundingBox" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120""#;
+    let (d, warnings) = open(&format!("<defs>{}</defs>{squares}", cut_filters.replace(r#"primitiveUnits="objectBoundingBox""#, page)));
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("'second'") && w.ends_with("drawn without it")), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "g"]);
+}
+
+/// The blend mode that export recorded on a filter in box units counts for objects of any size.
+#[test]
+fn a_recorded_blend_mode_counts_on_objects_of_other_sizes() {
+    let filter = |id: &str, mode: &str, by: &str| {
+        format!(
+            r#"<filter id="{id}" data-vc-blend="{mode}" x="-1" y="-1" width="3" height="3" primitiveUnits="objectBoundingBox"><feDropShadow dx="{by}" dy="{by}" stdDeviation="0.05"/></filter>"#
+        )
+    };
+    let body = format!(
+        r##"<defs>{}{}</defs><rect x="20" y="40" width="40" height="40" filter="url(#f)"/><rect x="100" y="20" width="60" height="60" filter="url(#f)"/><rect x="20" y="5" width="20" height="20" filter="url(#g)"/>"##,
+        filter("f", "multiply", "0.1"),
+        filter("g", "screen", "0.6"),
+    );
+    let (d, warnings) = open(&body);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let modes: Vec<_> =
+        art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| (e.id.as_str(), e.params["mode"].as_str().unwrap())).collect();
+    assert_eq!(modes, [("stylize.dropShadow", "multiply"), ("stylize.dropShadow", "multiply"), ("stylize.dropShadow", "screen")]);
 }
 
 /// The steps of a Feather are its shares as export rounds them, down to its smallest radius. Steps that
@@ -2764,6 +2907,29 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     assert_eq!(read, ["stylize.feather", "stylize.innerGlow"]);
 }
 
+/// The opacity of characters without a fill changes nothing of the Inner Glow on their type.
+#[test]
+fn an_inner_glow_on_type_ignores_the_opacity_of_a_missing_fill() {
+    use vectorcraft_doc::{CharStyle, NodeId, TextObject, TextRun};
+    let black = || Paint::solid(Color::BLACK);
+    for (what, fill, fill_opacity, gain) in [
+        ("no fill", Paint::None, 1.0, None),
+        ("no fill at half opacity", Paint::None, 0.5, None),
+        ("a fill at half opacity", black(), 0.5, Some("255")),
+    ] {
+        let style = CharStyle { size: 40.0, fill: black(), ..CharStyle::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "A", style.clone());
+        text.runs.push(TextRun::new("B", CharStyle { fill, fill_opacity, ..style }));
+        let mut n = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        let mut d = Document::new(200.0, 120.0);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<feFlood").count(), 1, "{what}: the glow is written: {svg}");
+        assert_eq!(glow_gains(&svg), gain.into_iter().collect::<Vec<_>>(), "{what}: {svg}");
+    }
+}
+
 /// A Feather that export writes from the outline of art with a see-through fill and stroke reopens live.
 #[test]
 fn an_exported_feather_from_the_outline_of_faint_art_reopens_live() {
@@ -3072,6 +3238,43 @@ fn filtered_rect(xml: &str) -> Document {
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     d
+}
+
+/// The shadow of a filter whose lengths are fractions of the object's box is written as a filter, and
+/// its flood covers the shadow outside that box as on the canvas.
+#[test]
+fn an_exported_shadow_in_box_units_draws_as_on_the_canvas() {
+    let shadow = r##"<filter id="s" x="-0.5" y="-0.5" width="2" height="2" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB"><feDropShadow dx="0.25" dy="0.4" stdDeviation="0.01" flood-color="#0000ff"/></filter>"##;
+    let d = filtered_rect(shadow);
+    let out = export(&d, &ExportOptions::default());
+    assert!(out.contains("<feFlood") && !out.contains("<image"), "{out}");
+    let (canvas, exported) = (render_artboard(&d), resvg_render(&out, 200, 120));
+    // Below the rectangle and beside its right side, both in the shadow alone.
+    for (x, y) in [(80, 80), (108, 60)] {
+        let (got, want) = (exported.over_white(x, y), canvas.over_white(x, y));
+        assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow at {x}, {y}: {want:?}");
+        assert!(largest_difference(got, want) <= 16, "at {x}, {y}: {got:?}, want {want:?}");
+    }
+    // The box of a level line has no height without its stroke, which the canvas counts.
+    let mut line = filtered_rect(&shadow.replace(r#"dy="0.4""#, r#"dy="1""#));
+    let id = art(&line)[0].id;
+    let n = line.node_mut(id).unwrap();
+    n.kind = Node::path(id, craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M40 40H120").unwrap()), Appearance::default()).kind;
+    let effects = std::mem::take(&mut n.appearance.effects);
+    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0).into();
+    n.appearance.effects = effects;
+    let out = export(&line, &ExportOptions::default());
+    assert!(out.contains("<feFlood") && !out.contains("<image"), "{out}");
+    let (canvas, exported) = (render_artboard(&line), resvg_render(&out, 200, 120));
+    let (got, want) = (exported.over_white(100, 55), canvas.over_white(100, 55));
+    assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow of the line: {want:?}");
+    assert!(largest_difference(got, want) <= 16, "{got:?}, want {want:?}");
+    // A blur of 8 boxes is more than the 500 units that import reads, and is still written for the canvas's box.
+    let xml = shadow.replace(r#"stdDeviation="0.01""#, r#"stdDeviation="8 0.01""#);
+    line.node_mut(id).unwrap().appearance.effects = vec![Effect { id: "svg.filter".into(), params: json!({ "xml": xml }), visible: true }];
+    let out = export(&line, &ExportOptions::default());
+    let blur = out.split_once("stdDeviation=\"").and_then(|(_, rest)| rest.split_once(' ')?.0.parse::<f64>().ok());
+    assert!(out.contains(r#"primitiveUnits="userSpaceOnUse""#) && blur.is_some_and(|b| b > 500.0), "{out}");
 }
 
 /// An SVG filter in a scaled, turned or skewed user space is written live: the filter's user space

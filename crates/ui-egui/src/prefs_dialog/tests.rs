@@ -359,6 +359,126 @@ fn opening_at_a_setting_scrolls_to_its_row() {
     assert!(panel.in_view(label), "the row is in view");
 }
 
+/// `edit.preferences` with a setting shows its page with the keyboard focus on its control, which the search field has
+/// otherwise.
+#[test]
+fn the_command_opens_at_a_setting_with_the_focus_on_its_control() {
+    use craft::ui::contract::Role;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert_eq!(page(&panel.app()), Some("General"));
+    assert!(panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON));
+}
+
+/// A page given by the command or by the `__category` field, also the page of the setting itself, cancels a move to a
+/// setting that no pass has shown yet.
+#[test]
+fn a_given_page_cancels_queued_focus_on_a_setting() {
+    use craft::ui::contract::Role;
+    for by_field in [false, true] {
+        let mut a = app();
+        open(&mut a, Some("General"));
+        let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.frame();
+        panel.app().run("edit.preferences", json!({"setting": "keyboardIncrement"})).unwrap();
+        if by_field {
+            set_field(&mut panel.app(), "__category", json!("General")).unwrap();
+        } else {
+            panel.app().run("edit.preferences", json!({"category": "General"})).unwrap();
+        }
+        for _ in 0..60 {
+            panel.frame();
+        }
+        assert_eq!(page(&panel.app()), Some("General"), "by field: {by_field}");
+        assert!(!panel.focused_role("Keyboard Increment", Role::SPIN_BUTTON), "by field: {by_field}");
+    }
+}
+
+/// A dimmed setting scrolls into view and takes no focus.
+#[test]
+fn the_command_shows_a_dimmed_setting_without_the_focus() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showToolTips", "value": false})).unwrap();
+    let label = spec("showToolCards").expect("a preference").label;
+    let mut panel = crate::tests::panel_harness::Panel::showing(a, show);
+    panel.room(egui::vec2(900.0, 700.0));
+    panel.frame();
+    panel.app().run("edit.preferences", json!({"setting": "showToolCards"})).unwrap();
+    for _ in 0..60 {
+        panel.frame();
+    }
+    assert!(panel.in_view(label), "the row is in view");
+    assert!(!panel.focused(label));
+}
+
+#[test]
+fn the_command_refuses_a_setting_it_cannot_show() {
+    let mut a = app();
+    for params in [
+        json!({"setting": "nothing"}),
+        json!({"setting": "hostSaveInPlace"}),
+        json!({"setting": 7}),
+        json!({"setting": "keyboardIncrement", "category": "General"}),
+        json!({"settting": "keyboardIncrement"}),
+        json!({"category": "nothing"}),
+        json!({"category": false}),
+        json!(["keyboardIncrement"]),
+    ] {
+        assert!(a.run("edit.preferences", params.clone()).is_err(), "{params}");
+        assert!(!is_open(&a), "{params}");
+    }
+}
+
+/// The command goes to a page or a setting of a window that is open and keeps the edits in it. A given page or setting
+/// clears the search. A refused call leaves the window as it is.
+#[test]
+fn the_command_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    for (params, shown, search) in [
+        (json!({"category": "units"}), "Units", ""),
+        (json!({"setting": "rotationLevelGuides"}), "Smart Guides", ""),
+        (json!({}), "Smart Guides", "rulers"),
+    ] {
+        set_field(&mut a, "__search", json!("rulers")).unwrap();
+        a.run("edit.preferences", params.clone()).unwrap();
+        assert_eq!(page(&a), Some(shown), "{params}");
+        assert_eq!(field(&a, "__search"), json!(search), "{params}");
+        assert_eq!(field(&a, "alignPushTogether"), json!(true), "{params}");
+    }
+    assert!(a.run("edit.preferences", json!({"category": "nothing"})).is_err());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "__search"), json!("rulers"));
+}
+
+/// A pick in the command search turns on or off only check boxes that no other setting dims and that act at once. With
+/// every check box off and no unit in picas, each check box that is dimmed, or whose help says that it applies at the
+/// next start, is one that opens its page instead.
+#[test]
+fn a_check_box_that_may_not_act_does_not_flip_from_the_search() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let off: Vec<(String, Value)> = switches().map(|(spec, ..)| (spec.key.to_string(), json!(false))).collect();
+    set_fields(&mut a, &off).unwrap();
+    let next_start = model::applies_at_start();
+    let mut waits = |key: &str| row_state(&mut a, key).is_some_and(|(enabled, help)| !enabled || help.is_some_and(|help| help.contains(&next_start)));
+    let waiting: Vec<&str> = switches().map(|(spec, ..)| spec.key).filter(|key| waits(key)).collect();
+    for key in ["showToolCards", "invertTextSelection", "lowLatencyDrawing"] {
+        assert!(waiting.contains(&key), "{key}: {waiting:?}");
+    }
+    let flipped: Vec<&&str> = waiting.iter().filter(|key| flips(key)).collect();
+    assert!(flipped.is_empty(), "{flipped:?}");
+    assert!(flips("showToolTips") && !flips("touchWorkspace") && !flips("keyboardIncrement"));
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.
@@ -2316,16 +2436,32 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     assert!(on(&a), "the person's click");
 }
 
-/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
-/// space in its name, or where `setup` found no command.
+/// A folder for the agents of one test, removed when dropped: keep it while the app is used.
 #[cfg(not(target_arch = "wasm32"))]
-fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
-    use craft::automation::agents::{AgentSettings, AgentSwitch};
+fn agent_folder() -> vectorcraft_testkit::TempDir {
+    vectorcraft_testkit::TempDir::new("prefs-agent-setup")
+}
+
+/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
+/// space in its name, or where `problem` says why there is no command. The default agent folder is `folder`.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>, folder: &std::path::Path) -> VectorcraftApp {
+    with_agent_setup_settings(services, problem, folder, craft::automation::agents::AgentSettings::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup_settings(
+    services: Services,
+    problem: Option<crate::agents::SetupProblem>,
+    folder: &std::path::Path,
+    settings: craft::automation::agents::AgentSettings,
+) -> VectorcraftApp {
+    use craft::automation::agents::AgentSwitch;
     let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
     let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
     let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
-    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
-        .with_default_folder(None)
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings, save)
+        .with_default_folder(Some(folder.to_path_buf()))
         .with_connect_agents(true)
         .with_setup(setup);
     let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
@@ -2346,7 +2482,8 @@ fn says(a: &mut VectorcraftApp, line: &str) -> bool {
 #[test]
 fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     use egui::accesskit::Role;
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     let (_, copy_command) = the_control(&mut a, "Copy Setup Command", Role::Button);
     let tree = settled_tree(&mut a);
     let shown = tree.nodes.iter().find(|(_, n)| n.label() == Some("Setup Command")).and_then(|(_, n)| n.value()).unwrap_or_default();
@@ -2359,11 +2496,35 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
     click_at(&mut a, copy_json);
     let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
-    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    let args: Vec<&str> = json["mcpServers"]["vectorcraft"]["args"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let ["mcp", "--automation-read-root", read, "--automation-write-root", write] = args[..] else { panic!("{args:?}") };
+    for folder in [read, write] {
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), std::fs::canonicalize(&*agents).unwrap());
+    }
     assert!(says(&mut a, "JSON configuration copied."));
 
     let w = a.prefs.as_ref().unwrap();
     assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_leave_the_clipboard_when_a_folder_disappears() {
+    use egui::accesskit::Role;
+    for button in ["Copy Setup Command", "Copy JSON Configuration"] {
+        let read = tempfile::tempdir().unwrap();
+        let write = tempfile::tempdir().unwrap();
+        let mut settings = craft::automation::agents::AgentSettings::default();
+        settings.read_root = read.path().to_str().unwrap().to_owned();
+        settings.write_root = write.path().to_str().unwrap().to_owned();
+        let mut a = with_agent_setup_settings(crate::tests_sysclip::fake_clipboard_services(), None, read.path(), settings);
+        assert!(a.copy_text_now("Older words").unwrap());
+        let (_, copy) = the_control(&mut a, button, Role::Button);
+        write.close().unwrap();
+        click_at(&mut a, copy);
+        assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"), "{button}");
+        assert!(says(&mut a, crate::agents::SetupProblem::NoFolders.text()), "{button}");
+    }
 }
 
 /// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.
@@ -2372,13 +2533,14 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
 fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
     use egui::accesskit::Role;
     let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
-    let mut a = with_agent_setup(refusing, None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(refusing, None, &agents);
     let (_, copy) = the_control(&mut a, "Copy Setup Command", Role::Button);
     click_at(&mut a, copy);
     assert!(says(&mut a, "Couldn't copy to the system clipboard: "));
     assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"));
 
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     settled_tree(&mut a);
     let ctx = a.ui_ctx.clone().expect("a window context");
     let control = json!({"control": {"name": "Copy Setup Command", "role": "Button"}});
@@ -2395,7 +2557,8 @@ fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_install_without_the_tool_offers_no_setup_command() {
-    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli));
+    let agents = agent_folder();
+    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli), &agents);
     let tree = settled_tree(&mut a);
     assert!(names(&tree).iter().all(|name| !name.starts_with("Copy Setup") && !name.starts_with("Copy JSON")));
     assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
@@ -2423,7 +2586,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
     for (services, line) in
         [(crate::tests_sysclip::fake_clipboard_services(), "Setup command copied."), (refusing, "Couldn't copy to the system clipboard: ")]
     {
-        let mut panel = Panel::new(with_agent_setup(services, None), |app, ui| app.ui(ui));
+        let agents = agent_folder();
+        let mut panel = Panel::new(with_agent_setup(services, None, &agents), |app, ui| app.ui(ui));
         panel.exact_window(egui::vec2(560.0, 480.0));
         settle(&mut panel);
         panel.reveal("Copy Setup Command");
@@ -2446,7 +2610,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
 #[test]
 fn the_agent_setup_is_set_apart_from_the_settings() {
     use craft::ui::contract::Role;
-    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None), |app, ui| app.ui(ui));
+    let agents = agent_folder();
+    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None, &agents), |app, ui| app.ui(ui));
     panel.exact_window(egui::vec2(1100.0, 800.0));
     panel.frame();
     panel.frame();

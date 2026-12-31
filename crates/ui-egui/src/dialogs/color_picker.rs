@@ -779,7 +779,7 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
                 && w.paint.color().is_some_and(|c| ColorKey::of(&c) == ColorKey::of(&color))
         })
     {
-        app.status(tl!("The swatch could not be kept because another swatch has its name and color."));
+        app.status("The swatch could not be kept because another swatch has its name and color.");
         return Some(None);
     }
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))
@@ -2101,8 +2101,7 @@ fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &
         params.remove("tint");
         params.remove("none");
         params.insert("color".to_string(), color_json(&c));
-        app.run("actionStudio.setParams", json!({ "id": entry, "params": Value::Object(params) }))?;
-        return Ok(());
+        return crate::panels::action_studio::set_color(app, entry, Value::Object(params));
     }
     let (cmd, params) = paint_command(app, &open.target, c);
     preview.commit(app, cmd, params)?;

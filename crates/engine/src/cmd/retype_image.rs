@@ -304,7 +304,7 @@ pub(super) fn letters(
     let (traced, ink) = ink_parts(&raster, threshold, paints_light)?;
     let parts = outlines(traced);
     // Light pixels the image does not paint show no lettering.
-    let mut others = if ink.light || paints_light { inks::letters(&raster, ink, &parts, |_| (true, false))? } else { inks::Groups::default() };
+    let mut others = if ink.light || paints_light { inks::letters(&raster, ink, &parts, |_| inks::InCrop::WHOLE)? } else { inks::Groups::default() };
     let mut letters = letters_of(parts, |_| true, truncated)?;
     // Pixel space of the decoded raster → the image's pixel space → the document.
     let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
@@ -547,13 +547,16 @@ fn first_margin(source: &tr::Raster, seen: Rect, around: Rect, paints_light: boo
 /// Puts the letters of the first ink that reach into `seen`, as the trace `margin` of a wider part of the image has
 /// them, in the place of what `alone`, the trace of `seen` alone, has of them. A trace that takes the other tone
 /// as the first ink gives none. First ink that goes on past `margin` goes on past `alone` too, which asks for a wider
-/// round. `false` when `alone` keeps a shape in either ink that touches a side of `seen` inside the `image`, where it
-/// may be cut off.
+/// round. `false` when `alone` keeps a shape that touches a side of `seen` inside the `image`, where it may be cut off,
+/// and when a letter in the other ink may lie across such a side. `margin` tells that ([`inks::Groups::take_across`]), or
+/// `alone` without it. `alone` has no such letter: cut off there, it is no part inside the first ink but a notch in it.
 fn completed(alone: &mut Traced, margin: Option<Traced>, seen: Rect, image: Rect) -> Result<bool> {
     let (letters, others, goes_on) = alone;
+    others.alone = true;
     let whole: Vec<BezPath> = match margin {
         Some((read, other, past)) if other.light == others.light => {
             *goes_on |= past;
+            others.take_across(&other);
             read.into_iter().filter(|path| path.bounding_box().overlaps(seen)).collect()
         }
         _ => vec![],
@@ -581,7 +584,7 @@ fn completed(alone: &mut Traced, margin: Option<Traced>, seen: Rect, image: Rect
             || (seen.x1 < image.x1 && b.x1 > seen.x1 - 1.0)
             || (seen.y1 < image.y1 && b.y1 > seen.y1 - 1.0)
     };
-    let complete = !letters.iter().chain(others.groups.iter().flatten()).any(cut_off);
+    let complete = !others.across && !letters.iter().any(cut_off);
     letters.extend(whole);
     *letters = reading_order(std::mem::take(letters));
     Ok(complete)
@@ -684,7 +687,7 @@ pub(super) fn letters_in_area(
         margin *= 4.0;
     }
     drop(source);
-    *truncated |= limited || others.limited;
+    *truncated |= limited || others.truncated();
     letters.iter_mut().for_each(|p| p.apply_affine(xf));
     let (mut letters, mut across): (Vec<_>, Vec<_>) = letters.into_iter().partition(|p| area.contains(p.bounding_box().center()));
     across.retain(|p| super::lies_across(p.bounding_box(), area));
@@ -719,8 +722,9 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
     let Some(AreaInk { ink, silhouettes, plates }) = ink_apart(&mut raster, seen_pixels, &mut plates_limited)? else {
         return Ok((vec![], inks::Groups::default(), false));
     };
-    // Whether the part is whole, and whether what is cut off of it goes on in `seen`.
-    let whole = |part: Rect| {
+    // `seen` without its outermost pixels, which lie outside the scanned area.
+    let reached = seen_in.inflate(-1.0, -1.0);
+    let lies = |part: Rect| {
         let part = shrunk.transform_rect_bbox(part);
         // Cut off at a side of the crop inside the image.
         let cut = (part.x0 < 1.0 && around.x0 > 0.0 && around.x0 < seen.x0)
@@ -730,7 +734,12 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
         // Traced alone, what lies around `seen` ends at its sides.
         let past = if around == seen && seen != image { 1.0 } else { 0.0 };
         let all_around = part.x0 < seen_in.x0 + past && part.y0 < seen_in.y0 + past && part.x1 > seen_in.x1 - past && part.y1 > seen_in.y1 - past;
-        (!cut && !all_around, cut && !all_around && part.overlaps(seen_in))
+        let across = part.overlaps(reached)
+            && ((seen.x0 > image.x0 && part.x0 < reached.x0)
+                || (seen.y0 > image.y0 && part.y0 < reached.y0)
+                || (seen.x1 < image.x1 && part.x1 > reached.x1)
+                || (seen.y1 < image.y1 && part.y1 > reached.y1));
+        inks::InCrop { whole: !cut && !all_around, goes_on: cut && !all_around && part.overlaps(seen_in), across, all_around }
     };
     // The ink is the dark one of the raster as it is now.
     let dark = Ink::dark(ink.threshold);
@@ -739,17 +748,20 @@ pub(super) fn letters_around(source: &tr::Raster, seen: Rect, around: Rect, max:
         None => (outlines(dark_parts(&raster, dark.threshold)?), None),
     };
     let mut others = if !silhouettes && (ink.light || paints_light) {
-        match light {
-            Some(light) => inks::letters_from_outlines(&raster, dark, &parts, light, whole)?,
-            None => inks::letters(&raster, dark, &parts, whole)?,
-        }
+        let mut read = match light {
+            Some(light) => inks::letters_from_outlines(&raster, dark, &parts, light, lies)?,
+            None => inks::letters(&raster, dark, &parts, lies)?,
+        };
+        // A part all around `seen` is not read, so it does not show by itself that the crop cuts a letter on it.
+        read.across |= (around == seen || read.cut_letter) && parts.iter().any(|p| lies(p.bounding_box()).all_around);
+        read
     } else {
         inks::Groups::default()
     };
     others.light = (!silhouettes).then_some(!ink.light);
     others.limited |= plates_limited;
-    let goes_on = parts.iter().any(|p| whole(p.bounding_box()).1);
-    let mut letters = letters_near(parts, |part| whole(part).0, Some(seen_pixels), left_out)?;
+    let goes_on = parts.iter().any(|p| lies(p.bounding_box()).goes_on);
+    let mut letters = letters_near(parts, |part| lies(part).whole, Some(seen_pixels), left_out)?;
     let placed = Affine::translate(around.origin().to_vec2()) * shrunk;
     letters.iter_mut().chain(others.groups.iter_mut().flatten()).for_each(|p| p.apply_affine(placed));
     Ok((letters, others, goes_on))

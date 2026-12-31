@@ -10,13 +10,36 @@ pub(super) struct SysFallback {
     /// Counts the scans of the font folders: a search that a scan overtook doesn't record its miss.
     pub(super) scans: u64,
     /// Characters that went on to read every cataloged font file (and found nothing, or a face).
-    /// Each such search rereads the catalog, so only [`MAX_FILE_SEARCHES`] are made per scan.
+    /// Each such search checks every file and can read many, so only [`MAX_FILE_SEARCHES`] are made
+    /// per scan.
     pub(super) file_searches: u32,
+    /// Searches for shaping faces when no loaded face covers the character or the loaded choice
+    /// lacks shaping, counted separately from [`Self::file_searches`].
+    pub(super) shaping_searches: u32,
+    /// The scripts of [`SHAPED_SCRIPTS`] that no installed font lists in its `GSUB` table, found by
+    /// a shaping search.
+    pub(super) unshaped_scripts: std::collections::HashSet<unicode_script::Script>,
+    /// The characters a shaping search found no font for, though one lists their script.
+    pub(super) unshaped: std::collections::HashSet<char>,
+    /// What the font files searched so far cover.
+    pub(super) coverage: super::file_coverage::KeptCoverage,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SysFallback {
+    /// The font files changed: what no font was found for is looked for again, and a search under
+    /// way records nothing.
+    pub(super) fn forget_misses(&mut self) {
+        self.scans = self.scans.wrapping_add(1);
+        self.misses.clear();
+        self.unshaped_scripts.clear();
+        self.unshaped.clear();
+    }
 }
 
 /// The most characters searched for in the font files themselves between two scans of the font
 /// folders. Real text has a few uncovered characters; a document of thousands of distinct
-/// private-use code points would reread the whole catalog for each.
+/// private-use code points would check every cataloged file for each.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_FILE_SEARCHES: u32 = 1024;
 
@@ -59,6 +82,29 @@ pub(super) fn script_families(c: char) -> &'static [&'static str] {
         Script::Tamil => &["Nirmala UI", "Tamil Sangam MN", "Tamil MN", "Noto Sans Tamil", "Noto Sans Tamil UI", "Lohit Tamil", "Latha"],
         _ => &[],
     }
+}
+
+/// The scripts whose text needs shaping, with their OpenType `GSUB` script tags: fallback prefers a
+/// face whose `GSUB` table lists one of the tags over a face that only maps the characters.
+pub(super) const SHAPED_SCRIPTS: &[(unicode_script::Script, &[&[u8; 4]])] = {
+    use unicode_script::Script;
+    &[
+        (Script::Thai, &[b"thai"]),
+        (Script::Lao, &[b"lao "]),
+        (Script::Khmer, &[b"khmr"]),
+        (Script::Myanmar, &[b"mym2", b"mymr"]),
+        (Script::Devanagari, &[b"dev2", b"deva"]),
+        (Script::Gujarati, &[b"gjr2", b"gujr"]),
+        (Script::Tamil, &[b"tml2", b"taml"]),
+    ]
+};
+
+/// The `GSUB` script tags of character `c`'s script, when it is one of [`SHAPED_SCRIPTS`]; empty
+/// for other characters.
+pub(super) fn script_gsub_tags(c: char) -> &'static [&'static [u8; 4]] {
+    use unicode_script::UnicodeScript;
+    let script = c.script();
+    SHAPED_SCRIPTS.iter().find(|(shaped, _)| *shaped == script).map_or(&[], |(_, tags)| *tags)
 }
 
 /// Families tried (when installed) for characters the loaded fonts lack: CJK, symbols, emoji.
@@ -213,6 +259,8 @@ mod tests {
         assert_eq!(script_families('ह').first(), Some(&"Nirmala UI"));
         assert!(script_families('ह').contains(&"Noto Sans Devanagari"));
         assert!(script_families('a').is_empty());
+        assert_eq!(script_gsub_tags('क'), &[b"dev2", b"deva"]);
+        assert!(script_gsub_tags('a').is_empty());
     }
 
     /// Gujarati takes a font that draws it (macOS Gujarati Sangam MN, Windows Nirmala UI or Shruti).

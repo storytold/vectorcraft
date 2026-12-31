@@ -503,7 +503,7 @@ impl Renderer {
     }
 
     /// Run `draw`, which draws on pixels of its own rather than those of a supersampled frame: a hairline is
-    /// one of them wide, and thin shapes stay as they are ([`Self::widens`]).
+    /// one of them wide, and thin shapes stay as they are ([`Self::shows_thin`]).
     pub(crate) fn on_own_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
         let hairline = std::mem::replace(&mut self.hairline, 1.0);
         let result = draw(self);
@@ -558,6 +558,10 @@ impl Renderer {
         let Some(members) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) else {
             return symbols.shown_art_blends(n);
         };
+        // The brush art of its own strokes.
+        if symbols.shown_art_blends(n) {
+            return true;
+        }
         members.iter().any(|m| {
             m.visible
                 && !m.isolate

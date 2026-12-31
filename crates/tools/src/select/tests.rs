@@ -1,7 +1,53 @@
 use super::*;
 use crate::testutil::*;
-use vectorcraft_doc::{Document, NodeKind, Selection};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Selection};
 
+/// With key-object transforms enabled, the Selection tool's actual handle geometry and drag
+/// matrix use the key object's box. The default continues to use the complete selection box.
+#[test]
+fn selection_box_drag_uses_the_key_object_box_only_when_enabled() {
+    let (mut d, key) = doc_with_rect();
+    let second = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        1,
+        Node::path(second, craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art()),
+    )
+    .unwrap();
+    let mut selection = Selection::default();
+    selection.set([key, second]);
+    selection.key = Some(key);
+    let p = paint();
+
+    for (enabled, handle, destination, expected_scale) in
+        [(false, Point::new(400.0, 400.0), Point::new(500.0, 500.0), 4.0 / 3.0), (true, Point::new(200.0, 200.0), Point::new(300.0, 300.0), 2.0)]
+    {
+        let c = ToolContext {
+            transform_key_object_each: enabled,
+            smart_guides: false,
+            snap_to_point: false,
+            snap_to_grid: false,
+            ..cx(&d, &selection, &p)
+        };
+        assert_eq!(selection_box(&c).unwrap().rect, Rect::new(100.0, 100.0, 400.0, 400.0));
+        if enabled {
+            assert_eq!(shown_transform_box(&c).unwrap().rect, Rect::new(100.0, 100.0, 200.0, 200.0));
+            assert_eq!(shown_box(&c).unwrap().rect, selection_box(&c).unwrap().rect, "shape-widget bounds stay full-selection");
+        } else {
+            assert_eq!(shown_transform_box(&c), shown_box(&c));
+        }
+        assert!(crate::select::bbox_handle_at(&c, handle), "enabled={enabled}");
+        let mut tool = SelectionTool::default();
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Down, handle.x, handle.y)), vec![Action::Begin("Scale".into())]);
+        let preview = tool.pointer(&c, &ev(PointerKind::Drag, destination.x, destination.y));
+        assert!(
+            matches!(preview.as_slice(), [Action::Preview(command, params)] if command == "object.transform" && (params["matrix"][0].as_f64().unwrap() - expected_scale).abs() < 1e-9),
+            "enabled={enabled}: {preview:?}"
+        );
+    }
+}
+
+mod each;
 mod turned;
 
 /// #6618: the Selection tool isolates a live blend from a key or an intermediate step,
@@ -2255,6 +2301,7 @@ fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
     let inside = Point::new(125.0, 175.0);
     let press = tool.pointer(&cx, &ev(PointerKind::Down, inside.x, inside.y));
     assert!(press.is_empty(), "the interior away from the center is not a selection hit: {press:?}");
+    tool.pointer(&cx, &ev(PointerKind::Drag, inside.x + 10.0, inside.y + 10.0));
     assert!(matches!(tool.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
 }
 
@@ -2269,12 +2316,12 @@ fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_and_drags_it() 
     let mut t = SelectionTool::default();
     let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
     assert_eq!(down, vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))]);
-    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee starts");
 
     let mut picked = Selection::default();
     picked.add(id);
     let c = cx(&d, &picked, &p);
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 190.0, 170.0));
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee starts");
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["matrix"][4] == 40.0 && v["matrix"][5] == 20.0)), "{drag:?}");
 }
 
@@ -2290,6 +2337,7 @@ fn a_shape_without_a_shown_center_keeps_the_marquee_at_its_center() {
         let c = cx(d, &selection, &p);
         let mut t = SelectionTool::default();
         let down = t.pointer(&c, &PointerEvent { mods, ..ev(PointerKind::Down, at.x, at.y) });
+        t.pointer(&c, &PointerEvent { mods, ..ev(PointerKind::Drag, at.x + 10.0, at.y + 10.0) });
         down.is_empty() && matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. }))
     };
     let center = Point::new(150.0, 150.0);
@@ -3977,6 +4025,72 @@ fn marquee_rules_and_feedback_agree() {
     }
 }
 
+/// A press shows no marquee, and so no rule label, until the pointer has gone past the drag
+/// threshold in either direction. The marquee then stays for the rest of the drag, also near the
+/// press, where the release still counts as a click. The next press starts without one again.
+#[test]
+fn a_marquee_shows_only_once_the_drag_passes_the_threshold() {
+    let (d, _) = doc_with_rect();
+    let (s, paint) = (Selection::default(), paint());
+    let shown = |t: &SelectionTool, c: &ToolContext| {
+        t.overlays(c).iter().find_map(|o| if let Overlay::SelectionMarquee { rect, .. } = o { Some(*rect) } else { None })
+    };
+    let none = vec![Action::Exec("select.none".into(), json!({}))];
+    // The threshold is a distance on the screen.
+    for zoom in [0.5, 1.0, 4.0] {
+        let c = ToolContext { zoom, ..cx(&d, &s, &paint) };
+        let at = |kind, x: f64, y: f64| ev(kind, 20.0 + x / zoom, 20.0 + y / zoom);
+        for far in [(10.0, 0.0), (0.0, -10.0), (10.0, 10.0)] {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: the press");
+            // Less than 3 pixels wide and high, though the pointer is more than 3 pixels away.
+            t.pointer(&c, &at(PointerKind::Drag, 2.5, 2.5));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: a small move");
+            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 2.5, 2.5)), none, "zoom {zoom}: a click");
+
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            for (x, y) in [far, (1.0, 1.0)] {
+                t.pointer(&c, &at(PointerKind::Drag, x, y));
+                let rect = Rect::from_points(at(PointerKind::Down, 0.0, 0.0).pos, at(PointerKind::Drag, x, y).pos);
+                assert_eq!(shown(&t, &c), Some(rect), "zoom {zoom}: the drag at ({x}, {y})");
+            }
+            assert_eq!(t.pointer(&c, &at(PointerKind::Up, 1.0, 1.0)), none, "zoom {zoom}: back at the press");
+            t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+            assert_eq!(shown(&t, &c), None, "zoom {zoom}: the next press");
+        }
+        // From exactly 3 pixels on, the marquee shows and the release selects by it.
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &at(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&c, &at(PointerKind::Drag, 3.0, 0.0));
+        assert!(shown(&t, &c).is_some_and(|r| r.width() == 3.0 / zoom), "zoom {zoom}: at the threshold");
+        let out = t.pointer(&c, &at(PointerKind::Up, 3.0, 0.0));
+        assert_eq!(out, vec![Action::Exec("select.set".into(), json!({ "ids": [] }))], "zoom {zoom}: not a click");
+    }
+}
+
+/// E pressed before the pointer moves switches the rule, and the marquee shows that rule once the
+/// drag starts.
+#[test]
+fn e_before_the_drag_sets_the_rule_the_marquee_shows() {
+    let (d, _) = doc_with_rect();
+    let (s, paint) = (Selection::default(), paint());
+    let c = cx(&d, &s, &paint);
+    let marquees = |t: &SelectionTool| -> Vec<bool> {
+        t.overlays(&c).iter().filter_map(|o| if let Overlay::SelectionMarquee { enclosed, .. } = o { Some(*enclosed) } else { None }).collect()
+    };
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, 50.0, 50.0));
+    let e = ToolKey::Letter('e');
+    assert!(t.claims_key(&c, e));
+    assert!(t.key(&c, e, Mods::default()).is_empty());
+    assert_eq!(marquees(&t), Vec::<bool>::new(), "no marquee before the drag");
+    t.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0));
+    assert_eq!(marquees(&t), vec![true], "only what lies inside");
+    let out = t.pointer(&c, &ev(PointerKind::Up, 150.0, 150.0));
+    assert_eq!(out, vec![Action::Exec("select.set".into(), json!({ "ids": [] }))], "the rect is not all inside");
+}
+
 /// Screen direction survives view rotation; near the press's x position, the last mode is kept.
 #[test]
 fn directional_marquee_uses_screen_direction_and_a_dead_zone() {
@@ -5446,7 +5560,7 @@ fn a_double_click_in_a_blends_gap_acts_on_the_art_underneath() {
 }
 
 #[test]
-fn a_double_click_on_repeated_art_opens_its_style() {
+fn a_double_click_on_repeated_art_opens_its_options() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind, RepeatSpec};
     let mut doc = Document::new(200.0, 200.0);
@@ -5458,7 +5572,7 @@ fn a_double_click_on_repeated_art_opens_its_style() {
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::Repeat(repeat))).unwrap();
     let (selection, paint) = (Selection::default(), paint());
     let actions = SelectionTool::default().pointer(&cx(&doc, &selection, &paint), &ev(PointerKind::DoubleClick, 70.0, 70.0));
-    assert_eq!(actions, [Action::Dialog("repeaterStyle".into(), json!({ "id": id.0 }))]);
+    assert_eq!(actions, [Action::Dialog("repeaterOptions".into(), json!({ "id": id.0 }))]);
 }
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show
@@ -5636,6 +5750,82 @@ fn a_turned_objects_centre_point_stays_put() {
     d.node_mut(id).unwrap().transform(turn, false);
     let after = shown_centers(&cx(&d, &s, &p))[0].1;
     assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
+}
+
+/// The center point of a selected symbol instance is found again without measuring the symbol's art
+/// again.
+#[test]
+fn a_symbol_instances_center_point_keeps_the_measurements_of_its_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let art = d.remove(rect).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    let id = d.alloc_id();
+    let mut n = vectorcraft_doc::Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    n.edit_attrs(|a| a.show_center = Some(true));
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    let first = vectorcraft_doc::art_boxes_measured();
+    assert!(first > before, "the first time measures the art");
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the second time uses the kept measurements");
+}
+
+/// The center point of an unselected group that holds a symbol instance is pressed and labeled a
+/// second time without measuring the symbol's art again, as is an interior of the group away from
+/// that point.
+#[test]
+fn an_unselected_center_point_keeps_the_measurements_of_symbol_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let unfilled = d.remove(rect).unwrap();
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let art = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(art) });
+    let xf = Affine::translate((200.0, 140.0));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+    let id = d.alloc_id();
+    let mut group = Node::group(id, vec![unfilled, std::sync::Arc::new(instance)]);
+    group.edit_attrs(|a| a.show_center = Some(true));
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    // The instance widens the group from x 200 to 220, which moves its center from x 150 to 160.
+    let center = Point::new(160.0, 150.0);
+    let press = || assert_eq!(unselected_center_at(&c, center, c.point_tol(), false), Some((id, center)));
+    let label = || assert_eq!(SelectionTool::measure_hover_point(&c, center, c.tol(HOVER_REACH)), (None, Some((center, "center"))));
+    let away = || assert_eq!(SelectionTool::measure_hover_point(&c, Point::new(120.0, 180.0), c.tol(HOVER_REACH)), (None, None));
+    let measured = |f: &dyn Fn()| {
+        let before = vectorcraft_doc::art_boxes_measured();
+        f();
+        vectorcraft_doc::art_boxes_measured() - before
+    };
+    assert!(measured(&press) > 0, "the first press measures the art");
+    assert_eq!([measured(&press), measured(&label), measured(&away)], [0, 0, 0], "the next ones use the kept measurements");
+}
+
+/// An enclosing marquee measures the art of a symbol instance once for all of its moves.
+#[test]
+fn an_enclosing_marquee_keeps_the_measurements_of_symbol_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let art = d.remove(rect).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })).unwrap();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(inside(&c, Rect::new(90.0, 90.0, 210.0, 210.0), vec![id]), [id], "round the art");
+    let first = vectorcraft_doc::art_boxes_measured();
+    assert!(first > before, "the first move measures the art");
+    assert!(inside(&c, Rect::new(90.0, 90.0, 190.0, 210.0), vec![id]).is_empty(), "across the art");
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the next move uses the kept measurements");
 }
 
 /// The center point of an object inside a turned blend key takes a press where the key is drawn.
@@ -6187,6 +6377,31 @@ fn selection_edge_raster_margin_follows_a_placed_image() {
             assert_eq!(shears(160.0), background == "transparent" || clipping_mask, "{background}, clipped {clipping_mask}: on the image");
             assert!(shears(180.0), "{background}: beside the image");
         }
+    }
+}
+
+#[test]
+fn selection_edge_raster_margin_scales_group_and_layer_image_padding() {
+    use vectorcraft_doc::{Appearance, Effect};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for layer in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let id = d.alloc_id();
+        let child = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let mut n = if layer { Node::layer(id, "Image layer", vectorcraft_doc::LayerColor::Preset(0)) } else { Node::group(id, vec![]) };
+        n.children_mut().unwrap().push(std::sync::Arc::new(child));
+        n.appearance.effects = vec![
+            effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 16})),
+            effect("distort.transform", json!({"scaleH": 200, "scaleV": 200})),
+        ];
+        let parent = (!layer).then_some(d.layers[0].id);
+        d.insert(parent, 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        // The scaled art ends at x = 250. The image adds 32 points of padding.
+        assert!(over_raster_margin(&c, Point::new(274.0, 150.0)), "layer {layer}: inside the scaled padding");
+        assert!(!over_raster_margin(&c, Point::new(290.0, 150.0)), "layer {layer}: outside the image");
     }
 }
 

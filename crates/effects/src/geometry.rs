@@ -441,6 +441,18 @@ impl Carry {
         self.1.extend(more.1);
     }
 
+    /// The map that all the steps make together, the identity without any. `None` when a step moves
+    /// gradients from box to box, and when the pass left out a Transform effect ([`Self::skipped`]).
+    pub(crate) fn map(&self) -> Option<Affine> {
+        if self.skipped() {
+            return None;
+        }
+        self.0.iter().try_fold(Affine::IDENTITY, |all, step| match step {
+            CarryStep::Affine { m, .. } => Some(*m * all),
+            CarryStep::Boxes { .. } => None,
+        })
+    }
+
     /// Did the pass leave out a Transform effect that moves the art once ([`Self::hide_skipped`])?
     pub fn skipped(&self) -> bool {
         !self.1.is_empty()
@@ -1728,7 +1740,9 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             }
             #[cfg(test)]
             OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
-            match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
+            let miter_limit = num(p, "miterLimit", 4.0).clamp(1.0, 500.0);
+            let values = crate::offset::Values { rule: ctx.rule, delta: off, join: join(p, "joins"), miter_limit };
+            match crate::offset::offset_filled_kept(path, values) {
                 Ok(offset) => offset,
                 Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
                 // A path too complex to offset stays as it is (#4145), and the effect is incomplete.

@@ -53,6 +53,51 @@ fn text_of(result: &Value) -> String {
 }
 
 #[test]
+fn list_documents_tracks_the_current_sessions_tab_indices_without_editing() {
+    let mut s = Server::new(Box::new(Headless::new()));
+    let list = |s: &mut Server| {
+        let r = call(s, 1, "list_documents", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    let run = |s: &mut Server, command, params| {
+        let r = call(s, 2, "run_command", json!({"command":command,"params":params}));
+        assert_eq!(r["isError"], false, "{r}");
+    };
+    let inspect = |s: &mut Server| {
+        let r = call(s, 3, "doc_inspect", json!({}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    assert_eq!(list(&mut s), json!({"documents":[],"activeIndex":null}));
+    run(&mut s, "file.new", json!({"name":"First"}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First","dirty":false}],"activeIndex":0}));
+    // Once saved, the displayed tab title is its basename only, not its full
+    // path. The listing never returns the file's directory.
+    let temp = TempFolder::new("list-documents");
+    let path = temp.0.join("First.vectorcraft");
+    let save = call(&mut s, 4, "save_file", json!({"path":path}));
+    assert_eq!(save["isError"], false, "{save}");
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false}],"activeIndex":0}));
+    run(&mut s, "file.new", json!({"name":"Second"}));
+    run(&mut s, "shape.rectangle", json!({"x":0,"y":0,"width":10,"height":10}));
+    let before = inspect(&mut s);
+    let both = json!({"documents":[{"index":0,"title":"First.vectorcraft","dirty":false},{"index":1,"title":"Second","dirty":true}],"activeIndex":1});
+    assert_eq!(list(&mut s), both);
+    assert_eq!(inspect(&mut s), before, "listing neither activates nor creates an undo step");
+    run(&mut s, "document.move", json!({"from":1,"to":0}));
+    assert_eq!(
+        list(&mut s),
+        json!({"documents":[{"index":0,"title":"Second","dirty":true},{"index":1,"title":"First.vectorcraft","dirty":false}],"activeIndex":0})
+    );
+    run(&mut s, "document.activate", json!({"index":1}));
+    assert_eq!(inspect(&mut s)["title"], "First.vectorcraft");
+    assert_eq!(list(&mut s)["activeIndex"], 1);
+    run(&mut s, "file.close", json!({"index":1}));
+    assert_eq!(list(&mut s), json!({"documents":[{"index":0,"title":"Second","dirty":true}],"activeIndex":0}));
+}
+
+#[test]
 fn font_folder_warnings_appear_once_as_they_arrive() {
     let mut server = server();
     let mut warnings = vec!["Folder ID differs".to_owned(), "First font file is missing".to_owned()];
@@ -295,6 +340,7 @@ fn tool_schemas_are_valid() {
         "command_run",
         "command_batch",
         "doc_inspect",
+        "list_documents",
         "render_preview",
         "ui_inspect",
         "ui_screenshot",
@@ -310,7 +356,7 @@ fn tool_schemas_are_valid() {
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
+    assert_eq!(tools.len(), 35, "parity docs expect 35 MCP tools (list_documents: #10578)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
@@ -1317,6 +1363,126 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
     let error = first.expect_err("the lost reply must report uncertainty");
     assert!(error.contains("operation may have completed"), "{error}");
     assert!(next.is_ok(), "the next call must reconnect: {next:?}");
+}
+
+#[test]
+fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
+    let dir = TempFolder::new("remote-reconnect-folders");
+    let (given, other) = (dir.file("given"), dir.file("other"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let folder = given.to_str().unwrap();
+    for (folders, why) in [
+        (json!({"read_folder": other, "write_folder": other}), "uses other folders"),
+        (json!({"read_folder": null, "write_folder": null, "unrestricted": true}), "started without folders"),
+        (json!({"read_folder": folder, "write_folder": null}), "has no --automation-write-root"),
+        (json!({"read_folder": null, "write_folder": null}), "has no --automation-read-root"),
+    ] {
+        replacement_app_gets_no_call(&given, folders, why);
+    }
+}
+
+/// Connects to an app with the folder `given`, which another app then replaces, one that answers `agent.folders` with
+/// `folders`: the next call isn't sent to it, and its error has `why`.
+fn replacement_app_gets_no_call(given: &std::path::Path, folders: Value, why: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut remote = remote_after_first_app_closed(&listener, given);
+
+    listener.set_nonblocking(true).unwrap();
+    let app = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::yield_now(),
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        let question = read_remote_request(&mut reader, "agent.folders");
+        writeln!(&stream, "{}", json!({"id": question["id"], "ok": true, "result": folders})).unwrap();
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+    });
+    let pending = remote.call("document.inspect", json!({}));
+    drop(remote);
+    app.join().unwrap();
+    let error = pending.unwrap_err();
+    assert!(error.contains(why) && error.contains("`document.inspect`: nothing was sent"), "{error}");
+}
+
+fn read_remote_request(reader: &mut impl BufRead, method: &str) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], method);
+    request
+}
+
+fn answer_remote_folders(mut stream: &std::net::TcpStream, question: &Value, folder: &std::path::Path) {
+    let folder = folder.to_str().unwrap();
+    let result = json!({"read_folder": folder, "write_folder": folder});
+    writeln!(stream, "{}", json!({"id": question["id"], "ok": true, "result": result})).unwrap();
+}
+
+fn remote_after_first_app_closed(listener: &std::net::TcpListener, given: &std::path::Path) -> Remote {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let roots = AutomationRoots::new(&[given], &[given]).unwrap().unwrap();
+    let (remote, first) = signed_in(listener);
+    let given = given.to_path_buf();
+    let app = std::thread::spawn(move || {
+        let question = read_remote_request(&mut BufReader::new(&first), "agent.folders");
+        answer_remote_folders(&first, &question, &given);
+    });
+    let remote = remote.within(roots).unwrap();
+    app.join().unwrap();
+    wait_until_unusable(&remote);
+    remote
+}
+
+#[test]
+fn remote_waits_for_the_replacement_apps_folders_before_sending_a_call() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+
+    let dir = TempFolder::new("remote-replacement-folders");
+    let inner = dir.file("inner");
+    std::fs::create_dir(&inner).unwrap();
+    for canceled in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = remote_after_first_app_closed(&listener, &dir);
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let inner = inner.clone();
+        let app = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, &stream);
+            let question = read_remote_request(&mut reader, "agent.folders");
+            if canceled {
+                raise.cancel();
+                let mut line = String::new();
+                assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+            } else {
+                answer_remote_folders(&stream, &question, &inner);
+                let request = read_remote_request(&mut reader, "document.inspect");
+                writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            }
+        });
+        let reply = cancel::scope(&token, None, || remote.call("document.inspect", json!({})));
+        drop(remote);
+        if canceled {
+            let error = reply.unwrap_err();
+            assert!(error.contains("cancelled") && error.contains("`document.inspect`: nothing was sent"), "{error}");
+        } else {
+            assert_eq!(reply, Ok(json!(7)));
+        }
+        app.join().unwrap();
+    }
 }
 
 #[test]

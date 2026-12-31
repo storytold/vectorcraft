@@ -21,18 +21,22 @@ mod added;
 mod alternates;
 mod build;
 mod cache;
+mod candidates;
 mod composite;
 mod css_face;
 mod db;
 mod dirs;
 mod document;
 mod face;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_coverage;
 mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
 mod kern_order;
 mod lookup;
+mod mark_sets;
 mod names;
 mod opened;
 mod scan;
@@ -53,6 +57,7 @@ pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
+pub use candidates::PostscriptCandidates;
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
 #[cfg(test)]
@@ -683,7 +688,7 @@ mod image_cache_tests {
         // budget, so they're made here.
         let image = || {
             let blob = vectorcraft_doc::ImageBlob::png(vec![0; crate::bitmap::MAX_PNG_BYTES]);
-            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY }))
+            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY, from_other_glyph: false }))
         };
         let mut cache = GlyphCache::default();
         for gid in 0..20 {
