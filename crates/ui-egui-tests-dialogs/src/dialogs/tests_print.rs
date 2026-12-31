@@ -1879,6 +1879,35 @@ fn the_paper_chosen_in_setup_becomes_the_dialogs_size() {
 }
 
 #[test]
+fn a_custom_size_from_setup_near_a4_stays_custom() {
+    let (mut app, driver) = sheet_app(true);
+    let mut sheet = driver_sheet(Some((210_100, 297_000)), None);
+    // The driver rounded the width of the A4 it lists.
+    driver.sheet.set(Some(sheet));
+    press(&mut app, "Setup…");
+    pump(&mut app);
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "a4");
+    assert_eq!(app.run("print.printerSetup", json!({})).unwrap().get("custom"), None);
+    // The same size entered as a custom one.
+    sheet.custom = true;
+    driver.sheet.set(Some(sheet));
+    press(&mut app, "Setup…");
+    pump(&mut app);
+    pump(&mut app);
+    let shown = fields(&app);
+    assert_eq!(shown["media"], "custom");
+    assert!((shown["width"].as_f64().unwrap() - 595.56).abs() < 0.01 && (shown["height"].as_f64().unwrap() - 841.89).abs() < 0.01, "{shown}");
+    let answer = app.run("print.printerSetup", json!({})).unwrap();
+    assert_eq!(answer["custom"], true, "{answer}");
+    // An orientation changed alone names no paper, custom or not.
+    let mut turned = driver_sheet(None, Some(true));
+    turned.custom = true;
+    driver.sheet.set(Some(turned));
+    assert_eq!(app.run("print.printerSetup", json!({})).unwrap(), json!({"landscape": true}));
+}
+
+#[test]
 fn the_orientation_chosen_in_setup_becomes_the_dialogs_orientation() {
     let (mut app, driver) = sheet_app(true);
     set(&mut app, "autoRotate", json!(true));

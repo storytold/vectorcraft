@@ -490,27 +490,36 @@ fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
 fn upright_choice(p: &Paper, papers: &[Paper]) -> Option<String> {
     match own_media_choice(p, papers) {
         None => Some(format!("{PRINTER_PAPER}{}", p.key)),
-        Some(own) => own_media_upright(own, (p.width, p.height)).then(|| own.id().to_string()),
+        Some(own) => own_media_upright(own, (p.width, p.height), 0.5).then(|| own.id().to_string()),
     }
 }
 
-/// Whether `own` has this width and height, to within half a point.
-fn own_media_upright(own: Media, (width, height): (f64, f64)) -> bool {
-    own.size().is_some_and(|(w, h)| (w - width).abs() <= 0.5 && (h - height).abs() <= 0.5)
+/// Whether `own` has this width and height, each to within `within` points.
+fn own_media_upright(own: Media, (width, height): (f64, f64), within: f64) -> bool {
+    own.size().is_some_and(|(w, h)| (w - width).abs() <= within && (h - height).abs() <= within)
 }
+
+/// The most points a side of a custom paper in a Windows driver's settings differs from the size entered: the settings
+/// round it to a tenth of a millimeter, and a listed paper's side is rounded to a hundredth of a point.
+const CUSTOM_SHEET_ROUNDING: f64 = 0.15;
 
 /// The Size choice for a paper of `size` points: the nearest of the printer's `papers` within half a point on each side
 /// (a Windows driver's settings round a side to tenths of a millimeter or hundredths of an inch), else the dialog's own
-/// paper of that size, else Custom.
-fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
+/// paper of that size, else Custom. A `custom` size takes a paper only within [`CUSTOM_SHEET_ROUNDING`], since a custom
+/// size can be a tenth of a millimeter off a standard paper.
+fn choice_of_size(papers: &[Paper], size: (f64, f64), custom: bool) -> String {
+    let within = if custom { CUSTOM_SHEET_ROUNDING } else { 0.5 };
     let off = |p: &Paper| (p.width - size.0).abs().max((p.height - size.1).abs());
+    // The dialog's own paper that stands for a listed one prints at its own size.
+    let own_fits = |choice: &str| !custom || Media::from_name(choice).is_none_or(|own| own_media_upright(own, size, within));
     papers
         .iter()
-        .filter(|p| off(p) <= 0.5)
+        .filter(|p| off(p) <= within)
         .filter_map(|p| Some((off(p), upright_choice(p, papers)?)))
+        .filter(|(_, choice)| own_fits(choice))
         .min_by(|(a, _), (b, _)| a.total_cmp(b))
         .map(|(_, choice)| choice)
-        .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size)).map(|m| m.id().to_string()))
+        .or_else(|| Media::ALL.iter().copied().find(|m| own_media_upright(*m, size, within)).map(|m| m.id().to_string()))
         .unwrap_or_else(|| Media::Custom.id().to_string())
 }
 
@@ -520,7 +529,7 @@ fn choice_of_size(papers: &[Paper], size: (f64, f64)) -> String {
 /// off, and one the rows already have stays, flipped or not.
 fn set_sheet(fields: &mut DialogFields, papers: &[Paper], ppd: bool, sheet: &Value) {
     if !ppd && let Some(size) = sheet["width"].as_f64().zip(sheet["height"].as_f64()) {
-        let choice = choice_of_size(papers, size);
+        let choice = choice_of_size(papers, size, sheet["custom"].as_bool().unwrap_or(false));
         let custom = choice == Media::Custom.id();
         let sides = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
         if !custom || (sides.contains(&size.0) && sides.contains(&size.1)) {
@@ -2863,13 +2872,39 @@ mod plate_cache_tests {
         for side in [2.0, 14_500.0] {
             let sheet = json!({"width": 300.0, "height": side});
             assert_eq!(shown(false, sheet), own(Media::A5, Orientation::LandscapeFlipped), "Custom can't be {side} pt high");
+            let turned = json!({"width": 300.0, "height": side, "custom": true, "landscape": false});
+            assert_eq!(shown(false, turned), own(Media::A5, Orientation::Portrait), "the orientation is taken without the size");
         }
         let mut turning = fields_of(&PrintSettings { auto_rotate: true, ..kept.clone() }).unwrap();
         set_sheet(&mut turning, &[], false, &json!({"landscape": true}));
         assert_eq!((turning.bool("autoRotate"), turning.text("orientation")), (Some(false), Some(Orientation::LandscapeFlipped.id())));
         // 0.3 mm wider than A4 is not the A4 that the driver lists.
         let listed = Paper { key: "A4".into(), label: "A4".into(), width: 595.44, height: 841.68, hundredths: None, saved: false };
-        assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4)), Media::Custom.id());
+        assert_eq!(choice_of_size(&[listed], (210.3 * 72.0 / 25.4, 297.0 * 72.0 / 25.4), false), Media::Custom.id());
+    }
+
+    #[test]
+    fn a_custom_size_from_setup_takes_only_a_paper_of_that_size() {
+        let paper = |key: &str, width: f64, height: f64| Paper { key: key.into(), label: key.into(), width, height, hundredths: None, saved: false };
+        let mm = |width: f64, height: f64| (width * 72.0 / 25.4, height * 72.0 / 25.4);
+        let (wide, a4) = (mm(210.1, 297.0), mm(210.0, 297.0));
+        // The driver lists its A4 with the side rounded up to 210.1 mm, and the dialog's A4 that stands for it is 210 mm wide.
+        let rounded = [paper("A4", 595.56, 841.89)];
+        assert_eq!(choice_of_size(&rounded, wide, false), Media::A4.id());
+        assert_eq!(choice_of_size(&rounded, wide, true), Media::Custom.id());
+        // The same with the height rounded up to 297.1 mm.
+        let (tall, rounded) = (mm(210.0, 297.1), [paper("A4", 595.28, 842.17)]);
+        assert_eq!(choice_of_size(&rounded, tall, false), Media::A4.id());
+        assert_eq!(choice_of_size(&rounded, tall, true), Media::Custom.id());
+        // Without a list, the dialog's own A4.
+        assert_eq!(choice_of_size(&[], wide, false), Media::A4.id());
+        assert_eq!(choice_of_size(&[], wide, true), Media::Custom.id());
+        assert_eq!(choice_of_size(&[], a4, true), Media::A4.id());
+        // The settings hold a 104.775 x 241.3 mm envelope as 104.8 x 241.3 mm.
+        let envelope = [paper("Envelope", 297.0, 684.0)];
+        assert_eq!(choice_of_size(&envelope, mm(104.8, 241.3), true), "printer:Envelope");
+        assert_eq!(choice_of_size(&envelope, mm(104.9, 241.3), true), Media::Custom.id());
+        assert_eq!(choice_of_size(&envelope, mm(104.9, 241.3), false), "printer:Envelope");
     }
 
     #[test]

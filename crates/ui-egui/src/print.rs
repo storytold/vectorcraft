@@ -283,13 +283,17 @@ pub enum PrinterLookup<T> {
 }
 
 /// `print.printerSetup`'s answer for the paper and orientation changed in the printer's settings: `width` and `height`
-/// in points for another paper, `landscape` for another orientation. Null when neither changed.
+/// in points for another paper, with `custom: true` for a custom size, and `landscape` for another orientation. Null when
+/// neither changed.
 pub(crate) fn sheet_json(sheet: &DriverSheet) -> Value {
     let mut out = serde_json::Map::new();
     if let Some((width, height)) = sheet.size {
         let points = |um: u32| json!(f64::from(um) * 72.0 / 25_400.0);
         out.insert("width".into(), points(width));
         out.insert("height".into(), points(height));
+        if sheet.custom {
+            out.insert("custom".into(), true.into());
+        }
     }
     if let Some(landscape) = sheet.landscape {
         out.insert("landscape".into(), landscape.into());
