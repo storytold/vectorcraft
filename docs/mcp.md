@@ -33762,16 +33762,17 @@ Tools:
   `tool.setOption` gives an error for a value outside an option's range, of the wrong type, or a color not listed, and
   for any other option, and then sets none of the values. With `askRadius` on, a click on the second segment that finds
   a circle (with or without Shift) opens the Tangent Circle dialog (`tangentCircleRadius`) instead of drawing; a drag,
-  which sets the radius, draws at once. The dialog's Radius starts at the radius of the circle found, and each radius
+  which sets the radius, draws at once. The dialog's Diameter and Radius (`diameter` and `radius` for
+  `ui.dialog.set`) start at the size of the circle found, a change to either updates the other, and each radius
   previews the circle of that radius touching the second segments nearest the click, anywhere along the first segment
   (at the radius it opened with, the circle found). A radius that gives no circle there shows the note and leaves OK
   off, as do an edit to either segment's path after the click and another active document; a circle the target layer
   cannot take (locked or hidden) shows why and leaves OK off; a radius outside 0.01 to
-  1000000 pt, typed or set, shows the radius error and leaves OK off, except the radius the dialog opened with.
-  `ui.dialog.set` gives an error for a radius that is not a number. OK draws the circle in one undo
-  step, with `shape.circleThroughPoints`, and with `autoUpdateDefault` on also sets `radius` to the radius given when
-  it is in that range. Cancel draws nothing, leaves no undo step and
-  keeps the first segment picked.
+  1000000 pt, typed or set, shows the range of each field and leaves OK off, except the radius the dialog opened with.
+  `ui.dialog.set` gives an error for a diameter or radius that is not a number. OK draws the circle in one undo
+  step with `shape.circleThroughPoints` and adds no anchor points, even with Add Points to Existing Paths on.
+  With `autoUpdateDefault` on, OK also sets `radius` to the given radius if it is in that range.
+  Cancel draws nothing, leaves no undo step and keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
   screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
@@ -33925,8 +33926,10 @@ Commands:
   circles), when `circle` is past the last one, when `ids` names an object twice, when the shapes lie at one point or
   are too small for the radius, above 2,000 segments in all, and when the search for other shapes goes past its
   limits. → `{ids, found}` (`found`: how many circles touch the shapes). Tangent Circle… opens a dialog
-  (`ui.menuDialog {command}`, key `addon.pathtools.tangentCircle`) with the radius (used with two shapes selected; 36 pt to start), a
-  Circle menu (All, or one circle by number, as many as the last preview found) and Preview, which starts on.
+  (`ui.menuDialog {command}`, key `addon.pathtools.tangentCircle`) with Diameter and Radius fields (`diameter`, 72 pt
+  to start, and `radius`, 36 pt) for two selected shapes, a Circle menu (All, or one circle by number, as many as the
+  last preview found) and Preview, which starts on. A change to either field updates the other, and Preview and OK pass
+  `radius`. With three shapes the fields are disabled and the command omits `radius`.
 - `addon.pathtools.cornerSet {ids?, anchors?, items?, radius, kind?, every?, minAngle?, maxAngle?}` cuts live corners, the ones Direct Selection's
   corner widgets and the Corners dialog edit, as one undo step. `ids` (default: the selection) are the paths and
   `anchors` the anchor indices of each path's outline with no corners cut; without `anchors`, a path's direct-selected
