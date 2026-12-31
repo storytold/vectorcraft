@@ -1005,6 +1005,7 @@ impl Interp<'_> {
     fn set_type(&mut self, s: &[u8], at: Point, draw: Draw) -> Res<Vec2> {
         self.spend(s.len() as u64)?;
         self.with_named_chars(s, |it, codes| {
+            it.note_drawn(Unsure { unread_name: codes.unread_name, ..Unsure::default() }, draw);
             let typed = Typed::of(&codes.text, &codes.codes, false);
             if typed.in_place {
                 return it.set_type_part(&typed, at, draw);
@@ -1013,21 +1014,19 @@ impl Interp<'_> {
             if draw == Draw::No {
                 return Ok(moved);
             }
-            // Each group is outlined alone, where `show` places it: past the joined letters before it.
-            let size = t.runs.first().map_or(1.0, |run| run.style.size);
+            let (_, f1) = it.font()?;
+            let size = t.runs.first().map_or(1.0, |r| r.style.size);
             let natural = advances(&typed, &layout, None, size);
             drop(layout);
-            let (_, f1) = it.font()?;
             let mut pen = at;
-            let mut k = 0;
+            let mut natural = natural.iter();
             let mut chars = codes.text.chars();
             for (range, n) in code_groups(&codes.text, &codes.codes) {
                 let part = take_chars(&mut chars, n);
                 let own = codes.codes.get(range).unwrap_or_default();
                 it.set_type_part(&Typed::of(part, own, false), pen, draw)?;
-                let width = natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>()) / size;
-                pen += f1 * Point::new(width, 0.0) - f1 * Point::ZERO;
-                k += n;
+                let along = natural.by_ref().take(n).sum::<f64>() / size;
+                pen += f1 * Point::new(along, 0.0) - f1 * Point::ZERO;
             }
             it.g.cur = Some(it.xf() * (at + moved));
             Ok(moved)
@@ -1057,7 +1056,7 @@ impl Interp<'_> {
     /// their codes' names), none for the name of a character that never shows
     /// ([`super::glyph_list::never_shows`]), else the code read as Latin-1. Control characters are left out.
     fn named_chars(&mut self, s: &[u8], extra: &mut usize) -> Res<Decoded> {
-        let mut codes = Decoded { text: String::with_capacity(s.len()), codes: Vec::with_capacity(s.len()) };
+        let mut codes = Decoded { text: String::with_capacity(s.len()), codes: Vec::with_capacity(s.len()), unread_name: false };
         let latin = |code: u8| Some(char::from(code)).filter(|c| !c.is_control());
         let Some(font) = self.g.font.clone() else {
             for &code in s {
@@ -1092,7 +1091,10 @@ impl Interp<'_> {
                     }
                     // The name says a character, but none that shows.
                     None if glyph_char(n).is_some() => codes.push(value, None),
-                    None => codes.push(value, latin(code)),
+                    None => {
+                        codes.unread_name |= !super::glyph_list::names_nothing(n);
+                        codes.push(value, latin(code));
+                    }
                 },
             }
         }
@@ -1157,24 +1159,38 @@ impl Interp<'_> {
         Ok(vectorcraft_text::layout(db, t))
     }
 
-    /// [`Self::set_text_in`] for characters the file places one by one: where the layout joins
-    /// characters in a ligature, the type is set without ligatures, so each character has its own
-    /// advance.
+    /// [`Self::set_text_in`] for codes the file places one by one: characters of different codes that the
+    /// layout joins in a ligature are set without it, so each code has its own advance. A ligature of one
+    /// code's characters stays.
     fn set_placed_text(&mut self, typed: &Typed, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
         let (mut t, mut layout, mut moved) = self.set_text_in(typed, at, vertical)?;
         let size = t.runs.first().map_or(1.0, |run| run.style.size);
-        for feature in ["-liga", "-rlig"] {
-            if !has_ligature(typed, &layout, feature == "-rlig") {
-                break;
-            }
-            for run in &mut t.runs {
-                run.style.features.push(feature.into());
-            }
-            layout = self.lay_out(&mut t)?;
+        if self.split_ligatures(typed, &mut t, &mut layout, true)? {
             t.cached_bounds = Some(layout.bounds);
             moved = layout_move(self.font()?.1, &layout, size, vertical);
         }
         Ok((t, layout, moved))
+    }
+
+    /// Set the characters of `t`, type `typed` laid out as `layout`, without the ligatures that join
+    /// characters of different codes, and lay it out again, with the widths of the font ([`Self::lay_out`])
+    /// when `unkerned`. Were there any?
+    fn split_ligatures(&mut self, typed: &Typed, t: &mut TextObject, layout: &mut TextLayout, unkerned: bool) -> Res<bool> {
+        let mut split = false;
+        for feature in ["-liga", "-rlig"] {
+            let joined = ligatures_across_codes(typed, layout);
+            if joined.is_empty() {
+                break;
+            }
+            self.spend(layout_work(typed.text.len()))?;
+            // Each range can end two runs, and each run has a copy of the style and its paint.
+            let run = size_of::<vectorcraft_doc::TextRun>() + run_paint_bytes(t);
+            self.spend_bytes(run.saturating_mul(joined.len().saturating_mul(2) + 1))?;
+            t.runs = with_feature(std::mem::take(&mut t.runs), &joined, feature);
+            *layout = if unkerned { self.lay_out(t)? } else { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t) };
+            split = true;
+        }
+        Ok(split)
     }
 
     /// `show`: point type at the current point, which moves past it.
@@ -1201,7 +1217,10 @@ impl Interp<'_> {
             let codes = plain_codes(glyphs, s);
             return self.show_chars(plain, &codes, s, spacing);
         }
-        self.with_named_chars(s, |it, codes| it.show_chars(None, codes, s, spacing))
+        self.with_named_chars(s, |it, codes| {
+            it.note_drawn(Unsure { unread_name: codes.unread_name, ..Unsure::default() }, Draw::Fill);
+            it.show_chars(None, codes, s, spacing)
+        })
     }
 
     /// `glyphshow` of glyph `name`, which says characters `text`, in a font that isn't a Type 3 font:
@@ -1535,19 +1554,22 @@ impl Interp<'_> {
         let codes = typed.codes;
         let stretches = ordered_stretches(&typed, moves, &natural, size, vertical, kept);
         let mut pushed = 0;
-        // Each stretch has a copy of the paint.
-        let copied = run_paint_bytes(&t);
         // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
         // have changed the paint and the matrix since.
         let (mut whole, blank) = if stretches.len() == 1 {
             (Some((t, natural, typed)), None)
         } else {
             let mut t = t;
+            t.runs.truncate(1);
             for run in &mut t.runs {
                 run.text.clear();
+                // Those of [`Self::split_ligatures`], which each stretch has for its own characters.
+                run.style.features.clear();
             }
             (None, Some(t))
         };
+        // Each stretch has a copy of the paint.
+        let copied = whole.as_ref().map(|(t, ..)| t).or(blank.as_ref()).map_or(0, run_paint_bytes);
         let mut chars = typed_text.chars();
         for stretch in stretches {
             let part = take_chars(&mut chars, stretch.chars);
@@ -1567,7 +1589,8 @@ impl Interp<'_> {
                         run.text.clone_from(&typed.text);
                     }
                     typed.direct(&mut t);
-                    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+                    let mut layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+                    self.split_ligatures(&typed, &mut t, &mut layout, false)?;
                     t.cached_bounds = Some(layout.bounds);
                     let widths = widths.map(|w| w.part(stretch.codes.clone()));
                     let natural = advances(&typed, &layout, widths, size);
@@ -1575,7 +1598,9 @@ impl Interp<'_> {
                 }
                 (None, None) => break,
             };
-            let mut kept_bytes = copied;
+            // The type of a stretch has more runs than its blank when it has split ligatures.
+            let mut kept_bytes = run_paint_bytes(&t);
+            self.keep(kept_bytes.saturating_sub(copied))?;
             let own_moves = moves.get(stretch.codes.clone()).unwrap_or_default();
             if kept {
                 super::file_fonts::mark(&mut t);
@@ -1844,20 +1869,64 @@ impl Interp<'_> {
     }
 }
 
-/// Find letters that share a glyph, optionally only across code boundaries.
-fn has_ligature(typed: &Typed, layout: &TextLayout, across_codes: bool) -> bool {
+/// The bytes of the characters of `typed` that share a glyph of `layout` with a letter of another code, in
+/// order, with neighboring ones together.
+fn ligatures_across_codes(typed: &Typed, layout: &TextLayout) -> Vec<Range<usize>> {
     use vectorcraft_text::retype::is_nonspacing_mark;
 
     let starts: HashSet<usize> = layout.glyphs.iter().map(|g| g.byte).collect();
-    let mut letters = typed.text.char_indices().skip(1);
-    if !across_codes {
-        return letters.any(|(byte, c)| !is_nonspacing_mark(c) && !starts.contains(&byte));
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut add = |bytes: Range<usize>| match found.last_mut() {
+        Some(last) if last.end == bytes.start => last.end = bytes.end,
+        _ => found.push(bytes),
+    };
+    // The first byte of the characters that share a glyph, whether a code starts inside them, and
+    // whether a letter follows that start.
+    let (mut from, mut crossed, mut joined) = (0, false, false);
+    for ((byte, c), start) in typed.text.char_indices().zip(typed.code_starts()) {
+        if byte == 0 || starts.contains(&byte) {
+            if joined {
+                add(from..byte);
+            }
+            (from, crossed, joined) = (byte, false, false);
+        } else {
+            crossed |= start;
+            joined |= crossed && !is_nonspacing_mark(c);
+        }
     }
-    let mut crossed = false;
-    letters.zip(typed.code_starts().skip(1)).any(|((byte, c), start)| {
-        crossed = (crossed || start) && !starts.contains(&byte);
-        crossed && !is_nonspacing_mark(c)
-    })
+    if joined {
+        add(from..typed.text.len());
+    }
+    found
+}
+
+/// `runs` with OpenType feature `feature` added to the characters in `ranges`, which are in order and
+/// don't overlap.
+fn with_feature(runs: Vec<vectorcraft_doc::TextRun>, ranges: &[Range<usize>], feature: &str) -> Vec<vectorcraft_doc::TextRun> {
+    let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
+    let mut ranges = ranges.iter().peekable();
+    let mut at = 0;
+    for run in runs {
+        let end = at + run.text.len();
+        let mut from = at;
+        while from < end {
+            while ranges.next_if(|r| r.end <= from).is_some() {}
+            let (to, inside) = match ranges.peek() {
+                Some(r) if r.start <= from => (r.end.min(end), true),
+                Some(r) => (r.start.min(end), false),
+                None => (end, false),
+            };
+            let mut style = run.style.clone();
+            if inside {
+                style.features.push(feature.into());
+            }
+            let text = run.text.get(from - at..to - at).unwrap_or_default().to_string();
+            out.push(vectorcraft_doc::TextRun { text, style, inline: run.inline.clone() });
+            from = to;
+        }
+        at = end;
+    }
+    out
 }
 
 /// How far type at size `size` in a font of matrix `f1`, laid out as `layout`, moves the current point (user
@@ -3204,9 +3273,9 @@ struct CodeLine<'a> {
     xf: Affine,
 }
 
-/// Count the bytes of paint in a copy of the first run.
+/// Count the bytes of paint in a copy of the runs.
 fn run_paint_bytes(t: &TextObject) -> usize {
-    t.runs.first().map_or(0, |r| super::graphics::paint_bytes(&r.style.fill))
+    t.runs.iter().map(|r| super::graphics::paint_bytes(&r.style.fill)).sum()
 }
 
 /// Codes [`Interp::show_codes`] sets as one text object ([`stretches`]).
@@ -3396,17 +3465,18 @@ fn tracking_targets(typed: &Typed, moves: &[Move], natural: &[f64]) -> (Vec2, Ve
 
 /// Apply tracking in typing order and count copied paint.
 fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks: Vec<f64>, kept_bytes: &mut usize) -> Res {
-    if tracks.iter().any(|t| *t != 0.0)
-        && let Some(run) = t.runs.first().cloned()
-    {
-        let copied = super::graphics::paint_bytes(&run.style.fill);
+    if tracks.iter().any(|t| *t != 0.0) {
+        let before = run_paint_bytes(t);
         let mut runs: Vec<vectorcraft_doc::TextRun> = Vec::new();
-        for (c, tr) in typed.text.chars().zip(typed.as_typed(tracks)) {
+        let letters = t.runs.iter().flat_map(|run| run.text.chars().map(move |c| (run, c)));
+        for ((run, c), tr) in letters.zip(typed.as_typed(tracks)) {
             // The other characters are within reach, but for how the stretch is laid out alone.
             let tr = tr.clamp(*TRACKING.start(), *TRACKING.end());
             match runs.last_mut() {
-                Some(last) if last.style.tracking == tr => last.text.push(c),
+                // The runs of split ligatures differ only in their features.
+                Some(last) if last.style.tracking == tr && last.style.features == run.style.features => last.text.push(c),
                 _ => {
+                    let copied = super::graphics::paint_bytes(&run.style.fill);
                     it.keep(copied)?;
                     it.spend_bytes(copied)?;
                     *kept_bytes += copied;
@@ -3419,9 +3489,9 @@ fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks
             }
         }
         t.runs = runs;
-        // The run they replace no longer counts.
-        it.unalloc(copied);
-        *kept_bytes -= copied;
+        // The runs they replace no longer count.
+        it.unalloc(before);
+        *kept_bytes -= before;
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     }
     Ok(())
@@ -3653,7 +3723,7 @@ pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
 pub(super) const LOSSES: [&str; 8] =
     [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, UNREAD_NAMES, TOO_MANY_TABLES, OTHER_OUTLINES];
 
-/// The warning for type of a legacy `.ai` file whose encoding has glyph names that say no letter.
+/// The warning for type whose encoding has glyph names that say no letter, in an EPS or legacy `.ai` file.
 pub(super) const UNREAD_NAMES: &str = "type whose glyph names couldn't be read may show other characters";
 
 /// The warning for a TrueType font in the file past [`super::type42::MAX_TABLES`].
