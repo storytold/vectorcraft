@@ -1,9 +1,11 @@
 # Windows saves keep permissions and refuse changed names
 
 - A save on Windows keeps the access control list, attributes, creation time and named streams of the
-  file it replaces. A file that denies writing is not replaced.
-- A save or export to a name that Windows would change (a colon, a dot or space at the end, a device
-  name) is refused with the reason.
+  file it replaces. A file that denies writing is not replaced. When the replacement cannot be finished,
+  the error names the file that has the new content. `vectorcraft-cli thumbnail` replaces its output in
+  the same way.
+- A save or export to a name that Windows would change (a colon, a dot or space at the end, a folder
+  name with a dot at its end, a device name) is refused with the reason.
 - A save to a file that another program holds open reports the system's error for that and not
   `READ_ONLY_LOCATION`.
 - An open that fails names the copies that a save cut short left of a file with that name.

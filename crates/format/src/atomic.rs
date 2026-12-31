@@ -78,6 +78,12 @@ pub fn overwrite_cut_short(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<OverwriteError>())
 }
 
+/// Reports whether `error` names the file that has the new content of the write that failed. That file
+/// can be the temporary one, so the caller does not remove it.
+pub fn names_kept_content(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<OverwriteError>())
+}
+
 #[derive(Debug)]
 struct WrittenError {
     path: PathBuf,
@@ -675,8 +681,8 @@ fn write_atomic_staged(
             #[cfg(not(windows))]
             let _ = keep_permissions(target, &tmp);
             let Err(e) = rename(&tmp, target) else { return sync_written_parent(target) };
-            // Both contents are kept under other names, and nothing is at the target's.
-            if e.get_ref().is_some_and(|e| e.is::<RecoveryError>()) {
+            // The new content is in the file that the error names, and may not be in `tmp`.
+            if names_kept_content(&e) {
                 return Err(e);
             }
             e

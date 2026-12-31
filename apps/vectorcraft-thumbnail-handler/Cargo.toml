@@ -35,3 +35,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-core = "0.62"
+
+# The file outside this crate that its build script compiles, for CI's test selection.
+[package.metadata.craft]
+reads = ["packaging/windows/version_resource.rs"]

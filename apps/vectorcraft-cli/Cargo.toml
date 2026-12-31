@@ -75,4 +75,5 @@ reads = [
     "apps/vectorcraft/src/system_fonts.rs",
     "apps/vectorcraft/src/windows_cores.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "packaging/windows/version_resource.rs",
 ]

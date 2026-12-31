@@ -9494,7 +9494,8 @@ rules for these objects:
   cannot be kept; on a volume that refuses Unix permissions (SMB, FAT) the update still goes through. The packet is flushed to the disk before the temporary file takes the file's
   name. With `XMPConst.CLOSE_UPDATE_SAFELY`, `closeFile()` writes only
   through a temporary file, and where the script may not make one it throws `Script file could not be written` and
-  leaves the file as it is. A failed write throws and keeps the file open with its packet. While an open `File` of the same file holds changes it has not written, `closeFile()` throws
+  leaves the file as it is. A failed write throws and keeps the file open with its packet. When the packet of a failed
+  write is left in another file (on Windows), the error names that file after `Script file could not be written: `. While an open `File` of the same file holds changes it has not written, `closeFile()` throws
   `Script file could not be written` and the `File` keeps its changes. `getXMP`, `getPacketInfo`, `getFileInfo` and `canPutXMP` are available.
   `getPacketInfo().writeable` is false for a packet whose trailer has `end="r"`; a `.xmp` file with such a packet still takes
   `putXMP`, since the whole file is replaced. An `XMPFile` is open only in the

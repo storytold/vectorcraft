@@ -33,33 +33,65 @@ pub(crate) fn writable(target: &Path) -> io::Result<()> {
 
 /// Give the closed file `tmp` the access control list, attributes, creation time and named streams of
 /// `target`, which stays as it is. Nothing to keep when `target` isn't there. An error when `target`
-/// denies writing or any of them can't be kept. `tmp` keeps its content when the copy back succeeds.
-/// If the copy back fails, the second name holds the content.
+/// denies writing or any of them can't be kept. `tmp` then still has its content, or the error names
+/// the file that has it.
 pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
+    take_over(target, tmp).map_err(Stopped::into_error)
+}
+
+/// Why [`take_over`] stopped.
+struct Stopped {
+    error: io::Error,
+    /// The one file that has the whole content of the temporary file, when that file does not.
+    only_at: Option<PathBuf>,
+}
+
+impl From<io::Error> for Stopped {
+    fn from(error: io::Error) -> Self {
+        Stopped { error, only_at: None }
+    }
+}
+
+impl Stopped {
+    /// The error for the caller. It names the file at `only_at`, which stays.
+    fn into_error(self) -> io::Error {
+        let Some(only_at) = self.only_at else { return self.error };
+        let why = format!("{} (the new content is kept in {})", self.error, keep_whole(&only_at).display());
+        io::Error::new(self.error.kind(), RecoveryError(why))
+    }
+}
+
+/// [`keep_permissions`], with the place of the content apart from the error.
+fn take_over(target: &Path, tmp: &Path) -> Result<(), Stopped> {
     if let Err(e) = std::fs::symlink_metadata(target) {
-        return if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
+        return if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e.into()) };
     }
     writable(target)?;
     // The documentation of `ReplaceFileW` does not list the hidden attribute.
     let attributes = winsafe::GetFileAttributes(&text(target)?).map_err(os_error)?;
     let set_attributes = |file: &Path| winsafe::SetFileAttributes(&text(file)?, attributes).map_err(os_error);
     if !has_access_lists(target) {
-        return set_attributes(tmp);
+        return Ok(set_attributes(tmp)?);
     }
     let other = temp_path(target)?;
     std::fs::hard_link(target, &other)?;
     if let Err(error) = replace_file(&other, tmp, None) {
         let _ = std::fs::remove_file(&other);
-        return Err(error);
+        return Err(error.into());
     }
-    if let Err(error) = std::fs::rename(&other, tmp) {
-        let copied = std::fs::copy(&other, tmp).and_then(|_| OpenOptions::new().write(true).open(tmp)).and_then(|file| sync_file(&file));
-        if copied.is_ok() {
-            let _ = std::fs::remove_file(&other);
-        }
-        return Err(error);
-    }
-    set_attributes(tmp)
+    move_back(&other, tmp)?;
+    Ok(set_attributes(tmp)?)
+}
+
+/// Gives `other`, which has the whole new content, the free name `tmp`. When it can't be renamed, the
+/// result is an error, with the content copied to `tmp` or, when that fails too, left at `other` only.
+fn move_back(other: &Path, tmp: &Path) -> Result<(), Stopped> {
+    let Err(error) = std::fs::rename(other, tmp) else { return Ok(()) };
+    let copied = std::fs::copy(other, tmp).and_then(|_| OpenOptions::new().write(true).open(tmp)).and_then(|file| sync_file(&file));
+    // Best effort: one whole copy is enough, and a partial one is of no use.
+    let (extra, only_at) = if copied.is_ok() { (other, None) } else { (tmp, Some(other.to_path_buf())) };
+    let _ = std::fs::remove_file(extra);
+    Err(Stopped { error, only_at })
 }
 
 /// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps, so that
@@ -67,12 +99,19 @@ pub fn keep_permissions(target: &Path, tmp: &Path) -> io::Result<()> {
 /// is a plain new file, with the permissions its folder gives it until [`put`].
 pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
-    if keep_permissions(target, tmp).is_ok() {
-        // The save takes the zone mark that the document has at replacement time.
-        let _ = std::fs::remove_file(zone_mark(tmp));
-        if let Ok(file) = OpenOptions::new().write(true).open(tmp) {
-            return Ok(file);
+    match take_over(target, tmp) {
+        Ok(()) => {
+            // The save takes the zone mark that the document has at replacement time.
+            let _ = std::fs::remove_file(zone_mark(tmp));
+            if let Ok(file) = OpenOptions::new().write(true).open(tmp) {
+                return Ok(file);
+            }
         }
+        // Nothing is written yet, so the file left there is empty.
+        Err(Stopped { only_at: Some(empty), .. }) => {
+            let _ = std::fs::remove_file(empty);
+        }
+        Err(_) => {}
     }
     // Best effort: `create_private` reports a file that is still there.
     let _ = std::fs::remove_file(tmp);
@@ -87,10 +126,15 @@ fn zone_mark(file: &Path) -> PathBuf {
 
 /// Put the closed file `tmp` in place of `target`, with what [`keep_permissions`] keeps as `target` has
 /// it now: its access control list may have changed while `tmp` was written. A `target` that denies
-/// writing is not replaced. An error leaves `target` as it was, or names where both contents are kept.
+/// writing is not replaced. An error leaves `target` as it was and the new content in `tmp`, unless it
+/// names the files that have them ([`crate::names_kept_content`]).
 pub fn put(tmp: &Path, target: &Path) -> io::Result<()> {
     writable(target)?;
-    if keep_permissions(target, tmp).is_ok() { std::fs::rename(tmp, target) } else { put_with_backup(tmp, target) }
+    match take_over(target, tmp) {
+        Ok(()) => std::fs::rename(tmp, target),
+        Err(stopped) if stopped.only_at.is_some() => Err(stopped.into_error()),
+        Err(_) => put_with_backup(tmp, target),
+    }
 }
 
 /// [`put`] by `ReplaceFileW` on `target` itself. The old file has the backup's name in between, so a
@@ -293,6 +337,23 @@ mod tests {
         assert!(crate::read_only_location(&refused), "{refused:?}");
         assert_eq!((std::fs::read(&path).unwrap(), access(&path)), (b"old".to_vec(), own));
         assert_eq!(names(&dir), ["doc.vectorcraft"]);
+    }
+
+    /// Content that can be neither renamed nor copied back stays in a file, and the error names it.
+    // test-lint: allow never-run Windows only; windows-tests.yml runs it every day on main
+    #[test]
+    fn content_that_cannot_be_moved_back_is_named() {
+        let dir = vectorcraft_testkit::TempDir::new("windows-move-back");
+        let (tmp, other) = (dir.join("a.tmp"), dir.join("b.tmp"));
+        // No file can take the name of a folder with a file in it.
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(tmp.join("inside"), b"").unwrap();
+        std::fs::write(&other, b"new").unwrap();
+        let error = move_back(&other, &tmp).unwrap_err().into_error();
+        assert!(crate::names_kept_content(&error), "{error:?}");
+        let kept = dir.join("b.new");
+        assert!(error.to_string().contains(&*kept.to_string_lossy()), "{error}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
     }
 
     /// Where no second name of the file can be made, the file itself is replaced, with the same things
