@@ -2177,47 +2177,57 @@ fn pdf_does_not_warn_of_the_only_image_of_an_isolated_path() {
     }
 }
 
-/// A stroke of no weight draws the white background of its Rasterize effect, so its image loses the
-/// Multiply mode of the stroke. Without a background it draws nothing.
+/// A stroke of no weight draws the white background of its Rasterize effect as an image beside the path of
+/// the fill, on either side of it, and each of the two keeps its blend mode. Without a background the
+/// stroke draws nothing, and one image holds what the path draws.
 #[test]
-fn pdf_warns_of_a_blended_stroke_of_no_weight_with_a_white_rasterize() {
-    let multiply = vectorcraft_color::BlendMode::Multiply;
-    for (what, blend, fx, warnings) in [
-        ("a Multiply stroke", multiply, vec![white_rasterize()], 1),
-        ("a Normal stroke", Default::default(), vec![white_rasterize()], 0),
-        ("a Multiply stroke without a background", multiply, vec![Effect { params: json!({}), ..white_rasterize() }], 0),
+fn a_fill_stays_a_path_beside_the_image_of_a_stroke_of_no_weight() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+
+    let clear = || Effect { params: json!({}), ..white_rasterize() };
+    for (what, fill, stroke, below, fx, drawn) in [
+        ("a Multiply stroke", Normal, Multiply, false, white_rasterize(), vec![("path", Normal), ("image", Multiply)]),
+        ("a Multiply fill", Multiply, Normal, false, white_rasterize(), vec![("path", Multiply), ("image", Normal)]),
+        ("a stroke below the fill", Normal, Normal, true, white_rasterize(), vec![("image", Normal), ("path", Normal)]),
+        ("a stroke without a background", Normal, Multiply, false, clear(), vec![("image", Normal)]),
     ] {
         let (mut d, mut n) = over_blue_square(false);
-        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
-        stroke.blend = blend;
-        stroke.effects = fx;
-        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        n.appearance.fill_mut().unwrap().blend = fill;
+        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        row.blend = stroke;
+        row.effects = vec![fx];
+        n.appearance.items.insert(usize::from(!below), AppearanceItem::Stroke(row));
+        let id = n.id;
         add(&mut d, n);
-        assert_eq!(blend_warnings(&d), warnings, "{what}");
+
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut written = vec![];
+        flat.node(id).unwrap().walk(&mut |n| match n.kind {
+            NodeKind::Path { .. } => written.push(("path", n.blend)),
+            NodeKind::Image(_) => written.push(("image", n.blend)),
+            _ => {}
+        });
+        assert_eq!(written, drawn, "{what}");
+        assert_eq!(blend_warnings(&d), 0, "{what}");
     }
 }
 
-/// The image of a path has the blend mode of its fill or stroke when no other one draws: also that of a
-/// stroke of no weight with a white Rasterize background, and not that of a fill beside such a stroke.
+/// The image of a path has the blend mode of its stroke of no weight with a white Rasterize background
+/// when no other fill or stroke draws.
 #[test]
 fn the_image_of_a_path_blends_as_the_only_row_that_draws() {
     let multiply = vectorcraft_color::BlendMode::Multiply;
-    for (fill, stroke, image, warnings) in [(false, multiply, multiply, 0), (true, Default::default(), Default::default(), 1)] {
-        let (mut d, mut n) = over_blue_square(false);
-        n.appearance.fill_mut().unwrap().blend = multiply;
-        if !fill {
-            n.appearance.items.clear();
-        }
-        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
-        row.blend = stroke;
-        row.effects = vec![white_rasterize()];
-        n.appearance.items.push(AppearanceItem::Stroke(row));
-        let id = n.id;
-        add(&mut d, n);
-        let flat = crate::flatten_raster_effects(&d).unwrap();
-        assert_eq!(flat.node(id).unwrap().blend, image, "with a fill: {fill}");
-        assert_eq!(blend_warnings(&d), warnings, "with a fill: {fill}");
-    }
+    let (mut d, mut n) = over_blue_square(false);
+    let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+    row.blend = multiply;
+    row.effects = vec![white_rasterize()];
+    n.appearance.items.clear();
+    n.appearance.items.push(AppearanceItem::Stroke(row));
+    let id = n.id;
+    add(&mut d, n);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!(flat.node(id).unwrap().blend, multiply);
+    assert_eq!(blend_warnings(&d), 0);
 }
 
 /// PDF export warns only when artwork with nonzero opacity uses the symbol or pattern.
