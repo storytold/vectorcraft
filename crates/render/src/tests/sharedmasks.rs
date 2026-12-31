@@ -4,9 +4,49 @@
 use crate::*;
 use craft_geom::{Point, shapes};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, ImageObject, Node, OpacityMask, TextKind};
+use vectorcraft_doc::{Appearance, CharStyle, ImageBlob, ImageObject, Node, OpacityMask, RepeatKind, RepeatSpec, Symbol, TextKind};
 
 const SQUARE: Rect = Rect::new(20.0, 20.0, 80.0, 80.0);
+
+/// A 100 × 100 Grid Repeat of `source` with 5 pt between the tiles.
+fn hundred_by_hundred(d: &mut Document, source: Node) -> Node {
+    let mut grid = RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (100, 100);
+    }
+    Node::new(d.alloc_id(), NodeKind::Repeat(grid))
+}
+
+/// The Repeats in the opacity mask of a repeated object count toward the most copies that a Repeat makes. A
+/// renderer measures the Repeat again when a symbol shown in that mask gets art that makes many copies.
+/// Nested, the instance is in the mask of the mask's own art.
+#[test]
+fn a_repeat_is_measured_again_when_a_symbol_in_its_mask_changes() {
+    for nested in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let art = white(&mut d, SQUARE);
+        d.symbols.push(Symbol { dynamic: false, name: "Mask art".into(), art: Arc::new(art) });
+        let mut mask = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask art".into(), xf: Affine::IDENTITY });
+        if nested {
+            mask = white(&mut d, SQUARE).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        }
+        let tile = white(&mut d, SQUARE).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let repeat = Arc::new(hundred_by_hundred(&mut d, tile));
+        let mut r = Renderer::new();
+        r.check_symbols(&d);
+        let before = r.bounds_of(&d.symbol_boxes(), &repeat).unwrap();
+        assert!(before.width() > 99.0 * 65.0 && before.height() > 99.0 * 65.0, "nested {nested}: all tiles are drawn, {before:?}");
+
+        let square = white(&mut d, SQUARE);
+        let many = hundred_by_hundred(&mut d, square);
+        d.symbols[0].art = Arc::new(many);
+        r.check_symbols(&d);
+        let after = r.bounds_of(&d.symbol_boxes(), &repeat).unwrap();
+        let fresh = Renderer::new().bounds_of(&d.symbol_boxes(), &repeat).unwrap();
+        assert!(fresh.height() < before.height(), "nested {nested}: fewer tiles are drawn, {fresh:?} and {before:?}");
+        assert_eq!(after, fresh, "nested {nested}");
+    }
+}
 
 fn white(d: &mut Document, r: Rect) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0))

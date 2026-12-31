@@ -523,9 +523,7 @@ impl Ctx<'_> {
         }
         self.finish_shaping(&mut marker, |_| &st);
         let Some(last) = marker.last() else { return 0 };
-        let mut tab = last.clone();
-        tab.ch = '\t';
-        tab.gid = 0;
+        let mut tab = SGlyph { ch: '\t', gid: 0, mark: false, ..last.clone() };
         tab.turn = None;
         tab.flat_turn_center = None;
         tab.dx = 0.0;
@@ -844,9 +842,7 @@ impl Ctx<'_> {
     /// cluster when harakat are coloured or hidden apart from their letters.
     fn emit_kashida(&mut self, g: &SGlyph, kind: Kashida, len: f64, at: Point, line: usize) {
         let Some((gid, t)) = kashida::tatweel(g) else { return };
-        let mut k = g.clone();
-        k.gid = gid;
-        k.adv = t;
+        let mut k = SGlyph { gid, adv: t, mark: false, ..g.clone() };
         k.turn = None;
         k.flat_turn_center = None;
         k.dx = 0.0;
@@ -910,6 +906,7 @@ mod emit_kashida_mark_last {
             len: 2,
             run: 0,
             adv: 10.0,
+            mark: false,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -987,6 +984,7 @@ mod emit_kashida_mark_last {
             len: 4,
             run: 1,
             adv: 0.0,
+            mark: true,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -1061,8 +1059,7 @@ mod emit_kashida_mark_last {
             out: TextLayout::default(),
         };
         // Simulate the pre-fix path: clone run from the mark glyph only.
-        let mut k = g.clone();
-        k.gid = tat_gid;
+        let mut k = SGlyph { gid: tat_gid, mark: false, ..g.clone() };
         k.len = 0;
         k.ch = kashida::TATWEEL;
         // k.run stays 1 — what emit_kashida did before the fix.
