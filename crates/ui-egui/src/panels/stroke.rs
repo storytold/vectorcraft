@@ -742,7 +742,7 @@ fn weight_row(
         apply_weight(app, out, WeightTarget::Shown);
         remember_weight_target(&mut gesture, &target, &out.edit.events, edit_target(app, ui.ctx()));
     }
-    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+    if !super::measuring(ui) {
         *app.ui.stroke_panel.weight_gesture(place) = gesture;
     }
     field
@@ -869,7 +869,8 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     let style = style_of(st.as_ref());
-    let editor_target = gesture_target(&mut app.ui.stroke_panel.editor_gesture, target.clone());
+    let mut gesture = app.ui.stroke_panel.editor_gesture.clone();
+    let editor_target = gesture_target(&mut gesture, target.clone());
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
@@ -882,7 +883,10 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         apply_style(app, &style, new.clone(), field);
         target = edit_target(app, ui.ctx());
     }
-    remember_gesture(&mut app.ui.stroke_panel.editor_gesture, &editor_target, &output.events, target.clone());
+    remember_gesture(&mut gesture, &editor_target, &output.events, target.clone());
+    if !super::measuring(ui) {
+        app.ui.stroke_panel.editor_gesture = gesture;
+    }
     Divider::horizontal().show(ui);
     dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), target));
     Divider::horizontal().show(ui);
@@ -897,7 +901,8 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
 /// is the current edit target used to track scale gestures.
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
-    let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
+    let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
+    let scale_target = gesture_target(&mut gesture, target.clone());
     let mut updated = false;
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
@@ -972,9 +977,14 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     }
     if let Some(out) = &out {
         let produced = if updated { edit_target(app, ui.ctx()) } else { target };
-        remember_gesture(&mut app.ui.stroke_panel.scale_gesture, &scale_target, &out.edit.events, produced);
+        remember_gesture(&mut gesture, &scale_target, &out.edit.events, produced);
     } else {
-        app.ui.stroke_panel.scale_gesture.held = None;
+        gesture.held = None;
+    }
+    // A measuring run (a floating panel measures itself again after an edit) shows no field, but the field still holds
+    // its typing: dropping the gesture there would move its target and cancel the text being typed.
+    if !super::measuring(ui) {
+        app.ui.stroke_panel.scale_gesture = gesture;
     }
     let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, tl!(*tip)).icon(IconId::new(icon))).collect();
     let out = Field::new(tl!("Align"))
@@ -1601,29 +1611,29 @@ mod tests {
     }
 
     #[test]
-    fn measuring_weight_with_a_different_target_keeps_the_gesture() {
+    fn measuring_the_panel_with_a_different_target_keeps_its_gestures() {
         use craft::ui::runtime::measure;
 
+        let gestures = |app: &VectorcraftApp| {
+            let panel = &app.ui.stroke_panel;
+            [&panel.weight_gesture, &panel.editor_gesture, &panel.scale_gesture].map(|gesture| (gesture.held.clone(), gesture.serial))
+        };
         let (mut app, _) = profiled_line(None);
         let ctx = egui::Context::default();
         let target = edit_target(&app, &ctx);
-        app.ui.stroke_panel.weight_gesture.held = Some((target.clone(), target.clone()));
-        let before = app.ui.stroke_panel.weight_gesture.clone();
+        let panel = &mut app.ui.stroke_panel;
+        for gesture in [&mut panel.weight_gesture, &mut panel.editor_gesture, &mut panel.scale_gesture] {
+            gesture.held = Some((target.clone(), target.clone()));
+        }
+        let before = gestures(&app);
         app.run("stroke.set", json!({"weight": 7.0})).unwrap();
         assert_ne!(edit_target(&app, &ctx), target);
 
         let panel = Panel::new(app, |app, ui| {
             let (ctx, width) = (ui.ctx().clone(), ui.available_width());
-            measure::run(&ctx, || {
-                craft::ui::layout::measure_slot(ui, width, |unseen| {
-                    weight_row(app, unseen, "Weight", SideLabel::new().scrub(true), Some(7.0), WeightPlace::Panel);
-                })
-            });
+            measure::run(&ctx, || craft::ui::layout::measure_slot(ui, width, |unseen| show(app, unseen)));
         });
-        let app = panel.app();
-        let after = &app.ui.stroke_panel.weight_gesture;
-        assert_eq!(after.held, before.held);
-        assert_eq!(after.serial, before.serial);
+        assert_eq!(gestures(&panel.app()), before, "weight, editor and scale");
     }
 
     #[test]
@@ -1705,6 +1715,29 @@ mod tests {
         let now = gesture_target(&mut gesture, fresh);
         assert_ne!(shown(&now), shown(&start), "another selection ends the held target");
         assert!(gesture.held.is_none());
+    }
+
+    /// A floating panel that measures itself again in the pass that drew it shows no Scale field in that sizing run,
+    /// and the typing the field holds goes on (#11437).
+    #[test]
+    fn a_sizing_run_keeps_the_scale_gesture_the_shown_field_holds() {
+        /// The arrowhead rows shown, then measured again in the same pass with the same scope id.
+        fn shown_then_measured(app: &mut VectorcraftApp, ui: &mut Ui) {
+            let st = current_stroke(app);
+            let target = edit_target(app, ui.ctx());
+            arrow_rows(app, ui, st.as_ref(), target.clone());
+            let mut sizing = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).sizing_pass().invisible());
+            arrow_rows(app, &mut sizing, st.as_ref(), target);
+        }
+
+        let (mut app, _) = profiled_line(None);
+        app.run("stroke.set", json!({"startArrow": Arrowhead::ALL[0]})).unwrap();
+        let mut panel = Panel::new(app, shown_then_measured);
+        let target = edit_target(&panel.app(), panel.ctx());
+        let held = Some((target.clone(), target));
+        panel.app().ui.stroke_panel.scale_gesture.held = held.clone();
+        panel.frame();
+        assert_eq!(panel.app().ui.stroke_panel.scale_gesture.held, held, "the sizing run ends no gesture");
     }
 
     /// #909: a profile many times the stroke's weight (made with the Width tool) draws inside its

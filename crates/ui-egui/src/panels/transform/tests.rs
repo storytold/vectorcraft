@@ -2143,7 +2143,8 @@ fn picking_the_general_unit_or_changing_it_ends_the_choice() {
     app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 1000, "height": 72})).unwrap();
     let mut p = panel(app);
     let general = p.value("Width");
-    pick_size_unit(&mut p, Unit::Feet);
+    // Feet and Feet & Inches show the same text, so another unit has to show the choice.
+    pick_size_unit(&mut p, Unit::Yards);
     assert_ne!(p.value("Width"), general);
     pick_size_unit(&mut p, Unit::FeetInches);
     assert_eq!(p.value("Width"), general);
