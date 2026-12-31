@@ -5,8 +5,8 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LayoutObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE,
-    SYMBOL_NINE_SLICE, SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
 impl Document {
@@ -196,7 +196,7 @@ impl Document {
     /// all of it, they are hidden only if they were before, and hold a guide path round the art they
     /// held, which counts as all of that art where the guides' box is measured
     /// ([`crate::NodeExtras::slicing_box`]) and where a repeat lays out its copies
-    /// ([`crate::NodeExtras::layout_object`]). A symbol without guides keeps its template layers for the
+    /// ([`crate::NodeExtras::laid_out_as`]). A symbol without guides keeps its template layers for the
     /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
     /// are none. Other template layers keep their art, and one with an appearance of its own has the
@@ -1065,10 +1065,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
                 if let Some(cut) = boxes.slicing_box(n).filter(|cut| *cut != b) {
                     outline.extras_mut().slicing_box = Some(cut);
                 }
-                // A repeat lays out its copies by the squares that stand for symbol instances.
-                if let Some(squares) = n.geometric_bounds().filter(|squares| *squares != b) {
-                    let laid_out = Node::path(first.id, craft_geom::shapes::rectangle(squares), Appearance::default());
-                    outline.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(laid_out))));
+                // A repeat lays out its copies by the squares that stand for symbol instances, or by the
+                // art of the symbols. It measures the layer itself for both.
+                if n.geometric_bounds().is_some_and(|squares| squares != b) {
+                    outline.extras_mut().laid_out_as = Some(n.clone());
                 }
                 Arc::new(outline)
             });

@@ -699,14 +699,7 @@ impl Node {
             NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
             NodeKind::Repeat(r) => match symbols {
                 Some(s) => r.reach_of_copies(s, |n| n.letters_past_bounds(symbols)),
-                None => {
-                    let most = r.repeated().iter().map(|n| n.letters_past_bounds(None)).fold(0.0, f64::max);
-                    if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) {
-                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
-                    } else {
-                        most
-                    }
-                }
+                None => r.reach_of_stretched_copies(|n| n.letters_past_bounds(None)),
             },
             _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
         }
@@ -1175,7 +1168,8 @@ impl Node {
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
             NodeKind::Repeat(r) => {
-                let o = crate::live::max_outset_reshaped(r.repeated(), symbols, r.turns_copies(), Reshaping::of(self));
+                let strokes = crate::live::max_outset_reshaped(r.repeated(), symbols, r.turns_copies(), Reshaping::of(self));
+                let o = strokes + r.outlined_letters_past(symbols);
                 let b = match symbols {
                     Some(symbols) => crate::live::geometric_with_drawn_envelopes(self, symbols),
                     None => self.geometric(None),
@@ -1266,8 +1260,8 @@ impl Node {
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the box
     /// a path stands for between 9-slice guides, the box and the art that its gradients follow, the
-    /// group whose bounds its effects use, the object by which a repeat lays it out, and the transform
-    /// an open parametric slice keeps in its object data.
+    /// group whose bounds its effects use, the object that a Repeat measures in place of this one, and
+    /// the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling, masks: &mut TransformedMasks) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1291,11 +1285,8 @@ impl Node {
         if let Some(art) = &mut e.gradient_art {
             Arc::make_mut(art).transform(a, true);
         }
-        if let Some(whole) = &mut e.measured_as {
+        for whole in [&mut e.measured_as, &mut e.laid_out_as].into_iter().flatten() {
             Arc::make_mut(whole).transform_scaled(a, sc, masks);
-        }
-        if let Some(object) = &mut e.layout_object {
-            object.transform(a);
         }
     }
 

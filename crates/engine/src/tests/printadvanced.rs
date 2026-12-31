@@ -2500,11 +2500,11 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
 /// A Repeat lays out its copies by the layout box of type and by the square that stands for a symbol
 /// instance. Print gives it the letters and the symbol art, and the copies stay where they are on the canvas,
 /// on the page and in a symbol, also when the source is in a group, a blend or a clip group, when the fill of
-/// a group around it becomes art, and when type is already measured as another object. A Radial Repeat places its copies by
-/// the middle of that box.
+/// a group around it becomes art, and when type is already measured as another object. A Radial Repeat places
+/// its copies by the middle of that box.
 #[test]
 fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, LayoutObject, RepeatSpec};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
     use vectorcraft_render::effects::has_own_paint;
 
     /// An instance of a symbol of `glyph` and a square beside it.
@@ -2520,7 +2520,7 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
             "type" => glyph,
             "type measured as another object" => {
                 let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 30.0, 40.0));
-                glyph.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(measured))));
+                glyph.extras_mut().laid_out_as = Some(Arc::new(measured));
                 glyph
             }
             "symbol" | "symbol in a Radial Repeat" => chip_instance(doc, glyph),
@@ -2535,7 +2535,7 @@ fn simulated_character_outlines_keep_the_copies_of_a_repeat_in_place() {
                 let placed = chip_instance(doc, marked);
                 let mut beside = patch(doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 12.0));
                 let measured = patch(doc, "Measured", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 40.0));
-                beside.extras_mut().layout_object = Some(Box::new(LayoutObject::new(Arc::new(measured))));
+                beside.extras_mut().laid_out_as = Some(Arc::new(measured));
                 let mut group = Node::group(doc.alloc_id(), vec![Arc::new(beside), Arc::new(placed)]);
                 group.appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0).into();
                 group
@@ -2692,51 +2692,108 @@ fn simulated_character_outlines_keep_the_copies_of_a_turned_grid_in_place() {
     }
 }
 
-/// Type in a Repeater is measured as the type also along turned axes, so its copies stay where the canvas has
-/// them. A Repeat in a Repeat is not measured as another object: its source is, and by that both lay out their
-/// copies.
-#[test]
-fn simulated_character_outlines_measure_turned_and_nested_repeat_sources_as_type() {
-    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+/// The source of a Repeater for a test of its layout: overprinting type, an instance of a symbol of it and a
+/// square, which can be at 0% opacity, or a Grid Repeat of it.
+fn repeater_source(doc: &mut Document, source: &str) -> Node {
+    use vectorcraft_doc::RepeatSpec;
 
-    let repeat_of = |node: &Node| {
-        let NodeKind::Repeat(repeat) = &node.kind else { panic!("a live Repeat: {node:?}") };
-        repeat.clone()
-    };
-    let measured = |node: &Node| node.extras().layout_object.as_ref().and_then(|o| o.placed().geometric_bounds());
-    for angle in [0.0, 45.0] {
-        let mut doc = Document::new(300.0, 100.0);
-        let glyph = text(&mut doc, true, &[]);
-        let square = glyph.geometric_bounds();
-        let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
-        let mut repeater = RepeatSpec::repeater(vec![Arc::new(glyph)], Arc::new(boundary));
-        let RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
-        grid.angle = angle;
-        let shown = repeater.transforms(Some(&doc));
-        assert!(shown.len() > 1, "axes turned by {angle}: {shown:?}");
-        let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(repeater));
-        insert(&mut doc, repeater);
-        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-        let printed = repeat_of(&doc.layers[0].children().unwrap()[0]);
-        assert_eq!(measured(&printed.repeated()[0]), square, "axes turned by {angle}");
-        let copies = printed.transforms(Some(&doc));
-        assert_eq!(copies.len(), shown.len(), "axes turned by {angle}");
-        for (copy, canvas) in copies.iter().zip(&shown) {
-            let off = (copy.translation() - canvas.translation()).hypot();
-            assert!(off < 1e-6, "axes turned by {angle}: {copy:?} in print, {canvas:?} on the canvas");
+    let glyph = text(doc, true, &[]);
+    match source {
+        "type" => glyph,
+        "symbol" | "symbol with clear art" => {
+            let mut chip = patch(doc, "Repeated chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+            if source == "symbol with clear art" {
+                chip.opacity = 0.0;
+            }
+            let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+            define(doc, "Chip", art);
+            instance(doc, "Chip instance", "Chip", Affine::IDENTITY)
+        }
+        "Repeat" => Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(glyph)], 5.0, 7.0))),
+        _ => panic!("no source {source}"),
+    }
+}
+
+/// Asserts that the Repeater `spec` of `doc` places the same copies of the same sources in print as on the canvas,
+/// also in the document that flattening makes, without the art at 0% opacity.
+fn assert_repeater_prints_in_place(mut doc: Document, spec: vectorcraft_doc::RepeatSpec, case: &str) {
+    let shown = spec.transforms_by_source(Some(&doc));
+    assert!(shown.len() > 1, "{case}: the Repeater draws copies: {shown:?}");
+    let repeater = Node::new(doc.alloc_id(), NodeKind::Repeat(spec));
+    insert(&mut doc, repeater);
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    let flattened = crate::cmd::flatten::without_clear_art(&doc);
+    for (printed_doc, step) in [(&doc, "outlined"), (&*flattened, "without clear art")] {
+        let NodeKind::Repeat(printed) = &printed_doc.layers[0].children().unwrap()[0].kind else { panic!("{case}: the Repeater stays live") };
+        let mut left = 0;
+        printed.repeated()[0].walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })));
+        assert_eq!(left, 0, "{case}, {step}: the source is outlined");
+        let copies = printed.transforms_by_source(Some(printed_doc));
+        assert_eq!(copies.len(), shown.len(), "{case}, {step}");
+        for ((copy, source), (canvas, canvas_source)) in copies.iter().zip(&shown) {
+            assert_eq!(source, canvas_source, "{case}, {step}");
+            let off = copy.as_coeffs().iter().zip(canvas.as_coeffs()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-6, "{case}, {step}: {copy:?} in print, {canvas:?} on the canvas");
         }
     }
+}
+
+/// A Repeater measures its source along its own axes, a cell that fits the art of symbols (as in a hex grid)
+/// measures that art with the boxes of the type in it, a Repeater that places its sources in turn centers each
+/// of them on its cells, and a Template fits each one to its area. Print lays out the same copies.
+#[test]
+fn simulated_character_outlines_keep_the_copies_of_every_repeater_in_place() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    for source in ["type", "symbol", "symbol with clear art", "Repeat"] {
+        for layout in ["upright", "symbol art", "in turn", "Template"] {
+            for angle in [0.0, 30.0] {
+                let mut doc = Document::new(300.0, 100.0);
+                let mut art = repeater_source(&mut doc, source);
+                art.name = Some("Tile".to_string());
+                let beside = patch(&mut doc, "Beside", Color::BLACK, Rect::new(0.0, 0.0, 12.0, 8.0));
+                let sources = if layout == "in turn" { vec![Arc::new(art), Arc::new(beside)] } else { vec![Arc::new(art)] };
+                let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
+                let mut spec = RepeatSpec::repeater(sources, Arc::new(boundary));
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (20.0, 15.0, 5.0, 5.0);
+                grid.angle = angle;
+                match layout {
+                    "symbol art" => grid.symbol_art = true,
+                    "in turn" => grid.source_selection = SourceSelection::Cycle,
+                    "Template" => {
+                        let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 20.0, 15.0) };
+                        grid.geometry = RepeaterGeometry::Template;
+                        grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+                    }
+                    _ => {}
+                }
+                assert_repeater_prints_in_place(doc, spec, &format!("{source}, {layout}, axes turned by {angle}"));
+            }
+        }
+    }
+}
+
+/// A Template matches an instance without a name of its own to an area by the name of its symbol. Print
+/// replaces the instance with its art, and the Template still places it.
+#[test]
+fn simulated_character_outlines_keep_unnamed_instances_in_the_areas_of_a_template() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
 
     let mut doc = Document::new(300.0, 100.0);
-    let glyph = text(&mut doc, true, &[]);
-    let square = glyph.geometric_bounds();
-    let inner = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(glyph)], 5.0, 7.0)));
-    let outer = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(inner)], 11.0, 13.0)));
-    insert(&mut doc, outer);
-    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-    let nested = repeat_of(&doc.layers[0].children().unwrap()[0]).repeated()[0].clone();
-    assert_eq!(measured(&nested), None);
-    assert_eq!(measured(&repeat_of(&nested).repeated()[0]), square);
+    let mut placed = repeater_source(&mut doc, "symbol");
+    placed.name = None;
+    let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Chip".into(), bounds: Rect::new(0.0, 0.0, 20.0, 15.0) }]).map(Box::new);
+    assert_repeater_prints_in_place(doc, spec, "an unnamed instance");
 }
 
 /// An envelope maps from the square that stands for a symbol instance, here past the top left corner of the

@@ -86,36 +86,6 @@ pub struct WovenPart {
     pub level: usize,
 }
 
-/// An object that a repeat measures in place of another one ([`NodeExtras::layout_object`]). The copies of
-/// the art share it, and each has only the transform of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayoutObject {
-    object: Arc<Node>,
-    /// Places `object` where the art that it stands for is.
-    xf: Affine,
-}
-
-impl LayoutObject {
-    /// `object`, where it is.
-    pub fn new(object: Arc<Node>) -> Self {
-        Self { object, xf: Affine::IDENTITY }
-    }
-
-    /// The object where the art that it stands for is.
-    pub fn placed(&self) -> Arc<Node> {
-        if self.xf == Affine::IDENTITY {
-            return Arc::clone(&self.object);
-        }
-        let mut placed = Node::clone(&self.object);
-        placed.transform(self.xf, false);
-        Arc::new(placed)
-    }
-
-    pub(super) fn transform(&mut self, a: Affine) {
-        self.xf = a * self.xf;
-    }
-}
-
 /// The paints of a text run that a part of clipping type does not paint
 /// ([`NodeExtras::hidden_text_paints`]). `Paint::None` for a paint that the part has or the run lacks.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -554,13 +524,14 @@ pub struct NodeExtras {
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
     /// Documents do not save it.
     pub slicing_box: Option<Rect>,
-    /// The object that a repeat measures in place of this one to lay out its copies. A repeat measures
-    /// a symbol instance as a square and type by its layout box, not by the art they draw
-    /// ([`Node::geometric_bounds`]), so art that stands for such an object has the object here, and the
-    /// guide path that stands for a template layer has a rectangle around the layer with those squares.
-    /// Transforms move it with this object, so that turned art has the box of the turned object.
-    /// Documents do not save it.
-    pub layout_object: Option<Box<LayoutObject>>,
+    /// The object that a Repeat measures in place of this one to lay out its copies, and whose name
+    /// matches it to an area of a Template. A Repeat measures a symbol instance as a square and type by
+    /// its layout box, not by the art they draw ([`Node::geometric_bounds`]). An object of a Repeat's
+    /// source in which art replaced type or symbol instances has the object with them here, and the guide
+    /// path that stands for a template layer has the layer. Transforms move it with this object, so
+    /// turned art has the box of the turned object. A clone keeps it, and the copies that the Repeat
+    /// expands to do not. Documents do not save it.
+    pub laid_out_as: Option<std::sync::Arc<Node>>,
     /// The box that the freeform gradients painting this path fit, when it is not the box of the
     /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
@@ -679,7 +650,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     placed_around: None,
     laid_out_in: None,
     slicing_box: None,
-    layout_object: None,
+    laid_out_as: None,
     gradient_box: None,
     gradient_art: None,
 };
