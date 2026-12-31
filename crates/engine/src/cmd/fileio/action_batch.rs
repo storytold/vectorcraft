@@ -1249,7 +1249,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
     }
     // Made before the names are picked, so no data set's file takes the log's name.
     if let Some(log) = log {
-        log.create(s, &[], run.steps, run.destination == "saveAndClose", |step| redirects(run, step))?;
+        // After a save that Override Save points into the folder, Save and Close saves that file.
+        let closes = run.destination == "saveAndClose" && !saves_move_to_each_file(run.steps, run.steps.len(), redirected);
+        log.create(s, &[], run.steps, closes, |step| redirects(run, step))?;
     }
     let doc_stem = st.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str())).unwrap_or("Untitled").to_string();
     let saved = remembered_options(st, "vectorcraft");
@@ -3210,6 +3212,33 @@ mod tests {
         let e = s.execute("action.batch", &p).unwrap_err().to_string();
         assert!(e.contains("names a file a step of the action uses"), "{e}");
         assert_eq!(std::fs::read(&front).unwrap(), b"kept");
+    }
+
+    /// Save and Close leaves the document's own file and its artboard files as they are when Override Save points
+    /// a save of the action into the folder, so the log may take the name of one. Without Override Save it may not.
+    #[test]
+    fn the_error_log_may_be_named_like_an_artboard_file_when_saves_go_to_the_folder() {
+        let out = vectorcraft_testkit::TempDir::new("log-redirected-save");
+        let card = out.join("Card.vectorcraft");
+        let mut s = saved_with_two_data_sets(&card);
+        let front = out.join("Card-Front.vectorcraft");
+        std::fs::write(&front, "kept").unwrap();
+        let bytes = std::fs::read(&card).unwrap();
+        let dest = out.join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let mut p = json!({
+            "source": "datasets", "label": "Save", "destination": "saveAndClose", "destinationFolder": dest.to_string_lossy(),
+            "overrideSave": false, "errorLogPath": front.to_string_lossy(), "commands": [{"command": "document.save", "params": {}}],
+        });
+        let e = s.execute("action.batch", &p).unwrap_err().to_string();
+        assert!(e.contains("names a file a step of the action uses"), "{e}");
+        assert_eq!(std::fs::read(&front).unwrap(), b"kept");
+        p["overrideSave"] = json!(true);
+        let r = s.execute("action.batch", &p).unwrap();
+        assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(0)), "{r}");
+        assert_eq!(std::fs::read_to_string(&front).unwrap(), "Batch: Save\n2 processed, 0 failed\n");
+        assert_eq!(file_names(&dest), ["Card_A.vectorcraft", "Card_B.vectorcraft"], "{r}");
+        assert_eq!(std::fs::read(&card).unwrap(), bytes, "the document's own file stays as it was");
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.
