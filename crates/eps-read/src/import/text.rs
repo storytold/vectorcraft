@@ -1211,8 +1211,17 @@ impl Interp<'_> {
 
     /// Set the characters of `t`, type `typed` laid out as `layout`, without the ligatures that join
     /// characters of different codes, and lay it out again, with the widths of the font ([`Self::lay_out`])
-    /// when `unkerned`. Were there any?
+    /// when `unkerned`. Were there any? The copies of the paint that the new runs have count while they are
+    /// made. What keeps the runs then counts them ([`Self::keep`]).
     fn split_ligatures(&mut self, typed: &Typed, t: &mut TextObject, layout: &mut TextLayout, unkerned: bool) -> Res<bool> {
+        let mut held = 0;
+        let split = self.split_ligatures_holding(typed, t, layout, unkerned, &mut held);
+        self.unalloc(held);
+        split
+    }
+
+    /// [`Self::split_ligatures`], with the bytes of paint it still counts in `held`, also when it fails.
+    fn split_ligatures_holding(&mut self, typed: &Typed, t: &mut TextObject, layout: &mut TextLayout, unkerned: bool, held: &mut usize) -> Res<bool> {
         let mut split = false;
         for feature in ["-liga", "-rlig"] {
             let joined = ligatures_across_codes(typed, layout);
@@ -1220,7 +1229,7 @@ impl Interp<'_> {
                 break;
             }
             self.spend(layout_work(typed.text.len()))?;
-            t.runs = with_feature(self, std::mem::take(&mut t.runs), &joined, feature)?;
+            t.runs = with_feature(self, std::mem::take(&mut t.runs), &joined, feature, held)?;
             *layout = if unkerned { self.lay_out(t)? } else { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t) };
             split = true;
         }
@@ -1950,18 +1959,22 @@ fn ligatures_across_codes(typed: &Typed, layout: &TextLayout) -> Vec<Range<usize
 }
 
 /// `runs` with OpenType feature `feature` added to the characters in `ranges`, which are in order and
-/// don't overlap.
+/// don't overlap. The copies of their paint are counted ([`Interp::keep`]) before each is made, and added to
+/// `held`. When `held` counts the paint of `runs`, each of them stops counting once its copies replace it.
 fn with_feature(
     interp: &mut Interp<'_>,
     runs: Vec<vectorcraft_doc::TextRun>,
     ranges: &[Range<usize>],
     feature: &str,
+    held: &mut usize,
 ) -> Res<Vec<vectorcraft_doc::TextRun>> {
     let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
     let mut ranges = ranges.iter().peekable();
     let mut at = 0;
+    let counted = *held > 0;
     for run in runs {
-        let copied = size_of::<vectorcraft_doc::TextRun>() + paint_bytes(&run.style.fill);
+        let paint = paint_bytes(&run.style.fill);
+        let copied = size_of::<vectorcraft_doc::TextRun>() + paint;
         let end = at + run.text.len();
         let mut from = at;
         while from < end {
@@ -1972,6 +1985,8 @@ fn with_feature(
                 None => (end, false),
             };
             interp.spend_bytes(copied)?;
+            interp.keep(paint)?;
+            *held += paint;
             let mut style = run.style.clone();
             if inside {
                 style.features.push(feature.into());
@@ -1981,6 +1996,11 @@ fn with_feature(
             from = to;
         }
         at = end;
+        drop(run);
+        if counted {
+            interp.unalloc(paint);
+            *held -= paint;
+        }
     }
     Ok(out)
 }
@@ -4005,8 +4025,43 @@ pub(super) fn glyph_char(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_KEYS, Dict, DictRef, Key, Obj, Op, PsError, SHOWN_BYTES, copied, extra_char_bytes, font_bytes, glyph_char};
+    use super::{
+        COPY_KEYS, Dict, DictRef, Key, Obj, Op, Point, PsError, SHOWN_BYTES, Typed, copied, extra_char_bytes, font_bytes, glyph_char, paint_bytes,
+    };
+    use crate::import::tests_memory::GRADIENT;
     use crate::import::tests_strings::after;
+    use crate::import::tests_type1::required_ligature_setup;
+
+    /// The runs made to split ligatures count their copies of a gradient before each is made: type that would
+    /// need too much memory ends the program before they are, and what was counted is released, also when a
+    /// second feature replaces the runs.
+    #[test]
+    fn runs_that_split_ligatures_count_their_paint_while_they_are_made() {
+        let latin = "/SourceSerif4-Regular 20 selectfont".to_string();
+        // Each `fi` and each space after it is a run of its own. The required ligature of lam and alef takes a
+        // second feature, whose runs replace the first ones one by one.
+        let arabic = "\u{627}\u{644} \u{627}\u{644}".to_string();
+        for (font, text, runs, copies) in [(latin, "fi ".repeat(40), 80, 80), (required_ligature_setup(), arabic, 3, 4)] {
+            let program = format!("{GRADIENT} {font}");
+            let mut it = after(program.as_bytes());
+            let paint = paint_bytes(&it.g.paint);
+            assert!(paint > 100_000, "{paint}");
+            let codes: Vec<(u32, usize)> = text.chars().map(|c| (u32::from(c), 1)).collect();
+            let typed = Typed::of(&text, &codes, false);
+            let before = it.allocated();
+            it.peak = before;
+            let (t, ..) = it.set_placed_text(&typed, Point::ZERO, false).unwrap();
+            assert_eq!(t.runs.len(), runs, "{text}");
+            assert_eq!((it.peak - before, it.allocated()), (copies * paint, before), "{text}");
+            // Room for all the copies but one.
+            it.alloc((1 << 30) - before - (copies - 1) * paint).unwrap();
+            let before = it.allocated();
+            let end = it.set_placed_text(&typed, Point::ZERO, false).map(drop);
+            assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{text}");
+            assert_eq!(it.allocated(), before, "{text}");
+            it.release();
+        }
+    }
 
     /// Release the bytes charged for the first code when the second code cannot fit.
     #[test]

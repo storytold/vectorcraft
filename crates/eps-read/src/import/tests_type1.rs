@@ -249,7 +249,7 @@ fn named_font_setup(font: &str, names: &str) -> String {
 }
 
 /// Install the synthetic font that forms lam with alef through a required ligature.
-fn required_ligature_setup() -> String {
+pub(super) fn required_ligature_setup() -> String {
     static FONT: std::sync::Once = std::sync::Once::new();
     FONT.call_once(|| {
         let font = vectorcraft_text::test_fonts::lam_alef_font(b"rlig").unwrap();
