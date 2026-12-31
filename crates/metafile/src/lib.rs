@@ -8,8 +8,9 @@
 //!   their width, caps, joins, miter limit and dashes; strokes a pen can't draw (aligned inside or
 //!   outside, width profiles, arrowheads) are their filled outlines and brush strokes their brush
 //!   art. Clipping masks clip, type is written as glyph outlines, images keep their pixels (with
-//!   their transparency), gradients become images clipped to what they paint and pattern fills
-//!   their tiles clipped to the shape. The header's frame is the region in 0.01 mm.
+//!   their transparency, and in the color of the fill they are colored with), gradients become
+//!   images clipped to what they paint and pattern fills their tiles clipped to the shape. The
+//!   header's frame is the region in 0.01 mm.
 //! - **WMF**: the same art with curves flattened into polygons and 16-bit coordinates, behind a
 //!   placeable header that gives the size; WMF has no clipping paths, transparency, dashes on wide
 //!   lines or gradients, so clipped art is written whole, images over white, dashes as separate
@@ -22,9 +23,12 @@
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
 //! strokes, clipping, images and text. Records it doesn't read are skipped, with one warning.
 //! A picture cut short by a reader limit, images and pattern brushes that can't be read, clips
-//! that can't be applied and raster operations other than a plain copy each add a warning.
+//! that can't be applied and raster operations that can't be played each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
 //! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
+//! For a file on disk, [`import_from`], [`import_pict_from`] and [`import_cgm_from`] keep a copy of
+//! its first 64 KiB. They also hold one window of 64 KiB or the size of the largest record, whichever is larger.
+//! They assemble an EMF inside a WMF and the parameters of a CGM element from multiple records.
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
@@ -39,9 +43,12 @@ mod encode;
 mod import;
 mod pict;
 mod scene;
+mod source;
 
 use craft_geom::Rect;
+pub use source::ReadError;
 use vectorcraft_doc::Document;
+use vectorcraft_doc::source::Source;
 use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 /// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
@@ -81,6 +88,10 @@ pub struct Output {
     pub bytes: Vec<u8>,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
+    /// Whether one of `warnings` is about a difference from the art that can be seen: transparency
+    /// written opaque or a blending mode left out, but not type written as outlines. The stroke
+    /// outline warning does not count, since pictures in every format draw those strokes the same.
+    pub changes_look: bool,
 }
 
 /// Write the visible art of `doc` over `region` (document space: its top-left corner is the
@@ -122,9 +133,10 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
         regions,
         kind,
         |doc| {
-            // The scene writes layers that do not print and leaves hidden layers and objects out.
-            let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-            vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
+            // The scene writes layers that do not print and leaves hidden layers and objects and
+            // opacity masks out. Only EMF files hold pattern tiles.
+            let layers = vectorcraft_effects::WrittenLayers { non_printing: true, tiles: kind == Kind::Emf, ..Default::default() };
+            vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), kind == Kind::Emf, layers)
         },
         write_region,
     )
@@ -142,8 +154,10 @@ fn export_regions_with(
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let baked = with_baked_lobe_fallbacks(|| bake(doc));
-    let doc = baked.as_ref().unwrap_or(doc);
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
+    let drawn = doc.with_open_fills_hidden();
+    let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
+    let doc = baked.as_ref().unwrap_or(&drawn);
     regions
         .iter()
         .map(|r| {
@@ -161,7 +175,8 @@ fn export_regions_with(
 fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
     let (ops, mut warnings) = scene_for(doc, region, kind).run();
     let bytes = encode::write(ops, region, kind, doc.info_title(), &mut warnings)?;
-    Ok(Output { bytes, warnings })
+    let changes_look = warnings.iter().any(|w| !scene::keeps_look(w));
+    Ok(Output { bytes, warnings, changes_look })
 }
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
@@ -193,6 +208,8 @@ pub enum Painted {
         /// A dash pattern that draws dashes (points).
         dash: Option<vectorcraft_doc::Dash>,
     },
+    /// An open path that Document Setup leaves unfilled and that has no stroke.
+    Nothing { path: craft_geom::BezPath },
 }
 
 /// The visible art of a document, layer by layer ([`painted_layers`]).
@@ -206,7 +223,8 @@ pub struct PaintedLayers {
     /// Visible images that could be decoded were left out (one that can't be decoded has its own
     /// warning).
     pub images: bool,
-    /// The swatches the paints name: the document's, and those of the documents it places.
+    /// The swatches the paints name: the document's, and those of the documents it places. Each solid
+    /// color is as the document shows it ([`vectorcraft_doc::inks::shown_solid`]).
     pub swatches: Vec<vectorcraft_color::Swatch>,
 }
 
@@ -227,9 +245,10 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 /// Bake the live effects and collect shapes by layer.
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
-    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);
-    let doc = baked.as_ref().unwrap_or(doc);
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
+    let drawn = doc.with_open_fills_hidden();
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(&drawn), false, layers);
+    let doc = baked.as_ref().unwrap_or(&drawn);
     let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
     let mut out = PaintedLayers::default();
     for (layer, ops) in doc.layers.iter().zip(by_layer) {
@@ -247,6 +266,7 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
                     miter: pen.miter,
                     dash: pen.dash,
                 }),
+                scene::Op::Unpainted { path } => painted.push(Painted::Nothing { path }),
                 scene::Op::Image { .. } => out.images = true,
                 scene::Op::Clip { .. } | scene::Op::Unclip => {}
             }
@@ -255,10 +275,19 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
     }
     // The images are left out, so how a distorted one would have been written does not apply. An
     // image that can't be decoded keeps its warning: it is missing either way.
-    warnings.retain(|w| w != scene::DISTORTED_IMAGES_NOTE);
+    warnings.retain(|w| !scene::IMAGE_NOTES.contains(&w.as_str()));
     out.warnings = warnings;
-    out.swatches = doc.swatches_iter().cloned().collect();
+    out.swatches = doc.swatches_iter().map(|s| shown_swatch(doc, s)).collect();
     Ok(out)
+}
+
+/// Swatch `s` with a solid color as `doc` shows it ([`vectorcraft_doc::inks::shown_solid`]).
+fn shown_swatch(doc: &Document, s: &vectorcraft_color::Swatch) -> vectorcraft_color::Swatch {
+    let mut s = s.clone();
+    if let vectorcraft_color::Paint::Solid { color, .. } = &mut s.paint {
+        *color = vectorcraft_doc::inks::shown_solid(doc, color);
+    }
+    s
 }
 
 /// A metafile read into a document.
@@ -273,9 +302,34 @@ pub struct Imported {
 /// Read an EMF or WMF file (with or without a placeable header) into a document whose one
 /// artboard is the picture's frame.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let mut i = import::import(bytes)?;
+    import_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import`] of a file that is read one record at a time.
+pub fn import_from(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = to_scale(source)?;
+    keep_strokes_in_range(&mut i.document);
+    Ok(i)
+}
+
+/// [`import`] for a caller that scales the art: the weights and dashes of its strokes are the
+/// picture's, also past the ranges a document takes. The caller keeps them in range once the art
+/// is scaled ([`vectorcraft_doc::Node::keep_strokes_in_range`]).
+pub fn import_to_scale(bytes: &[u8]) -> Result<Imported, String> {
+    to_scale(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+fn to_scale(source: Source<'_>) -> Result<Imported, ReadError> {
+    let mut i = source::finished(source, import::import(source))?;
     i.document.limit_depth_noting(&mut i.warnings);
     Ok(i)
+}
+
+/// Keep the strokes of a picture read into `doc` within the ranges a document takes.
+fn keep_strokes_in_range(doc: &mut Document) {
+    for layer in &mut doc.layers {
+        std::sync::Arc::make_mut(layer).keep_strokes_in_range();
+    }
 }
 
 /// A QuickDraw picture read into a document.
@@ -295,8 +349,14 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 /// Read a QuickDraw picture (version 1 or 2; a PICT file, or a picture on its own) into a document
 /// whose one artboard is the picture's frame.
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_pict(bytes)?;
+    import_pict_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_pict`] of a file that is read opcode by opcode.
+pub fn import_pict_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_pict(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 
@@ -308,8 +368,14 @@ pub fn is_cgm(bytes: &[u8]) -> bool {
 /// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
 /// document whose one artboard is the picture's VDC extent.
 pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
-    let mut p = import::import_cgm(bytes)?;
+    import_cgm_from(Source::Borrowed(bytes)).map_err(|e| e.to_string())
+}
+
+/// [`import_cgm`] of a file that is read one element at a time.
+pub fn import_cgm_from(source: Source<'_>) -> Result<Picture, ReadError> {
+    let mut p = source::finished(source, import::import_cgm(source))?;
     p.document.limit_depth_noting(&mut p.warnings);
+    keep_strokes_in_range(&mut p.document);
     Ok(p)
 }
 

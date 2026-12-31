@@ -43,15 +43,101 @@ jobs:
       pull-requests: read
     uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
 
+  # What's New lists the features of the version being built, checked before anything is built or
+  # signed. On the nightly dry run a list that is not ready is a warning.
+  whats-new:
+    name: What's New entries
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The commits since the last release, without the files of each.
+          fetch-depth: 0
+          filter: blob:none
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Build the check
+        run: cargo build --locked -p xtask
+      # Informs only: a person chooses which features to add.
+      - name: List the merged features without an entry
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          # The commits since the last published release, and the time of the newest commit of main in it.
+          git rev-list "refs/tags/$tag..HEAD" > "$RUNNER_TEMP/commits"
+          since=$(TZ=UTC git show -s --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd \
+            "$(git merge-base "refs/tags/$tag" origin/main)")
+          # shellcheck disable=SC2016 # GraphQL variables
+          gh api graphql --paginate \
+            -f q="repo:$GITHUB_REPOSITORY is:pr is:merged label:enhancement merged:>=$since sort:created-desc" \
+            -f query='query($q: String!, $endCursor: String) {
+              search(type: ISSUE, query: $q, first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes { ... on PullRequest { number title mergeCommit { oid } } }
+              }
+            }' \
+            --jq '.data.search.nodes[] | "\(.mergeCommit.oid)\t\([.number, .title] | @json)"' > "$RUNNER_TEMP/merged"
+          # Those whose merge is in this release.
+          awk -F '\t' 'NR == FNR { here[$1]; next } $1 in here { print $2 }' \
+            "$RUNNER_TEMP/commits" "$RUNNER_TEMP/merged" > "$RUNNER_TEMP/features"
+          cargo run --quiet --locked -p xtask -- whats-new uncovered "$RUNNER_TEMP/features" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(wc -l < "$RUNNER_TEMP/merged")" -ge 1000 ]; then
+            printf '\nThe search returns at most 1000 pull requests, so older ones may be missing.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check the entries
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ github.event_name == 'schedule' }}
+        run: |
+          set -euo pipefail
+          # The build accepts a version with a leading v too.
+          VERSION=${VERSION#v}
+          if message=$(cargo run --quiet --locked -p xtask -- whats-new ${VERSION:+--version "$VERSION"} 2>&1); then
+            echo "$message"
+            exit 0
+          fi
+          echo "$message"
+          # An annotation takes its line breaks as %0A.
+          message=${message//'%'/%25}
+          message=${message//$'\n'/%0A}
+          if [ "$DRY_RUN" = true ]; then
+            echo "::warning title=What's New::$message"
+          else
+            echo "::error title=What's New::$message"
+            exit 1
+          fi
+
   release:
     if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
-    needs: credits
+    needs: [credits, whats-new]
     permissions:
       contents: write
       packages: write
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
+      macos-architectures: '["aarch64","x86_64","universal"]'
       dry-run: ${{ github.event_name == 'schedule' }}
       # Build and sign the Flatpak OCI layout, but push it only from the flatpak-oci job below.
       stage-flatpak-oci: true
@@ -63,6 +149,8 @@ jobs:
       web-craft-fonts: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
     secrets:
       APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}

@@ -1,0 +1,1 @@
+PDF import stores a left-side vowel sign after its consonant also on a line that starts with the sign, in a font that is installed. A sign with no consonant it certainly belongs to stays outlines with a note. A line of Khmer text whose embedded font draws a letter and its left-side vowel sign, or its subjoined Ro, as one glyph stays type (part of #5235).

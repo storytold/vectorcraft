@@ -12,7 +12,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::Menu;
 use craft::ui::text::TextField;
-use craft::ui::tile_grid::{Tile, TileGrid};
+use craft::ui::tile_grid::{ColumnRule, Tile, TileGrid};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_engine::cmd::materials::ambientcg::{Client, Download, Https, Material, Page, PreparedDownload, prepare_download, variant};
@@ -116,11 +116,7 @@ impl Model {
         let Some(job) = &self.job else { return };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         // A completed material belongs in its own edit, after the user's current gesture.
-        if job.installs_material
-            && !cancelled
-            && self.consent
-            && (app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()))
-        {
+        if job.installs_material && !cancelled && self.consent && crate::canvas::edit_in_progress(app) {
             return;
         }
         let result = match job.result.try_recv() {
@@ -266,6 +262,8 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
             .max_rows(3)
+            .column_rule(ColumnRule::FillRow)
+            .thumb_size(super::material_library::tile_size(ui))
             .selection(Bind::bound(&mut selection))
             .show_items(ui, &source, &mut |key, _| {
                 let Some(material) = model.materials.iter().find(|material| material.id() == key) else { return Tile::new(key.clone()) };

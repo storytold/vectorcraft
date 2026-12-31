@@ -7,7 +7,7 @@
 //! swatch names and export formats instead of a fixed list that goes stale.
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::FORMATS;
+use vectorcraft_engine::cmd::fileio::written_formats;
 
 use crate::backend::Backend;
 
@@ -52,7 +52,7 @@ impl Values {
 /// The values of one live catalogue, read fresh so a suggestion is never stale.
 pub(crate) fn live_values(b: &mut dyn Backend, live: Live) -> Vec<String> {
     match live {
-        Live::Formats => FORMATS.iter().filter(|f| f.write).map(|f| f.id.to_string()).collect(),
+        Live::Formats => written_formats().map(|f| f.id.to_string()).collect(),
         Live::TracePresets => names(b, "imageTrace.presets", Some("presets")),
         Live::Effects => names(b, "effect.list", Some("catalog")),
         // The command catalogue is a control method, not an engine command.
@@ -294,9 +294,11 @@ with the {effect} effect.
 
 Method:
 1. open_file the image: it becomes a document of the image's size at the resolution it declares
-   (1 px = 1 pt at 72 ppi or when it declares none), with nothing selected.
-   Then run_command select.all to select the image, or pass the image's `id` (inspect_document
-   lists it) to imageTrace.make.
+   (1 px = 1 pt at 72 ppi or when it declares none), with nothing selected, and answers the
+   image's object id as `imageId` when the file is read (an open document that is only brought
+   to the front has no `imageId`; inspect_document lists its `id`).
+   Run select.all, or pass `imageId` (or the `id` from inspect_document) directly as `id`, before
+   imageTrace.make.
 2. imageTrace.make with the preset name. The Default preset traces in black and white; a color
    preset such as 6 Colors or 16 Colors, or `params` with mode color, keeps the image's colors.
    Adjust `params`: mode blackAndWhite, grayscale,
@@ -305,7 +307,8 @@ Method:
    preset; colours via logoColors), then threshold, colors (colorDetail for
    fullTone and automatic), paths, corners, noise, method abutting or overlapping,
    ignoreWhite, snapCurvesToLines; for line art, strokes: true (with strokeWidth, the widest
-   line in pixels) traces lines as stroked centre lines instead of filled outlines. Run
+   line in pixels) traces lines as stroked centre lines instead of filled outlines, and
+   variableWidth: true keeps the widths of lines that swell and taper. Run
    imageTrace.presets to see every preset with its numbers.
    Lower paths and higher corners give the clean, logo-like result; high fidelity needs paths
    near 90. imageTrace.setView {view: \"outlinesWithSourceImage\"} draws the traced outlines
@@ -673,6 +676,7 @@ mod tests {
         let at = |s: &str| text.find(s).unwrap_or(usize::MAX);
         assert!(at("select.all") < at("imageTrace.make") && at("imageTrace.make") < at("imageTrace.expand"), "{text}");
         assert!(text.contains("black and white"), "{text}");
+        assert!(text.contains("inspect_document"), "{text}");
         assert!(!text.contains("screenshots show it") && text.contains("traceViews: true"), "{text}");
         assert!(!text.contains("own pixel size") && text.contains("resolution it declares"), "{text}");
         // No step of its own paints the trace with set_paint.
@@ -694,8 +698,12 @@ mod tests {
 
         // A nonsense prefix falls back to substring matches, and never exceeds 100.
         let v = complete(b.as_mut(), &json!({"ref": {"type": "ref/prompt", "name": "export-set"}, "argument": {"name": "formats", "value": ""}}));
-        let all = v["completion"]["values"].as_array().unwrap().len();
+        let formats = v["completion"]["values"].as_array().unwrap();
+        let all = formats.len();
         assert!(all > 3, "formats should answer: {v}");
+        // DWG only in a build that writes it.
+        let offers = |id: &str| formats.contains(&json!(id));
+        assert_eq!((offers("dxf"), offers("dwg")), (true, vectorcraft_engine::dwg::DECODES), "{v}");
         assert!(v["completion"]["total"].as_u64().unwrap() >= all as u64);
     }
 

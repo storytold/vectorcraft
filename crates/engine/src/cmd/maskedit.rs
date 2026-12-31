@@ -108,6 +108,7 @@ fn is_mask_group(n: &Node) -> bool {
         && n.has_default_transparency()
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
+        && n.extras().wrap.is_none()
 }
 
 /// The objects mask art is made of: the members of a [`mask_group`], else the art itself.
@@ -185,7 +186,9 @@ pub(crate) fn begin(d: &mut Document, sel: &mut Selection, id: NodeId) -> Result
     let layer = d.add_layer(Some(MASK_EDIT_LAYER));
     let parts = mask_parts(&art);
     let mut ids = Vec::with_capacity(parts.len());
-    for copy in d.reid_connector_parts(&parts) {
+    for mut copy in d.reid_connector_parts(&parts) {
+        // The mask may have been turned with its object: the connectors stay as the mask draws them.
+        copy.keep_connector_routes();
         // Fresh IDs keep separate instances of mask art independent.
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }

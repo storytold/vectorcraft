@@ -100,6 +100,7 @@ fn a_linear_gradient_pads_with_its_stops_repeated_over_the_area() {
     assert_eq!((p.geom.start, p.geom.end), (Point::new(-10.0, 0.0), Point::new(30.0, 0.0)));
     let offsets: Vec<f32> = p.gradient.stops.iter().map(|s| s.offset).collect();
     assert_eq!(offsets, [0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0]);
+    // test-lint: allow all-unguarded the offsets asserted above are those of the 8 stops
     assert!(p.gradient.stops.iter().step_by(2).all(|s| s.color == Color::BLACK && (s.midpoint - 0.3).abs() < 1e-6));
     assert_eq!((p.gradient.spread, p.gradient.repeats), (GradientSpread::Pad, 1));
     // Every point gets the color the gradient gives it.
@@ -107,6 +108,7 @@ fn a_linear_gradient_pads_with_its_stops_repeated_over_the_area() {
         let q = Point::new(x, 5.0);
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Linear, q)) as f32).0;
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Linear, q) as f32).0;
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(want.to_rgb().iter().zip(got.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-4), "{x}: {want:?} vs {got:?}");
     }
 }
@@ -134,6 +136,7 @@ fn reflected_and_repeated_hue_turns_keep_every_color() {
         vec![red, GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]
     };
     let near = |a: Color, b: Color, what: &str| {
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(a.to_rgb().iter().zip(b.to_rgb()).all(|(x, y)| (x - y).abs() < 1.0 / 255.0), "{what}: {a:?} vs {b:?}");
     };
     for method in [GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
@@ -246,6 +249,99 @@ fn the_runs_written_cover_a_distant_area() {
     }
 }
 
+/// Over an area that needs more runs or stops than allowed, the runs are those that the page shows,
+/// with all their stops. An area within the limits, and one off the page, keep their own runs.
+#[test]
+fn an_area_past_the_limits_gets_the_runs_the_page_shows() {
+    let geom = GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let page = Rect::new(5000.0, 0.0, 5200.0, 100.0);
+    let area = Rect::new(0.0, -1000.0, 20000.0, 1000.0);
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Linear, black_white()) };
+    assert!(g.padded_over(&geom, area).unwrap().capped);
+    let (p, covered) = g.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!((p.runs, p.gradient.stops.len(), p.capped, covered), (20, 40, false, page));
+    for x in [5000.5, 5093.0, 5199.5] {
+        let q = Point::new(x, 50.0);
+        let want = g.sample(g.spread_param(geom.param_at(GradientKind::Linear, q)) as f32).0.to_rgb();
+        let got = p.gradient.sample(p.geom.param_at(GradientKind::Linear, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
+        assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{x}: {want:?} vs {got:?}");
+    }
+
+    // 100 runs of 300 stops are more stops than allowed, and the 20 that the page shows are not.
+    let many = (0..300).map(|i| GradientStop::new(i as f32 / 299.0, Color::gray((i % 2) as f32))).collect();
+    let many = Gradient { stops: many, ..g.clone() };
+    let long = Rect::new(4600.0, 0.0, 5600.0, 100.0);
+    let whole = many.padded_over(&geom, long).unwrap();
+    assert!(whole.thinned && !whole.capped && whole.gradient.stops.len() <= MAX_SPREAD_STOPS);
+    let (p, covered) = many.padded_on_page(&geom, long, page).unwrap();
+    assert_eq!((p.runs, p.gradient.stops.len(), p.thinned, covered), (20, 6000, false, page));
+
+    // The gradient of two stops fits the long area, and not once it has all of those stops.
+    assert!(!g.padded_over(&geom, long).unwrap().thinned);
+    assert_eq!(g.padded_as(&many, &geom, long, page), Some(p));
+
+    let within = Rect::new(4500.0, 0.0, 5500.0, 100.0);
+    assert_eq!(g.padded_on_page(&geom, within, page), g.padded_over(&geom, within).map(|p| (p, within)));
+    let off = Rect::new(0.0, 200.0, 20000.0, 300.0);
+    assert_eq!(g.padded_on_page(&geom, off, page), g.padded_over(&geom, off).map(|p| (p, off)));
+}
+
+/// Runs that end at the same level compare as equal however many of them there are.
+#[test]
+fn the_level_where_runs_end_is_a_whole_number() {
+    let geom = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+    let ending = |start: f64| Padded {
+        gradient: Gradient::default(),
+        geom,
+        first: start / 1000.0,
+        runs: (1000.0 - start) as usize,
+        capped: true,
+        simplified: false,
+        thinned: false,
+    };
+    for start in [744.0, 980.0, 999.0] {
+        assert_eq!(ending(start).outermost_level(), 1000.0, "{start}");
+    }
+}
+
+/// Stops added close together that end the runs before the page leave the gradient without them.
+#[test]
+fn padded_as_rejects_mixed_radial_runs_that_end_before_the_page() {
+    let geom = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+    let area = Rect::new(0.0, -1.0, 500.0, 1.0);
+    let page = Rect::new(400.0, -1.0, 420.0, 1.0);
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Radial, black_white()) };
+    let mut mixed = g.clone();
+    mixed.stops.insert(1, GradientStop::new(1e-5, Color::gray(1e-5)));
+
+    let whole = g.padded_over(&geom, area).unwrap();
+    let (own, own_covered) = g.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!(own_covered, page);
+    assert!(!own.capped && own.first * own.outermost_level() > MAX_SPREAD_RUNS as f64);
+
+    let (shown, covered) = mixed.padded_on_page(&geom, area, page).unwrap();
+    assert_eq!(covered, area);
+    assert!(shown.capped && shown.runs == MAX_SPREAD_RUNS);
+    assert_eq!((shown.geom, shown.first, shown.runs), (whole.geom, whole.first, whole.runs));
+    assert!(g.padded_as(&mixed, &geom, area, page).is_none());
+}
+
+/// Two stops that nearly meet end the runs of a radial at level 10 or so where there is room for
+/// both. Over a large area one of them is left out, and the runs that reach the page stay.
+#[test]
+fn runs_that_reach_the_page_stay_when_its_own_would_end_before_it() {
+    let mut stops: Vec<GradientStop> = (0..300).map(|i| GradientStop::new(i as f32 / 299.0, Color::gray((i % 2) as f32))).collect();
+    stops.insert(1, GradientStop::new(1e-5, Color::gray(1e-5 * 299.0)));
+    let g = Gradient { spread: GradientSpread::Repeat, repeats: 1, ..Gradient::new(GradientKind::Radial, stops) };
+    let geom = GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(10.0, 50.0), aspect: 1.0, focal: None };
+    let (area, page) = (Rect::new(0.0, 40.0, 1000.0, 60.0), Rect::new(400.0, 40.0, 600.0, 60.0));
+    let whole = g.padded_over(&geom, area).unwrap();
+    assert!(whole.thinned && !whole.capped);
+    assert!(g.padded_over(&geom, page).unwrap().capped);
+    assert_eq!(g.padded_on_page(&geom, area, page), Some((whole, area)));
+}
+
 /// A tiny radial centered just outside the area, beside a side between any evenly spaced
 /// samples of it: the runs written start from the area's true innermost level.
 #[test]
@@ -257,6 +353,7 @@ fn the_innermost_level_is_found_between_samples() {
     for q in [Point::new(0.05, 7.8125), Point::new(0.1, 7.9)] {
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Radial, q)) as f32).0.to_rgb();
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Radial, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
         assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{q:?}: {want:?} vs {got:?}");
     }
 }
@@ -280,6 +377,7 @@ fn the_innermost_level_is_found_along_a_very_long_side() {
                 assert!((40.0..200.0).contains(&level), "{kind:?} {q:?}: level {level}");
                 let want = g.sample(g.spread_param(level) as f32).0.to_rgb();
                 let got = p.gradient.sample(p.geom.param_at(kind, q) as f32).0.to_rgb();
+                // test-lint: allow all-unguarded want and got are [f32; 3]
                 assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{kind:?} {q:?}: {want:?} vs {got:?}");
             }
         }
@@ -324,6 +422,7 @@ fn close_stops_are_written_only_where_they_stay_apart() {
         let q = Point::new(x, 0.1);
         let want = g.sample(g.spread_param(geom.param_at(GradientKind::Diamond, q)) as f32).0.to_rgb();
         let got = p.gradient.sample(p.geom.param_at(GradientKind::Diamond, q) as f32).0.to_rgb();
+        // test-lint: allow all-unguarded want and got are [f32; 3]
         assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 2e-3), "{x}: {want:?} vs {got:?}");
     }
 }
@@ -376,6 +475,47 @@ fn unrolled_and_cycle_stops() {
     assert!(matches!(Gradient::default().unrolled(), std::borrow::Cow::Borrowed(_)));
 }
 
+#[test]
+fn fitted_reports_when_a_whole_run_is_left_out() {
+    let repeat = spread(GradientKind::Linear, GradientSpread::Repeat, 3);
+    assert!(repeat.fitted_thinned(4).1);
+    assert!(!repeat.fitted_thinned(6).1);
+}
+
+#[test]
+fn unrolled_reports_when_reflected_hue_curves_are_thinned() {
+    for (count, repeats, thinned) in [(2_u16, 2, false), (100, MAX_REPEATS, true)] {
+        let stops = (0..count).map(|i| {
+            let color = if i.is_multiple_of(2) { Color::rgb8(255, 0, 0) } else { Color::rgb8(0, 255, 255) };
+            GradientStop::new(f32::from(i) / f32::from(count - 1), color)
+        });
+        let g = Gradient {
+            method: GradientMethod::HueClockwise,
+            spread: GradientSpread::Reflect,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, stops.collect())
+        };
+        assert_eq!(g.unrolled_thinned().1, thinned, "{count} stops before expanding the curve");
+    }
+}
+
+/// Holding the end colors out to the ends of a run adds no midpoint to those that count toward
+/// [`MAX_SMOOTH_MIDPOINTS`]: a gradient with exactly that many between inks stays Smooth.
+#[test]
+fn held_out_ends_do_not_count_as_midpoints() {
+    let count = MAX_SMOOTH_MIDPOINTS + 1;
+    for shift in [0, 1] {
+        // The first stop after 0, or the last one before 1.
+        let stops = (0..count).map(|i| {
+            let (name, color) = if i.is_multiple_of(2) { ("Gold", Color::BLACK) } else { ("Leaf", Color::rgb(0.5, 0.9, 0.2)) };
+            GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new((i + shift) as f32 / count as f32, color) }
+        });
+        let g = Gradient { spread: GradientSpread::Repeat, midpoints: MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops.collect()) };
+        assert_eq!(g.painted_midpoints(), MidpointCurve::Smooth);
+        assert_eq!(g.unrolled().painted_midpoints(), MidpointCurve::Smooth, "shifted by {shift}");
+    }
+}
+
 /// A gradient of more stops than [`MAX_SPREAD_STOPS`] allows for all its runs keeps every run
 /// when unrolled, each run without the stops that change its colors least: its last run ends on
 /// its last color instead of the rest padding with it.
@@ -398,6 +538,7 @@ fn unrolled_many_stops_keep_every_run() {
         assert!(stop.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", stop.color);
     }
     assert!(matches!(pad.fitted(500), std::borrow::Cow::Borrowed(_)));
+    assert!(pad.fitted_thinned(16).1 && !pad.fitted_thinned(500).1, "only the fit to 16 stops leaves some out");
 }
 
 /// One run of more stops than the limit (255 inside it, and a copy of each end color at 0 and 1)
@@ -521,4 +662,37 @@ fn conic_wedges_count_each_run() {
     assert_eq!(g.conic_wedge_count(360), 1440);
     assert_eq!(spread(GradientKind::Conic, GradientSpread::Pad, 4).conic_wedge_count(360), 360);
     assert_eq!(spread(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS).conic_wedge_count(360), crate::gradient::MAX_CONIC_WEDGES);
+}
+
+/// The runs of a gradient with too many Smooth midpoints to draw get stops on their curves. Between a gray and a
+/// CMYK color these mix the two colors' inks where [`RunColors::Inks`] asks for it, as the gradient itself does.
+#[test]
+fn stops_on_the_curves_of_many_midpoints_mix_a_gray_and_a_cmyk_color_in_inks() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::gray(1.0) } else { Color::cmyk(1.0, 0.0, 0.0, 0.0) };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 3.0, color) }
+    };
+    let g = Gradient {
+        midpoints: MidpointCurve::Smooth,
+        spread: GradientSpread::Repeat,
+        repeats: 100,
+        ..Gradient::new(GradientKind::Linear, (0..4).map(stop).collect())
+    };
+    let geom = GradientGeom::fit(GradientKind::Linear, Rect::new(0.0, 0.0, 100.0, 10.0), 0.0);
+    let padded = |colors| g.padded_in(&geom, Rect::new(0.0, 0.0, 100.0, 10.0), MAX_SPREAD_STOPS, colors).unwrap().gradient;
+    for (what, runs) in [("unrolled", &g.unrolled_simplified(RunColors::Inks).0), ("padded", &std::borrow::Cow::Owned(padded(RunColors::Inks)))] {
+        assert!(runs.stops.len() > 500, "{what}: {} stops", runs.stops.len());
+        let mut between = 0;
+        for s in &runs.stops {
+            let [c, m, y, k] = s.color.to_cmyk();
+            assert!((c + k - 1.0).abs() < 1e-3 && m.max(y) < 1e-3, "{what}: {:?}", s.color);
+            between += usize::from(c > 0.1 && k > 0.1);
+        }
+        assert!(between > 300, "{what}: {between} stops between the two colors");
+    }
+    // The other colors are the display mix there.
+    for runs in [g.unrolled_within(MAX_SPREAD_STOPS).into_owned(), padded(RunColors::Model), g.unrolled().into_owned()] {
+        let off = |[c, m, y, k]: [f32; 4]| (c + k - 1.0).abs() > 0.02 || m.max(y) > 0.02;
+        assert!(runs.stops.iter().any(|s| off(s.color.to_cmyk())), "a mix with other inks");
+    }
 }

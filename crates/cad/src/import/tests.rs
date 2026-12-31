@@ -385,7 +385,9 @@ fn nurbs_splines_stay_within_a_hundredth() {
     let doc = open(&entities(&e), &points()).document;
     let [circle] = &leaves(&doc)[..] else { panic!() };
     let h = height(&doc);
-    let worst = path_points(circle).iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
+    let outline = path_points(circle);
+    assert!(!outline.is_empty(), "the circle has no points");
+    let worst = outline.iter().map(|p| (p.distance(Point::new(200.0, h - 200.0)) - 100.0).abs()).fold(0.0, f64::max);
     assert!(worst < 0.01, "NURBS error {worst}");
     // A spline given by fit points alone passes through them.
     let e = [(0, "SPLINE"), (71, "3"), (74, "3"), (11, "0"), (21, "0"), (11, "50"), (21, "40"), (11, "100"), (21, "0")];
@@ -910,18 +912,40 @@ fn user_defined_double_hatches_draw_level_and_vertical_lines() {
     }
 }
 
-#[test]
-fn pattern_hatches_share_the_drawings_budget() {
+/// A drawing of `count` pattern hatches of 10 pieces each.
+fn pattern_hatches(count: usize) -> Vec<u8> {
     // Keep the fixture's square alone so every fallback is one closed path.
     let mut hatch = pattern_hatch("CONTINUOUS", &[]);
     let hole = hatch.iter().position(|p| *p == (92, "0")).unwrap();
     let end = hatch.iter().position(|p| p.0 == 75).unwrap();
     hatch.drain(hole..end);
     *hatch.iter_mut().find(|p| p.0 == 91).unwrap() = (91, "1");
+    entities(&hatch.repeat(count))
+}
+
+/// Pattern hatches past what one chunk of a drawing may draw need free memory. Without it the drawing opens
+/// as one of a single chunk does, the rest of the hatches as their boundaries.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn pattern_hatches_past_one_chunk_need_free_memory() {
+    let bytes = pattern_hatches(super::hatch::MAX_TOTAL_PIECES / 10 + 5);
+    let read = |chunk_bytes, free| {
+        let room = Room { chunk_bytes, ..Room::default() };
+        let read = || import_impl(Source::Borrowed(&bytes), &points(), &Xrefs::none(), false, room);
+        let read = vectorcraft_doc::source::with_free(Some(free), None, read).unwrap().0;
+        (serde_json::to_value(&read.document).unwrap(), read.warnings)
+    };
+    let one = read(64 << 20, 0);
+    assert_eq!(one.1.len(), 1, "{:?}", one.1);
+    assert_eq!(read(1 << 10, 0), one);
+    assert_eq!(read(1 << 10, 1 << 40).1, Vec::<String>::new());
+}
+
+#[test]
+fn pattern_hatches_share_the_drawings_budget() {
     let limit = super::hatch::MAX_TOTAL_PIECES;
     let count = limit / 10 + 5;
-    let e = hatch.repeat(count);
-    let r = open(&entities(&e), &points());
+    let r = open(&pattern_hatches(count), &points());
     assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
     assert!(r.warnings[0].contains("2,000,000 dashes in all"), "{:?}", r.warnings);
     let art = r.document.layers[0].children().unwrap();
@@ -1191,7 +1215,7 @@ fn text_and_multiline_text() {
     let t = text_of(single);
     assert_eq!(t.plain_text(), "Room ⌀20");
     let st = t.first_style();
-    assert!((st.size - 10.0).abs() < 1e-9, "a 7-unit cap height is 10 pt type: {}", st.size);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "a 7-unit cap height is type with capitals 7 pt high: {}", st.size);
     assert_eq!(st.font_family, "DejaVuSans");
     // Turned a quarter counter-clockwise, its baseline starting at the insertion point.
     let origin = t.xf * Point::ZERO;
@@ -1207,6 +1231,70 @@ fn text_and_multiline_text() {
     assert!(o.distance(Point::new(100.0, h - 100.0 + 3.5)) < 1e-9, "{o:?}");
     let leading = m.first_style().leading.unwrap();
     assert!((leading - 3.5 * 5.0 / 3.0).abs() < 1e-9, "{leading}");
+}
+
+/// Text is set at the size at which the capitals of its font are as high as the drawing says,
+/// measured on the outline of a capital of the default font.
+#[test]
+fn text_is_set_with_capitals_as_high_as_the_drawing_says() {
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap")];
+    let doc = open(&entities(&e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, vectorcraft_doc::CharStyle::default().font_family);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() < 0.07, "{capitals} at {} pt", st.size);
+}
+
+#[test]
+fn multiline_text_wider_than_its_column_is_reported() {
+    // Two words 3.5 high are over 10 wide: in a column as wide (41), in one of two columns (75, 48),
+    // and in a block.
+    let columns: &[(i32, &str)] = &[(75, "1"), (76, "2"), (48, "10"), (49, "5")];
+    let none: &[(i32, &str)] = &[];
+    for (width, columns, over) in [("10", none, true), ("500", none, false), ("0", none, false), ("500", columns, true)] {
+        let mut e = vec![(0, "MTEXT"), (10, "100"), (20, "100"), (40, "3.5"), (41, width), (1, "First words")];
+        e.extend(columns);
+        let insert = [(0, "INSERT"), (2, "Note"), (10, "0"), (20, "0")];
+        let mut block = vec![(0, "BLOCK"), (2, "Note"), (70, "0"), (10, "0"), (20, "0")];
+        block.extend(&e);
+        block.push((0, "ENDBLK"));
+        for r in [open(&entities(&e), &points()), open(&drawing(&[], &[], &block, &insert), &points())] {
+            assert_eq!(r.warnings.iter().any(|w| w.contains("its own line breaks")), over, "{width}, {columns:?}: {:?}", r.warnings);
+        }
+    }
+}
+
+#[test]
+fn a_caret_line_feed_keeps_mtext_paragraphs_separate() {
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (1, "First^JSecond^J^JFourth")];
+    let r = open(&entities(&e), &points());
+    let nodes = leaves(&r.document);
+    let [node] = &nodes[..] else { panic!("expected a single text object") };
+    let NodeKind::Text(t) = &node.kind else { panic!("not text: {:?}", node.kind) };
+    assert_eq!(t.plain_text(), "First\nSecond\n\nFourth");
+}
+
+#[test]
+fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
+    // At about 5 pt (capitals 3.5 high), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // back by half, the stop would be at 18 units and leave room for the b.
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+}
+
+#[test]
+fn multiline_text_past_the_measuring_limit_is_reported() {
+    // Texts of 1,000 bytes that fit their column: the fifth goes past the 4 KB that tests allow.
+    let words = "word ".repeat(200);
+    let one = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "1"), (41, "100000"), (1, words.as_str())];
+    for (texts, over) in [(4, false), (5, true)] {
+        let r = open(&entities(&one.repeat(texts)), &points());
+        assert_eq!(leaves(&r.document).len(), texts);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("only 1 MB in all")), over, "{:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+    }
 }
 
 /// Where the first line's baseline starts and ends, in document coordinates.
@@ -1307,7 +1395,7 @@ fn fit_and_aligned_text_without_a_second_point_keep_their_size() {
         for (n, y) in leaves(&doc).iter().zip([10.0, 30.0]) {
             let t = text_of(n);
             let st = t.first_style();
-            assert!((st.size - 10.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+            assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
             assert!((t.xf * Point::ZERO).distance(Point::new(10.0, top - y)) < 1e-9);
         }
     }
@@ -1337,9 +1425,9 @@ fn fit_and_aligned_text_scale_within_limits() {
     let doc = open(&entities(&e), &points()).document;
     let [fit, aligned] = &leaves(&doc)[..] else { panic!() };
     let st = text_of(fit).first_style();
-    assert!((st.size - 10.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9 && (st.h_scale - 10_000.0).abs() < 1e-6, "{} at {}%", st.size, st.h_scale);
     let st = text_of(aligned).first_style();
-    assert!((st.size - 0.1).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
+    assert!((st.size * crate::cap_height(&st) - 0.07).abs() < 1e-9 && st.h_scale == 100.0, "{} at {}%", st.size, st.h_scale);
 }
 
 #[test]
@@ -1367,7 +1455,8 @@ fn fit_attributes_span_their_two_points() {
     let tag = leaves(&doc).into_iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap();
     let (a, b) = baseline_ends(text_of(&tag));
     assert!((a.x - 10.0).abs() < 1e-3 && (b.x - 90.0).abs() < 1e-3, "{a:?} to {b:?}");
-    assert_eq!(text_of(&tag).first_style().size, 10.0);
+    let st = text_of(&tag).first_style();
+    assert!((st.size * crate::cap_height(&st) - 7.0).abs() < 1e-9, "capitals 7 units high: {}", st.size);
 }
 
 /// A block "Door" (base point 5, 5) holding `block_art`, and `inserts`.
@@ -1583,6 +1672,37 @@ fn scaled_inserts_scale_their_blocks_dashes_and_polyline_widths() {
     let symbol_of = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { panic!() };
     assert_eq!(symbol_of(ten), symbol_of(ten_again));
     assert_ne!(symbol_of(one), symbol_of(ten));
+}
+
+/// A polyline's width and a linetype's dashes, scaled by `$LTSCALE`, come in within the range a
+/// document takes.
+#[test]
+fn polyline_widths_and_dashes_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let tables = [(0, "TABLE"), (2, "LTYPE"), (0, "LTYPE"), (2, "DASHED"), (73, "2"), (40, "15"), (49, "10"), (49, "-5"), (0, "ENDTAB")];
+    for (ltscale, width, dash, want) in [("2", "3", [20.0, 10.0], 3.0), ("1000000", "9000000", [max, max], max)] {
+        let e = [
+            (0, "LINE"),
+            (6, "DASHED"),
+            (10, "0"),
+            (20, "0"),
+            (11, "100"),
+            (21, "0"),
+            (0, "LWPOLYLINE"),
+            (90, "2"),
+            (70, "0"),
+            (43, width),
+            (10, "0"),
+            (20, "10"),
+            (10, "100"),
+            (20, "10"),
+        ];
+        let doc = open(&drawing(&[(9, "$LTSCALE"), (40, ltscale)], &tables, &[], &e), &points()).document;
+        let art = leaves(&doc);
+        let [line, wide] = &art[..] else { panic!("{art:?}") };
+        assert_eq!(dash_and_weight(line).0, dash);
+        assert_eq!(dash_and_weight(wide), (vec![], want));
+    }
 }
 
 #[test]
@@ -2867,6 +2987,98 @@ fn layers_keep_their_state_colour_lineweight_and_linetype() {
     assert_eq!(merged.layers[0].children().unwrap().len(), 4);
 }
 
+/// A LAYER table: each layer's name, flags (1 frozen, 4 locked), colour (negative: off) and
+/// whether it plots.
+fn layer_table(layers: &[(&'static str, &'static str, &'static str, bool)]) -> Vec<(i32, &'static str)> {
+    let mut t = vec![(0, "TABLE"), (2, "LAYER")];
+    for &(name, flags, color, plot) in layers {
+        t.extend([(0, "LAYER"), (2, name), (70, flags), (62, color), (290, if plot { "1" } else { "0" })]);
+    }
+    t.push((0, "ENDTAB"));
+    t
+}
+
+/// A line from the origin to (`x`, `y`) on `layer`.
+fn line_on(layer: &'static str, x: &'static str, y: &'static str) -> [(i32, &'static str); 6] {
+    [(0, "LINE"), (8, layer), (10, "0"), (20, "0"), (11, x), (21, y)]
+}
+
+fn merged() -> ImportOptions {
+    ImportOptions { merge_layers: true, ..points() }
+}
+
+/// Whether layer `l` prints.
+fn prints(l: &Node) -> bool {
+    matches!(l.kind, NodeKind::Layer { printable: true, .. })
+}
+
+/// Part of the warning that art on layers that do not plot is merged with art that does.
+const PLOT_LOST: &str = "loses that setting";
+
+#[test]
+fn merged_layers_keep_hidden_and_locked_art_hidden_and_locked() {
+    let tables = layer_table(&[("Off", "0", "-3", true), ("Frozen", "1", "2", true), ("Locked", "4", "1", true)]);
+    let blocks = [(0, "BLOCK"), (2, "Mark"), (10, "0"), (20, "0"), (0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "5"), (21, "5"), (0, "ENDBLK")];
+    let mut e = [line_on("Off", "300", "200"), line_on("frozen", "20", "0"), line_on("Locked", "30", "0"), line_on("Unlisted", "40", "10")].concat();
+    e.extend([(0, "INSERT"), (8, "Off"), (2, "Mark"), (10, "0"), (20, "0")]);
+    let bytes = drawing(&[], &tables, &blocks, &e);
+    let r = open(&bytes, &merged());
+    let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
+    assert!(layer.visible && !layer.locked && prints(layer), "the merged layer itself is shown, unlocked and prints");
+    let states: Vec<(bool, bool)> = layer.children().unwrap().iter().map(|n| (n.visible, n.locked)).collect();
+    // In drawing order: off, frozen, locked, a layer the table doesn't list, and an insert on Off.
+    assert_eq!(states, [(false, false), (false, false), (true, true), (true, false), (false, false)]);
+    assert!(!r.warnings.iter().any(|w| w.contains(PLOT_LOST)), "{:?}", r.warnings);
+    // The artboard takes in hidden art, merged or not.
+    let apart = open(&bytes, &points()).document;
+    assert_eq!(r.document.artboards[0].rect, apart.artboards[0].rect);
+}
+
+#[test]
+fn a_merged_layer_prints_when_some_of_its_art_does() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("OffNotes", "0", "-2", false), ("OffPlots", "0", "-1", true)]);
+    let import = |layers: &[&'static str]| {
+        let e: Vec<(i32, &str)> = layers.iter().flat_map(|&l| line_on(l, "50", "20")).collect();
+        let r = open(&drawing(&[], &tables, &[], &e), &merged());
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    assert_eq!(import(&["Notes", "OffNotes"]), (false, false), "none of the art plots");
+    assert_eq!(import(&["Plots", "Notes"]), (true, true), "art that does not plot loses that");
+    assert_eq!(import(&["Plots", "OffNotes"]), (true, false), "the art that does not plot is hidden");
+    assert_eq!(import(&["OffPlots", "Notes"]), (true, true), "hidden art on a layer that plots counts too");
+}
+
+#[test]
+fn merged_block_art_takes_the_states_of_its_inserts_layer() {
+    let tables = layer_table(&[("Plots", "0", "1", true), ("Notes", "0", "2", false), ("Off", "0", "-3", true)]);
+    let mut blocks = vec![];
+    for (name, layer) in [("Note", "Notes"), ("Part", "Plots"), ("*U1", "Plots")] {
+        blocks.extend([(0, "BLOCK"), (2, name), (10, "0"), (20, "0")]);
+        blocks.extend(line_on(layer, "50", "20"));
+        if name == "*U1" {
+            blocks.extend(line_on("Off", "90", "20"));
+        }
+        blocks.push((0, "ENDBLK"));
+    }
+    // Blocks inserted at the origin, each on a layer.
+    let import = |inserts: &[(&'static str, &'static str)]| {
+        let e: Vec<(i32, &str)> = inserts.iter().flat_map(|&(block, layer)| [(0, "INSERT"), (8, layer), (2, block), (10, "0"), (20, "0")]).collect();
+        open(&drawing(&[], &tables, &blocks, &e), &merged())
+    };
+    let printing = |inserts: &[(&'static str, &'static str)]| {
+        let r = import(inserts);
+        (prints(&r.document.layers[0]), r.warnings.iter().any(|w| w.contains(PLOT_LOST)))
+    };
+    // The layer of the insert decides the printing and the warning, not that of the block's art.
+    assert_eq!(printing(&[("Note", "Plots")]), (true, false), "the insert plots");
+    assert_eq!(printing(&[("Part", "Notes")]), (false, false), "the insert does not plot");
+    assert_eq!(printing(&[("Part", "Notes"), ("Note", "Plots")]), (true, true), "one insert plots");
+    // Art on a hidden layer inside a block is left out: only the line 50 wide is there, shown.
+    let r = import(&[("*U1", "Plots")]);
+    let art: Vec<(bool, f64)> = leaves(&r.document).iter().map(|n| (n.visible, bounds(n).width().round())).collect();
+    assert_eq!(art, [(true, 50.0)]);
+}
+
 #[test]
 fn entity_colours_lineweights_and_transparency() {
     let e = [
@@ -3001,6 +3213,35 @@ fn drawings_the_export_writes_read_back() {
     }
 }
 
+/// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
+/// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
+#[test]
+fn a_binary_export_reads_back_as_the_ascii_one() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).name = Some("Größe".into());
+    let id = doc.alloc_id();
+    let rect = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 70.0));
+    let look = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0);
+    doc.insert(Some(layer), 0, Node::path(id, rect, look)).unwrap();
+    for version in [crate::DxfVersion::R12, crate::DxfVersion::R13, crate::DxfVersion::R2004, crate::DxfVersion::R2018] {
+        let ascii = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let binary = crate::DxfOptions { binary: true, ..ascii.clone() };
+        let (ascii, binary) = (crate::export(&doc, &ascii).unwrap(), crate::export(&doc, &binary).unwrap());
+        assert!(ascii.bytes.starts_with(b"  0"), "{version:?}: ASCII by default");
+        assert!(binary.bytes.starts_with(BINARY_SENTINEL), "{version:?}");
+        assert_eq!(craft_dxf::parse(&binary.bytes).unwrap(), craft_dxf::parse(&ascii.bytes).unwrap(), "{version:?}");
+        assert_eq!(binary.warnings, ascii.warnings, "{version:?}");
+        let (want, got) = (open(&ascii.bytes, &points()), open(&binary.bytes, &points()));
+        let art = |r: &Imported| leaves(&r.document).iter().map(bounds).collect::<Vec<_>>();
+        assert!(!art(&want).is_empty(), "{version:?}");
+        assert_eq!(art(&got), art(&want), "{version:?}");
+        let layers = |r: &Imported| r.document.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        assert_eq!(layers(&got), layers(&want), "{version:?}");
+        assert_eq!(got.warnings, want.warnings, "{version:?}");
+    }
+}
+
 #[test]
 fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     let mut doc = Document::new(200.0, 100.0);
@@ -3026,6 +3267,52 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
         assert_eq!(points.len(), 17, "{version:?}: one segment");
         let ends = [shift * points[0], shift * points[16]];
         assert!(ends[0].distance(Point::new(20.0, 30.0)) < 1e-6 && ends[1].distance(Point::new(120.0, 70.0)) < 1e-6, "{version:?}: {ends:?}");
+    }
+}
+
+/// Text in a font that is missing is set at the size its height is 0.7 of: the font that stands
+/// in for it, whose capitals are not 0.7 of its size high, is not measured, so the size does not
+/// depend on which font that is.
+#[test]
+fn text_in_a_missing_font_is_set_at_the_size_its_height_is_seven_tenths_of() {
+    let font = format!("{}.ttf", crate::tests::MISSING_FAMILY);
+    let tables = [(0, "TABLE"), (2, "STYLE"), (0, "STYLE"), (2, "Notes"), (3, font.as_str()), (0, "ENDTAB")];
+    let e = [(0, "TEXT"), (10, "10"), (20, "10"), (40, "7"), (1, "Gap"), (7, "Notes")];
+    let doc = open(&drawing(&[], &tables, &[], &e), &points()).document;
+    let [text] = &leaves(&doc)[..] else { panic!() };
+    let st = text_of(text).first_style();
+    assert_eq!(st.font_family, crate::tests::MISSING_FAMILY);
+    assert!((st.size * 0.7 - 7.0).abs() < 1e-9, "{}", st.size);
+    let capitals = crate::tests::capital_height(&st);
+    assert!((capitals - 7.0).abs() > 0.07, "the stand-in's capitals: {capitals} at {} pt", st.size);
+}
+
+/// Type comes back from a drawing the export wrote at the size it had: both measure the capitals
+/// of the font it is set in, and both take 0.7 for a font that gives no cap height and for one
+/// that is missing.
+#[test]
+fn type_keeps_its_size_through_export_and_import() {
+    use vectorcraft_text::test_fonts::{HEIGHTLESS_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(false).unwrap());
+    let default = vectorcraft_doc::CharStyle::default().font_family;
+    for family in [default.as_str(), HEIGHTLESS_FAMILY, crate::tests::MISSING_FAMILY] {
+        let mut doc = Document::new(200.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 20.0, font_family: family.into(), ..Default::default() };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Plan A", style))))).unwrap();
+        let opts = crate::DxfOptions {
+            preserve: crate::Preserve::Editability,
+            unit: Unit::Points,
+            region: doc.artboards[0].rect,
+            ..crate::DxfOptions::default()
+        };
+        let out = crate::export(&doc, &opts).unwrap();
+        let back = leaves(&open(&out.bytes, &points()).document);
+        let [text] = &back[..] else { panic!("{family}: {back:?}") };
+        let st = text_of(text).first_style();
+        assert_eq!(st.font_family, family);
+        assert!((st.size - 20.0).abs() < 1e-6, "{family}: {}", st.size);
     }
 }
 

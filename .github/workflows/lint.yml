@@ -1,0 +1,54 @@
+# Runs the CI gate's lint leg (`cargo xtask ci checks`) alone on one pull request, for a push whose
+# commit message has `[skip ci]`, and reports it on the pull request's head commit as the commit
+# status `lint`. Start it with `gh workflow run lint.yml -f pr=<number>`.
+name: Lint
+run-name: "Lint #${{ inputs.pr }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number"
+        type: string
+        required: true
+
+permissions: {}
+
+# A dispatched run on main can write main's cache entries unless this says otherwise, and the `lint`
+# job runs the pull request's code. GitHub's cache service enforces it.
+cache-mode: read
+
+# A newer run for the same pull request cancels the older one, and starts after the older one's
+# `report` job has ended.
+concurrency:
+  group: lint-${{ inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  # craft-common-actions pr-lint.yml: gate.yml's lint leg on the pull request's head merged with the
+  # newest base, reported as the commit status `lint`. Keep the values below in step with ci.yml's
+  # `gate` job. The lint job runs the pull request's code: its token only reads, and it saves no cache.
+  lint:
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: storytold/craft-common-actions/.github/workflows/pr-lint.yml@main
+    with:
+      pr: ${{ inputs.pr }}
+      # Same craft-fonts commit as ci.yml and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      dev-debug: "0"
+      dev-strip: true
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev
+      targets: wasm32-unknown-unknown
+      tools: cargo-nextest@0.9.150
+      lint-command: cargo xtask ci checks
+      unreached-rs-allow: |
+        **/fixtures/**
+        crates/*/fuzz/fuzz_targets/**
+        crates/plugins/example-panel/**
+        packaging/stage-rustc.rs

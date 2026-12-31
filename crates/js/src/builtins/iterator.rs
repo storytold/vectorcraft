@@ -54,6 +54,7 @@ pub(super) fn install(interp: &mut Interp) -> JsResult<()> {
     interp.define_sym(array_proto, iterator.clone(), Prop::Data { value: Value::Object(values), flags: HIDDEN })?;
     super::method(interp, array_proto, "keys", array_keys, 0)?;
     super::method(interp, array_proto, "entries", array_entries, 0)?;
+    define_unscopables(interp, array_proto)?;
 
     let string_proto = interp.intrinsics.string_proto;
     super::symbol::sym_method(interp, string_proto, iterator, "[Symbol.iterator]", string_iterator, 0, HIDDEN)?;
@@ -62,6 +63,21 @@ pub(super) fn install(interp: &mut Interp) -> JsResult<()> {
     objects.string_iterator_proto = string_iterator_proto;
     objects.array_values = values;
     interp.symbols.objects = Some(objects);
+    Ok(())
+}
+
+/// The names `Array.prototype[Symbol.unscopables]` lists (ECMA-262 2020 section 22.1.3.32).
+pub(crate) const UNSCOPABLES: &[&str] = &["copyWithin", "entries", "fill", "find", "findIndex", "flat", "flatMap", "includes", "keys", "values"];
+
+/// Gives `Array.prototype` its `@@unscopables`: an object without a prototype whose properties name
+/// the methods that a `with (array)` block does not take from the array.
+fn define_unscopables(interp: &mut Interp, array_proto: ObjId) -> JsResult<()> {
+    let Some(sym) = interp.well_known(|w| &w.unscopables) else { return Ok(()) };
+    let names = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
+    interp.define_sym(array_proto, sym, Prop::Data { value: Value::Object(names), flags: CONFIGURABLE })?;
+    for name in UNSCOPABLES {
+        data(interp, names, name, Value::Bool(true), OPEN)?;
+    }
     Ok(())
 }
 

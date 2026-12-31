@@ -31,6 +31,7 @@ fn a_half_turn_closes_both_cut_sides_with_the_region_between_the_profile_and_the
     assert_eq!(cuts.len(), 2);
     for cut in &cuts {
         assert!((area(cut) - 40.0 * 80.0).abs() < 1e-6, "{}", area(cut));
+        assert!(cut.points.len() > 2, "{:?}", cut.points);
         assert!(cut.points.iter().all(|p| (10.0 - 1e-9..=90.0 + 1e-9).contains(&p.y)));
     }
     assert!(cuts.iter().any(|f| f.points.iter().all(|p| p.x >= -1e-9)));

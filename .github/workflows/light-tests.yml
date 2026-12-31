@@ -1,0 +1,184 @@
+# The tests of the crates that a pull request changes, without the crates that depend on them
+# (`cargo xtask ci changed`, xtask/src/changed.rs), on the pull request's head merged with the newest
+# base. Two workflows call this, so the tests are the same for everybody:
+#
+# - ci.yml, on each push to a pull request, from a fork too. The result is the job's own check.
+# - pr-tests.yml, started by hand after a push whose commit message has `[skip ci]`. It reports the
+#   result as the commit status `tests`.
+#
+# The full tests of ci.yml, which a label starts, also test every crate the changes reach.
+#
+# The job runs the pull request's code: its token only reads, it has no secrets and it saves no
+# cache. A caller that does not run on a pull request event also sets `cache-mode: read`.
+name: Light tests
+
+on:
+  workflow_call:
+    inputs:
+      head:
+        description: "The commit to test: the pull request's head"
+        type: string
+        required: true
+      branch:
+        description: "The pull request's base branch"
+        type: string
+        required: true
+    outputs:
+      text:
+        description: "The result in one line. The pull request's code can write anything here"
+        value: ${{ jobs.tests.outputs.text }}
+      what:
+        description: "'merged', or 'alone' when the head conflicts with the base; empty before the merge"
+        value: ${{ jobs.tests.outputs.what }}
+
+permissions: {}
+
+jobs:
+  tests:
+    name: changed crates (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    # `cargo xtask ci changed` leaves a change that needs longer to the full tests, and ends a build or
+    # a test run at LIGHT_TESTS_MINUTES with a result. The limits of the step and of the job are for a
+    # command that does not end then.
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    outputs:
+      text: ${{ steps.result.outputs.text }}
+      what: ${{ steps.merge.outputs.what }}
+    # The cache's key includes the CARGO_ variables: these are the ones of ci.yml's group jobs.
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      # git ends a transfer that stays under 10,000 bytes a second for 60 s, and the step tries again.
+      GIT_HTTP_LOW_SPEED_LIMIT: 10000
+      GIT_HTTP_LOW_SPEED_TIME: 60
+      LIGHT_TESTS_MINUTES: 50
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
+          persist-credentials: false
+
+      # As in craft-common-actions' pr-lint.yml. GitHub's own merge commit of a pull request can have
+      # an old base commit as its parent, and the cache entry is from a new one. A head that conflicts
+      # with the base is tested alone, against its merge base.
+      - name: Merge the head with the newest base
+        id: merge
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.branch }}
+          HEAD_SHA: ${{ inputs.head }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          # The merge needs the history of both sides, without the contents of old files.
+          for attempt in 1 2 3; do
+            # A failed fetch can leave a complete repository, and git refuses to unshallow that.
+            unshallow=()
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then unshallow=(--unshallow); fi
+            if git fetch --no-tags --filter=blob:none "${unshallow[@]}" origin \
+              "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"; then break; fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::the history of the two branches could not be fetched"
+              exit 1
+            fi
+            echo "::warning::fetch attempt $attempt failed; trying again"
+            sleep $((attempt * 10))
+          done
+          base=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
+          conflict=0
+          merged=$(git merge-tree --write-tree --name-only --no-messages "$base" "$HEAD_SHA") || conflict=$?
+          case "$conflict" in
+            0)
+              ref=$(git commit-tree "$merged" -p "$base" -p "$HEAD_SHA" -m "Merge $HEAD_SHA into $base")
+              git checkout --quiet --detach "$ref"
+              what=merged
+              ;;
+            1)
+              echo "::warning::$HEAD_SHA conflicts with the base branch at $base, so it is tested alone"
+              ref=$HEAD_SHA
+              base=$(git merge-base "$base" "$HEAD_SHA")
+              what=alone
+              # The merge would bring the command that the step below runs.
+              if [ -z "$(git ls-tree --name-only "$HEAD_SHA" xtask/src/changed.rs)" ]; then
+                echo "Not tested: the head conflicts with the base and has no light tests; merge the base first" > "$RUNNER_TEMP/light-tests.txt"
+                echo "LIGHT_TESTS_RESULT=$RUNNER_TEMP/light-tests.txt" >> "$GITHUB_ENV"
+                echo "::error::the head conflicts with the base and is older than cargo xtask ci changed"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::git merge-tree failed with exit status $conflict"
+              exit 1
+              ;;
+          esac
+          # Fetches the base's side of the changed files in one request.
+          git diff "$base" "$ref" > /dev/null
+          echo "Testing $ref (head $what), compared with $base."
+          echo "what=$what" >> "$GITHUB_OUTPUT"
+          {
+            echo "LIGHT_TESTS_BASE=$base"
+            echo "LIGHT_TESTS_RESULT=$RUNNER_TEMP/light-tests.txt"
+          } >> "$GITHUB_ENV"
+
+      # The setup of ci.yml's group jobs, so it restores the rolling cache entry that the `rest` job
+      # of main saves. A test in xtask/src/changed.rs compares the two.
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          dev-strip: "true"
+          dev-debug: "0"
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev
+          targets: ""
+          tools: cargo-nextest@0.9.150
+          cache-job: gate
+          cache-save: "false"
+          writes: "false"
+          cache-workspace-crates: "true"
+
+      - name: Add swap
+        uses: storytold/craft-common-actions/actions/add-swap@main
+
+      - name: Tests of the changed crates
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci changed "$LIGHT_TESTS_BASE"
+          timeout-minutes: 55
+
+      - name: Lockfile unchanged
+        id: lockfile
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        shell: bash
+        run: git diff --exit-code HEAD -- Cargo.lock
+
+      - name: Result
+        id: result
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          WHAT: ${{ steps.merge.outputs.what }}
+          LOCKFILE: ${{ steps.lockfile.outcome }}
+        run: |
+          set -euo pipefail
+          text=
+          if [ -f "${LIGHT_TESTS_RESULT:-}" ]; then IFS= read -r text < "$LIGHT_TESTS_RESULT" || true; fi
+          text=${text:-The tests did not start; the log says why}
+          if [ "$LOCKFILE" = failure ]; then text="The build changed Cargo.lock; $text"; fi
+          echo "text=$text" >> "$GITHUB_OUTPUT"
+          if [ "$WHAT" = alone ]; then text="$text (the head alone: it conflicts with the base)"; fi
+          echo "$text" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Light tests::$text"
