@@ -9,8 +9,8 @@
 //!   switch with the suite's `AI-MCP` flag), through the connection file
 //!   the window publishes ([`agents::Window`]). While agents may not use it, calls go to a
 //!   [`Headless`] session; while they may but VectorCraft is closed, the closed-app choice of
-//!   Preferences › AI Integrations (or `--when-closed`) starts the app, uses a headless session in
-//!   the agent folders, or answers with an error.
+//!   Preferences › AI Integrations (or `--when-closed`) starts the app, uses a headless session, or
+//!   answers with an error. A headless session is confined to the command's folders.
 //! - [`Remote`] talks to a running desktop app through its loopback JSON-lines control channel
 //!   (`vectorcraft --control 7979`, `vectorcraft-cli mcp --connect`, deprecated): one
 //!   `{"id","method","params"}` line in, one `{"id","ok","result"|"error"}` line out.

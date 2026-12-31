@@ -291,11 +291,11 @@ fn a_toolbar_button_runs_its_script_and_stays_while_the_file_is_away() {
     };
     let in_search = |app: &mut VectorcraftApp, visible| {
         assert_eq!(search_entries(Lang::EN, false).iter().any(|entry| entry.command().key() == id), visible);
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let found = crate::palette::command_matches(app, ui, "Draw", 100);
             assert_eq!(found.iter().any(|(key, _)| key == id), visible);
         });
-        drop(out);
+        out.textures_delta.clear();
     };
     let click = |app: &mut VectorcraftApp| {
         let items = menu_bar_items();

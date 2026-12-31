@@ -88,6 +88,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "type.systemLayout",
     "type.fractionalWidths",
     "appearance.setNewArtBasic",
+    "object.transformEachByKey",
     "appearance.newArt",
     "perspective.widget",
     "transparency.toggleNewMasks",

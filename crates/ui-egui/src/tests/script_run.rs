@@ -737,6 +737,31 @@ fn run_lists_a_script_again_when_it_changed_after_its_warning_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn run_lists_a_script_again_when_only_includes_limited_changed() {
+    let mut app = app();
+    let dir = folder("changed-includes-limited");
+    let path = dir.join("changed.jsx");
+    let script = "#include ''\n".repeat(1001);
+    std::fs::write(&path, &script).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": path.to_string_lossy()})).unwrap().unwrap();
+    let mut reaches = fields(&app, KIND)["reaches"].clone();
+    assert_eq!(reaches["includes"].as_array().map(Vec::len), Some(1000));
+    assert_eq!(reaches["truncated"], json!(true));
+    assert_eq!(reaches["includesLimited"], json!(0));
+
+    std::fs::write(&path, format!("{script}#include 'none.jsxinc'\n")).unwrap();
+    assert!(confirm(&mut app, KIND));
+    assert!(!app.session.script_running());
+    assert!(is_open::<RunQuestion>(&app));
+    assert_eq!(app.ui.status, script_run::CHANGED_SINCE_WARNING);
+    reaches["includesLimited"] = json!(1);
+    assert_eq!(fields(&app, KIND)["reaches"], reaches);
+    cancel(&mut app, KIND);
+    finish(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A script with more includes than the warning lists gives the count of the rest.
 #[test]
 fn the_warning_counts_the_includes_it_does_not_list() {
@@ -755,6 +780,23 @@ fn the_warning_counts_the_includes_it_does_not_list() {
     assert!(!listed(&names[script_run::SHOWN_INCLUDES]), "{texts:?}");
     assert!(texts.iter().any(|t| t == "Included files not listed: 3"), "{texts:?}");
     assert_eq!(fields(&app, KIND)["reaches"]["includes"].as_array().map(Vec::len), Some(names.len()));
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(0));
+    let limit = script_check::status_label("limit").unwrap();
+    assert!(!texts.iter().any(|t| t == limit), "{texts:?}");
+    cancel(&mut app, KIND);
+    // A limit on a listed include needs no separate warning.
+    std::fs::File::create(dir.join(&names[0])).unwrap().set_len((8 << 20) + 1).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(1));
+    let texts = dialog_texts(&mut app);
+    assert!(!texts.iter().any(|t| t == limit), "{texts:?}");
+    cancel(&mut app, KIND);
+    // The warning also says when an unlisted include is too large to read.
+    std::fs::File::create(dir.join(&names[script_run::SHOWN_INCLUDES])).unwrap().set_len((8 << 20) + 1).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"path": dir.join("main.jsx").to_string_lossy()})).unwrap().unwrap();
+    assert_eq!(fields(&app, KIND)["reaches"]["includesLimited"], json!(2));
+    let texts = dialog_texts(&mut app);
+    assert!(texts.iter().any(|t| t == limit), "{texts:?}");
     cancel(&mut app, KIND);
     finish(&mut app);
     let _ = std::fs::remove_dir_all(&dir);

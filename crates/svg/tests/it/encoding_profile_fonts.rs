@@ -625,6 +625,50 @@ fn two_carried_fonts_of_one_name_are_told_apart() {
     assert_eq!(families, [format!("\"{CARRIED} Regular\""), format!("\"{CARRIED}\"")], "{}", o.svg);
 }
 
+/// The font of Thai marks is embedded whole, with the layout features that place them, and a note says
+/// why. Where its whole file is refused, it is embedded as a subset, with a warning. Type without
+/// marks takes a subset either way.
+#[test]
+fn a_font_that_places_thai_marks_is_embedded_whole() {
+    use vectorcraft_text::test_fonts::{THAI_MARK_FAMILY, thai_mark_font};
+    vectorcraft_text::FontDb::global().add_font(thai_mark_font().unwrap());
+    let checks: [fn(&vectorcraft_text::FontFace) -> bool; _] = [|_| true, |_| false];
+    for (chars, marks) in [("ก\u{0E49}", true), ("กก", false)] {
+        for (check, allowed) in checks.into_iter().zip([true, false]) {
+            let mut d = Document::new(300.0, 200.0);
+            add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_MARK_FAMILY, "Regular"))]));
+            let may_embed_whole = Some(vectorcraft_svg::WholeFontCheck(check));
+            let o = export_full(&d, &ExportOptions { embed_fonts: true, may_embed_whole, ..Default::default() }, None);
+            let fonts = embedded(&o.svg);
+            // The mark is written together with its consonant, for the reader to place.
+            assert!(o.svg.contains(&format!(">{chars}<")) && fonts.len() == 1, "{chars}, {allowed}: {:?}: {}", o.warnings, o.svg);
+            let font = skrifa::FontRef::new(&fonts[0].2).unwrap();
+            let mapped = chars.chars().filter(|c| font.cmap().unwrap().map_codepoint(*c).is_some()).count();
+            assert_eq!(mapped, 2, "{chars}, {allowed}");
+            assert_eq!(font.gpos().is_ok(), marks && allowed, "{chars}, {allowed}");
+            let says = |notes: &[String]| notes.iter().filter(|w| w.contains(THAI_MARK_FAMILY) && w.contains("Thai marks")).count();
+            let counts = (says(&o.setting_notes), says(&o.warnings));
+            assert_eq!(counts, (usize::from(marks && allowed), usize::from(marks && !allowed)), "{chars}, {allowed}: {:?}", o.warnings);
+        }
+    }
+}
+
+/// A style of a variable font whose mark positions change along its axis is embedded with those of the
+/// default style, and a warning says so. The default style and type without marks have no warning.
+#[test]
+fn thai_marks_of_a_variable_style_are_embedded_with_a_warning() {
+    use vectorcraft_text::test_fonts::{THAI_VARIABLE_FAMILY, thai_variable_font};
+    vectorcraft_text::FontDb::global().add_font(thai_variable_font(true).unwrap());
+    for (chars, font_style, warned) in [("ก\u{0E49}", "Bold", true), ("ก\u{0E49}", "Regular", false), ("กก", "Bold", false)] {
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, text(Point::new(20.0, 60.0), &[(chars, style(THAI_VARIABLE_FAMILY, font_style))]));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(embedded(&o.svg).len(), 1, "{chars}, {font_style}: {}", o.svg);
+        let says = o.warnings.iter().filter(|w| w.contains(THAI_VARIABLE_FAMILY) && w.contains("Thai marks")).count();
+        assert_eq!(says, usize::from(warned), "{chars}, {font_style}: {:?}", o.warnings);
+    }
+}
+
 /// An installed font that can only be embedded whole and is refused is left out of the SVG:
 /// bidirectional type is outlined for it. Left-to-right type stays live, and so does all of it with
 /// the font allowed. Type in a carried font with that license is outlined either way.

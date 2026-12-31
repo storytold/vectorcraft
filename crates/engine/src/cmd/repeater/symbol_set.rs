@@ -207,7 +207,13 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     let (art, size, center) = normalize(art)?;
     let base = source.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("New Symbol");
     let name = symbols.unique(base);
+    // The copies of a Repeat in the art are not in the document, so storing the art does not find their
+    // densities.
+    let densities = d.set_densities_in([&art]);
     store_symbol(d, &art, &name, size);
+    if let Some(stored) = d.symbols.last().map(|s| Arc::clone(&s.art)) {
+        d.carry_set_densities(&art, &stored, &densities);
+    }
     let xf = place_xf(center, size, SymbolRegistration::CENTER);
     let mut instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: name.clone(), xf });
     (instance.visible, instance.locked) = (visible, locked);

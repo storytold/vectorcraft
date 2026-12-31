@@ -664,7 +664,8 @@ fn a_toolbar_of_commands_widens_to_one_row() {
     let commands = ["Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
     let (window, row, wide) = mine_at(&mut h, 4, &commands);
     assert!(in_one_row(window, &row), "commands alone are one row: {window:?} {row:?}");
-    assert!(row.iter().all(|button| button.size() == row[0].size()), "the buttons are the same size: {row:?}");
+    let sizes: Vec<_> = row.iter().map(|button| button.size()).collect();
+    assert_eq!(sizes, vec![row[0].size(); commands.len()], "the buttons are the same size");
     let (window, square, two) = mine_at(&mut h, 2, &commands);
     assert!(in_one_row(window, &square[1..3]), "in two columns the commands share a line: {window:?} {square:?}");
     assert!(square[3].top() >= square[2].bottom(), "and the + button follows them on the next: {square:?}");

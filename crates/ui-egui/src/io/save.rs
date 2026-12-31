@@ -311,6 +311,9 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The documents' own files that an OK of that question allowed to replace, as they were then
+    /// ([`super::own_file::note_approved`]). They count only while [`Self::replace_files_ok`] names the file.
+    pub(super) approved_own: Vec<fileio::OwnFile>,
     /// Those of them that a save wrote before it stopped to ask, with their versions then: until it
     /// writes them again, a later question's OK allows them only while they are unchanged.
     finished_before: Vec<(String, Version)>,
@@ -363,6 +366,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            approved_own: Vec::new(),
             finished_before: Vec::new(),
             free_names: fileio::NewNames::default(),
             replace_unanswered: Vec::new(),
@@ -886,11 +890,16 @@ impl std::io::Write for Digesting<'_> {
 }
 
 /// Records the version that a save with the reply `out` wrote (`wrote`) as the one of document `uid`'s own
-/// file, when it wrote that file, also when it stopped at a later file to ask.
+/// file, when it wrote that file, also when it stopped at a later file to ask. When the document was reverted
+/// since the save started, with `reverts` before it, the version of its file stays: the save noted what it
+/// wrote as it wrote it, and Revert may have read a newer one after that.
 #[cfg(not(target_arch = "wasm32"))]
-fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>) {
+fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>, reverts: u64) {
     let path = out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str());
     if let (Some(path), Some((stamp, digest))) = (path, wrote) {
+        if app.session.documents().iter().any(|st| st.uid == uid && st.reverts != reverts && st.own_file_at(path).is_some()) {
+            return;
+        }
         app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest));
     }
 }
@@ -900,7 +909,8 @@ fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, Stri
 /// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
 /// stamp, taken on the thread that wrote it, with the digest of the bytes written: the watcher records that version, so a change made between the write and this call is
 /// asked about by the next save in place, and the same bytes put back are not. When the save's
-/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest.
+/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest. `reverts` is the
+/// document's count as the save started.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(
     app: &mut VectorcraftApp,
@@ -909,10 +919,11 @@ fn finish(
     scope: ScopeHandle,
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
+    reverts: u64,
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
-    note_own_version(app, uid, out, wrote);
+    note_own_version(app, uid, out, wrote, reverts);
     let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -3194,7 +3205,7 @@ impl ReplaceAsk {
         let again: dialogs::confirm::Then = Box::new(move |app| {
             if app.session.active().is_some_and(|st| st.reverts != reverts) {
                 app.saves.replace_files_ok.clear();
-                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+                app.status("The document was reverted. Reopen this dialog to continue.");
                 return Ok(Value::Null);
             }
             again(app)
@@ -3757,6 +3768,7 @@ fn write_claimed(
         Some(path) => OwnTarget::of(app, uid, path, compared.is_some())?,
         None => OwnTarget::default(),
     };
+    let over_own = plan.path.as_deref().is_some_and(|path| own_file.is_at(path));
     // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
     // written to it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3840,12 +3852,9 @@ fn write_claimed(
     let refused_by_work = location_refused.clone();
     let own_path = target.clone();
     let save_write = app.services.save_write.clone().filter(|_| !is_web(app));
-    // Encoded bytes go through these when the file they replace is compared again once they are staged.
-    let save_staging = app.services.save_stream.clone().filter(|_| !is_web(app));
-    let staging = app.services.stream_shared.clone().filter(|_| !is_web(app));
-    let save_stream = save_staging.clone().filter(|_| job.streams());
+    let save_stream = app.services.save_stream.clone().filter(|_| job.streams() && !is_web(app));
     // A native file streams into the file as it is encoded (desktop; not to a download).
-    let stream = staging.clone().filter(|_| job.streams());
+    let stream = app.services.stream_shared.clone().filter(|_| job.streams() && !is_web(app));
     let (exists, allowed) = checks_replaced(app);
     let known: Vec<String> = allowed.iter().chain(app.saves.written_beside.get(&uid).into_iter().flatten()).cloned().collect();
     // The progress window's Cancel: a save canceled before it replaces its file writes nothing.
@@ -3918,7 +3927,7 @@ fn write_claimed(
                 return Err(EngineError::Cancelled);
             }
             own_file.check(p)?;
-            let (written, taken) = fileio::asking_if_taken(write);
+            let (written, taken) = own_file.replacing(p, || fileio::asking_if_taken(write));
             if taken && written.is_err() {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
@@ -3948,10 +3957,7 @@ fn write_claimed(
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    let r = match save_staging.as_ref().filter(|_| own_file.guards(p)) {
-                        Some(stream) => stream(p, &mut own_file.checking_fill(p, &mut |w| w.write_all(b))),
-                        None => write(p, b),
-                    };
+                    let r = write(p, b);
                     note(p, r.is_ok(), digest);
                     observed(p, r)
                 })
@@ -3968,10 +3974,7 @@ fn write_claimed(
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    let r = match staging.as_ref().filter(|_| own_file.guards(p)) {
-                        Some(stream) => stream(p, &mut own_file.checking_fill(p, &mut |w| w.write_all(b))),
-                        None => write(p, b),
-                    };
+                    let r = write(p, b);
                     note(p, r.is_ok(), digest);
                     r.map_err(writer_error)
                 })
@@ -4080,7 +4083,8 @@ fn write_claimed(
             return Ok(asked);
         }
         // The document may have closed meanwhile: the file is written all the same.
-        done.complete(&mut app.session, uid);
+        let not_updated = asked_scope.clone().run(|| done.complete(&mut app.session, uid));
+        fileio::add_save_warnings(&mut r, not_updated);
         if let Some(note) = draft_note {
             prepend_save_note(&mut r, note);
         }
@@ -4119,7 +4123,7 @@ fn write_claimed(
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
             let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp));
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), reverts);
         }
         out
     };
@@ -4130,6 +4134,9 @@ fn write_claimed(
         let r = background::run_saving(app, enabled, label, uid, progress, work, then)?;
         if r["background"] == true {
             app.background.note_save(source, flow);
+            if over_own {
+                app.background.note_over_own(uid);
+            }
         }
         Ok(r)
     };
@@ -4167,6 +4174,31 @@ mod tests {
 
     use super::{LOSING_EXPORT, LOSING_SAVE, NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, plan_acknowledged, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
+    /// document's version. Without a Revert since it started, its own version is the document's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_that_ends_after_a_revert_keeps_the_version_that_was_read() {
+        let folder = vectorcraft_testkit::TempDir::new("save-ends-after-revert");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let newer = std::fs::read(&own).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&std::fs::read(&own).unwrap())));
+        std::fs::write(&own, newer).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        for (started, changed) in [(reverts, false), (reverts + 1, true)] {
+            super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), started);
+            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "reverts: {started}");
+        }
+    }
 
     /// The questions asked before replacing the file a document was read from show the import's
     /// warnings in the interface language: three of them, and how many more there are.

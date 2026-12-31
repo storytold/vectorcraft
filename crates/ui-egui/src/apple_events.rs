@@ -263,13 +263,16 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || app.session.plugins_loading()
             || (startup_scripts_run(app) && !request.event.only_reads())
             || (app.menus.behind() && !app.viewport_hidden(ctx))
+            || app.any_file_work_waits(ctx)
         {
             app.apple_events.held.push_front(request);
             ctx.request_repaint();
             return;
         }
+        // Events keep to the agent folders, also after a request that may use any file.
+        app.use_agent_folders();
         // One event's steps run together, so no other work changes the front document between them.
-        let answer = match app.with_control_origin(|app| run(app, ctx, &request.event)) {
+        let answer = match app.with_request_origin(|app| run(app, ctx, &request.event)) {
             Ok(Ok(Outcome::Done(value))) => Ok(value),
             Ok(Ok(Outcome::Script)) => {
                 app.apple_events.script = Some(ScriptWait { reply: request.reply, run: app.session.script_run_count() });
@@ -329,7 +332,10 @@ fn finish_script(app: &mut VectorcraftApp) {
     let report = if let Access::Refused(e) = access {
         Err(e)
     } else if same_run {
-        app.with_control_origin(|app| app.session.shown_script_report()).unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
+        // The report names files as the event that started the script may see them, whatever a request since may use.
+        let roots = app.agent_folders();
+        let report = file_access::confine(roots.as_ref(), || vectorcraft_engine::guard::catch_panic(|| app.session.shown_script_report()));
+        report.unwrap_or_default().ok_or_else(no_report).and_then(|r| script_answer(&r))
     } else {
         Err(no_report())
     };

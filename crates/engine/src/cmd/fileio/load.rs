@@ -2315,6 +2315,7 @@ fn loaded(
                                             .with_bounding_source(r.bounding_source)
                                             .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
+                                            .with_art_pages(r.art_pages)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
@@ -2373,7 +2374,7 @@ fn loaded(
                     }
                 }
                 let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
-                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
+                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
@@ -3368,8 +3369,22 @@ pub fn read_stamped_for_open(
     read_source_for_open(name, input.into(), from, p, update_links, low_res_proxy_eps, ask)
 }
 
-/// [`read_stamped_for_open`] of a file in memory or on disk.
+/// [`read_stamped_for_open`] of a file in memory or on disk. The error of a file that can't be read
+/// names the copies that a save cut short left of it.
 fn read_source_for_open(
+    name: &str,
+    input: FileSource<'_>,
+    from: ReadFrom,
+    p: &Value,
+    update_links: bool,
+    low_res_proxy_eps: bool,
+    ask: bool,
+) -> Result<ReadFile> {
+    let path = from.path.clone();
+    read_opened_source(name, input, from, p, update_links, low_res_proxy_eps, ask).map_err(|e| super::naming_kept_copies(path.as_deref(), e))
+}
+
+fn read_opened_source(
     name: &str,
     input: FileSource<'_>,
     from: ReadFrom,
@@ -3398,6 +3413,7 @@ fn read_source_for_open(
     // Cut to size for the built-in readers. Linked pages check the file's size before they keep it
     // ([`FileBytes::kept`] cuts it to size), and a plug-in doesn't hold it.
     let mut compact = None;
+    let given = input;
     let mut input = input;
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
@@ -3430,7 +3446,7 @@ fn read_source_for_open(
         format: loaded.format.id.to_owned(),
         stamp,
     });
-    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced));
+    let own_file = path.as_deref().and_then(|path| own_file_for_open(path, loaded.format.id, stamp, replaced, given));
     let mut file = ReadFile {
         loaded,
         as_template: false,
@@ -3465,23 +3481,34 @@ fn read_source_for_open(
     Ok(file)
 }
 
-/// The version the document keeps when it opens with its own file.
-fn own_file_for_open(path: &str, format: &str, stamp: Option<crate::SourceStamp>, replaced: bool) -> Option<super::OwnFile> {
+/// The version the document keeps when it opens with its own file, whose bytes are `input`.
+fn own_file_for_open(path: &str, format: &str, stamp: Option<crate::SourceStamp>, replaced: bool, input: FileSource<'_>) -> Option<super::OwnFile> {
     if !SAVE_FORMATS.contains(&format) {
         return None;
     }
-    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::read(path, stamp) }
+    if replaced { Some(super::OwnFile::changed_during_read(path)) } else { super::OwnFile::given(path, stamp, input) }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
-fn opening_bytes_of_a_different_size_keeps_the_file_changed() {
+fn opening_bytes_that_the_file_does_not_hold_keeps_the_file_changed() {
     let dir = vectorcraft_testkit::TempDir::new("own-file-open");
     let path = dir.join("art.svg").to_string_lossy().into_owned();
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="20" height="10"/></svg>"#;
     let on_disk = format!("{svg}\n");
     std::fs::write(&path, &on_disk).unwrap();
-    for (bytes, stamp, changed) in [(svg, None, true), (svg, source_stamp(&path), true), (on_disk.as_str(), None, false)] {
+    // An older version of the same size, read before the stamp was taken.
+    let older = on_disk.replace("width=\"20\"", "width=\"30\"");
+    assert_eq!(older.len(), on_disk.len());
+    let stamp = source_stamp(&path);
+    for (bytes, stamp, changed) in [
+        (svg, None, true),
+        (svg, stamp, true),
+        (older.as_str(), None, true),
+        (older.as_str(), stamp, true),
+        (on_disk.as_str(), None, false),
+        (on_disk.as_str(), stamp, false),
+    ] {
         let from = ReadFrom { path: Some(path.clone()), stamp };
         let file = read_stamped_for_open("art.svg", FileBytes::Borrowed(bytes.as_bytes()), from, &json!({}), false, false, false).unwrap();
         let mut session = Session::new();
@@ -4212,7 +4239,7 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
     // A file that changed during the read already has a version that records the change.
-    st.own_file.set(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
+    st.own_file.note_read(st.path.as_deref().and_then(|path| own_file.or_else(|| super::OwnFile::now(path))));
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
@@ -4533,7 +4560,10 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let stamp = given_path.and_then(source_stamp);
     // A file only an importer plug-in reads is read up to the importer's input limit.
     let (name, input) = match given_path {
-        Some(path) => (path, reader::input_to_open(path, p, || super::importer::read_path(path, p))?),
+        Some(path) => {
+            let read = reader::input_to_open(path, p, || super::importer::read_path(path, p));
+            (path, read.map_err(|e| super::naming_kept_copies(Some(path), e))?)
+        }
         None => {
             super::importer::check_data(p)?;
             let src = source(p, "document.open")?;

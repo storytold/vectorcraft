@@ -89,6 +89,33 @@ fn effect_style(name: &str, keys: &str) -> ArtStyle {
     art_styles(data.as_bytes()).remove("Fx").unwrap_or_default()
 }
 
+/// A style counts its fills, strokes and effects, those on a fill or stroke too, and one at least.
+#[test]
+fn a_style_counts_its_fills_strokes_and_effects() {
+    let shadow = format!(
+        "/BasicFilter :\n(Adobe Drop Shadow) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{}; /Dict ;\n /Part ,\n",
+        shadow_keys("0 /Int (csrc) ,\n")
+    );
+    let stroke = "/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n\
+        /StrokeStyle : 0 R\n0 0 0 0 0 0 1 XA\n0 J 0 j 3 w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n; /Dict ;\n /Part ,\n";
+    let row = compound("Chain Style Filter", &[shadow.clone(), stroke.to_string()]);
+    let data = format!(
+        "/KnownStyle :\n(Two) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n{stroke}{row}\
+            /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n{shadow};\n"
+    );
+    let style = art_styles(data.as_bytes()).remove("Two").unwrap();
+    let row_effects: usize = style.looks.iter().map(|row| row.effects.len()).sum();
+    assert_eq!((style.items.len(), style.effects.len(), row_effects, style.parts()), (2, 1, 1, 4), "{style:?}");
+
+    let one_paint =
+        b"/KnownStyle :\n(One Paint) /Name ,\n/SimpleStyle :\n0 O\n0 0 1 0 k\n0 R\n0 1 1 0 K\n1 J 2 j 3 w 4 M [2 1]0 d\n1 1 Xd\n/Paint ;\n/Def ;\n";
+    let style = art_styles(one_paint).remove("One Paint").unwrap();
+    let Some(Ok(items)) = &style.one_paint else { panic!("expected readable paint") };
+    assert_eq!((items.len(), style.parts()), (2, 2), "{style:?}");
+    assert_eq!(ArtStyle::default().parts(), 1);
+}
+
 /// A colour entry `key`: a fill style in RGB `r g b`.
 fn color_entry(key: &str, rgb: &str) -> String {
     format!("/FillStyle : 0 O\n0 0 0 0 {rgb} Xa\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 1 Xd\n/Def ;\n ({key}) ,\n")

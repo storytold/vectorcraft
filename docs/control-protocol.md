@@ -56,7 +56,10 @@ authenticate before anything else is answered, with the token in `agent-control.
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
-`prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
+as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
+`--control` runs it in its own folders, or with any file when it has none. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -178,6 +181,9 @@ Each root flag may be given more than once, a path inside any of its folders bei
 command line's folders of a kind replace its environment default. Missing or empty values and another
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
+
+An app reached through `vectorcraft-cli mcp --connect` needs both root flags, except as
+[Files outside the agent folders](mcp.md#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
@@ -1089,9 +1095,10 @@ undo step each (`copy` for images only: a placed document is relinked where its 
 images relinked and names the first file that failed. With `back` (opened from `missingLinks`), the rows left
 without a file and those that failed go back to that dialog, then the modified files are offered for update.
 `ui.dialog.cancel` closes it and stops its search. `ui.findLinksInFolder {folder?, ids?}` (Find in Folder… in the Links
-panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, else of the selected
-linked images and placed documents, else the missing ones; with nothing to look for, it fails with "No linked files to
-look for" and asks for no folder. On the web, `ui.findLinksInFolder` is disabled, `links.findFiles` can't start a search
+panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, or without `ids` of
+the selected linked images and placed documents. An empty `ids`, or no such selection, looks for the missing files; with
+nothing to look for, it fails with "No linked files to look for" and asks for no folder. The panel menu sends the
+selected linked rows that the panel shows as `ids`, which is empty when Show Missing hides the selected image. On the web, `ui.findLinksInFolder` is disabled, `links.findFiles` can't start a search
 and the dialog doesn't open.
 
 Missing fonts: once the missing linked file questions are answered, or at once when there are none, `app.open` of a
@@ -1443,13 +1450,16 @@ prints without the dialog (with `printerOptions?` for the driver options); `prin
 where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}` opens their system settings (Setup…). On
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
-does not). It answers with the paper and orientation changed there (`{width?, height?, landscape?}`, in points, else
-null; a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
-(Size stays while a PPD supplies the paper sizes); a driver without such a dialog opens the printer's preferences instead, and a printer's
+does not). It answers with the paper and orientation changed there (`{width?, height?, custom?, landscape?}`, in points, with
+`custom: true` for a custom size and no `custom` for another paper), or null when neither changed (a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
+(Size stays while a PPD supplies the paper sizes, and for a size with a side under 3 or over 14,400 pt); a driver without such a dialog opens the printer's preferences instead, and a printer's
 driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
-appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
-dialog retain their existing command results.
+appears in `ui.status`. Quit waits for submissions. PDF/PostScript export keeps its existing command
+result. For a job sent to the browser's print dialog, the web build returns `{printed: false, dialogPending: true, pages, bytes, format, printer,
+warnings}`: it asks the browser for its print dialog once the job has loaded, and the browser does not
+tell it whether the person prints or cancels there. A job that another one replaces before then fails. `ui.status` shows an error when the browser reports one. A browser that
+blocks dialogs, as in a sandboxed frame without `allow-modals`, opens none and may report no error.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
@@ -1734,7 +1744,17 @@ app:
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |
 | `vectorcraft.openFile(name, bytes)` | opens the bytes the way a dropped file opens, as automation: a plug-in install it asks for has to be started by the person (returns `true` once queued) |
 | `vectorcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
-| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size, read}`) / one of them as a `Uint8Array`, which marks it as read |
+
+A captured file is kept under its file name without its folder. One that the page has not read is never
+dropped: when a later save of the same name holds other bytes, the later file gets the name and the unread one is
+renamed, so `poster.png` becomes `poster (1).png` in `files()`. A save fails when 256 files are unread, or when
+the unread files would pass 512 MiB together. A save that replaces a file with the same name and bytes skips that
+file when counting unread files and bytes. The page keeps a file larger than 512 MiB when no other file is unread.
+Read the kept files, then save again. A save replaces a read file of the same name. The oldest read files go when
+more than 16 files are kept. If an export fails, the page keeps the files it saved before the error. A retry
+starts from the first file, so split an export that exceeds the limits. When the browser has no memory for the
+`Uint8Array`, `readFile` throws its error and the file stays unread.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.
@@ -1760,25 +1780,28 @@ hidden tab (whose frames the browser pauses) answers when it is shown again.
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns
-`READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save over a
+read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
-An automation-root denial, an encoding failure, and an error retaining recovery copies do
-not use this code. Choose a writable destination and explicitly save there; automation never
+An automation-root denial, an encoding failure, an error retaining recovery copies, and a
+file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves may already have written other output files.
 
 A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
 changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its
-path and modified state. This holds in the window, headless and in a batch for
-`app.save`, `app.export`, `document.save`, `file.saveCopy`,
+path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
 `document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf`,
-`document.exportForWeb` and `file.print`. It also holds for `file.saveForWeb` in the window.
-The check covers paths that name the file through `..` or a link, and files written beside the path
-(a file per artboard, linked images, a web page's images). A file that has
-other bytes counts as changed. When VectorCraft may not read the file or it was larger than 64 MiB when opened,
-it counts as changed if its size, its modification time or, on macOS and Linux, the file itself differs.
-Write to another file to keep both versions. Export for Screens and font exports do not make this check.
+`document.exportForWeb`, `document.exportForWeb.saveColorTable` and `file.print`, in the window, headless and in a
+batch, and for `file.saveForWeb` in the window. It also holds when the path names the file through `..` or a link, and
+for the files written beside the path (a file per artboard, linked images, a web page's images). A file that has
+other bytes counts as changed, and one with the same bytes and another modification time does not. When the bytes
+last read or written are not known, which can be so for a file larger than 64 MiB until it is saved, or the file
+cannot be read now, it counts as changed if its size, its modification time or, on macOS and Linux, the file
+itself differs.
+Write to another file to keep both versions. Export for Screens and font exports do not make this check. VectorCraft
+looks for links to the document's file beside the path before it encodes the files: a file that another program puts in
+the place of such a link while they are encoded is kept too.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

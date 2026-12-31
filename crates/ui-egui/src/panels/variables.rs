@@ -437,8 +437,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let reverts = st.reverts;
     let (mut acts, mut pressed) = (Vec::new(), None);
     // The body scrolls above the footer, which stays pinned, so the footer covers none of the body in a short group.
-    Stack::new().fill().scroll(Scroll::vertical()).footer(|ui, _| pressed = footer(ui, &states)).show(ui, |ui, _| {
-        data_set_bar(ui, &rows.sets, (doc_uid, reverts), &mut acts);
+    Stack::new().fill().scroll(Scroll::vertical()).footer(|ui, _| pressed = footer(app, ui, &states)).show(ui, |ui, _| {
+        data_set_bar(app, ui, &rows.sets, (doc_uid, reverts), &mut acts);
         variable_table(ui, &rows.vars, sort, &states, doc_uid, &mut acts);
         Text::new(tl!("Data Sets")).role(TypeRole::Heading).show(ui);
         data_set_list(ui, &rows.sets, &mut acts);
@@ -474,7 +474,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// set with another name becomes current. Data sets have no identity besides their names, so a
 /// data set that replaces the current one under the same name in the same document takes the
 /// unfinished name.
-fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Act>) {
+fn data_set_bar(app: &VectorcraftApp, ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Act>) {
     let current = sets.iter().find(|s| s.active).map(|s| s.name.as_str());
     Row::new().show(ui, |ui, _| {
         Field::new(tl!("Data Set")).show(ui, |ui, _| {
@@ -508,7 +508,8 @@ fn data_set_bar(ui: &mut Ui, sets: &[SetRow], doc: (u64, u64), acts: &mut Vec<Ac
         for (icon, label, command) in
             [("chevron-left", tl!("Previous Data Set"), "dataset.prev"), ("chevron-right", tl!("Next Data Set"), "dataset.next")]
         {
-            if IconButton::new(IconId::new(icon)).label(label).tooltip(label).enabled(!sets.is_empty()).show(ui).clicked() {
+            let tip = crate::menus::name_with_keys(app, label, command);
+            if IconButton::new(IconId::new(icon)).label(label).tooltip(tip).enabled(!sets.is_empty()).show(ui).clicked() {
                 acts.push(Act::Run(command, json!({})));
             }
         }
@@ -629,13 +630,14 @@ fn data_set_list(ui: &mut Ui, sets: &[SetRow], acts: &mut Vec<Act>) {
 
 /// The bottom bar: make the selection dynamic, define and delete what the lists show, lock the
 /// variables, and capture or update a data set. Returns the command of the button pressed.
-fn footer(ui: &mut Ui, states: &RowStates) -> Option<&'static str> {
+fn footer(app: &VectorcraftApp, ui: &mut Ui, states: &RowStates) -> Option<&'static str> {
     let mut pressed = None;
     FooterBar::body().show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             for &(icon, id) in FOOTER {
                 let name = title(id, states.locked);
-                let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).enabled(states.enabled(id));
+                let tip = crate::menus::name_with_keys(app, name, id);
+                let button = IconButton::new(IconId::new(icon)).label(name).tooltip(tip).enabled(states.enabled(id));
                 if button.selected(id == LOCK && states.locked).show(ui).clicked() {
                     pressed = Some(id);
                 }
@@ -1289,6 +1291,23 @@ mod tests {
         assert!(rebuilt(&mut d, &mut app, "another document").vars.is_empty());
         assert!(app.session.set_active(0));
         assert_eq!(rebuilt(&mut d, &mut app, "the first document again").vars.len(), 2);
+    }
+
+    /// The buttons of the footer and the arrows that step through the data sets name the shortcut of their command in
+    /// their hover text.
+    #[test]
+    fn the_buttons_name_their_shortcut_in_the_hover_text() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut panel = crate::tests::panel_harness::Panel::new(app_with_data(), show);
+        for (name, id) in [("New Variable…", "variable.define"), ("Next Data Set", "dataset.next")] {
+            panel.app().run("shortcuts.set", json!({"id": id, "shortcut": "Shift+F11", "force": true})).unwrap();
+            panel.hover(name);
+            panel.advance(2.0);
+            panel.frame();
+            panel.frame();
+            let named = crate::keymap::with_keys(name, &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
+            assert_eq!(panel.painted(&named).len(), 1, "{named} in {:?}", panel.texts());
+        }
     }
 
     /// A menu item that needs a name opens the dialog rather than running the command with

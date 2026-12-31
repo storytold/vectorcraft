@@ -88,6 +88,7 @@ mod windows_cores;
 mod windows_display_size;
 #[cfg(any(windows, test))]
 mod windows_explorer_icons;
+mod windows_input;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_tablet;
@@ -731,7 +732,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
 fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
-    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn, SaveOutsideFn};
     let dir = prefs_dir::prefs_dir()?;
     remove_stale_connection(&dir);
     let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
@@ -748,7 +749,20 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
     // a revoke there stops this window's link too.
     let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
     let reload: ReloadFn = Box::new(reload);
-    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
+    let outside = std::rc::Rc::new(agent_settings::Follow::new(&dir, agent_settings::FILE_ACCESS_FILE, agent_settings::files_outside_folders));
+    let (save_dir, saved) = (dir.clone(), std::rc::Rc::clone(&outside));
+    let save_outside: SaveOutsideFn = Box::new(move |on| {
+        agent_settings::write_files_outside_folders(&save_dir, on)
+            .map(|()| saved.read_again())
+            .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    });
+    let saved_dir = dir.clone();
+    let agents = Agents::new(Some(dir), version, switch, settings, save)
+        .with_connect_agents(connect_agents)
+        .with_reload(reload)
+        .with_files_outside_folders(outside.last(), save_outside, Box::new(move || outside.changed()), move || {
+            agent_settings::files_outside_folders(&saved_dir)
+        });
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }
@@ -977,7 +991,7 @@ fn main() -> std::process::ExitCode {
             }
         }
     };
-    let (settings, settings_report) = open_store();
+    let (settings, settings_report, original_settings) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
@@ -1063,26 +1077,28 @@ fn main() -> std::process::ExitCode {
     // With Windows Ink, winit reports a pen as a touch and drops its barrel button and which end
     // is down; the message hook notes each pointer contact and whether it starts with the barrel
     // button held, and writes the pen's end into the pen feed (`windows_stylus`). It also notes the
-    // keypad digits of Alt + keypad codes (`windows_alt_codes`).
+    // keypad digits of Alt + keypad codes and symbol-font characters for the window they are typed in
+    // (`windows_input`), whose frame the viewport hooks hand them to (`windows_clipboard`).
     #[cfg(windows)]
     let options = {
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
         let mut options = options;
-        options.event_loop_builder = Some(Box::new(|builder| {
-            builder.with_msg_hook(|msg| {
-                // Alt + keypad codes (#5108); neither hook consumes a message.
-                windows_alt_codes::msg_hook(msg);
+        let hooks = windows_clipboard::Hooks::default();
+        let input_windows = hooks.input_windows();
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_msg_hook(move |msg| {
+                // Neither hook consumes a message.
+                windows_input::msg_hook(&input_windows, msg);
                 windows_stylus::msg_hook(msg)
             });
         }));
+        options.viewport_hooks = Some(std::sync::Arc::new(hooks));
         options
     };
     // Quitting takes the X11 windows of floating panels and documents off screen with the main
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    #[cfg(windows)]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(windows_clipboard::Hooks::default())), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -1421,7 +1437,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 // After the notices about an earlier session, which show only in an empty status bar.
-                prefs::tell_reset(&mut app, &settings_report);
+                prefs::tell_reset(&mut app, &settings_report, original_settings.as_deref());
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 tell_lost_files(&mut app, handoff_error.as_deref());
                 // The files and the scripts below write their own messages: the notices so far stay
