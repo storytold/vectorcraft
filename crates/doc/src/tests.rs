@@ -1103,6 +1103,86 @@ fn a_graph_set_has_no_density_when_its_designs_differ() {
     }
 }
 
+/// Ungroup finds the density for each of many sets of one symbol in a graph with a single comparison when the
+/// sets of the design all have it, and with two when they have different ones.
+#[test]
+fn the_sets_of_a_large_graph_design_are_not_all_compared() {
+    use super::document_guides::SPACINGS_COMPARED;
+    let sets = |first: u64| {
+        let set = |id: u64| {
+            let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((id as f64, 0.0)) });
+            let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+            set.name = Some(SYMBOL_SET.into());
+            Arc::new(set)
+        };
+        (0..50).map(|i| set(first + 2 * i)).collect::<Vec<_>>()
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.push(GraphDesign { name: "Dots".into(), art: Arc::new(Node::group(NodeId(400), sets(500))) });
+    let mut graph = Node::group(NodeId(401), sets(1000));
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Dots".into())], ..Default::default() }));
+    for (last, found, compared) in [(2.0, 50, 50), (3.0, 0, 100)] {
+        let density = |i: u64| if i == 49 { last } else { 2.0 };
+        let record: serde_json::Map<_, _> = (0..50).map(|i| ((500 + 2 * i).to_string(), serde_json::json!(density(i)))).collect();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        SPACINGS_COMPARED.with(|n| n.set(0));
+        assert_eq!(d.graph_set_densities(&graph).len(), found, "{last}");
+        assert_eq!(SPACINGS_COMPARED.with(std::cell::Cell::get), compared, "{last}");
+    }
+}
+
+/// The densities of two copies of one art are compared by the places of their sets, also in opacity masks,
+/// whether or not the objects of a copy share a mask. A set without a density is like another without one.
+#[test]
+fn set_densities_are_compared_by_the_places_of_the_sets() {
+    let set = |id: u64| {
+        let mut set = Node::group(NodeId(id), vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let masked = |id: u64, mask: &OpacityMask| {
+        let mut n = Node::group(NodeId(id), vec![]);
+        n.extras_mut().mask = Some(Box::new(mask.clone()));
+        Arc::new(n)
+    };
+    let shared = OpacityMask::new(set(501), true);
+    let ours = Node::group(NodeId(500), vec![masked(502, &shared), masked(503, &shared), Arc::new(set(504))]);
+    let apart = [601, 605].map(|id| OpacityMask::new(set(id), true));
+    let theirs = Node::group(NodeId(600), vec![masked(602, &apart[0]), masked(603, &apart[1]), Arc::new(set(604))]);
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"501": 2.0}));
+    for (densities, same) in [
+        (vec![(601, 2.0), (605, 2.0)], true),
+        (vec![(601, 2.0), (605, 9.0)], false),
+        (vec![(601, 2.0)], false),
+        (vec![(601, 2.0), (605, 2.0), (604, 5.0)], false),
+        (vec![], false),
+    ] {
+        let given = densities.iter().map(|&(id, density)| (NodeId(id), serde_json::json!(density))).collect();
+        assert_eq!(d.has_set_densities([(&ours, &theirs)], &given), same, "{densities:?}");
+    }
+    let whole = [601, 605].map(|id| (NodeId(id), serde_json::json!(2))).into_iter().collect();
+    assert!(d.has_set_densities([(&ours, &theirs)], &whole), "2 is 2.0");
+}
+
+/// The set in art gets no id that the art keeps, also when the ids after the highest one in the lower half of
+/// the range are in the upper half. It keeps its id when the art has the last one the document could give.
+#[test]
+fn the_new_id_of_a_stored_set_is_not_one_that_the_art_keeps() {
+    let (mut d, _, _) = doc_with_rects();
+    let half = 1 << 61;
+    let mut set = Node::group(NodeId(half - 1), vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let set = Arc::new(set);
+    let own = d.with_own_symbol_sets(&Node::group(NodeId(half), vec![set.clone()]), &Default::default()).unwrap();
+    assert_eq!((own.id, own.children().unwrap()[0].id), (NodeId(half), NodeId(half + 1)));
+
+    let last = (1 << 62) - 1;
+    d.raise_next_id(last);
+    assert!(d.with_own_symbol_sets(&Node::group(NodeId(last), vec![set]), &Default::default()).is_none());
+    assert_eq!(d.ids_left(), 1);
+}
+
 /// The set in art with an id at the end of the range gets an id of its own, and the document keeps ids to give out.
 #[test]
 fn stored_art_with_an_id_at_the_end_of_the_range_leaves_the_document_ids() {

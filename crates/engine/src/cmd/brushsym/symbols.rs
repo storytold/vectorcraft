@@ -1051,10 +1051,11 @@ fn instance_of(n: &Node, names: &[String]) -> bool {
     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol))
 }
 
-/// Does `n`, or a node under it (opacity masks included), place one of the symbols `names`?
+/// Does `n`, or a node under it (opacity masks included), place one of the symbols `names`? A mask that
+/// objects share is looked at once.
 fn places_any(n: &Node, names: &[String]) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| found |= instance_of(m, names));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| found |= instance_of(m, names));
     found
 }
 
@@ -3252,6 +3253,25 @@ mod tests {
             }
             assert_eq!(made, copies, "{left} objects");
             assert_eq!(settled.left, 0, "{left} objects");
+        }
+    }
+
+    /// The search for instances looks once at a mask that objects share. With two objects at each of 60 levels
+    /// of masks, a look for each object would not end.
+    #[test]
+    fn instances_are_found_in_nested_shared_masks() {
+        for (symbol, found) in [("Dot", true), ("Star", false)] {
+            let mut art = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            for level in 1..=60 {
+                let mask = vectorcraft_doc::OpacityMask::new(art, true);
+                let masked = [1, 2].map(|i| {
+                    let mut n = Node::group(NodeId(level * 10 + i), vec![]);
+                    n.extras_mut().mask = Some(Box::new(mask.clone()));
+                    Arc::new(n)
+                });
+                art = Node::group(NodeId(level * 10), masked.to_vec());
+            }
+            assert_eq!(places_any(&art, &[symbol.to_string()]), found, "{symbol}");
         }
     }
 

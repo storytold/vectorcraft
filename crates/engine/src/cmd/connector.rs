@@ -9,6 +9,7 @@ use vectorcraft_doc::connector::{Binding, Connector, PLACED_ROUNDING, Route};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, NodeKind, Selection, SymbolBoxes};
 
 use super::gradient::{item_paint_bounds, new_art_paint_on};
@@ -277,17 +278,33 @@ pub(crate) fn refresh_stored(before: &Document, doc: &mut Arc<Document>, wrap: &
     if super::same_symbols(before, doc) {
         return Ok(false);
     }
-    let mut changed = false;
+    let mut passes_left = None;
     // A new route changes the box of the compound path it is in, and one in the art of a symbol the boxes of
     // the instances in the art of other symbols.
-    for _ in 0..MAX_DRAWN_DEPTH {
-        let Some(next) = with_stored_routes(doc, wrap)? else { break };
+    while let Some(next) = with_stored_routes(doc, wrap)? {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + stored_connectors(doc));
         let previous = std::mem::replace(doc, Arc::new(next));
         refresh_stored_inline_wrap(&previous, Arc::make_mut(doc), wrap)?;
         super::refresh_symbol_variants(&previous, doc, wrap)?;
-        changed = true;
+        *left -= 1;
+        if *left == 0 {
+            break;
+        }
     }
-    Ok(changed)
+    Ok(passes_left.is_some())
+}
+
+/// The number of connectors in the art `doc` holds, each opacity mask counted once. A pass of
+/// [`refresh_stored`] settles at least one connector of a chain in which each is attached to the art that the
+/// one before it is in.
+fn stored_connectors(doc: &Document) -> usize {
+    let brushes = vectorcraft_brush::library(doc);
+    let mut masks = HashSet::new();
+    let mut count = 0;
+    for art in doc.art_roots().map(|n| &**n).chain(brushes.iter().flat_map(vectorcraft_brush::Brush::art)) {
+        walk_with_masks_once(art, &mut masks, &mut |n| count += usize::from(n.extras().connector.is_some()));
+    }
+    count
 }
 
 /// `doc` with the connectors in its stored art on their ports as measured now, or `None` when they are

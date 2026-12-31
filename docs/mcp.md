@@ -11289,6 +11289,15 @@ already walks Image Trace. Short agent entry points:
     also one whose instances do not move (one instance, or each locked). A locked or hidden instance stays where it
     is. It returns `{ids, count}`: the sets changed and the
     instances moved.
+  - Two cases leave a set without a density, so that `from` applies to it. `object.ungroup` gives none to a set in a
+    graph when sets with the same instances in the graph's designs have different densities. A set in a brush saved
+    by an earlier version can share its id with the set on the layer. When the instances of the set on the layer then
+    move, `brush.placeArt` gives none to the set it places. `brush.duplicate`, run before that change, makes a copy
+    of the brush whose sets have ids and densities of their own.
+  - A symbol, pattern or brush that `edit.paste` or `file.place` brings, or a graph design that `file.place` brings, is
+    the document's own only when the sets in its art also have the same densities. Otherwise it comes in under a
+    numbered name. `edit.paste` keeps the document's graph design of a name, with the densities it has. `brush.options`
+    with a pattern as a tile gives the tile the densities of the sets in that pattern.
   - A `method` or an attribute outside these values, a point's third number that isn't a number (in `symbol.spray`
     too, which does not use it), a `from` or `to` of `symbol.setDensity` or a `density` of `symbol.spray` outside
     1..10, or no symbol set among its objects, is an error and changes nothing.
@@ -34533,6 +34542,8 @@ A connector in the art of a pattern, a brush or a graph design is attached to th
 recoloring and placing that art, and bringing it in from a library, keep the attachments between its copies.
 Redefining or editing a symbol moves the ports of its instances. The connectors attached to them in opacity masks and in
 the art of other symbols, patterns, brushes and graph designs follow in the same undo step, as those on the layers do.
+In an instance of a dynamic symbol with a nested symbol replaced, a connector attached to the replacement keeps the route
+it has to the symbol's own nested symbol. It can end off the port when the replacement has another size.
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.

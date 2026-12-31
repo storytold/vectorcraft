@@ -352,7 +352,8 @@ fn probe_skipping(
 }
 
 /// The pattern of `d` that is pattern `name` of library `lib`: the same tile options and art
-/// (whatever ids the objects of each have) under that name or a numbered copy of it ("Polka Dots 2"), the name itself first.
+/// (whatever ids the objects of each have), with symbol sets of the same densities, under that name or a
+/// numbered copy of it ("Polka Dots 2"), the name itself first.
 /// Of several patterns with one name the first counts, which is the one that name paints with.
 pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Option<String> {
     let def = lib.pattern(name)?;
@@ -362,7 +363,9 @@ pub(crate) fn existing_pattern(d: &Document, lib: &Document, name: &str) -> Opti
     };
     let mut named = std::collections::HashSet::new();
     let firsts = d.patterns.iter().filter(|p| copy(&p.name) && named.insert(p.name.as_str()));
-    let mut found: Vec<&PatternDef> = firsts.filter(|p| bare(p) == bare(def) && same_definition(&p.art, &def.art)).collect();
+    let densities = lib.set_densities_in(def.art.iter().map(|art| &**art));
+    let same_sets = |p: &PatternDef| d.has_set_densities(p.art.iter().zip(&def.art).map(|(a, b)| (&**a, &**b)), &densities);
+    let mut found: Vec<&PatternDef> = firsts.filter(|p| bare(p) == bare(def) && same_definition(&p.art, &def.art) && same_sets(p)).collect();
     found.sort_by_key(|p| p.name != name);
     found.first().map(|p| p.name.clone())
 }

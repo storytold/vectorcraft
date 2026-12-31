@@ -336,16 +336,21 @@ fn own_symbol_sets(d: &mut Document, b: &mut Brush, was: Option<&Brush>) {
     }
 }
 
-/// Gives `b`, the brush `was` with other options, the art of `was` where its art differs in ids only: a pattern
-/// chosen again as a tile has the ids that [`own_symbol_sets`] replaced in the tile.
-fn keep_same_art(b: &mut Brush, was: &Brush) {
+/// Gives `b`, the brush `was` of `d` with other options, the art of `was` where its art differs in ids only: a
+/// pattern chosen again as a tile has the ids that [`own_symbol_sets`] replaced in the tile. Art whose symbol
+/// sets have other densities stays.
+fn keep_same_art(d: &Document, b: &mut Brush, was: &Brush) {
     let had = was.art();
     for art in b.art_mut() {
         if had.contains(&&*art) {
             continue;
         }
         let one = |n: &Node| [Arc::new(n.clone())];
-        if let Some(same) = had.iter().find(|had| crate::cmd::clipboard::resources::same_definition(&one(had), &one(art))) {
+        let densities = d.set_densities_in([&*art]);
+        let same = had
+            .iter()
+            .find(|had| crate::cmd::clipboard::resources::same_definition(&one(had), &one(art)) && d.has_set_densities([(**had, &*art)], &densities));
+        if let Some(same) = same {
             *art = Node::clone(same);
         }
     }
@@ -754,7 +759,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     v["type"] = json!(lib[i].kind.type_id());
     let mut edited = parse_brush(C, v)?;
-    keep_same_art(&mut edited, &lib[i]);
+    keep_same_art(&s.doc()?.doc, &mut edited, &lib[i]);
     let out = edited.name.clone();
     // Options that leave the brush as it is change nothing and add no undo step.
     if new_name.is_none() && edited == lib[i] {

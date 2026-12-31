@@ -3,13 +3,13 @@
 //! layer tree only; the lookups here find the others by their ids too, which
 //! [`Document::fix_next_id`] keeps unique across all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::limits::MAX_NEXT_ID;
 use super::placed_document::RESOURCE_PREFIX;
 use super::random_transform::{settle_own, takes_own_shares};
-use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup};
+use super::{Document, Node, NodeId, NodeKind, OpacityMask, VariantLookup, is_symbol_set};
 
 /// The art a stored object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -639,7 +639,18 @@ struct Ranked {
     root: usize,
     at: usize,
     id: NodeId,
+    /// Whether it is a symbol set of the document's own, whose density the document records by id.
+    own_set: bool,
 }
+
+/// Whether `n`, an object under `root`, is a symbol set of the document's own and not of a placed document
+/// (`placed`, or mounted art).
+fn is_own_set(n: &Node, root: StoredRoot, placed: bool) -> bool {
+    !placed && !matches!(root, StoredRoot::Mounted(_)) && is_symbol_set(n)
+}
+
+/// Symbol Set Densities by the root of the set and its place there in [`visit`] order.
+type PlacedDensities = HashMap<(usize, usize), serde_json::Value>;
 
 /// The objects of a tree that [`Document::renumber_borrowed`] gives new ids.
 #[derive(Default)]
@@ -1125,7 +1136,7 @@ impl Document {
                     (true, true, true) => Rank::PlacedInLayers,
                     (true, true, false) => Rank::PlacedOutsideLayers,
                 };
-                stored.push(Ranked { rank, root: index, at, id: n.id });
+                stored.push(Ranked { rank, root: index, at, id: n.id, own_set: is_own_set(n, r, placed) });
                 at += 1;
             });
         }
@@ -1155,6 +1166,7 @@ impl Document {
         if self.peek_next_id().saturating_add(total as u64) > MAX_NEXT_ID {
             return 0;
         }
+        let densities = self.densities_to_move(&stored, &fresh);
         let mut next = self.peek_next_id();
         let mut new_id = || take_id(&mut next);
         let layers = self.layers.clone();
@@ -1168,7 +1180,39 @@ impl Document {
         self.follow_layer_links(&layers);
         self.drop_lookup_cache();
         self.raise_next_id(next);
+        self.record_moved_densities(&densities);
         total
+    }
+
+    /// The Symbol Set Densities of the document's own symbol sets that take new ids: those at the places `fresh`
+    /// has for each root. A density stays with the id when a symbol set keeps that id.
+    fn densities_to_move(&self, stored: &[Ranked], fresh: &[HashSet<usize>]) -> PlacedDensities {
+        let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return HashMap::new() };
+        let moves = |s: &Ranked| fresh.get(s.root).is_some_and(|places| places.contains(&s.at));
+        let kept: HashSet<NodeId> = stored.iter().filter(|s| s.own_set && !moves(s)).map(|s| s.id).collect();
+        stored
+            .iter()
+            .filter(|s| s.own_set && moves(s) && !kept.contains(&s.id))
+            .filter_map(|s| Some(((s.root, s.at), record.get(&s.id.0.to_string())?.clone())))
+            .collect()
+    }
+
+    /// Records each of `densities` under the id that the set at its place has now.
+    fn record_moved_densities(&mut self, densities: &PlacedDensities) {
+        if densities.is_empty() {
+            return;
+        }
+        let mut moved = BTreeMap::new();
+        for (index, (root, r)) in self.stored_roots().enumerate() {
+            let mut at = 0;
+            visit(root, StoredPlace { root: r, mask_of: None }, &mut |n, _| {
+                if let Some(density) = densities.get(&(index, at)) {
+                    moved.insert(n.id, density.clone());
+                }
+                at += 1;
+            });
+        }
+        self.add_set_densities(moved);
     }
 
     /// [`follow_links`] for the layers, which were `old` before their nodes took new ids. They are
@@ -1467,6 +1511,25 @@ mod tests {
         let again = d.clone();
         d.fix_next_id();
         assert_eq!(d, again, "a second pass changes nothing");
+    }
+
+    /// A symbol set that takes a new id because another object has its id takes its density along. One whose id
+    /// a symbol set keeps gets none.
+    #[test]
+    fn fix_next_id_moves_the_density_of_a_set_to_its_new_id() {
+        let set = |id: u64| {
+            let mut set = Node::group(NodeId(id), vec![]);
+            set.name = Some(crate::SYMBOL_SET.into());
+            set
+        };
+        let mut d = doc([12, 13, 14]);
+        d.graph_designs[0].art = Arc::new(set(13));
+        d.patterns[0].art = vec![Arc::new(set(12)), Arc::new(set(13))];
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"12": 2.0, "13": 5.0}));
+        d.fix_next_id();
+        assert_eq!((d.symbols[0].art.id, d.graph_designs[0].art.id), (NodeId(12), NodeId(13)));
+        let density = |n: &Node| d.set_densities_in([n]).get(&n.id).and_then(serde_json::Value::as_f64);
+        assert_eq!([&d.graph_designs[0].art, &d.patterns[0].art[0], &d.patterns[0].art[1]].map(|n| density(n)), [Some(5.0), Some(2.0), None]);
     }
 
     /// The art of a placed document as a save for an older version holds it: a group in a group that

@@ -1648,6 +1648,21 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
             || same_with_own_sets(&our_art, &their_art))
 }
 
+/// Relinks the art of the stored brushes `added` of `d` by `r`. The other entries stay as they were read.
+fn relink_brushes(d: &mut Document, added: &HashSet<String>, r: &Relink, masks: &mut RelinkedMasks) {
+    if added.is_empty() {
+        return;
+    }
+    let Some(stored) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    for raw in stored.iter_mut().filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added.contains(name))) {
+        let Ok(mut b) = Brush::from_json(raw.clone()) else { continue };
+        b.art_mut().into_iter().for_each(|a| r.node(a, masks));
+        if let Ok(v) = serde_json::to_value(&b) {
+            *raw = v;
+        }
+    }
+}
+
 /// A character or paragraph style, symbol (with the Symbol Options copied with it), pattern or
 /// brush to place
 /// ([`Clipboard::import_used`]).
@@ -1719,7 +1734,7 @@ impl<'c> Def<'c> {
                 theirs.get(at).is_some_and(|x| same_def(*res == Res::ParaStyle, x, &s))
             }
             Def::Symbol(s, options) => d.symbols.get(at).is_some_and(|x| {
-                options.is_none_or(|o| SymbolOptions::of(d, name) == *o) && {
+                options.is_none_or(|o| SymbolOptions::of(d, name) == *o) && clipboard.same_densities(d, [&*x.art], [&*s.art]) && {
                     let ours = as_copied(d, &x.art);
                     let redrawn = clipboard.redrawn_art(d, &s.art, false, out, false);
                     same_symbol_art(r, &ours, &s.art, redrawn.as_ref())
@@ -1729,7 +1744,7 @@ impl<'c> Def<'c> {
             Def::Pattern(p) => d.patterns.get(at).is_some_and(|x| clipboard.same_pattern(d, x, p, false, out)),
             Def::Brush(b) => {
                 let (library, _) = held.brush_library(d);
-                library.get(at).is_some_and(|x| same_brush(r, &brush_as_copied(d, x), b))
+                library.get(at).is_some_and(|x| same_brush(r, &brush_as_copied(d, x), b) && clipboard.same_densities(d, x.art(), b.art()))
             }
         }
     }
@@ -2518,6 +2533,40 @@ impl Clipboard {
         }
     }
 
+    /// Whether the symbol sets in `ours`, art that `d` stores, have the Symbol Set Densities that those in
+    /// `theirs`, the same art on the clipboard, had where they were copied.
+    fn same_densities<'a>(&self, d: &Document, ours: impl IntoIterator<Item = &'a Node>, theirs: impl IntoIterator<Item = &'a Node>) -> bool {
+        d.has_set_densities(ours.into_iter().zip(theirs), &self.stored_set_densities)
+    }
+
+    /// Gives pasted symbol `def`, which is now the last symbol of `d` under `name`, its options, symbol sets of
+    /// its own, and, in the document it was copied from (`same_doc`), its link to its base symbol.
+    fn finish_symbol(
+        &self,
+        d: &mut Document,
+        (def, options): (&Symbol, Option<&SymbolOptions>),
+        name: &str,
+        same_doc: bool,
+        relink: &Relink,
+        variants: &mut VariantLookup,
+    ) {
+        if let Some(o) = options {
+            o.give(d, name);
+        }
+        // Its base symbol is this document's own, while the document still has it as a
+        // dynamic symbol with the replaced objects in their places. The replacements
+        // take the names their symbols, which are placed before it, have here.
+        let linked = self.symbol_variants.get(&def.name).filter(|_| same_doc).cloned().map(|mut v| {
+            v.swaps.iter_mut().for_each(|swap| swap.symbol = relink.renamed(Res::Symbol, &swap.symbol));
+            v
+        });
+        self.own_last_symbol(d);
+        variants.added(d);
+        if let Some(v) = linked.filter(|v| variants.holds(d, &def.art, v)) {
+            variants.set(d, name, Some(&v));
+        }
+    }
+
     /// Fails when `d` would keep more than [`GraphDesign::MAX`] graph designs with those `used` names.
     fn check_added_graph_designs(&self, d: &Document, used: &Used) -> Result<()> {
         let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
@@ -2644,22 +2693,7 @@ impl Clipboard {
                     let matched = if fresh { None } else { self.held_symbol(d, names, (def, options), same_doc, &out) };
                     let p = matched.unwrap_or_else(|| place(&mut d.symbols, names, def, same_doc, |_, _| false));
                     if let Some(name) = p.new_name(&def.name) {
-                        if let Some(o) = options {
-                            o.give(d, &name);
-                        }
-                        // Its base symbol is this document's own, while the document still has it as a
-                        // dynamic symbol with the replaced objects in their places. The replacements
-                        // take the names their symbols, which are placed before it, have here.
-                        let linked = self.symbol_variants.get(&def.name).filter(|_| same_doc).cloned().map(|mut v| {
-                            v.swaps.iter_mut().for_each(|swap| swap.symbol = out.relink.renamed(Res::Symbol, &swap.symbol));
-                            v
-                        });
-                        // `place` put the symbol at the end of the document's.
-                        self.own_last_symbol(d);
-                        variants.added(d);
-                        if let Some(v) = linked.filter(|v| variants.holds(d, &def.art, v)) {
-                            variants.set(d, &name, Some(&v));
-                        }
+                        self.finish_symbol(d, (def, options), &name, same_doc, &out.relink, &mut variants);
                         added_symbols.insert(name);
                     }
                     p
@@ -2725,7 +2759,9 @@ impl Clipboard {
                 Def::Brush(b) => {
                     let (lib, names) = names_held.brush_library(d);
                     let r = &out.relink;
-                    let p = place(lib, names, b, same_doc, |ours, theirs| !fresh && same_brush(r, &brush_as_copied(d, ours), theirs));
+                    let p = place(lib, names, b, same_doc, |ours, theirs| {
+                        !fresh && same_brush(r, &brush_as_copied(d, ours), theirs) && self.same_densities(d, ours.art(), theirs.art())
+                    });
                     if let Some(name) = p.new_name(&b.name) {
                         // `place` put the brush at the end of `lib`.
                         if let Some(b) = lib.last_mut() {
@@ -2774,18 +2810,7 @@ impl Clipboard {
             }
         }
         out.added_patterns = added_patterns.into_iter().collect();
-        // Only the entries the paste added are written again.
-        if !added_brushes.is_empty()
-            && let Some(stored) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut)
-        {
-            for raw in stored.iter_mut().filter(|raw| raw.get("name").and_then(Value::as_str).is_some_and(|name| added_brushes.contains(name))) {
-                let Ok(mut b) = Brush::from_json(raw.clone()) else { continue };
-                b.art_mut().into_iter().for_each(|a| out.relink.node(a, &mut masks));
-                if let Ok(v) = serde_json::to_value(&b) {
-                    *raw = v;
-                }
-            }
-        }
+        relink_brushes(d, &added_brushes, &out.relink, &mut masks);
         out.relinks = !(out.relink.renames.is_empty()
             && out.relink.filters.is_empty()
             && out.relink.styles.is_empty()
@@ -3321,6 +3346,7 @@ impl Clipboard {
                 d.symbols.get(i).is_some_and(|s| {
                     options.is_none_or(|o| theirs.get(s.name.as_str()) == Some(o))
                         && ours.get(s.name.as_str()).is_some_and(|art| same_symbol_art(&out.relink, art, &def.art, redrawn))
+                        && self.same_densities(d, [&*s.art], [&*def.art])
                 })
             })
         };
@@ -3370,7 +3396,7 @@ impl Clipboard {
                 let tile = if p.size_tile_to_art { theirs.tile } else { p.tile };
                 PatternDef { name: String::new(), tile, art: vec![], ..p.clone() }
             };
-            if bare(ours) != bare(theirs) {
+            if bare(ours) != bare(theirs) || !self.same_densities(d, ours.art.iter().map(|art| &**art), theirs.art.iter().map(|art| &**art)) {
                 return false;
             }
             let def = ours;

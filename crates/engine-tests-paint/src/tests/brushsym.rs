@@ -3574,6 +3574,32 @@ fn a_connector_to_a_compound_path_follows_the_connector_in_it() {
     assert!(now > was + 1.0, "the wider art moves the port: {was} to {now}");
 }
 
+/// A chain of compound paths in a symbol, each with a connector to the one before it, follows a redefined symbol
+/// to its last connector, also when the chain is longer than symbols can be nested.
+#[test]
+fn a_long_chain_of_connectors_in_compound_paths_follows_to_its_end() {
+    use vectorcraft_doc::connector::Port;
+    let links = vectorcraft_doc::depth::MAX_DRAWN_DEPTH + 12;
+    let mut s = session_with_hub(|d, dot| {
+        let mut before = d.alloc_id();
+        let mut parts = vec![compound_of(before, level_wire(d, [120.0, 300.0], [Some((dot, Port::Right)), None]))];
+        for _ in 1..links {
+            let id = d.alloc_id();
+            parts.push(compound_of(id, level_wire(d, [120.0, 300.0], [Some((before, Port::Left)), None])));
+            before = id;
+        }
+        parts
+    });
+    let was = wire_ends(&s)[0][0].x;
+    let big = rect(&mut s, 300.0, 200.0, 90.0, 60.0);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let wires = wire_ends(&s);
+    assert_eq!(wires.len(), links);
+    assert!(wires[0][0].x > was + 1.0, "the wider art moves the port: {was} to {:?}", wires[0]);
+    let behind = wires.iter().position(|wire| wire[0].distance(wires[0][0]) > 1e-6);
+    assert_eq!(behind, None, "each connector starts at the port of the instance");
+}
+
 /// Connectors in two compound paths of a symbol, each attached to the other compound path, do not follow one
 /// another. The end on an instance still follows the redefined symbol.
 #[test]
@@ -3627,6 +3653,42 @@ fn a_new_route_in_a_symbol_moves_what_depends_on_the_size_of_the_symbol() {
     s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
     let now = measured(&s);
     assert!(now.0 < was.0 - 1.0 && now.1 < was.1 - 1.0, "{was:?} to {now:?}");
+}
+
+/// While symbol Outer is edited, a redefined symbol moves a connector in the art of Badge, and with it the
+/// connector to Badge on the editing layer, which is on the outside of Outer. A connector on another layer that
+/// is attached to an instance of Outer follows.
+#[test]
+fn a_new_route_in_the_symbol_being_edited_moves_the_connectors_to_its_instances() {
+    use vectorcraft_doc::connector::{Binding, Port};
+    let mut s = session();
+    let made = |r: Value| NodeId(r["id"].as_u64().unwrap());
+    let wire_to = |s: &mut Session, start: [i32; 2], to: NodeId| {
+        made(s.execute("connector.create", &json!({"start": start, "end": {"object": to.0, "port": "right"}})).unwrap())
+    };
+    let square = rect(&mut s, 80.0, 20.0, 40.0, 40.0);
+    let dot = made(s.execute("symbol.new", &json!({"name": "Dot", "ids": [square.0]})).unwrap());
+    let inner = wire_to(&mut s, [20, 40], dot);
+    let badge = made(s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot.0, inner.0]})).unwrap());
+    let middle = wire_to(&mut s, [0, 40], badge);
+    let outer = made(s.execute("symbol.new", &json!({"name": "Outer", "ids": [badge.0, middle.0]})).unwrap());
+    let wire = wire_to(&mut s, [300, 40], outer);
+    let edited = made(s.execute("symbol.place", &json!({"name": "Outer", "x": 200, "y": 300})).unwrap());
+    let narrow = rect(&mut s, 300.0, 200.0, 20.0, 40.0);
+    // The right port of the instance of Outer, where the connector ends.
+    let port = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let (port, _) = Binding { object: outer, port: Port::Right }.resolve(d, &d.symbol_boxes()).unwrap();
+        let end = node(s, wire).path_data().unwrap().subpaths[0].anchors.last().unwrap().p;
+        assert!(end.distance(port) < 1e-6, "the connector ends at {end:?}, not at the port {port:?}");
+        port.x
+    };
+    let was = port(&s);
+    s.execute("symbol.edit", &json!({"id": edited.0})).unwrap();
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [narrow.0], "keepArt": true})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Outer is still edited");
+    let now = port(&s);
+    assert!(now < was - 1.0, "{was} to {now}");
 }
 
 /// Symbol Options with the type that the symbol already has adds no undo step and leaves a stored brush that

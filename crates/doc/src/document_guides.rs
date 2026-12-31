@@ -3,7 +3,7 @@ use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -1174,19 +1174,35 @@ impl Document {
         }
     }
 
+    /// Raises the id counter above the ids `held`, which art keeps that this document is about to store, so that
+    /// none of the next `count` ids is one of them. An id in the upper half of the range is only skipped when it
+    /// is among those, since raising the counter above it could leave the document no ids. Returns false, with
+    /// the counter as it was, when the document has too few ids left.
+    fn skip_ids(&mut self, held: &BTreeSet<u64>, count: u64) -> bool {
+        let highest = held.range(..MAX_NEXT_ID / 2).next_back().map_or(0, |id| id.saturating_add(1));
+        let mut next = self.peek_next_id().max(highest);
+        for &id in held.range(next..) {
+            if id - next >= count {
+                break;
+            }
+            next = id.saturating_add(1);
+        }
+        let fits = next.saturating_add(count) <= MAX_NEXT_ID;
+        if fits {
+            self.raise_next_id(next);
+        }
+        fits
+    }
+
     /// `art`, which this document is about to store with the ids of the art it was made from, with new ids for
     /// its symbol sets, those in opacity masks included. Each set gets the density that `densities` holds under
-    /// its old id, or none. The other objects keep their ids. `None` when `art` has no symbol set.
+    /// its old id, or none. The other objects keep their ids. `None` when `art` has no symbol set
+    /// or the document has too few ids left.
     pub fn with_own_symbol_sets(&mut self, art: &Node, densities: &BTreeMap<NodeId, serde_json::Value>) -> Option<Node> {
         let mut sets = HashSet::new();
-        let mut max = 0;
-        // While the counter is in the lower half of the range, the ids it gives out do not reach the upper
-        // half. Raising it above an id there could leave the document no ids.
-        let end = if self.peek_next_id() < MAX_NEXT_ID / 2 { MAX_NEXT_ID / 2 } else { MAX_NEXT_ID };
+        let mut held = BTreeSet::new();
         crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
-            if n.id.0 < end {
-                max = max.max(n.id.0);
-            }
+            held.insert(n.id.0);
             if is_symbol_set(n) {
                 sets.insert(n.id);
             }
@@ -1194,8 +1210,13 @@ impl Document {
         if sets.is_empty() {
             return None;
         }
-        // The new ids differ from those that the other objects of `art` keep.
-        self.raise_next_id(max.saturating_add(1));
+        // The new ids differ from those that the other objects of `art` keep. A set in a mask that objects
+        // share gets an id for each of them.
+        let mut count = 0;
+        crate::swatches::walk_with_masks(art, &mut |n| count += u64::from(is_symbol_set(n)));
+        if !self.skip_ids(&held, count) {
+            return None;
+        }
         let mut own = art.clone();
         let renamed = self.renumber_borrowed(&mut own, |id| sets.contains(&id));
         self.add_set_densities(renamed.into_iter().filter_map(|(old, new)| Some((new, densities.get(&old)?.clone()))).collect());
@@ -1215,12 +1236,14 @@ impl Document {
         if densities.is_empty() {
             return out;
         }
-        let mut sets = vec![];
+        let mut sets: HashMap<SetMembers<'_>, SetsByDensity<'_>> = HashMap::new();
         let mut masks = HashSet::new();
         for design in designs {
             crate::swatches::walk_with_masks_once(design, &mut masks, &mut |n| {
                 if is_symbol_set(n) {
-                    sets.push((n, densities.get(&n.id)));
+                    let density = densities.get(&n.id);
+                    let alike = sets.entry(set_members(n)).or_default();
+                    alike.entry(density.map(density_text)).or_insert_with(|| (density, vec![])).1.push(n);
                 }
             });
         }
@@ -1228,14 +1251,47 @@ impl Document {
             if !is_symbol_set(n) {
                 return;
             }
-            let mut found = sets.iter().filter(|(set, _)| same_instances(set, n)).map(|(_, density)| *density);
-            if let Some(Some(density)) = found.next()
-                && found.all(|other| other == Some(density))
-            {
+            let Some(alike) = sets.get(&set_members(n)) else { return };
+            // The first match settles a density, so the other sets of that density are not compared.
+            let mut found = alike.values().filter(|(_, sets)| sets.iter().any(|set| spaced_alike(set, n))).map(|(density, _)| *density);
+            if let (Some(Some(density)), None) = (found.next(), found.next()) {
                 out.insert(n.id, density.clone());
             }
         });
         out
+    }
+
+    /// Whether the symbol sets in the first of each of `pairs`, art stored in this document, have the Symbol Set
+    /// Densities of the sets at the same places in the second, which is the same art whatever ids it has.
+    /// `densities` holds those by id. A set without a density is like another without one only. Opacity masks
+    /// are included. The sets that a graph draws are left out, since they take the densities of its designs.
+    pub fn has_set_densities<'a>(
+        &self,
+        pairs: impl IntoIterator<Item = (&'a Node, &'a Node)>,
+        densities: &BTreeMap<NodeId, serde_json::Value>,
+    ) -> bool {
+        let mut left: Vec<(&Node, &Node)> = pairs.into_iter().collect();
+        let own = self.set_densities_in(left.iter().map(|(n, _)| *n));
+        if own.is_empty() && densities.is_empty() {
+            return true;
+        }
+        let mut masks = HashSet::new();
+        while let Some((a, b)) = left.pop() {
+            if is_symbol_set(a) && own.get(&a.id).map(density_text) != densities.get(&b.id).map(density_text) {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (a.extras().mask.as_deref(), b.extras().mask.as_deref())
+                && masks.insert((Arc::as_ptr(&a.art), Arc::as_ptr(&b.art)))
+            {
+                left.push((&*a.art, &*b.art));
+            }
+            if a.extras().graph.is_none()
+                && let (Some(a), Some(b)) = (a.children(), b.children())
+            {
+                left.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+        true
     }
 
     /// [`Self::carry_set_densities`] for `copy`, a copy of art `source` of `src`, with the densities that
@@ -1689,16 +1745,32 @@ fn same_set(n: &Node, set: &Node) -> bool {
         && (n == set || spaced_alike(n, set))
 }
 
-/// Whether `a` and `b` hold instances of the same symbols in the same order, as far apart ([`spaced_alike`]),
-/// whatever ids they have.
-fn same_instances(a: &Node, b: &Node) -> bool {
-    let (Some(ours), Some(theirs)) = (a.children(), b.children()) else { return false };
-    ours.len() == theirs.len()
-        && ours.iter().zip(theirs).all(|(a, b)| match (&a.kind, &b.kind) {
-            (NodeKind::SymbolInstance { symbol: a, .. }, NodeKind::SymbolInstance { symbol: b, .. }) => a == b,
-            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
-        })
-        && spaced_alike(a, b)
+/// The kinds of the objects in a symbol set in order, with the symbols of the instances ([`set_members`]).
+type SetMembers<'a> = Vec<(std::mem::Discriminant<NodeKind>, Option<&'a str>)>;
+
+/// A recorded density as text to compare it by: the same for `2` and `2.0`.
+fn density_text(density: &serde_json::Value) -> String {
+    density.as_f64().map_or_else(|| density.to_string(), |number| number.to_string())
+}
+
+/// Symbol sets by the density recorded for them ([`density_text`]).
+type SetsByDensity<'a> = BTreeMap<Option<String>, (Option<&'a serde_json::Value>, Vec<&'a Node>)>;
+
+/// What two sets have in common that hold instances of the same symbols in the same order, whatever ids they
+/// have and however far apart the instances are.
+fn set_members(set: &Node) -> SetMembers<'_> {
+    let mut members = vec![];
+    for n in set.children().into_iter().flatten() {
+        let symbol = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None };
+        members.push((std::mem::discriminant(&n.kind), symbol));
+    }
+    members
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of sets [`spaced_alike`] compared on this thread.
+    pub(crate) static SPACINGS_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Are the symbol instances in `a` placed as those in `b`, apart from one transform of them all? A set
@@ -1706,6 +1778,8 @@ fn same_instances(a: &Node, b: &Node) -> bool {
 /// its transform has the size of that symbol. Positions are compared to a millionth of the size of the set,
 /// wherever it is, and to the rounding of its coordinates.
 fn spaced_alike(a: &Node, b: &Node) -> bool {
+    #[cfg(test)]
+    SPACINGS_COMPARED.with(|n| n.set(n.get() + 1));
     let pairs: Vec<(Affine, Affine)> = a
         .children()
         .into_iter()

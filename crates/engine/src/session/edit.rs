@@ -304,6 +304,28 @@ fn refresh_stored_connectors(
             *resolved = laid_out;
         }
         snapped |= layout_snap;
+        // The layout wrote the symbol being edited back, which moves the ports of its instances.
+        if doc.symbol_edit.is_some() {
+            snapped |= refresh_connectors_after_layout(doc, selection, wrap)?;
+        }
+    }
+    Ok(snapped)
+}
+
+/// Reroute connectors to the ports that [`refresh_edit_text_layout`] moved, and write the new routes on an
+/// editing layer back to the symbol or the opacity mask. Returns whether art that followed the routes was
+/// snapped back to the pixel grid.
+fn refresh_connectors_after_layout(doc: &mut Arc<Document>, selection: &mut Selection, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<bool> {
+    let before_route = doc.clone();
+    let mut snapped = refresh_connectors_after_art(doc, selection, wrap)?;
+    // The new routes can be in blend keys.
+    refresh_blend_matches(&before_route, doc);
+    let doc = Arc::make_mut(doc);
+    if doc.symbol_edit.is_some() {
+        snapped |= cmd::symboledit::sync(&before_route, doc, wrap)?;
+    }
+    if doc.mask_edit.is_some() {
+        cmd::maskedit::sync(doc);
     }
     Ok(snapped)
 }
@@ -593,17 +615,7 @@ fn refresh_after_edit(
         snapped |= layout_snap;
         // Final symbol art, Shaper fills and Dimension lines can move ports.
         if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
-            let before_route = doc.clone();
-            snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
-            // The new routes can be in blend keys.
-            refresh_blend_matches(&before_route, doc);
-            let doc = Arc::make_mut(doc);
-            if doc.symbol_edit.is_some() {
-                snapped |= cmd::symboledit::sync(&before_route, doc, &mut wrap)?;
-            }
-            if doc.mask_edit.is_some() {
-                cmd::maskedit::sync(doc);
-            }
+            snapped |= refresh_connectors_after_layout(doc, selection, &mut wrap)?;
         }
         Ok(())
     })();

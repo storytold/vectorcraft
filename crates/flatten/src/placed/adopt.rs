@@ -420,8 +420,8 @@ fn named(dst: &Document, ours: &[Arc<Node>]) -> Vec<Arc<Node>> {
 
 /// Is the definition art `ours` of `dst` the art `theirs` to place, whatever ids they have
 /// ([`canon_linked`]), with the names that [`named`] gives `ours`? Both are compared as [`settled`]
-/// with `limit` gives them.
-fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usize) -> bool {
+/// with `limit` gives them, and with the densities of their symbol sets ([`same_densities`]).
+fn same_art(dst: &Document, docs: [&Document; 2], ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usize) -> bool {
     if ours.len() != theirs.len() {
         return false;
     }
@@ -429,7 +429,15 @@ fn same_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>], limit: usi
         let mut remaining = limit;
         settled(parts, &mut remaining)
     };
-    canon_linked(dst, &named(dst, &settle(ours))).same(&canon_linked(dst, &settle(theirs)))
+    let (ours, theirs) = (settle(ours), settle(theirs));
+    canon_linked(dst, &named(dst, &ours)).same(&canon_linked(dst, &theirs)) && same_densities(docs, &ours, &theirs)
+}
+
+/// Do the symbol sets of `ours`, art of the first of `docs`, have the Symbol Set Densities that the second
+/// records for those at the same places in `theirs`, the same art there?
+fn same_densities([own, other]: [&Document; 2], ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    let densities = other.set_densities_in(theirs.iter().map(|art| &**art));
+    own.has_set_densities(ours.iter().zip(theirs).map(|(a, b)| (&**a, &**b)), &densities)
 }
 
 /// The art `parts` of one definition with its random Transform effects as its objects draw them there
@@ -447,11 +455,12 @@ fn symbol_limit(dynamic: bool) -> usize {
 }
 
 /// Do symbol `ours` of `dst` and symbol `theirs` to place draw the same, with their connectors
-/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
-fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `docs` are the documents
+/// that hold `ours` and `theirs`.
+fn same_symbol(dst: &Document, docs: [&Document; 2], ours: &Symbol, theirs: &Symbol) -> bool {
     let Symbol { name, art, dynamic } = ours;
     let (ours, limit) = (std::slice::from_ref(art), symbol_limit(*dynamic));
-    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, ours, std::slice::from_ref(&theirs.art), limit)
+    *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, docs, ours, std::slice::from_ref(&theirs.art), limit)
 }
 
 /// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
@@ -474,17 +483,21 @@ fn adopted_variant(doc: &Document, variants: &VariantLookup, symbol: &Symbol) ->
 }
 
 /// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
-/// attached to the same objects of the art, whatever ids it has ([`same_art`])?
-fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
+/// attached to the same objects of the art, whatever ids it has ([`same_art`])? `docs` are the documents
+/// that hold `ours` and `theirs`.
+fn same_pattern(dst: &Document, docs: [&Document; 2], ours: &PatternDef, theirs: &PatternDef) -> bool {
     let bare = |p: &PatternDef| PatternDef { art: vec![], ..p.clone() };
-    bare(ours) == bare(theirs) && same_art(dst, &ours.art, &theirs.art, vectorcraft_doc::live::max_generated())
+    bare(ours) == bare(theirs) && same_art(dst, docs, &ours.art, &theirs.art, vectorcraft_doc::live::max_generated())
 }
 
 /// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
-/// got ([`named`]), whatever ids the art has ([`same_brush_art`])?
-fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
+/// got ([`named`]), whatever ids the art has ([`same_brush_art`]), with symbol sets of the same densities
+/// ([`same_densities`])? `docs` are the documents that hold `ours` and `theirs`.
+fn same_brush(dst: &Document, docs: [&Document; 2], ours: &Brush, theirs: &Brush) -> bool {
     let ((ours, our_art), (theirs, their_art)) = (ours.apart(), theirs.apart());
-    ours == theirs && (same_art_exactly(&named(dst, &our_art), &their_art) || same_brush_art(dst, &our_art, &their_art))
+    ours == theirs
+        && (same_art_exactly(&named(dst, &our_art), &their_art) || same_brush_art(dst, &our_art, &their_art))
+        && same_densities(docs, &our_art, &their_art)
 }
 
 /// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
@@ -504,13 +517,14 @@ fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
-/// the art, whatever ids it has ([`canon_linked`])?
-fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
-    let linked = |design: &GraphDesign| {
-        let art = settled_one(&design.art, &mut vectorcraft_doc::live::max_generated());
-        canon_linked(dst, std::slice::from_ref(&art))
-    };
-    Arc::ptr_eq(&a.art, &b.art) || linked(a).same(&linked(b))
+/// the art, whatever ids it has ([`canon_linked`]), and with symbol sets of the same densities
+/// ([`same_densities`])? `docs` are the documents that hold `a` and `b`.
+fn same_design(dst: &Document, docs: [&Document; 2], a: &GraphDesign, b: &GraphDesign) -> bool {
+    if Arc::ptr_eq(&a.art, &b.art) {
+        return same_densities(docs, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art));
+    }
+    let [a, b] = [a, b].map(|design| [settled_one(&design.art, &mut vectorcraft_doc::live::max_generated())]);
+    canon_linked(dst, &a).same(&canon_linked(dst, &b)) && same_densities(docs, &a, &b)
 }
 
 /// [`settled`] for the one object `art`.
@@ -1032,7 +1046,7 @@ fn reusable_name(
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
                 adopted_variant(dst, &held.variants, candidate).as_deref() == variant.as_ref()
-                    && same_symbol(dst, &normalized, &incoming)
+                    && same_symbol(dst, [dst, src], &normalized, &incoming)
                     && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
             })
         }
@@ -1044,7 +1058,7 @@ fn reusable_name(
             held.patterns.matching(&key.1, &key.1, only, |candidate| {
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
-                same_pattern(dst, &normalized, &incoming)
+                same_pattern(dst, [dst, src], &normalized, &incoming)
             })
         }
         ResourceKind::Brush => {
@@ -1061,12 +1075,13 @@ fn reusable_name(
                 normalized == incoming
                     && own.len() == art.len()
                     && canon_own_brush_art(dst, &own).same(theirs.get_or_init(|| canon_brush_art(dst, &art)))
+                    && same_densities([dst, src], &own, &art)
             })
         }
         ResourceKind::GraphDesign => {
             let mut incoming = src.graph_designs.iter().find(|design| design.name == key.1)?.clone();
             refs(Arc::make_mut(&mut incoming.art), &mut masks, &mut rename);
-            held.designs.matching(&key.1, GraphDesign::numbered_stem(&key.1), only, |candidate| same_design(dst, candidate, &incoming))
+            held.designs.matching(&key.1, GraphDesign::numbered_stem(&key.1), only, |candidate| same_design(dst, [dst, src], candidate, &incoming))
         }
     }
 }
@@ -1865,10 +1880,11 @@ fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSe
     names
 }
 
-/// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records.
+/// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records, which
+/// [`same_densities`] compares.
 fn own_copy(dst: &mut Document, src: &Document, art: &Node) -> Arc<Node> {
     let copy = dst.reid_with_connectors(art);
-    dst.carry_set_densities_from(src, art, &copy);
+    dst.carry_set_densities(art, &copy, &src.set_densities_in([art]));
     Arc::new(copy)
 }
 
@@ -1926,11 +1942,11 @@ pub(super) fn adopt_beside(
     let destination_variants = VariantLookup::default();
     let mut symbols = names(listed(&used.symbols), &src_symbols, &dst_symbols, |a, b| {
         adopted_variant(dst, &destination_variants, a).as_deref() == used.variants.get(&b.name).map(Arc::as_ref)
-            && same_symbol(dst, a, b)
+            && same_symbol(dst, [dst, src], a, b)
             && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
     });
     let [src_patterns, dst_patterns] = [src, &*dst].map(|d| Definitions::new(d.patterns.iter().map(|p| (p.name.as_str(), p))));
-    let mut patterns = names(listed(&used.patterns), &src_patterns, &dst_patterns, |a, b| same_pattern(dst, a, b));
+    let mut patterns = names(listed(&used.patterns), &src_patterns, &dst_patterns, |a, b| same_pattern(dst, [dst, src], a, b));
     // A brush whose art uses a resource that moves to another name isn't the document's brush of
     // that name, whatever it looks like.
     let moved = |map: &Renames, k: &str| map.get(k).is_some_and(|(new, _)| new.as_deref() != Some(k));
@@ -1953,7 +1969,7 @@ pub(super) fn adopt_beside(
     };
     let dst_brushes = vectorcraft_brush::library(dst);
     let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
-    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| same_brush(dst, a, b) && !moves_art(b));
+    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| same_brush(dst, [dst, src], a, b) && !moves_art(b));
     // The document's graph designs are shared here, and the loop below copies those that draw
     // otherwise. A graph that names a design its file lacks draws without one: it lets go of the
     // name when the document has a design under it. A name that a graph of the document gives for a
@@ -1969,7 +1985,7 @@ pub(super) fn adopt_beside(
             (None, Some(_)) => {
                 designs.insert(name.clone(), (None, false));
             }
-            (Some(a), Some(b)) if !same_design(dst, a, b) => {
+            (Some(a), Some(b)) if !same_design(dst, [src, dst], a, b) => {
                 differing.insert(name);
             }
             _ => {}
@@ -2087,7 +2103,7 @@ pub(super) fn adopt_beside(
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
             let copies = dst.reid_connector_parts(&def.art);
             for (art, copy) in def.art.iter().zip(&copies) {
-                dst.carry_set_densities_from(src, art, copy);
+                dst.carry_set_densities(art, copy, &src.set_densities_in([&**art]));
             }
             def.art = copies.into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
@@ -2240,20 +2256,23 @@ pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
         |a, b| {
             symbol(a).zip(symbol(b)).is_some_and(|(x, y)| {
                 let named = Symbol { name: y.name.clone(), ..x.clone() };
-                same_symbol(dst, &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
+                same_symbol(dst, [src, src], &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
             })
         },
     );
     let patterns = file_names(
         &used.patterns,
         |k| of_file(k, dst.pattern(k).is_some()),
-        |a, b| src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, &PatternDef { name: y.name.clone(), ..x.clone() }, y)),
+        |a, b| {
+            let named = |x: &PatternDef, y: &PatternDef| PatternDef { name: y.name.clone(), ..x.clone() };
+            src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, [src, src], &named(x, y), y))
+        },
     );
     let brush = |name: &str| library.iter().find(|b| b.name == name);
     let brushes = file_names(
         &used.brushes,
         |k| placed_brushes.get(k).cloned(),
-        |a, b| brush(a).zip(brush(b)).is_some_and(|(x, y)| same_brush(dst, &Brush { name: y.name.clone(), ..x.clone() }, y)),
+        |a, b| brush(a).zip(brush(b)).is_some_and(|(x, y)| same_brush(dst, [src, src], &Brush { name: y.name.clone(), ..x.clone() }, y)),
     );
     let private = src.private_placed_swatches();
     let mut swatches = file_names(
@@ -2489,6 +2508,44 @@ mod linked_swatch_tests {
         assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({"900": 2.0, "910": 3.0, "920": 4.0, "930": 6.0}));
     }
 
+    /// A symbol, pattern, graph design and brush of the document that have the art of the file's but sets of
+    /// another density are not used for them. The file's come in beside them, once.
+    #[test]
+    fn definitions_whose_sets_have_another_density_are_not_shared() {
+        let set = |id: u64| {
+            let mut set = Node::group(NodeId(id), vec![Arc::new(filled(id + 1, Paint::solid(RED)))]);
+            set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+            set
+        };
+        let mut file = holding(&[]);
+        file.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(set(900)) });
+        file.patterns.push(PatternDef::new("Tile", vec![Arc::new(set(910))]));
+        file.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(set(920)) });
+        let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art: set(930), ..Default::default() });
+        vectorcraft_brush::store(&mut file, &[Brush { name: "Nib".into(), kind }]);
+        file.raise_next_id(1000);
+        file.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"900": 2.0, "910": 2.0, "920": 2.0, "930": 2.0}));
+
+        let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut painted = filled(2, pattern_paint("Tile"));
+        painted.appearance.set_stroke(Paint::solid(RED));
+        painted.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let mut graph = Node::group(NodeId(3), vec![]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Bar".into())], ..Default::default() }));
+        let art = Node::group(NodeId(4), [instance, painted, graph].map(Arc::new).to_vec());
+        let place = |d: &mut Document| {
+            adopt(d, &file, &mut [art.clone()], "file.place").unwrap();
+            let brushes = vectorcraft_brush::library(d).iter().filter(|b| b.name.starts_with("Nib")).count();
+            [d.symbols.len(), d.patterns.len(), d.graph_designs.len(), brushes]
+        };
+        let mut d = holding(&[]);
+        assert_eq!([place(&mut d), place(&mut d)], [[1; 4]; 2]);
+        let record = d.unknown.get_mut(Document::SYMBOL_SET_DENSITY_KEY).and_then(serde_json::Value::as_object_mut).unwrap();
+        assert_eq!(record.len(), 4);
+        record.values_mut().for_each(|density| *density = serde_json::json!(9.0));
+        assert_eq!([place(&mut d), place(&mut d)], [[2; 4]; 2]);
+    }
+
     /// An ink that the document holds in the same CMYK color takes the RGB color of the file's, unless it
     /// has one of its own.
     #[test]
@@ -2580,7 +2637,7 @@ mod linked_swatch_tests {
         let shared = design([red.clone(), red.clone()]);
         let apart = design([red.clone(), mask(linked("Ink"))]);
         let other = design([red, mask(Paint::solid(Color::BLACK))]);
-        assert_eq!([&apart, &other].map(|design| same_design(&document, &shared, design)), [true, false]);
+        assert_eq!([&apart, &other].map(|design| same_design(&document, [&document; 2], &shared, design)), [true, false]);
     }
 
     /// A swatch that links to one the document defines differently comes in without that link. Art
