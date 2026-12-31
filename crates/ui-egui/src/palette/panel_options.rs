@@ -1,6 +1,8 @@
 //! The palette's results for the options of the panels ([`menu_options`]): one per panel menu row or panel check box that
 //! is on or off, shown as "Option, in Panel: On" or "Option, in Panel: Off". Search reads the name without the state.
 //! A pick runs the option's command with the panel open or closed. A library panel's options appear while it is open.
+//! While the settings inside windows are listed, the Preferences check boxes that a pick turns on or off show their
+//! states in the same way ([`preference_rows`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,8 +18,12 @@ use crate::VectorcraftApp;
 use crate::i18n::{Lang, in_language, tr};
 use crate::panels::library_panel;
 use crate::panels::menu_options::{self, PanelOption};
+use crate::shortcuts::switches;
 
-/// An option of a panel and its result.
+/// The `panel` of the options that are Preferences check boxes, which are in no panel.
+const PREFERENCES: &str = "preferences";
+
+/// An option of a panel, or a Preferences check box, and its result.
 #[derive(Clone)]
 pub(super) struct OptionRow {
     option: PanelOption,
@@ -62,7 +68,8 @@ fn panel_of(app: &VectorcraftApp, panel: &str, entry: Option<&HelpEntry>) -> Opt
     Some((english, shown, icon()))
 }
 
-/// The options that `entries`, whose places by id are `by_id`, do not already have as commands.
+/// The options that `entries`, whose places by id are `by_id`, do not already have as commands, and the Preferences
+/// check boxes among `entries` with their states, which take the place of those entries.
 pub(super) fn rows(app: &VectorcraftApp, ctx: &egui::Context, entries: &[HelpEntry], by_id: &HashMap<String, usize>) -> Vec<OptionRow> {
     let commands: HashSet<_> = entries.iter().map(|e| e.command().key_text()).collect();
     let entry = |id: &str| by_id.get(id).and_then(|&at| entries.get(at));
@@ -107,7 +114,37 @@ pub(super) fn rows(app: &VectorcraftApp, ctx: &egui::Context, entries: &[HelpEnt
         }
         out.push(OptionRow { option, entry: row });
     }
+    out.extend(preference_rows(app, entries));
     out
+}
+
+/// The Preferences check boxes among `entries` that a pick turns on or off, with their states.
+fn preference_rows(app: &VectorcraftApp, entries: &[HelpEntry]) -> Vec<OptionRow> {
+    let mut found = entries.iter().filter_map(|entry| Some((entry, switches::toggled(entry.command())?))).peekable();
+    if found.peek().is_none() {
+        return Vec::new();
+    }
+    let is_on = switches::preferences(app);
+    let row = |(entry, key): (&HelpEntry, &str)| {
+        let (english, label) = crate::prefs_dialog::switch_name(app, crate::i18n::current(), key)?;
+        let option = PanelOption {
+            panel: PREFERENCES.to_string(),
+            command: entry.command().clone(),
+            label: plain(label).to_string(),
+            english: plain(english).to_string(),
+            on: is_on(key)?,
+        };
+        Some(OptionRow { option, entry: entry.clone() })
+    };
+    found.filter_map(row).collect()
+}
+
+/// The option `picked` as it is now.
+fn now(app: &VectorcraftApp, ctx: &egui::Context, picked: &PanelOption) -> Option<PanelOption> {
+    match switches::toggled(&picked.command) {
+        Some(key) => Some(PanelOption { on: switches::preferences(app)(key)?, ..picked.clone() }),
+        None => menu_options::now(app, ctx, picked),
+    }
 }
 
 /// How an option that is `on` or off shows.
@@ -226,7 +263,7 @@ pub(crate) fn say_state(app: &mut VectorcraftApp, ctx: &egui::Context, command: 
         return;
     }
     let Some(row) = listed(&app.canvas, command) else { return };
-    if let Some(now) = menu_options::now(app, ctx, &row.option) {
+    if let Some(now) = now(app, ctx, &row.option) {
         app.status(format!("{}: {}", now.label, state_text(now.on)));
     }
 }

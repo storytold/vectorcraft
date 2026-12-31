@@ -16,9 +16,8 @@ use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::edit::{check_named_editable, selected_roots};
 use super::super::effectcmd::draws_solids;
 use super::super::flatten::in_clipping_path;
-use super::super::intertwine::fit_freed_wraps;
 use super::super::oncanvas::{holding, stored_offset};
-use super::super::textwrap_results::{warn_dropped, with_dropped};
+use super::super::textwrap_results::{fit_made_wraps, warn_dropped, with_dropped};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -1323,6 +1322,7 @@ pub(super) fn place_outline_point(
     if edited.kind == before {
         return Ok(());
     }
+    // test-lint: allow kept-box the edit moves a point and puts no art in the place of an object
     s.edit("Move Envelope Point", |d, _| {
         place(d.node_mut(id).ok_or(EngineError::NoNode(id))?)?;
         check_edited_mesh_bounds(d, &[id], cmd)
@@ -1846,7 +1846,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
 /// Object › Expand: each of `meshes` in `d` becomes a group of flat-colored pieces ([`mesh_group`])
 /// in its place in the stacking order and with its id. All the meshes together stay within the budget
 /// of `expansion`; past it nothing is expanded and the error is [`TOO_MANY_MESH_PIECES`]. The text wraps
-/// of the groups are then fitted to the work limit ([`fit_freed_wraps`]). Returns how many meshes were
+/// of the groups and of those around them are then fitted ([`fit_made_wraps`]). Returns how many meshes were
 /// expanded, and the groups whose pieces overlap because that took their text wrap off
 /// ([`overlap_unwrapped_pieces`]).
 fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExpansion) -> Result<(usize, Vec<NodeId>)> {
@@ -1862,7 +1862,7 @@ fn expand_meshes_within(d: &mut Document, meshes: &[NodeId], expansion: &MeshExp
         for (id, g) in groups {
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
         }
-        fit_freed_wraps(&before, d, meshes.iter().copied())?;
+        fit_made_wraps(&before, d, meshes.iter().copied())?;
         Ok(overlap_unwrapped_pieces(&before, d, meshes, expansion))
     })?;
     Ok((count, overlapping))
@@ -2556,7 +2556,8 @@ mod tests {
     }
 
     /// Expand Gradient Mesh with Global Edit on expands the other members too. When wrapping the area type
-    /// below around all the pieces is too much work, the expanded members lose their text wrap with a warning.
+    /// below around all the pieces is too much work, or the pieces are too many to join for a negative offset,
+    /// the expanded members lose their text wrap with a warning.
     #[test]
     fn global_edit_peers_of_an_expanded_mesh_drop_a_text_wrap_past_the_work_limit() {
         use vectorcraft_doc::TextWrap;
@@ -2564,24 +2565,28 @@ mod tests {
 
         use crate::cmd::textwrap::FitLimit;
 
-        let wrap = TextWrap { offset: 3.0, invert: false };
-        for (limit, kept) in [(MAX_WRAP_WORK, true), (30, false)] {
+        for (limit, offset, kept) in [(MAX_WRAP_WORK, 3.0, true), (30, 3.0, false), (MAX_WRAP_WORK, -2.0, false)] {
+            let wrap = TextWrap { offset, invert: false };
+            let limit_and_offset = format!("{limit}, {offset} pt");
             let mut s = Session::new();
             run(&mut s, "file.new", json!({"width": 200, "height": 200}));
             run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(20), "size": 12, "area": {"width": 200, "height": 100}}));
             let [a, b] = [10, 100].map(|x| {
                 let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40}))["id"].as_u64().unwrap();
                 run(&mut s, "object.textWrap.make", json!({"ids": [id], "offset": wrap.offset}));
+                // Shading from black to white leaves each patch in all of its pieces.
+                run(&mut s, "paint.setFill", json!({"ids": [id], "color": "#000000"}));
                 id
             });
             run(&mut s, "select.set", json!({"ids": [a]}));
-            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit_and_offset}");
             run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
             let outlines = [a, b].map(|id| {
                 let d = &s.doc().unwrap().doc;
-                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit}: object {id} is a mesh") };
+                let Some(NodeKind::Mesh(m)) = d.node(NodeId(id)).map(|n| &n.kind) else { panic!("{limit_and_offset}: object {id} is a mesh") };
                 let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines_of(&live::mesh_piece_nodes(m, pieces)));
-                assert_ne!(meeting, overlapping, "{limit}: object {id}");
+                assert_ne!(meeting, overlapping, "{limit_and_offset}: object {id}");
+                assert!(meeting.len() > 200, "{limit_and_offset}: object {id} has {} pieces", meeting.len());
                 if kept { meeting } else { overlapping }
             });
             let reply = {
@@ -2591,12 +2596,12 @@ mod tests {
             let d = &s.doc().unwrap().doc;
             for (id, outlines) in [a, b].into_iter().zip(outlines) {
                 let n = d.node(NodeId(id)).unwrap();
-                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit}: object {id}");
-                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit}: object {id}");
+                assert!(matches!(n.kind, NodeKind::Group { .. }), "{limit_and_offset}: object {id}");
+                assert_eq!(n.extras().wrap, kept.then_some(wrap), "{limit_and_offset}: object {id}");
                 let children: Vec<Node> = n.children().unwrap().iter().map(|c| (**c).clone()).collect();
-                assert_eq!(outlines_of(&children), outlines, "{limit}: the pieces of object {id}");
+                assert_eq!(outlines_of(&children), outlines, "{limit_and_offset}: the pieces of object {id}");
             }
-            assert_eq!(reply["warning"].is_string(), !kept, "{limit}: {reply}");
+            assert_eq!(reply["warning"].is_string(), !kept, "{limit_and_offset}: {reply}");
         }
     }
 
