@@ -11962,8 +11962,8 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
-  `transparency.set` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
+  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor`,
+  `transparency.set`, `library.use` or `swatch.library.add` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
   the file. Other files with an
   `object.repeater.make` step whose `createMode` is non-null use version 13,
   so older builds refuse the file instead of filling another object. Other files with an `object.*` step whose `repeaterExtentDefault` (without
@@ -14639,6 +14639,13 @@ nor the theme has it. `library.use` refuses a color theme. Except for the one to
 commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
 library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
 
+`ui.libraries.thumbnails {size}` sets how large the Libraries panel's thumbnail view draws colors, color themes,
+gradients, patterns, text and graphics: `small` (three quarters of the medium size), `medium` (the default) or `large`
+(twice the medium size, or as wide as the panel when that is less). Character and paragraph styles and the rows of the
+list view keep their height. Small, Medium and Large Thumbnails in the panel menu run it; they are disabled while the
+panel shows its list view or no library. The desktop app saves the size with its preferences. It answers `{size}`; a
+missing or unknown size is an error, and then nothing changes.
+
 A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
 resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 `library.add {kind: "text", ids?, name?}` adds the type object that `ids` or the selection names, or, while the Type tool
@@ -16362,7 +16369,9 @@ and `layerRows`, the rows highlighted in the panel.
   layer, group or Intertwine group (on top of its contents), keeping their stacking order; `copy` (Alt-drag) moves
   copies. Layers go only in layers or at the top level and objects in layers, groups and Intertwine groups (see
   Intertwine for the members an Intertwine group takes; an object placed beside a top-level layer goes
-  inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. The sources
+  inside it); a row never goes into itself or a row inside it, and a locked layer or group takes nothing. A move that
+  leaves every row where it is makes no undo step, unless the rows' Intertwine group was left with one member: the
+  member replaces the group, or the group becomes a plain group when it has a look of its own, such as an opacity. The sources
   group of a Live Paint group or a Shaper Group stays in the group. With `copy`, the target may be one of the rows copied: the copies go above or below it, as an Alt-drag onto a row's own row (or a
   bottom layer's into the empty space under the list) places them, unless objects are copied with a top-level layer
   that is the target, which would put them inside it (#8237). An object
@@ -16370,7 +16379,7 @@ and `layerRows`, the rows highlighted in the panel.
   layer, or, over the lower edge of an open layer whose first row is an object or sublayer row, with a place above that row.
   If the first row is a ruler guide, the drop runs with `place: inside` on the layer instead. A locked layer takes no drop.
   Dragging the selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
-  form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, a move to the row's own place makes no undo step, and it puts
+  form with the same nesting rules, and a move to the row's own place makes no undo step either, with the same exception for an Intertwine group; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
   a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
   a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes).
   The sources group of a Shaper Group stays at the bottom of the group: both commands refuse to move it and put other
@@ -17134,7 +17143,11 @@ Gradient To applies to, that it turns into art: it is false when every such fill
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
-only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
+only when the type has an outline, which type of only spaces does not); for a path with an effect that paints its pieces
+(a live-effect plug-in with `paintOutput`, or Outline Stroke, Scribble or Convert to Shape with `onArt`), `fill` and
+`gradient` go by the fills of the pieces and not by the path's own, and are false when the effect can't be applied in full;
+the same holds for a compound shape, whose own fills count as well when the effect is on the shape and not on the fill;
+`appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
@@ -23421,7 +23434,11 @@ is mixed with middle gray by its alpha.
 Texturizer (`texture.texturizer`) and Rough Pastels (`artistic.roughPastels`) take `params.textureImage` the same
 way, as the surface that Scaling, Relief, Light Direction and Invert act on. With `texture: "loaded"` and no stored
 texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
-the art once, these patterns follow it: the Texturizer surface, the diagonal strokes of Angled Strokes
+the art once, these patterns follow it: the surfaces of Texturizer, Rough Pastels, Underpainting
+(`artistic.underpainting`), Conté Crayon (`sketch.conteCrayon`) and Glass (`distort.glass`), the ripples of Ocean
+Ripple (`distort.oceanRipple`), the grain and light of Note Paper (`sketch.notePaper`), the cracks, tiles or squares
+and the light of Craquelure (`texture.craquelure`), Mosaic Tiles (`texture.mosaicTiles`) and Patchwork
+(`texture.patchwork`), the panes of Stained Glass (`texture.stainedGlass`), the diagonal strokes of Angled Strokes
 (`brushStrokes.angledStrokes`), Crosshatch (`brushStrokes.crosshatch`), Dark Strokes (`brushStrokes.darkStrokes`),
 Ink Outlines (`brushStrokes.inkOutlines`) and Sumi-e (`brushStrokes.sumiE`), the strokes of Colored Pencil
 (`artistic.coloredPencil`), Rough Pastels, Smudge Stick (`artistic.smudgeStick`), Chalk & Charcoal
@@ -23432,7 +23449,8 @@ turn about the object's center; when they end up parallel to the rows or columns
 nearest ones. At an edge of the art's bounds, a line that De-Interlace takes out becomes a copy of the line inside.
 The bounds of type include its layout box or frame, and those of art with a shadow or blur include the room for it. The
 empty lines there count as lines of the art, so the first line of the letters or shape can be taken out.
-The surface of Rough Pastels keeps the page's axes. An uneven scale can change the direction of the
+The lead that Stained Glass draws along the object's bounds keeps the page's axes. A `lightDirection` turns to the
+nearest of its eight directions on the page. An uneven scale can change the direction of the
 strokes of these five Brush Strokes filters, and it stretches the Texturizer surface. It does not turn or stretch the
 patterns of the other filters.
 Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
@@ -33204,7 +33222,9 @@ targets, the journal and a recorded action keep that list, so playing the step c
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
 points for selected characters, a type path or an object in a symbol instance, or with a `stop` of `paint.sampleColor`.
-These are VectorCraft's own rules. When the first selected object is a
+`library.use` with a color for the fill and `swatch.library.add` with `apply: "fill"` and a color as the first swatch
+take and record `meshPoints` in the same way; with a stroke, a gradient or a pattern, or for another kind of library
+item, a list with points is an error. These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control
