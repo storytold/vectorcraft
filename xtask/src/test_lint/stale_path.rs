@@ -17,6 +17,9 @@
 //! that Git ignores, paths with a `*` or a `{…}`, and folders inside a crate. It does not read the comments of
 //! the source files, or check that a test which the page names is in the file.
 //!
+//! It reads each line by itself. When code between backticks goes over the end of a line, it can miss a path in
+//! that code or after it on the next line.
+//!
 //! `cargo xtask test-lint --all` lists every such path in the crates and folders that the repository has. To
 //! keep one, as in a page about the past, write `<!-- test-lint: allow stale-path <reason> -->` before it on its
 //! line, or at the end of the line above. A line of a paragraph that starts with a comment ends the paragraph,
@@ -153,12 +156,8 @@ fn named(text: &str) -> Vec<(usize, &str, &str)> {
         if above || allowed {
             continue;
         }
-        let mut at = 0;
-        for (part, span) in line.split('`').enumerate() {
-            let (from, to) = (at, at + span.len());
-            at = to + 1;
-            if part % 2 == 1
-                && let Some(path) = path_of(span)
+        for (from, to) in code_spans(line) {
+            if let Some(path) = path_of(line[from..to].trim())
                 && !is_elsewhere(line, from, to)
             {
                 found.push((n + 1, line, path));
@@ -166,6 +165,31 @@ fn named(text: &str) -> Vec<(usize, &str, &str)> {
         }
     }
     found
+}
+
+/// The places of the code in `line`, each between two runs of backticks of the same length.
+fn code_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = vec![];
+    for (at, _) in line.match_indices('`') {
+        match runs.last_mut() {
+            Some((_, end)) if *end == at => *end += 1,
+            _ => runs.push((at, at + 1)),
+        }
+    }
+    let (mut spans, mut first) = (vec![], 0);
+    while let Some(&(open, from)) = runs.get(first) {
+        let escaped = line.as_bytes()[..open].iter().rev().take_while(|&&c| c == b'\\').count() % 2;
+        let width = from - open - escaped;
+        if width == 0 {
+            first += 1;
+            continue;
+        }
+        let close = runs[first + 1..].iter().position(|&(start, end)| end - start == width);
+        // A run without a second one is text.
+        first += close.map_or(1, |n| n + 2);
+        spans.extend(close.map(|_| (from, runs[first - 1].0)));
+    }
+    spans
 }
 
 /// The three or more `` ` `` or `~` that `line` starts with, or an empty text.
@@ -311,6 +335,7 @@ mod tests {
             "`crates/eps/fuzz/made.txt`",
             "`src/arc.rs` and `other/arc.rs` and `../crates/eps/src/arc.rs`",
             "crates/eps/src/arc.rs",
+            "\\`crates/eps/src/arc.rs`\n\\``` `crates/eps/src/arc.rs` \\``",
             "```\n`crates/eps/src/arc.rs`\n```",
             "~~~text\n`crates/eps/src/arc.rs`\n```\n`crates/eps/src/arc.rs`\n~~~",
             "````\n```\n`crates/eps/src/arc.rs`\n```\n`crates/eps/src/arc.rs`\n````",
@@ -332,6 +357,10 @@ mod tests {
         let text = "`crates/eps/src/ate.rs`";
         assert_eq!(named(text), [(1, text, "crates/eps/src/ate.rs")]);
         let (repo, tree, files) = repo(&[CODE], &[CODE, (PAGE, text)]);
+        assert_eq!(named(&format!("`{text}`")).len(), 1, "two backticks");
+        assert_eq!(named(&format!("`` {text} ``")), [], "backticks in the code");
+        assert_eq!(named(&format!("a `` in {text}")).len(), 1, "after backticks that nothing closes");
+        assert_eq!(named("a ` in crates/eps/src/ate.rs"), [], "a backtick that nothing closes");
         let failed = finish(&since(repo.path(), &tree, &files).unwrap(), 0, 1, "main").unwrap_err();
         assert!(failed.contains("docs/page.md:1: [stale-path]: `crates/eps/src/ate.rs`") && failed.contains("where the file is now"), "{failed}");
     }

@@ -235,17 +235,18 @@ fn names_of(file: &File, alias: &str, pos: usize) -> Vec<String> {
     names
 }
 
-/// Whether the type of the qualified path at `pos`, `<Kind>` or `<Kind as Names>`, names the type `own`.
+/// Whether the type of the qualified path at `pos`, `<Kind>` or `<a::Kind<u8> as Names>`, names the type `own`.
 fn qualifies(file: &File, pos: usize, own: &str) -> bool {
     let m = &file.m;
     let open = skip_ws(m, pos);
     let end = angle_end(m, open);
     let to = words(m, b"as", open, end).last().copied().unwrap_or(end);
-    let text = String::from_utf8_lossy(&m[open..to]);
-    let mut names = text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|name| !name.is_empty());
-    names.any(
-        |name| if name == "Self" { type_around(m, pos).as_deref() == Some(own) } else { names_of(file, name, pos).iter().any(|name| name == own) },
-    )
+    let text = norm(&m[open + 1..to]);
+    // The types in the arguments of the type have lists of their own.
+    let path = text.split(['<', '>']).next().unwrap_or_default().trim_end_matches(':');
+    let name = path.rsplit("::").next().unwrap_or(path);
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    if name == "Self" { type_around(m, pos).as_deref() == Some(own) } else { names_of(file, name, pos).iter().any(|name| name == own) }
 }
 
 /// Whether `path` before the name at `pos` (`super`, `Kind`, `crate::names`) leads to the item declared at `at`.
@@ -486,7 +487,9 @@ mod tests {
             ("impl Kind {\nLIST}\nuse super::Kind as K;\n", "K::NAMES"),
             ("impl<T> Names for Kind<T> where T: Copy {\nLIST}\n", "Kind::<u8>::NAMES"),
             ("impl<T> Names for Kind<T> {\nLIST}\n", "<Kind<u8> as Names>::NAMES"),
+            ("impl Names for Kind {\nLIST}\n", "<r#Kind as Names>::NAMES"),
             ("impl Kind {\nLIST}\n", "<Kind>::NAMES"),
+            ("impl<T> Names for Kind<T> {\nLIST}\n", "<super::Kind::<u8> as Names>::NAMES"),
             ("impl Kind {\nLIST}\nuse super::Kind as K;\n", "<K>::NAMES"),
             ("impl Names for Kind {\nLIST}\nuse super::Kind as K;\n", "<K as Names>::NAMES"),
             (
@@ -515,6 +518,8 @@ mod tests {
             ("impl Kind {\nLIST}\n", "NAMES"),
             ("impl Names for Kind {\nLIST}\n", "<Other as Names>::NAMES"),
             ("impl Kind {\nLIST}\n", "<Other>::NAMES"),
+            ("impl Kind {\nLIST}\n", "<Wrapper<Kind>>::NAMES"),
+            ("impl Names for Kind {\nLIST}\n", "<Wrapper<Kind> as Names>::NAMES"),
             ("impl Names for Kind {\nLIST}\nuse super::Other as K;\n", "<K as Names>::NAMES"),
             (
                 "impl Kind {\nLIST}\n#[cfg(feature = \"x\")]\nuse super::Other as K;\n#[cfg(not(feature = \"x\"))]\nuse super::Third as K;\n",

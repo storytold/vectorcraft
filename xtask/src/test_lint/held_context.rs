@@ -15,7 +15,10 @@
 //! inside it, which can run later.
 
 use super::flow::{arguments, receiver};
-use super::{File, Hit, Rule, calls_at, closure_params_end, contains, is_ident, norm, words};
+use super::{
+    File, Hit, Rule, calls_at, closure_body_start, closure_params_end, contains, enclosing_open, is_ident, matching, norm, skip_ws, split_args,
+    statement_end, words,
+};
 
 /// The methods that run a closure and share the context with other reads.
 const READS: [&str; 4] = ["data", "memory", "options", "tessellation_options"];
@@ -77,7 +80,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             continue;
         }
         for inner in locks.iter().filter(|inner| end < inner.at && inner.at < to && inner.of == outer.of) {
-            if !(outer.writes || inner.writes) || is_rebound(m, first, end, inner.at) || !words(m, b"move", end, inner.at).is_empty() {
+            if !(outer.writes || inner.writes) || is_rebound(m, first, end, inner.at) || can_run_later(m, end, inner.at) {
                 continue;
             }
             let note = format!("`{}` waits for `{}`, whose closure it is in: both lock the context of `{}`", inner.method, outer.method, outer.of);
@@ -115,6 +118,24 @@ fn is_rebound(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
     words(m, name, from + 1, to).into_iter().any(|at| !m[at + name.len()..].trim_ascii_start().starts_with(b"."))
 }
 
+/// Whether the code at `at` is in a `move` closure or an `async move` block that starts after `from`.
+fn can_run_later(m: &[u8], from: usize, at: usize) -> bool {
+    words(m, b"move", from, at).into_iter().any(|start| {
+        let close = enclosing_open(m, start).and_then(|open| matching(m, open)).unwrap_or(m.len());
+        let pipe = skip_ws(m, start + b"move".len());
+        if m.get(pipe) == Some(&b'|')
+            && let Some(params_end) = closure_params_end(m, pipe, close)
+            && m[skip_ws(m, params_end + 1)..].starts_with(b"->")
+        {
+            let body = closure_body_start(m, params_end, close);
+            return matching(&m[..close], body).is_some_and(|end| at < end);
+        }
+        // The closure ends with its statement, its argument or the bracket around it.
+        let end = statement_end(&m[..close], start);
+        split_args(m, start, end).first().is_some_and(|&(_, end)| at < end)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, finish, lint_file};
@@ -136,6 +157,9 @@ mod tests {
             "ctx.data_mut(|d| ctx.data(|e| e.len()));",
             "ctx.output_mut(|o| { let ppp = ctx.pixels_per_point(); o.copy(ppp); });",
             "ctx.data_mut(move |_| ctx.request_repaint());",
+            "ctx.data_mut(|d| { let later = move || 0; d.insert_temp(id, later); ctx.request_repaint(); });",
+            "ctx.data_mut(|d| d.insert_temp(later(move |a, b| a + b), ctx.content_rect()));",
+            "ctx.data_mut(|d| d.insert(move || { f(); }, ctx.content_rect()));",
             "app.ctx.memory_mut(|m| { app.ctx.request_repaint(); });",
             "ui.data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
             "ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
@@ -160,6 +184,9 @@ mod tests {
             "ctx.data_mut(|d| { let ctx = d.inner(); ctx.request_repaint(); });",
             "ctx.data_mut(|d| d.each(|ctx| ctx.request_repaint()));",
             "ctx.data_mut(|d| d.insert_temp(id, later(move || ctx.request_repaint())));",
+            "ctx.data_mut(|d| d.insert_temp(id, later(move || -> Result<(), Error> { ctx.request_repaint(); Ok(()) })));",
+            "ctx.data_mut(|d| d.insert_temp(id, later(move |a, b| { f(a, b); ctx.request_repaint(); })));",
+            "ctx.data_mut(|d| { let later = move || g(1, ctx.content_rect()); d.insert_temp(id, later); });",
             "ui.data_mut(|d| d.insert_temp(id, ui.layer_id()));",
             "ui.data_mut(|d| d.insert_temp(id, ui.available_width()));",
             "table.data_mut(|d| table.input(|i| i.len()));",

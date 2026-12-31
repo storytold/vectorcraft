@@ -130,10 +130,15 @@ fn uses(path: &str, src: &str, removed: &Removed) -> (Vec<(String, Hit)>, Vec<St
     let exempt = allows(src, &file.m);
     let (mut hits, mut given) = (vec![], vec![]);
     for (open, close, text) in literals(src, &file.m) {
-        let Some(from) = removed.get(&text).filter(|_| in_regions(&file.regions, open) && is_compared(&file.m, open, close + 1)) else {
-            given.extend(has(&text));
+        let held = has(&text);
+        if held.is_empty() {
             continue;
-        };
+        }
+        if !in_regions(&file.regions, open) || !is_compared(&file.m, open, close + 1) {
+            given.extend(held);
+            continue;
+        }
+        let Some(from) = removed.get(&text) else { continue };
         let line = file.lines.of(open);
         if !is_allowed(&exempt, Rule::RemovedMessage, line, line) {
             let note = format!("nothing gives \"{text}\", which the change removed from {from}");
@@ -295,6 +300,9 @@ mod tests {
         let compared = format!("assert_eq!(export().unwrap_err(), \"{OLD}\");");
         let given = test(&format!("let given = \"{OLD}\";\n    {compared}"));
         assert_eq!(after_change(&given), NONE, "a text of the test");
+        let longer = test(&format!("{compared}\n    assert_eq!(status(), \"Error: {OLD}\");"));
+        assert_eq!(after_change(&longer), [3], "a longer text that a test compares with");
+        assert_eq!(after_change(&longer.replace("assert_eq!(status(), ", "show(")), NONE, "a longer text of the test");
         assert_eq!(after_change(&test(&compared.replace(OLD, "no artboard to export"))), NONE, "a part of the message");
         assert_eq!(after_change(&test(&compared.replace(OLD, NEW))), NONE, "the new message");
 
