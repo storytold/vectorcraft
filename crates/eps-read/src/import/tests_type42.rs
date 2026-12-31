@@ -100,13 +100,10 @@ fn alternate_glyph() -> u32 {
     let f = FontRef::new(FONT).unwrap();
     let mapped: std::collections::HashSet<u32> = f.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
     let names = f.glyph_names();
-    (1..f.glyph_names().num_glyphs())
-        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
-        .and_then(|g| {
-            // One with an outline.
-            let (o, _) = super::type42::glyph(FONT, g)?;
-            (!o.elements().is_empty()).then_some(g)
-        })
+    (1..names.num_glyphs())
+        .filter(|g| !mapped.contains(g))
+        .filter(|g| super::type42::post_name_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
+        .find(|g| super::type42::glyph(FONT, *g).is_some_and(|(o, _)| !o.elements().is_empty()))
         .unwrap()
 }
 
@@ -586,7 +583,9 @@ fn private_use_glyph_names_stand_for_no_character() {
     assert_eq!(post_name_char("uni20AC"), Some('€'));
     assert_eq!(post_name_char("A"), Some('A'));
     assert_eq!(["bullet", "uni2022", "u2022"].map(post_name_char), [Some('\u{2022}'); 3]);
-    assert_eq!(post_name_char("g12"), None);
+    assert_eq!(["eacute", "afii10017", "afii57664"].map(post_name_char), [Some('é'), Some('А'), Some('\u{5D0}')]);
+    // The replacement character, a bidirectional control and another form of a letter.
+    assert_eq!(["g12", "uniFFFD", "uni202E", "a.sc"].map(post_name_char), [None; 4]);
 }
 
 /// A glyph the character map doesn't reach is looked up by its glyph name once: the first lookup

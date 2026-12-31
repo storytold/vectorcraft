@@ -9078,6 +9078,20 @@ fn encoding_pairs_read_the_glyph_list() {
     assert_eq!(got, ["őčЖB,ÍÎÏÐ", "ЯčЖB,ÍÎÏÐ"]);
 }
 
+/// Type at a code whose glyph name says no letter opens with the code's letter, with a warning that counts
+/// as a loss. `.notdef` and a name at a code that the type doesn't use give none.
+#[test]
+fn glyph_names_that_say_no_letter_are_noted_where_type_uses_them() {
+    use crate::import::text::UNREAD_NAMES;
+    for (chars, notes) in [("\\310", 1), ("\\311", 1), ("\\312", 0), ("A", 0), ("A\\010", 1), ("A\\011", 0)] {
+        let setup = "%%BeginSetup\n[200/nosuchglyph/afii57664/.notdef 8/nosuchglyph/controlHT\nTE\n%%EndSetup";
+        let data = type_stream7(&point_type("", chars)).replace("%%BeginSetup\n%%EndSetup", setup);
+        let r = read(data.as_bytes()).unwrap();
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == UNREAD_NAMES).count(), notes, "{chars}: {:?}", r.warnings);
+    }
+    assert!(crate::is_loss(UNREAD_NAMES), "writing over the file would keep the wrong letters");
+}
+
 /// A font's name is read up to 256 bytes, in `Tf`, `TZ` and the comment that begins an encoding. A
 /// re-encoded font with a longer name is still the font it was made from, with its own encoding.
 #[test]

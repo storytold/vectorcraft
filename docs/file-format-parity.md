@@ -695,7 +695,10 @@ private editing data. VectorCraft:
   manual kerning as `Tk` and soft hyphens as `T+`.
   A legacy `.ai` or EPS font's encoding by glyph name (not one by a CMap, or by GBK or Big5) gives its codes the
   characters of its names, with those of the [Adobe Glyph List](https://github.com/adobe-type-tools/agl-aglfn)
-  (Cyrillic `afii10049`, Central European `ccaron`). The list's Hebrew, Arabic and Indic names aren't read.
+  (Cyrillic `afii10049`, Central European `ccaron`). The list's Indic names aren't read. EPS import
+  also reads its Hebrew and Arabic names, and puts letters that a file shows from left to right back in reading order. In a
+  font that the file only names, a ligature's name (`f_f_i`, `uni00410042`) gives all its letters and a name with a suffix
+  (`a.sc`) the letter without it. Legacy `.ai` type at a code whose name says no letter keeps the code's letter, with a warning.
   Legacy `.ai` type keeps its paragraphs' letter and word spacing (`TC`, `TW`), hanging punctuation (`Tq`) and
   hyphenation (`Th`); its tab definitions (`Xb` … `XB`) set its paragraphs' tab stops. Paragraphs in a row with
   the same attributes share one copy of them while the text object is read, and those copies hold at most
