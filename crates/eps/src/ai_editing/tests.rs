@@ -46007,8 +46007,8 @@ fn blends_of_gradient_fills_come_back_live() {
 /// stops. It is written as its steps where the gradient has 65 stops, a stop linked to a swatch, a
 /// midpoint off center, repeats, is dithered, or is half a point long or half a point across. So are
 /// blends of a square with a gradient and a group, and of gradients that fit their objects where the
-/// step's own fit is not halfway between them: at two angles, and radial ones on objects of other
-/// proportions.
+/// step's own fit is not halfway between them: at two angles, a linear one and a radial one, and radial
+/// ones on objects of other proportions.
 #[test]
 fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
     use vectorcraft_color::gradient::{GradientGeom, GradientSpread};
@@ -46064,6 +46064,11 @@ fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
     written_as_steps("fitted gradients at two angles", &|doc: &mut Document| {
         let upright = GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) };
         let keys = vec![filled(doc, squares[0], red_to_blue(GradientKind::Linear)), filled(doc, squares[1], upright)];
+        blend_of(doc, keys, one())
+    });
+    written_as_steps("a fitted linear and a fitted radial gradient", &|doc: &mut Document| {
+        let kinds = [GradientKind::Linear, GradientKind::Radial];
+        let keys = vec![filled(doc, squares[0], red_to_blue(kinds[0])), filled(doc, squares[1], red_to_blue(kinds[1]))];
         blend_of(doc, keys, one())
     });
     written_as_steps("fitted radial gradients on a tall and a wide key", &|doc: &mut Document| {
