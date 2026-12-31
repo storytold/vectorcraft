@@ -1,8 +1,11 @@
 //! Writes over the document's own file that nobody can be asked about: a save or an export that
 //! automation wants leaves a version that another program wrote as it is ([`OwnFile::check`]).
 
-use super::VectorcraftApp;
-use super::fileio::{OwnFile, OwnFileCell, SaveMode};
+use craft::platform::watch::content_digest;
+
+use super::fileio::{OwnFile, OwnFileCell, SaveMode, one_file};
+use super::{VectorcraftApp, Writer};
+use crate::background::SharedStreamFn;
 
 /// A document's own file, for a write that may replace it.
 #[derive(Clone, Default)]
@@ -12,8 +15,8 @@ pub(super) struct OwnTarget {
     /// Automation asked for the write and nobody answered a question about the file, so a changed one is
     /// not replaced.
     unasked: bool,
-    /// A path that led to the file, and the version it had there ([`Self::reaching`]).
-    reached: Option<Reached>,
+    /// The paths that led to the file, and the version it had there ([`Self::reaching`]).
+    reached: Vec<Reached>,
 }
 
 /// A path that led to a document's own file, and the version the document knows of that file.
@@ -30,10 +33,15 @@ impl OwnTarget {
 
     /// [`Self::of`] without the comparison.
     fn unchecked(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Self {
-        let file = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.own_file_cell()).unwrap_or_default();
-        let target = Self { file, unasked: !answered && app.automation_asked(), reached: None };
+        let target = Self::of_document(app, uid, answered);
         // A write of the document still in progress may put the app's own file at `path` first.
         if app.background.writes_for(uid) { target } else { target.reaching(path) }
+    }
+
+    /// The file of document `uid`, with no path that led to it.
+    fn of_document(app: &VectorcraftApp, uid: u64, answered: bool) -> Self {
+        let file = app.session.documents().iter().find(|st| st.uid == uid).map(|st| st.own_file_cell()).unwrap_or_default();
+        Self { file, unasked: !answered && app.automation_asked(), reached: Vec::new() }
     }
 
     /// The target for a write to `path` that is encoded next: when `path` leads to the document's file now,
@@ -44,7 +52,20 @@ impl OwnTarget {
         if self.unasked
             && let Some(file) = self.file_at(path)
         {
-            target.reached = Some((path.to_string(), file));
+            target.reached.retain(|(reached, _)| reached != path);
+            target.reached.push((path.to_string(), file));
+        }
+        target
+    }
+
+    /// [`Self::reaching`] for each link to the document's file in the folders of `paths`: for an export whose
+    /// files there get their names only once they are encoded.
+    pub(super) fn reaching_beside<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut target = self.clone();
+        if let Some(file) = self.file.get().filter(|_| self.unasked) {
+            let links = file.links_beside(paths);
+            target.reached.retain(|(reached, _)| !links.contains(reached));
+            target.reached.extend(links.into_iter().map(|link| (link, file.clone())));
         }
         target
     }
@@ -60,11 +81,45 @@ impl OwnTarget {
 
     /// Whether the file at `path` may be written now.
     pub(super) fn check(&self, path: &str) -> vectorcraft_engine::Result<()> {
+        self.replaceable(path).map_or(Ok(()), |file| file.check_at(path))
+    }
+
+    /// Whether [`Self::check`] compares the file at `path`.
+    pub(super) fn guards(&self, path: &str) -> bool {
+        self.replaceable(path).is_some()
+    }
+
+    /// The version that a write to `path` may replace. `None` when it may replace any file there.
+    fn replaceable(&self, path: &str) -> Option<OwnFile> {
         if !self.unasked {
-            return Ok(());
+            return None;
         }
-        let reached = || self.reached.as_ref().filter(|(reached, _)| reached == path).map(|(_, file)| file.clone());
-        self.file_at(path).or_else(reached).map_or(Ok(()), |file| file.check_at(path))
+        let reached = || self.reached.iter().find(|(reached, _)| one_file(reached, path)).map(|(_, file)| file.clone());
+        self.file_at(path).or_else(reached)
+    }
+
+    /// Writes `bytes` to the file at `path` after [`Self::check`], with `write`. A file that is compared is
+    /// written with `stream` when the host has it, and compared again once its bytes are staged.
+    pub(super) fn write_bytes(&self, path: &str, bytes: &[u8], stream: Option<&SharedStreamFn>, write: Writer) -> Result<(), String> {
+        self.check(path).map_err(|e| e.to_string())?;
+        let written = match stream.filter(|_| self.guards(path)) {
+            Some(stream) => {
+                let mut refusal = None;
+                let written = stream(path, &mut |w| {
+                    w.write_all(bytes)?;
+                    w.flush()?;
+                    self.check(path).map_err(|e| {
+                        let e = e.to_string();
+                        refusal = Some(e.clone());
+                        std::io::Error::other(e)
+                    })
+                });
+                refusal.map_or(written, Err).inspect(|()| super::fileio::settle_new(path))
+            }
+            None => write(path, bytes),
+        };
+        self.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+        written
     }
 
     /// `fill`, which encodes into the file at `path`, with [`Self::check`] once it is encoded: that takes a
@@ -121,7 +176,20 @@ pub(super) fn before_export(app: &mut VectorcraftApp, uid: Option<u64>, path: Op
         // Queued work of another document can bring that one to the front.
         super::background::bring_to_front(app, uid);
     }
-    OwnTarget::unchecked(app, uid, path, false).reached
+    OwnTarget::unchecked(app, uid, path, false).reached.pop()
+}
+
+/// The active document's own file, before an export is encoded that writes at once into the folders of `paths`
+/// ([`OwnTarget::reaching_beside`]). For automation it waits for the document's writes in the background.
+#[cfg_attr(target_arch = "wasm32", expect(clippy::needless_pass_by_ref_mut, reason = "the web writes no files in the background"))]
+pub(super) fn before_files(app: &mut VectorcraftApp, paths: &[String]) -> OwnTarget {
+    let Some(uid) = app.session.active().map(|st| st.uid) else { return OwnTarget::default() };
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.automation_asked() && app.background.writes_for(uid) {
+        super::background::wait_for_files_of(app, uid);
+        super::background::bring_to_front(app, uid);
+    }
+    OwnTarget::of_document(app, uid, false).reaching_beside(paths.iter().map(String::as_str))
 }
 
 /// [`OwnTarget::of`] for an export of document `uid` to `path` that is written at once. `reached` comes
@@ -130,8 +198,8 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     let Some(uid) = uid else { return Ok(OwnTarget::default()) };
     wait_for_own_write(app, uid);
     let mut target = OwnTarget::unchecked(app, uid, path, false);
-    if target.reached.is_none() {
-        target.reached = reached.cloned();
+    if target.reached.is_empty() {
+        target.reached.extend(reached.cloned());
     }
     target.check(path).map_err(|e| e.to_string())?;
     Ok(target)

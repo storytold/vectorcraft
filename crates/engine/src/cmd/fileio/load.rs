@@ -5007,6 +5007,20 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     matches!((file_id(a), file_id(b)), (Some(a), Some(b)) if a == b)
 }
 
+/// The names in the folder `folder` (with its last separator; empty for the working folder) that lead to the
+/// file `file`, each after `folder`: hard links and symbolic links. Empty when no file is there or the folder
+/// can't be listed. Automation may write to a folder that it may not read, so the names are only for the comparison
+/// of the files that a command writes there: they do not go into a reply.
+pub(super) fn links_in(folder: &str, file: &str) -> Vec<String> {
+    let Some((id, names)) = file_identity(file.as_ref()) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return Vec::new() };
+    let leads_to_it = |entry: &std::fs::DirEntry| {
+        // Only a file with several names has one here that is no symbolic link.
+        entry.file_type().is_ok_and(|kind| kind.is_symlink() || names > 1 && kind.is_file()) && file_id(&entry.path()) == Some(id)
+    };
+    entries.flatten().filter(leads_to_it).filter_map(|entry| Some(format!("{folder}{}", entry.file_name().to_str()?))).collect()
+}
+
 #[cfg(test)]
 mod document_font_tests {
     use super::*;

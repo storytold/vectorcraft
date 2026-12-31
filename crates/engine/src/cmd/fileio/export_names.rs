@@ -158,6 +158,7 @@ pub(super) fn write_encoded(
             }
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
+            super::check_own_file_among(writes.iter().map(|&(p, _, _)| p))?;
         }
         commit_writes(writes, lossy)?;
     }

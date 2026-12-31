@@ -1771,8 +1771,10 @@ state; multi-file saves may already have written other output files.
 A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
 changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its
 path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
-`document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf` and `file.print`,
-in the window, headless and in a batch, also when the path names the file through `..` or a link. A file that has
+`document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf`,
+`document.exportForWeb`, `file.saveForWeb` and `file.print`,
+in the window, headless and in a batch, also when the path names the file through `..` or a link, and for the files
+that they write beside the path (a file per artboard, linked images, a web page's images). A file that has
 other bytes counts as changed. When VectorCraft may not read the file or it was larger than 64 MiB when opened,
 it counts as changed if its size, its modification time or, on macOS and Linux, the file itself differs.
 Write to another file to keep both versions. Export for Screens and font exports do not make this check.

@@ -533,6 +533,14 @@ impl WebSettings {
         self.slices == SliceScope::None || (self.output == WebOutput::Html && self.output_settings.page_view == PageView::Background)
     }
 
+    /// `path`, and with an images folder that folder (ending in a separator): the files of an export to `path` go
+    /// beside these paths.
+    pub fn written_folders(&self, path: &str) -> Vec<String> {
+        let images = &self.output_settings.images_folder;
+        let folder = (!images.is_empty()).then(|| format!("{}{images}/", super::fileio::folder_of(path)));
+        std::iter::once(path.to_string()).chain(folder).collect()
+    }
+
     /// `self` with the settings keys of `p` (other keys are ignored: params carry `path`, `kbps`…). `outputSettings`
     /// changes only the keys it holds.
     pub fn merged(&self, p: &Value) -> std::result::Result<Self, String> {
@@ -1425,6 +1433,11 @@ impl Drop for ImagesFolder {
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    super::fileio::over_own_file_at(s, p, |s| export_document(s, p))
+}
+
+/// [`export`] while the document's own file is compared before it is replaced.
+fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
@@ -1444,6 +1457,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if settings.output == WebOutput::Html {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
+    let folders = path.map(|path| settings.written_folders(path)).unwrap_or_default();
+    super::fileio::will_write_beside(folders.iter().map(String::as_str));
     let uncut_before = uncut_strokes();
     let contours = super::rasterfx::contour_counts();
     let (WebFiles { files, size: (width, height), drawn, shown, warnings: page_warnings }, mut warnings) =
@@ -1478,6 +1493,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(source) = &lossy {
         super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
+    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];

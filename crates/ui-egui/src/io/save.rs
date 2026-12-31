@@ -3840,9 +3840,12 @@ fn write_claimed(
     let refused_by_work = location_refused.clone();
     let own_path = target.clone();
     let save_write = app.services.save_write.clone().filter(|_| !is_web(app));
-    let save_stream = app.services.save_stream.clone().filter(|_| job.streams() && !is_web(app));
+    // Encoded bytes go through these when the file they replace is compared again once they are staged.
+    let save_staging = app.services.save_stream.clone().filter(|_| !is_web(app));
+    let staging = app.services.stream_shared.clone().filter(|_| !is_web(app));
+    let save_stream = save_staging.clone().filter(|_| job.streams());
     // A native file streams into the file as it is encoded (desktop; not to a download).
-    let stream = app.services.stream_shared.clone().filter(|_| job.streams() && !is_web(app));
+    let stream = staging.clone().filter(|_| job.streams());
     let (exists, allowed) = checks_replaced(app);
     let known: Vec<String> = allowed.iter().chain(app.saves.written_beside.get(&uid).into_iter().flatten()).cloned().collect();
     // The progress window's Cancel: a save canceled before it replaces its file writes nothing.
@@ -3858,7 +3861,11 @@ fn write_claimed(
     let asks_losing = source_files.is_some();
     let write_file = move |write: Writer| {
         // The writes before this one have ended.
-        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| own_file.reaching(path));
+        let own_file = own_path.as_deref().map_or_else(OwnTarget::default, |path| {
+            let target = own_file.reaching(path);
+            // The files per artboard and the linked images get their names from the encoder.
+            if job.streams() { target } else { target.reaching_beside([path]) }
+        });
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
             own_refused = own_path.as_deref() == Some(p) && matches!(&r, Err(EngineError::ReadOnlyLocation(_)));
@@ -3941,7 +3948,10 @@ fn write_claimed(
             (_, Some(write), _) => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    let r = write(p, b);
+                    let r = match save_staging.as_ref().filter(|_| own_file.guards(p)) {
+                        Some(stream) => stream(p, &mut own_file.checking_fill(p, &mut |w| w.write_all(b))),
+                        None => write(p, b),
+                    };
                     note(p, r.is_ok(), digest);
                     observed(p, r)
                 })
@@ -3958,7 +3968,10 @@ fn write_claimed(
             _ => job.write_unless_with_content_names(check, |p, b| {
                 put(p, &mut || {
                     let digest = Some(content_digest(b));
-                    let r = write(p, b);
+                    let r = match staging.as_ref().filter(|_| own_file.guards(p)) {
+                        Some(stream) => stream(p, &mut own_file.checking_fill(p, &mut |w| w.write_all(b))),
+                        None => write(p, b),
+                    };
                     note(p, r.is_ok(), digest);
                     r.map_err(writer_error)
                 })
