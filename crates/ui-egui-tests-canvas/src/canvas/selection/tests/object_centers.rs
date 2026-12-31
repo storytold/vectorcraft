@@ -161,6 +161,11 @@ fn a_trace_inside_an_outline_view_marks_its_traced_shapes() {
     let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
     doc.node_mut(outer).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "outlines"})));
     assert_eq!(centers_shown(&mut app, &ctx), BTreeSet::from([(30, 90), (65, 30), (90, 30)]), "the outer view draws outlines");
+
+    let doc = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.node_mut(outer).unwrap().extras_mut().trace = Some(Box::new(json!({"view": "tracingResultWithOutlines"})));
+    let both = BTreeSet::from([(30, 90), (65, 30), (70, 30), (90, 30)]);
+    assert_eq!(centers_shown(&mut app, &ctx), both, "the outer view draws the result and the outlines over it");
 }
 
 /// A rectangle around (30, 30), an ellipse around (100, 100) with Show Center off, a plain path around (220, 30) with

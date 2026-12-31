@@ -280,11 +280,29 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         (view.shows_result() || view.shows_outlines()) && !matches!(node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
     }
 
-    /// Whether the members of `node` draw in Outline: by the layer's options, or as the traced shapes of a view that
-    /// shows their outlines alone.
-    fn outline_inside(node: &Node, opts: &RenderOptions) -> bool {
+    /// The Outline state of each pass that draws the members of `node`: on by the layer's options or as the traced
+    /// shapes of a view that shows their outlines. A view that shows the result under the outlines draws them twice.
+    fn outlines_inside(node: &Node, opts: &RenderOptions) -> &'static [bool] {
         let view = opts.trace_view(node);
-        opts.layer_outline(node) || (view.shows_outlines() && !view.shows_result())
+        match (opts.layer_outline(node), view.shows_result(), view.shows_outlines()) {
+            (true, ..) | (false, false, true) => &[true],
+            (false, true, true) => &[false, true],
+            (false, _, false) => &[false],
+        }
+    }
+
+    fn with_outline(opts: &RenderOptions, outline: bool) -> std::borrow::Cow<'_, RenderOptions> {
+        if outline == opts.outline { std::borrow::Cow::Borrowed(opts) } else { std::borrow::Cow::Owned(RenderOptions { outline, ..opts.clone() }) }
+    }
+
+    /// Drops the centers from `start` on that repeat one found since then: the passes of one view share most of them.
+    fn drop_repeats(centers: &mut Vec<(Point, Color32)>, start: usize) {
+        let mut seen = std::collections::HashSet::new();
+        let mut index = 0;
+        centers.retain(|(at, color)| {
+            index += 1;
+            index <= start || seen.insert((at.x.to_bits(), at.y.to_bits(), *color))
+        });
     }
 
     // Each split excludes its source rectangle from the traced art.
@@ -321,47 +339,61 @@ fn object_centers(doc: &Document, root: Option<NodeId>, hides: ViewHides, opts: 
         }
         let clip_count = clips.len();
         clips.extend(split);
-        let outline = outline_inside(node, opts);
-        let layer_opts;
-        let opts = if outline == opts.outline {
-            opts
-        } else {
-            layer_opts = RenderOptions { outline, ..opts.clone() };
-            &layer_opts
-        };
         let source = source.map(|source| source.id);
         // The object's own view can keep a trace's hidden source among the children while Outline draws the result.
         let every_child = matches!(node.kind, NodeKind::Compound { .. });
-        for child in hides.children(node).filter(|child| (child.visible || every_child) && source != Some(child.id)) {
-            walk(child, color, symbols, hides, opts, clips, out);
+        let start = out.len();
+        let passes = outlines_inside(node, opts);
+        for &outline in passes {
+            let opts = with_outline(opts, outline);
+            for child in hides.children(node).filter(|child| (child.visible || every_child) && source != Some(child.id)) {
+                walk(child, color, symbols, hides, &opts, clips, out);
+            }
+        }
+        if passes.len() > 1 {
+            drop_repeats(out, start);
         }
         clips.truncate(clip_count);
     }
     let shown = |node: &Node| node.visible && !node.hidden_by_view(hides.templates, hides.guides);
     let symbols = doc.symbol_boxes();
     let mut out = Vec::new();
-    let mut clips = Vec::new();
     if let Some(id) = root {
         let Some(path) = doc.ancestry(id) else { return out };
-        let mut opts = opts.clone();
+        // The passes that draw the object, at most one in Preview and one in Outline, each with the splits around it.
+        let mut passes: Vec<(bool, SourceClips)> = vec![(opts.outline, Vec::new())];
         for ancestor in path {
             let Some(node) = doc.node(ancestor).filter(|node| shown(node)) else { return out };
-            if ancestor != id {
+            if ancestor == id {
+                continue;
+            }
+            let mut inside: Vec<(bool, SourceClips)> = Vec::new();
+            for (outline, mut clips) in passes {
+                let opts = with_outline(opts, outline);
                 if !shows_child_centers(node, &opts) {
-                    return out;
+                    continue;
                 }
                 if let Some((xf, rect)) = opts.trace_split_source(node) {
                     let placed = vectorcraft_doc::hit::drawn_transform(doc, ancestor) * xf;
                     clips.push((placed.inverse(), rect));
                 }
-                opts.outline = outline_inside(node, &opts);
+                for &outline in outlines_inside(node, &opts) {
+                    if !inside.contains(&(outline, clips.clone())) {
+                        inside.push((outline, clips.clone()));
+                    }
+                }
             }
+            passes = inside;
         }
         if let Some(node) = drawn_object(doc, id) {
-            walk(&node, c32(doc.layer_color(id)), &symbols, hides, &opts, &mut clips, &mut out);
+            for (outline, mut clips) in passes {
+                walk(&node, c32(doc.layer_color(id)), &symbols, hides, &with_outline(opts, outline), &mut clips, &mut out);
+            }
+            drop_repeats(&mut out, 0);
         }
         return out;
     }
+    let mut clips = Vec::new();
     for layer in doc.layers.iter().filter(|layer| shown(layer)) {
         let placed = placed_within(layer);
         walk(placed.as_ref().unwrap_or(layer), Color32::BLACK, &symbols, hides, opts, &mut clips, &mut out);
