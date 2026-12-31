@@ -37,11 +37,13 @@ mod spans;
 mod transform;
 
 pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, placed_anchors};
+pub(super) use arrange::can_ungroup_selection;
 pub(crate) use arrange::group_nodes;
 pub use arrange::selection_has_ungroup_target;
 pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub(crate) use clipping::{fit_released as fit_released_clips, mark_replacement, refresh as refresh_clips, released as released_clips};
 pub use commands::specs;
+pub(super) use compound::can_release_clipping_selection;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{
     CopyCount, as_clipping_path, check_copied_objects, check_mask_copies, check_mask_objects, check_moved_masks, check_replacement_copies,

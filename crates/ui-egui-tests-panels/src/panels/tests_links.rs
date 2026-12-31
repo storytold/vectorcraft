@@ -46,7 +46,14 @@ fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
         Ok(())
     }));
     assert!(!crate::menus::enabled(&app, "links.editOriginal"), "the embedded image is selected");
-    assert!(app.run("links.editOriginal", json!({})).is_err());
+    for selected in [vec![embedded], vec![]] {
+        app.run("select.set", json!({"ids": selected})).unwrap();
+        for command in ["links.reveal", "links.editOriginal"] {
+            let error = app.run(command, json!({})).unwrap_err();
+            assert!(error.contains("select a linked image"), "{command}, {selected:?}: {error}");
+            assert_eq!(error.contains("embedded one has no file"), !selected.is_empty(), "{command}, {selected:?}: {error}");
+        }
+    }
     app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
     assert!(crate::menus::enabled(&app, "links.editOriginal"));
     for command in ["links.reveal", "links.editOriginal"] {
@@ -114,6 +121,37 @@ fn edit_original_and_show_in_folder_use_the_file_the_link_was_found_at() {
         }
     }
     assert!(handed.borrow().is_empty(), "nothing is handed over without a file");
+}
+
+/// Show in Folder and Edit Original hand over no file that can't be read, also before its contents
+/// have been compared with the link.
+#[cfg(unix)]
+#[test]
+fn edit_original_and_show_in_folder_refuse_a_file_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Folder::new("unreadable");
+    let (mut app, linked, _) = app(&dir);
+    let handed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let (o, r) = (handed.clone(), handed.clone());
+    app.services.open_file = Some(Box::new(move |p: &str| {
+        o.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    app.services.reveal = Some(Box::new(move |p: &str| {
+        r.borrow_mut().push(p.into());
+        Ok(())
+    }));
+    let path = dir.0.join("linked.png");
+    std::fs::write(&path, png(31, 21)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        return; // The superuser reads every file.
+    }
+    for command in ["links.reveal", "links.editOriginal"] {
+        let error = app.run(command, json!({"id": linked})).unwrap_err();
+        assert!(error.contains("relink it first"), "{command}: {error}");
+    }
+    assert_eq!(*handed.borrow(), Vec::<String>::new());
 }
 
 /// Edit Original of a placed document opens the file found beside the document in a tab.
@@ -682,6 +720,197 @@ fn unembed_rejects_a_path_after_undo() {
     assert!(!output.exists());
     assert!(is_embedded(&mut app, embedded));
     assert_eq!(app.ui.status, "Choose the command again after Undo, Redo or a canceled edit.");
+}
+
+/// With nothing selected, Relink to Folder… finds every missing file in the picked folder.
+#[test]
+fn relink_to_folder_without_a_selection_finds_the_missing_files() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-unselected");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    let files = [(linked, "linked.png"), (other, "other.png")];
+    for (id, name) in files {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+        assert_eq!(app.run("links.info", json!({"id": id})).unwrap()["status"], "missing");
+    }
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    for (id, name) in files {
+        let info = app.run("links.info", json!({"id": id})).unwrap();
+        assert_ne!(info["status"], "missing", "{}: {info}", app.ui.status);
+        let path = std::path::Path::new(info["path"].as_str().unwrap());
+        assert!(path.ends_with(std::path::Path::new("moved").join(name)), "{info}");
+    }
+}
+
+/// With Show Missing on, a selected image whose file is there has no row: Relink to Folder… looks for the
+/// missing file, and the selected image keeps its own though the folder has a file of that name.
+#[test]
+fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-hidden");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(dir.0.join("other.png"), moved.join("other.png")).unwrap();
+    std::fs::copy(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
+    app.run("ui.links.show", json!({"show": "missing"})).unwrap();
+    // Link Info names the selected image, whether or not it has a row.
+    app.run("ui.links.linkInfo", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    let kept = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    let mut h = rig(app);
+    assert!(shown(&h, "other.png") && !shown(&h, "linked.png"));
+    let app = h.state_mut();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(app, &crate::testing::ui_context());
+
+    let found = app.run("links.info", json!({"id": other})).unwrap();
+    assert!(std::path::Path::new(found["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {found}", app.ui.status);
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], kept);
+
+    // Nothing is missing now, so no folder is asked for, with that image still selected.
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (1, "No linked file is missing"));
+}
+
+/// Relink to Folder… takes the selected one of two missing links, also before the panel has drawn.
+#[test]
+fn relink_to_folder_takes_the_selected_link_before_the_panel_draws() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-undrawn");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for name in ["linked.png", "other.png"] {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+    }
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_ne!(app.run("links.info", json!({"id": other})).unwrap()["status"], "missing", "{}", app.ui.status);
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["status"], "missing", "{}", app.ui.status);
+}
+
+/// A missing file that comes back while the folder is picked keeps its link.
+#[test]
+fn relink_to_folder_leaves_a_file_that_comes_back_during_the_pick() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-back");
+    let (mut app, linked, _) = app(&dir);
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    std::fs::rename(dir.0.join("linked.png"), moved.join("linked.png")).unwrap();
+    let path = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    std::fs::copy(moved.join("linked.png"), dir.0.join("linked.png")).unwrap();
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.ui.status, "No linked file is missing");
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], path);
+}
+
+/// The picked folder can contain both files, but only the one still missing is relinked.
+#[test]
+fn relink_to_folder_relinks_only_the_file_still_missing_after_the_pick() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-one-back");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for (id, name) in [(linked, "linked.png"), (other, "other.png")] {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+        assert_eq!(app.run("links.info", json!({"id": id})).unwrap()["status"], "missing");
+    }
+    let original = app.run("links.info", json!({"id": linked})).unwrap()["path"].clone();
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!(picker.requests().len(), 1);
+
+    std::fs::copy(moved.join("linked.png"), dir.0.join("linked.png")).unwrap();
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(&mut app, &crate::testing::ui_context());
+
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], original);
+    let info = app.run("links.info", json!({"id": other})).unwrap();
+    assert!(std::path::Path::new(info["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {info}", app.ui.status);
+}
+
+/// With nothing selected and no file missing, Relink to Folder… says so and asks for no folder.
+#[test]
+fn relink_to_folder_asks_for_no_folder_when_nothing_is_missing() {
+    let dir = Folder::new("relink-folder-none-missing");
+    let (mut app, linked, _) = app(&dir);
+    let picker = crate::tests::picks::scripted(&mut app);
+    let original = app.run("links.info", json!({"id": linked})).unwrap();
+    assert_eq!(original["status"], "ok");
+    app.run("select.none", json!({})).unwrap();
+
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (0, "No linked file is missing"));
+    assert_eq!(app.run("links.info", json!({"id": linked})).unwrap(), original);
+}
+
+/// The selected row that Show Missing still draws stays the one to relink when its file comes back.
+#[test]
+fn relink_to_folder_keeps_to_the_selected_row_that_the_panel_shows() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("relink-folder-drawn");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = scripted(&mut app);
+    let moved = dir.0.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    for name in ["linked.png", "other.png"] {
+        std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+    }
+    app.run("ui.links.show", json!({"show": "missing"})).unwrap();
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    let mut h = rig(app);
+    assert!(shown(&h, "linked.png") && shown(&h, "other.png"));
+    std::fs::copy(moved.join("linked.png"), dir.0.join("linked.png")).unwrap();
+    let app = h.state_mut();
+    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+
+    picker.answer(&[&moved.to_string_lossy()]);
+    poll(app, &crate::testing::ui_context());
+
+    assert_eq!(app.run("links.info", json!({"id": other})).unwrap()["status"], "missing", "{}", app.ui.status);
+    let info = app.run("links.info", json!({"id": linked})).unwrap();
+    assert!(std::path::Path::new(info["path"].as_str().unwrap()).ends_with("moved/linked.png"), "{}: {info}", app.ui.status);
+}
+
+#[test]
+fn relink_to_folder_edit_original_and_show_in_folder_need_a_document() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let expected = vectorcraft_engine::EngineError::NoDocument.to_string();
+    for command in ["ui.links.relinkToFolder", "links.editOriginal", "links.reveal"] {
+        assert_eq!(app.run(command, json!({})).unwrap_err(), expected, "{command}");
+    }
 }
 
 #[test]

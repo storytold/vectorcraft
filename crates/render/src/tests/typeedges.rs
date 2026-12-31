@@ -712,11 +712,8 @@ fn type_with_a_substitution_highlight_is_drawn_as_sharp() {
 /// Alternate Glyphs is on, and with its method while it is off.
 #[test]
 fn type_with_an_alternate_glyph_highlight_is_drawn_as_sharp() {
-    // Source Serif 4 (bundled with vectorcraft-text's `bundled-fonts`) ligates "fi".
-    if vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").is_none() {
-        eprintln!("SKIPPED: type_with_an_alternate_glyph_highlight_is_drawn_as_sharp; no Source Serif 4");
-        return;
-    }
+    // Source Serif 4 ligates "fi".
+    assert!(vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").is_some(), "the tests are built with Source Serif 4");
     let draw = |m: TypeAntiAlias, alternates: bool| {
         let mut d = Document::new(f64::from(W), f64::from(H));
         d.setup.highlight_substituted_fonts = false;

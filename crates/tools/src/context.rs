@@ -367,6 +367,12 @@ pub struct ToolContext<'a> {
     /// The selected freeform gradient point (`paint.freeform.selectPoint`), marked on the
     /// freeform annotator.
     pub freeform_point: Option<usize>,
+    /// `freeform_point` was added to several gradients at once, where its index can differ: a point command without
+    /// `index` edits it in each of them.
+    pub freeform_point_added: bool,
+    /// The preview on show removed the selected freeform point, and no command has set the selection since: the next
+    /// preview selects that point again.
+    pub freeform_point_removed: bool,
     /// Eyedropper Options' raster sample size: the pixels square averaged when the Eyedropper
     /// samples an image (1, 3 or 5).
     pub raster_sample: u32,

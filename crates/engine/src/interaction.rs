@@ -56,6 +56,9 @@ pub struct Interaction {
     pub(crate) mesh_picks_before_drop: [Option<MeshPickSnapshot>; 2],
     /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
+    /// The selected freeform point before and after the preview on show removed a point. The next preview and a cancel
+    /// bring that point back, and its selection with it.
+    pub(crate) preview_removed_point: Option<PreviewPointSelection>,
     /// Row at the document baseline, independent of panel actions during a preview.
     pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
     /// A command remapped the baseline rows, even if the user subsequently reselected a row.
@@ -333,7 +336,11 @@ impl Interaction {
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
-            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p))
+            || self
+                .preview
+                .iter()
+                .chain(&self.preview_commands)
+                .any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p) || crate::cmd::gradient::reorders_stops(id, p))
             || self.color_mode_paints.is_some()
             || self.inherited_preview_paint.is_some()
             || self.inherited_preview_paint_used
@@ -345,6 +352,13 @@ impl Interaction {
     pub fn by_tool(&self) -> bool {
         self.tool
     }
+}
+
+/// A freeform point selection ([`crate::Session::freeform_point`]) that a preview changed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewPointSelection {
+    pub(crate) before: Option<(usize, crate::cmd::gradient::StopOwner)>,
+    pub(crate) after: Option<(usize, crate::cmd::gradient::StopOwner)>,
 }
 
 #[derive(Clone, Debug)]

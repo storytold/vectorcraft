@@ -137,7 +137,13 @@ impl MemoryCheck {
     /// A check that is due with the next byte.
     #[cfg(test)]
     pub(crate) fn due() -> Self {
-        Self { taken: AtomicU64::new(CHECK_BYTES - 1) }
+        Self::due_in(1)
+    }
+
+    /// A check that is due when `bytes` more are taken.
+    #[cfg(test)]
+    pub(crate) fn due_in(bytes: u64) -> Self {
+        Self { taken: AtomicU64::new(CHECK_BYTES.saturating_sub(bytes)) }
     }
 
     /// Counts `bytes` that are taken next, and fails when a check is due and the free memory has no room

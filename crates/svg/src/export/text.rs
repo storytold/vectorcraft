@@ -1112,9 +1112,60 @@ impl Writer<'_> {
         }
     }
 
+    /// The font file to embed for the characters `chars` type takes from `face`: a subset, or the whole
+    /// face with a note that says why. One that [`crate::ExportOptions::may_embed_whole`] refuses to
+    /// embed whole is subset where it can be. A warning says when a subset takes away what places the
+    /// Thai marks, and when a style of a variable font can't place them exactly. `None`, with a warning,
+    /// when the font is left out of the file.
+    fn embedded_font(&mut self, face: &FontFace, chars: &[char]) -> Option<vectorcraft_text::embed::EmbeddedFont> {
+        let name = format!("{} {}", face.family, face.style);
+        let refused = self.whole_font_refused(face);
+        let embedded = if refused { face.embed_subset(chars) } else { face.embed(chars) };
+        let Some(font) = embedded else {
+            let why = if face.embedding() == vectorcraft_text::embed::Embedding::Forbidden {
+                format!("the license of the font {name} doesn't allow embedding")
+            } else {
+                format!("the font {name} can't be written into the file")
+            };
+            self.warn(&format!("{why}: viewers show its type in their own fonts"));
+            return None;
+        };
+        let thai = face.places_thai_marks(chars);
+        match (font.subset, refused) {
+            (true, _) if thai => {
+                let why = if refused { "its file is outside the allowed read scope" } else { "it can't be written whole" };
+                self.warn(&format!(
+                    "the font {name} is embedded without the layout features that place its Thai marks: they need the whole font, and {why}"
+                ));
+            }
+            (true, _) => {}
+            (false, true) => {
+                self.warn(&format!(
+                    "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
+                ));
+                return None;
+            }
+            (false, false) => {
+                let why = if face.embedding() == vectorcraft_text::embed::Embedding::Whole {
+                    "its license doesn't allow subsetting"
+                } else if thai {
+                    "a subset would lose the layout features that place its Thai marks"
+                } else {
+                    "its outlines can't be subset"
+                };
+                self.note_setting(&format!("the font {name} is embedded whole: {why}"));
+                if thai && face.marks_vary() {
+                    self.warn(&format!(
+                        "the font {name} is embedded with the positions its Thai marks have in the font's default style: they may be slightly off in this one"
+                    ));
+                }
+            }
+        }
+        Some(font)
+    }
+
     /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
-    /// subset to its characters (whole when its licence forbids subsetting, left out with a
-    /// warning when it forbids embedding or [`ExportOptions::may_embed_whole`] refuses it). Faces
+    /// subset to its characters, whole or left out ([`Self::embedded_font`]). Faces
     /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
     /// own characters (`unicode-range`); where two of them share characters as well, a warning says
     /// that browsers draw those in one of the faces.
@@ -1143,20 +1194,7 @@ impl Writer<'_> {
         }
         for u in &uses {
             let chars: Vec<char> = u.chars.union(&u.composed).copied().collect();
-            let name = format!("{} {}", u.face.family, u.face.style);
-            let Some(font) = u.face.embed(&chars) else {
-                self.warn(&format!("the licence of the font {name} doesn't allow embedding: viewers show its type in their own fonts"));
-                continue;
-            };
-            if !font.subset {
-                if self.whole_font_refused(&u.face) {
-                    self.warn(&format!(
-                        "the font {name} can only be embedded whole, and its file is outside the allowed read scope: viewers show its type in their own fonts"
-                    ));
-                    continue;
-                }
-                self.note_setting(&format!("the font {name} is embedded whole: its licence doesn't allow subsetting"));
-            }
+            let Some(font) = self.embedded_font(&u.face, &chars) else { continue };
             let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
             let range = if alike.len() > 1 {
                 // A character written in another of the faces stays with that face.
@@ -2413,7 +2451,8 @@ fn embedded_fonts_draw_lines(
     use vectorcraft_text::embed::Embedding;
     let db = FontDb::global();
     let plain = t.plain_text();
-    // The face of the glyph before, and whether it is embedded without its layout features.
+    // The face of the glyph before, and whether it is embedded without its layout features. One that
+    // may be subset counts as without them, also where it is embedded whole for its Thai marks.
     let mut last: Option<(Arc<FontFace>, bool)> = None;
     let mut draws = |line: &[&vectorcraft_text::PositionedGlyph], i: usize, g: &vectorcraft_text::PositionedGlyph| {
         // Color glyphs are not embedded, and a character without ink or room (a direction mark, a
