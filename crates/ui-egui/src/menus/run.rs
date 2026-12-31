@@ -169,6 +169,7 @@ pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> 
 /// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
 pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
     ("edit.preferences", "category"),
+    ("edit.preferences", "setting"),
     ("print.printerSetup", "printer"),
     ("ui.brushOptions", "name"),
     ("ui.flattenerPresetsDialog", "selected"),
@@ -452,10 +453,8 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => {
-            crate::prefs_dialog::open(app, s("category").as_deref());
-            Ok(Value::Null)
-        }
+        "edit.preferences" => only_params(p, &["category", "setting"])
+            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]
