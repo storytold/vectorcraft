@@ -2610,6 +2610,16 @@ fn conic_wedges_cover_the_box_and_meet_at_the_seam() {
     assert_eq!(g.conic_wedges(b, usize::MAX, false).len(), MAX_CONIC_WEDGES);
 }
 
+/// NaN and negative infinity keep each wedge at its own edge, while positive infinity extends it to the seam.
+#[test]
+fn nonfinite_conic_wedge_ends_use_the_edge_or_seam() {
+    let b = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let g = conic_at(Point::new(60.0, 40.0), 30.0, 0.5);
+    for (end, overlaps) in [(f64::NAN, false), (f64::NEG_INFINITY, false), (f64::INFINITY, true)] {
+        assert_eq!(g.conic_wedges_until(b, 4, |_, _| end), g.conic_wedges(b, 4, overlaps));
+    }
+}
+
 /// A conic whose extent can't be drawn (a vector without length, an aspect of 0, or numbers out
 /// of range, as a file can hold them) sweeps from the right about its start, or the origin; the
 /// parameter, the frame and the wedges stay finite.

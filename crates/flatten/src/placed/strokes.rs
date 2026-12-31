@@ -13,6 +13,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects;
 
+use crate::gradient_inks::{note_stroke_inks, noting_inks};
 use crate::outline::{compound_shape_path, outlinable, try_outline_compound_shape, try_outline_strokes_with_retry};
 use crate::own_paint::{PaintScope, before_stored, paints_members, reshapes, three_d};
 
@@ -175,12 +176,14 @@ impl Outliner {
             self.brushes = Some(vectorcraft_brush::library(d));
         }
         let brushes = self.brushes.as_deref().unwrap_or_default();
-        let outlined = effects::try_whole_effects(|| {
-            if n.is_compound_shape() {
-                let area = compound_shape_path(d, n)?;
-                return try_outline_compound_shape(d, brushes, n, &area);
-            }
-            Ok(try_outline_strokes_with_retry(d, brushes, n)?.0)
+        let (outlined, inks) = noting_inks(|| {
+            effects::try_whole_effects(|| {
+                if n.is_compound_shape() {
+                    let area = compound_shape_path(d, n)?;
+                    return try_outline_compound_shape(d, brushes, n, &area);
+                }
+                Ok(try_outline_strokes_with_retry(d, brushes, n)?.0)
+            })
         });
         let mut outlined = match outlined {
             Ok(Ok(Some(outlined))) => outlined,
@@ -198,6 +201,7 @@ impl Outliner {
             return Ok(None);
         };
         self.left = left;
+        note_stroke_inks(n.id, inks);
         crate::wraps::note_dropped(outlined.take_text_wrap(n));
         outlined.id = n.id;
         if brushed(n) && holds_stroke(&outlined) {

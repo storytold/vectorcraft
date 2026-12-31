@@ -4796,11 +4796,11 @@ another. It stops starting expansions once they have made 1,000,000 objects, inc
 up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
 discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
 a blend, repeat or other live object, or with a random Transform effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
-so. Symbols in pattern tiles that are written as vector art become their art without this expansion.
-Effects in that art and the fills and strokes of its groups can be missing there, and this warning is not given. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
+so. The art of pattern tiles, that of the symbols in them included, is written with its geometry effects and color
+adjustments applied and with the fills and strokes of its groups. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
 included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
-instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in blends,
-envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
+instance's other objects are still expanded. The raster effects (shadows, glows, blurs, feathering) on art in pattern
+tiles, blends, envelopes, repeats and other live objects are left out, with a warning. Another warning says when art more than 8 deep in symbols and live objects is left out. The symbol instances that remain
 after the expansion above are written as their art, with at most 16,000,000 objects in all in one file. An instance whose art could pass the limit is left out, with a
 warning, and later instances that fit are still written. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
@@ -17356,7 +17356,23 @@ expanded into stops and separated into C, M, Y and K through the document's own 
 none is assigned). Expand stores the mixes of those inks as CMYK, as the canvas mixes them. Freeform points
 that share CMYK, Gray, RGB or Lab mix in that model to color the mesh points, in either document mode. When the models differ, an RGB document mixes the
 colors in display RGB and stores them in the working RGB space, and a CMYK document separates each point into
-C, M, Y and K through its own profiles and mixes the inks. `fill` also
+C, M, Y and K through its own profiles and mixes the inks.
+Colors between two tints of one global or spot swatch, or between a tint and paper white, stay linked to it at their
+tint. A process swatch keeps its link only where the tint has the color of the gradient, which most of a Perceptual gradient
+hasn't; the other colors are kept without it. Where two spot inks mix, each ink has a part of its own in the clip group, named after the ink, and the upper part
+multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
+translucent stops these parts share an opacity mask, and so does a mesh of a spot ink. A solid shape between a spot ink and process colors is filled with a
+gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. Where links are kept like this, the shapes of a gradient that overprints lie side by side where the inks change, and a shape
+without ink is a gradient of 0% of a swatch, so the inks below print and Expand leaves it alone. The shapes of other gradients still overlap. Where two inks mix over
+one of the same inks, the upper part adds its ink to that below, where the gradient replaces it. A mesh point can't
+hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
+look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient and those of an ink that fades on screen in other colors, such as a Lab ink. Spot colors in a freeform gradient, in a gradient mixed around the hue
+wheel, in one that mixes Registration with other colors and in one whose number of stops times its number of spot inks passes 65,536
+become process colors, with a warning; PDF export writes the first two in process colors too. These warnings are only for
+colors that show in the object. Outline Stroke does the same for a gradient along or across a stroke. With `strokesToOutlines`,
+Flatten Transparency and exports that flatten make one set of meshes without multiplied layers. The meshes are opaque where the gradient is.
+Two inks, an ink and process colors, or a single ink with a translucent stop become process colors there, with a warning. PDF/X-1a and EPS files flatten the
+multiplied parts, which in an RGB document turns their spot inks into process colors, with the export's warning. `fill` also
 expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
@@ -23948,7 +23964,8 @@ compound paths and compound shapes with their own 3D effect, those under a geome
 and, with a warning, a stroke that is too complex to outline. So do all strokes when a geometry or 3D effect of the
 placed document, or an effect, an envelope, a blend or the own paint of what holds it, makes other art of the document.
 `file.place` without `link` treats the strokes the same way when `replace` gives a document the uneven scale of the
-placed document or image that it replaces.
+placed document or image that it replaces. A gradient along or across such a stroke keeps its spot inks as with
+`object.path.outlineStroke`, with the same warnings, and becomes one set of meshes without multiplied layers where flattening outlines the stroke. The meshes are opaque where the gradient is.
 
 A `distort.transform` with `random` on in the file, in the art of its symbols, patterns and graph designs too, becomes
 one with the values that it takes in the file and `random` off, also when it is hidden. It gets `randomSettled`, which
@@ -32059,7 +32076,8 @@ into the font store the Craft apps share. The list is the one the Fonts panel sh
 Font Sources; `addedSource` marks their fonts. Looking the fonts up makes no request. Only the person using a Craft app turns
 font downloads on, with their own click. After that, a download starts when Download is pressed or, in an app without
 automation roots, when automation sets the dialog's `download` field and confirms it (`answer_dialog`). With automation
-roots, only the person's own click downloads. `docs/control-protocol.md` lists the dialog's fields. These are
+roots, only the person's own click downloads. The open documents take up the downloaded fonts once no script, plug-in
+filter or font preview is running. `docs/control-protocol.md` lists the dialog's fields. These are
 VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
