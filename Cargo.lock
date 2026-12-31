@@ -10344,6 +10344,7 @@ dependencies = [
  "js-sys",
  "log",
  "serde_json",
+ "sha2 0.10.9",
  "vectorcraft-engine",
  "vectorcraft-format",
  "vectorcraft-overlay-gpu",

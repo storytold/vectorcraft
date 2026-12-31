@@ -252,7 +252,7 @@ impl Session {
         if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
             self.finish_fonts()?;
         } else if waits && self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another

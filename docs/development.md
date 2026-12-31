@@ -316,7 +316,9 @@ it fetches from beside the wasm, `startup` (before the app starts), `background`
   there, checking each one's SHA-256. A listed face the checkout lacks is skipped with a warning, as
   in `build.rs`, so an older craft-fonts just means fewer fonts.
 - `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, logging `web font …` for any
-  that fail.
+  that fail. A fetch that gets no bytes for 30 seconds is ended. The next one asks for the rest of the
+  file with a `Range` request (`font_download.rs`); a server without byte ranges sends the whole file
+  again. The app checks each complete file against its SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
