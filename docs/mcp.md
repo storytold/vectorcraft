@@ -28895,11 +28895,12 @@ where a lower priority number is adjusted first. The em is measured at the Desir
 middle dot, a bracket, a comma or a full stop is measured in that mark's em. The classes are `openingBracket`,
 `closingBracket`, `fullStop`, `comma`, `middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`,
 `westernDigit` and `wordSpace`, with `lineStart` as a previous class and `lineEnd` as a next one for a line's ends; the
-other way round is refused. Type on a path does not use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
-without a rule takes the spacing of `base`. A new set can't take the name of a built-in one. A set the document already
-has under such a name stays: `text.setFormat {mojikumi}` takes a value listed above as the built-in set (`betaGumi`), and
-the name in another case (`BETAGUMI`) as the document's. `from` names the set a renamed one replaces. Paragraphs and
-styles that use an edited set take its new rules and name, and those that use a set left out take its base.
+other way round is refused. Type on a path does not use the rules, and neither does the line start of a right-to-left
+paragraph use a `lineStart` rule. A pair without a rule takes the spacing of `base`. A new set can't take the name of a
+built-in one. A set the document already has under such a name stays: `text.setFormat {mojikumi}` takes a value listed
+above as the built-in set (`betaGumi`), and the name in another case (`BETAGUMI`) as the document's. `from` names the set
+a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and those that use a set
+left out take its base.
 `type.mojikumiSets.list` returns `{sets}`.
 
 `type.mojikumiSets.export {path?, names?}` writes the document's sets, all or those named, to an `.mjk` file of up to
