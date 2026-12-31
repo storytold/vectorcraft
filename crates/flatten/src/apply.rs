@@ -345,7 +345,8 @@ pub struct Raster {
     /// The outline of the pixels the art paints. It replaces `clip` only when `clip` outlines all the
     /// art, has more than [`MAX_GROWN_CONTOURS`] contours, and has at least as many anchors as this
     /// outline. A gapped image can have both outlines. The pixel outline can also clip an ink image.
-    /// It is `None` when the pixel outline has too many corners.
+    /// It is `None` when the pixel outline has too many corners or more anchors than the `clip` it would
+    /// replace, and for an image that needs no pixel outline.
     painted: Option<PathData>,
     /// Whether it holds art in a spot ink as process colors.
     mixed_spots: bool,
@@ -1224,7 +1225,8 @@ fn plan_keeping(
                 let baked = with_page_knockout(&baked, knockout_page);
                 let failed = vectorcraft_render::decode_failures();
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
-                let gapped = clip.is_some() && !a.gapped.is_empty();
+                let clipped = clip.is_some();
+                let gapped = clipped && !a.gapped.is_empty();
                 let around = Around { clip, gapped, outlines_art: a.outlines_art, edges };
                 // Pattern tiles and opacity masks are drawn from their live art.
                 let (raster, incomplete) = noting_incomplete(o, || render_raster(&baked, &drawn, rect, a.ppi, Some(around), o));
@@ -1237,7 +1239,8 @@ fn plan_keeping(
                 }
                 if raster.painted.is_none() {
                     a.loose.append(&mut a.gapped);
-                } else {
+                } else if gapped || !clipped || raster.clip.is_some() {
+                    // Pixels that only make a dense clip simpler can still cover gaps smaller than a pixel.
                     a.loose.clear();
                 }
                 // Art that paints no pixel has no image.
@@ -6391,12 +6394,17 @@ fn keeps_images_over_paper(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -
     let (mut images, mut objects) = (0_usize, 0_usize);
     for l in &doc.layers {
         let found = l.try_walk(&mut |n| {
-            if let NodeKind::Image(im) = &n.kind {
-                // A color mask can show an image of another key.
-                if im.pixels.is_some() || ![&im.key, &doc.shown_image(n, im).key].into_iter().all(|key| over_white.looked_at(key)) {
-                    return ControlFlow::Break(());
+            match &n.kind {
+                NodeKind::Image(im) => {
+                    // A color mask can show an image of another key.
+                    if im.pixels.is_some() || ![&im.key, &doc.shown_image(n, im).key].into_iter().all(|key| over_white.looked_at(key)) {
+                        return ControlFlow::Break(());
+                    }
+                    images += 1;
                 }
-                images += 1;
+                NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) => {}
+                // Live art, clipping paths included.
+                _ => return ControlFlow::Break(()),
             }
             objects += 1;
             ControlFlow::Continue(())
@@ -12084,9 +12092,9 @@ mod tests {
     }
 
     /// Printing keeps a see-through image over bare paper and the art over it without a plan of the page.
-    /// It plans the page when an image lies over other art, holds its own pixels, or has an unchecked
-    /// key. It also plans when the pair budget runs out, a stroke has a brush, or a plate has an
-    /// overprint. The image over other art flattens.
+    /// It plans the page when an image lies over other art, holds its own pixels, has or shows an
+    /// unchecked key, or has a live clipping path. It also plans when the pair budget runs out, a stroke
+    /// has a brush, or a plate has an overprint. The image over other art flattens.
     #[test]
     fn see_through_images_over_bare_paper_print_without_a_plan() {
         use crate::options::OverWhite;
@@ -12097,26 +12105,25 @@ mod tests {
             image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, alpha])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
             ImageBlob::png(bytes.into_inner())
         };
-        for (what, image_on_top, own_pixels, late_image, squares, brush, plate, overprint, plans, flattens) in [
-            ("under the square", false, false, false, 1, None, false, false, 0, Some(false)),
-            ("on a plate", false, false, false, 1, None, true, false, 0, Some(false)),
-            ("over the square", true, false, false, 1, None, false, false, 1, Some(true)),
-            ("with a brush", false, false, false, 1, Some("Pen".to_owned()), false, false, 1, Some(false)),
-            ("with an overprint on a plate", false, false, false, 1, None, true, true, 1, None),
-            ("with its own pixels under the square", false, true, false, 1, None, false, false, 1, None),
-            ("with an unchecked image under the square", false, false, true, 1, None, false, false, 1, Some(false)),
-            ("over the pair budget", false, false, false, PAPER_CHECKS, None, false, false, 1, Some(false)),
+        // `second` is the key of another image beside the square, drawn in a way that needs a plan.
+        for (what, image_on_top, second, squares, brush, plate, overprint, plans, flattens) in [
+            ("under the square", false, None, 1, None, false, false, 0, Some(false)),
+            ("on a plate", false, None, 1, None, true, false, 0, Some(false)),
+            ("over the square", true, None, 1, None, false, false, 1, Some(true)),
+            ("with a brush", false, None, 1, Some("Pen".to_owned()), false, false, 1, Some(false)),
+            ("with an overprint on a plate", false, None, 1, None, true, true, 1, None),
+            ("with its own pixels", false, Some("opaque"), 1, None, false, false, 1, None),
+            ("with an unchecked image", false, Some("late"), 1, None, false, false, 1, Some(false)),
+            ("with an unchecked color mask", false, Some("masked"), 1, None, false, false, 1, None),
+            ("in a live clipping path", false, Some("soft"), 1, None, false, false, 1, None),
+            ("over the pair budget", false, None, PAPER_CHECKS, None, false, false, 1, Some(false)),
         ] {
             let mut d = Document::new(100.0, 100.0);
-            d.images.insert("soft".into(), png(128));
+            for (key, alpha) in [("soft", 128), ("opaque", 255), ("masked", 255)] {
+                d.images.insert(key.into(), png(alpha));
+            }
             let (link, placement, pixels) = (None, Default::default(), None);
             let image = ImageObject { key: "soft".into(), width: 2, height: 2, xf: Affine::scale(20.0), link, placement, pixels };
-            let own = own_pixels.then(|| ImageObject {
-                key: "opaque".into(),
-                xf: Affine::translate((45.0, 0.0)) * image.xf,
-                pixels: Some(Arc::new(png(128))),
-                ..image.clone()
-            });
             let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
             let stroke = look.stroke_mut().unwrap();
             (stroke.brush, stroke.overprint) = (brush, overprint);
@@ -12127,18 +12134,22 @@ mod tests {
             }
             let soft = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image.clone())));
             d.insert(Some(layer), usize::from(image_on_top), soft).unwrap();
-            if let Some(own) = own {
-                // The other see-through image makes the document reach the check for bare paper.
-                d.images.insert("opaque".into(), png(255));
-                let own = Node::new(d.alloc_id(), NodeKind::Image(Box::new(own)));
-                d.insert(Some(layer), 0, own).unwrap();
-            }
             let o = FlattenOptions { over_white: Some(OverWhite::of(&d, false).unwrap()), plate, ..Default::default() };
-            if late_image {
-                d.images.insert("late".into(), png(128));
-                let late = ImageObject { key: "late".into(), xf: Affine::translate((45.0, 0.0)) * image.xf, ..image };
-                let late = Node::new(d.alloc_id(), NodeKind::Image(Box::new(late)));
-                d.insert(Some(layer), 0, late).unwrap();
+            d.images.insert("late".into(), png(128));
+            if let Some(key) = second {
+                let pixels = (key == "opaque").then(|| Arc::new(png(128)));
+                let second = ImageObject { key: key.into(), xf: Affine::translate((45.0, 0.0)) * image.xf, pixels, ..image };
+                let mut second = Node::new(d.alloc_id(), NodeKind::Image(Box::new(second)));
+                if key == "masked" {
+                    let mask = json!({"key": "late", "from": key});
+                    second.extras_mut().color_mask = Some(Box::new(serde_json::from_value(mask).unwrap()));
+                }
+                if key == "soft" {
+                    let clip = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Any".into(), xf: Affine::IDENTITY });
+                    let children = vec![Arc::new(clip), Arc::new(second)];
+                    second = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+                }
+                d.insert(Some(layer), 0, second).unwrap();
             }
             let before = PLANS.with(std::cell::Cell::get);
 
