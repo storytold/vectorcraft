@@ -335,12 +335,12 @@ fn encode_flattening(
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
     let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     let _written = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
+    let held = super::HeldArt { masks: opts.profile != vectorcraft_svg::Profile::Tiny12, ..super::HeldArt::with_hidden(hidden) };
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
         let written = over.as_ref().unwrap_or(doc);
-        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written, opts.hidden_layers));
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
+        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, written, &[], None, (held, crate::cmd::fonts::EffectImages::SvgTiny));
     }
     // Inspect the original text that the file holds before effects are flattened. Some SVG export
     // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
@@ -470,7 +470,8 @@ fn encode_flattening(
     checks.warn(&mut enc.warnings);
     if let Some(previews) = previews {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        previews.left_out(crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), hidden));
+        let (past_limits, without_file) = crate::cmd::fonts::placed_left_out(over.as_ref().unwrap_or(doc), held);
+        previews.left_out(past_limits, without_file);
         previews.warn(&mut enc.warnings);
     }
     if written_blend_loss.get() {
@@ -488,7 +489,7 @@ fn encode_flattening(
     let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
     enc.warnings.extend(members.map(str::to_owned));
     enc.areas = regions;
-    enc.held = super::HeldArt { hidden, masks: opts.profile != vectorcraft_svg::Profile::Tiny12, tiles: true, non_printing: true };
+    enc.held = held;
     Ok(enc)
 }
 

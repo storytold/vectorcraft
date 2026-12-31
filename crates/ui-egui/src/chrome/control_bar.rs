@@ -560,6 +560,21 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    group(ui, rank::GROUP, |ui| {
+        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
+    });
+}
+
+/// The command of [`transform_each_switch`].
+const TRANSFORM_EACH_BY_KEY: &str = "object.transformEachByKey";
+
 /// The Control bar's Global Edit Options dropdown, shown while `select.globalEdit` can run. The help
 /// page places the options in the Control panel as well as in Properties
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>).
@@ -1079,6 +1094,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         // After the type groups, the Align buttons take their rank and, coming last, leave first.
         let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
+    }
+    // After Align To, which sets the key object.
+    if object_options {
+        transform_each_switch(app, ui);
     }
     if transform {
         // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule};
+use craft_geom::Affine;
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
@@ -81,19 +81,22 @@ impl SymbolOverride {
         tint_node_paint(n, fill, &None, amount, Some(source), kept);
     }
 
-    /// Whether path or compound path `n` has a visible fill or stroke with a blend mode other than
-    /// Normal, an opacity above 0% and a paint once this override's paints are on it. The opacity of
-    /// `n` itself doesn't matter: another override can change it.
+    /// Whether path, compound path, group or layer `n` has a visible fill or stroke with a blend mode
+    /// other than Normal, an opacity above 0% and a paint once this override's paints are on it
+    /// ([`Self::painted`]). That of a group or layer needs a weight and a shape to paint too
+    /// ([`Node::painted_member_shapes`]). The opacity of `n` itself doesn't matter: another override can
+    /// change it.
     fn paints_a_blend(&self, n: &Node) -> bool {
         let blends = |i: &AppearanceItem| i.visible() && i.opacity() > 0.0 && i.blend() != BlendMode::Normal;
-        if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.items.iter().any(blends) {
+        let members = n.paints_member_shapes();
+        if !(members || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })) || !n.appearance.items.iter().any(blends) {
             return false;
         }
-        // Only its paint matters, so its outline is not copied.
-        let mut alone = Node::new(n.id, NodeKind::Compound { children: vec![], rule: FillRule::NonZero });
-        alone.appearance = n.appearance.clone();
-        self.apply(&mut alone, None, None);
-        alone.appearance.items.iter().any(|i| blends(i) && !i.paint().is_none())
+        let painted = self.painted(n);
+        if members {
+            return painted.appearance.blends_on_members() && n.painted_member_shapes() > 0;
+        }
+        painted.appearance.items.iter().any(|i| blends(i) && !i.paint().is_none())
     }
 
     /// Whether this override paints a character fill or stroke of type `n` that overprints.
@@ -245,6 +248,13 @@ impl SymbolOverride {
             }
         }
     }
+}
+
+/// Whether symbol instance `inst` gives an object of its symbol's art a fill or stroke with a paint, which can
+/// paint what the symbol leaves unpainted. A tint only changes the colors of paints the art has.
+pub fn gives_paint(inst: &Node) -> bool {
+    let painted = |p: &Option<Paint>| p.as_ref().is_some_and(|p| !p.is_none());
+    inst.extras().symbol_overrides.iter().any(|o| o.tint.is_none() && (painted(&o.fill) || painted(&o.stroke)))
 }
 
 /// Can Direct Selection change the fill and stroke of `n`, an object of a dynamic symbol's art, for
