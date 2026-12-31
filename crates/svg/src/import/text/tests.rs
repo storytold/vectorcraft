@@ -11,6 +11,131 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
+/// The text built for `<use>` elements is limited for each chunk of the SVG, and what goes past the limit of one
+/// chunk needs free memory.
+#[test]
+#[cfg(not(target_family = "wasm"))]
+fn more_text_is_built_for_uses_in_more_chunks() {
+    use vectorcraft_doc::source::with_free;
+
+    // Whether each of `works` fits after those before it, and the warnings.
+    let takes = |chunks: u64, free: u64, works: [usize; 2]| {
+        let mut warnings = vec![];
+        let mut inst = Instances::default();
+        let take = || works.map(|work| inst.takes(work, &mut warnings));
+        let fit = with_free(Some(free), None, || chunks::with_at_least(chunks, || chunks::reading("<svg/>", take)));
+        (fit, warnings)
+    };
+    let one = MAX_INSTANCE_WORK;
+    for (chunks, free, limit) in [(1, 0, one), (2, u64::MAX, 2 * one)] {
+        assert_eq!(takes(chunks, free, [1, limit - 1]), ([true, true], vec![]));
+        let (fit, warnings) = takes(chunks, free, [limit + 1, 1]);
+        assert_eq!((fit, warnings.len()), ([false, false], 1), "{warnings:?}");
+        assert_ne!(warnings, [NO_ROOM_FOR_INSTANCES]);
+    }
+    // Without the memory for more, one chunk's limit holds, and the warning gives the memory as the reason.
+    assert_eq!(takes(2, 0, [1, one - 1]), ([true, true], vec![]));
+    assert_eq!(takes(2, 0, [one + 1, 1]), ([false, false], vec![NO_ROOM_FOR_INSTANCES.to_owned()]));
+    assert!(crate::import::is_loss(NO_ROOM_FOR_INSTANCES));
+}
+
+/// A list of names full of hyphens is read a few times over, not once for each hyphen.
+#[test]
+fn names_full_of_hyphens_are_read_a_few_times() {
+    let name = "a-".repeat(2_000);
+    let list = format!("{name}, {name}b, {name}c");
+    let before = LETTERS_READ.get();
+    assert_eq!(listed_family(&list, None), Some((name, None)));
+    let read = LETTERS_READ.get() - before;
+    assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
+}
+
+/// `font-feature-settings` values as CSS reads them: the last setting of a tag, and none of a value
+/// with an item that isn't one, or of one too long to read again for each element that inherits it.
+#[test]
+fn font_feature_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| feature_settings(v).map(|s| s.into_iter().map(|(tag, value)| format!("{tag}={value}")).collect::<Vec<_>>().join(" "));
+    for (value, settings) in [
+        ("normal", Some("")),
+        (" Initial ", Some("")),
+        (r#""liga" 0, 'salt' 2"#, Some("liga=0 salt=2")),
+        ("'case'", Some("case=1")),
+        ("'case' ON, 'ss01' off", Some("case=1 ss01=0")),
+        ("'liga' 1, 'liga' 0", Some("liga=0")),
+        // A comma in a tag, and an escaped letter: `\69` is `i`.
+        ("'a,bc' 1, 'liga' 0", Some("a,bc=1 liga=0")),
+        (r"'l\69ga' 0, 'sa\lt' 2", Some("liga=0 salt=2")),
+        ("", None),
+        ("'liga' 0,", None),
+        ("liga 0", None),
+        ("'ligature' 0", None),
+        ("'liga", None),
+        ("'lig\u{e9}' 1", None),
+        ("'salt' -1", None),
+        ("'salt' 1.5", None),
+        ("'salt' 1 2", None),
+        ("'salt' 4294967296", None),
+    ] {
+        assert_eq!(read(value).as_deref(), settings, "{value}");
+    }
+    let long = |spaces: usize| format!("'case'{}", " ".repeat(spaces));
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 6)).as_deref(), Some("case=1"));
+    assert_eq!(read(&long(MAX_SETTINGS_LEN - 5)), None);
+}
+
+/// `font-variation-settings` values are read by the same rules, each with a number after its tag.
+#[test]
+fn font_variation_settings_are_read_as_css_reads_them() {
+    let read = |v: &str| variation_settings(v).map(|s| s.into_iter().collect::<Vec<_>>());
+    let set = |axes: &[(&str, f64)]| Some(axes.iter().map(|(tag, value)| (tag.to_string(), *value)).collect::<Vec<_>>());
+    assert_eq!(read("normal"), set(&[]));
+    assert_eq!(read(r"'A,B ' 1, 'w\67ht' 650.5"), set(&[("A,B ", 1.0), ("wght", 650.5)]));
+    for value in ["'wght'", "'wght' heavy", "'wght' inf", "'wght' 1,", "'weight' 1"] {
+        assert_eq!(read(value), None, "{value}");
+    }
+    assert_eq!(read(&format!("'wght' 1{}", " ".repeat(MAX_SETTINGS_LEN))), None);
+}
+
+/// A size has a unit that CSS knows, one that import doesn't read among them.
+#[test]
+fn a_font_size_is_a_number_with_a_css_unit() {
+    for v in ["0", "12", ".5em", "1e1px", "+12PX", "150%", "2rem", "3cqmin", "4Q", "calc(1px + 1em)", "X-Large", "INHERIT"] {
+        assert!(is_value("font-size", v), "{v}");
+    }
+    for v in ["", "1bogus", "1e", "1 px", "px", "%", "-1px", "1px%", "inf", "+inf%", "nan%", "12deg", "1px 2px"] {
+        assert!(!is_value("font-size", v), "{v}");
+    }
+}
+
+/// The face a font name gives is looked up once for each weight, however many elements ask for it,
+/// those a `<use>` shows in another font size, which makes a text of its own, included.
+#[test]
+fn a_font_name_is_looked_up_once_for_each_weight() {
+    let lines: String = (1..=20).map(|i| format!(r#"<tspan x="0" y="{}" font-weight="{}">A</tspan>"#, i * 20, 400 + i % 2 * 300)).collect();
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="30"/>"##;
+    let before = NAMED_FACE_LOOKUPS.get();
+    let (texts, _, warnings) = prepared(&format!(r#"<text id="t" font-family="Lookuptest-Bold">{lines}</text>{uses}"#));
+    assert_eq!(texts, 3, "the text and one per <use>: {warnings:?}");
+    assert_eq!(NAMED_FACE_LOOKUPS.get() - before, 2);
+}
+
+/// The style of a PostScript name follows the family, whose own name can hold hyphens.
+#[test]
+fn a_postscript_name_gives_the_style_after_the_family() {
+    for (postscript, family, style) in [
+        ("SourceSans3-Inline", "Source Sans 3", Some("Inline")),
+        ("Two-Part-Skinny", "Two-Part", Some("Skinny")),
+        ("Two-Part-Skinny-Slant", "two part", Some("Skinny-Slant")),
+        ("Two-Part", "Two-Part", None),
+        ("Two-", "Two", None),
+        ("TwoMore-Skinny", "Two", None),
+        ("-Skinny", "", None),
+        ("Other-Skinny", "Two", None),
+    ] {
+        assert_eq!(postscript_style(postscript, family), style, "{postscript} {family}");
+    }
+}
+
 /// Every `<use>` of a text on a path follows the path the text's own build read.
 #[test]
 fn uses_of_a_text_on_a_path_read_the_path_once() {
@@ -27,6 +152,165 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
         r##"<defs><path id="p" d="M0 20L150 20" pathLength="10"/><text id="t"><textPath href="#p" startOffset="5">Path</textPath></text></defs>{uses}"##
     ));
     assert_eq!((texts, reads), (51, 1));
+}
+
+/// No text is built for a `<use>` that shows none, as its conditions or those of the text don't hold.
+#[test]
+fn a_use_of_a_text_that_does_not_show_builds_no_text() {
+    for (text, used, texts) in [("en", "en", 2), ("de", "en", 1), ("en", "de", 1)] {
+        let text = format!(r#"<defs><text id="t" systemLanguage="{text}">a</text></defs>"#);
+        let shows = format!(r##"<use href="#t" font-size="30" systemLanguage="{used}"/>"##);
+        for body in [format!("{text}{shows}"), format!(r#"{text}<clipPath id="c">{shows}</clipPath>"#)] {
+            assert_eq!(prepared(&body).0, texts, "{body}");
+        }
+    }
+}
+
+/// The copies of groups with a text, with the namespaces they declare, stay within their limit, and an
+/// SVG they would take past the limits on what usvg makes of it is written without them.
+#[test]
+fn copies_of_groups_with_text_stay_within_the_limits() {
+    let written = |body: &str| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mut warnings = vec![];
+        let (src, slots) = prepare(&svg, &xml, None, 96.0, &mut warnings);
+        (src.len() - svg.len(), slots.has_copies, warnings.iter().any(|w| w == copies::LIMIT))
+    };
+    let uses: String = (101..=140).map(|i| format!(r##"<use href="#g" font-size="{i}"/>"##)).collect();
+    let uri = "u".repeat(100_000);
+    let (added, copied, limited) = written(&format!(r##"<g xmlns:a="{uri}"><defs><g id="g"><text y="9">x</text></g></defs></g>{uses}"##));
+    assert!(added < 2 * (1 << 20) && copied && limited, "{added} {copied} {limited}");
+
+    // An icon of 401 elements, 1,000 times in a group shown once: some 800,000 elements, and 400,000 more in a copy.
+    let icon = format!(r#"<g id="i">{}</g>"#, "<path/>".repeat(400));
+    let icons = r##"<use href="#i"/>"##.repeat(1000);
+    let (_, copied, limited) = written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g></defs><use href="#g" font-size="20"/>"##));
+    assert_eq!((copied, limited), (false, true));
+    // A `<use>` that nothing shows asks for no such copy, so the group that is shown keeps its own.
+    let unused = r##"<symbol><use href="#g" font-size="30"/></symbol><g id="h"><text y="9">x</text></g>"##;
+    let (_, copied, limited) =
+        written(&format!(r##"<defs>{icon}<g id="g"><text y="9">x</text>{icons}</g>{unused}</defs><use href="#h" font-size="40"/>"##));
+    assert_eq!((copied, limited), (true, false));
+}
+
+/// A `<use>` in a definition passes its properties on when something shown refers to the definition,
+/// however it does.
+#[test]
+fn uses_in_definitions_that_show_pass_their_properties_on() {
+    let copies = |body: &str| {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><defs><g id="g"><text y="9">x</text></g></defs>{body}</svg>"##
+        );
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        prepare(&svg, &xml, None, 96.0, &mut vec![]).1.has_copies
+    };
+    let shows = r##"<use href="#g" font-size="30"/>"##;
+    let mask = format!(r#"<mask id="m">{shows}</mask>"#);
+    let region = r#"<flowRegion><rect width="90" height="90"/></flowRegion>"#;
+    for body in [
+        format!(r##"<symbol id="s">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol id="r"><use href="#s"/></symbol><use href="#r"/>"##),
+        format!(r##"{mask}<path mask="url(#m)"/>"##),
+        format!(r##"{mask}<path style="mask:url( ' #m ' )"/>"##),
+        format!(r##"{mask}<path style="fill:url(#n;mask:url(#m)"/>"##),
+        format!(r##"{mask}<path style="/* was url(#n o */ mask:url(#m)"/>"##),
+        format!(r##"<filter id="m"><feImage href="#s"/></filter><symbol><g id="s">{shows}</g></symbol><path filter="url (#m)"/>"##),
+        // A link other than that of a `<use>` finds the last element with the id, also by its `xml:id`.
+        format!(r##"<mask id="m"/>{mask}<path mask="url(#m)"/>"##),
+        format!(r##"<mask xml:id="m">{shows}</mask><path mask="url(#m)"/>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><pattern id="q" href="#p"/><path fill="none" stroke="url(#q) red"/>"##),
+        // A name that what is shown inherits from around it.
+        format!(r##"<pattern id="p">{shows}</pattern><defs fill="url(#p)"><mask id="m"><path/></mask></defs><path mask="url(#m)"/>"##),
+        // The paint of a span, and of a text usvg doesn't read.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan fill="url(#p)">b</tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowPara fill="url(#p)">b</flowPara></flowRoot>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<flowDiv fill="url(#p)"><flowPara>b</flowPara></flowDiv></flowRoot>"##),
+        // The first child of a switch whose conditions hold, also after a flowed text that is left out.
+        format!(r#"<switch><g systemLanguage="de"/><o/>{shows}<g/></switch>"#),
+        format!("<switch><flowRoot><flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // An attribute in another namespace is no condition.
+        r##"<switch xmlns:m="urn:m"><use m:systemLanguage="de" href="#g" font-size="30"/><g/></switch>"##.to_string(),
+        format!(r#"<g systemLanguage="de,en-US">{shows}</g>"#),
+        // usvg looks at neither the conditions nor the `display` of a definition.
+        format!(r##"<symbol id="s" systemLanguage="de" display="none">{shows}</symbol><use href="#s"/>"##),
+        format!(r##"<mask id="m" systemLanguage="de" display="none">{shows}</mask><path mask="url(#m)"/>"##),
+        // Of two important values usvg takes the first.
+        format!(r#"<g style="display:inline!important;display:none!important">{shows}</g>"#),
+    ] {
+        assert!(copies(&body), "{body}");
+    }
+    for body in [
+        format!(r#"<symbol id="s">{shows}</symbol>"#),
+        format!(r##"<symbol id="s">{shows}</symbol><symbol><use href="#s"/></symbol>"##),
+        mask.clone(),
+        format!(r##"{mask}<defs><path mask="url(#m)"/></defs>"##),
+        // In an element usvg doesn't read, also when a `<use>` links to it, and in one that shows nothing it holds.
+        format!("<o><g>{shows}</g></o>"),
+        format!(r#"<g xmlns:o="urn:o"><o:g>{shows}</o:g></g>"#),
+        format!(r##"<o id="o">{shows}</o><use href="#o"/>"##),
+        format!(r##"{mask}<o><path mask="url(#m)"/></o>"##),
+        format!("<path>{shows}</path>"),
+        format!("<text>a{shows}</text>"),
+        format!("<use>{shows}</use>"),
+        // The paint of what is in a text and is no span of it, or no first paragraph.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<o fill="url(#p)">b</o></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan>b<path fill="url(#p)"/></tspan></text>"##),
+        // The paint of a span that isn't displayed: what it holds isn't either, whatever its own `display` is.
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none" fill="url(#p)"/></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan style="display:none" fill="url(#p)"><a display="inline">b</a></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><text>a<tspan display="none"><tspan fill="url(#p)">b</tspan></tspan></text>"##),
+        format!(r##"<pattern id="p">{shows}</pattern><flowRoot>{region}<o fill="url(#p)"/><flowPara>b</flowPara></flowRoot>"##),
+        format!("<switch><g/>{shows}</switch>"),
+        format!("<switch><flowRoot>{region}<flowPara>b</flowPara></flowRoot>{shows}</switch>"),
+        // In an element whose conditions don't hold or that isn't displayed.
+        format!(r#"<g systemLanguage="de">{shows}</g>"#),
+        format!(r#"<g requiredExtensions="urn:o"><g>{shows}</g></g>"#),
+        format!(r#"<g style="display:none">{shows}</g>"#),
+        format!(r#"<g style="display:none!important;display:inline!important">{shows}</g>"#),
+        format!(r##"<defs><g id="s" display="none">{shows}</g></defs><use href="#s"/>"##),
+        format!(r#"<switch><g display="none">{shows}</g><g/></switch>"#),
+        r##"<use href="#g" font-size="30" systemLanguage="de"/>"##.to_string(),
+    ] {
+        assert!(!copies(&body), "{body}");
+    }
+}
+
+/// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language
+/// tags it read.
+fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let before = LANGUAGE_READS.get();
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    let runs = slots.texts.iter().map(|t| t.obj.runs.iter().map(|r| r.style.language.clone()).collect()).collect();
+    (runs, LANGUAGE_READS.get() - before)
+}
+
+/// A language tag is read once for all the text that inherits it, also one that names no language.
+#[test]
+fn an_inherited_language_is_read_once() {
+    let german = Some("de-CH".to_string());
+    let blank = " ".repeat(100);
+    for (tag, language) in [(" de-CH ", german.clone()), (blank.as_str(), None)] {
+        // The spans of a text.
+        let spans = "<tspan>a</tspan>".repeat(20);
+        assert_eq!(languages(&format!(r#"<g xml:lang="{tag}"><text>{spans}</text></g>"#)), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The text nodes of flowed text, split by elements that hold no text.
+        let nodes = "a<flowSpan/>".repeat(20);
+        let region = r#"<flowRegion><rect width="100" height="50"/></flowRegion>"#;
+        let flow = format!(r#"<flowRoot xml:lang="{tag}">{region}<flowPara>{nodes}</flowPara></flowRoot>"#);
+        assert_eq!(languages(&flow), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The `<use>` elements that show a text.
+        let uses: String = (101..=120).map(|i| format!(r##"<use href="#t" font-size="{i}"/>"##)).collect();
+        let (runs, reads) = languages(&format!(r#"<g xml:lang="{tag}"><defs><text id="t">a</text></defs>{uses}</g>"#));
+        assert_eq!((runs, reads), (vec![vec![language]; 21], 1), "{tag:?}");
+    }
+    // Each element that sets a language is read by itself, and a `<use>` passes on its own.
+    let (runs, reads) = languages(
+        r##"<g xml:lang="de-CH"><defs><text id="t">a</text></defs><use href="#t" font-size="20" xml:lang="fr"/><use href="#t" font-size="30"/></g>"##,
+    );
+    assert_eq!((runs, reads), (vec![vec![german.clone()], vec![Some("fr".to_string())], vec![german]], 2));
 }
 
 /// How many times [`prepare`] walked the document's elements to find the element a

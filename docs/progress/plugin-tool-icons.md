@@ -1,0 +1,3 @@
+# Icons drawn by tool plug-ins
+
+A tool plug-in can bring its own icon in its manifest (`iconSvg`, plug-in API level 10). The drawing is a small SVG document in the interface ink and up to seven named colors: red, orange, yellow, green, teal, blue and purple. VectorCraft draws each name in one shade for each brightness of the interface, so a color keeps at least 3:1 contrast when User Interface › Brightness changes. A drawing with scripts, links, images, text, styles, gradients or other colors is refused when the plug-in is installed. Versions that do not read the key show the tool's named icon ([plug-ins](../plugins.md#a-tools-own-icon)). Tests: `crates/plugins/src/tool_icon.rs`, `crates/ui-egui/src/plugin_icons.rs`.

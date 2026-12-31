@@ -1,0 +1,1 @@
+The selection box, the corners and the connector ports of a scaled symbol instance follow the 9-slice guides of the symbols inside its art, and hold an object that the guides place in one piece past the frame of the art. A pattern that only the instance paints counts too when its tile draws symbol art. Before, these boxes were the art's box scaled evenly.

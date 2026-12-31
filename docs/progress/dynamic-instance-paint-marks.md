@@ -1,0 +1,1 @@
+With one plate shown in its ink color in Separations Preview, the canvas marks in a pattern or a brushed stroke that a dynamic symbol instance paints an object with keep their own color inside a raster effect.

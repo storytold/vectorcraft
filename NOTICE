@@ -12,15 +12,20 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in ASSETS.md.
 
+The license files named below are in the repository and in the packages at the same paths. A nightly
+build has no folders for them: its copy of this file ends with their texts, each under its path, and
+the font licenses are beside it.
+
 - Lucide icons (assets/icons/*.svg except dc-*.svg) — ISC License; the icons Lucide derived from Feather are also under the MIT License (Cole Bemis). See assets/icons/LICENSE-lucide.txt.
-- Source Sans 3 and Source Serif 4 (assets/fonts/Source*) — SIL Open Font License 1.1. See assets/fonts/OFL-SourceSans3.txt, OFL-SourceSerif4.txt.
+- Source Sans 3 and Source Serif 4 (assets/fonts/Source*) — SIL Open Font License 1.1. See assets/fonts/OFL-SourceSans3.txt, assets/fonts/OFL-SourceSerif4.txt.
 - Inter (assets/fonts/Inter-*.ttf) — SIL Open Font License 1.1. See assets/fonts/OFL-Inter.txt.
 - JetBrains Mono (assets/fonts/JetBrainsMono-*.ttf) — SIL Open Font License 1.1. See assets/fonts/OFL-JetBrainsMono.txt.
+  In a package without an assets/fonts folder, these four license files are beside this file, named OFL-bundled-<family>.txt.
 - egui's default fonts, compiled into the app through the epaint_default_fonts crate — Ubuntu Light
   (Ubuntu Font Licence 1.0), Hack (MIT), Noto Emoji (SIL Open Font License 1.1) and emoji-icon-font
   (MIT). Their license texts ship with that crate.
 
-Rust dependencies (vello_cpu, kurbo, peniko, skrifa, harfrust, usvg, egui, eframe, …) are
+Rust dependencies (vello_cpu, peniko, skrifa, harfrust, usvg, egui, eframe, …) are
 fetched through crates.io under their own permissive licenses (mostly MIT and/or Apache-2.0; also
 BSD, ISC, Zlib, BSL-1.0 and Unicode-3.0).
 
@@ -32,6 +37,11 @@ linesweeper 0.5.0 (MIT OR Apache-2.0) is fetched from https://github.com/storyto
 revision 481f66d287b2a06845f3667a19daf35f0fe958ed. The copy in craft-libs' vendor/linesweeper is
 the crates.io package with no file changed, and it keeps the package's LICENSE-MIT and
 LICENSE-APACHE.
+
+kurbo 0.13.1 (MIT OR Apache-2.0) is fetched from https://github.com/storytold/craft-libs at the
+revision that Cargo.toml names. The copy in craft-libs' vendor/kurbo is the crates.io package with
+changes to its stroker and to where a cubic crosses a height, and it keeps the package's LICENSE-MIT
+and LICENSE-APACHE.
 
 JPEG export uses the jpeg-encoder crate (MIT OR Apache-2.0, and the IJG License): this software is
 based in part on the work of the Independent JPEG Group.
@@ -45,10 +55,11 @@ Public License 2.0; its source is available at that address. Its license text an
 notices (code adapted from ACadSharp, Copyright (c) 2021 Albert Domenech, MIT License) are in
 licenses/acadrust-0.6.6/.
 
-The .cdr reader (crates/cdr) reads the record layouts that the Kaitai Struct specification
-coreldraw_cdr.ksy (https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) and its fork by Zach
-Wolfe (https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part
-of either specification is copied into the crate; the license text is in crates/cdr/LICENSE-kaitai.txt.
+The .cdr reader (the craft-cdr crate from https://github.com/storytold/craft-libs) reads the record
+layouts that the Kaitai Struct specification coreldraw_cdr.ksy
+(https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) and its fork by Zach Wolfe
+(https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part of
+either specification is copied into the crate; the license text is in licenses/craft-cdr/LICENSE-kaitai.txt.
 
 Builds made with craft-fonts (the CRAFT_FONTS_DIR build option; all official releases) embed the
 fonts listed in https://github.com/storytold/craft-fonts/blob/main/ATTRIBUTION.md (BIZ UDPGothic,
@@ -89,6 +100,43 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+EPS and legacy .ai import reads glyph names with the Adobe Glyph List. The list and the ITC Zapf Dingbats
+Glyph List (https://github.com/adobe-type-tools/agl-aglfn) are compiled into the app through the read-fonts
+crate under the BSD 3-Clause License:
+
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the
+following conditions are met:
+
+Redistributions of source code must retain the above
+copyright notice, this list of conditions and the following
+disclaimer.
+
+Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials
+provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors
+may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Shared PDF backend
 
@@ -163,6 +211,29 @@ Indic hyphenation patterns (crates/text/patterns/):
 Copyright (C) 2016 Santhosh Thottingal, used under the MIT license option.
 Original copyright and full license notices are preserved in each hyph-*.tex file.
 Source: hyphenation/tex-hyphen, commit 5684c0f51c0b81133db2efbe60a408b4155a3ff5.
+
+French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek and Ukrainian
+hyphenation patterns (crates/text/patterns/), from the same commit, unmodified, under the MIT License
+(for Danish, Estonian, Slovenian, Greek and Ukrainian, the selected option):
+
+hyph-fr.tex: Copyright (C) 1994-2002 Daniel Flipo, Bernard Gaulle, 2016 Arthur Reutenauer
+hyph-es.tex: Copyright (C) 1993, 1997 Javier Bezos, 2001-2019 Javier Bezos, CervanTeX
+hyph-nl.tex: Copyright (C) 1996 Piet Tutelaers
+hyph-da.tex: Copyright (C) 1994 Frank Jensen
+hyph-fi-x-school.tex: Copyright (C) 2020 Teemu Likonen, Arthur Rosendahl
+hyph-et.tex: Copyright (C) 2004-2015 Enn Saar
+hyph-lt.tex: Copyright (C) 1992 Sigitas Tolušis, Yannis Haralambous
+hyph-sk.tex: Copyright (C) 1992 Jana Chlebíková
+hyph-sl.tex: Copyright (C) 1990 Matjaž Vrečko
+hyph-el-monoton.tex: Copyright (C) 2008-2011 Dimitrios Filippou
+hyph-el-polyton.tex: Copyright (C) 2008-2011 Dimitrios Filippou
+hyph-uk.tex: Copyright (C) 1998-2001 Maksym Polyakov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 FOGRA51 and FOGRA52 characterization data (crates/color/data/):
 Source: Fogra Forschungsgesellschaft Druck e.V., www.fogra.org,

@@ -6,15 +6,28 @@
 //! same pen join into one path. Clips become clipping groups around what they clip. Images keep
 //! their pixels (as PNG), text becomes point type in the font the file names.
 
+mod cut;
 mod picture;
+
+#[cfg(test)]
+pub(crate) use picture::PICT_TRUNCATED;
 
 use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::source::{Chunks, Source};
 
-/// Most objects an import makes (a hostile file can't exhaust memory with them).
+use crate::ReadError;
+
+/// How many bytes of a file get [`MAX_NODES`], the pixels of brush tiles and the limits of the reader (4 MiB).
+/// The shortest record or element that draws an object takes a few bytes, so ordinary art keeps within the
+/// limits.
+const CHUNK_BYTES: u64 = 4 << 20;
+/// Most objects an import makes for each chunk of the file (a hostile file can't exhaust memory with
+/// them). Past the first chunk's, the free memory is checked too.
 const MAX_NODES: usize = 1 << 20;
-/// Objects and clips reaching further than this from the origin (points, well inside the canvas)
-/// are left out: they come from damaged or hostile coordinates.
+/// Objects reaching further than this from the origin (points, well inside the canvas) are left
+/// out: they come from damaged or hostile coordinates. Clips reaching further are cut to what they
+/// clip.
 const LIMIT: f64 = 1e6;
 /// Width of a cosmetic pen (one pixel of a 96 ppi screen), points.
 const HAIRLINE: f64 = 0.75;
@@ -85,23 +98,37 @@ fn rgb(c: [u8; 3]) -> Paint {
 
 pub(crate) use picture::import;
 
+/// The chunks of `source` that each get the limits of an import.
+fn chunks(source: Source<'_>) -> Chunks {
+    Chunks::of(source.len(), CHUNK_BYTES)
+}
+
 /// Read a QuickDraw picture (PICT, versions 1 and 2) through `craft_metafile`.
-pub(crate) fn import_pict(bytes: &[u8]) -> Result<crate::Picture, String> {
-    let pic = craft_metafile::parse_pict(bytes).map_err(|e| match e {
+pub(crate) fn import_pict(source: Source<'_>) -> Result<crate::Picture, ReadError> {
+    let mut pic = crate::source::Metafile::new(source, chunks(source))?.parse_pict_blended()?.map_err(|e| match e {
         craft_metafile::Error::NotPict => "not a PICT file".to_string(),
         _ => "the PICT file is damaged".to_string(),
     })?;
-    Ok(picture::convert(pic))
+    let near = std::mem::take(&mut pic.picture.unplayed_raster_ops);
+    let mut p = picture::convert(pic.picture, pic.blends, chunks(source))?;
+    if near > 0 {
+        p.warnings.push(if near == 1 {
+            format!("{near} drawing in a transfer mode that VectorCraft can only approximate may look different")
+        } else {
+            format!("{near} drawings in a transfer mode that VectorCraft can only approximate may look different")
+        });
+    }
+    Ok(p)
 }
 
 /// The longer side of a CGM picture without a metric scale, points (8 inches).
 const CGM_SIDE: f64 = 576.0;
 
 /// Read the first picture of a binary CGM (ISO/IEC 8632-3) through `craft_metafile`.
-pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
-    let cgm = craft_metafile::parse_cgm(bytes, CGM_SIDE).map_err(|e| e.to_string())?;
+pub(crate) fn import_cgm(source: Source<'_>) -> Result<crate::Picture, ReadError> {
+    let cgm = crate::source::Metafile::new(source, chunks(source))?.parse_cgm(CGM_SIDE)?.map_err(|e| e.to_string())?;
     let n = cgm.notes;
-    let mut p = picture::convert(cgm.picture);
+    let mut p = picture::convert(cgm.picture, vec![], chunks(source))?;
     let notes = [
         (n.fills_approximated, "hatch, pattern and interpolated fills were filled with their fill color"),
         (n.more_pictures, "the file holds more than one picture: only the first was read"),
@@ -119,11 +146,11 @@ pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
     p.warnings.extend(notes.iter().filter(|(on, _)| *on).map(|(_, w)| (*w).to_string()));
     if n.damaged_elements > 0 {
         let k = n.damaged_elements;
-        p.warnings.push(format!(
-            "{k} drawing element{} cut short or describing no shape {} left out",
-            if k == 1 { "" } else { "s" },
-            if k == 1 { "was" } else { "were" }
-        ));
+        p.warnings.push(if k == 1 {
+            format!("{k} drawing element cut short or describing no shape was left out")
+        } else {
+            format!("{k} drawing elements cut short or describing no shape were left out")
+        });
     }
     Ok(p)
 }

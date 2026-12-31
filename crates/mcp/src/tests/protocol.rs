@@ -13,7 +13,7 @@ fn server() -> Server {
 fn rpc(s: &mut Server, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
     let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
     let reply = s.handle_line(&line).and_then(|r| serde_json::from_str::<Value>(&r).ok());
-    let notes: Vec<Value> = s.take_notifications().iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let notes: Vec<Value> = s.take_notifications().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
     let reply = reply.unwrap_or(Value::Null);
     assert_eq!(reply["jsonrpc"], "2.0", "{reply}");
     assert_eq!(reply["id"], id, "{reply}");
@@ -260,6 +260,49 @@ fn log_records_go_out_as_notifications_once_asked_for() {
     let last_reply = lines.iter().rposition(|l| l.get("id").is_some()).unwrap_or(0);
     assert!(lines[last_reply + 1..].iter().all(|l| l.get("id").is_none()), "{lines:?}");
     result(&mut s, 4, "logging/setLevel", json!({"level": null}));
+}
+
+/// When the system cannot start the writer or the reader thread, `serve` returns an error that names it, with the input
+/// unread and the thread that did start ended, and the server can serve again.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn serve_returns_the_error_of_a_thread_that_does_not_start() {
+    use std::io::Cursor;
+    use std::thread::Builder;
+    let mut s = server();
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string() + "\n";
+    // (No system has room for a stack this large.)
+    let refused = || Builder::new().stack_size(1 << 62);
+    for (which, writer, reader) in [("writer", refused(), Builder::new()), ("reader", Builder::new(), refused())] {
+        let (mut input, mut out) = (Cursor::new(line.as_bytes()), Vec::new());
+        let error = s.serve_on(writer, reader, &mut input, &mut out).unwrap_err();
+        assert!(error.to_string().contains(&format!("{which} thread could not start")), "{error}");
+        assert_eq!(input.position(), 0, "{which}: the input is unread");
+        assert!(out.is_empty(), "{which}: {out:?}");
+    }
+    let mut out = Vec::new();
+    s.serve(line.as_bytes(), &mut out).unwrap();
+    let reply: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert!(reply["result"].is_object(), "{reply}");
+}
+
+/// An input that panics ends `serve` with an error, after the lines read before it are answered.
+#[test]
+fn serve_returns_an_error_when_its_input_panics() {
+    use std::io::{BufReader, Read};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the input broke")
+        }
+    }
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string() + "\n";
+    let mut out = Vec::new();
+    let error = server().serve(BufReader::new(line.as_bytes().chain(Broken)), &mut out).unwrap_err();
+    assert!(error.to_string().contains("reader thread panicked"), "{error}");
+    let reply: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(reply["id"], 1, "{reply}");
 }
 
 /// `list_commands` gives each command's input schema over stdin and stdout, as a client reads it.

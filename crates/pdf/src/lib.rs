@@ -44,21 +44,30 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+mod device_n;
 mod editing;
 mod encrypt;
+mod excerpt;
 mod export;
 mod file_info;
 mod forms;
+mod gray_images;
 mod images;
 mod import;
 mod import_color;
+pub use import_color::RgbNumbers;
 mod import_fonts;
 mod import_image;
 mod import_lines;
 mod import_mask;
+mod import_profile;
+pub use import_profile::{IccDigest, is_cmyk_profile_note, tag_icc};
+mod import_reach;
 mod import_scan;
 mod import_shading;
+mod import_syllables;
 mod import_text;
+mod import_transfer;
 mod lab_spot;
 mod linearize;
 mod marks;
@@ -70,18 +79,23 @@ mod pdfx;
 mod piece_info;
 mod post;
 mod print;
+mod rgb_spot;
 mod settings;
 mod streams;
 mod surface;
 mod syntax;
+mod tags;
+mod unpainted;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use excerpt::{excerpt, page_count};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, page_art_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened, import_with_report, is_glyph_outlines, is_outlines_note,
-    page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, PAGE_AGAIN_STEP,
+    PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
+    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_layer_order_note,
+    is_outlines_note, page_step, pages_read_again,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use import::{form_content_of, function_evaluations_of, imports_of};
@@ -89,12 +103,15 @@ pub use import::{form_content_of, function_evaluations_of, imports_of};
 pub use import_scan::form_content_limit;
 #[cfg(any(test, feature = "read-count"))]
 pub use import_shading::function_evaluation_limit;
+pub use import_shading::radial_area;
+pub use import_text::style_split;
 pub use marks::{leaves_out_bleed, page_bleed, printer_marks};
-pub use output::{ActiveProfiles, keeps_process_numbers};
+pub use output::{ActiveProfiles, CmykImages, converts_profiled_images, keeps_process_numbers, keeps_spot_plates, separates_images_as_shown};
 pub use page_widths::{FontWidths, PageWidths};
 pub use pages::{
     IllustratorData, Opened, PageInfo, PdfInfo, TrimPages, has_illustrator_data, illustrator_data, illustrator_data_without_pdf_part, info,
-    is_postscript, open_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+    is_postscript, open_pdf, open_shared_pdf, read_illustrator_data_without_pdf_part, read_illustrator_data_without_pdf_part_with,
+    read_shared_illustrator_data_without_pdf_part_with,
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use pages::{read_mark, reads_of, reads_of_since};
@@ -102,6 +119,9 @@ pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;
 pub use settings::*;
+pub use tags::check_tagged;
+
+use std::sync::Arc;
 
 use vectorcraft_doc::Document;
 
@@ -118,17 +138,25 @@ pub struct PdfOptions {
     pub title: Option<String>,
     /// Ask PDF viewers to display the document title instead of the file name.
     pub display_doc_title: bool,
+    /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
+    /// content in reading order, an element (`/Link`) for each link annotation, with the type it is
+    /// over in it, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// ([`check_tagged`]). The writer reads this and not [`PdfSettings::tagged`].
+    pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,
     /// Modification date as Unix seconds (UTC); `None` = the creation date.
     pub modified: Option<i64>,
-    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds.
-    pub native: Option<Vec<u8>>,
+    /// The native document (`.vectorcraft` bytes) Preserve Editing embeds, shared with the writer.
+    pub native: Option<Arc<Vec<u8>>>,
     /// The editing copy of the art for every page's `PieceInfo`, as a `.ai` file carries it.
     pub private_data: Option<PrivateData>,
     /// The pages drawn small, in page order: what Embed Page Thumbnails embeds (the writer
     /// doesn't draw; [`page_areas`] says what each page shows).
     pub thumbnails: Vec<Thumbnail>,
+    /// The document whose linked objects the pages' link annotations cover; `None` = the exported
+    /// one. For an exported document whose flattened art takes the place of the linked objects.
+    pub links_from: Option<vectorcraft_doc::Document>,
 }
 
 impl PdfOptions {
@@ -143,6 +171,8 @@ impl PdfOptions {
 /// Import options.
 #[derive(Clone, Debug)]
 pub struct ImportOptions {
+    /// The length in bytes of the file that the input bytes are an excerpt of.
+    pub original_len: Option<u64>,
     /// Import at most this many pages (of those picked); `None` = all of them.
     pub max_pages: Option<usize>,
     /// Horizontal gap in points between the artboards created for consecutive pages (on trim
@@ -162,15 +192,33 @@ pub struct ImportOptions {
     /// The file is an editor's own document (`.ai`): RGB in its `ICCBased` spaces keeps its numbers
     /// (see `Colors::uncalibrated_rgb`). Off for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// The art goes into a document that may have an RGB profile: [`ImportReport::srgb_but`] looks for
+    /// the one of the file's `ICCBased` RGB spaces. It does for a page with editing data too.
+    pub placed: bool,
     /// Type in a font the file embeds and this machine lacks is drawn in glyphs built from the
     /// file's own, kept with the document (default); off, it is set in the fallback font, with the
     /// missing-font warning, as before.
     pub embedded_fonts: bool,
+    /// A stroke that the file draws wider in one direction than in another, as no stroke of one
+    /// weight is, becomes a filled path of its outline (default); off, it is a stroke of its mean
+    /// weight, so the bounds of the art are those of its paths.
+    pub line_outlines: bool,
+    /// The weights and dashes of the strokes of paths are kept within the ranges a document takes
+    /// ([`vectorcraft_doc::StrokeLayer::keep_in_range`]) (default); off, they are as the file sets
+    /// them, for a caller that scales the art and then keeps them in range itself
+    /// ([`vectorcraft_doc::Node::keep_strokes_in_range`]). A dash phase too large for the reader's
+    /// numbers gives a solid stroke either way.
+    pub strokes_in_range: bool,
+    /// The document has the default swatches, and a spot ink with the name of one gets a numbered
+    /// name (default); off, it has only the file's swatches, so its inks keep the names they have in
+    /// the file, for a caller that names them among the swatches of a document of its own.
+    pub default_swatches: bool,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
         Self {
+            original_len: None,
             max_pages: None,
             artboard_gap: 36.0,
             pages: None,
@@ -179,7 +227,11 @@ impl Default for ImportOptions {
             text_as: TextAs::default(),
             layers: true,
             uncalibrated_rgb: false,
+            placed: false,
             embedded_fonts: true,
+            line_outlines: true,
+            strokes_in_range: true,
+            default_swatches: true,
         }
     }
 }
@@ -229,6 +281,15 @@ pub struct ImportReport {
     /// reader applies to that page (1 for a page without one). The page came in at its size in
     /// points, its numbers times this.
     pub user_unit: f64,
+    /// Some of the art's RGB colors came in converted to sRGB numbers, as those in a calibrated RGB
+    /// space do: all but the ones these numbers have as they are ([`RgbNumbers::of`]). An ICC profile
+    /// marked as sRGB reads as DeviceRGB, whose numbers are the file's. `None`: none came in
+    /// converted.
+    pub srgb_but: Option<RgbNumbers>,
+    /// The document for [`Self::srgb_but`], when different colors of the file have the same numbers in
+    /// `document`: in this one they are told apart, by less than any output shows. `None`: `document`
+    /// has none, or its colors weren't asked for ([`ImportOptions::placed`]).
+    pub apart: Option<Box<vectorcraft_doc::Document>>,
 }
 
 /// Result of an export with non-fatal warnings (features approximated or dropped).
@@ -254,6 +315,10 @@ pub enum PdfError {
     /// The caller asked for the export to stop ([`vectorcraft_doc::cancel`]).
     #[error("cancelled")]
     Cancelled,
+    /// Separations that print an image whose own plates ([`vectorcraft_doc::separated`]) or CMYK ink
+    /// amounts there isn't enough memory for.
+    #[error("there isn't enough memory for the ink plates of an image")]
+    NoPlateMemory,
     #[error("cannot read PDF: {0}")]
     Parse(String),
     #[error("the PDF has no pages")]

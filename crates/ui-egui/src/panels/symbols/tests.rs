@@ -1,16 +1,17 @@
 use craft::ui::dialog::{DialogId, PromptChoice};
 use craft::ui::menu::PanelMenu;
-use egui::{Modifiers, vec2};
+use egui::{Key, Modifiers, vec2};
 use vectorcraft_engine::Session;
 
 use super::*;
 use crate::dialogs::{symbol_delete, symbol_options};
 use crate::tests::panel_harness::Panel;
+use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+use vectorcraft_doc::Node;
+use vectorcraft_ui_dialogs::panels::symbols::testing::{render_art, render_thumb, thumb_px};
+use vectorcraft_ui_dialogs::panels::symbols::{SymbolPictures, SymbolThumb};
 
-fn symbols(app: &mut VectorcraftApp) -> Vec<String> {
-    let list = app.run("symbol.list", json!({})).unwrap();
-    list["symbols"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap_or_default().to_string()).collect()
-}
+include!("../../tests/support/panels/symbols/tests.rs");
 
 /// Opaque art pixels of `img` apart from its white paper, and those of them that are red.
 fn painted(img: &vectorcraft_render::Rendered<Vec<u32>>) -> (usize, usize) {
@@ -73,6 +74,39 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// Don't Fill Open Paths takes the fills of the open paths in a symbol's preview, so an unchanged symbol
+/// gets a new thumbnail key.
+#[test]
+fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    let mut off = Document::new(100.0, 100.0);
+    let art = Node::group(off.alloc_id(), vec![]);
+    off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
+    let mut on = off.clone();
+    // The keys hold the active color settings, which another test can change.
+    vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), || {
+        assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+        on.setup.dont_fill_open_paths = true;
+        assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    });
+}
+
+/// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
+/// the preview of a 3D object's surface that draws it.
+#[test]
+fn a_variant_has_a_picture_key() {
+    use vectorcraft_doc::{Appearance, Symbol, SymbolVariant};
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    for name in ["Card", "Card [0: Star]"] {
+        let art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+    }
+    d.set_symbol_variant("Card [0: Star]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+    assert_eq!(d.listed_symbols().count(), 1);
+    assert!(Thumbs::of(&d).key("Card [0: Star]").is_some());
+}
+
 /// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
 /// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
 /// the CMYK page does.
@@ -80,6 +114,7 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
 fn symbol_thumbnails_follow_the_document_color_mode() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ColorMode, Symbol};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut rgb = Document::new(100.0, 100.0);
     let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let art = Node::path(rgb.alloc_id(), shape, Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
@@ -117,53 +152,9 @@ fn symbol_thumbnails_follow_the_document_color_mode() {
     assert!(!near(centre(&rgb), want), "an RGB document shows the Gray fill another way");
 }
 
-/// `draw` in the panel harness over `app`, with the app's dialogs on the fixture's window, as the
-/// app's own window hosts them.
-fn harness(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Panel {
-    let panel = Panel::new(app, draw);
-    let ctx = panel.ctx().clone();
-    panel.app().ui_ctx = Some(ctx);
-    panel
-}
-
-/// The Symbols panel in the panel harness.
-fn panel(app: VectorcraftApp) -> Panel {
-    harness(app, show)
-}
-
-/// Art carried off the canvas above the Symbols panel: a row for each named object (a layer too), whose drag
-/// carries that object (`PanelDrag::Art`) as a move carried off the canvas does; production's tests set that
-/// payload too, as no panel row carries art.
-fn art_and_symbols(app: &mut VectorcraftApp, ui: &mut Ui) {
-    use craft::ui::contract::{ListDrag, ShowCollection as _};
-    if let Some(st) = app.session.active() {
-        let (document, reverts) = (st.uid, st.reverts);
-        let mut named = Vec::new();
-        st.doc.walk(|n| {
-            if let Some(name) = &n.name {
-                named.push((name.clone(), n.id));
-            }
-        });
-        let keys: Vec<usize> = (0..named.len()).collect();
-        let rows = craft::behavior::keyed(&keys, |key: &usize| *key);
-        let ids: Vec<NodeId> = named.iter().map(|(_, id)| *id).collect();
-        ui.allocate_ui(vec2(ui.available_width(), 200.0), |ui| {
-            let _ = craft::ui::list::List::<usize>::new("Art off the canvas")
-                .drag_payload(move |drag: &ListDrag<usize>| ids.get(drag.grabbed).map(|id| PanelDrag::Art { document, reverts, ids: vec![*id] }))
-                .show_items(ui, &rows, &mut |key, _| craft::ui::list::ListRow::new(named[*key].0.clone()));
-        });
-    }
-    show(app, ui);
-}
-
 /// The symbol instances' controls of the Control bar.
 fn symbol_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     control_bar(app, ui);
-}
-
-/// The whole Control bar.
-fn whole_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    crate::chrome::control_bar(app, ui);
 }
 
 /// The Symbols panel, with its menu's rows and states read and drawn every frame, as the dock
@@ -187,54 +178,7 @@ fn second_document_mid_drag(app: &mut VectorcraftApp, ui: &mut Ui) {
     show(app, ui);
 }
 
-/// The context the app's dialogs open on.
-fn window(app: &VectorcraftApp) -> egui::Context {
-    app.ui_ctx.clone().expect("the app has a window")
-}
-
 use crate::testing::windowed;
-
-/// The dialog on top of the app's window: its id, its key and its fields, as automation reads them.
-fn top(app: &VectorcraftApp) -> Option<(DialogId, String, Value)> {
-    let open = app.dialogs()?.with(|host| host.open_dialogs());
-    let dialog = open.last()?;
-    Some((dialog.id, dialog.key.clone().unwrap_or_default(), dialog.fields.clone().unwrap_or_default()))
-}
-
-fn dialog_kind(app: &VectorcraftApp) -> Option<String> {
-    top(app).map(|(_, key, _)| key)
-}
-
-/// Field `name` of the top dialog.
-fn field(app: &VectorcraftApp, name: &str) -> Value {
-    top(app).map_or(Value::Null, |(_, _, fields)| fields[name].clone())
-}
-
-/// Sets field `name` of the top dialog, as automation does.
-fn set_field(app: &VectorcraftApp, name: &str, value: Value) {
-    let (ctx, (id, ..)) = (window(app), top(app).expect("an open dialog"));
-    let host = app.dialogs().expect("a window");
-    host.with(|h| h.set_json_field(&ctx, id, name, value)).unwrap_or_else(|e| panic!("{name}: {e}"));
-}
-
-/// OK on the top dialog, as automation answers it. Symbol Options holds its OK: the frame's pump
-/// runs it, and the dialog closes with the answer its OK accepted, as its next pass closes it; an
-/// OK the app refuses keeps the dialog open.
-fn ok(app: &mut VectorcraftApp) {
-    let (ctx, (id, ..)) = (window(app), top(app).expect("an open dialog"));
-    let host = app.dialogs().expect("a window");
-    for _ in 0..2 {
-        host.with(|h| h.confirm_by_id(&ctx, id));
-        crate::dialogs::host::pump(app, &ctx);
-    }
-}
-
-/// Cancel on the top dialog, as Esc gives it, then the frame's pump.
-fn cancel(app: &mut VectorcraftApp) {
-    let (ctx, (id, ..)) = (window(app), top(app).expect("an open dialog"));
-    app.dialogs().expect("a window").with(|h| h.cancel_by_id(&ctx, id));
-    crate::dialogs::host::pump(app, &ctx);
-}
 
 /// Answers the open delete question with `choice`, as its button does (`Proceed`: Yes or Expand
 /// Instances; `Alternate`: Delete Instances; `Cancel`: No or Cancel), then the frame's pump runs
@@ -303,11 +247,6 @@ fn checked_view(app: &VectorcraftApp) -> Vec<&'static str> {
     ["thumbnail", "smallList", "largeList"].into_iter().filter(|&view| checked(view)).collect()
 }
 
-/// Names object `id`, as its Layers row shows it.
-fn name_object(app: &mut VectorcraftApp, id: NodeId, name: &str) {
-    app.run("layer.setProps", json!({ "id": id.0, "name": name })).unwrap();
-}
-
 /// Whether the selection is one ordinary path: the art a Shift drop or click keeps.
 fn art_still_selected(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
@@ -318,15 +257,6 @@ fn art_still_selected(app: &VectorcraftApp) -> bool {
 fn art_ratio(app: &VectorcraftApp, name: &str) -> f64 {
     let natural = app.session.active().unwrap().doc.symbol_natural_xf(name);
     symbol_art(app, name).geometric_bounds().map(|b| natural.transform_rect_bbox(b)).map_or(0.0, |b| b.width() / b.height())
-}
-
-/// A document with one selected 30 × 20 rectangle.
-fn one_rect() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({ "ids": [rect] })).unwrap();
-    app
 }
 
 /// `one_rect` with the rectangle named "Art": a document without symbols.
@@ -347,23 +277,6 @@ fn drop_doc() -> VectorcraftApp {
     app
 }
 
-/// Symbols A, B and C, of which only B has an instance (named "Placed").
-fn abc_doc() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
-        app.run("shape.rectangle", json!({"x": 10.0 + 40.0 * i as f64, "y": 10, "width": 30, "height": 20})).unwrap();
-        let id = NodeId(app.run("symbol.new", json!({"name": name})).unwrap()["id"].as_u64().unwrap());
-        // A and C lose their instances; B keeps its own.
-        if name == "B" {
-            name_object(&mut app, id, "Placed");
-        } else {
-            app.run("edit.clear", json!({"ids": [id.0]})).unwrap();
-        }
-    }
-    app
-}
-
 /// `abc_doc` after Select All Unused: A and C are picked.
 fn picked_doc() -> VectorcraftApp {
     let mut app = abc_doc();
@@ -377,9 +290,6 @@ const VIEWS: [&str; 2] = ["thumbnail", "smallList"];
 /// What a table row leaves, asserted on the panel with the undo steps before the row and the row's
 /// name.
 type Check = fn(&mut Panel, usize, &str);
-
-/// The app a table row starts from.
-type Setup = fn() -> VectorcraftApp;
 
 /// Drops on the Symbols panel, in Thumbnail View and a list view, run the command each stands for:
 /// art dragged from a Layers row onto the list makes a symbol of it (Shift at the release keeps the
@@ -488,6 +398,57 @@ fn drop_to_command() {
             check(&mut p, undo, &format!("{what}, {view}"));
         }
     }
+}
+
+/// Art dropped in the blank space of the panel makes a symbol of it in one undo step: beside a thumbnail, below the
+/// last symbol in both views, and beside and below the message of a document without symbols.
+#[test]
+fn art_dropped_in_the_blank_space_around_the_symbols_makes_a_symbol() {
+    const EMPTY: &str = "No symbols in this document";
+    // What the drop is next to, whether it lands at the panel's end edge, and whether it lands halfway to the footer.
+    let cases: [(&str, Setup, &str, &str, bool, bool); _] = [
+        ("beside a thumbnail", drop_doc, "thumbnail", "Dot", true, false),
+        ("below the thumbnails", drop_doc, "thumbnail", "Dot", false, true),
+        ("below the rows", drop_doc, "smallList", "Dot", false, true),
+        ("beside the empty message", art_only, "thumbnail", EMPTY, true, false),
+        ("below the empty message", art_only, "thumbnail", EMPTY, false, true),
+    ];
+    for (what, setup, view, anchor, beside, below) in cases {
+        let mut app = setup();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let undo = undo_len(&app);
+        let before = symbols(&mut app);
+        let mut p = harness(app, art_and_symbols);
+        // A name or a title as it is painted, whose control is as wide as the panel; a thumbnail paints no name.
+        let near = p.painted(anchor).first().copied().unwrap_or_else(|| p.rect(anchor));
+        let footer = p.rect("New Symbol");
+        let x = if beside { footer.center().x } else { near.center().x };
+        let y = if below { near.bottom().midpoint(footer.top()) } else { near.center().y };
+        assert!(!near.contains(egui::pos2(x, y)), "{what}: the drop is clear of {near:?}");
+        p.drag_to("Art", egui::pos2(x, y), Modifiers::NONE);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), [before, vec!["New Symbol".to_string()]].concat(), "{what}");
+        assert_eq!(art(&app, "New Symbol"), (1, 0), "{what}: the art became an instance");
+        assert_eq!(undo_len(&app), undo + 1, "{what}: one undo step");
+    }
+}
+
+/// Art dragged from contents that File › Revert replaced during the drag makes no symbol in the blank space.
+#[test]
+fn stale_art_dropped_below_the_symbols_makes_no_symbol() {
+    let mut p = harness(drop_doc(), art_and_symbols);
+    let undo = undo_len(&p.app());
+    let (near, footer) = (p.rect("Dot"), p.rect("New Symbol"));
+    let to = egui::pos2(near.center().x, near.bottom().midpoint(footer.top()));
+    let from = p.rect("Art").center();
+    p.drag_hold_between(from, to);
+    p.app().session.active_mut().unwrap().reverts += 1;
+    p.frame();
+    assert!(craft::ui::runtime::drag::active::<PanelDrag>(p.ctx()).is_some(), "the art is still dragged");
+    p.release();
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot"]);
+    assert_eq!(undo_len(&app), undo);
 }
 
 /// The panel's footer buttons, a click and a double click on a symbol, its item menu, the panel
@@ -832,205 +793,6 @@ fn footer_or_menu_row_with_modifiers_to_command() {
     }
 }
 
-/// Symbol Options' fields reach `symbol.new` and `symbol.options`: a new symbol opens with a free
-/// name, Movie Clip, Dynamic and Align to Pixel Grid off, and OK makes it in the art's place; the
-/// edit flow renames, keeps Export Type and sets Symbol Type; Align to Pixel Grid and the 9-slice
-/// guides go both ways, a guide kept exactly while its field is untouched; an empty or taken name
-/// keeps the dialog open. The New Symbol button opens what F8's command opens, and with nothing
-/// selected neither opens a dialog.
-#[test]
-fn dialog_fields_to_symbol_params() {
-    type Fill = fn(&mut VectorcraftApp, &str);
-    let rows: [(&str, Setup, Fill); 7] = [
-        ("a new symbol's defaults", one_rect, |app, what| {
-            app.run("ui.symbolOptions", json!({})).unwrap();
-            assert_eq!(dialog_kind(app).as_deref(), Some(symbol_options::KIND), "{what}");
-            assert!(symbols(app).is_empty(), "{what}: no symbol before OK");
-            let fields = ["name", "exportType", "type", "alignToPixelGrid", "nineSlice"].map(|key| field(app, key));
-            assert_eq!(fields, [json!("New Symbol"), json!("movieClip"), json!("dynamic"), json!(false), json!(false)], "{what}");
-            ok(app);
-            assert_eq!(dialog_kind(app), None, "{what}: OK closes it");
-            let list = app.run("symbol.list", json!({})).unwrap();
-            assert_eq!((&list["symbols"][0]["exportType"], &list["symbols"][0]["type"]), (&json!("movieClip"), &json!("dynamic")), "{what}");
-            assert_eq!(art(app, "New Symbol"), (1, 0), "{what}: an instance takes the rectangle's place");
-        }),
-        (
-            "the edit flow",
-            || {
-                let mut app = one_rect();
-                app.run("symbol.new", json!({})).unwrap();
-                app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 20})).unwrap();
-                app
-            },
-            |app, what| {
-                // The next one is offered a name no symbol has, and OK keeps the name typed and Export Type.
-                app.run("ui.symbolOptions", json!({})).unwrap();
-                assert_eq!(field(app, "name"), json!("New Symbol 2"), "{what}");
-                set_field(app, "name", json!("Badge"));
-                set_field(app, "exportType", json!("graphic"));
-                ok(app);
-                assert_eq!(symbols(app), ["New Symbol", "Badge"], "{what}");
-                assert_eq!(app.run("symbol.list", json!({})).unwrap()["symbols"][1]["exportType"], "graphic", "{what}");
-                // Symbol Options on a symbol renames it, keeps Export Type and sets Symbol Type.
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Badge"})).unwrap();
-                assert_eq!(field(app, "exportType"), json!("graphic"), "{what}");
-                set_field(app, "name", json!("Mark"));
-                set_field(app, "type", json!("static"));
-                ok(app);
-                assert_eq!(symbols(app), ["New Symbol", "Mark"], "{what}");
-                let list = app.run("symbol.list", json!({})).unwrap();
-                assert_eq!((&list["symbols"][1]["exportType"], &list["symbols"][1]["type"]), (&json!("graphic"), &json!("static")), "{what}");
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Mark"})).unwrap();
-                assert_eq!(field(app, "type"), json!("static"), "{what}: reopens as set");
-                cancel(app);
-            },
-        ),
-        (
-            "Align to Pixel Grid",
-            || {
-                let mut app = VectorcraftApp::new(Session::new(), Default::default());
-                app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-                app.run("shape.rectangle", json!({"x": 10.3, "y": 10.6, "width": 30, "height": 20})).unwrap();
-                app
-            },
-            |app, what| {
-                app.run("ui.symbolOptions", json!({})).unwrap();
-                assert_eq!(field(app, "alignToPixelGrid"), json!(false), "{what}: off for a new symbol");
-                set_field(app, "alignToPixelGrid", json!(true));
-                ok(app);
-                let name = symbols(app)[0].clone();
-                assert_eq!(app.run("symbol.list", json!({})).unwrap()["symbols"][0]["alignToPixelGrid"], true, "{what}");
-                app.run("ui.symbolOptions", json!({"edit": true, "name": name})).unwrap();
-                assert_eq!(field(app, "alignToPixelGrid"), json!(true), "{what}: reopens with the symbol's setting");
-                set_field(app, "alignToPixelGrid", json!(false));
-                ok(app);
-                assert_eq!(app.run("symbol.list", json!({})).unwrap()["symbols"][0]["alignToPixelGrid"], false, "{what}");
-            },
-        ),
-        (
-            "the 9-slice guides",
-            || {
-                let mut app = one_rect();
-                app.run("symbol.new", json!({"name": "Mark"})).unwrap();
-                app
-            },
-            |app, what| {
-                // Enable Guides for 9-Slice Scaling stores the guides (percent in the dialog) and reopens as set.
-                assert!(app.run("symbol.list", json!({})).unwrap()["symbols"][0]["nineSlice"].is_null());
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Mark"})).unwrap();
-                set_field(app, "nineSlice", json!(true));
-                set_field(app, "sliceLeft", json!(20.0));
-                ok(app);
-                let nine = app.run("symbol.list", json!({})).unwrap()["symbols"][0]["nineSlice"].clone();
-                assert_eq!(nine[0], json!(0.2), "{what}");
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Mark"})).unwrap();
-                assert_eq!((field(app, "nineSlice"), field(app, "sliceLeft").as_f64()), (json!(true), Some(20.0)), "{what}: reopens as set");
-                cancel(app);
-                // Guides outside the art, and ones that are not whole percents, open as they are and come
-                // back unchanged from OK; a field changed to a value past 100 % puts that guide outside.
-                let guides = [-0.123456789, 1.5, 0.013, -2.75];
-                app.run("symbol.options", json!({"name": "Mark", "nineSliceGuides": guides})).unwrap();
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Mark"})).unwrap();
-                for (key, want) in [("sliceLeft", -12.3456789), ("sliceTop", 150.0), ("sliceRight", 1.3), ("sliceBottom", -275.0)] {
-                    let shown = field(app, key).as_f64().unwrap_or(f64::NAN);
-                    assert!((shown - want).abs() < 1e-9, "{what}: {key}: {shown}");
-                }
-                ok(app);
-                assert_eq!(
-                    app.run("symbol.list", json!({})).unwrap()["symbols"][0]["nineSlice"],
-                    json!(guides),
-                    "{what}: untouched guides stay exact"
-                );
-                app.run("ui.symbolOptions", json!({"edit": true, "name": "Mark"})).unwrap();
-                set_field(app, "sliceRight", json!(-125.5));
-                ok(app);
-                let nine = app.run("symbol.list", json!({})).unwrap()["symbols"][0]["nineSlice"].clone();
-                assert_eq!(nine, json!([-0.123456789, 1.5, -1.255, -2.75]), "{what}");
-            },
-        ),
-        ("an empty name", one_rect, |app, what| {
-            app.run("ui.symbolOptions", json!({})).unwrap();
-            set_field(app, "name", json!(""));
-            ok(app);
-            assert_eq!(dialog_kind(app).as_deref(), Some(symbol_options::KIND), "{what}: the refused OK keeps the dialog open");
-            assert!(symbols(app).is_empty(), "{what}: no symbol");
-            cancel(app);
-            assert_eq!(dialog_kind(app), None, "{what}");
-            assert!(symbols(app).is_empty(), "{what}: Cancel makes no symbol");
-        }),
-        ("a taken name", leaf_and_dot, |app, what| {
-            app.run("ui.symbolOptions", json!({"edit": true, "name": "Dot"})).unwrap();
-            set_field(app, "name", json!("Leaf"));
-            ok(app);
-            assert_eq!(dialog_kind(app).as_deref(), Some(symbol_options::KIND), "{what}: the refused OK keeps the dialog open");
-            assert_eq!(symbols(app), ["Leaf", "Dot"], "{what}: nothing renamed");
-            cancel(app);
-        }),
-        ("New Symbol and F8's command", one_rect, |app, what| {
-            app.run("ui.symbolOptions", json!({})).unwrap();
-            let keyed = top(app).map(|(_, key, fields)| (key, fields)).expect("F8's command opens a dialog");
-            let mut p = panel(one_rect());
-            p.click("New Symbol");
-            let clicked = top(&p.app()).map(|(_, key, fields)| (key, fields));
-            assert_eq!(clicked, Some(keyed), "{what}: the button opens what the command opens");
-            cancel(app);
-            // With nothing selected, neither opens a dialog or makes a symbol.
-            app.run("select.none", json!({})).unwrap();
-            let e = app.run("ui.symbolOptions", json!({})).unwrap_err();
-            assert!(e.contains("nothing selected"), "{what}: {e}");
-            assert_eq!(dialog_kind(app), None, "{what}");
-            cancel(&mut p.app());
-            p.app().run("select.none", json!({})).unwrap();
-            p.frame();
-            assert!(!p.enabled("New Symbol"), "{what}: the button is off with nothing selected");
-            assert!(symbols(app).is_empty() && symbols(&mut p.app()).is_empty(), "{what}: no symbol");
-        }),
-    ];
-    for (what, setup, steps) in rows {
-        steps(&mut windowed(setup()), what);
-    }
-}
-
-/// The Control bar drops its rows by rank as it narrows: the symbol instances' controls (Edit
-/// Symbol, Replace and Reset) leave as one group, by `rank::GROUP`, while the Transform link, which
-/// leaves last, still shows.
-#[test]
-fn a_narrow_control_bar_drops_the_symbol_rows_before_the_transform_link() {
-    /// Whether the bar `width` points wide shows Edit Symbol, Replace and the Transform link.
-    fn shown_at(p: &mut Panel, width: f32) -> (bool, bool, bool) {
-        p.room(vec2(width, 60.0));
-        p.frame();
-        (p.shows("Edit Symbol"), p.shows("Replace:"), p.shows("Transform"))
-    }
-    let mut app = leaf_and_dot();
-    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
-    app.run("select.set", json!({"ids": [leaf.0]})).unwrap();
-    let mut p = harness(app, whole_bar);
-    assert_eq!(shown_at(&mut p, 4000.0), (true, true, true), "a wide bar shows the symbol controls and the Transform link");
-    let left_out = (1..80).map(|step| 4000.0 - 50.0 * step as f32).find_map(|width| {
-        let shown = shown_at(&mut p, width);
-        (!shown.0 || !shown.1).then_some((width, shown))
-    });
-    let (width, (edit, replace, transform)) = left_out.expect("a narrow bar leaves the symbol controls out");
-    assert!(!edit && !replace, "{width} pt: Edit Symbol and Replace leave together");
-    assert!(transform, "{width} pt: the Transform link stays");
-}
-
-/// `ui.symbolOptions` takes `keepArt` only as true or false, and only for a new symbol.
-#[test]
-fn symbol_options_checks_keep_art() {
-    let mut app = windowed(leaf_dot_and_rect().0);
-    for bad in [json!("yes"), json!(1)] {
-        let e = app.run("ui.symbolOptions", json!({ "keepArt": bad })).unwrap_err();
-        assert!(e.contains("`keepArt` must be true or false"), "{bad}: {e}");
-    }
-    let e = app.run("ui.symbolOptions", json!({"edit": true, "name": "Dot", "keepArt": true})).unwrap_err();
-    assert!(e.contains("only to a new symbol"), "{e}");
-    assert_eq!(dialog_kind(&app), None);
-    app.run("ui.symbolOptions", json!({"edit": true, "name": "Dot", "keepArt": false})).unwrap();
-    assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
-}
-
 /// #4918: Select All Unused picks the symbols nothing places, Delete Symbol asks once and
 /// deletes them all in one undo step, and a click on a symbol picks one again.
 #[test]
@@ -1348,9 +1110,10 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     app.run("document.open", json!({"name": "star.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
     let name = symbols(&mut app).into_iter().next().expect("the imported symbol");
     let st = app.session.active().unwrap();
-    let key = document_symbols(&st.doc, st.revision).key(&name).expect("the symbol's thumbnail key");
+    let keys = document_symbols(&st.doc, st.revision);
+    let key = keys.key(&name).expect("the symbol's thumbnail key");
     // The tile's picture, as the thumbnail store has the panel's picture source render it.
-    let pictures = SymbolPictures { doc: &st.doc, name: &name };
+    let pictures = SymbolPictures { doc: &st.doc, keys: &keys, name: &name };
     let ThumbRender::Ready(thumb) = pictures.render(&SymbolThumb::Symbol { key }, &ThumbRequest::for_cell(40.0, 1.0)) else {
         panic!("the thumbnail renders at once")
     };
@@ -1365,6 +1128,31 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     assert!(orange(inset_x, inset_y) && orange(w - 1 - inset_x, h - 1 - inset_y), "{w} × {h}");
 }
 
+/// A stored picture of a symbol holds the symbol's art and that of a symbol it nests, which its key counts by address,
+/// after the keys of the document are gone: no other art gets one of the addresses.
+#[test]
+fn a_stored_symbol_picture_holds_the_art_its_key_counts() {
+    use vectorcraft_doc::{Appearance, Symbol};
+    let mut doc = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let dot = Arc::new(Node::path(doc.alloc_id(), shape, Appearance::default_art()));
+    let nested = NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY };
+    let badge = Arc::new(Node::new(doc.alloc_id(), nested));
+    for (name, art) in [("Dot", &dot), ("Badge", &badge)] {
+        doc.symbols.push(Symbol { name: name.into(), art: art.clone(), dynamic: false });
+    }
+    let keys = Thumbs::of(&doc);
+    let thumb = SymbolThumb::Symbol { key: keys.key("Badge").expect("the symbol's key") };
+    let request = ThumbRequest::for_cell(40.0, 1.0);
+    let guard = SymbolPictures { doc: &doc, keys: &keys, name: "Badge" }.revision_guard(&thumb, &request);
+    drop(keys);
+    let held = [&badge, &dot].map(Arc::weak_count);
+    drop(guard);
+    let left = [&badge, &dot].map(Arc::weak_count);
+    assert!(held[0] > left[0], "the symbol's art: {held:?}, {left:?}");
+    assert!(held[1] > left[1], "the nested symbol's art: {held:?}, {left:?}");
+}
+
 /// Both pictures of a symbol become images in the pixels they were rendered into.
 #[test]
 fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
@@ -1374,7 +1162,7 @@ fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
     s.execute("symbol.new", &json!({"name": "Wide"})).unwrap();
     let doc = &*s.doc().unwrap().doc;
     let art = vectorcraft_effects::graphic_bounds(doc, "Wide").expect("the art's bounds");
-    let pictures = SymbolPictures { doc, name: "Wide" };
+    let pictures = SymbolPictures { doc, keys: &Thumbs::of(doc), name: "Wide" };
     for (what, key) in [
         ("the symbol", SymbolThumb::Symbol { key: 1 }),
         ("its art", SymbolThumb::Art { key: 1, w: 40, h: 30, art: [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits) }),
@@ -1385,106 +1173,9 @@ fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
     }
 }
 
-/// A document with symbol "Leaf", whose instance stands where its rectangle was, and symbol
-/// "Dot", which no instance uses; "Dot" is current.
-fn leaf_and_dot() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    for (name, x) in [("Leaf", 10), ("Dot", 150)] {
-        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
-        app.run("symbol.new", json!({"name": name})).unwrap();
-    }
-    // Dot's instance goes: no art uses Dot.
-    app.run("edit.clear", json!({})).unwrap();
-    app.run("symbol.setCurrent", json!({"name": "Dot"})).unwrap();
-    app
-}
-
-/// `leaf_and_dot` with a selected 60 × 20 rectangle; returns its id.
-fn leaf_dot_and_rect() -> (VectorcraftApp, NodeId) {
-    let mut app = leaf_and_dot();
-    let rect = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap());
-    app.run("select.set", json!({"ids": [rect.0]})).unwrap();
-    (app, rect)
-}
-
-/// The instances of symbol `name` in the active document, and the ordinary paths in it.
-fn art(app: &VectorcraftApp, name: &str) -> (usize, usize) {
-    let (mut instances, mut paths) = (0, 0);
-    for l in &app.session.active().unwrap().doc.layers {
-        l.walk(&mut |n| match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } if symbol == name => instances += 1,
-            NodeKind::Path { .. } => paths += 1,
-            _ => {}
-        });
-    }
-    (instances, paths)
-}
-
-/// The bounds of the art on the symbol editing layer, rounded to 0.001 pt.
-fn editing_art(app: &VectorcraftApp) -> Option<[f64; 4]> {
-    let d = &app.session.active()?.doc;
-    let layer = d.node(d.symbol_edit.as_ref()?.layer)?;
-    let ids: Vec<NodeId> = layer.children()?.iter().map(|n| n.id).collect();
-    let r = d.bounds_of(&ids, false)?;
-    Some([r.x0, r.y0, r.x1, r.y1].map(|v| (v * 1000.0).round() / 1000.0))
-}
-
-/// Edit Symbol without an instance centers the symbol's art on the active artboard, and in a
-/// document without artboards on the view's center, in a batch too.
-#[test]
-fn edit_symbol_from_the_panel_centers_the_art_on_the_active_artboard_or_the_view() {
-    let mut app = leaf_and_dot();
-    app.run("artboard.new", json!({"x": 500, "y": 0, "width": 200, "height": 100})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    crate::panels::artboards::select(&mut app, 1);
-    app.run("symbol.edit", json!({"name": "Dot"})).unwrap();
-    assert_eq!(editing_art(&app), Some([585.0, 35.0, 615.0, 65.0]));
-    app.run("symbol.exitEditing", json!({})).unwrap();
-    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
-    // A view with no artboard to fit to is never fitted.
-    if let Some(v) = app.view_mut() {
-        (v.fitted, v.center) = (false, craft_geom::Point::new(1000.0, 1000.0));
-    }
-    app.run("symbol.edit", json!({"name": "Dot"})).unwrap();
-    assert_eq!(editing_art(&app), Some([985.0, 985.0, 1015.0, 1015.0]));
-    // A coordinate the call gives stays; the other is the view's.
-    app.run("symbol.exitEditing", json!({})).unwrap();
-    app.run("symbol.edit", json!({"name": "Dot", "x": 2000})).unwrap();
-    assert_eq!(editing_art(&app), Some([1985.0, 985.0, 2015.0, 1015.0]));
-    // A batch's symbol.edit step gets the view's center as well.
-    app.run("symbol.exitEditing", json!({})).unwrap();
-    app.run("command.batch", json!({"commands": [{"command": "symbol.edit", "params": {"name": "Dot"}}]})).unwrap();
-    assert_eq!(editing_art(&app), Some([985.0, 985.0, 1015.0, 1015.0]));
-    // An artboard an earlier step makes is there when the symbol.edit step runs.
-    app.run("symbol.exitEditing", json!({})).unwrap();
-    let steps = json!([
-        {"command": "artboard.new", "params": {"x": 500, "y": 0, "width": 200, "height": 100}},
-        {"command": "symbol.edit", "params": {"name": "Dot"}},
-    ]);
-    app.run("command.batch", json!({ "commands": steps })).unwrap();
-    assert_eq!(editing_art(&app), Some([585.0, 35.0, 615.0, 65.0]));
-}
-
 /// The symbol in symbol editing mode, if any.
 fn editing(app: &VectorcraftApp) -> Option<String> {
     app.session.active()?.doc.symbol_edit.as_ref().map(|e| e.symbol.clone())
-}
-
-/// The first instance of symbol `name` in the active document.
-fn instance_of(app: &VectorcraftApp, name: &str) -> Option<NodeId> {
-    let mut found = None;
-    for l in &app.session.active()?.doc.layers {
-        l.walk(&mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-                && symbol == name
-                && found.is_none()
-            {
-                found = Some(n.id);
-            }
-        });
-    }
-    found
 }
 
 /// `ui.panelView` sets the Symbols, Graphic Styles and Swatches panels' views as the view rows
@@ -1599,6 +1290,25 @@ fn the_in_use_question_expands_or_deletes_the_instances() {
     }
 }
 
+/// A symbol placed only in the art of another symbol gets the in-use question too, since deleting it
+/// changes that art.
+#[test]
+fn a_symbol_used_only_inside_another_symbol_gets_the_in_use_question() {
+    for (choice, paths) in [(PromptChoice::Proceed, 1), (PromptChoice::Alternate, 0)] {
+        let mut app = windowed(leaf_and_dot());
+        let leaf = instance_of(&app, "Leaf").unwrap();
+        app.run("symbol.new", json!({"name": "Tree", "ids": [leaf.0]})).unwrap();
+        assert_eq!(art(&app, "Leaf"), (0, 0), "no layer places Leaf");
+        symbol_delete::ask(&mut app, "Leaf", true);
+        assert_eq!(delete_question(&app), Some(true), "Alt asks as well");
+        choose(&mut app, choice);
+        assert_eq!(symbols(&mut app), ["Dot", "Tree"], "{choice:?}");
+        let mut left = 0;
+        app.session.active().unwrap().doc.symbol("Tree").unwrap().art.walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(left, paths, "{choice:?}");
+    }
+}
+
 /// A question asked in one document deletes nothing once another is active, and Yes for a
 /// symbol that has gained an instance since asks the in-use question instead.
 #[test]
@@ -1707,6 +1417,48 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
 }
 
+/// While a symbol nested in a dynamic instance's art is selected, the Control bar's Replace shows
+/// it and replaces it for that instance alone, as the panel menu's Replace Symbol does. The changed
+/// instance counts as one of its own symbol: the panel and the Replace menu list no other symbol,
+/// and Reset Symbol Instance is enabled.
+#[test]
+fn replace_acts_on_a_nested_symbol_selected_in_a_dynamic_instance() {
+    use craft::ui::contract::Role;
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
+    let instance = NodeId(card.as_u64().unwrap());
+    app.run("symbol.instance.selectPart", json!({"id": card, "path": [0]})).unwrap();
+    assert!(!menu_row(&app, "symbol.instance.reset", None).1, "nothing to reset yet");
+    let mut p = harness(app, symbol_bar);
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Leaf"), "the nested symbol");
+    p.click("Replace:");
+    p.click("Dot");
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Dot"), "the replacement");
+    let nested = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = doc.node(instance).map(|n| &n.kind) else { panic!("the Card instance") };
+        let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+        let nested = match &art.children().unwrap()[0].kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+            _ => panic!("a nested instance"),
+        };
+        (doc.base_symbol(symbol).to_string(), nested)
+    };
+    assert_eq!(nested(&p.app()), ("Card".to_string(), "Dot".to_string()));
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot", "Card"]);
+    assert_eq!(linked_symbols(&mut app), ["Card"]);
+    app.run("symbol.setCurrent", json!({"name": "Leaf"})).unwrap();
+    fire_menu_row(&mut app, "symbol.replace", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "the menu's Replace Symbol");
+    app.run("symbol.replace", json!({"name": "Dot"})).unwrap();
+    app.run("select.set", json!({"ids": [card]})).unwrap();
+    fire_menu_row(&mut app, "symbol.instance.reset", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "Reset brings the nested symbol back");
+}
+
 /// The current symbol as `symbol.list` answers it, read by running the command.
 fn listed_current(app: &mut VectorcraftApp) -> Option<String> {
     app.run("symbol.list", json!({})).ok().and_then(|v| v["current"].as_str().map(str::to_string))
@@ -1773,98 +1525,73 @@ fn a_symbol_dragged_from_another_document_is_not_duplicated() {
     assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "no copy in the first document");
 }
 
-/// The art of symbol `name` in the active document.
-fn symbol_art(app: &VectorcraftApp, name: &str) -> Arc<Node> {
-    let doc = &app.session.active().unwrap().doc;
-    doc.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone()).unwrap_or_else(|| panic!("a {name} symbol"))
-}
-
-fn undo_len(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
-}
-
-/// `leaf_and_dot` in `view` with a selected 40 × 20 rectangle named "Art" and Leaf's instance
-/// named "Placed": Layers rows that share no name with a symbol. Returns the rectangle and the
-/// instance.
-fn alt_drop_doc(view: &str) -> (VectorcraftApp, NodeId, NodeId) {
-    let mut app = leaf_and_dot();
-    app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
-    let shape = NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 120, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap());
-    name_object(&mut app, shape, "Art");
-    let placed = instance_of(&app, "Leaf").expect("a Leaf instance");
-    name_object(&mut app, placed, "Placed");
-    (app, shape, placed)
-}
-
-/// Art dragged from a Layers row and released with Alt (Option on macOS) held on a symbol's tile
-/// or row, in each view, redefines that symbol and not the current one: its instances take the
-/// art, the art becomes an instance of it, and no symbol is added, in one undo step.
+/// In a list F2 renames a symbol in its row as one undo step; its instance follows, and it stays the current symbol.
 #[test]
-fn alt_art_drop_on_a_symbol_redefines_that_symbol_in_one_step() {
-    for view in ["thumbnail", "smallList", "largeList"] {
-        let (app, _, placed) = alt_drop_doc(view);
-        let (leaf, dot) = (symbol_art(&app, "Leaf"), symbol_art(&app, "Dot"));
-        let undo = undo_len(&app);
-        let mut p = harness(app, art_and_symbols);
-        p.drag("Art", "Leaf", Modifiers::ALT);
+fn f2_in_a_list_renames_the_symbol_in_its_row() {
+    for view in ["smallList", "largeList"] {
+        let mut p = clicked_b(view);
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        p.type_text("Leaf");
+        assert!(p.shows_value("Leaf"), "{view}: the rename field is open in the row");
+        p.key(Key::Enter, Modifiers::NONE);
         let mut app = p.app();
-        assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "{view}: no symbol added");
+        assert_eq!(symbols(&mut app), ["A", "Leaf", "C"], "{view}");
         assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
-        // The Leaf instance there was takes the 40 × 20 rectangle's shape, where the old art was square.
-        let doc = app.session.active().unwrap().doc.clone();
-        let shape = doc.node(placed).and_then(|n| n.geometric_bounds()).map(|b| b.width() / b.height());
-        assert!(shape.is_some_and(|r| (r - 2.0).abs() < 1e-6), "{view}: Leaf is the dropped art: {shape:?}");
-        assert!(Arc::ptr_eq(&dot, &symbol_art(&app, "Dot")), "{view}: the current symbol Dot is unchanged");
-        assert_eq!(art(&app, "Leaf"), (2, 0), "{view}: the art became a Leaf instance");
-        app.run("edit.undo", json!({})).unwrap();
-        assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{view}: undo restores Leaf");
-        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: undo restores the art");
-        app.run("edit.redo", json!({})).unwrap();
-        assert_eq!(art(&app, "Leaf"), (2, 0), "{view}: redo");
+        assert_eq!(current(&app).as_deref(), Some("Leaf"), "{view}");
+        assert!(instance_of(&app, "Leaf").is_some(), "{view}: the instance follows the name");
+        assert_eq!(dialog_kind(&app), None, "{view}: no dialog opens");
     }
 }
 
-/// Art released with Alt and Shift held on a symbol's tile or row, in each view, redefines that
-/// symbol and stays ordinary art in its place, as Redefine Symbol with Shift leaves it, in one
-/// undo step.
+/// Renaming one of several picked symbols, in its row or in Symbol Options, keeps them all picked, the renamed one by its
+/// new name. The picks of another document stay as they are.
 #[test]
-fn alt_shift_art_drop_on_a_symbol_redefines_it_and_keeps_the_art() {
-    for view in ["thumbnail", "smallList", "largeList"] {
-        let (app, shape, placed) = alt_drop_doc(view);
-        let leaf = symbol_art(&app, "Leaf");
-        let undo = undo_len(&app);
-        let mut p = harness(app, art_and_symbols);
-        p.drag("Art", "Leaf", Modifiers::ALT | Modifiers::SHIFT);
-        let mut app = p.app();
-        assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "{view}: no symbol added");
-        assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
-        let doc = app.session.active().unwrap().doc.clone();
-        let ratio = doc.node(placed).and_then(|n| n.geometric_bounds()).map(|b| b.width() / b.height());
-        assert!(ratio.is_some_and(|r| (r - 2.0).abs() < 1e-6), "{view}: Leaf is the dropped art: {ratio:?}");
-        assert!(doc.node(shape).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })), "{view}: the art keeps its id as a path");
-        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: the art stays ordinary art, not a Leaf instance");
-        app.run("edit.undo", json!({})).unwrap();
-        assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{view}: undo restores Leaf");
-        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: undo leaves the art");
+fn a_renamed_symbol_stays_picked() {
+    for view in VIEWS {
+        let mut app = picked_doc();
+        app.run("ui.panelView", json!({"panel": "symbols", "view": view})).unwrap();
+        let mut p = panel(app);
+        p.click_with("B", Modifiers::COMMAND);
+        assert_eq!(marked(&p.app()), ["A", "C", "B"], "{view}");
+        p.key(Key::F2, Modifiers::NONE);
+        if view == "thumbnail" {
+            set_field(&p.app(), "name", json!("Leaf"));
+            ok(&mut p.app());
+        } else {
+            p.type_text("Leaf");
+            p.key(Key::Enter, Modifiers::NONE);
+        }
+        assert_eq!(marked(&p.app()), ["A", "C", "Leaf"], "{view}");
     }
+
+    let mut app = picked_doc();
+    let picks = app.ui.symbol_picks.clone();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    renamed(&mut app, "A", "Leaf");
+    assert_eq!(app.ui.symbol_picks, picks, "the picks belong to the first document");
 }
 
-/// An Alt drop that cannot redefine the symbol under the pointer changes nothing, makes no new
-/// symbol and adds no undo step: art holding an instance of the symbol, which the redefine
-/// refuses, a layer, and art released outside the list.
+/// In Thumbnail View F2 opens the Symbol Options of the symbol with the keyboard cursor, and no field in the tile. Its
+/// OK renames the symbol.
 #[test]
-fn an_alt_art_drop_that_cannot_redefine_changes_nothing() {
-    let (app, _, _) = alt_drop_doc("thumbnail");
-    let leaf = symbol_art(&app, "Leaf");
-    let undo = undo_len(&app);
-    let mut p = harness(app, art_and_symbols);
-    let cases = [("a Leaf instance", "Placed", "Leaf"), ("a layer", "Layer 1", "Leaf"), ("art released outside the list", "Art", "Symbol Options")];
-    for (case, from, to) in cases {
-        p.drag(from, to, Modifiers::ALT);
+fn f2_in_thumbnail_view_opens_the_symbol_options_of_the_symbol_at_the_cursor() {
+    for (arrow, at_cursor, renamed) in [(false, "B", ["A", "Leaf", "C"]), (true, "C", ["A", "B", "Leaf"])] {
+        let mut p = clicked_b("thumbnail");
+        if arrow {
+            p.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        let undo = undo_len(&p.app());
+        p.key(Key::F2, Modifiers::NONE);
+        assert!(!p.shows_value(at_cursor), "no field opens in the tile of {at_cursor}");
         let mut app = p.app();
-        assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "{case}: no symbol added");
-        assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{case}: Leaf is unchanged");
-        assert_eq!(undo_len(&app), undo, "{case}: no undo step");
+        assert_eq!(dialog_kind(&app).as_deref(), Some(symbol_options::KIND));
+        assert_eq!(field(&app, "name"), json!(at_cursor));
+        assert_eq!(undo_len(&app), undo, "opening the dialog records no undo step");
+        set_field(&app, "name", json!("Leaf"));
+        ok(&mut app);
+        assert_eq!(symbols(&mut app), renamed);
+        assert_eq!(undo_len(&app), undo + 1, "one undo step");
     }
 }
 

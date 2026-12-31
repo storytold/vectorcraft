@@ -1,6 +1,8 @@
 name: Desktop printing
 on:
+  # A label starts a pull request's tests (start-ci.yml).
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -28,20 +30,31 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-# A newer push to a PR branch cancels its older run.
+# A newer push to a PR branch cancels its older run. Adding a label that starts no tests gets a group
+# of its own, so it never cancels a real run.
 concurrency:
-  group: print-${{ github.ref }}
+  group: print-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # Desktop printing on Windows, through the suite's shared gate. Pushes to main, the weekly run and
-  # manual runs on main save the cache; pull requests restore it and never save one.
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
+  # Desktop printing on Windows, through the suite's shared gate: clippy in the `lint` job and the
+  # tests in the `gate` job, side by side. On pushes to main, the weekly run and manual runs on main,
+  # the `gate` job saves the cache; pull requests restore it and never save one.
   windows:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-2022"]'
-      # A run that finds no cache builds everything cold, which took 76 to 126 minutes.
-      timeout-minutes: 150
+      # The limit of each job. It leaves room for a build that finds no cache entry.
+      timeout-minutes: 120
       # As in ci.yml: test binaries without debug info or symbols, and workspace crates without
       # line tables. A panic still names its file and line.
       dev-strip: true
@@ -50,8 +63,14 @@ jobs:
       craft-fonts-ref: ""
       tools: ""
       targets: ""
-      # The test run takes every test of the app (`--bin vectorcraft --test it`). The UI crate's
-      # `tests::printps` tests use mock print services and run in ci.yml's test shards.
-      command: |
-        cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
-        cargo test --locked -p vectorcraft --bin vectorcraft --test it
+      # The test run takes every test of the app (`--bin vectorcraft --test app_it`). The UI crate's
+      # `tests::printps` tests use mock print services and run in ci.yml's `interface` job. The tests
+      # take 4 seconds and the build 56 to 76 minutes, so the workspace's crates build without
+      # optimization. The other packages keep their own profile (Cargo.toml), and so their cache entry.
+      # Code without optimization needs more stack than the 2 MB of a test thread, so each gets 16 MB.
+      command: >-
+        RUST_MIN_STACK=16777216 cargo test --locked --config profile.dev.opt-level=0
+        -p vectorcraft --bin vectorcraft --test app_it
+      lint-command: cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
+      # Clippy builds without a cache entry, which leaves the repository's cache space to the others.
+      lint-cache: false
