@@ -424,6 +424,7 @@ private editing data. VectorCraft:
   is left out with that copy, but for type whose own Transform makes the copies in an instance on the layers: that type
   keeps the Transform, its drawn look is written without the copies, with a warning, and the rest of the instance's art
   stays. Later objects keep the room that is left.
+  The notes, URLs, tags, fold angles, Show Center settings and other data of objects are left out, with a warning.
   Each such object counts as the room it was tried with, and each path and type object left out of a copy of the art of
   a symbol, a brush or a pattern as its own anchors and bytes, at most the limit. Once these add up to twice the limit,
   no more copies are tried.
@@ -652,7 +653,8 @@ private editing data. VectorCraft:
   in the file), and Text: Outlines (`outlineText: true`) writes
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
-  Sublayers become groups; appearances, effects and brushes are expanded; object names are left out; layer
+  Sublayers become groups; appearances, effects and brushes are expanded; object names are left out, and so are the
+  notes, URLs, tags, fold angles, Show Center settings and other data of objects, with a warning; layer
   names, spot color and gradient names and the title are written in Windows-1252, with `?` for characters outside
   it (two spot colors or two gradients whose names become the same are numbered).
   In a Classic gradient, stops that mix a spot ink with process inks are written as process colors, with a warning.

@@ -18272,8 +18272,8 @@ fn type_keeps_gradient_fills_and_strokes_of_its_own() {
 /// it: a fill and a stroke, over each other in either order, at the place of the type's box or by hand,
 /// two fills, a stroke inside or outside the outline, gradients held by other settings that the data writes with
 /// the same stops, very short ones that run different ways, and a Transform that moves, or turns and
-/// scales about a corner, on the type or on its fill, also one that moves the fill off the stroke, or
-/// one of 65 fills with a gradient each.
+/// scales about a corner, on the type or on its fill, also one that moves the fill off the stroke,
+/// one of 65 fills with a gradient each, or an ellipse whose aspect ratio is negative.
 #[test]
 fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves() {
     let by_hand = |g: Gradient, from: (f64, f64), to: (f64, f64)| {
@@ -18288,6 +18288,8 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
     let moved = || fx("distort.transform", serde_json::json!({"copies": 0, "moveH": 5.0, "moveV": -3.0}));
     let turned = || fx("distort.transform", serde_json::json!({"copies": 0, "rotate": 20.0, "scaleH": 80.0, "scaleV": 120.0, "reference": 0}));
     let away = fx("distort.transform", serde_json::json!({"copies": 0, "moveV": 30.0}));
+    let ellipse = vectorcraft_color::GradientGeom { start: (55.0, 55.0).into(), end: (85.0, 55.0).into(), aspect: -0.5, focal: None };
+    let ellipse = gradient_paint(ramp(GradientKind::Radial, &[(0.0, SKY, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)]), Some(ellipse), None);
     let one_of_many = |i: u8| {
         let stops = [(0.0, Color::rgb(f32::from(i) / 100.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)];
         let fill = graded_fill(ramp(GradientKind::Linear, &stops));
@@ -18311,6 +18313,7 @@ fn type_keeps_a_gradient_that_its_fills_and_strokes_share_or_a_transform_moves()
         ("moved after it is turned", vec![graded_fill(sunset())], vec![turned(), moved()]),
         ("a fill moved off the stroke", vec![with_effect(graded_fill(sunset()), away), graded_stroke(sunset(), 2.0)], vec![]),
         ("one moved fill of many", (0..65).map(one_of_many).collect(), vec![]),
+        ("a moved ellipse with a negative aspect ratio", vec![AppearanceItem::Fill(FillLayer::new(ellipse))], vec![moved()]),
     ];
     for (what, items, effects) in cases {
         let mut doc = one_swatch_document(200.0, 100.0);
@@ -26014,6 +26017,27 @@ fn art_styles_write_the_same_bytes_again() {
 fn put(doc: &mut Document, n: Node) {
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, n).unwrap();
+}
+
+/// The notes of objects are left out with one warning, in an older form of the data and in an EPS too.
+/// Objects without any data give no warning.
+#[test]
+fn the_data_of_objects_is_left_out_with_one_warning() {
+    let older = AiEditingOptions { version: AiVersion::V14, ..opts() };
+    for noted in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        for x in [10.0, 60.0] {
+            let mut n = square(&mut doc, Rect::new(x, 10.0, x + 30.0, 40.0), SKY);
+            if noted {
+                n.edit_attrs(|a| a.note = "Cut twice".into());
+            }
+            put(&mut doc, n);
+        }
+        let page = doc.artboards[0].rect;
+        let saved = [private_data(&doc, &opts()).unwrap().1, private_data(&doc, &older).unwrap().1, eps_editing_data(&doc, &opts(), page).unwrap().1];
+        let counts = saved.map(|warnings| warnings.iter().filter(|w| *w == crate::object_data::NOT_IN_EDITING_DATA).count());
+        assert_eq!(counts, [usize::from(noted); 3], "with notes: {noted}");
+    }
 }
 
 fn drop_shadow() -> vectorcraft_doc::Effect {
