@@ -4038,7 +4038,7 @@ fn write_claimed(
             return Ok(asked);
         }
         // The document may have closed meanwhile: the file is written all the same.
-        let not_updated = done.complete(&mut app.session, uid);
+        let not_updated = asked_scope.run(|| done.complete(&mut app.session, uid));
         fileio::add_save_warnings(&mut r, not_updated);
         if let Some(note) = draft_note {
             prepend_save_note(&mut r, note);

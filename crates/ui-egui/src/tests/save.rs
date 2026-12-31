@@ -60,6 +60,25 @@ fn a_background_save_shows_its_placement_warning_when_it_finishes() {
     assert!(app.ui.status.contains(&warning), "{}", app.ui.status);
 }
 
+/// A save in the background updates the documents that place the file with the file access of the request
+/// that started it: one that may only write the file leaves them alone.
+#[test]
+fn a_background_save_keeps_the_file_access_of_its_request_when_it_updates_placements() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let folder = vectorcraft_testkit::TempDir::new("background-save-access");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    prepare_save_with_refused_placement(&mut app, &path);
+    let write_only = AutomationRoots::new(&[], &[std::path::Path::new(&path).parent().unwrap()]).unwrap();
+
+    let reply = confine(write_only.as_ref(), || app.run("file.save", json!({}))).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    crate::background::wait_all(&mut app);
+    assert!(!app.session.doc().unwrap().is_dirty(), "the file is saved");
+    assert!(!app.ui.status.contains("could not be updated"), "{}", app.ui.status);
+}
+
 /// Prepare a source save that would make its placement reach past the canvas.
 fn prepare_save_with_refused_placement(app: &mut VectorcraftApp, path: &str) -> String {
     use vectorcraft_doc::{NodeKind, links::Preserve};

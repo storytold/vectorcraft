@@ -187,7 +187,8 @@ fn a_save_refreshes_placed_documents_whose_opener_may_read_the_file() {
 }
 
 /// A save whose file a document can't take, here since it would reach past the canvas, succeeds, and its
-/// reply names that document and the reason. A document that takes the file is updated without a warning.
+/// reply names that document and the reason. Every placement in that document keeps what it showed. A
+/// document that takes the file is updated without a warning.
 #[test]
 fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
     let dir = Folder::new("placed-refused");
@@ -196,15 +197,13 @@ fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
     s.execute("artboard.setProps", &json!({"index": 0, "width": 100, "height": 100})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
     s.execute("document.save", &json!({"path": badge})).unwrap();
-    // One document finds the file beside it, one stores its path, and one shows it at its own size.
+    // One document finds the file beside it, one stores its path, and one shows it at its own size. Each
+    // also has a second placement at its own size.
     let mut placed = vec![];
     for (name, elsewhere, scale) in [("found", true, 10_000.0), ("stored", false, 10_000.0), ("small", false, 1.0)] {
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        let id = if elsewhere {
-            place_badge(&mut s, &badge, None)
-        } else {
-            NodeId(s.execute("file.place", &json!({"path": badge, "link": true})).unwrap()["ids"][0].as_u64().unwrap())
-        };
+        let id = if elsewhere { place_badge(&mut s, &badge, None) } else { place(&mut s, &badge) };
+        let second = place(&mut s, &badge);
         let parent = s.active_index().unwrap();
         let st = s.doc_mut().unwrap();
         st.path = Some(dir.file(&format!("{name}.vectorcraft")));
@@ -213,7 +212,7 @@ fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
         };
         p.xf = craft_geom::Affine::scale(scale);
         p.placement.preserve = vectorcraft_doc::links::Preserve::Transforms;
-        placed.push((parent, id, placed_key(&s, parent, id).to_owned()));
+        placed.extend([id, second].map(|id| (parent, id, placed_key(&s, parent, id).to_owned())));
     }
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
@@ -225,7 +224,7 @@ fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
     assert_eq!(saved["warnings"], json!([warning("found"), warning("stored")]));
     assert!(!s.doc().unwrap().is_dirty(), "the file is saved");
     let updated: Vec<bool> = placed.iter().map(|(parent, id, before)| placed_key(&s, *parent, *id) != before).collect();
-    assert_eq!(updated, [false, false, true]);
+    assert_eq!(updated, [false, false, false, false, true, true]);
 }
 
 /// The warnings of the documents a save could not update follow what the file itself loses.
