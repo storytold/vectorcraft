@@ -109,9 +109,11 @@ pub enum PathEffect {
     /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     StairStep,
     /// The middle of the glyph's baseline sits on the path. Its vertical edges point at the path's center.
-    /// A glyph stands as with Rainbow when the middle of its baseline is at the center or the line
-    /// from the center runs along the path or nearly so.
-    /// In a joining script, each letter bends along the path, as with Rainbow and Skew.
+    /// A glyph that does not join stands as with Rainbow when the middle of its baseline is at the
+    /// center or the line from the center runs along the path or nearly so.
+    /// A joined letter bends along the path, as with Rainbow and Skew. Its vertical edges point at
+    /// the center all along the letter. They stand across the path where it runs straight through
+    /// the center and lie along the path where a curve passes through the center.
     Gravity,
 }
 

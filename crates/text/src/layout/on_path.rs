@@ -48,6 +48,31 @@ const TURN_STRETCHES: usize = 16;
 /// of its length, to tell a path that runs straight there from a curve that passes through.
 const CENTER_LOOK: f64 = 0.06;
 
+/// How far to sample on either side, as a fraction of the path length, to find short straight spans.
+const CENTER_NEAR_LOOK: f64 = 0.002;
+
+/// The sine below which a sample counts as straight through the center. It allows for tangent error.
+const CENTER_STRAIGHT_SINE: f64 = 1e-7;
+
+/// The direction of lean on each side of a curve through the center, if both sides lean.
+fn center_curve_lean(s: f64, length: f64, center: Point, here: Option<(Vec2, f64)>, sample: impl Fn(f64) -> (Point, Vec2)) -> Option<(bool, bool)> {
+    let at = |s| {
+        let (p, dir) = sample(s);
+        (down_from_center(p - center, dir), dir)
+    };
+    let is_straight = |lean: Option<(Vec2, f64)>| lean.is_none_or(|(_, sine)| sine < CENTER_STRAIGHT_SINE);
+    let near = CENTER_NEAR_LOOK * length;
+    if is_straight(here) && [s - near, s + near].into_iter().any(|s| is_straight(at(s).0)) {
+        return None;
+    }
+    let leans_back = |s| {
+        let (lean, dir) = at(s);
+        lean.filter(|&(_, sine)| sine >= GRAVITY_MIN_SINE).map(|(down, _)| down.dot(dir) < 0.0)
+    };
+    let look = CENTER_LOOK * length;
+    Some((leans_back(s - look)?, leans_back(s + look)?))
+}
+
 /// The point of `ap` at `s` along it, held within `stretch`, and the unit vector down the vertical
 /// edges of a bent glyph there ([`BendEdges`]).
 fn bend_edge(ap: &ArcPath, s: f64, edges: BendEdges, stretch: Option<(f64, f64)>) -> (Point, Vec2) {
@@ -65,14 +90,8 @@ fn bend_edge(ap: &ArcPath, s: f64, edges: BendEdges, stretch: Option<(f64, f64)>
     {
         return (p, down);
     }
-    let look = CENTER_LOOK * stretch.map_or(ap.len(), |(start, end)| end - start);
-    // At a point off to the side: whether the edges lean back along the path there; `None` where the
-    // path runs at the center there too.
-    let leans_back = |at: f64| {
-        let (p, dir) = ap.at(hold(at));
-        down_from_center(p - center, dir).filter(|&(_, sine)| sine >= GRAVITY_MIN_SINE).map(|(down, _)| down.dot(dir) < 0.0)
-    };
-    let (Some(before), Some(after)) = (leans_back(s - look), leans_back(s + look)) else {
+    let length = stretch.map_or(ap.len(), |(start, end)| end - start);
+    let Some((before, after)) = center_curve_lean(s, length, center, here, |at| ap.at(hold(at))) else {
         // The edges stand up over the upper half of the sines left out, so a letter that runs from a
         // place with a lean to one without bends smoothly.
         let stand = |(down, sine): (Vec2, f64)| across.lerp(down, (sine / GRAVITY_MIN_SINE * 2.0 - 1.0).max(0.0)).normalize();
@@ -1440,6 +1459,12 @@ mod tests {
         for s in [220.0, 325.0, 430.0] {
             let (_, down) = bend_edge(&z, s, BendEdges::Center(Point::new(100.0, 75.0)), None);
             assert!((down - Vec2::new(-0.6, -0.8)).hypot() < 1e-9, "{s}: {down:?}");
+        }
+        let short_straight = polyline(&[(-500.0, -100.0), (-50.0, 0.0), (50.0, 0.0), (500.0, 100.0)]);
+        for x in [-45.0, -20.0, 0.0, 20.0, 45.0] {
+            let s = short_straight.len() * 0.5 + x;
+            let (_, down) = bend_edge(&short_straight, s, BendEdges::Center(Point::ZERO), None);
+            assert_eq!(down, Vec2::new(0.0, 1.0), "{x}: {down:?}");
         }
     }
 
