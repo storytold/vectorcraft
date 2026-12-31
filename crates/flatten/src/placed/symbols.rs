@@ -1,7 +1,7 @@
 //! Symbols of a file whose art is placed as editable art (`file.place` without Link, Expand, Embed).
 //!
 //! An instance places the geometry of its symbol's art. The pattern tiles, unlinked opacity masks
-//! and effects in that art are drawn as the definition stores them, in the coordinates of
+//! and effect distances in that art are drawn as the definition stores them, in the coordinates of
 //! the file, 9-slice guides compare the instance with the symbol's natural size, and a live shape cuts
 //! its corners again as circles under an uneven instance. Placing the
 //! file's art by a transform therefore changes the definitions its instances show ([`fit`]). The
@@ -16,8 +16,8 @@ use craft_geom::{Affine, Rect};
 use serde_json::Value;
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ChangedMasks, CornerPieces, Document, Effect, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind,
-    SYMBOL_HALF, Scaling, SliceCell, SymbolBoxes, SymbolNineSlice, TransformedMasks, name_template_sources_in_with, name_template_sources_with,
+    Appearance, AppearanceItem, ChangedMasks, CornerPieces, Document, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind, SYMBOL_HALF,
+    Scaling, SliceCell, SymbolBoxes, SymbolNineSlice, TransformedMasks, name_template_sources_in_with, name_template_sources_with,
 };
 use vectorcraft_engine_art::{each_mut, each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
@@ -31,7 +31,7 @@ pub use weight::copied_bytes;
 use weight::weight;
 
 /// Fit the symbols that the instances in `nodes`, art of `src`, show for placing the art by `m`:
-/// the tiles, unlinked opacity masks and effects in the symbols' art, and the natural size
+/// the tiles, unlinked opacity masks and effect distances in the symbols' art, and the natural size
 /// of a symbol with 9-slice guides, take the placement, and live shapes with cut corners become plain
 /// paths when `m` stretches them, so their corners stretch too. A symbol that draws the same without a
 /// change stays as it is. A changed symbol keeps its name unless something other than an instance
@@ -513,12 +513,17 @@ fn linear(xf: Affine) -> Linear {
     [a, b, c, d].map(rounded)
 }
 
-/// The bytes of an [`effects_key`] that count as one more appearance in the work of fitting symbols
+/// The bytes of effect parameters that count as one more appearance in the work of fitting symbols
 /// ([`Fitter::work`]).
-const KEY_BYTES_PER_LOOK: usize = 4096;
+const PARAMS_BYTES_PER_LOOK: usize = 4096;
+
+/// How long the parameters of the effects of `ap` are, written as JSON.
+fn params_bytes(ap: &Appearance) -> usize {
+    ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).map(|e| e.params.to_string().len()).sum()
+}
 
 /// The parameters of `effects` with their numbers [`rounded`], to compare the placed effects of one symbol.
-fn effects_key(effects: &[Effect]) -> String {
+fn effects_key(effects: &[vectorcraft_doc::Effect]) -> String {
     fn rounded_numbers(v: &Value) -> Value {
         match v {
             Value::Number(n) => n.as_f64().map_or(Value::Null, |n| rounded(n).into()),
@@ -569,8 +574,8 @@ struct Fitter<'a> {
     effect_fits: HashMap<(usize, [u64; 4]), Option<u64>>,
     /// A number for the effects of the art of each symbol as a placement changes them, by their [`effects_key`].
     placed_effects: HashMap<(usize, String), u64>,
-    /// The appearances with effects in the art of each symbol.
-    looks: HashMap<usize, Vec<SymbolLook<'a>>>,
+    /// The appearances with effects in the art of each symbol, and the work that placing their effects takes.
+    looks: HashMap<usize, (Vec<SymbolLook<'a>>, usize)>,
     /// The frame of each symbol an instance was resolved for in this placement; `None` without
     /// guides.
     frames: HashMap<usize, Option<Frame>>,
@@ -814,16 +819,18 @@ impl<'a> Fitter<'a> {
         let fit = if let Some(fit) = self.effect_fits.get(&(index, map)) {
             *fit
         } else {
-            self.spend(shows.effects.len());
             let src = self.src;
-            let looks = self.looks.entry(index).or_insert_with(|| symbol_looks(&src.symbols[index].art));
-            // Placements that give the symbol the same effects share a copy.
-            let key = placed_symbol_effects(looks, m).map(|effects| effects_key(&effects));
-            self.spend(key.as_ref().map_or(0, |key| key.len() / KEY_BYTES_PER_LOOK));
-            let fit = key.map(|key| {
-                let next = self.placed_effects.len() as u64;
-                *self.placed_effects.entry((index, key)).or_insert(next)
+            let (looks, work) = self.looks.entry(index).or_insert_with(|| {
+                let bytes: usize = shows.effects.iter().map(|ap| params_bytes(ap)).sum();
+                (symbol_looks(&src.symbols[index].art), shows.effects.len() + bytes / PARAMS_BYTES_PER_LOOK)
             });
+            // Placements that give the symbol the same effects share a copy.
+            let fit = placed_symbol_effects(looks, m).map(|effects| {
+                let next = self.placed_effects.len() as u64;
+                *self.placed_effects.entry((index, effects_key(&effects))).or_insert(next)
+            });
+            let work = *work;
+            self.spend(work);
             self.effect_fits.insert((index, map), fit);
             fit
         };
@@ -1216,7 +1223,7 @@ mod tests {
     use serde_json::json;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::pattern::pattern_paint;
-    use vectorcraft_doc::{GraphDesign, GraphSpec, OpacityMask, PatternDef, Symbol, SymbolNineSlice, SymbolOverride};
+    use vectorcraft_doc::{Effect, GraphDesign, GraphSpec, OpacityMask, PatternDef, Symbol, SymbolNineSlice, SymbolOverride};
 
     use super::*;
 
