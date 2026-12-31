@@ -517,6 +517,15 @@ mod tests {
                 vec![],
             ),
             (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedCount": 5}}), vec![], vec![("Spacing", field)], vec![]),
+            (json!({"geometry": "offsetPath"}), json!({"pathOptions": {"fixedStripes": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (json!({"geometry": "waves"}), json!({"pathOptions": {"fixedSegments": 5}}), vec![], vec![("Gap", field)], vec![]),
+            (
+                json!({"geometry": "waves", "pathOptions": {"fixedSegments": 5}}),
+                json!({"pathOptions": {"fixedSegments": 0}}),
+                vec![("Gap", field)],
+                vec![],
+                vec![],
+            ),
             (
                 json!({"geometry": "alongPath"}),
                 json!({"pathOptions": {"shape": "ellipse"}}),
@@ -624,6 +633,51 @@ mod tests {
         panel.frame();
         panel.type_into("Copy Rotation", "45");
         assert_eq!(option(&panel, "copyRotation"), json!(45.0));
+    }
+
+    include!("../../../ui-egui/src/tests/support/panels/repeater/sources.rs");
+
+    /// Selecting a source turns on the buttons that act on it and moves no control of the panel (#13886).
+    #[test]
+    fn selecting_a_source_keeps_the_panel_in_place() {
+        let mut panel = sources_panel();
+        let controls = ["Add Symbol", "Move Later", "Randomize Sources", "Release"].map(|name| (name, Role::BUTTON));
+        let before = rects(&mut panel, &controls);
+        assert_eq!(source_buttons(&panel), [false; 4], "no source is selected");
+        panel.click("First");
+        assert_eq!(rects(&mut panel, &controls), before);
+        assert_eq!(source_buttons(&panel), [false, true, false, true], "no symbol is chosen, and the first source is selected");
+        panel.click_role("Move Later", Role::BUTTON);
+        assert_eq!(rects(&mut panel, &controls), before);
+        assert_eq!(source_buttons(&panel), [false, true, true, false], "the source is the last one now");
+    }
+
+    /// Selection sets the option, and Randomize Sources stays, dimmed until Selection is Random Sources.
+    #[test]
+    fn the_seed_button_is_dimmed_until_the_sources_are_random() {
+        let mut panel = sources_panel();
+        let seed = |panel: &Panel| option(panel, "sourceSeed").as_u64().unwrap();
+        let (undo, start) = (steps(&panel), seed(&panel));
+        panel.click_role("Randomize Sources", Role::BUTTON);
+        assert_eq!((steps(&panel), seed(&panel)), (undo, start), "a dimmed button changes nothing");
+        panel.click("Selection");
+        panel.click("Random Sources");
+        assert_eq!(option(&panel, "sourceSelection"), json!("random"));
+        panel.frame();
+        panel.click_role("Randomize Sources", Role::BUTTON);
+        assert_eq!(seed(&panel), start + 1);
+        assert_eq!(steps(&panel), undo + 2);
+    }
+
+    /// A scatter layout has Minimum Separation in the panel.
+    #[test]
+    fn minimum_separation_is_set_in_the_panel() {
+        let mut panel = panel();
+        panel.app().run("object.repeater.options", json!({"geometry": "halton"})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.type_into("Minimum Separation", "5");
+        assert_eq!(option(&panel, "scatterOptions")["minimumSeparation"], json!(5.0));
     }
 
     #[test]

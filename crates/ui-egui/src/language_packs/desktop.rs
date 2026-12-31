@@ -401,15 +401,18 @@ fn shown_offer(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Missing>
 }
 
 /// The missing-pack bar at the foot of the canvas `area`: "<Language> spelling needs a Language pack.", or
-/// "<Language> spelling and hyphenation need a Language pack." where hyphenation needs it too, with Install (and the
-/// size) when the list has the pack, else Get Language Pack, which fetches the list and then installs it. Closing it
-/// hides it for that language in this document.
+/// "<Language> spelling and hyphenation need a Language pack." where hyphenation needs it too, or "A Language pack
+/// matches this type better: <Language>." where it would replace an installed one. It has Install (and the size) when
+/// the list has the pack, else Get Language Pack, which fetches the list and then installs it. Closing it hides it for
+/// that language in this document.
 pub(crate) fn bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
     let Some(offer) = shown_offer(app, &ui.ctx().clone()) else { return };
     let Some(document) = app.session.active().map(|st| st.uid) else { return };
     let status = packs::status();
     let name = language_name(&offer.tag, offer.pack.as_ref().map(|p| p.name.as_str()));
-    let needs = if offer.hyphenation {
+    let needs = if offer.replaces_pack {
+        tl!("A Language pack matches this type better: {language}.")
+    } else if offer.hyphenation {
         tl!("{language} spelling and hyphenation need a Language pack.")
     } else {
         tl!("{language} spelling needs a Language pack.")

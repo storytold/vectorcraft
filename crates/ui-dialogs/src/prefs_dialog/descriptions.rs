@@ -19,7 +19,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     (
         "searchFindsSettings",
-        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it, or turns a Preferences check box on or off.",
     ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
@@ -341,6 +341,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "transformUnitSteps",
         "X, Y, W and H step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters with the arrow keys, the wheel or a drag on the label. When off, they step by 1, as in the other units. The position of ruler guides and the lengths in Artboard Options step as if this were always on.",
     ),
+    (
+        "sizeUnitMenu",
+        "Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick. The choice ends when you select something else, pick the General unit, change the General unit, or turn this off. The document's units do not change.",
+    ),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
     (
@@ -403,6 +407,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
     ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
+    (
+        "rotationCtrlAxisLock",
+        "While you drag with the Rotate tool, hold Ctrl to lock the line from the reference point to the pointer to the nearest horizontal or vertical direction. With this off, Ctrl does not change the rotation.",
+    ),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",

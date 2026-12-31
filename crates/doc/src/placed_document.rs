@@ -5167,6 +5167,37 @@ impl Document {
         std::iter::once(key.to_owned()).chain(numbered).map(|key| prefix(&key)).find(free).unwrap_or_else(|| prefix(key))
     }
 
+    /// Whether swatch `w` is the document's own, as it was when [`Self::separate_placed_swatches`] told
+    /// its swatches from those of the files that are mounted here. Every swatch is, before that.
+    pub fn is_own_swatch(&self, w: &Swatch) -> bool {
+        self.placed_reads.own_swatches.as_ref().is_none_or(|own| own.get(&w.name) == Some(w))
+    }
+
+    /// Maps mounted images to their spot plate renames. Plates follow private swatch names or take an
+    /// unused name to print in process inks when their swatch link is dropped.
+    pub fn private_image_plates(&self, images: &BTreeSet<String>) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for (key, links) in self.placed_reads.swatch_links.iter() {
+            let start = self.mounted_prefix(key);
+            for image in images.range(start.clone()..).take_while(|image| image.starts_with(&start)) {
+                let Some(blob) = self.images.get(image) else { continue };
+                let private = |(plate, _): (String, [f32; 4])| {
+                    let mut link = Some(plate.clone());
+                    links.relink(&mut link);
+                    if link.is_none() && self.swatch(&plate).is_some() {
+                        link = Some(self.free_swatch_name(&format!("{start}plate/{plate}")));
+                    }
+                    link.filter(|name| *name != plate).map(|name| (plate, name))
+                };
+                let names: BTreeMap<String, String> = blob.spot_plates().into_iter().filter_map(private).collect();
+                if !names.is_empty() {
+                    out.insert(image.clone(), names);
+                }
+            }
+        }
+        out
+    }
+
     /// The read retained by this prepared document for the placement.
     pub fn mounted_placement(&self, p: &PlacedDocument) -> Option<&Arc<ReadDocument>> {
         self.placed_reads.files.get(&p.key)?.as_ref()

@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Rows",
             [],
             None,
-            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over 20,000 anchors and subpaths (with no member, it is removed). A path moved or copied out of a compound path takes its paint, fill rule, transparency and pixel alignment; refused when the copies of the opacity mask for the paths would hold more than 250,000 objects. A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. A clipping path moved among the members of its clip group or clipping layer goes on clipping; one moved out releases the clip. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step → {ids (a row that joined a Live Paint group is listed as the group), warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
+            "{ids|id, target, place?: \"above\"|\"below\"|\"inside\" (default inside), copy?: bool} drag rows in the Layers panel: above or below the target row (beside it, in its layer or group), or inside a layer, group or Intertwine group (on top of its contents). Layers go only in layers or at the top level, objects in layers, groups and Intertwine groups; an object placed beside a top-level layer goes inside it. An object placed in an Intertwine group becomes a member drawn in its row's order, with no arranged areas, and one placed in a group that is a member becomes part of that member; one that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused. A member moved out of its Intertwine group drops its arranged areas, and a group left with one member is replaced by that member, or becomes a plain group of it when the group has an opacity, blending, appearance, mask, lock or hidden state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over 20,000 anchors and subpaths (with no member, it is removed). A path moved or copied out of a compound path takes its paint, fill rule, transparency and pixel alignment; refused when the copies of the opacity mask for the paths would hold more than 250,000 objects. A row never goes into itself; a locked layer or group takes nothing; the sources group of a Live Paint group or a Shaper Group stays in the group. A clipping path moved among the members of its clip group or clipping layer goes on clipping; one moved out releases the clip. `copy` (Alt-drag) moves copies, which may also go above or below a row they copy (the target among `ids`). A row that goes into a Live Paint group from elsewhere joins its paths as livePaint.merge adds them, and the group is selected (paths, compound paths, groups of them and Live Paint groups; anything else is refused and nothing moves); a row that goes into or leaves a Live Paint group's paths makes the group's faces and edges again, keeping the paint of those that stay. Every selected object left hidden or locked, such as one moved into a hidden layer or group, is deselected (the key object too). One undo step (none when every row is already there) → {ids (a row that joined a Live Paint group is listed as the group), warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             move_rows
         ),
@@ -1148,6 +1148,36 @@ fn row_to_copy(d: &Document, id: NodeId) -> Result<Node> {
     Ok(n)
 }
 
+/// Whether a move within `parent` must still settle an Intertwine group with one member.
+fn needs_intertwine_settling(d: &Document, parent: Option<NodeId>) -> bool {
+    parent.and_then(|p| d.node(p)).is_some_and(|p| vectorcraft_tools::intertwine::is_intertwine(p) && p.children().is_some_and(|c| c.len() == 1))
+}
+
+/// Whether moving the rows `ids`, in stacking order, beside `anchor` in `parent` (None: on top of its contents)
+/// leaves all of them where they are, as a move of the top object above the layer's ruler guides does.
+fn rows_stay_in_place(d: &Document, ids: &[NodeId], parent: Option<NodeId>, anchor: Option<NodeId>, place: Place) -> bool {
+    if ids.iter().any(|id| d.parent_of(*id) != parent) || needs_intertwine_settling(d, parent) {
+        return false;
+    }
+    let Some(children) = d.children(parent) else { return false };
+    let rows: HashSet<NodeId> = ids.iter().copied().collect();
+    let (moving, mut order): (Vec<_>, Vec<_>) = children.iter().partition(|n| rows.contains(&n.id));
+    let index = match anchor {
+        None => order.len(),
+        Some(a) => match order.iter().position(|n| n.id == a) {
+            Some(i) => i + usize::from(place == Place::Above),
+            None => return false,
+        },
+    };
+    let index = index.max(super::shaper::lowest_index(d, parent)).min(order.len());
+    order.splice(index..index, moving);
+    order.sort_by_key(|n| n.is_ruler_guide());
+    if let Some(src) = parent.and_then(|p| d.node(p)).filter(|p| is_live_paint(p)).and_then(sources) {
+        LivePaintMove::keep_sources_first(&mut order, src.id);
+    }
+    order.iter().map(|n| n.id).eq(children.iter().map(|n| n.id))
+}
+
 /// Drag rows in the Layers panel.
 fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.move";
@@ -1203,6 +1233,11 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("the layer or group is locked".into()));
     }
     check_rows_leave(d, &ids, parent, copy)?;
+    if !copy && rows_stay_in_place(d, &ids, parent, anchor, place) {
+        let reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
+        s.doc_mut()?.layer_rows = ids;
+        return Ok(reply);
+    }
     // Rows that go into a Live Paint group join its paths, as Live Paint › Merge adds them.
     let live_paint = LivePaintMove::plan(d, &ids, parent, copy)?;
     let label = if live_paint.joins() {
@@ -1294,10 +1329,24 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let index = super::recorded_index(p, "index", C)?.unwrap_or(usize::MAX);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
+    if stays_in_place(&s.doc()?.doc, id, parent, plan.index)? {
+        return Ok(Value::Null);
+    }
     let ((), wrap_dropped) = with_dropped(|| s.edit(plan.label(), |d, sel| plan.apply(d, sel)))?;
     let mut reply = Value::Null;
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
+}
+
+/// Whether moving `id` to `index` of `parent` leaves it where it is, as an index past the top or one
+/// that the ruler guides or a container's fixed members push back can.
+fn stays_in_place(d: &Document, id: NodeId, parent: Option<NodeId>, index: usize) -> Result<bool> {
+    if d.parent_of(id) != parent || needs_intertwine_settling(d, parent) {
+        return Ok(false);
+    }
+    let mut moved = d.clone();
+    moved.move_node(id, parent, index)?;
+    Ok(moved.position(id) == d.position(id))
 }
 
 /// The move of one object to a place in the tree, as `node.move` makes it: planned on the document
