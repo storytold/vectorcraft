@@ -593,8 +593,8 @@ impl Stream<'_> {
         Ok(skipped == prefix)
     }
 
-    /// Unpack up to `remaining` more bytes. The stream's checksum is verified when its data ends
-    /// within them, as a capped file's data must.
+    /// Unpack up to `remaining` more bytes. A capped file's data must end within them, and its
+    /// checksum is verified. An uncapped file's is when its data ends before `remaining` bytes.
     fn finish(mut self, remaining: u64, capped: bool) -> Result<(), FormatError> {
         let r: &mut dyn Read = match &mut self.replay {
             Some(dec) => {
