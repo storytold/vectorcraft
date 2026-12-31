@@ -1189,7 +1189,7 @@ fn draws_as_look(
 ) -> ImageLook {
     let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false, None));
-    let Some(read) = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance)) else { return ImageLook::NotCompared };
+    let Some(read) = read.filter(|read| crate::import::blurs_follow(&read.appearance)) else { return ImageLook::NotCompared };
     let before = *work;
     let look = crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi, (&mut *work, more));
     if look == ImageLook::NoWork {

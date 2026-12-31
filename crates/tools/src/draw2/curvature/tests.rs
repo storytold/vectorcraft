@@ -75,6 +75,26 @@ fn pt(x: f64, y: f64) -> Point {
     Point::new(x, y)
 }
 
+/// A press on an end of the selected path goes on from it only with Alt, so only then is the path
+/// outlined, also where the pointer snaps to nothing.
+#[test]
+fn only_alt_outlines_the_path_whose_end_is_continued() {
+    let (mut d, id) = doc_with_rect();
+    *d.node_mut(id).unwrap().path_data_mut().unwrap() = PathData::single(SubPath::polyline(&[pt(100.0, 100.0), pt(200.0, 100.0)], false));
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([id]);
+    let c = cx(&d, &s, &p);
+    let narrow = ToolContext { snapping_tolerance: 1.0, ..c };
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (c, at) in [(&c, pt(200.0, 100.0)), (&narrow, pt(203.0, 103.0))] {
+        for (m, want) in [(Mods::default(), None), (alt, Some(id))] {
+            let mut t = CurvatureTool::default();
+            t.pointer(c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(m));
+            assert_eq!(t.hover_object(c, at, m).map(|h| h.id), want, "at {at:?} with {m:?}");
+        }
+    }
+}
+
 /// An open pen-style path: a corner start, two smooth anchors with uneven handles, a cusp and
 /// an end with only an incoming handle.
 fn wave() -> SubPath {
