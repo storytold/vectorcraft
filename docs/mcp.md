@@ -4170,7 +4170,7 @@ written as plain paragraphs, and the export warns about them. Tagged or not, a p
 or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
-nothing, so give `tagged` to the export instead. `pdf.preset.import` ignores a `tagged` in the file. The Save PDF dialog has no control for it, but writes the tags it is
+nothing, so give `tagged` to the export instead. `pdf.preset.import` ignores a `tagged` in the file, and `pdf.preset.export` writes none. The Save PDF dialog has no control for it, but writes the tags it is
 opened with (`ui.savePdfDialog`, or Save As of a document last saved as a tagged PDF). Its OK and Summary then refuse
 PDF 1.3, PDF/X-1a and PDF/X-3; File › Export As writes those without tags. `tagged` refuses `null`. A tagged file isn't
 checked against an accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
@@ -17634,9 +17634,9 @@ back with `[1, 0, 0, 1]`, since the commands refuse `null`; each number -1000 to
 filter runs on coarser pixels when a morphology radius or kernel unit would span more than 32 of them, or a standard
 deviation more than 512. The `dx` and `dy` of an `feOffset` or `feDropShadow` move by the nearest whole pixels the
 filter runs on. On pixels coarser than the view's, the result is cut to the filter region, and to the last primitive's
-own `x` and `width` and `y` and `height` (not an `feOffset`'s, and not when one of them is a percentage or in em or
-ex), at the view's pixels; the sides of another primitive's go to the nearest of the filter's own pixels, except in a
-turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
+own `x` and `width` and `y` and `height` (not an `feOffset`'s or an `feImage`'s, and not when one of them is a percentage or in em or
+ex), at the view's pixels; the sides of another primitive's (not an `feOffset`'s or an `feImage`'s) go to the nearest of
+the filter's own pixels, except in a turned view. A side on the edge that the result is cut to, or past it, goes outward to the end of the pixel it lies in,
 and a subregion that rounding would leave without a size covers one pixel. The input of an `feTile` has its width and
 height rounded to the nearest whole pixels instead of each side, at least one, and the tiles repeat at that size; an
 input at least as large as the filter region covers every pixel it touches. A filter is cut at its own pixels alone when it is one with an `feImage`, with
