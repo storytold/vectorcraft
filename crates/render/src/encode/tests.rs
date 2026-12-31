@@ -1151,6 +1151,26 @@ fn nib_grid_of_a_line() -> (Document, Node) {
     (d, grid)
 }
 
+/// The bounds that an export crops to end with the brush art of a repeat in a group, which is made once
+/// for them. The nib paints the first line from (40, 30).
+#[test]
+fn output_bounds_make_the_brush_art_of_a_repeat_once() {
+    let (mut d, grid) = nib_grid_of_a_line();
+    let group = Node::group(d.alloc_id(), vec![Arc::new(grid)]);
+    let d = holding(d, group);
+    let symbols = d.symbol_boxes();
+    let made = |measure: &dyn Fn() -> Option<Rect>| {
+        let before = fx::LIVE_OBJECTS_MEASURED.get();
+        let b = measure().unwrap();
+        assert!((b.x0 - 40.0).abs() < 0.5 && (b.y0 - 30.0).abs() < 0.5, "{b:?}");
+        fx::LIVE_OBJECTS_MEASURED.get() - before
+    };
+    assert_eq!(made(&|| output_bounds(&d)), 1, "a document");
+    assert_eq!(made(&|| output_bounds_of(&symbols, &d.layers)), 1, "a list of objects");
+    assert_eq!(made(&|| crate::bounds::output_bounds(&symbols, &d.layers[0])), 1, "one object");
+    assert_eq!(made(&|| crate::bounds::output_bounds(&symbols, &d.layers[0])), 1, "the same object again");
+}
+
 /// The brush art bounds that a renderer keeps for the next artboards do not hold for an artboard that
 /// has another part of the limit left. A 45 × 45 repeat on the first artboard takes most of it, so the
 /// repeat above it, on both artboards, keeps the room there and ends with its brush art on the second.

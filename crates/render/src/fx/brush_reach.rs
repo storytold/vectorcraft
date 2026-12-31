@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, PathEl, union_opt};
@@ -813,6 +813,67 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     Some((outline, FillRule::NonZero))
 }
 
+/// The brush art bounds of objects by their address, `None` for one that is not measured yet.
+type LiveBrushArt = BTreeMap<*const Node, Option<Option<Rect>>>;
+
+thread_local! {
+    /// The objects of the measure under way whose brush art [`keep_live_brush_art`] keeps. Empty outside
+    /// [`keeping_live_brush_art`].
+    static LIVE_BRUSH_ART: RefCell<LiveBrushArt> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What `measure` returns, with the brush art of the blends, envelopes, repeats and objects with effects in
+/// `objects` made once for both parts of an output's bounds: the bounds of what the objects draw
+/// ([`super::export_cull_bounds`]), measured first, and those of all their brush art
+/// ([`brush_art_bounds_each`]). Only objects reached through plain groups and layers count, as both parts
+/// measure those where they lie in the document.
+pub(crate) fn keeping_live_brush_art<'n, T>(objects: impl IntoIterator<Item = &'n Node>, measure: impl FnOnce() -> T) -> T {
+    fn list(n: &Node, art: &mut LiveBrushArt) {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return;
+        }
+        if holds_plain_members(n) {
+            if !n.clips() {
+                n.children().into_iter().flatten().for_each(|c| list(c, art));
+            }
+        } else if super::bounds::draws_as_live(n) {
+            art.insert(std::ptr::from_ref(n), None);
+        }
+    }
+
+    struct Around(LiveBrushArt);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.set(std::mem::take(&mut self.0));
+        }
+    }
+    let mut art = LiveBrushArt::new();
+    objects.into_iter().for_each(|n| list(n, &mut art));
+    // The objects outlive `measure`, so nothing made in it has one of their addresses.
+    let _around = Around(LIVE_BRUSH_ART.replace(art));
+    measure()
+}
+
+/// Keeps `art`, the bounds of all the brush art of `n`, when [`keeping_live_brush_art`] lists `n`.
+pub(super) fn keep_live_brush_art(n: &Node, art: Option<Rect>) {
+    LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+        if let Some(slot) = kept.get_mut(&std::ptr::from_ref(n)) {
+            *slot = Some(art);
+        }
+    });
+}
+
+/// Is `n` a group or layer without effects, whose brush art is that of its members?
+fn holds_plain_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Measure::live`] has measured an object on this thread.
+    pub(crate) static LIVE_OBJECTS_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
 fn measured<'d, R>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> R) -> R {
     measured_with(symbols, &Cell::new(PLACEMENTS), None, f)
@@ -966,9 +1027,11 @@ impl Measure<'_, '_> {
         }
         let doc = self.symbols.document();
         // Plain groups and layers are looked into; everything below evaluates art to measure it.
-        let plain_group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n);
-        if plain_group {
+        if holds_plain_members(n) {
             return self.members(n);
+        }
+        if let Some(art) = LIVE_BRUSH_ART.with_borrow(|kept| kept.get(&std::ptr::from_ref(n)).copied().flatten()) {
+            return art;
         }
         if !self.may_draw_brush(n) {
             return None;
@@ -1118,6 +1181,8 @@ impl Measure<'_, '_> {
     /// [`Self::object`] of `n`, a blend, envelope or repeat: the brush art of its evaluated art, or an
     /// estimate from its source members and a blend's steps where that art is not made.
     fn live(&self, n: &Node) -> Option<Rect> {
+        #[cfg(test)]
+        LIVE_OBJECTS_MEASURED.set(LIVE_OBJECTS_MEASURED.get() + 1);
         let doc = self.symbols.document();
         if self.take_placement() {
             if has_object_fx(n)
