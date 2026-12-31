@@ -3136,6 +3136,37 @@ fn a_brush_that_shows_a_symbol_is_measured_again_when_the_symbol_changes() {
     assert_eq!(r.bounds_of(&d.symbol_boxes(), &n), Some(fresh));
 }
 
+/// A 3D effect that draws only the symbol art on its faces is measured again when the symbol's art
+/// changes, on the object itself and in a group.
+#[test]
+fn symbol_art_on_the_faces_of_a_3d_effect_is_measured_again_when_the_symbol_changes() {
+    let mark = |half: f64| {
+        let square = shapes::rectangle(Rect::new(-half, -half, half, half));
+        Arc::new(Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let view = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "surface": "none", "mapInvisible": true, "mapArt": [{"surface": 1, "symbol": "Mark"}]});
+    let mut n = Node::path(
+        vectorcraft_doc::NodeId(7),
+        shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects = vec![effects::new_effect(effects::CLASSIC_EXTRUDE, &view).unwrap()];
+    let group = Node::group(vectorcraft_doc::NodeId(8), vec![Arc::new(n.clone())]);
+    for (what, n) in [("the object", n), ("a group", group)] {
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: mark(5.0) });
+        let n = Arc::new(n);
+        let mut r = Renderer::new();
+        r.check_symbols(&d);
+        let before = r.bounds_of(&d.symbol_boxes(), &n).unwrap();
+        d.symbols[0].art = mark(40.0);
+        r.check_symbols(&d);
+        let fresh = Renderer::new().bounds_of(&d.symbol_boxes(), &n).unwrap();
+        assert!(fresh.width() > before.width() + 50.0, "{what}, the larger art: {before:?}, then {fresh:?}");
+        assert_eq!(r.bounds_of(&d.symbol_boxes(), &n), Some(fresh), "{what}");
+    }
+}
+
 /// An object whose 3D effect builds nothing (Revolve on a group's fill) is measured by the renderer
 /// as the free measure does it: as the renderer draws it, by its members.
 #[test]
