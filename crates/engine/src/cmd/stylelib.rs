@@ -189,7 +189,7 @@ fn bring_pattern(
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    d.reid_connector_parts(art).into_iter().map(Arc::new).collect()
+    d.reid_stored_parts(art).into_iter().map(Arc::new).collect()
 }
 
 /// `tile` as a library holds it: detached from its drawing and unlinked from the swatches and graphic

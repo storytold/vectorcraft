@@ -388,7 +388,7 @@ pub(crate) fn set_pattern(
     }
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| {
         let parts: Vec<Arc<Node>> = art.iter().filter(|n| !n.is_ruler_guide()).cloned().map(Arc::new).collect();
-        vectorcraft_flatten::repeats::copies(d, &parts).into_iter().map(Arc::new).collect()
+        d.reid_stored_parts(&parts).into_iter().map(Arc::new).collect()
     });
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);
@@ -448,11 +448,11 @@ pub(crate) fn set_pattern(
     Ok(())
 }
 
-/// Copies of `art` with new ids. An error when they would copy the opacity masks its objects share into
-/// too many objects ([`check_shared_masks`]).
+/// Copies of tile art `art` with new ids ([`Document::reid_stored_parts`]). An error when they would copy
+/// the opacity masks its objects share into too many objects ([`check_shared_masks`]).
 fn copies(d: &mut Document, art: &[Arc<Node>]) -> Result<Vec<Node>> {
     check_shared_masks(art.iter().map(|n| &**n))?;
-    Ok(vectorcraft_flatten::repeats::copies(d, art))
+    Ok(d.reid_stored_parts(art))
 }
 
 /// Enter pattern editing mode for `name`: a top layer with copies of the tile art.

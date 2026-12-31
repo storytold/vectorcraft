@@ -94,12 +94,14 @@ pub(crate) fn is_face_or_edge(n: &Node) -> bool {
 }
 
 /// The source paths of Live Paint group `g` and the objects drawn in it besides its parts
-/// ([`others_in`]), with the group's text wrap options ([`Node::text_wrap_to_give`]).
+/// ([`others_in`]), with the group's text wrap options ([`Node::parts_with_text_wrap`]).
 fn released_parts(g: &Node) -> (Vec<Arc<Node>>, Vec<Arc<Node>>) {
-    let paths = source_nodes(g);
-    let wrap = g.text_wrap_to_give(paths.iter().chain(others_in(g)).map(Arc::as_ref));
-    let take = |c: &Arc<Node>| Node::with_text_wrap(c, wrap);
-    (paths.iter().map(take).collect(), others_in(g).map(take).collect())
+    let mut parts = source_nodes(g);
+    let paths = parts.len();
+    parts.extend(others_in(g).cloned());
+    let mut parts = g.parts_with_text_wrap(parts);
+    let others = parts.split_off(paths);
+    (parts, others)
 }
 
 /// Make `parts` (a sources group, faces and edges made again) the children of Live Paint group `g`,
