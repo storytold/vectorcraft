@@ -51,8 +51,15 @@ fn outline_font(metrics: [i16; 3], advance: i16, contour: &[(i16, i16, bool)]) -
     }
     glyf.resize(glyf.len().next_multiple_of(2), 0);
     let loca = words(&[0, 0, (glyf.len() / 2) as i16]);
-    let tables =
-        [(b"cmap", cmap), (b"glyf", glyf), (b"head", head), (b"hhea", hhea), (b"hmtx", words(&[advance, 0, advance, 0])), (b"loca", loca), (b"maxp", maxp)];
+    let tables = [
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", words(&[advance, 0, advance, 0])),
+        (b"loca", loca),
+        (b"maxp", maxp),
+    ];
     let mut font = words(&[1, 0, 7, 64, 2, 48]);
     font.resize(12 + 16 * tables.len(), 0);
     let mut head_start = 0;
@@ -168,7 +175,8 @@ fn package_font_quadratic_detail_tracks_the_text_scale() {
     let cache = Mutex::new(Cache::default());
     for (size, segments) in [(0.35, 4), (0.35001, 8)] {
         package.graphs[0].node_mut(id).unwrap().params.insert("fontsize".into(), Value::Float(size));
-        let chords: Vec<_> = (0..=segments).map(|i| ((1024 * i / segments) as i16, (2048 * i * (segments - i) / (segments * segments)) as i16, true)).collect();
+        let chords: Vec<_> =
+            (0..=segments).map(|i| ((1024 * i / segments) as i16, (2048 * i * (segments - i) / (segments * segments)) as i16, true)).collect();
         let mut render = |contour: &[(i16, i16, bool)]| {
             package.resources[0].bytes = ResourceBytes::new(outline_font(metrics, 640, contour));
             let result = cook(&package, 0, &options, &cache);

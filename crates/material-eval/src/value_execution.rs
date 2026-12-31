@@ -1,4 +1,3 @@
-use craft_texture::Kind;
 use materialcraft_core::Value;
 use std::collections::BTreeMap;
 
@@ -7,7 +6,7 @@ pub(crate) fn evaluate_value(
     variables: &dyn materialcraft_nodes::GraphVariables,
     seed: u32,
     size: [u32; 2],
-    sample: impl Fn(&[u8], usize, [f32; 2], bool, bool) -> Result<Option<([f32; 4], Kind)>, String>,
+    sample: &materialcraft_nodes::function::ValueImageSampler<'_>,
     tile: bool,
 ) -> Result<Value, String> {
     use materialcraft_nodes::function::{EvaluationContext, EvaluationState, FunctionScope, compile_with_literal_inputs};
@@ -27,9 +26,7 @@ pub(crate) fn evaluate_value(
         variables: variables.graph_values(),
     };
 
-    let reads = program.image_read_counts().unwrap_or([0; materialcraft_nodes::MAX_IMAGE_INPUTS]);
-    let sample = |index, uv, bilinear, repeat| sample(&reads, index, uv, bilinear, repeat);
-    let value = program.evaluate_with_image_sampler(&context, &mut EvaluationState::default(), Some(&sample))?;
+    let value = program.evaluate_with_image_sampler(&context, &mut EvaluationState::default(), Some(sample))?;
     Ok(match value {
         Value::Int(v) => Value::Int(stored_integer(v)),
         Value::Int2(v) => Value::Int2(v.map(stored_integer)),

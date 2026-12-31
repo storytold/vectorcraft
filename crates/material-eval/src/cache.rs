@@ -1,6 +1,6 @@
 use crate::expandable_plane::{ExpandablePlane, allocation};
 use crate::{NodeOutput, ResolvedBaseParameters};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const MAX_ENTRIES: usize = 8192;
@@ -23,9 +23,7 @@ pub struct Cache {
     live: HashMap<u64, crate::weak_outputs::WeakOutputs>,
     live_order: VecDeque<u64>,
     bytes: usize,
-    material_bytes: usize,
     cap: usize,
-    pub(crate) generation: u64,
     tick: u64,
     pub(crate) input_hashes: HashMap<usize, crate::input_fingerprint::InputFingerprint>,
     pub(crate) graph_hashes: HashMap<usize, (std::sync::Weak<materialcraft_core::GraphData>, u64)>,
@@ -54,9 +52,7 @@ impl Cache {
             live: HashMap::new(),
             live_order: VecDeque::new(),
             bytes: 0,
-            material_bytes: 0,
             cap: cap_bytes,
-            generation: 0,
             tick: 0,
             input_hashes: HashMap::new(),
             graph_hashes: HashMap::new(),
@@ -64,29 +60,7 @@ impl Cache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.material_bytes + self.bytes + self.expandable.values().map(|plane| plane.growth().0).sum::<usize>()
-    }
-
-    /// All material graphs in a replacement preview share the same host memory allowance.
-    pub fn material_budget(&self) -> usize {
-        self.cap
-    }
-
-    /// The displayed preview owns its planes, so only the remaining space can retain history.
-    pub fn set_material_bytes(&mut self, bytes: usize) {
-        self.material_bytes = bytes;
-        self.trim(MAX_ENTRIES);
-    }
-
-    /// Apply a new history budget without discarding newer results that still fit.
-    pub fn set_limit(&mut self, bytes: usize) {
-        self.cap = bytes;
-        if bytes == 0 {
-            self.clear();
-        } else {
-            self.refresh_storage();
-            self.trim(MAX_ENTRIES);
-        }
+        self.bytes + self.expandable.values().map(|plane| plane.growth().0).sum::<usize>()
     }
 
     pub fn len(&self) -> usize {
@@ -98,24 +72,11 @@ impl Cache {
     }
 
     pub(crate) fn limit(&self) -> usize {
-        self.cap.saturating_sub(self.material_bytes)
+        self.cap
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.limit() != 0
-    }
-
-    pub fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.entries.clear();
-        self.recency.clear();
-        self.plane_refs.clear();
-        self.expandable.clear();
-        self.live.clear();
-        self.live_order.clear();
-        self.input_hashes.clear();
-        self.graph_hashes.clear();
-        self.bytes = 0;
     }
 
     pub(crate) fn get(&mut self, key: u64) -> Option<CachedOutputs> {
@@ -123,14 +84,7 @@ impl Cache {
         let tick = self.tick;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.2 = tick;
-
-            // Prefer a live device plane to uploading its history copy
-            let outputs = self
-                .live
-                .get(&key)
-                .and_then(crate::weak_outputs::WeakOutputs::upgrade)
-                .filter(|live| matches!(live.values.as_slice(), [NodeOutput::Device(_)]))
-                .unwrap_or_else(|| entry.0.clone());
+            let outputs = entry.0.clone();
             self.touch(key);
             return Some(outputs);
         }
@@ -142,31 +96,14 @@ impl Cache {
         if !self.enabled() {
             return;
         }
-        let outputs = if outputs.iter().any(|output| matches!(output, NodeOutput::Device(_) | NodeOutput::DeviceValue(_))) {
-            self.remove(key);
-            let live = CachedOutputs { values: outputs, bases: bases.clone() };
-            self.remember_live(key, &live);
-
-            // Leave room for other history entries and never trigger a download for undo
-            const MIN_HISTORY_IMAGES: usize = 32;
-
-            let [NodeOutput::Device(image)] = live.values.as_slice() else { return };
-            let Some(host) = image.ready_host() else { return };
-            if allocation(host).1 > self.limit() / MIN_HISTORY_IMAGES {
-                return;
-            }
-
-            Arc::new(vec![NodeOutput::Image(host.clone())])
-        } else {
-            outputs
-        };
         let local = outputs.iter().fold(bases.as_deref().map_or(0, std::mem::size_of_val), |size, output| size.saturating_add(output.value_bytes()));
         let mut standalone = local;
         let mut planes = Vec::new();
+        let mut seen = HashSet::new();
         for plane in outputs.iter().flat_map(NodeOutput::planes) {
             let (owner, bytes, can_grow) = allocation(plane);
             let id = owner.as_ptr().cast::<()>() as usize;
-            if !planes.iter().any(|&(other, _, _)| id == other) {
+            if seen.insert(id) {
                 standalone = standalone.saturating_add(bytes);
                 planes.push((id, bytes, can_grow.then(|| plane.clone())));
             }
@@ -253,14 +190,13 @@ impl Cache {
     fn remove(&mut self, key: u64) -> Option<CachedOutputs> {
         let (entry, local, _) = self.entries.remove(&key)?;
         self.bytes -= local;
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         for plane in entry.values.iter().flat_map(NodeOutput::planes) {
             let (owner, bytes, _) = allocation(plane);
             let id = owner.as_ptr().cast::<()>() as usize;
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 continue;
             }
-            seen.push(id);
             if let Some(refs) = self.plane_refs.get_mut(&id) {
                 *refs -= 1;
                 if *refs == 0 {

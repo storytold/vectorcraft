@@ -2,7 +2,11 @@ use crate::{Cache, Cooked, Options, prepared_graph::PreparedGraph};
 use craft_texture::Image;
 use materialcraft_core::{Connection, Graph, Node, OutputFormat, Package, Value};
 use materialcraft_nodes::ops::SWITCH_BLEND_MODE;
-use std::{collections::HashSet, sync::Mutex};
+use std::collections::HashSet;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub(crate) fn switch(node: &Node) -> bool {
     // A cropped Switch reads both branches: the background shows outside the area
@@ -103,15 +107,13 @@ pub(crate) fn eligible(
     options: &Options<'_>,
     calls: &crate::graph_calls::GraphCalls<'_>,
 ) -> bool {
-    // Editor thumbnails verify the original full-graph key, including both Switch inputs
-    !options.replay
-        && options.only.is_some()
+    options.only.is_some()
         && options.max_size != Some(1)
         && prepared.order.iter().filter_map(|&id| prepared.index.node(id)).any(switch)
         && image_only(options.registry.unwrap_or(package), package, graph, prepared, &calls.properties.image_only)
 }
 
-pub(crate) async fn properties(
+pub(crate) fn properties(
     package: &Package,
     graph_index: usize,
     source: Option<(materialcraft_core::NodeId, &crate::NodeResult)>,
@@ -122,7 +124,7 @@ pub(crate) async fn properties(
         if result.error.is_some() {
             return None;
         }
-        let (_, kind) = result.outputs.first()?.image_info()?;
+        let kind = result.outputs.first()?.kind()?;
         let image = Image::filled(1, 1, kind, [0.0; 4]).with_integer_sampling(normalized(result.base.format));
         let mut sample = result.clone();
         sample.outputs = std::sync::Arc::new(vec![crate::NodeOutput::Image(image)]);
@@ -135,35 +137,19 @@ pub(crate) async fn properties(
         .inputs
         .iter()
         .map(|(name, image)| (name.clone(), Image::filled(1, 1, image.kind(), [0.0; 4]).with_integer_sampling(image.integer_sampling())))
-        .chain(options.device_inputs.iter().filter_map(|(name, (output, _))| {
-            let crate::NodeOutput::Device(image) = output else { return None };
-            Some((name.clone(), Image::filled(1, 1, image.kind, [0.0; 4]).with_integer_sampling(true)))
-        }))
         .collect();
-    let probe = Options {
-        max_size: Some(1),
-        probe_source,
-        inputs,
-        device_inputs: Default::default(),
-        observer: None,
-        previous_sampling: None,
-        blur_executor: None,
-        device_work: None,
-        gpu_progress: None,
-        ..options.clone()
-    };
+    let pixels = options.pixels.map(|left| AtomicU64::new(left.load(Ordering::Relaxed)));
+    let probe = Options { max_size: Some(1), probe_source, inputs, pixels: pixels.as_ref(), pixel_limit_hit: None, ..options.clone() };
     // Descendant probes reuse one-texel instance outputs from this traversal, outside the document history.
-    let cooked = Box::pin(crate::graph_calls::cook_with_digests(
+    let cooked = crate::graph_calls::cook_with_digests(
         package,
         graph_index,
         &probe,
         &calls.properties.images,
-        calls.slice_ms,
         calls.digests.clone(),
         calls.properties.clone(),
-    ))
-    .await;
-    (!cooked.cancelled && cooked.nodes.values().all(|result| result.error.is_none())).then_some(cooked)
+    );
+    (!cooked.canceled && cooked.nodes.values().all(|result| result.error.is_none())).then_some(cooked)
 }
 
 fn normalized(format: OutputFormat) -> bool {
@@ -181,8 +167,6 @@ fn stored_gray(prepared: &PreparedGraph<'_>, edge: &Connection, properties: &Coo
 }
 
 pub(crate) fn apply(prepared: &mut PreparedGraph<'_>, properties: &Cooked) {
-    // The host probe already evaluated every reachable opacity, including fractional weights
-    prepared.probed_switches = true;
     for &id in &prepared.order {
         let Some(node) = prepared.index.node(id) else { continue };
         if !switch(node) || prepared.index.input_of(id, "mask").is_some() {

@@ -1,6 +1,6 @@
 use materialcraft_core::{FunctionGraph, Graph, OutputFormat, Package, ParameterInheritance, Value};
-use materialcraft_eval::{Cache, Options, cook};
 use std::sync::Mutex;
+use vectorcraft_material_eval::{Cache, Options, cook};
 
 #[test]
 fn instance_cache_respects_each_callers_ordered_ports_and_missing_outputs() {

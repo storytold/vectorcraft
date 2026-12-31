@@ -14,8 +14,9 @@ pub(crate) fn image_key(image: &Image, cache: &Mutex<Cache>) -> u64 {
     let buffer_id = buffer.as_ptr().cast::<()>() as usize;
     let shape = (image.width(), image.height(), image.channels());
     let history = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let generation = history.generation;
-    if let Some(key) = history.input_hashes.get(&buffer_id).and_then(|saved| (saved.shape == shape && saved.buffer.ptr_eq(&buffer)).then_some(saved.key)) {
+    if let Some(key) =
+        history.input_hashes.get(&buffer_id).and_then(|saved| (saved.shape == shape && saved.buffer.ptr_eq(&buffer)).then_some(saved.key))
+    {
         return key ^ hash_of(&image.integer_sampling());
     }
 
@@ -50,7 +51,7 @@ pub(crate) fn image_key(image: &Image, cache: &Mutex<Cache>) -> u64 {
 
     let key = hasher.finish();
     let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.generation != generation || !cache.enabled() {
+    if !cache.enabled() {
         return key ^ hash_of(&image.integer_sampling());
     }
     if cache.input_hashes.len() >= MAX_INPUT_FINGERPRINTS {

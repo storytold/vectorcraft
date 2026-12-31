@@ -1,6 +1,6 @@
 use crate::{ResolvedBaseParameters, parameter_function::ParameterMode};
 use materialcraft_core::{Node, OutputFormat, Package, Value, ValueType};
-use materialcraft_nodes::function::{GpuFunction, Program, compile_with_literal_inputs};
+use materialcraft_nodes::function::compile_with_literal_inputs;
 use materialcraft_nodes::{NodeDefinition, ParameterDescriptor, accepts_scalar_function, clamp_params, resolve_params};
 use std::collections::BTreeMap;
 
@@ -8,7 +8,6 @@ pub(crate) struct ResolvedParameters {
     pub values: BTreeMap<String, Value>,
     pub instance_literals: Vec<String>,
     pub dynamic_blend_opacity: bool,
-    pub gpu_functions: BTreeMap<String, (GpuFunction, Program)>,
     pub bound_image_property: bool,
 }
 
@@ -33,7 +32,6 @@ pub(crate) fn resolve_parameters(
     base: ResolvedBaseParameters,
     literal_inputs: &[String],
     mut assigned_integers: Option<&mut Vec<String>>,
-    deferred_properties: &[&str],
 ) -> Result<ResolvedParameters, String> {
     let mut parameters = match definition {
         Some(definition) if node.def != "graph_instance" => resolve_params(definition, &node.params),
@@ -88,7 +86,6 @@ pub(crate) fn resolve_parameters(
     }
 
     let mut gray_pattern_opacity = None;
-    let mut gpu_functions: BTreeMap<String, (GpuFunction, Program)> = BTreeMap::new();
     for (parameter, function) in &node.functions {
         let function_error = |error| format!("function of `{parameter}`: {error}");
         let program = compile_with_literal_inputs(function, base.seed, literal_inputs).map_err(function_error)?;
@@ -96,44 +93,27 @@ pub(crate) fn resolve_parameters(
             record_drawing_input(parameter);
         }
 
-        // A later assignment can change the inputs needed by a deferred property's
-        // host retry. Resolve earlier values before the assignment takes effect
-        if !gpu_functions.is_empty()
-            && program.exports_assignments()
-            && let Some(definition) = definition
-        {
-            for (name, (_, earlier)) in std::mem::take(&mut gpu_functions) {
-                crate::parameter_function::restore_scalar(definition, &name, &earlier, variables, base.size, &mut parameters)
-                    .map_err(|error| format!("function of `{name}`: {error}"))?;
-            }
-        }
-
         let current = parameters.get(parameter).ok_or_else(|| format!("unknown function parameter `{parameter}`"))?;
         let expected = ValueType::of(current).ok_or_else(|| format!("parameter `{parameter}` cannot have a function"))?;
         let mode = match (node.def.as_str(), parameter.as_str(), base.format) {
             ("uniform", "color", _) => ParameterMode::UniformColor,
-            ("levels", name, format) if accepts_scalar_function("levels", name) => {
-                ParameterMode::Levels { normalized: name != "in_mid" && matches!(format, OutputFormat::U8 | OutputFormat::U16 | OutputFormat::Inherit) }
-            }
+            ("levels", name, format) if accepts_scalar_function("levels", name) => ParameterMode::Levels {
+                normalized: name != "in_mid" && matches!(format, OutputFormat::U8 | OutputFormat::U16 | OutputFormat::Inherit),
+            },
             ("fx_map", "background", _) if matches!(current, Value::Float4(_)) => ParameterMode::Broadcast,
             ("fx_map", "opacity", _) if parameters.get("color_mode") == Some(&Value::Bool(false)) => ParameterMode::GrayPatternOpacity,
             _ => ParameterMode::Opaque,
         };
-        if deferred_properties.contains(&parameter.as_str())
-            && let Some(definition) = definition
-            && let Some(shader) = crate::parameter_function::material_scalar(&program, variables, base, definition, &parameters, parameter)
-        {
-            if matches!(mode, ParameterMode::UniformColor) {
-                uniform_color = None;
-            }
-            gpu_functions.insert(parameter.clone(), (shader, program));
-            parameters.remove(parameter);
-            continue;
-        }
-
-        let (value, literal) =
-            crate::parameter_function::evaluate(&program, expected, variables.to_mut(), base.size, mode, Some(current), assigned_integers.as_deref_mut())
-                .map_err(function_error)?;
+        let (value, literal) = crate::parameter_function::evaluate(
+            &program,
+            expected,
+            variables.to_mut(),
+            base.size,
+            mode,
+            Some(current),
+            assigned_integers.as_deref_mut(),
+        )
+        .map_err(function_error)?;
         if matches!(mode, ParameterMode::UniformColor) {
             uniform_color = uniform_color_operand(&value, literal);
             continue;
@@ -153,7 +133,9 @@ pub(crate) fn resolve_parameters(
         let value = if matches!((&mode, &value), (ParameterMode::Levels { .. }, Value::Float(_))) {
             value
         } else {
-            current.coerce_json(&serde_json::to_value(value).unwrap_or_default()).ok_or_else(|| format!("invalid function value for `{parameter}`"))?
+            current
+                .coerce_json(&serde_json::to_value(value).unwrap_or_default())
+                .ok_or_else(|| format!("invalid function value for `{parameter}`"))?
         };
         parameters.insert(parameter.clone(), value);
     }
@@ -179,7 +161,7 @@ pub(crate) fn resolve_parameters(
         Vec::new()
     };
 
-    Ok(ResolvedParameters { values: parameters, instance_literals: fixed, dynamic_blend_opacity, gpu_functions, bound_image_property })
+    Ok(ResolvedParameters { values: parameters, instance_literals: fixed, dynamic_blend_opacity, bound_image_property })
 }
 
 pub(crate) fn inspection_parameters(node: &Node, parameters: &mut BTreeMap<String, Value>) {

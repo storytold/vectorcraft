@@ -100,7 +100,12 @@ impl ResolvedBaseParameters {
             .map_err(|error| format!("graph {}: {error}", parameter.label().to_ascii_lowercase()))
     }
 
-    pub(crate) fn evaluate_graph_size(&mut self, graph: &Graph, options: &crate::Options<'_>, variables: &BTreeMap<String, Value>) -> Result<(), String> {
+    pub(crate) fn evaluate_graph_size(
+        &mut self,
+        graph: &Graph,
+        options: &crate::Options<'_>,
+        variables: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
         let Some(function) = &graph.output_size_function else { return Ok(()) };
         let parent = options.parent_base.map(|base| (base.size, base.size_underflow));
         let (size, size_underflow) = if graph.output_size_setting().0 == materialcraft_core::SizeMode::Absolute {
@@ -119,7 +124,12 @@ impl ResolvedBaseParameters {
         Ok(())
     }
 
-    pub(crate) fn evaluate_graph_seed(&mut self, graph: &Graph, options: &crate::Options<'_>, variables: &BTreeMap<String, Value>) -> Result<(), String> {
+    pub(crate) fn evaluate_graph_seed(
+        &mut self,
+        graph: &Graph,
+        options: &crate::Options<'_>,
+        variables: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
         let Some(function) = &graph.seed_function else { return Ok(()) };
         let parent_seed = options.parent_base.map_or(0, |base| base.seed);
         // Graph seed functions see the allocated dimensions even when descendants retain a negative size exponent.
@@ -164,7 +174,9 @@ impl ResolvedBaseParameters {
             variables.remove("$sizelog2");
         } else {
             let exponents =
-                std::array::from_fn(|axis| if self.size_underflow[axis] < 0 { self.size_underflow[axis] as f32 } else { (self.size[axis] as f32).log2() });
+                std::array::from_fn(
+                    |axis| if self.size_underflow[axis] < 0 { self.size_underflow[axis] as f32 } else { (self.size[axis] as f32).log2() },
+                );
             variables.insert("$sizelog2".into(), Value::Float2(exponents));
         }
     }
@@ -177,9 +189,9 @@ pub(crate) fn evaluate(
     variables: &mut std::borrow::Cow<'_, BTreeMap<String, Value>>,
     literal_inputs: &[String],
     mut assigned_integers: Option<&mut Vec<String>>,
-) -> Result<(ResolvedBaseParameters, BTreeMap<BaseParameter, Value>), String> {
+) -> Result<ResolvedBaseParameters, String> {
     if base.functions.is_empty() {
-        return Ok((ResolvedBaseParameters::resolve(base, input, parent), BTreeMap::new()));
+        return Ok(ResolvedBaseParameters::resolve(base, input, parent));
     }
 
     // Evaluation mutates literals while borrowing the attached function graphs
@@ -198,7 +210,6 @@ pub(crate) fn evaluate(
         pixel_ratio: base.pixel_ratio,
         pixel_ratio_mode: base.pixel_ratio_mode,
     };
-    let mut values = BTreeMap::new();
     let mut computed_size = false;
     let mut bound_size = false;
     let mut bound_seed = false;
@@ -246,13 +257,11 @@ pub(crate) fn evaluate(
             parameter.set_inheritance(&mut evaluated, parameter.inheritance(base));
             resolved = ResolvedBaseParameters::resolve(&evaluated, input, parent);
         }
-
-        values.insert(parameter, parameter.value(&evaluated));
     }
 
     resolved.scales_with_parent &= !base.functions.contains_key(&BaseParameter::OutputSize);
     resolved.dynamic_size |= computed_size;
     resolved.bound_size |= bound_size;
     resolved.bound_seed = bound_seed;
-    Ok((resolved, values))
+    Ok(resolved)
 }

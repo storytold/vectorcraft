@@ -1,6 +1,8 @@
+#![allow(clippy::unwrap_used)]
+
 use materialcraft_core::{FunctionGraph, Graph, NodeId, OutputFormat, Package, ParameterInheritance, Value};
-use materialcraft_eval::{Cache, Options, cook};
 use std::sync::Mutex;
+use vectorcraft_material_eval::{Cache, Options, cook};
 
 fn field(graph: &mut Graph, pixel_size: [f32; 2]) -> NodeId {
     let mut noise = FunctionGraph::default();

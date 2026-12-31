@@ -8,7 +8,6 @@ pub(crate) struct PreparedGraph<'a> {
     pub order: Vec<NodeId>,
     pub parent_base: crate::resolved_base_parameters::ResolvedBaseParameters,
     pub base_error: Option<(BaseParameter, String)>,
-    pub probed_switches: bool,
     // An inactive picture can still supply the primary input's drawing properties
     pub inactive: BTreeMap<NodeId, (&'a Connection, crate::ResolvedBaseParameters)>,
     instance_primaries: BTreeMap<NodeId, String>,
@@ -20,53 +19,17 @@ impl<'a> PreparedGraph<'a> {
         let index = GraphIndex::new(graph);
         let needed = options.only.as_deref().map(|roots| index.required_nodes(roots));
         let order: Vec<_> = index.topo_order().into_iter().filter(|id| needed.as_ref().is_none_or(|needed| needed.contains(id))).collect();
-        Self::prepare(package, graph, options, variables, index, order, false)
-    }
-
-    pub fn changed(
-        package: &Package,
-        graph: &'a Graph,
-        options: &crate::Options<'_>,
-        variables: &BTreeMap<String, materialcraft_core::Value>,
-        order: Vec<NodeId>,
-    ) -> Self {
-        Self::prepare(package, graph, options, variables, GraphIndex::new(graph), order, true)
-    }
-
-    fn prepare(
-        package: &Package,
-        graph: &'a Graph,
-        options: &crate::Options<'_>,
-        variables: &BTreeMap<String, materialcraft_core::Value>,
-        index: GraphIndex<'a>,
-        order: Vec<NodeId>,
-        incremental: bool,
-    ) -> Self {
         let mut ports = BTreeMap::new();
         let mut instance_primaries = BTreeMap::new();
-        let mut resolve = |id| {
-            if let Some(node) = index.node(id) {
-                ports.entry(id).or_insert_with(|| {
-                    if node.def == "graph_instance"
-                        && let Some((_, _, source)) = crate::graph_instance::resolve(options.registry.unwrap_or(package), package, node)
-                        && let Some(input) = crate::ports::instance_primary(source)
-                    {
-                        instance_primaries.insert(id, input.to_owned());
-                    }
-
-                    cook_ports(package, node, index.incoming(id).iter().copied())
-                });
-            }
-        };
         for &id in &order {
-            resolve(id);
-
-            // A changed consumer needs its clean producer's output layout
-            if incremental {
-                for edge in index.incoming(id) {
-                    resolve(edge.from);
-                }
+            let Some(node) = index.node(id) else { continue };
+            if node.def == "graph_instance"
+                && let Some((_, _, source)) = crate::graph_instance::resolve(options.registry.unwrap_or(package), package, node)
+                && let Some(input) = crate::ports::instance_primary(source)
+            {
+                instance_primaries.insert(id, input.to_owned());
             }
+            ports.insert(id, cook_ports(package, node, index.incoming(id).iter().copied()));
         }
 
         let mut parent_base = crate::resolved_base_parameters::ResolvedBaseParameters::graph(graph, options);
@@ -76,32 +39,7 @@ impl<'a> PreparedGraph<'a> {
             .and_then(|()| parent_base.evaluate_graph_seed(graph, options, variables).map_err(|error| (BaseParameter::RandomSeed, error)))
             .err();
 
-        Self { index, order, ports, instance_primaries, parent_base, base_error, probed_switches: false, inactive: BTreeMap::new() }
-    }
-
-    pub fn use_device(&self, package: &Package, graph: &Graph, options: &crate::Options<'_>, executor: &dyn materialcraft_nodes::atomic::BlurExecutor) -> bool {
-        let (w, h) = crate::node_size::limit(self.parent_base.size, options.max_size);
-        let pixels = u64::from(w) * u64::from(h);
-
-        // An incremental edit must keep the original device decision for the whole graph
-        let entire = options.session.is_some();
-        let mut passes = if entire { graph.nodes.len() } else { self.order.len() } as u64;
-        if executor.accepts_graph(pixels.saturating_mul(passes)) {
-            return true;
-        }
-
-        for node in &graph.nodes {
-            if node.def == "graph_instance" && (entire || self.ports.contains_key(&node.id)) {
-                if node.instance.as_ref().is_some_and(|instance| !instance.package.is_empty()) {
-                    return true;
-                }
-
-                if let Some((_, _, child)) = crate::graph_instance::resolve(package, package, node) {
-                    passes = passes.saturating_add(child.nodes.len() as u64);
-                }
-            }
-        }
-        executor.accepts_graph(pixels.saturating_mul(passes))
+        Self { index, order, ports, instance_primaries, parent_base, base_error, inactive: BTreeMap::new() }
     }
 
     pub fn image_edge(&self, id: NodeId, port: &str) -> Option<&'a Connection> {
@@ -114,22 +52,18 @@ impl<'a> PreparedGraph<'a> {
     }
 
     /// Finish long input chains first, keeping independent full-resolution intermediates out of each other's way.
-    pub fn group_dependencies(&mut self, nested: bool) {
+    pub fn group_dependencies(&mut self) {
         let mut rank = BTreeMap::new();
         for &id in &self.order {
             let before = self.dependencies(id).filter_map(|edge| rank.get(&edge.from)).copied().max().unwrap_or(0usize);
 
             // A reference holds its arguments and all requested outputs until return
             // Finish wider operations early so their inputs can retire before a sibling starts
-            let weight = if nested { self.dependencies(id).count().max(1) } else { 1 };
-            rank.insert(id, before.saturating_add(weight));
+            rank.insert(id, before.saturating_add(self.dependencies(id).count().max(1)));
         }
+        self.order.sort_by_key(|id| rank.get(id));
 
-        if nested {
-            self.order.sort_by_key(|id| rank.get(id));
-        }
-
-        // Visit only this cook's pruned or dirty nodes, starting from the sinks
+        // Visit only this cook's pruned nodes, starting from the sinks
         let mut seen = BTreeSet::new();
         let mut stack = Vec::new();
         let mut order = Vec::with_capacity(self.order.len());
@@ -184,7 +118,7 @@ impl<'a> PreparedGraph<'a> {
             .ports(id)
             .0
             .iter()
-            .filter(|port| port.kind != materialcraft_nodes::PortKind::Value && primary.is_none_or(|primary| port.id == primary))
+            .filter(|port| port.image && primary.is_none_or(|primary| port.id == primary))
             .find_map(|port| self.source_base(id, &port.id, cooked))?;
 
         // Only bypassed generators take their image dimensions from the input

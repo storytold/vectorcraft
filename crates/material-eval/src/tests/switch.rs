@@ -1,5 +1,8 @@
-use super::*;
-use materialcraft_core::{FunctionGraph, OutputFormat, SizeMode, ValueType};
+use super::{instancing, no_res};
+use crate::{Cache, Options, cook};
+use craft_texture::Image;
+use materialcraft_core::{FunctionGraph, Graph, OutputFormat, Package, SizeMode, Value, ValueType};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn a_switch_requests_just_its_selected_pixels_and_keeps_the_other_inputs_properties() {
@@ -121,73 +124,7 @@ fn quality_switch_skips_only_unrequested_blur_passes_and_reactivates_edited_inpu
 }
 
 #[test]
-fn preview_replay_keeps_the_full_graph_switch_key() {
-    let mut graph = Graph::new("Preview");
-    graph.size = [4; 2];
-    let switch = graph.add_node("blend", [0.0; 2]);
-    graph.node_mut(switch).unwrap().params.insert("mode".into(), Value::Enum(7));
-    for (port, level) in [("background", 0.25), ("foreground", 0.75)] {
-        let source = graph.add_node("uniform", [0.0; 2]);
-        let node = graph.node_mut(source).unwrap();
-        node.params.insert("color_mode".into(), Value::Bool(false));
-        node.params.insert("color".into(), Value::Color([level; 4]));
-        graph.connect(source, "output", switch, port).unwrap();
-    }
-
-    let mut package = Package::new("Preview");
-    package.graphs.push(graph);
-    let cache = Mutex::new(Cache::new(0));
-    let mut options = Options::new(&no_res);
-    let full = cook(&package, 0, &options, &cache);
-    options.only = Some(vec![switch]);
-    options.replay = true;
-    let replay = cook(&package, 0, &options, &cache);
-
-    assert_eq!(replay.nodes[&switch].key, full.nodes[&switch].key);
-    assert_eq!(replay.image(switch, 0).unwrap(), full.image(switch, 0).unwrap());
-}
-
-#[test]
-fn a_resident_result_reuses_unchanged_work_and_distinguishes_swapped_inputs() {
-    use materialcraft_nodes::atomic::{BlurAxis, BlurExecution, BlurExecutor, GrayFilter};
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-    // A zero-displacement warp over constant planes isolates cache and routing behavior
-    struct Device(AtomicUsize);
-    impl BlurExecutor for Device {
-        fn execute(&self, _: &Image, _: &[BlurAxis], _: OutputFormat, _: Option<&AtomicBool>) -> Option<(Image, BlurExecution)> {
-            None
-        }
-
-        fn gray_filters(&self, inputs: &[&Image], filters: &[GrayFilter], _: Option<&AtomicBool>) -> Option<(Image, BlurExecution)> {
-            let [GrayFilter::DirectionalWarp { source, sampling, .. }, GrayFilter::Switch { foreground, background, opacity, destination }] = filters else {
-                return None;
-            };
-            assert_eq!(sampling.step, [0.0; 2]);
-            let plane = |slot: usize| inputs.get(slot).copied().unwrap_or(inputs[*source]);
-            let value =
-                materialcraft_nodes::ops::blend_px(7, plane(*background).get(0, 0, false), plane(*foreground).get(0, 0, false), *opacity, 0, false, true);
-            let image = materialcraft_nodes::output_precision::apply(Image::filled(inputs[0].width(), inputs[0].height(), Kind::Gray, value), *destination);
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Some((
-                image,
-                BlurExecution {
-                    adapter: "test".into(),
-                    dispatches: 2,
-                    input_upload_bytes: 0,
-                    reused_input_bytes: 0,
-                    device_copy_bytes: 0,
-                    readback_bytes: 0,
-                    window_uploads: 0,
-                    setup_ms: 0.0,
-                    encode_ms: 0.0,
-                    submit_to_host_ms: 0.0,
-                    device_pass_ms: None,
-                },
-            ))
-        }
-    }
-
+fn a_partial_cook_distinguishes_swapped_switch_inputs() {
     let mut graph = Graph::new("Warp and switch");
     graph.size = [3; 2];
     graph.format = OutputFormat::U16;
@@ -209,27 +146,21 @@ fn a_resident_result_reuses_unchanged_work_and_distinguishes_swapped_inputs() {
     let mut package = Package::new("Resident");
     package.graphs.push(graph);
     let cache = Mutex::new(Cache::default());
-    let device = Device(AtomicUsize::new(0));
     let mut options = Options::new(&no_res);
     options.depth = 1;
     options.only = Some(vec![out]);
-    options.blur_executor = Some(&device);
 
-    for (fg, bg, submissions) in [(warp, b, 1), (warp, b, 1), (b, warp, 2), (warp, b, 2)] {
+    for (fg, bg) in [(warp, b), (warp, b), (b, warp), (warp, b)] {
         package.graphs[0].connect(fg, "output", switch, "foreground").unwrap();
         package.graphs[0].connect(bg, "output", switch, "background").unwrap();
         let reference = cook(&package, 0, &Options::new(&no_res), &Mutex::new(Cache::new(0)));
-        let before = device.0.load(Ordering::Relaxed);
         let result = cook(&package, 0, &options, &cache);
-        assert_eq!(result.image(out, 0), reference.image(out, 0));
-        assert_eq!(device.0.load(Ordering::Relaxed), submissions);
-        assert_eq!(result.gpu_work.dispatches, if submissions == before { 0 } else { 2 });
+        assert_eq!(result.image(out, 0).unwrap(), reference.image(out, 0).unwrap());
     }
 
     options.only = Some(vec![out, warp]);
     let requested = cook(&package, 0, &options, &cache);
     assert!(requested.image(warp, 0).is_some());
-    assert_eq!(device.0.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -245,14 +176,14 @@ fn switch_property_probes_share_instance_digests_with_the_pixel_cook() {
     let mut package = Package::new("Nested switch");
     package.graphs.extend([parent, leaf]);
     let options = Options { only: Some(vec![blend]), ..Options::new(&no_res) };
-    let calls = crate::graph_calls::GraphCalls::for_graph(&package.graphs[0], &[], Default::default(), Default::default());
+    let calls = crate::graph_calls::GraphCalls::default();
     let prepared = crate::prepared_graph::PreparedGraph::new(&package, &package.graphs[0], &options, &Default::default());
     assert!(crate::switch_plan::eligible(&package, &package.graphs[0], &prepared, &options, &calls));
-    assert!(pollster::block_on(crate::switch_plan::properties(&package, 0, None, &options, &calls)).is_some());
+    assert!(crate::switch_plan::properties(&package, 0, None, &options, &calls).is_some());
     let hashed = calls.digests.lock().unwrap().bodies_hashed;
     assert!(hashed > 0);
     let cache = Mutex::new(Cache::default());
-    let cooked = pollster::block_on(calls.drive(crate::graph_execution::cook_graph(&package, 0, &options, &cache, &calls), &cache));
+    let cooked = crate::graph_calls::cook_with_digests(&package, 0, &options, &cache, calls.digests.clone(), calls.properties.clone());
     assert!(cooked.nodes[&blend].error.is_none());
     assert_eq!(calls.digests.lock().unwrap().bodies_hashed, hashed);
 }
@@ -284,7 +215,7 @@ fn nested_fractional_switches_share_property_frames_with_later_probes() {
     let expected = cook(&package, 0, &options, &history);
     options.only = Some(vec![root]);
     let properties = Arc::new(crate::switch_plan::PropertyCache::default());
-    let result = pollster::block_on(crate::graph_calls::cook_with_digests(&package, 0, &options, &history, None, Default::default(), properties.clone()));
+    let result = crate::graph_calls::cook_with_digests(&package, 0, &options, &history, Default::default(), properties.clone());
     assert!(result.nodes.values().all(|n| n.error.is_none()));
     assert_eq!(result.image(root, 0).unwrap(), expected.image(root, 0).unwrap());
     assert!(properties.frames.load(std::sync::atomic::Ordering::Relaxed) <= 3 * LEVELS);
@@ -309,7 +240,8 @@ fn switch_skips_unselected_transforms_but_keeps_their_validation() {
     });
     let mut package = Package::new("Transforms");
     package.graphs.push(graph);
-    let history = Mutex::new(Cache::new(0));
+    // With a cache, the result keeps the small images that led to the requested node
+    let history = Mutex::new(Cache::default());
     let mut options = Options::new(&no_res);
     options.inputs.insert("source".into(), Image::gray(16, 16, |x, _| x as f32 / 16.0));
     for opacity in [0.0, 0.5, 1.0] {
@@ -338,7 +270,11 @@ fn nested_switch_reuses_the_pattern_and_skips_unrequested_transformed_levels() {
     let pattern = graph.add_node("fx_map", [0.0; 2]);
     let mut drawing = PatternGraph::with_root(PatternNodeKind::Quadrant);
     drawing.nodes[0].parameters.insert("patterntype".into(), Value::Int(2));
-    graph.node_mut(pattern).unwrap().params.extend([("pattern".into(), Value::PatternGraph(Box::new(drawing))), ("color_mode".into(), Value::Bool(false))]);
+    graph
+        .node_mut(pattern)
+        .unwrap()
+        .params
+        .extend([("pattern".into(), Value::PatternGraph(Box::new(drawing))), ("color_mode".into(), Value::Bool(false))]);
     let transform = graph.add_node("transformation", [0.0; 2]);
     let gradient = graph.add_node("gradient_map", [0.0; 2]);
     graph.node_mut(gradient).unwrap().params.insert("color_mode".into(), Value::Bool(false));
@@ -365,13 +301,14 @@ fn nested_switch_reuses_the_pattern_and_skips_unrequested_transformed_levels() {
     package.graphs.push(graph);
     let history = Mutex::new(Cache::default());
     let mut options = Options { depth: 1, ..Options::new(&no_res) };
-    for (detail, preview) in [(1.0, false), (1.0, true), (0.0, false), (0.5, false)] {
+    for (detail, preview, nodes) in [(1.0, false, 4), (1.0, true, 6), (0.0, false, 6), (0.5, false, 7)] {
         options.overrides.insert("Detail".into(), Value::Float(detail));
         options.only = None;
         let reference = cook(&package, 0, &options, &Mutex::new(Cache::new(0)));
         options.only = Some(if preview { vec![output, gradient] } else { vec![output] });
         let result = cook(&package, 0, &options, &history);
-        assert!(result.nodes.values().all(|node| node.error.is_none()));
+        let errors: Vec<_> = result.nodes.values().map(|node| node.error.as_deref()).collect();
+        assert_eq!(errors, vec![None; nodes]);
         assert_eq!(result.image(output, 0).unwrap(), reference.image(output, 0).unwrap());
         assert_eq!(result.nodes[&switch].base.format, reference.nodes[&switch].base.format);
         assert_eq!(result.nodes[&switch].base.size, reference.nodes[&switch].base.size);
@@ -386,4 +323,47 @@ fn nested_switch_reuses_the_pattern_and_skips_unrequested_transformed_levels() {
     package.graphs[0].node_mut(transform).unwrap().params.insert("matrix".into(), Value::Float4([0.0; 4]));
     let invalid = cook(&package, 0, &options, &history);
     assert!(invalid.nodes[&transform].error.is_some());
+}
+
+#[test]
+fn switch_probes_leave_the_exact_drawing_budget_available() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let mut graph = Graph::new("Budgeted switch");
+    graph.size = [3; 2];
+    graph.format = OutputFormat::U16;
+    let fg = graph.add_node("uniform", [0.0; 2]);
+    let bg = graph.add_node("uniform", [0.0; 2]);
+    let blend = graph.add_node("blend", [0.0; 2]);
+    for (id, gray) in [(fg, 1.0), (bg, 0.0)] {
+        let node = graph.node_mut(id).unwrap();
+        node.params.extend([("color_mode".into(), Value::Bool(false)), ("color".into(), Value::Color([gray; 4]))]);
+    }
+    graph.node_mut(blend).unwrap().params.extend([("mode".into(), Value::Enum(7)), ("opacity".into(), Value::Float(0.5))]);
+    graph.connect(fg, "output", blend, "foreground").unwrap();
+    graph.connect(bg, "output", blend, "background").unwrap();
+    let mut package = Package::new("Budget");
+    package.graphs.push(graph);
+
+    let reference = cook(&package, 0, &Options::new(&no_res), &Mutex::new(Cache::new(0)));
+    let expected = reference.image(blend, 0).unwrap();
+    let pixels = AtomicU64::new(u64::from(expected.width()) * u64::from(expected.height()) * 3);
+    let hit = AtomicBool::new(false);
+    let mut options = Options { only: Some(vec![blend]), pixels: Some(&pixels), pixel_limit_hit: Some(&hit), ..Options::new(&no_res) };
+    let actual = cook(&package, 0, &options, &Mutex::new(Cache::new(0)));
+    assert_eq!(actual.image(blend, 0).unwrap(), expected);
+    assert!(actual.nodes[&blend].error.is_none());
+    assert_eq!(pixels.load(Ordering::Relaxed), 0);
+    assert!(!hit.load(Ordering::Relaxed));
+
+    let pixels = AtomicU64::new(1);
+    options.pixels = Some(&pixels);
+    let calls = crate::graph_calls::GraphCalls::default();
+    assert!(crate::switch_plan::properties(&package, 0, None, &options, &calls).is_none());
+    assert_eq!(pixels.load(Ordering::Relaxed), 1);
+    assert!(!hit.load(Ordering::Relaxed));
+
+    let short = cook(&package, 0, &options, &Mutex::new(Cache::new(0)));
+    assert!(hit.load(Ordering::Relaxed));
+    assert_eq!(short.nodes[&fg].error.as_deref(), Some(crate::TOO_MANY_PIXELS));
 }

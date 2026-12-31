@@ -1,5 +1,5 @@
 mod font_resource;
-mod material_outputs;
+mod limits;
 mod switch;
 
 use crate::{cache_key::graph_tree_hash, graph_instance::instances_reach};
@@ -49,26 +49,6 @@ fn cooks_and_caches() {
 
     assert!(c.nodes[&noise].cached && !c.nodes[&blur].cached && !c.nodes[&out].cached);
     assert_eq!(outputs(&p.graphs[0], &c).len(), 1);
-}
-
-#[test]
-fn a_superseding_edit_reuses_nodes_that_finished_before_cancellation() {
-    use std::sync::atomic::AtomicBool;
-
-    let (mut package, source, blur, output) = sample();
-    let cache = Mutex::new(Cache::default());
-    let stop = AtomicBool::new(false);
-    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &|id, _| stop.store(id == source, Ordering::Relaxed) };
-    let options = Options { cancel: Some(&stop), observer: Some(&observer), ..Options::new(&no_res) };
-    let cancelled = cook(&package, 0, &options, &cache);
-    assert!(cancelled.cancelled && cancelled.nodes.contains_key(&source));
-
-    package.graphs[0].node_mut(blur).unwrap().params.insert("intensity".into(), Value::Float(5.0));
-    let options = Options::new(&no_res);
-    let retry = cook(&package, 0, &options, &cache);
-    assert!(retry.nodes[&source].cached && !retry.nodes[&blur].cached);
-    let fresh = cook(&package, 0, &options, &Mutex::new(Cache::new(0)));
-    assert_eq!(retry.image(output, 0).unwrap().data(), fresh.image(output, 0).unwrap().data());
 }
 
 #[test]
@@ -147,6 +127,7 @@ fn subtexel_size_exponents_survive_allocation_and_cache_reuse() {
     for (offset, first, log, next_width) in [(-8, -2147483648.0, -1.0, 4), (-9, 1073741824.0, -2.0, 2), (-10, 536870912.0, -3.0, 1)] {
         package.graphs[0].node_mut(processor).unwrap().base.size = [offset, -2];
         let cooked = cook(&package, 0, &Options::new(&no_res), &cache);
+        assert_eq!(cooked.nodes.len(), 2);
         assert!(cooked.nodes.values().all(|result| result.error.is_none() && !result.cached));
         let image = cooked.image(processor, 0).unwrap();
         assert_eq!((image.width(), image.height()), (1, 32));
@@ -223,6 +204,7 @@ fn material_overrides_skip_bound_preview_decodes_and_release_buffers() {
         drop(result);
         drop(options);
 
+        assert_eq!(supplied_buffers.len(), 2);
         assert!(supplied_buffers.iter().all(|buffer| buffer.upgrade().is_none()));
     }
 
@@ -279,6 +261,7 @@ fn selected_outputs_decode_only_reachable_input_previews() {
             }
         }
         let buffers = buffers.into_inner().unwrap();
+        assert_eq!(buffers.len(), 1);
         assert!(buffers.iter().all(|buffer| buffer.upgrade().is_none()));
         counts.push((buffers.len(), peak_planes.into_inner()));
     }
@@ -402,7 +385,8 @@ fn typed_instance_ports_preserve_explicit_arguments_and_wire_fallbacks() {
         if wired {
             package.graphs[0].connect(wire, "output", instance, "count").unwrap();
         }
-        for (literal, function, expected) in [(None, false, if wired { 9 } else { 5 }), (Some(0), false, 0), (Some(-3), false, -3), (None, true, -12)] {
+        for (literal, function, expected) in [(None, false, if wired { 9 } else { 5 }), (Some(0), false, 0), (Some(-3), false, -3), (None, true, -12)]
+        {
             let node = package.graphs[0].node_mut(instance).unwrap();
             node.params.remove("count");
             node.functions.remove("count");
@@ -414,7 +398,11 @@ fn typed_instance_ports_preserve_explicit_arguments_and_wire_fallbacks() {
             }
             let cooked = cook(&package, 0, &options, &cache);
             assert_eq!(cooked.nodes[&instance].error, None);
-            assert_eq!(cooked.nodes[&instance].outputs[0].as_value(), Some(&Value::Int(expected)), "wire {wired}, stored {literal:?}, function {function}");
+            assert_eq!(
+                cooked.nodes[&instance].outputs[0].as_value(),
+                Some(&Value::Int(expected)),
+                "wire {wired}, stored {literal:?}, function {function}"
+            );
         }
     }
 }
@@ -435,8 +423,8 @@ fn cached_instances_distinguish_fixed_and_bound_integer_arguments() {
         default: Value::Int(0),
         description: String::new(),
         group: String::new(),
-        editor: None,
         clamp: false,
+        editor: None,
         step: None,
         min: -8.0,
         max: 8.0,
@@ -495,9 +483,9 @@ fn assert_instance_angle_precision(argument: Value) {
         default: argument.clone(),
         connectable: false,
         clamp: false,
+        editor: None,
         description: String::new(),
         group: String::new(),
-        editor: None,
         step: None,
         min: -2.0,
         max: 2.0,
@@ -817,9 +805,11 @@ fn box_blur_uses_the_resolved_pixel_size_on_each_axis() {
     let mut options = Options::new(&no_res);
     options.inputs.insert("input".into(), Image::gray(32, 32, |x, y| f32::from(x == 16 && y == 16)));
     let cache = Mutex::new(Cache::default());
-    for (size, expected) in
-        [([64.0, 64.0], [1.0 / 256.0, 1.0 / 512.0, 1.0 / 512.0]), ([1.0, 64.0], [1.0 / 16.0, 0.0, 1.0 / 32.0]), ([64.0, 1.0], [1.0 / 16.0, 1.0 / 32.0, 0.0])]
-    {
+    for (size, expected) in [
+        ([64.0, 64.0], [1.0 / 256.0, 1.0 / 512.0, 1.0 / 512.0]),
+        ([1.0, 64.0], [1.0 / 16.0, 0.0, 1.0 / 32.0]),
+        ([64.0, 1.0], [1.0 / 16.0, 1.0 / 32.0, 0.0]),
+    ] {
         let base = &mut package.graphs[0].node_mut(blur).unwrap().base;
         base.functions.insert(BaseParameter::PixelSize, FunctionGraph::constant(Value::Float2(size)));
         let result = cook(&package, 0, &options, &cache);
@@ -942,6 +932,7 @@ fn filters_sample_bound_integer_bitmaps_at_the_source_depth() {
         options.inputs.insert("input".into(), image.with_integer_sampling(true));
         for _ in 0..2 {
             let result = cook(&package, 0, &options, &cache);
+            assert_eq!(result.nodes.len(), 3);
             assert!(result.nodes.values().all(|node| node.error.is_none()));
             assert_eq!(result.image(transform, 0).unwrap().get_gray(0, 0, false).to_bits(), expected);
             if depth == U8 && bridge == F16 {
@@ -1008,6 +999,7 @@ fn pattern_mips_of_a_resized_bitmap_preserve_the_measured_impulse() {
     let cache = Mutex::new(Cache::default());
     for expected in [[0, 2048, 12288, 2048, 0], [0, 1280, 5632, 1280, 0]] {
         let result = cook(&package, 0, &options, &cache);
+        assert_eq!(result.nodes.len(), 2);
         assert!(result.nodes.values().all(|node| node.error.is_none()));
         let image = result.image(stamp, 0).unwrap();
         let levels = [30, 31, 32, 33, 34].map(|y| (image.get_gray(7, y, false) * 65535.0).round() as u16);
@@ -1059,7 +1051,11 @@ fn switch_color_storage_depends_on_whether_opacity_reads_a_graph_parameter() {
                 assert_eq!(cooked.nodes[&blend].parameters["mode"], Value::Enum(7));
                 let image = cooked.image(blend, 0).unwrap();
                 let zero = if bound { 0.0_f32 } else { -0.0 };
-                assert_eq!(image.get(0, 0, false).map(f32::to_bits), [level, zero, -0.25, zero].map(f32::to_bits), "{format:?} {opacity} bound {bound}");
+                assert_eq!(
+                    image.get(0, 0, false).map(f32::to_bits),
+                    [level, zero, -0.25, zero].map(f32::to_bits),
+                    "{format:?} {opacity} bound {bound}"
+                );
                 assert_eq!(image.get(1, 0, false).map(f32::to_bits), [-level, -0.0, -0.25, -0.0].map(f32::to_bits));
                 let tiny = if !bound && format == OutputFormat::F32 { f32::from_bits(0x8000_0001) } else { zero };
                 assert_eq!(image.get(2, 0, false).map(f32::to_bits), [tiny, level, 0.125, zero].map(f32::to_bits));
@@ -1099,6 +1095,7 @@ fn blend_preserves_the_selected_texture_levels_at_matching_precision() {
             node.functions.remove("opacity");
         }
         let result = cook(&package, 0, &options, &cache);
+        assert_eq!(result.nodes.len(), 3);
         assert!(result.nodes.values().all(|node| node.error.is_none()));
         let image = result.image(stamp, 0).unwrap();
         let levels = [30, 31, 32, 33, 34].map(|y| (image.get_gray(7, y, false) * 65535.0).round() as u16);
@@ -1422,6 +1419,7 @@ fn half_blends_store_integer_inputs_on_different_size_paths() {
         }
         graph.node_mut(blend).unwrap().base.size_mode = if inherit { SizeMode::RelativeToInput } else { SizeMode::RelativeToParent };
         let result = cook(&package, 0, &options, &cache);
+        assert_eq!(result.nodes.len(), 4);
         assert!(result.nodes.values().all(|node| node.error.is_none()));
         let pixels = result.image(blend, 0).unwrap();
         assert_eq!([0, 1].map(|x| pixels.get_gray(x, 0, false).to_bits()), expected);
@@ -1459,12 +1457,14 @@ fn half_pattern_backgrounds_store_integer_inputs_on_different_size_paths() {
     let fixed = FunctionGraph::constant(Value::Int2([0, 0]));
     let system = unchanged_size_after_read("get_float2", "$sizelog2");
     let exposed = unchanged_size_after_read("get_float1", "gain");
-    for (source_size, draw_size, expected) in [(&fixed, &system, 1864.0), (&fixed, &exposed, 1863.0), (&exposed, &fixed, 1863.0), (&exposed, &exposed, 1864.0)]
+    for (source_size, draw_size, expected) in
+        [(&fixed, &system, 1864.0), (&fixed, &exposed, 1863.0), (&exposed, &fixed, 1863.0), (&exposed, &exposed, 1864.0)]
     {
         for (id, size) in [(background, source_size), (draw, draw_size)] {
             package.graphs[0].node_mut(id).unwrap().base.functions.insert(BaseParameter::OutputSize, size.clone());
         }
         let result = cook(&package, 0, &options, &cache);
+        assert_eq!(result.nodes.len(), 2);
         assert!(result.nodes.values().all(|node| node.error.is_none()));
         assert_eq!(result.image(draw, 0).unwrap().get_gray(8, 8, false), expected / 8192.0);
     }
@@ -1529,6 +1529,7 @@ fn untiled_pattern_backgrounds_sample_directly_on_the_same_size_path() {
         for (format, x, expected) in [(OutputFormat::U8, 2, byte / 255.0), (OutputFormat::F16, 4, half)] {
             package.graphs[0].node_mut(draw).unwrap().base.format = format;
             let result = cook(&package, 0, &options, &cache);
+            assert_eq!(result.nodes.len(), 4);
             assert!(result.nodes.values().all(|node| node.error.is_none()));
             let pixels = result.image(draw, 0).unwrap();
             assert_eq!(pixels.get_gray(x, 2, false), expected, "{format:?}");
@@ -1550,6 +1551,7 @@ fn untiled_pattern_backgrounds_sample_directly_on_the_same_size_path() {
     for (source_tiling, byte) in [([true, false], 149.0), ([false, true], 150.0)] {
         package.graphs[0].node_mut(input).unwrap().base.tiling = source_tiling;
         let result = cook(&package, 0, &options, &cache);
+        assert_eq!(result.nodes.len(), 4);
         assert!(result.nodes.values().all(|node| node.error.is_none()));
         assert_eq!(result.image(draw, 0).unwrap().get_gray(2, 2, false), byte / 255.0);
     }
@@ -1588,6 +1590,7 @@ fn connected_input_sizes_share_the_last_two_dimensional_filter_pass() {
         let result = cook(&package, 0, &options, &cache);
         assert_eq!(result.nodes[&instance].error, None);
         let image = result.image(instance, 0).unwrap();
+        assert_eq!(image.data().len(), 512);
         assert_eq!((image.width(), image.height()), (16, 8));
         assert!(
             image.data().as_chunks::<4>().0.iter().all(|&pixel| pixel == [red, green, -red, -green]),
@@ -1851,6 +1854,7 @@ fn input_change_recooks_only_readers() {
     opts.overrides.insert("a".into(), Value::Float(0.25));
     let first = cook(&p, 0, &opts, cache);
 
+    assert_eq!(first.nodes.len(), 4);
     assert!(first.nodes.values().all(|r| r.error.is_none() && !r.cached));
     opts.overrides.insert("a".into(), Value::Float(0.75));
     let second = cook(&p, 0, &opts, cache);
@@ -1873,21 +1877,13 @@ fn a_nested_cook_releases_oversized_host_inputs_after_their_last_reader() {
     options.depth = 1;
     options.only = Some(vec![output, second]);
     let cache = Mutex::new(Cache::new(1));
-    let produced = Mutex::new(None);
-    let finished = |id, result: &NodeResult| {
-        if id == source {
-            *produced.lock().unwrap() = Some(Arc::downgrade(&result.outputs));
-        }
-    };
-    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finished };
-    options.observer = Some(&observer);
     let cooked = cook(&package, 0, &options, &cache);
 
     for id in [output, second] {
         assert_eq!(cooked.image(id, 0).unwrap(), reference.image(id, 0).unwrap());
     }
     assert!(!cooked.nodes.contains_key(&filter));
-    assert!(produced.lock().unwrap().as_ref().unwrap().upgrade().is_none());
+    assert!(!cooked.nodes.contains_key(&source));
 }
 
 #[test]
@@ -1941,78 +1937,7 @@ fn cached_input_fingerprint_tracks_copy_on_write_and_shape() {
     let reshaped = image_key(&image, &cache);
 
     assert_ne!(reshaped, changed);
-
-    cache.lock().unwrap().clear();
-
-    assert_eq!(image_key(&image, &cache), reshaped);
-}
-
-#[test]
-fn preview_preserves_adjacent_lookup_samples_inside_an_instance() {
-    use materialcraft_core::{FunctionGraph, Resource, ResourceBytes, SizeMode};
-
-    // Like the 3D Perlin table, the whole strip fits in a 128-square preview but its width does not
-    let (mut parent, instance) = instancing("Parent", "Lookup");
-    parent.size = [7, 7];
-    let mut child = Graph::new("Lookup");
-    child.size = [7, 7];
-    let bitmap = child.add_node("bitmap", [0.0; 2]);
-    let table = child.node_mut(bitmap).unwrap();
-    table.base.size_mode = SizeMode::Absolute;
-    table.base.size = [10, 4];
-    table.params.insert("resource".into(), Value::Text("table".into()));
-    table.params.insert("color_mode".into(), Value::Bool(false));
-    let output = child.add_node("output", [0.0; 2]);
-    let reader = child.add_node("pixel_processor", [0.0; 2]);
-    let mut function = FunctionGraph::default();
-    let [first, second] = [0.5, 1.5].map(|x| {
-        let pos = function.add_constant(Value::Float2([x / 1024.0, 0.5]));
-        function.add("samplelum", &[pos], Some(Value::Int2([0, 0])))
-    });
-    function.output = Some(function.add("sub", &[second, first], None));
-    let pixel = child.node_mut(reader).unwrap();
-    pixel.base.size_mode = SizeMode::RelativeToParent;
-    pixel.params.insert("function".into(), Value::Function(Box::new(function)));
-    pixel.params.insert("color_mode".into(), Value::Bool(false));
-    child.connect(bitmap, "output", reader, "input0").unwrap();
-    child.connect(reader, "output", output, "input").unwrap();
-    let mut package = Package::new("Lookup preview");
-    package.graphs.extend([parent, child]);
-    package.resources.push(Resource::new("table", "table.bin", ResourceBytes::new(vec![1])));
-    let decode = |_: &str| Some(Image::gray(1024, 16, |x, _| (x % 2) as f32).with_integer_sampling(true));
-    let mut options = Options::new(&decode);
-    options.only = Some(vec![instance]);
-    let cache = Mutex::new(Cache::default());
-    let sample = |options: &Options<'_>| {
-        let cooked = cook(&package, 0, options, &cache);
-        assert_eq!(cooked.nodes[&instance].error, None);
-        cooked.image(instance, 0).unwrap().get_gray(0, 0, false)
-    };
-
-    // The same cache must distinguish a strict cap from a draft that can keep the original table
-    let full = sample(&options);
-    options.max_size = Some(128);
-
-    assert!(sample(&options) < full);
-
-    options.preserve_preview_lookups = true;
-    assert_eq!(sample(&options), full);
-
-    options.preserve_preview_lookups = false;
-    assert!(sample(&options) < full);
-
-    // The bitmap itself still respects the cap when requested directly or too large for the budget
-    options.preserve_preview_lookups = true;
-    options.only = Some(vec![bitmap, reader]);
-    let selected = cook(&package, 1, &options, &cache);
-
-    assert_eq!(selected.image(bitmap, 0).unwrap().width(), 128);
-
-    options.only = Some(vec![reader]);
-    options.max_size = Some(64);
-    let small = cook(&package, 1, &options, &cache);
-
-    assert_eq!(small.image(bitmap, 0).unwrap().width(), 64);
+    assert_eq!(image_key(&image, &Mutex::new(Cache::default())), reshaped);
 }
 
 #[test]
@@ -2207,15 +2132,16 @@ fn cooked_parameters_retain_values_without_processor_graph_copies() {
 
     let results = [cook(&package, 0, &Options::new(&no_res), &cache), cook(&package, 0, &Options::new(&no_res), &cache)];
 
+    assert_eq!(results[1].nodes.len(), 13);
     assert!(results[1].nodes.values().all(|result| result.cached));
     for result in results {
         for (owner, node) in &result.nodes {
             assert_eq!(node.error, None);
-            assert!(
-                node.parameters.values().all(|value| materialcraft_core::ValueType::of(value).is_some()),
-                "cooked previews must not retain authoring graphs"
-            );
-            if *owner != scalar {
+            if *owner == scalar {
+                assert_eq!(node.parameters.len(), 2);
+                assert!(node.parameters.values().all(|value| materialcraft_core::ValueType::of(value).is_some()));
+            } else {
+                assert!(node.parameters.is_empty(), "cooked previews must not retain authoring graphs");
                 assert_eq!(result.value(*owner, 0), Some(&Value::Float(8.25)));
             }
         }
@@ -2316,23 +2242,12 @@ fn enabled_nodes_resolve_size_from_the_graph_or_their_primary_image() {
             assert_eq!(result.base.pixel_ratio, 1);
             assert_eq!(result.base.pixel_size, [0.25, 0.5]);
 
-            if !dynamic {
-                assert_eq!(
-                    node_size(&package.graphs[0], materialcraft_nodes::find(definition), package.graphs[0].node(generator).unwrap(), Some((32, 64)), Some(16)),
-                    preview
-                );
-            }
-
             package.graphs[0].node_mut(generator).unwrap().disabled = true;
             let cooked = cook(&package, 0, &options, &cache);
 
             assert_eq!(cooked.nodes[&generator].error, None);
             assert_eq!(cooked.nodes[&generator].base.size, cooked.nodes[&background].base.size);
             assert_eq!(cooked.image(generator, 0).map(|image| (image.width(), image.height())), Some((8, 16)));
-            assert_eq!(
-                node_size(&package.graphs[0], materialcraft_nodes::find(definition), package.graphs[0].node(generator).unwrap(), Some((32, 64)), Some(16)),
-                (8, 16)
-            );
         }
     }
 }
@@ -2526,8 +2441,8 @@ fn graph_seed_functions_use_the_child_argument_before_cooking_its_nodes() {
         min: -20.0,
         max: 20.0,
         clamp: false,
-        step: None,
         editor: None,
+        step: None,
         description: String::new(),
         group: String::new(),
         options: Vec::new(),
@@ -2631,7 +2546,11 @@ fn nested_blurs_filter_the_original_caller_texture() {
         assert_eq!(cooked.nodes[&instance].error, None);
         let result = cooked.image(instance, 0).unwrap();
         let expected = cooked.image(direct, 0).unwrap();
-        assert!(result.data().iter().zip(expected.data()).all(|(a, b)| a.to_bits() == b.to_bits()), "{filter}");
+        assert_eq!(expected.data().len(), 256, "{filter}");
+        assert_eq!(result.data().len(), 256, "{filter}");
+        for (actual, expected) in result.data().iter().zip(expected.data()) {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{filter}");
+        }
     }
 }
 
@@ -2647,9 +2566,12 @@ fn relative_graph_size_offsets_resolve_before_the_children_at_each_instance() {
     pkg.graphs.extend([parent, child]);
     let cache = Mutex::new(Cache::default());
     use materialcraft_core::GraphSizeOffset::{Input, Parent};
-    for (offset, node_offset, expected) in
-        [(Parent([-1, 1]), [0, 0], [16, 32]), (Input([1, -1]), [0, 0], [64, 8]), (Parent([-7, 0]), [3, 0], [2, 16]), (Input([0, 0]), [0, 0], [32, 16])]
-    {
+    for (offset, node_offset, expected) in [
+        (Parent([-1, 1]), [0, 0], [16, 32]),
+        (Input([1, -1]), [0, 0], [64, 8]),
+        (Parent([-7, 0]), [3, 0], [2, 16]),
+        (Input([0, 0]), [0, 0], [32, 16]),
+    ] {
         pkg.graphs[1].relative_output_size = Some(offset);
         pkg.graphs[1].node_mut(fill).unwrap().base.size = node_offset;
         let result = cook(&pkg, 0, &Options::new(&no_res), &cache);
@@ -2677,8 +2599,8 @@ fn computed_graph_output_sizes_read_instance_arguments_and_parent_axes() {
         min: -20.0,
         max: 20.0,
         clamp: false,
-        step: None,
         editor: None,
+        step: None,
         description: String::new(),
         group: String::new(),
         options: Vec::new(),
@@ -2793,97 +2715,32 @@ fn deeply_nested_materials_cook_the_leaf_and_reuse_only_current_pixels() {
     let options = Options::new(&no_res);
     let cache = Mutex::new(Cache::default());
     let last = package.graphs.len() - 1;
-    let digests = Arc::default();
-    let red = {
-        let calls = crate::graph_calls::GraphCalls::for_graph(&package.graphs[last], &[], Arc::clone(&digests), Default::default());
-        let root = crate::graph_execution::cook_graph(&package, last, &options, &cache, &calls);
-        pollster::block_on(calls.drive(root, &cache))
-    };
+    let digests = Arc::<Mutex<crate::graph_digests::GraphDigests>>::default();
+    let red = crate::graph_calls::cook_with_digests(&package, last, &options, &cache, Arc::clone(&digests), Default::default());
     assert_eq!(digests.lock().unwrap().bodies_hashed, last, "each called graph is fingerprinted once");
+    assert_eq!(red.nodes.len(), 2);
     assert!(red.nodes.values().all(|node| node.error.is_none()));
     assert_eq!(red.image(output, 0).unwrap().data()[..4], [1.0, 0.0, 0.0, 1.0]);
-    assert!(cook(&package, last, &options, &cache).nodes.values().all(|node| node.cached));
+    let cached = cook(&package, last, &options, &cache);
+    assert_eq!(cached.nodes.len(), 2);
+    assert!(cached.nodes.values().all(|node| node.cached));
     package.graphs[0].node_mut(color).unwrap().params.insert("color".into(), Value::Color([0.0, 0.0, 1.0, 1.0]));
     let blue = cook(&package, last, &options, &cache);
+    assert_eq!(blue.nodes.len(), 2);
     assert!(blue.nodes.values().all(|node| node.error.is_none()));
     assert_eq!(blue.image(output, 0).unwrap().data()[..4], [0.0, 0.0, 1.0, 1.0]);
 }
 
 #[test]
-fn suspended_nested_cook_resumes_with_identical_pixels_and_obeys_cancellation() {
-    use std::{
-        future::Future,
-        sync::atomic::{AtomicBool, Ordering},
-        task::{Context, Poll, Waker},
-    };
-    let (mut package, ..) = sample();
-    let (parent, instance) = instancing("Parent", &package.graphs[0].name);
-    package.graphs.push(parent);
-    let stop = AtomicBool::new(false);
-    let mut options = Options::new(&no_res);
-    options.cancel = Some(&stop);
-    let cache = Mutex::new(Cache::new(0));
-    let expected = cook(&package, 1, &options, &cache);
-
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut replay = std::pin::pin!(cook_with_slices(&package, 1, &options, &cache, Some(0.0)));
-    let mut yields = 0;
-    let resumed = loop {
-        match replay.as_mut().poll(&mut cx) {
-            Poll::Pending => yields += 1,
-            Poll::Ready(result) => break result,
-        }
-    };
-    assert!(yields > package.graphs[1].nodes.len(), "nested nodes also yield");
-    assert_eq!(resumed.image(instance, 0).unwrap().data(), expected.image(instance, 0).unwrap().data());
-
-    let mut stale = std::pin::pin!(cook_with_slices(&package, 1, &options, &cache, Some(0.0)));
-    assert!(stale.as_mut().poll(&mut cx).is_pending());
-    stop.store(true, Ordering::Relaxed);
-    assert!(pollster::block_on(stale).cancelled);
-}
-
-#[test]
-fn clear_during_a_cook_does_not_restore_history_or_lose_later_kernel_costs() {
-    let (package, ..) = sample();
-    let cache = Mutex::new(Cache::default());
-    let mut options = Options::new(&no_res);
-    let finish = |_: NodeId, _: &NodeResult| cache.lock().unwrap().clear();
-    let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finish };
-    options.observer = Some(&observer);
-    let old = cook(&package, 0, &options, &cache);
-    assert!(cache.lock().unwrap().is_empty());
-    options.observer = None;
-    let cold = cook(&package, 0, &options, &cache);
-    let measured = cold.node_times();
-    assert!(!measured.is_empty());
-    let observer = CookObserver { focus: None, previous_ms: measured.clone(), finished: &|_, _| {} };
-    options.observer = Some(&observer);
-    let warm = cook(&package, 0, &options, &cache);
-    assert!(warm.nodes.values().all(|n| n.cached && n.ms == 0.0));
-    assert_eq!(warm.node_times(), measured);
-    assert_eq!(old.nodes.keys().collect::<Vec<_>>(), warm.nodes.keys().collect::<Vec<_>>());
-}
-
-#[test]
-fn disabling_history_between_identical_nodes_prevents_same_cook_reuse() {
+fn equal_nodes_share_a_result_only_when_the_cache_is_on() {
     let mut graph = Graph::new("Equal inputs");
     graph.size = [2; 2];
     let nodes = [graph.add_node("uniform", [0.0; 2]), graph.add_node("uniform", [0.0; 2])];
     let mut package = Package::new("Equal inputs");
     package.graphs.push(graph);
-    for disable in [false, true] {
-        let history = Mutex::new(Cache::default());
-        let finished = |_: NodeId, _: &NodeResult| {
-            if disable {
-                history.lock().unwrap().set_limit(0);
-            }
-        };
-        let observer = CookObserver { focus: None, previous_ms: Default::default(), finished: &finished };
-        let mut options = Options::new(&no_res);
-        options.observer = Some(&observer);
-        let result = cook(&package, 0, &options, &history);
-        assert_eq!(nodes.iter().filter(|id| result.nodes[*id].cached).count(), usize::from(!disable));
+    for (history, shared) in [(Cache::default(), 1), (Cache::new(0), 0)] {
+        let result = cook(&package, 0, &Options::new(&no_res), &Mutex::new(history));
+        assert_eq!(nodes.iter().filter(|id| result.nodes[*id].cached).count(), shared);
     }
 }
 
@@ -2906,83 +2763,15 @@ fn a_cycle_is_hashed_once_and_reachable_edits_change_each_members_digest() {
 }
 
 #[test]
-fn a_single_wide_pixel_processor_yields_before_finishing_its_row() {
-    use std::future::Future;
-    use std::task::{Context, Poll, Waker};
-    let mut graph = Graph::new("Pixels");
-    graph.size = [10, 0];
-    let node = graph.add_node("pixel_processor", [0.0; 2]);
-    let mut f = materialcraft_core::FunctionGraph::default();
-    f.output = Some(f.add("get_float2", &[], Some(Value::Text("$pos".into()))));
-    graph.node_mut(node).unwrap().params.insert("function".into(), Value::Function(Box::new(f)));
-    let mut pkg = Package::new("Pixels");
-    pkg.graphs.push(graph);
-    let options = Options::new(&no_res);
-    let history = Mutex::new(Cache::new(0));
-    let sync = cook(&pkg, 0, &options, &history);
-    let mut future = std::pin::pin!(cook_with_slices(&pkg, 0, &options, &history, Some(0.0)));
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut yields = 0;
-    let result = loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(cooked) => break cooked,
-            Poll::Pending => yields += 1,
-        }
-    };
-    assert!(yields > 2, "the only node yields inside its single scanline");
-    assert!(result.nodes[&node].error.is_none(), "{:?}", result.nodes[&node].error);
-    assert_eq!(result.image(node, 0), sync.image(node, 0));
-}
-
-#[test]
-fn a_wide_directional_warp_yields_and_can_be_replaced_mid_node() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Poll, Waker};
-    let mut graph = Graph::new("Warp");
-    graph.size = [12, 0];
-    let warp = graph.add_node("directional_warp", [0.0; 2]);
-    let mut package = Package::new("Warp");
-    package.graphs.push(graph);
-    let cancel = AtomicBool::new(false);
-    let mut options = Options::new(&no_res);
-    options.cancel = Some(&cancel);
-    let history = Mutex::new(Cache::new(0));
-    let sync = cook(&package, 0, &options, &history);
-    let mut cx = Context::from_waker(Waker::noop());
-    for supersede in [true, false] {
-        cancel.store(false, Ordering::Relaxed);
-        let mut future = std::pin::pin!(cook_with_slices(&package, 0, &options, &history, Some(0.0)));
-        let mut yields = 0;
-        let cooked = loop {
-            match std::future::Future::poll(future.as_mut(), &mut cx) {
-                Poll::Pending => {
-                    yields += 1;
-                    if supersede && yields == 4 {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                }
-                Poll::Ready(cooked) => break cooked,
-            }
-        };
-        assert!(yields >= 4, "a single 4096-pixel row must yield within the warp");
-        if supersede {
-            assert!(cooked.nodes.get(&warp).is_none_or(|n| n.error.is_some()));
-        } else {
-            assert_eq!(cooked.image(warp, 0).unwrap(), sync.image(warp, 0).unwrap());
-        }
-    }
-}
-
-#[test]
 fn packed_and_expanded_input_keys_match_including_the_final_odd_texel() {
     let cache = Mutex::new(Cache::default());
     let mut codes: Vec<_> = (0..257 * 67).map(|i| (i * 31) as u16).collect();
     let make = |data| Image::from_unorm16(257, 67, Kind::Gray, data, &Limits::default()).unwrap().with_integer_sampling(true);
     let packed = make(codes.clone());
-    let compact = resident_floats(&packed).is_none();
+    let bytes = crate::expandable_plane::allocation(&packed).1;
     let original = crate::cache_key::image_key(&packed, &cache);
 
-    assert_eq!(resident_floats(&packed).is_none(), compact);
+    assert_eq!(crate::expandable_plane::allocation(&packed).1, bytes, "a key does not expand the packed samples");
 
     let expanded = Image::from_data(257, 67, Kind::Gray, packed.data().to_vec(), &Limits::default()).unwrap().with_integer_sampling(true);
 

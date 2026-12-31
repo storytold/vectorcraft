@@ -116,31 +116,6 @@ fn disabled_and_empty_caches_do_not_retain_outputs_or_metadata() {
 }
 
 #[test]
-fn lowering_the_budget_preserves_recent_planes_and_zero_releases_weak_hints() {
-    let mut cache = Cache::new(256);
-    let preview = output(4);
-    cache.put(1, preview.clone(), None);
-    cache.put(2, output(4), None);
-    cache.put(3, output(4), None);
-    // Repeated warm cooks compact the access history before the limit changes.
-    for _ in 0..256 {
-        assert!(cache.get(2).is_some());
-    }
-
-    cache.set_limit(64);
-    assert!(cache.bytes() <= 64);
-    assert!(cache.get(3).is_none());
-    assert!(cache.get(2).is_some());
-    assert!(cache.get(1).is_some(), "the open preview can still supply its plane");
-
-    cache.set_limit(0);
-    assert!(cache.get(1).is_none());
-    assert!(cache.is_empty());
-    cache.set_limit(256);
-    assert!(cache.get(1).is_none());
-}
-
-#[test]
 fn repeated_edits_release_evicted_buffers_and_keep_recent_hits() {
     let mut cache = Cache::new(128);
     let first = output(4);
@@ -163,11 +138,6 @@ fn repeated_edits_release_evicted_buffers_and_keep_recent_hits() {
     }
 
     assert!(first_weak.upgrade().is_none());
-
-    cache.clear();
-
-    assert_eq!(cache.bytes(), 0);
-    assert!(cache.is_empty());
 }
 
 #[test]
@@ -225,7 +195,7 @@ fn an_early_miss_preserves_later_hits_in_a_graph_larger_than_the_cache() {
 }
 
 #[test]
-fn a_live_hint_checks_the_full_key_and_clear_forgets_external_owners() {
+fn a_live_hint_checks_the_full_key_and_keeps_its_first_live_owner() {
     let mut cache = Cache::new(64);
     let preview = output(4);
     cache.put(5, preview.clone(), None);
@@ -244,6 +214,4 @@ fn a_live_hint_checks_the_full_key_and_clear_forgets_external_owners() {
     cache.put(6, output(4), None);
     drop(temporary_copy);
     assert!(Arc::ptr_eq(&cache.get(5).unwrap().values, &preview));
-    cache.clear();
-    assert!(cache.get(5).is_none());
 }

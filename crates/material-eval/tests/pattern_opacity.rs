@@ -1,6 +1,8 @@
+#![allow(clippy::unwrap_used)]
+
 use materialcraft_core::{FunctionGraph, Graph, OutputFormat, Package, PatternGraph, PatternNodeKind, Value, ValueType};
-use materialcraft_eval::{Cache, Options, cook};
 use std::sync::Mutex;
+use vectorcraft_material_eval::{Cache, Options, cook};
 
 #[test]
 fn pattern_seeds_distinguish_published_integers_from_assignments() {

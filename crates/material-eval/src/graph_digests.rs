@@ -19,11 +19,18 @@ impl GraphDigests {
         self.independent.contains(&(std::ptr::from_ref(registry) as usize, std::ptr::from_ref(source) as usize, index))
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&mut self, registry: &Package, source: &Package, root_index: usize) -> u64 {
         self.get_cached(registry, source, root_index, None)
     }
 
-    pub(crate) fn get_cached(&mut self, registry: &Package, source: &Package, root_index: usize, history: Option<&std::sync::Mutex<crate::Cache>>) -> u64 {
+    pub(crate) fn get_cached(
+        &mut self,
+        registry: &Package,
+        source: &Package,
+        root_index: usize,
+        history: Option<&std::sync::Mutex<crate::Cache>>,
+    ) -> u64 {
         let key = |package: &Package, index| (std::ptr::from_ref(registry) as usize, std::ptr::from_ref(package) as usize, index);
         let root = key(source, root_index);
         if let Some(hash) = self.subtrees.get(&root) {
@@ -113,9 +120,9 @@ fn context_independent(graph: &materialcraft_core::Graph) -> bool {
         (matches!(node.def.as_str(), "graph_instance" | "pixel_processor" | "value_processor") || crate::cache_key::seed_independent(&node.def))
             && !node.bindings.values().any(|name| dynamic(name))
             && !(node.def == "input_value" && dynamic(&crate::identifier(node)))
-    }) && graph
-        .functions()
-        .all(|function| function.nodes.iter().all(|op| op.instance.is_none() && op.op != "rand" && !crate::cache_key::variable_read(op).is_some_and(dynamic)))
+    }) && graph.functions().all(|function| {
+        function.nodes.iter().all(|op| op.instance.is_none() && op.op != "rand" && !crate::cache_key::variable_read(op).is_some_and(dynamic))
+    })
 }
 
 fn graph_parts<'a>(

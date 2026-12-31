@@ -1,11 +1,16 @@
 use materialcraft_core::ValueType;
-use materialcraft_nodes::PortKind;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Port {
+pub(crate) struct Port {
     pub id: String,
-    pub label: String,
-    pub kind: PortKind,
+    /// Whether the port carries an image instead of a value.
+    pub image: bool,
     /// Concrete type of a declared value port.
     pub value_type: Option<ValueType>,
+}
+
+impl Port {
+    pub fn image(id: String) -> Self {
+        Self { id, image: true, value_type: None }
+    }
 }

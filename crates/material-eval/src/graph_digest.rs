@@ -9,20 +9,15 @@ pub(super) fn fingerprint(graph: &Graph, history: Option<&Mutex<crate::Cache>>) 
     let Some(history) = history else { return digest(graph) };
     let snapshot = graph.weak_snapshot();
     let address = snapshot.as_ptr() as usize;
-    let generation = {
-        let cache = history.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((saved, hash)) = cache.graph_hashes.get(&address)
-            && saved.ptr_eq(&snapshot)
-        {
-            return *hash;
-        }
-
-        cache.generation
-    };
+    if let Some((saved, hash)) = history.lock().unwrap_or_else(PoisonError::into_inner).graph_hashes.get(&address)
+        && saved.ptr_eq(&snapshot)
+    {
+        return *hash;
+    }
 
     let hash = digest(graph);
     let mut cache = history.lock().unwrap_or_else(PoisonError::into_inner);
-    if cache.enabled() && cache.generation == generation {
+    if cache.enabled() {
         if cache.graph_hashes.len() >= MAX_SNAPSHOTS {
             cache.graph_hashes.retain(|_, (owner, _)| owner.strong_count() > 0);
         }
@@ -48,7 +43,7 @@ fn digest(graph: &Graph) -> u64 {
 }
 
 /// Write the graph fields used by a cook to a content key, excluding editor layout.
-pub fn write_graph_cook_content(graph: &Graph, bytes: &mut impl std::io::Write) -> serde_json::Result<()> {
+fn write_graph_cook_content(graph: &Graph, bytes: &mut impl std::io::Write) -> serde_json::Result<()> {
     let materialcraft_core::GraphData {
         name,
         dependency_aliases: _,

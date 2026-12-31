@@ -1,6 +1,6 @@
 use materialcraft_core::{BaseParameter, FunctionGraph, Graph, OutputFormat, Package, ParameterInheritance, Value, ValueType};
-use materialcraft_eval::{Cache, Options, cook};
 use std::sync::Mutex;
+use vectorcraft_material_eval::{Cache, Options, cook};
 
 #[test]
 fn graph_and_node_seeds_preserve_dynamic_scalar_words() {
@@ -29,9 +29,13 @@ fn graph_and_node_seeds_preserve_dynamic_scalar_words() {
     let fixed = function.add("toint1", &[negative], None);
     let width_word = 16.0_f32.to_bits();
     let cache = Mutex::new(Cache::default());
-    for (result, expected) in
-        [(word, width_word), (sum_word, (-1.0_f32).to_bits()), (product_word, width_word), (next_word, width_word.wrapping_mul(2)), (fixed, (-2_i32) as u32)]
-    {
+    for (result, expected) in [
+        (word, width_word),
+        (sum_word, (-1.0_f32).to_bits()),
+        (product_word, width_word),
+        (next_word, width_word.wrapping_mul(2)),
+        (fixed, (-2_i32) as u32),
+    ] {
         function.output = Some(result);
         for on_node in [false, true] {
             let mut driven = package.clone();

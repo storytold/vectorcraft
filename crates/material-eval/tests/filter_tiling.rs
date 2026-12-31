@@ -1,7 +1,7 @@
 use craft_texture::Image;
 use materialcraft_core::{Graph, OutputFormat, Package, ParameterInheritance, Value};
-use materialcraft_eval::{Cache, Options, cook};
 use std::sync::Mutex;
+use vectorcraft_material_eval::{Cache, Options, cook};
 
 #[test]
 fn rectangular_directional_blur_uses_the_resolved_pixel_ratio() {
@@ -76,7 +76,8 @@ fn atomic_filters_wrap_only_the_requested_axes_and_invalidate_cache() {
         let input = graph.add_node("input_grayscale", [0.0; 2]);
         graph.node_mut(input).unwrap().params.insert("identifier".into(), Value::Text("source".into()));
         let filter = graph.add_node(operation, [100.0, 0.0]);
-        let (parameter, port, center, background) = if operation == "distance" { ("distance", "mask", 1.0, 0.0) } else { ("intensity", "input", 0.5625, 0.5) };
+        let (parameter, port, center, background) =
+            if operation == "distance" { ("distance", "mask", 1.0, 0.0) } else { ("intensity", "input", 0.5625, 0.5) };
         let strength = match operation {
             "distance" => 48.0,
             "sharpen" => 1.0,
