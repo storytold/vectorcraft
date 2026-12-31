@@ -10,6 +10,7 @@ use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
 mod object_centers;
+mod starts;
 mod turned;
 
 include!("../../tests/support/canvas/selection/tests.rs");
@@ -626,11 +627,14 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     assert!(outlines(&app, st)[0].paths[0].elements().len() < 10, "a rectangle, not the outline");
     assert!(shown_paths(&marks(&app)).is_empty(), "no anchors either");
     assert!(dots(&app, st).origins.is_empty());
+    app.session.prefs.mark_path_start = true;
+    assert!(path_starts(&app, app.session.active().unwrap(), None).is_empty(), "no rings while only the bounds show");
     app.run("edit.undo", json!({})).unwrap();
     app.run("path.create", json!({"d": format!("M20 20 {} Z", points(200))})).unwrap();
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+    assert_eq!(path_starts(&app, st, None).len(), 1, "the smaller selection shows its ring");
 }
 
 /// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
