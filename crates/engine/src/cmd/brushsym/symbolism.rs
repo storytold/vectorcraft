@@ -87,7 +87,7 @@ pub(super) fn spacing(density: f64) -> f64 {
 
 /// The document key that holds each symbol set's Symbol Set Density: `{set id: density}`, written
 /// when the Symbol Sprayer creates a set and when `symbol.setDensity` spaces it, and copied to a
-/// copy of a set by [`Document::reid`].
+/// copy of a set by [`Document::reid`], or by [`Document::carry_set_densities`] from another document.
 const SET_DENSITY_KEY: &str = Document::SYMBOL_SET_DENSITY_KEY;
 
 /// The Symbol Set Density symbol set `set` was created at or last given (None when not recorded).
@@ -96,7 +96,7 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
 }
 
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
-/// longer symbol sets.
+/// longer symbol sets, on the layers or in stored art.
 pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),
@@ -105,7 +105,20 @@ pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64
     for set in sets {
         map.insert(set.0.to_string(), json!(density));
     }
-    map.retain(|k, _| k.parse::<u64>().ok().and_then(|id| d.node(NodeId(id))).is_some_and(is_symbol_set));
+    let on_layers = |k: &String| k.parse::<u64>().ok().and_then(|id| d.node(NodeId(id))).is_some_and(is_symbol_set);
+    // The other ids are looked for in one pass over all art.
+    let mut stored = HashSet::new();
+    if !map.keys().all(on_layers) {
+        let mut masks = HashSet::new();
+        for art in d.art_roots() {
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut masks, &mut |n| {
+                if is_symbol_set(n) {
+                    stored.insert(n.id.0.to_string());
+                }
+            });
+        }
+    }
+    map.retain(|k, _| stored.contains(k) || on_layers(k));
     if map.is_empty() {
         d.unknown.remove(SET_DENSITY_KEY);
     } else {

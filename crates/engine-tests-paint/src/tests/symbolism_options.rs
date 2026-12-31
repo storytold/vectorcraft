@@ -818,6 +818,51 @@ fn a_placed_set_packs_from_the_density_its_file_records() {
     }
 }
 
+/// A set stored in a symbol keeps its density there while other sets are sprayed, so the set that Break
+/// Link to Symbol makes packs from it. A copy of the symbol and the symbol of a placed file keep it too.
+#[test]
+fn a_set_in_a_symbol_keeps_its_density() {
+    let dir = vectorcraft_testkit::TempDir::new("symbol-set-density");
+    let path = dir.join("set.vectorcraft").to_string_lossy().into_owned();
+    for case in ["break", "duplicate", "place"] {
+        let mut s = session();
+        let row = |y: f64| (0..4).map(|i| json!([60.0 + 60.0 * f64::from(i), y])).collect::<Vec<_>>();
+        let spray = |s: &mut Session, y: f64, density: u32| {
+            s.select(|_, sel| sel.clear()).unwrap();
+            let r = s.execute("symbol.spray", &json!({"name": "Dot", "points": row(y), "radius": 4, "density": density})).unwrap();
+            r["id"].as_u64().unwrap()
+        };
+        let set = spray(&mut s, 60.0, 2);
+        s.execute("symbol.new", &json!({"name": "Row", "ids": [set]})).unwrap();
+        // Recording the density of another set drops the records of sets that are gone.
+        spray(&mut s, 200.0, 5);
+        let name = match case {
+            "duplicate" => s.execute("symbol.duplicate", &json!({"name": "Row", "newName": "Copy"})).unwrap()["name"].clone(),
+            "place" => {
+                s.execute("document.save", &json!({"path": path})).unwrap();
+                s = session();
+                s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+                json!("Row")
+            }
+            _ => json!("Row"),
+        };
+        let instance = s.execute("symbol.place", &json!({"name": name, "x": 200, "y": 150})).unwrap()["id"].clone();
+        let made = s.execute("symbol.breakLink", &json!({"ids": [instance]})).unwrap();
+        let set = NodeId(made["ids"][0].as_u64().unwrap());
+        assert!(vectorcraft_engine::cmd::is_symbol_set(&node(&s, set)), "{case}");
+        let ids = members(&s, set);
+        assert_eq!(ids.len(), 4, "{case}");
+        let xs = |s: &Session| ids.iter().map(|id| center(s, *id).x).collect::<Vec<_>>();
+        let was = xs(&s);
+        let middle = was.iter().sum::<f64>() / 4.0;
+        s.execute("symbol.setDensity", &json!({"from": 5, "to": 9, "ids": [set.0]})).unwrap();
+        for (before, after) in was.iter().zip(xs(&s)) {
+            // Density 2 has spacing 0.95, and density 9 has 0.25.
+            assert!((after - (middle + (before - middle) * 0.25 / 0.95)).abs() < 1e-9, "{case}: {before} -> {after}");
+        }
+    }
+}
+
 /// A set of one instance takes the new density without moving, as one undo step, so a later change
 /// packs it from that density; setting the density it already has adds no undo step.
 #[test]

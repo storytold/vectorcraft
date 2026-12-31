@@ -1123,28 +1123,56 @@ impl Document {
     }
 
     /// The [`Self::unknown`] key that holds each symbol set's Symbol Set Density, `{set id: density}`.
-    /// [`Self::reid`] gives a copy of a set in this document the density recorded for its source, and
-    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy, and a set
-    /// from a placed file the density the file records for it.
+    /// [`Self::reid`] gives a copy of a set in this document's art the density recorded for its source,
+    /// [`Self::carry_set_densities`] gives a pasted set the density recorded for it at Copy, and
+    /// [`Self::carry_set_densities_from`] gives a set from a placed file the density the file records for it.
     pub const SYMBOL_SET_DENSITY_KEY: &'static str = "symbolSetDensity";
 
-    /// The Symbol Set Densities recorded for `nodes` and their descendants, by id.
+    /// The Symbol Set Densities recorded for `nodes` and their descendants, opacity masks included, by id.
     pub fn set_densities_of(&self, nodes: &[Node]) -> std::collections::BTreeMap<NodeId, serde_json::Value> {
         let Some(serde_json::Value::Object(record)) = self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) else { return Default::default() };
         let mut out = std::collections::BTreeMap::new();
-        let mut stack: Vec<&Node> = nodes.iter().collect();
-        while let Some(n) = stack.pop() {
-            if let Some(v) = record.get(&n.id.0.to_string()) {
-                out.insert(n.id, v.clone());
-            }
-            stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+        let mut masks = HashSet::new();
+        for n in nodes {
+            crate::swatches::walk_with_masks_once(n, &mut masks, &mut |n| {
+                if let Some(v) = record.get(&n.id.0.to_string()) {
+                    out.insert(n.id, v.clone());
+                }
+            });
         }
         out
     }
 
-    /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants the Symbol Set
-    /// Densities that `densities` holds for `source` and its descendants, and none for those it
-    /// holds none for (whatever [`Self::reid`] recorded).
+    /// [`Self::carry_set_densities`] for `copy`, a copy of art `source` of `src`, with the densities that
+    /// `src` records.
+    pub fn carry_set_densities_from(&mut self, src: &Document, source: &Node, copy: &Node) {
+        self.carry_set_densities(source, copy, &src.set_densities_of(std::slice::from_ref(source)));
+    }
+
+    /// Does the art of this document hold symbol set `set`: a group of its id and name with the same
+    /// objects in it? They can be moved, scaled or painted otherwise there. An object on a layer goes before
+    /// stored art with its id, which a symbol pasted from another document can have.
+    fn holds_set(&self, set: &Node) -> bool {
+        fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
+            n.children().into_iter().flatten().map(|c| c.id)
+        }
+        fn is(n: &Node, set: &Node) -> bool {
+            n.id == set.id && n.name == set.name && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind) && ids(n).eq(ids(set))
+        }
+        fn holds(n: &Node, set: &Node) -> bool {
+            is(n, set)
+                || n.extras().mask.as_deref().is_some_and(|mask| holds(&mask.art, set))
+                || n.children().into_iter().flatten().any(|c| holds(c, set))
+        }
+        match self.node(set.id) {
+            Some(n) => is(n, set),
+            None => self.art_roots().any(|art| holds(art, set)),
+        }
+    }
+
+    /// Record for `copy`, a [`Self::reid`] copy of `source`, and its descendants, opacity masks
+    /// included, the Symbol Set Densities that `densities` holds for `source` and its descendants, and
+    /// none for those it holds none for (whatever [`Self::reid`] recorded).
     pub fn carry_set_densities(&mut self, source: &Node, copy: &Node, densities: &std::collections::BTreeMap<NodeId, serde_json::Value>) {
         if densities.is_empty() && !self.unknown.contains_key(Self::SYMBOL_SET_DENSITY_KEY) {
             return;
@@ -1167,6 +1195,9 @@ impl Document {
             }
             if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
                 pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
+            }
+            if let (Some(sm), Some(cm)) = (&s.extras().mask, &c.extras().mask) {
+                pairs.push((&*sm.art, &*cm.art));
             }
         }
     }
@@ -1319,14 +1350,10 @@ impl Document {
             self.clipping_copies.push(n.id);
         }
         // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
-        // is this document's node with that id; a node from another document may share the id of an
-        // unrelated set here.
-        let density = self
-            .unknown
-            .get(Self::SYMBOL_SET_DENSITY_KEY)
-            .and_then(|m| m.get(node.id.0.to_string()))
-            .filter(|_| self.node(node.id) == Some(node))
-            .cloned();
+        // is this document's set with that id, on a layer or in stored art such as a symbol's; a node
+        // from another document may share the id of an unrelated set here.
+        let density =
+            self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY).and_then(|m| m.get(node.id.0.to_string())).filter(|_| self.holds_set(node)).cloned();
         if let Some(v) = density
             && let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)
         {

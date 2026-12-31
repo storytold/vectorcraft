@@ -963,6 +963,47 @@ fn reid_copies_the_set_density_of_the_documents_own_node() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// A copy of a set stored in a symbol's art takes the density recorded for it, also when its objects have
+/// moved. While an object on a layer has the id of the set, the density recorded under that id is the
+/// layer object's, and the copy takes none.
+#[test]
+fn reid_copies_the_density_of_a_set_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut inner = d.node(a).cloned().unwrap();
+    inner.id = d.alloc_id();
+    let set = d.alloc_id();
+    let mut art = Node::group(set, vec![Arc::new(inner)]);
+    let densities = serde_json::json!({ set.0.to_string(): 2.0, a.0.to_string(): 9.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities);
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+    d.symbols.push(Symbol { name: "Row".into(), art: Arc::new(art.clone()), dynamic: false });
+    art.transform(craft_geom::Affine::translate((5.0, 5.0)), false);
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+    // Another group with that id.
+    let copy = d.reid(&Node::group(set, vec![]));
+    assert_eq!(density(&d, copy.id), None);
+    // The id is that of an object on a layer too.
+    art.id = a;
+    d.symbols.push(Symbol { name: "Pasted".into(), art: Arc::new(art.clone()), dynamic: false });
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// The copy of a set in an object's opacity mask takes the density recorded for the set.
+#[test]
+fn carry_set_densities_follows_an_opacity_mask() {
+    let (mut d, a, _) = doc_with_rects();
+    let set = d.alloc_id();
+    let mut masked = d.node(a).cloned().unwrap();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![]), true)));
+    let copy = d.reid(&masked);
+    d.carry_set_densities(&masked, &copy, &[(set, serde_json::json!(7.0))].into_iter().collect());
+    let art = copy.extras().mask.as_ref().unwrap().art.id;
+    assert_ne!(art, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.0.to_string()), Some(&serde_json::json!(7.0)));
+}
+
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
 /// recorded none, whatever [`Document::reid`] found for an identical node in the document.
 #[test]

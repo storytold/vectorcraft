@@ -35,7 +35,7 @@ pub(in crate::cmd) fn cut_to_layers(doc: &Document, layers: Vec<Arc<Node>>) -> D
 /// with the resources they use. The settings that decide how the objects are drawn stay too.
 /// A save leaves out the images that nothing in the document shows.
 fn with_used_resources(mut d: Document) -> Document {
-    let held = drop_other_records(&mut d);
+    let mut held = drop_other_records(&mut d);
     let library = OnceCell::new();
     // An open path in brush art can use a fill that is hidden now.
     let stored = |d: &Document| {
@@ -52,6 +52,9 @@ fn with_used_resources(mut d: Document) -> Document {
     let plates_unknown = d.images.iter().any(|(key, blob)| blob.is_proxy() && used.has(Res::Image, key));
     let keeps = |w: &Swatch| used.keeps(w) || plates_unknown && w.spot;
     let swatches: HashSet<String> = d.swatches_iter().filter(|w| keeps(w)).map(|w| w.name.clone()).collect();
+    if d.unknown.contains_key(Document::SYMBOL_SET_DENSITY_KEY) {
+        hold_stored(&d, &used, &mut held);
+    }
     d.unknown = used_records(&d.unknown, &used, &brushes, &swatches, &held).into();
     d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
     d.patterns.retain(|p| used.has(Res::Pattern, &p.name));
@@ -141,6 +144,19 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
     d.print_setup = None;
     d.extra.clear();
     held
+}
+
+/// Adds to `held` the ids of the objects in the opacity masks on the layers of `d`, and in the art of the
+/// symbols, patterns and graph designs `used`.
+fn hold_stored(d: &Document, used: &Used, held: &mut HashSet<NodeId>) {
+    let symbols = d.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| &s.art);
+    let designs = d.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
+    let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).flat_map(|p| &p.art);
+    for art in d.layers.iter().chain(symbols).chain(designs).chain(patterns) {
+        walk_with_masks(art, &mut |n| {
+            held.insert(n.id);
+        });
+    }
 }
 
 /// The entries of `records` ([`Document::unknown`]) for the resources `used`, the perspective grid,
@@ -475,6 +491,20 @@ mod tests {
 
         let d = with_used_resources(d);
         assert_eq!(d.unknown[key], json!({"2": 2.0}));
+    }
+
+    /// The density of a set in the art of a symbol stays with the symbol, and one in an opacity mask with
+    /// the masked object.
+    #[test]
+    fn symbol_set_densities_stay_for_the_stored_art_that_stays() {
+        let mask = vectorcraft_doc::OpacityMask::new(filled(3, Paint::None), true);
+        let mut d = doc_of(vec![instance(2, "Card").with_mask(Some(Box::new(mask)))]);
+        d.symbols = vec![symbol("Card", filled(4, Paint::None)), symbol("Unused", filled(5, Paint::None))];
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"3": 3.0, "4": 4.0, "5": 5.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"3": 3.0, "4": 4.0}));
     }
 
     /// The document's redefined Normal styles decide how type without other styles looks.

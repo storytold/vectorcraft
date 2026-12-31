@@ -73,9 +73,8 @@ pub fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut
 pub fn copies(d: &mut Document, src: &Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
     let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
     let mut children = d.reid_connector_parts(&parts);
-    let densities = src.set_densities_of(nodes);
     for (node, copy) in nodes.iter().zip(&children) {
-        d.carry_set_densities(node, copy, &densities);
+        d.carry_set_densities_from(src, node, copy);
     }
     children.iter_mut().for_each(Node::keep_connector_routes);
     let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();

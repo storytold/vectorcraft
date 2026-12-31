@@ -1840,6 +1840,13 @@ fn lacking_designs(d: &Document, brushes: &[Brush], beside: &[&Node]) -> BTreeSe
     names
 }
 
+/// The art `art` of a definition of `src` with ids of `dst` and the Symbol Set Densities `src` records.
+fn own_copy(dst: &mut Document, src: &Document, art: &Node) -> Arc<Node> {
+    let copy = dst.reid_with_connectors(art);
+    dst.carry_set_densities_from(src, art, &copy);
+    Arc::new(copy)
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got. The perspective grid of `src` stays there, so `nodes` leave its
 /// planes ([`leave_planes`]). Returns the renamed image and placed document keys and whether a blend
@@ -2030,7 +2037,7 @@ pub(super) fn adopt_beside(
             let room = if def.dynamic { &mut dynamic_room } else { &mut remaining };
             let refused = super::settle_random_parts(std::slice::from_mut(&mut def.art), room);
             random_blend_refused |= refused && !def.dynamic;
-            def.art = Arc::new(dst.reid_with_connectors(&def.art));
+            def.art = own_copy(dst, src, &def.art);
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
         }
@@ -2053,7 +2060,11 @@ pub(super) fn adopt_beside(
                 refs(Arc::make_mut(a), &mut masks, &mut rename);
             }
             random_blend_refused |= super::settle_random_parts(&mut def.art, &mut remaining);
-            def.art = dst.reid_connector_parts(&def.art).into_iter().map(Arc::new).collect();
+            let copies = dst.reid_connector_parts(&def.art);
+            for (art, copy) in def.art.iter().zip(&copies) {
+                dst.carry_set_densities_from(src, art, copy);
+            }
+            def.art = copies.into_iter().map(Arc::new).collect();
             dst.patterns.push(def);
         }
     }
@@ -2062,7 +2073,7 @@ pub(super) fn adopt_beside(
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut masks, &mut rename);
             random_blend_refused |= super::settle_random_parts(std::slice::from_mut(&mut def.art), &mut remaining);
-            def.art = Arc::new(dst.reid_with_connectors(&def.art));
+            def.art = own_copy(dst, src, &def.art);
             dst.graph_designs.push(def);
         }
     }
