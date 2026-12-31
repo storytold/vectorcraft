@@ -7272,3 +7272,86 @@ fn data_of_objects_that_the_file_does_not_hold_gives_no_warning() {
     assert!(warned(true, true, HiddenObjects::Layer), "a hidden instance on a layer of its own");
     assert!(!warned(true, true, HiddenObjects::Omit), "a hidden instance that is left out");
 }
+
+/// A document whose pattern Dots, brush Ribbon and symbol Mark hold an object with a note, with a Calligraphic
+/// brush Nib and a dynamic symbol Badge, a red square, that have none.
+fn noted_resources() -> Document {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic};
+    let mut doc = Document::new(100.0, 100.0);
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None);
+    let mut noted = square.clone();
+    noted.edit_attrs(|a| a.note = "Cut twice".into());
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(noted.clone())]));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(noted.clone()), dynamic: false });
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(square), dynamic: true });
+    let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art: noted, ..ArtBrush::default() }) };
+    let nib = Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(Calligraphic::default()) };
+    vectorcraft_brush::store(&mut doc, &[ribbon, nib]);
+    doc
+}
+
+/// Does the file of `doc` with `n` on its layer give the warning about the data of objects?
+fn data_warned(mut doc: Document, n: Node) -> bool {
+    doc.insert(doc.default_layer(), 0, n).unwrap();
+    let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+    out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES)
+}
+
+/// Data in a symbol gives a warning where the symbol is a graphic in type, and data in a pattern's tile where
+/// an instance changes the fill of its symbol's art to the pattern.
+#[test]
+fn data_in_the_symbols_of_type_and_the_patterns_of_instances_gives_a_warning() {
+    for (symbol, data) in [("Mark", true), ("Badge", false)] {
+        let mut doc = noted_resources();
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(20.0, 40.0), "A", vectorcraft_doc::CharStyle::default());
+        text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), vectorcraft_doc::CharStyle::default()));
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        assert_eq!(data_warned(doc, n), data, "{symbol} in type");
+    }
+    for (fill, data) in [(vectorcraft_doc::pattern::pattern_paint("Dots"), true), (red(), false)] {
+        let mut doc = noted_resources();
+        let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::translate((20.0, 20.0)) });
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() });
+        assert_eq!(data_warned(doc, n), data, "an instance that changes the fill");
+    }
+}
+
+/// Data in the tile of a pattern and in the art of a brush gives a warning where a fill or stroke that shows
+/// draws with them.
+#[test]
+fn data_in_the_tile_or_the_brush_that_an_object_draws_with_gives_a_warning() {
+    use vectorcraft_doc::pattern::pattern_paint;
+    // A stroke of the pattern with the brush `name`.
+    fn brushed(a: &mut Appearance, name: &str) {
+        *a = Appearance::basic(Paint::None, pattern_paint("Dots"), 2.0);
+        a.stroke_mut().unwrap().brush = Some(name.into());
+    }
+    let warned = |paint: fn(&mut Appearance)| {
+        let mut doc = noted_resources();
+        let mut n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), red());
+        paint(&mut n.appearance);
+        data_warned(doc, n)
+    };
+    let cases: [(&str, bool, fn(&mut Appearance)); _] = [
+        ("plain colors", false, |_| {}),
+        ("a pattern fill", true, |a| *a = Appearance::basic(pattern_paint("Dots"), Paint::None, 0.0)),
+        ("a pattern stroke", true, |a| *a = Appearance::basic(Paint::None, pattern_paint("Dots"), 2.0)),
+        ("a hidden pattern stroke", false, |a| {
+            *a = Appearance::basic(red(), pattern_paint("Dots"), 2.0);
+            a.stroke_mut().unwrap().visible = false;
+        }),
+        ("a brush", true, |a| a.stroke_mut().unwrap().brush = Some("Ribbon".into())),
+        ("a brush without art", false, |a| a.stroke_mut().unwrap().brush = Some("Nib".into())),
+        ("a brush without art and a pattern", true, |a| brushed(a, "Nib")),
+        ("a brush that the document doesn't have", false, |a| a.stroke_mut().unwrap().brush = Some("Missing".into())),
+        ("a brush that the document doesn't have and a pattern", true, |a| brushed(a, "Missing")),
+        // The stroke is drawn without a brush, though the document has one of that name.
+        ("a brush of a missing placed file and a pattern", true, |a| {
+            brushed(a, "Ribbon");
+            a.stroke_mut().unwrap().brush_placement = Some("missing".into());
+        }),
+    ];
+    for (what, data, paint) in cases {
+        assert_eq!(warned(paint), data, "{what}");
+    }
+}

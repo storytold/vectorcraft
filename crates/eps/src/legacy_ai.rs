@@ -1770,10 +1770,66 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
     }
 }
 
-/// Does an object that the file holds, on the layers or in the art of a symbol shown there, keep data that
-/// the file is written without ([`keeps_data`])? `hidden`: what the file does with hidden objects.
+/// Art of the document that an object shows, by its name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SharedArt<'a> {
+    Symbol(&'a str),
+    Pattern(&'a str),
+    Brush(&'a str),
+}
+
+/// The art that `n` itself shows in `doc`: its symbol, the symbols in its type, and the patterns and brushes that
+/// its visible fills and strokes draw with. A brush of a placed file is left out, as that file keeps the brush.
+fn shared_art<'a>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &'a Node) -> Vec<SharedArt<'a>> {
+    let mut shown: Vec<_> = vectorcraft_effects::inline_symbols(n).map(SharedArt::Symbol).collect();
+    let mut type_path = None;
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            shown.push(SharedArt::Symbol(symbol));
+            let changes = n.extras().symbol_overrides.iter().flat_map(|change| [&change.fill, &change.stroke]);
+            shown.extend(changes.flatten().filter_map(pattern_name).map(SharedArt::Pattern));
+        }
+        NodeKind::Text(t) => {
+            type_path = t.type_path_appearance();
+            for run in &t.runs {
+                shown.extend(pattern_name(&run.style.fill).map(SharedArt::Pattern));
+                shown.extend(pattern_name(&run.style.stroke).filter(|_| run.style.has_stroke()).map(SharedArt::Pattern));
+            }
+        }
+        _ => {}
+    }
+    for item in std::iter::once(&*n.appearance).chain(type_path).flat_map(|a| &a.items).filter(|item| item.visible()) {
+        if let AppearanceItem::Stroke(s) = item {
+            if s.width <= 0.0 {
+                continue;
+            }
+            // Only a brush with art of its own takes the place of the stroke's paint.
+            if let Some((brush, drawn)) = brushes.resolved_stroke(doc, s)
+                && brush.has_art()
+            {
+                shown.extend(s.brush.as_deref().filter(|_| drawn.brush_placement.is_none()).map(SharedArt::Brush));
+                continue;
+            }
+        }
+        shown.extend(pattern_name(item.paint()).map(SharedArt::Pattern));
+    }
+    shown
+}
+
+fn pattern_name(paint: &Paint) -> Option<&str> {
+    if let Paint::Pattern { pattern, .. } = paint { Some(pattern) } else { None }
+}
+
+/// Does an object that the file holds, on the layers or in the art of a symbol, pattern or brush shown there,
+/// keep data that the file is written without ([`keeps_data`])? `hidden`: what the file does with hidden objects.
 fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
+    // Paints and strokes name the first of the patterns and brushes with one name.
+    let patterns: HashMap<&str, &[Arc<Node>]> = doc.patterns.iter().rev().map(|p| (p.name.as_str(), p.art.as_slice())).collect();
+    let library = std::cell::OnceCell::<HashMap<String, vectorcraft_brush::Brush>>::new();
+    let brush =
+        |name: &str| library.get_or_init(|| vectorcraft_brush::library(doc).into_iter().rev().map(|b| (b.name.clone(), b)).collect()).get(name);
+    let brushes = vectorcraft_brush::BrushLookup::default();
     let mut shown = HashSet::new();
     // Each object with whether it is in a hidden layer, which is written with the hidden objects in it.
     let mut left: Vec<(&Node, bool)> = doc.layers.iter().map(|layer| (&**layer, !layer.visible)).collect();
@@ -1785,11 +1841,17 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
             return true;
         }
         left.extend(n.children().into_iter().flatten().map(|c| (&**c, in_hidden)));
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && shown.insert((symbol.as_str(), in_hidden))
-            && let Some(art) = symbols.get(symbol.as_str())
-        {
-            left.push((*art, in_hidden));
+        for art in shared_art(doc, &brushes, n) {
+            if !shown.insert((art, in_hidden)) {
+                continue;
+            }
+            match art {
+                SharedArt::Symbol(name) => left.extend(symbols.get(name).map(|art| (*art, in_hidden))),
+                SharedArt::Pattern(name) => left.extend(patterns.get(name).copied().unwrap_or_default().iter().map(|art| (&**art, in_hidden))),
+                SharedArt::Brush(name) => {
+                    left.extend(brush(name).map(vectorcraft_brush::Brush::art).unwrap_or_default().into_iter().map(|art| (art, in_hidden)))
+                }
+            }
         }
     }
     false
