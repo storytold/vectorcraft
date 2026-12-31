@@ -355,7 +355,7 @@ fn style_sizes(style: &CharStyle) -> Sizes {
 fn keeps_shaping_spans(t: &TextObject, lines: &[Vec<Piece<'_>>], sizes: &[Option<Sizes>]) -> bool {
     lines.iter().all(|line| {
         let mut previous = None;
-        for (run, text) in line.iter().filter(|(_, text)| !text.is_empty()) {
+        for (run, _) in line.iter().filter(|(_, text)| !text.is_empty()) {
             let Some(style) = t.runs.get(*run).map(|run| &run.style) else { continue };
             let drawn = style_sizes(style);
             let recovered = sizes.get(*run).copied().flatten().filter(|sizes| !alike(sizes, &drawn)).unwrap_or(drawn);

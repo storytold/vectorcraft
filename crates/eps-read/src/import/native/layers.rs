@@ -374,7 +374,8 @@ pub fn layered_ai_with_mismatch(
         warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
         warnings
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_units, page_frame, pdf_trim, srgb_but } = layers;
+    let AiLayers { data, structure, alone, mut text, pdf_fonts, page_frame, pdf_trim, srgb_but } = layers;
+    let PdfFonts { widths: page_widths, page_units } = *pdf_fonts;
     let units = if page_units.is_empty() { std::slice::from_ref(&unit) } else { &page_units };
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
@@ -792,8 +793,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 structure: None,
                 alone: None,
                 text: Box::default(),
-                page_widths,
-                page_units: Vec::new(),
+                pdf_fonts: PdfFonts::new(page_widths),
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
                 srgb_but: None,
@@ -806,8 +806,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             structure: None,
             alone: None,
             text: Box::default(),
-            page_widths,
-            page_units: Vec::new(),
+            pdf_fonts: PdfFonts::new(page_widths),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -822,8 +821,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 structure: Some(Err(why)),
                 alone: None,
                 text: Box::default(),
-                page_widths,
-                page_units: Vec::new(),
+                pdf_fonts: PdfFonts::new(page_widths),
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
                 srgb_but: None,
@@ -846,8 +844,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             structure: Some(Ok(structure)),
             alone,
             text,
-            page_widths,
-            page_units: Vec::new(),
+            pdf_fonts: PdfFonts::new(page_widths),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -860,8 +857,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             structure: None,
             alone: None,
             text,
-            page_widths,
-            page_units: Vec::new(),
+            pdf_fonts: PdfFonts::new(page_widths),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -871,8 +867,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             structure: Some(Ok(structure)),
             alone: None,
             text,
-            page_widths,
-            page_units: Vec::new(),
+            pdf_fonts: PdfFonts::new(page_widths),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -902,12 +897,24 @@ pub struct AiLayers {
     alone: Option<Box<AlonePageFrames>>,
     /// The text objects' frames and the text document of the editing copy, as far as they were read.
     text: Box<ReadText>,
-    /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
-    page_widths: vectorcraft_pdf::PageWidths,
-    /// The units of the PDF part's pages ([`Self::with_page_units`]), empty when they aren't known.
-    page_units: Vec<f64>,
+    /// What the PDF part says of the sizes of its type.
+    pdf_fonts: Box<PdfFonts>,
     /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
     srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
+}
+
+#[derive(Default)]
+struct PdfFonts {
+    /// The widths the PDF part gives the characters of its fonts ([`AiLayers::with_page_widths`]).
+    widths: vectorcraft_pdf::PageWidths,
+    /// The units of its pages ([`AiLayers::with_page_units`]), empty when they aren't known.
+    page_units: Vec<f64>,
+}
+
+impl PdfFonts {
+    fn new(widths: vectorcraft_pdf::PageWidths) -> Box<Self> {
+        Box::new(Self { widths, page_units: Vec::new() })
+    }
 }
 
 struct AlonePageFrames {
@@ -944,8 +951,7 @@ impl AiLayers {
             structure: None,
             alone: None,
             text: Box::default(),
-            page_widths: Default::default(),
-            page_units: Vec::new(),
+            pdf_fonts: Box::default(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
             srgb_but: None,
@@ -1009,12 +1015,14 @@ impl AiLayers {
         if let Some(Ok(structure)) = &mut self.structure {
             structure.page_widths = page_widths.clone();
         }
-        Self { page_widths, text: Box::default(), ..self }
+        self.pdf_fonts.widths = page_widths;
+        self.text = Box::default();
+        self
     }
 
     /// Sets the user-space units in points for text size recovery from the PDF pages.
     pub fn with_page_units(mut self, page_units: Vec<f64>) -> Self {
-        self.page_units = page_units;
+        self.pdf_fonts.page_units = page_units;
         self
     }
 }
