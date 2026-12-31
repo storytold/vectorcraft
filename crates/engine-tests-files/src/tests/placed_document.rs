@@ -10477,6 +10477,51 @@ fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
     }
 }
 
+/// Expand Appearance of a Transform effect on a placed document, or on a group that holds one, brings the
+/// pattern that the file's art is painted with into the document, also when the document has another
+/// pattern of that name. So does a group's Transform whose copies each carry a shadow. The art looks as
+/// before, and the command is one undo step.
+#[test]
+fn expanding_a_moved_placed_document_keeps_the_patterns_of_its_file() {
+    let dir = Folder::new("placed-moved-patterns");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    brushed_tile(&mut d, "Tile", 10.0, None);
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for (grouped, shadow) in [(false, false), (true, false), (true, true)] {
+        let case = format!("grouped: {grouped}, shadow: {shadow}");
+        let mut s = session();
+        let placed = place(&mut s, &src);
+        brushed_tile(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), "Tile", 4.0, None);
+        let id = if grouped { NodeId(s.execute("object.group", &json!({"ids": [placed.0]})).unwrap()["id"].as_u64().unwrap()) } else { placed };
+        if shadow {
+            let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
+        }
+        let params = json!({"moveV": 60, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+        let before = picture(&s);
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{case}");
+
+        let d = &s.doc().unwrap().doc;
+        let mut tiles = vec![];
+        d.node(id).unwrap().walk(&mut |n| {
+            tiles.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(d.pattern(pattern).map(|p| p.tile.width())),
+                _ => None,
+            }));
+        });
+        assert_eq!(tiles, [Some(10.0); 2], "{case}: the original and its copy have the tile of the file");
+        assert_eq!(d.pattern("Tile").unwrap().tile.width(), 4.0, "{case}: the document keeps its own pattern");
+        let share = changed(&before, &picture(&s));
+        assert!(share < 0.005, "{case}: {share} of the picture changed");
+    }
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");
