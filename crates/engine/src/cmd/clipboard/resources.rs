@@ -27,12 +27,13 @@ use vectorcraft_color::swatch::{InkColor, REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::inks::MixedStops;
 use vectorcraft_doc::pattern::pattern_paint;
+use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, ImageBlob, Kinsoku,
-    KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, name_template_sources_in, name_template_sources_in_with,
-    name_template_sources_with, same_art_exactly, with_settled_symbol_sets,
+    Appearance, AppearanceItem, ArtTrees, ChangedMasks, ColorMode, CompositeFont, Document, Effect, GraphDesign, GraphSpec, GraphicStyle, ImageBlob,
+    Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol, TextObject, TextStyleDef, VariantLookup, name_template_sources_in,
+    name_template_sources_in_with, name_template_sources_with, same_art_exactly, with_settled_symbol_sets,
 };
 use vectorcraft_flatten::loops::components;
 pub use vectorcraft_flatten::names::SymbolOptions;
@@ -1497,6 +1498,11 @@ fn kinsoku_chars(s: &KinsokuSet) -> (&[char], &[char], &[char], &[String]) {
 /// relinked by `r`, whatever ids the objects of each have ([`same_definition`])? Graphic style links
 /// don't count: they are relinked last.
 fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    same_relinked(r, ours, theirs, same_definition)
+}
+
+/// Is `ours` the same by `same` as `theirs` relinked by `r`, both without their graphic style links?
+fn same_relinked(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>], same: fn(&[Arc<Node>], &[Arc<Node>]) -> bool) -> bool {
     let relinked = |r: &Relink, art: &[Arc<Node>]| -> Vec<Arc<Node>> {
         let mut masks = RelinkedMasks::default();
         art.iter()
@@ -1507,7 +1513,7 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
             })
             .collect()
     };
-    ours.len() == theirs.len() && same_definition(&relinked(&Relink::default(), ours), &relinked(r, theirs))
+    ours.len() == theirs.len() && same(&relinked(&Relink::default(), ours), &relinked(r, theirs))
 }
 
 /// Art `art` of a definition of `d` with the names a paste into another document gives the sources of
@@ -1539,9 +1545,9 @@ fn brush_as_copied(d: &Document, b: &Brush) -> Brush {
 /// Is `ours` (a document symbol's art) the art a paste gives symbol art `theirs`: `redrawn`
 /// ([`Clipboard::redrawn_art`]) when the paste draws its graphs again, else `theirs` relinked by `r`
 /// ([`same_art`])?
-fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Arc<Node>>) -> bool {
+fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Redrawn>) -> bool {
     match redrawn {
-        Some(art) => same_definition(&[unstyled(ours)], std::slice::from_ref(art)),
+        Some(redrawn) => same_redrawn(unstyled(ours), redrawn),
         None => same_art(r, std::slice::from_ref(ours), std::slice::from_ref(theirs)),
     }
 }
@@ -1618,22 +1624,45 @@ pub(in crate::cmd) fn same_wrapped_now(a: &[Arc<Node>], b: &[Arc<Node>], same: i
     same(&wrapped_now(a, &sizes), &wrapped_now(b, &sizes))
 }
 
-/// [`same_but_ids`] for the art of definitions: art with wrap objects is also the same once both are
-/// wrapped in the fonts now ([`same_wrapped_now`]).
+/// [`same_but_ids`] for the art of definitions, with the values that random Transform effects take by the ids
+/// of their objects ([`settled_to_compare`]). A copy that got new ids has them as fixed values.
 pub(in crate::cmd) fn same_definition(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
-    same_but_ids(a, b) || same_wrapped_now(a, b, same_but_ids) || same_with_own_sets(a, b)
+    same_changed(a, b, |art| settled_to_compare(art, &|_| false))
 }
 
-/// Is `a` or `b` the art of the other with new ids for its symbol sets ([`Document::with_own_symbol_sets`])?
-/// Random in a Transform effect of such a set became fixed values, so both are compared with those values.
-fn same_with_own_sets(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
-    let (settled_a, settled_b) = (with_settled_symbol_sets(a), with_settled_symbol_sets(b));
-    (settled_a != a || settled_b != b) && same_but_ids(&settled_a, &settled_b)
+/// Art that a paste draws graphs of again ([`Clipboard::redrawn_art`]).
+struct Redrawn {
+    art: Arc<Node>,
+    /// The designs whose graphs are drawn again.
+    designs: BTreeSet<String>,
+}
+
+/// [`same_definition`] for `ours` and art with graphs that are drawn again. The objects of such a graph get
+/// other ids each time, so their values do not count, unless both have them fixed in the symbol sets
+/// ([`with_settled_symbol_sets`]).
+fn same_redrawn(ours: Arc<Node>, redrawn: &Redrawn) -> bool {
+    let again = |g: &GraphSpec| redrawn.designs.iter().any(|name| vectorcraft_graph::draws_with(g, name));
+    let (ours, art) = (&[ours], std::slice::from_ref(&redrawn.art));
+    same_changed(ours, art, |art| settled_to_compare(art, &again))
+        || same_changed(ours, art, |art| settled_to_compare(&with_settled_symbol_sets(art), &again))
+}
+
+/// [`same_definition`] for graph designs. A graph draws copies of a design with ids of their own, so the values
+/// that the design's ids give do not count. A design copied from a file can have those of its symbol sets fixed.
+fn same_design(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    same_changed(a, b, <[Arc<Node>]>::to_vec) || same_changed(a, b, with_settled_symbol_sets)
+}
+
+/// [`same_but_ids`] for what `change` makes of `a` and `b`: art with wrap objects is also the same once both are
+/// wrapped in the fonts now ([`same_wrapped_now`]).
+fn same_changed(a: &[Arc<Node>], b: &[Arc<Node>], change: impl Fn(&[Arc<Node>]) -> Vec<Arc<Node>>) -> bool {
+    let same = |a: &[Arc<Node>], b: &[Arc<Node>]| same_but_ids(&change(a), &change(b));
+    same(a, b) || same_wrapped_now(a, b, same)
 }
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
-/// `r`, whatever ids the objects of each have? Graphic style links don't count, as in
-/// [`same_art`].
+/// `r`, whatever ids the objects of each have, with the values that random Transform effects take by
+/// the ids ([`settled_to_compare`])? Graphic style links don't count, as in [`same_art`].
 fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     let relinked = |r: &Relink, b: &Brush| {
         let mut b = b.clone();
@@ -1642,10 +1671,10 @@ fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
         b.apart()
     };
     let ((ours, our_art), (theirs, their_art)) = (relinked(&Relink::default(), ours), relinked(r, theirs));
+    let comparable = |art: &[Arc<Node>]| ArtTrees::comparable(&settled_to_compare(art, &|_| false));
     ours == theirs
-        && (same_art_exactly(&our_art, &their_art)
-            || ArtTrees::comparable(&our_art).same(&ArtTrees::comparable(&their_art))
-            || same_with_own_sets(&our_art, &their_art))
+        && our_art.len() == their_art.len()
+        && (same_art_exactly(&our_art, &their_art) || comparable(&our_art).same(&comparable(&their_art)))
 }
 
 /// Relinks the art of the stored brushes `added` of `d` by `r`. The other entries stay as they were read.
@@ -3342,7 +3371,7 @@ impl Clipboard {
             let mut art = Arc::clone(&g.art);
             name_template_sources_in(&mut art, &|name| self.symbol_variants.get(name).map(|v| v.of.as_str()));
             let (a, b) = (std::slice::from_ref(&art), std::slice::from_ref(&copied));
-            let same = if as_drawn { same_but_ids(a, b) } else { same_definition(a, b) };
+            let same = if as_drawn { same_but_ids(a, b) } else { same_design(a, b) };
             !same
         }) || self.design_moved(&ours.name, same_doc, out)
     }
@@ -3368,7 +3397,7 @@ impl Clipboard {
         let compares = !held.is_empty() && !(same_doc && names.first(&def.name).is_some());
         let redrawn = compares.then(|| self.redrawn_art(d, &def.art, same_doc, out, false)).flatten();
         let ours: HashMap<&str, Arc<Node>> = held.iter().map(|s| (s.name.as_str(), as_copied(d, &s.art))).collect();
-        let find = |redrawn: Option<&Arc<Node>>| {
+        let find = |redrawn: Option<&Redrawn>| {
             names.find(&def.name, same_doc, |i| {
                 d.symbols.get(i).is_some_and(|s| {
                     options.is_none_or(|o| theirs.get(s.name.as_str()) == Some(o))
@@ -3398,7 +3427,8 @@ impl Clipboard {
             ours.is_none_or(|ours| {
                 let theirs = || self.graph_designs.iter().find(|g| g.name == *name);
                 !self.design_differs(d, ours, same_doc, out, false)
-                    || theirs().is_some_and(|theirs| same_art(&out.relink, &[as_copied(d, &ours.art)], std::slice::from_ref(&theirs.art)))
+                    || theirs()
+                        .is_some_and(|theirs| same_relinked(&out.relink, &[as_copied(d, &ours.art)], std::slice::from_ref(&theirs.art), same_design))
             })
         })
     }
@@ -3453,7 +3483,7 @@ impl Clipboard {
     /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
     /// the symbol draws it, to compare ([`same_symbol_art`]). `None` when no graph of it draws with
     /// such a design.
-    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported, as_drawn: bool) -> Option<Arc<Node>> {
+    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported, as_drawn: bool) -> Option<Redrawn> {
         let names = crate::cmd::graph::drawn_designs(art);
         if names.is_empty() {
             return None;
@@ -3475,7 +3505,7 @@ impl Clipboard {
         // [`Imported::lay_out_added`] does, and a graph's plot can be placed by its labels' boxes.
         refresh_bounds_but_inline(&mut d, |_, lay| lay(&mut art));
         crate::cmd::graph::redraw_detached(&mut d, Arc::make_mut(&mut art), &differs);
-        Some(unstyled(&art))
+        Some(Redrawn { art: unstyled(&art), designs: differs })
     }
 
     /// Graph designs: the document's design of a name stays as it is and the pasted graphs draw
@@ -4145,6 +4175,55 @@ mod tests {
         let r = Relink::default();
         assert!(same_brush(&r, &brush(3, 10.0), &brush(8, 10.0)));
         assert!(!same_brush(&r, &brush(3, 10.0), &brush(8, 20.0)));
+    }
+
+    /// Stored art whose ids give a random Transform effect other values is not the same, and a copy that holds
+    /// the values is. The ids of a graph's objects do not count when the graph is drawn again.
+    #[test]
+    fn stored_art_is_compared_with_its_random_values() {
+        use vectorcraft_doc::{Appearance, NodeId, random_transform::settle_own};
+
+        let square = |id: u64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), path, Appearance::default_art());
+            let params = json!({"moveH": 30, "random": true});
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            n
+        };
+        let mut copy = square(3);
+        settle_own(&mut copy);
+        copy.id = NodeId(8);
+        let r = Relink::default();
+        let brush = |art: &Node| {
+            let art = vectorcraft_brush::ArtBrush { art: art.clone(), ..Default::default() };
+            Brush { name: "Ink".into(), kind: vectorcraft_brush::BrushKind::Art(art) }
+        };
+        for (theirs, same) in [(square(3), true), (copy, true), (square(8), false)] {
+            assert_eq!(same_brush(&r, &brush(&square(3)), &brush(&theirs)), same);
+            assert_eq!(same_definition(&[Arc::new(square(3))], &[Arc::new(theirs)]), same);
+        }
+        assert!(same_design(&[Arc::new(square(3))], &[Arc::new(square(8))]), "a graph draws the design with other ids");
+
+        // A graph drawn with a design that is drawn again, one that stays, and an object beside them.
+        let art = |[again, stays, beside]: [u64; 3]| {
+            let graph = |id: u64, design: &str, mark: u64| {
+                let mut graph = Node::group(NodeId(id), vec![Arc::new(square(mark))]);
+                let markers = vec![Some(design.to_string())];
+                let kind = vectorcraft_doc::GraphKind::Scatter;
+                graph.extras_mut().graph = Some(Box::new(GraphSpec { kind, mark_points: true, series_markers: markers, ..Default::default() }));
+                Arc::new(graph)
+            };
+            Arc::new(Node::group(NodeId(2), vec![graph(11, "Bar", again), graph(12, "Dot", stays), Arc::new(square(beside))]))
+        };
+        let ours = art([3, 4, 5]);
+        for (ids, [redrawn, same]) in
+            [([3, 4, 5], [true, true]), ([8, 4, 5], [true, false]), ([3, 8, 5], [false, false]), ([3, 4, 8], [false, false])]
+        {
+            let theirs = art(ids);
+            let again = Redrawn { art: theirs.clone(), designs: ["Bar".to_string()].into() };
+            assert_eq!(same_symbol_art(&r, &ours, &theirs, Some(&again)), redrawn, "{ids:?}");
+            assert_eq!(same_symbol_art(&r, &ours, &theirs, None), same, "{ids:?}");
+        }
     }
 
     /// A name is found first, then its numbered copies in the list's order, each once; the names of

@@ -1099,6 +1099,44 @@ fn stored_art_gets_symbol_sets_of_its_own() {
     assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
 }
 
+/// A symbol set in a key of a blend with random Transform effects keeps its id in stored art. It gets the density
+/// given for it, but not over another density under that id or for another object of the document with it.
+#[test]
+fn a_symbol_set_that_keeps_its_id_gets_its_density_while_the_id_is_free() {
+    let set = |child: u64| {
+        let instance = Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let square = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+    let mut random = square(502);
+    let params = serde_json::json!({"random": true, "moveH": 100});
+    random.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+    let keys = vec![Arc::new(Node::group(NodeId(503), vec![set(501), Arc::new(random)])), Arc::new(square(504))];
+    let blend = Node::new(NodeId(505), NodeKind::Blend { children: keys, spec: Box::default() });
+    let given = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    let density_in = |mut d: Document| {
+        let own = d.with_own_symbol_sets(&blend, &given).unwrap();
+        assert_eq!(own.children().unwrap()[0].children().unwrap()[0].id, NodeId(500), "the random values come from the ids");
+        d.unknown.get(Document::SYMBOL_SET_DENSITY_KEY).and_then(|record| record.get("500")).cloned()
+    };
+    let free = Document::new(100.0, 100.0);
+    let mut recorded = free.clone();
+    recorded.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 9.0}));
+    let stored = |child: u64| {
+        let mut d = free.clone();
+        d.symbols.push(Symbol { name: "Stored".into(), art: set(child), dynamic: false });
+        d
+    };
+    let mut in_brush = free.clone();
+    in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": *set(601)}]));
+    let mut tag_in_brush = free.clone();
+    tag_in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": {"tags": [{"id": 500, "name": "Tag"}]}}]));
+    let found = [free.clone(), recorded, stored(501), stored(601), in_brush, tag_in_brush].map(density_in);
+    assert_eq!(found, [Some(2.0), Some(9.0), Some(2.0), None, None, Some(2.0)].map(|density| density.map(|density| serde_json::json!(density))));
+}
+
 /// A set that a graph draws can come from either of two designs with the same instances: it has their density
 /// when it is one, and none when the designs have different ones.
 #[test]

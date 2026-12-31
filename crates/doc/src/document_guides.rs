@@ -1196,7 +1196,9 @@ impl Document {
 
     /// `art`, which this document is about to store with the ids of the art it was made from, with new ids for
     /// its symbol sets, those in opacity masks included. Each set gets the density that `densities` holds under
-    /// its old id, or none. The other objects keep their ids. `None` when `art` has no symbol set
+    /// its old id, or none. The other objects keep their ids, and so does a set in a key of a blend whose random
+    /// Transform effects take their values from the ids ([`Self::renumber_borrowed`]). That set gets its density
+    /// only while its id is free here ([`Self::add_kept_set_densities`]). `None` when `art` has no symbol set
     /// or the document has too few ids left.
     pub fn with_own_symbol_sets(&mut self, art: &Node, densities: &BTreeMap<NodeId, serde_json::Value>) -> Option<Node> {
         let mut sets = HashSet::new();
@@ -1220,7 +1222,37 @@ impl Document {
         let mut own = art.clone();
         let renamed = self.renumber_borrowed(&mut own, |id| sets.contains(&id));
         self.add_set_densities(renamed.into_iter().filter_map(|(old, new)| Some((new, densities.get(&old)?.clone()))).collect());
+        self.add_kept_set_densities(&own, &sets, densities);
         Some(own)
+    }
+
+    /// Records `densities` for the symbol sets in `art` that still have one of the ids `kept`. One id cannot
+    /// hold two densities. A set gets none if its id already has a density or is used by another object in
+    /// this document's art or by a symbol set in its stored brushes.
+    fn add_kept_set_densities(&mut self, art: &Node, kept: &HashSet<NodeId>, densities: &BTreeMap<NodeId, serde_json::Value>) {
+        let mut sets: HashMap<NodeId, &Node> = HashMap::new();
+        crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
+            if is_symbol_set(n) && kept.contains(&n.id) && densities.contains_key(&n.id) {
+                sets.entry(n.id).or_insert(n);
+            }
+        });
+        if sets.is_empty() {
+            return;
+        }
+        let mut masks = HashSet::new();
+        for root in self.art_roots() {
+            crate::swatches::walk_with_masks_once(root, &mut masks, &mut |n| {
+                if sets.get(&n.id).is_some_and(|set| !same_set(n, set)) {
+                    sets.remove(&n.id);
+                }
+            });
+        }
+        if let Some(brushes) = self.unknown.get("brushes") {
+            walk_json_symbol_set_ids(brushes, &mut |id| {
+                sets.remove(&NodeId(id));
+            });
+        }
+        self.add_set_densities(sets.into_keys().filter_map(|id| Some((id, densities.get(&id)?.clone()))).collect());
     }
 
     /// The Symbol Set Densities of the symbol sets that `graph` draws from its designs, by their ids in the
@@ -1781,6 +1813,22 @@ fn same_set(n: &Node, set: &Node) -> bool {
         && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind)
         && ids(n).eq(ids(set))
         && (n == set || spaced_alike(n, set))
+}
+
+/// Runs `f` on the numeric `id` of each JSON object in `value` named `SYMBOL_SET`.
+fn walk_json_symbol_set_ids(value: &serde_json::Value, f: &mut dyn FnMut(u64)) {
+    match value {
+        serde_json::Value::Array(items) => items.iter().for_each(|item| walk_json_symbol_set_ids(item, f)),
+        serde_json::Value::Object(fields) => {
+            if fields.get("name").and_then(serde_json::Value::as_str) == Some(SYMBOL_SET)
+                && let Some(id) = fields.get("id").and_then(serde_json::Value::as_u64)
+            {
+                f(id);
+            }
+            fields.values().for_each(|field| walk_json_symbol_set_ids(field, f));
+        }
+        _ => {}
+    }
 }
 
 /// The kinds of the objects in a symbol set in order, with the symbols of the instances ([`set_members`]).

@@ -968,11 +968,12 @@ fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapR
 /// art ([`edit_instances`]).
 fn fit_all_overrides(d: &mut Document, name: &str) -> Result<()> {
     let names = d.symbol_family(name);
-    let arts: HashMap<String, Arc<Node>> =
-        d.symbols.iter().rev().filter(|sym| sym.dynamic && names.contains(&sym.name)).map(|sym| (sym.name.clone(), sym.art.clone())).collect();
+    // Instances show the first definition of a name, so that one tells whether the symbol is dynamic.
+    let arts: HashMap<String, Option<Arc<Node>>> =
+        d.symbols.iter().rev().filter(|sym| names.contains(&sym.name)).map(|sym| (sym.name.clone(), sym.dynamic.then(|| sym.art.clone()))).collect();
     edit_instances(d, &names, None, &mut |n| {
         let art = match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => arts.get(symbol),
+            NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => arts.get(symbol).and_then(Option::as_ref),
             _ => return,
         };
         let mut extras = n.extras_mut();

@@ -14,11 +14,11 @@ use std::sync::Arc;
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::random_transform::settled_to_compare;
 use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{
     AppearanceItem, ArtTrees, ChangedMasks, CompositeFont, Document, GraphDesign, GraphSpec, ImageBlob, Node, NodeId, NodeKind, PatternDef,
     PlacedDocument, StrokeLayer, Symbol, SymbolVariant, VariantLookup, name_template_sources_in_with, numbered_by_place, same_art_exactly,
-    with_settled_symbol_sets,
 };
 pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_engine_art::each_mut_with;
@@ -503,19 +503,20 @@ fn same_brush(dst: &Document, docs: [&Document; 2], ours: &Brush, theirs: &Brush
 }
 
 /// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
-/// have ([`canon`])? The symbol sets of `ours` can have got ids of `dst` ([`with_settled_symbol_sets`]).
+/// have ([`canon`])? A brush of `dst` keeps the file's ids but those of its symbol sets, and random Transform
+/// effects draw by the ids, so both are compared with the values they give ([`settled_to_compare`]).
 fn same_brush_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     ours.len() == theirs.len() && canon_own_brush_art(dst, ours).same(&canon_brush_art(dst, theirs))
 }
 
 /// The pieces of art of a brush to place, to compare in [`same_brush_art`].
 fn canon_brush_art(dst: &Document, theirs: &[Arc<Node>]) -> ArtTrees {
-    canon(dst, &with_settled_symbol_sets(theirs))
+    canon(dst, &settled_to_compare(theirs, &|_| false))
 }
 
 /// The pieces of art of a brush of `dst`, to compare in [`same_brush_art`].
 fn canon_own_brush_art(dst: &Document, ours: &[Arc<Node>]) -> ArtTrees {
-    canon(dst, &named(dst, &with_settled_symbol_sets(ours)))
+    canon(dst, &named(dst, &settled_to_compare(ours, &|_| false)))
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
@@ -2641,6 +2642,48 @@ mod linked_swatch_tests {
                     assert_eq!((target.patterns.len(), vectorcraft_brush::library(&target).len()), (want, want), "{case}, time {time}");
                 }
             }
+        }
+    }
+
+    /// A brush of the document is not used for the file's when only the ids in their art differ and a random
+    /// Transform effect, on an object or on the keys of a blend, takes other values by them. The file's comes in
+    /// beside it, once.
+    #[test]
+    fn a_brush_whose_ids_give_other_random_values_is_not_shared() {
+        use vectorcraft_doc::BlendSpec;
+
+        let moving = |id: u64| {
+            let mut n = filled(id, Paint::solid(RED));
+            n.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 30, "random": true}),
+                visible: true,
+            });
+            n
+        };
+        let blend = |id: u64| {
+            let keys = [id + 1, id + 2].map(|id| Arc::new(moving(id))).to_vec();
+            Node::new(NodeId(id), NodeKind::Blend { children: keys, spec: Box::new(BlendSpec::default()) })
+        };
+        let with_brush = |art: Node| {
+            let mut d = holding(&[]);
+            d.raise_next_id(1000);
+            let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind }]);
+            d
+        };
+        let place = |d: &mut Document, file: &Document| {
+            let mut brushed = [filled(2, Paint::None)];
+            brushed[0].appearance.set_stroke(Paint::solid(RED));
+            brushed[0].appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+            adopt(d, file, &mut brushed, "file.place").unwrap();
+            brushed[0].appearance.stroke().unwrap().brush.clone().unwrap()
+        };
+        for (case, [ours, theirs]) in [("object", [500, 900].map(moving)), ("blend", [500, 900].map(blend))] {
+            let mut d = with_brush(ours.clone());
+            assert_eq!(place(&mut d, &with_brush(ours)), "Nib", "{case}");
+            let file = with_brush(theirs);
+            assert_eq!([place(&mut d, &file), place(&mut d, &file)], ["Nib 2", "Nib 2"], "{case}");
         }
     }
 
