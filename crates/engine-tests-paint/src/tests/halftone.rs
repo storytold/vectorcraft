@@ -249,6 +249,28 @@ fn halftone_keeps_a_white_stroke_as_a_stroke() {
     assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
 }
 
+/// Two frames with white strokes in a knockout group, and a white object outside it: nothing is dark
+/// enough for dots, and the strokes stay strokes.
+#[test]
+fn halftone_keeps_the_white_strokes_of_a_knockout_group_beside_other_art() {
+    let mut s = session();
+    let ids = [(10, false), (60, false), (110, true)].map(|(x, filled)| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
+        let (fill, stroke) =
+            if filled { (json!({"color": "#ffffff"}), json!({"none": true})) } else { (json!({"none": true}), json!({"color": "#ffffff"})) };
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &stroke).unwrap();
+        made["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": ids[..2]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().knockout = vectorcraft_doc::Knockout::On;
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert_eq!(r["dots"], 0);
+    assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff", "#ffffff"]);
+}
+
 #[test]
 fn a_live_halftones_white_stroke_is_exported_and_expanded() {
     let mut s = session();
@@ -1169,6 +1191,26 @@ fn halftone_edits_of_stored_cmyk_with_every_ink_hidden_show_the_inks_left_out() 
         let inks = Halftone::of(&node(&s, id)).unwrap().inks;
         assert_eq!(inks.map(|i| i.visible), want, "{edit}");
     }
+}
+
+/// Repeating a value of a stored CMYK halftone with every ink hidden, or showing an ink that it draws anyway, changes
+/// nothing: no undo step, and the stored settings stay.
+#[test]
+fn repeating_a_value_of_stored_cmyk_with_every_ink_hidden_records_no_step() {
+    let hidden =
+        json!({"mode": "cmyk", "frequency": 30, "cyanVisible": false, "magentaVisible": false, "yellowVisible": false, "blackVisible": false});
+    let mut s = session();
+    let id = red_rect(&mut s);
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"mode": "cmyk"}})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.effects[0].params = hidden.clone();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = steps(&s);
+    for same in [json!({"frequency": 30}), json!({"cyanVisible": true})] {
+        s.execute("effect.setParams", &json!({"index": 0, "params": same})).unwrap();
+        assert_eq!((steps(&s), &node(&s, id).appearance.effects[0].params), (n, &hidden), "{same}");
+    }
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"cyanVisible": false}})).unwrap();
+    assert_eq!(steps(&s), n + 1, "hiding an ink that is drawn is a change");
 }
 
 /// `effect.setParams` with `params: {}` and a `visible` across several effects keeps the stored inks

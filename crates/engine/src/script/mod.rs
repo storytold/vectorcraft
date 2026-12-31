@@ -342,7 +342,7 @@ struct Choices {
     caps_lock: bool,
     caps_lock_set: bool,
     overprint_after_run: bool,
-    eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    eyedropper_sample: Option<cmd::appearance::Sample>,
     global_edit_options: cmd::globaledit::Options,
     select_similar: &'static str,
     recent_urls: Vec<String>,

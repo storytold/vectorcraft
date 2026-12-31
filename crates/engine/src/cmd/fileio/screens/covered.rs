@@ -82,7 +82,8 @@ mod tests {
         assert_eq!(covered_area(&corners), 2.0);
         let square = Rect::new(-10.0, -10.0, 10.0, 10.0);
         assert_eq!(covered_area(&[square, square, Rect::new(0.0, 0.0, 20.0, 20.0)]), 700.0);
-        assert_eq!(covered_area(&[square, Rect::new(5.0, 5.0, 5.0, 9.0), Rect::new(12.0, 0.0, 11.0, 5.0)]), 400.0, "without an area");
+        let flipped = Rect::new(12.0, 0.0, 11.0, 5.0);
+        assert_eq!(covered_area(&[square, Rect::new(5.0, 5.0, 5.0, 9.0), flipped]), 400.0, "without an area");
     }
 
     /// Against a count of the unit cells that some rectangle covers.

@@ -701,6 +701,29 @@ fn the_canvas_cuts_a_distorted_images_mesh_for_the_zoom() {
     assert!(stretched > plain, "{stretched} {plain}");
 }
 
+/// The opacity mask of a warp piece is white in the color model of its document. A mask that shows as
+/// white gives the piece its shape, whatever the model and the swatch, and one with ink or gray does not.
+#[test]
+fn a_mask_that_shows_white_in_any_color_model_is_a_white_shape() {
+    let swatch = |color, tint| Paint::Solid { color, swatch: Some("Paper".into()), tint };
+    let cases = [
+        ("RGB white", Paint::solid(Color::WHITE), true),
+        ("CMYK without ink", Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true),
+        ("gray without ink", Paint::solid(Color::gray(0.0)), true),
+        ("Lab white", Paint::solid(Color::lab(100.0, 0.0, 0.0)), true),
+        ("a Lab yellow", Paint::solid(Color::lab(97.0, 0.0, 60.0)), false),
+        ("a white swatch at half its tint", swatch(Color::cmyk(0.0, 0.0, 0.0, 0.0), 0.5), true),
+        ("light gray", Paint::solid(Color::gray(0.1)), false),
+        ("a yellow swatch", swatch(Color::cmyk(0.0, 0.0, 0.5, 0.0), 1.0), false),
+    ];
+    for (what, paint, white) in cases {
+        let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let art = Node::path(NodeId(1), shape, Appearance::basic(paint, Paint::None, 0.0));
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        assert_eq!(crate::blobs::white_shape_mask(&mask), white, "{what}");
+    }
+}
+
 fn r_pieces(n: &std::sync::Arc<Node>, view: Affine) -> usize {
     vectorcraft_doc::image_quad::distorted_pieces(&Renderer::new().distorted_art(n, view, false).unwrap()).len()
 }

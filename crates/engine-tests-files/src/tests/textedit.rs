@@ -2379,6 +2379,22 @@ fn an_eyedropper_pick_from_a_frame_of_the_selected_story_styles_the_other_frames
     }
 }
 
+/// A pick of one character of the selected story styles all of it, the rest of that character's frame included.
+#[test]
+fn an_eyedropper_pick_of_a_character_of_the_selected_story_styles_every_frame() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "start": 0, "end": 3, "fill": "#ff0000"})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    assert!(!all_red(&s, a) && !any_red(&s, b));
+    let undo = s.doc().unwrap().history.undo.len();
+    for _ in 0..2 {
+        s.execute("appearance.copyFrom", &json!({"source": a.0, "at": 1})).unwrap();
+        assert!(all_red(&s, a) && all_red(&s, b));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step, and none for the same pick again");
+    }
+}
+
 /// Whether a character in the frame that `text.thread.add` places at [`THREADED_AT`] is highlighted.
 fn third_frame_highlighted(s: &mut Session) -> bool {
     let in_frame =
@@ -3059,8 +3075,8 @@ fn line_starts_doc(t: &TextObject) -> Vec<Point> {
 /// as often as it goes round: an aligned line leaves the tracking after its last character out
 /// of its width, and the frame Convert To Area Type makes ends where the lines are aligned, with
 /// room for that tracking (line breaking counts it). Lines area type wraps at a space or after a
-/// hyphen keep their place as the paragraphs Convert To Point Type makes of them (words without a
-/// kerning pair across the wrap, which a new paragraph doesn't keep).
+/// hyphen keep their place when Convert To Point Type ends them in forced line breaks (words
+/// without a kerning pair across the wrap), also when two spaces hang past the wrap.
 #[test]
 fn converting_tracked_type_between_point_and_area_keeps_it_in_place() {
     for j in ["left", "center", "right"] {
@@ -3087,7 +3103,7 @@ fn converting_tracked_type_between_point_and_area_keeps_it_in_place() {
             }
         }
         // Area type wrapped at a space and after a hyphen, to point type.
-        for text in ["Wave Wave Wave", "Mode-Mode-Mode"] {
+        for text in ["Wave Wave Wave", "Wave  Wave  Wave", "Wave\u{3000}Wave\u{3000}Wave", "Mode-Mode-Mode"] {
             let mut s = session();
             let r = s.execute("text.create", &json!({"x": 50, "y": 100, "text": text, "size": 20, "area": {"width": 90, "height": 200}})).unwrap();
             let id = NodeId(r["id"].as_u64().unwrap());

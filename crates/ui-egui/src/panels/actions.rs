@@ -69,6 +69,8 @@ pub use playback::{
     waiting_at_stop,
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, shown_text, step_place, stop_params, unknown_commands};
+#[cfg(test)]
+pub(crate) use recording::STILL_READING;
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
     WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,

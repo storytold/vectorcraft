@@ -13,6 +13,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, spec};
+use vectorcraft_ui_dialogs::prefs_dialog::controls::{TITLE_BAR_LABEL, TITLE_BARS, title_bar, title_bar_prefs};
 
 use crate::doc_windows::views::view_by_id_mut;
 use crate::state::{UiState, ViewFlags};
@@ -29,6 +30,10 @@ pub(crate) const WHILE_HELD_LABEL: &str = tl_later!("While Held");
 
 /// The Preferences tab's name and the first part of its rows' menu path.
 pub(crate) const PREFERENCES_LABEL: &str = tl_later!("Preferences");
+
+/// Title Bar choices and their existing shortcut keys. Each shortcut alternates its choice with Automatic.
+const TITLE_BAR_SHORTCUTS: [(&str, &str, &str); 2] =
+    [("systemTitleBar", "system", tl_later!("Title Bar (System)")), ("appTitleBar", "app", tl_later!("Title Bar (VectorCraft)"))];
 
 /// A view command whose setting a held key can invert.
 #[derive(Debug)]
@@ -111,6 +116,11 @@ pub(crate) fn rows() -> &'static [Row] {
             label: spec.label,
             group: path([PREFERENCES_LABEL, page, section]),
         });
+        let title_bars = TITLE_BAR_SHORTCUTS.iter().filter(|_| crate::prefs_dialog::TITLE_BAR_CHOICE).map(|&(key, _, label)| Row {
+            command: CommandRef::with_params(TOGGLE, json!({ "key": key })),
+            label,
+            group: path([PREFERENCES_LABEL, "User Interface", "Window"]),
+        });
         let views = VIEW_SWITCHES.iter().map(|switch| Row {
             command: CommandRef::with_params(WHILE_HELD, json!({ "command": switch.command })),
             label: switch.label,
@@ -121,7 +131,7 @@ pub(crate) fn rows() -> &'static [Row] {
             label: spec.label,
             group: path([WHILE_HELD_LABEL, page, section]),
         });
-        toggles.chain(views).chain(held).collect()
+        toggles.chain(title_bars).chain(views).chain(held).collect()
     })
 }
 
@@ -152,6 +162,22 @@ pub(crate) fn run_command(app: &mut VectorcraftApp, id: &str, params: &Value) ->
 fn toggle(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     menus::run::only_params(params, &["key"])?;
     let key = params.get("key").and_then(Value::as_str).ok_or("`key` must be the key of an on/off preference")?;
+    if crate::prefs_dialog::TITLE_BAR_CHOICE
+        && let Some(&(_, choice, _)) = TITLE_BAR_SHORTCUTS.iter().find(|&&(stored, ..)| stored == key)
+    {
+        let prefs = &app.session.prefs;
+        let on = title_bar(prefs.system_title_bar, prefs.app_title_bar) != choice;
+        let next = if on { choice } else { "automatic" };
+        let (system, integrated) = title_bar_prefs(next).ok_or("unknown Title Bar choice")?;
+        crate::prefs_dialog::save(app, Map::from_iter([("systemTitleBar".into(), json!(system)), ("appTitleBar".into(), json!(integrated))]))?;
+        if let Some(ctx) = &app.ui_ctx
+            && let Some(&(_, label)) = TITLE_BARS.iter().find(|&&(id, _)| id == next)
+        {
+            let text = tl!("{setting} is set to {value}");
+            announce(ctx, crate::i18n::fmt(text, &[("setting", tl!(TITLE_BAR_LABEL)), ("value", tl!(label))]), Politeness::Polite);
+        }
+        return Ok(json!(on));
+    }
     let spec = spec(key).ok_or_else(|| format!("unknown preference `{key}`"))?;
     if !matches!(spec.kind, PrefKind::Bool) {
         return Err(format!("`{key}` is not an on/off preference"));

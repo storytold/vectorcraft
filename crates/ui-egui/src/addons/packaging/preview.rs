@@ -798,14 +798,20 @@ impl Component for FoldView {
     }
 
     fn sense(&self) -> Sense {
-        Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
+        Sense::CLICK | Sense::DRAG | Sense::HOLD_DRAGS | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         let (phase, mods) = (cx.press().phase, cx.press().mods);
+        // How far the pointer went in this pass; the pass that starts a drag counts from the press point.
+        let moved = match phase {
+            PressPhase::DragStart { start, pos, .. } => pos - start.origin,
+            PressPhase::Drag { delta, .. } => delta,
+            _ => Vec2::ZERO,
+        };
         match phase {
-            PressPhase::Drag { start, delta, .. } => {
-                let (mut dx, mut dy) = (f64::from(delta.x), f64::from(delta.y));
+            PressPhase::DragStart { start, .. } | PressPhase::Drag { start, .. } => {
+                let (mut dx, mut dy) = (f64::from(moved.x), f64::from(moved.y));
                 let space = keys::held(&cx.response.ctx).contains(&Key::Space);
                 if start.button == PointerButton::Middle || (start.button == PointerButton::Primary && space) {
                     self.set.pan[0] += dx;

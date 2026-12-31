@@ -763,6 +763,17 @@ fn type_only_copies_offer_their_text() {
     assert!(run(&mut s, "clipboard.exportText", json!({}))["text"].is_null());
 }
 
+/// A forced line break (U+2028) is a line feed in the plain text other apps get; the copy's own
+/// text keeps it.
+#[test]
+fn copied_plain_text_writes_forced_line_breaks_as_line_feeds() {
+    let mut s = session();
+    copy_text(&mut s, &["One\u{2028}Two"]);
+    let flavours = s.clipboard_flavours();
+    assert_eq!(flavours.iter().find(|f| f.mime == TEXT).map(|f| f.data.as_slice()), Some("One\nTwo".as_bytes()));
+    assert_eq!(run(&mut s, "clipboard.exportText", json!({}))["text"], "One\u{2028}Two");
+}
+
 /// Art too large to fit the clipboard's PNG side at the encoder's smallest scale gets no PNG,
 /// instead of a picture hundreds of megabytes large.
 #[test]
@@ -1016,6 +1027,42 @@ fn ai3_clipboard_checks_only_the_spot_names_the_writer_uses() {
     let process = Paint::Solid { color: Color::BLACK, swatch: Some("赤".into()), tint: 1.0 };
     clip.nodes[0].appearance = Appearance::basic(process, Paint::None, 1.0).into();
     assert!(legacy_paths_offered(&clip));
+}
+
+/// The paths for older apps hold a Lab spot ink as the document it was copied from shows it: from its
+/// Lab values or its CMYK equivalent, separated by the profile of that document.
+#[test]
+fn ai3_clipboard_uses_the_source_spot_color_setting() {
+    use crate::cmd::clipboard::Clipboard;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint, Swatch, cms};
+    use vectorcraft_doc::{Appearance, ColorMode, Node, NodeId};
+
+    let copy = |color, spot_use_lab| {
+        let swatch = Swatch { name: "Ink".into(), paint: Paint::solid(color), spot: true, global: true };
+        let fill = Paint::Solid { color, swatch: Some(swatch.name.clone()), tint: 1.0 };
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+        let mut clip = Clipboard::default();
+        clip.nodes.push(Node::path(NodeId(1), path, Appearance::basic(fill, Paint::None, 1.0)));
+        clip.swatches.push(swatch);
+        clip.source_settings.color_mode = ColorMode::Rgb;
+        clip.source_settings.spot_use_lab = spot_use_lab;
+        clip
+    };
+    let write = |clip: &Clipboard| clip.flavour_data(AICB, || None).data.unwrap();
+    let active = cms::active();
+    let lab = Color::lab(60.0, 20.0, -30.0);
+    let cmyk = active.convert(&lab, cms::Model::Cmyk, active.settings().intent);
+    let written_as_cmyk = write(&copy(lab, false));
+    assert_ne!(written_as_cmyk, write(&copy(lab, true)));
+    assert_eq!(written_as_cmyk, write(&copy(cmyk, true)));
+
+    let written_with = |profile: &str| {
+        let mut clip = copy(lab, false);
+        clip.source_profiles = Some([cms::SRGB.into(), profile.into()]);
+        write(&clip)
+    };
+    assert_ne!(written_with(cms::FOGRA51_CMYK), written_with(cms::GENERIC_CMYK), "the profile of the copy separates the ink");
 }
 
 #[test]

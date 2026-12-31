@@ -819,6 +819,42 @@ fn run_in(config: &std::path::Path, steps: &[(&str, Value)]) -> Vec<Value> {
     String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"].clone()).collect()
 }
 
+/// `run`, `mcp --headless` and an `mcp` server confined to folders start a document never set up on the paper of the
+/// system's region. Linux takes the region from `LC_ALL`; macOS and Windows from the system's settings, which this
+/// process reads too.
+#[test]
+fn headless_sessions_print_on_the_paper_of_the_systems_region() {
+    use craft::i18n::{Paper, Region};
+
+    let from_environment = cfg!(all(unix, not(target_vendor = "apple")));
+    let a4 = from_environment || Region::system().paper == Paper::A4;
+    let paper = if a4 { "a4" } else { "letter" };
+    let dir = tmp("region-paper");
+    std::fs::create_dir_all(&dir).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(crate::bin());
+        cmd.args(args).env("LC_ALL", "de_DE.UTF-8").env("VECTORCRAFT_CONFIG_DIR", config_dir("region-paper"));
+        cmd
+    };
+
+    let out = command(&["run", "--cmd", "file.new", "--params", "{}", "--cmd", "print.setup", "--params", "{}"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let last = String::from_utf8(out.stdout).unwrap().lines().last().unwrap().to_string();
+    assert_eq!(serde_json::from_str::<Value>(&last).unwrap()["result"]["settings"]["media"], paper, "run: {last}");
+
+    let root = dir.to_string_lossy().into_owned();
+    for args in [&["mcp", "--headless"][..], &["mcp", "--automation-read-root", &root, "--automation-write-root", &root]] {
+        let mut child = command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let call =
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"print.setup","params":{}}}});
+        writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+        let reply = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+        let reply: Value = serde_json::from_str(reply.trim()).unwrap();
+        let setup: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(setup["settings"]["media"], paper, "{args:?}: {setup}");
+    }
+}
+
 /// An ICC file of an RGB profile named `name` (a built-in one with its description replaced by a
 /// name of the same length).
 fn icc_file_named(path: &std::path::Path, name: &str) {

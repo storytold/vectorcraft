@@ -2093,6 +2093,24 @@ fn level_guides_while_rotating_reach_the_tools() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Ctrl Locks the Rotation Line to an Axis (off by default) reaches the tools' context,
+/// which the Rotate tool's drag reads. It requires Smart Guides and a value that is not a boolean is
+/// refused.
+#[test]
+fn ctrl_axis_lock_reaches_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("rotate", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationCtrlAxisLock"})).unwrap(), json!(false));
+    let lock = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_ctrl_axis_lock);
+    assert!(!lock(&mut s), "off by default");
+    set_pref(&mut s, "rotationCtrlAxisLock", json!(true));
+    assert!(lock(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationCtrlAxisLock", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationCtrlAxisLock"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still
@@ -3740,6 +3758,36 @@ fn deferred_commit_forwards_preview_warnings() {
     assert!(ui.iter().any(|r| matches!(r, UiRequest::Status(m) if m.contains("type"))), "{ui:?}");
 }
 
+#[test]
+fn deferred_commit_groups_both_font_warnings_in_one_request() {
+    use vectorcraft_tools::Action;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let missing = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi", "font": "No Such Font Family"})).unwrap();
+    let sans = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Hi", "font": "Source Sans 3"})).unwrap();
+    set_pref(&mut s, "missingGlyphProtection", json!(false));
+    let params = json!({"ids": [missing["id"], sans["id"]], "style": "Black Wide"});
+
+    // With Real-time Drawing on, tool actions applied directly run the preview immediately.
+    set_pref(&mut s, "realTimeDrawing", json!(true));
+    let live = s.apply_actions(vec![Action::Begin("Character".into()), Action::Preview("text.setStyle".into(), params.clone())]).unwrap();
+    s.apply_actions(vec![Action::Cancel]).unwrap();
+
+    set_pref(&mut s, "realTimeDrawing", json!(false));
+    s.begin_interaction("Character").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.setStyle".into(), params));
+    let ui = s.apply_actions(vec![Action::Commit]).unwrap();
+    let requests: Vec<_> = ui.iter().filter(|r| matches!(r, UiRequest::Warnings(_))).collect();
+    let [UiRequest::Warnings(warnings)] = requests.as_slice() else { panic!("expected one warning request: {ui:?}") };
+    assert!(
+        matches!(warnings.as_slice(), [family, style] if family.contains("No Such Font Family") && style.contains("Source Sans 3") && style.contains("Black Wide")),
+        "{warnings:?}"
+    );
+    let live_requests: Vec<_> = live.iter().filter(|r| matches!(r, UiRequest::Warnings(_))).collect();
+    assert_eq!(live_requests, requests);
+}
+
 /// A session with a rectangle selected, and type too with `with_type`, tool `tool` chosen,
 /// Real-time Drawing off, and an interaction labeled `label` whose deferred Bloat preview warns
 /// that type is skipped when type is selected.
@@ -3769,6 +3817,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     assert_eq!(r["undone"], "Bloat", "{r}");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
     assert_eq!(r["previewWarning"], r["warning"], "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "{r}");
     assert_eq!(s.doc().unwrap().history.undo.len(), before, "the preview was a step of its own, and Undo took it back");
     let r = s.execute("edit.redo", &json!({})).unwrap();
     assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");

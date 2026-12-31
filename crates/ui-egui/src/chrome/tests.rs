@@ -19,6 +19,43 @@ impl Shown {
     }
 }
 
+/// After a pass, a place the shell moved the Control bar to is kept, a place that a command set during the pass stays, and
+/// either one asks for the frame that shows it. A bar that did not move asks for none. A floating corner that is not
+/// finite counts as unset.
+#[test]
+fn the_control_bar_keeps_the_place_set_during_a_pass() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use craft::ui::shell::OptionsBarPlace;
+
+    let top = OptionsBarPlace::new(false, false, Some([40.0, 30.0]));
+    let bottom = OptionsBarPlace::new(true, false, Some([40.0, 30.0]));
+    let float = OptionsBarPlace::new(false, true, Some([240.0, 160.0]));
+    let broken = OptionsBarPlace::new(false, true, Some([f32::NAN, 160.0]));
+    let unset = OptionsBarPlace::new(false, true, None);
+    for (case, set, shell, kept, repaints) in [
+        ("nothing moved", top, top, top, false),
+        ("a command docked it to the bottom", bottom, top, bottom, true),
+        ("a drag floated it", top, float, float, true),
+        ("a drag without a finite corner", top, broken, unset, true),
+    ] {
+        let ctx = egui::Context::default();
+        let asked = Arc::new(AtomicBool::new(false));
+        let flag = asked.clone();
+        ctx.set_request_repaint_callback(move |_| flag.store(true, Ordering::Relaxed));
+        let mut ui = crate::state::UiState {
+            control_bar_bottom: set.bottom,
+            control_bar_floating: set.floating,
+            control_bar_float_pos: set.at,
+            ..Default::default()
+        };
+        super::keep_control_bar_place(&mut ui, &ctx, top, shell);
+        assert_eq!(super::control_bar_place(&ui), kept, "{case}");
+        assert_eq!(asked.load(Ordering::Relaxed), repaints, "{case}: asks for a frame");
+    }
+}
+
 /// A tab dropped on the strip lands at an index among all the open documents: the documents without a tab (the
 /// floating ones) keep their places in the documents' order, and a document with two views moves as one (#5663).
 #[test]
@@ -980,7 +1017,7 @@ const CONTROL_BAR_GROUP_LABELS: &[&str] = &[
     "Graphic Style",
     "Character",
     "Paragraph",
-    "Vertical Alignment",
+    "Vertical Text Alignment",
     "Align and Distribute",
     "Transform",
     "Artboard Options",

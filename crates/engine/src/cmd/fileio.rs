@@ -65,8 +65,8 @@ mod load;
 mod losses;
 mod mesh3d;
 pub(crate) use load::{
-    MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, name_story_fonts, pixels_png,
-    preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, reflow_edited_threads,
+    MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, in_story_fonts, name_story_fonts,
+    pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, reflow_edited_threads,
     reflow_threads_keeping_file_fonts, size_note,
 };
 pub mod hpgl;
@@ -111,7 +111,8 @@ pub use encode::{
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{
-    EXPORT_PARAMS, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, shown_art, shows_blend_left_out,
+    EXPORT_PARAMS, HeldArt, HiddenArtwork, ObjectCrops, OutputCrops, drawn_definitions, drawn_ids, ids_with_masks, shown_art, shows_blend_left_out,
+    shows_incomplete_effect,
 };
 pub use export::{
     NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
@@ -139,9 +140,10 @@ pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
 pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
-    check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
-    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
+    check_opens_without_pdf_part, detect, detects_readable, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read,
+    open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open,
+    read_input_for_template, read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file,
+    texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};

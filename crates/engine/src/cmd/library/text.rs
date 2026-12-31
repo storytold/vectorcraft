@@ -4,17 +4,17 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::text::{INLINE_CHAR, TypeStyles};
-use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ParaStyle, TextObject, TextRun,
-};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, ObjectAttributes, TextObject, TextRun};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::clipboard::SwatchChoices;
 use super::super::textedit::{clear_param, editing_range, editing_story, offset_given, selection_scope, text_mut, text_ref};
+use super::super::textstyles::PlainType;
 use super::super::typecmd::refresh_bounds;
 use super::super::{EngineError, Result, Session, bad, ids_param, object_param, text_param};
 use super::{DEFAULT_TEXT, LibraryText, clip, document_notes, place_center, stored_art};
@@ -356,13 +356,16 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
         return Err(damaged());
     }
     // Measured in the fonts it is placed with, for the center it is placed on.
-    let plain = place == "withoutStyles";
-    if plain {
-        strip_styles(&mut t);
-        measure(&s.doc()?.doc, &mut t);
+    let plain = if place == "withoutStyles" {
+        let into = &s.doc()?.doc;
+        let plain = PlainType::of(into).at_document_size();
+        strip_styles(&mut t, &plain);
+        measure(into, &mut t);
+        Some(Arc::new(plain))
     } else {
         measure(&doc, &mut t);
-    }
+        None
+    };
     let mut kept = Clipboard::gather(&doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
     kept.rewrapped_designs = rewrapped_designs;
     kept.read_warnings = read_warnings;
@@ -570,21 +573,21 @@ fn measure(d: &Document, t: &mut TextObject) {
     refresh_bounds(t);
 }
 
-/// Give all the text of `t` the default character and paragraph attributes and no styles, with
-/// Dynamic Text, which sets the sizes of the characters, off. In a scaled object they show at the
-/// default size. Its inline symbols and ruby stay.
-fn strip_styles(t: &mut TextObject) {
+/// Give all the text of `t` the attributes `plain`, but for its paints ([`PlainType::unpainted`]), and
+/// no styles, with Dynamic Text, which sets the sizes of the characters, off. In a scaled object they
+/// show at the size of `plain`. Its inline symbols and ruby stay.
+fn strip_styles(t: &mut TextObject, plain: &PlainType) {
     let mut f = t.fragment_to_document(edit::copy_range(t, 0, usize::MAX));
     let mut runs: Vec<TextRun> = vec![];
     for r in f.runs {
         match runs.last_mut() {
             Some(last) if last.inline.is_none() && r.inline.is_none() => last.text.push_str(&r.text),
-            _ => runs.push(TextRun { style: CharStyle::default(), ..r }),
+            _ => runs.push(TextRun { style: plain.unpainted(), ..r }),
         }
     }
     f.runs = runs;
-    f.paras = vec![ParaStyle::default()];
-    // In a scaled object the attributes are stored so that they show at the default sizes.
+    f.paras = vec![plain.para.clone()];
+    // In a scaled object the attributes are stored so that they show at the sizes of `plain`.
     let f = t.fragment_from_document(f);
     t.runs = f.runs;
     t.ruby = f.ruby;

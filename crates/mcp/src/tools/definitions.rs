@@ -81,12 +81,25 @@ fn mods_schema() -> Value {
     })
 }
 
+/// [`mods_schema`] for a pointer event, which also takes `space`.
+fn pointer_mods_schema() -> Value {
+    let mut schema = mods_schema();
+    schema["properties"]["space"] = json!({"type": "boolean", "description": "The Space bar held during the gesture"});
+    schema
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     let mut o = json!({"type": "object", "properties": props, "additionalProperties": false});
     if !required.is_empty() {
         o["required"] = json!(required);
     }
     o
+}
+
+/// The schema of a pointer event, requiring `x` and `y` of every kind but `leave`.
+fn placed_unless_leaving(mut event: Value) -> Value {
+    event["anyOf"] = json!([{"properties": {"kind": {"enum": ["leave"]}}}, {"required": ["x", "y"]}]);
+    event
 }
 
 /// The extension of each format Save writes, in [`SAVE_FORMATS`] order.
@@ -225,21 +238,21 @@ pub fn tool_definitions() -> Vec<Value> {
                     "events": {
                         "type": "array",
                         "minItems": 1,
-                        "items": obj(json!({
-                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "doubleclick", "tripleclick"]},
-                            "x": num("Document x (pt)"),
-                            "y": num("Document y (pt)"),
-                            "mods": mods_schema(),
+                        "items": placed_unless_leaving(obj(json!({
+                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "leave", "doubleclick", "tripleclick"], "description": "leave: the pointer leaves the canvas, which ends the hover a move began. While the button is held it does nothing"},
+                            "x": num("Document x (pt). Required, except for leave"),
+                            "y": num("Document y (pt). Required, except for leave"),
+                            "mods": pointer_mods_schema(),
                             "backquote": {"type": "boolean", "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                             "pressure": num("Pen pressure 0..1 (default 1): the Liquify tools' intensity with Use Pressure Pen on, and the pressure the Paintbrush records"),
                             "tiltX": num("Pen tilt in degrees −90..90, positive leaning right (document axes); with tiltY, the tilt the Paintbrush records for Tilt and Bearing brushes. One without the other is 0"),
                             "tiltY": num("Pen tilt in degrees −90..90, positive leaning down the page"),
                             "rotation": num("Pen barrel rotation in degrees clockwise: the rotation the Paintbrush records for Rotation brushes"),
                             "wheel": num("Airbrush pen finger wheel 0..1 (clamped): the wheel the Paintbrush records for Stylus Wheel brushes"),
-                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying"),
-                        }), &["kind", "x", "y"]),
+                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying. Ignored for leave."),
+                        }), &["kind"])),
                     },
-                    "mods": mods_schema(),
+                    "mods": pointer_mods_schema(),
                     "backquote": {"type": "boolean", "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                 }),
                 &["events"],

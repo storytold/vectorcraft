@@ -379,6 +379,8 @@ struct App {
     explorer_icons: windows_explorer_icons::Mirror,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
+    /// Times the drawing after a frame with input, for the hang report (`hang_watch`).
+    drawing: vectorcraft_ui_egui::hang_beacon::Drawing,
     /// The shortest time between the starts of two frames, while the window presents without vsync
     /// ([`presentation::min_frame_interval`]).
     min_frame: Option<std::time::Duration>,
@@ -1044,7 +1046,7 @@ fn main() -> std::process::ExitCode {
         |key| std::env::var(key).ok(),
         |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
     );
-    let titlebar_from_env = decision.overridden.is_some();
+    let titlebar_from_env = window_frame::titlebar_variable(&decision, |key| std::env::var(key).ok());
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
@@ -1220,6 +1222,7 @@ fn main() -> std::process::ExitCode {
                 let mut session = Session::new();
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
+                session.use_print_region(&craft::i18n::Region::system());
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -1373,13 +1376,7 @@ fn main() -> std::process::ExitCode {
                 };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
-                if previous_nightly_unclean {
-                    // A graphics, plug-in or hang message may be up already: keep it, as above.
-                    if app.ui.status.is_empty() {
-                        app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
-                        );
-                    }
+                if previous_nightly_unclean && nightly_session::show_notice(&mut app) {
                     nightly_session::mark_notice_shown();
                 }
                 let mut control_server = None;
@@ -1461,6 +1458,7 @@ fn main() -> std::process::ExitCode {
                     #[cfg(windows)]
                     explorer_icons: Default::default(),
                     frame_start: None,
+                    drawing: Default::default(),
                     min_frame,
                     last_frame_began: None,
                     wayland_pen,

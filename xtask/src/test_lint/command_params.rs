@@ -1101,11 +1101,16 @@ pub(super) fn unread(text: &str) -> Option<String> {
     text::doc_keys(text).err()
 }
 
-/// The value of `arg` when it is a string literal and nothing else.
+/// The value of `arg` when it is a string literal, `"…"`, `r"…"` or `r#"…"#`, and nothing else.
 pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
     let (from, to) = unborrowed(m, arg);
-    let inside = m[from..to].strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-    (!inside.contains(&b'"')).then(|| unescape(&String::from_utf8_lossy(&src[from + 1..to - 1])))
+    let raw = m[from..to].strip_prefix(b"r");
+    let text = raw.unwrap_or(&m[from..to]);
+    let hashes = if raw.is_some() { text.iter().take_while(|&&c| c == b'#').count() } else { 0 };
+    let inside = text[hashes..text.len().checked_sub(hashes)?.max(hashes)].strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+    let start = from + usize::from(raw.is_some()) + hashes + 1;
+    let value = String::from_utf8_lossy(&src[start..start + inside.len()]);
+    (!inside.contains(&b'"')).then(|| if raw.is_some() { value.into_owned() } else { unescape(&value) })
 }
 
 /// Every key that a command with this params text takes, or `None` when it takes others too or the

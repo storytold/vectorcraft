@@ -325,6 +325,14 @@ impl TextObject {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+    /// The run that holds byte `at` of the text. None at or past its end.
+    pub fn run_with(&self, at: usize) -> Option<&TextRun> {
+        let mut end = 0;
+        self.runs.iter().find(|r| {
+            end += r.text.len();
+            at < end
+        })
+    }
     /// The styles of runs that hold characters, in text order, or the first insertion style for empty text.
     pub fn proxy_styles(&self) -> impl Iterator<Item = &CharStyle> {
         let shows = self.proxy_run_filter();
@@ -639,15 +647,31 @@ impl TextObject {
     fn draws_characters(&self) -> bool {
         self.runs.iter().any(|run| !run.text.is_empty()) && self.ink() != Some(None)
     }
-    /// How far the characters' strokes paint past their glyphs, in document space: they scale
-    /// with the type.
+    /// How far the characters' strokes paint past their glyphs, in document space: they stretch
+    /// with the type, so this is the larger of their horizontal and vertical reaches.
     pub fn char_stroke_outset(&self) -> f64 {
-        let k = crate::node::Scaling::factor(self.xf).unwrap_or(1.0);
+        self.char_stroke_outset_at(self.axis_stretch())
+    }
+    /// [`Self::char_stroke_outset`] of type that the art around it can turn or bend: the strokes reach
+    /// as far as the transform stretches them in any direction, not only along the axes.
+    fn char_stroke_outset_turned(&self) -> f64 {
+        let along = self.axis_stretch();
+        // An even transform stretches every direction alike.
+        let stretch = if is_similarity(self.xf) { along } else { crate::image_quad::max_stretch(self.xf).max(along) };
+        self.char_stroke_outset_at(stretch)
+    }
+    /// The reach of the characters' strokes with their weights scaled by `stretch`.
+    fn char_stroke_outset_at(&self, stretch: f64) -> f64 {
         self.runs
             .iter()
             .filter(|r| r.style.has_stroke())
-            .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
+            .map(|r| r.style.stroke_weight_outset() * stretch + self.transformed_outset(r.style.stroke.contour_outset()))
             .fold(0.0, f64::max)
+    }
+    /// The most that the transform stretches a circle in text space along the document's axes.
+    fn axis_stretch(&self) -> f64 {
+        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        a.hypot(c).max(b.hypot(d))
     }
     /// How far the characters' strokes paint past their glyphs in text space.
     pub fn char_stroke_outset_local(&self) -> f64 {
@@ -668,8 +692,13 @@ impl TextObject {
     /// The horizontal and vertical visual margins of the character strokes. The transform maps
     /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
     pub fn char_stroke_outsets(&self) -> Vec2 {
+        self.char_stroke_outsets_in(Affine::IDENTITY)
+    }
+    /// [`Self::char_stroke_outsets`] along the axes of the frame that `frame` maps document
+    /// coordinates to.
+    pub fn char_stroke_outsets_in(&self, frame: Affine) -> Vec2 {
         let margin = self.char_stroke_outset_local();
-        let [a, b, c, d, ..] = self.xf.as_coeffs();
+        let [a, b, c, d, ..] = (frame * self.xf).as_coeffs();
         Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
     }
     /// How far outward contour gradients on the character fills grow the visual bounds, in
@@ -680,8 +709,7 @@ impl TextObject {
     /// Returns the margin for outlined character strokes: the weights stretch with the type, and
     /// the contour distances stay in document units.
     fn outlined_char_stroke_outset(&self) -> f64 {
-        let [a, b, c, d, ..] = self.xf.as_coeffs();
-        let stretch = a.hypot(c).max(b.hypot(d));
+        let stretch = self.axis_stretch();
         self.runs
             .iter()
             .filter(|r| r.style.has_stroke())
@@ -721,6 +749,10 @@ impl TextObject {
     /// How far character paint grows the visual bounds, in document space.
     pub fn char_paint_outset(&self) -> f64 {
         self.char_stroke_outset().max(self.char_fill_paint_outset())
+    }
+    /// [`Self::char_paint_outset`] of type that the art around it can turn or bend.
+    pub(crate) fn char_paint_outset_turned(&self) -> f64 {
+        self.char_stroke_outset_turned().max(self.char_fill_paint_outset())
     }
     /// The radius, in document space, of a circle around each point of the glyphs that holds the
     /// margins the visual bounds take for the character paint, drawn through `h` for type in

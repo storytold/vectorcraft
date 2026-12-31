@@ -507,6 +507,9 @@ fn an_undo_between_batches_invalidates_art_even_when_its_id_is_reused() {
     assert_eq!(replacement["id"], json!(drawn.0));
     select(&mut play, &[seed]);
 
+    let (command, params) = &steps[pick];
+    assert_eq!(art.step_params(&play, command, params), None, "the dialog of the step does not name the other object");
+
     play.set_action_art(art);
     let error = play.replay("command.batch", &batch(&steps[pick..])).unwrap_err().to_string();
     assert!(error.contains("a step that did not run before it"), "{error}");

@@ -14,6 +14,7 @@ use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRID
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
 use super::styles::members;
+use super::texts::TextDoc;
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_editing::AiVersion;
 use crate::import::MAX_SYMBOLS;
@@ -79,7 +80,7 @@ pub(super) struct OmissionFacts {
     /// The first omitted child's index. Overrides targeting this child or later children are unsafe.
     first: Option<usize>,
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
-    /// regardless of its state.
+    /// regardless of its state. A clipping root stays a group.
     root_collapses: bool,
     mask_order: MaskOrder,
 }
@@ -109,7 +110,7 @@ impl OmissionFacts {
                 kept_count += 1;
             }
         }
-        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
+        let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { clip: false, .. });
         let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
             && let Some(children) = n.children()
         {
@@ -284,11 +285,11 @@ pub(super) fn names_same_parts(live: &Node, art: &Node, overrides: &[SymbolOverr
 /// its change.
 type MovedPaths = Vec<(usize, Vec<u32>)>;
 
-/// The paths of the changes `overrides` to `art` that name another place once a clipping path is
-/// written first, each with the index of its change, or `None` when the targets of the changes don't
-/// remain safe after import. `held`: symbol space → the art as its definition holds it
-/// ([`symbol_guides::definition_xf`]). `typed`: the type that the definition holds as type with an art
-/// style ([`Writer::keep_definition_type`]). `version`: the data's.
+/// Returns the index and new path of each override whose target moves when a clipping path is
+/// written first. Returns `None` when an override cannot be preserved after import.
+/// The transform `held` maps symbol space to the definition's space
+/// ([`symbol_guides::definition_xf`]). The set `typed` identifies text written with an art style
+/// ([`Writer::keep_definition_type`]). The text document supplies the styles used by each run.
 fn changes_kept(
     art: &Node,
     overrides: &[SymbolOverride],
@@ -296,6 +297,7 @@ fn changes_kept(
     omissions: &mut HashMap<*const Node, OmissionFacts>,
     held: Affine,
     version: AiVersion,
+    texts: &TextDoc,
 ) -> Option<MovedPaths> {
     // A tint goes on every paint in its object, and the definition can hold some of those as other art.
     if overrides.iter().any(|o| o.tint.is_some()) {
@@ -332,7 +334,7 @@ fn changes_kept(
             let grouped = outlined_type(n, typed);
             let repainted = o.fill.is_some() || o.stroke.is_some() || vectorcraft_doc::symbol_overrides::part(art, &o.path).is_none();
             let stroked = o.stroke.as_ref().is_some_and(|p| !p.is_none());
-            if (grouped && repainted) || (stroked && !super::texts::keeps_given_stroke(t, held)) {
+            if (grouped && repainted) || (stroked && !texts.keeps_given_stroke(t, held)) {
                 return None;
             }
         }
@@ -580,7 +582,7 @@ impl Writer<'_> {
             return None;
         }
         let typed = self.symbol_type.get(&sym.name);
-        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version)?;
+        let moved = changes_kept(&art, overrides, typed, &mut self.symbol_omissions, to_held, self.version, &self.texts)?;
         Some((art, moved))
     }
 

@@ -688,6 +688,33 @@ fn an_adjustment_of_shaded_and_reshaped_art_keeps_its_colors_when_expanded() {
     }
 }
 
+/// One member of a group, or a group in it, has a color adjustment and the group has only a Vector Bevel. One
+/// Expand Appearance recolors the facets of that member once and leaves no adjustment.
+#[test]
+fn members_with_an_adjustment_in_a_beveled_group_are_recolored_when_expanded() {
+    for nested in [false, true] {
+        let what = format!("the adjustment on a group in the group: {nested}");
+        let mut s = session();
+        let [adjusted, plain] = [30, 110].map(|x| {
+            let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#c04010"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            id
+        });
+        let adjusted = if nested { run(&mut s, "object.group", json!({"ids": [adjusted]}))["id"].as_u64().unwrap() } else { adjusted };
+        run(&mut s, "effect.apply", json!({"effect": "adjust.curves", "params": {"points": "0,255 255,0"}, "ids": [adjusted], "item": null}));
+        let group = run(&mut s, "object.group", json!({"ids": [adjusted, plain]}))["id"].as_u64().unwrap();
+        run(&mut s, "effect.apply", json!({"effect": "stylize.vectorBevel", "params": {}, "ids": [group], "item": null}));
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({"ids": [group]}));
+        let diff = differing(&before, &render(&s), 8);
+        assert!(diff < 200, "{what}: {diff} pixels differ");
+        let mut left: Vec<String> = vec![];
+        node(&s, NodeId(group)).walk(&mut |n| left.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        assert_eq!(left, Vec::<String>::new(), "{what}");
+    }
+}
+
 /// A group with Transform and Invert Colors holds two red symbol instances. The first one (20..40 across)
 /// turns its Rasterize image and stays an instance on the canvas. The second one (100..120 across) has Offset
 /// Path. Both become cyan, and Expand Appearance keeps that color, also when the Transform effect makes
@@ -2173,7 +2200,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
 }
 
 /// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
-/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+/// however few objects the tiles are, and Expand reports why.
 #[test]
 fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     let mut s = session();
@@ -2185,7 +2212,7 @@ fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
     d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
     let undo = s.doc().unwrap().history.undo.len();
     let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
-    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
@@ -3054,7 +3081,8 @@ fn a_turned_pattern_whose_tiles_have_effects_it_cannot_bake_stays_live() {
             Ok(())
         })
         .unwrap();
-        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "group {group}: nothing to expand");
+        let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+        assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED, "group {group}");
         assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
     }
 }
@@ -3422,6 +3450,263 @@ fn a_placed_image_keeps_its_marks_while_its_art_is_staged() {
     assert!(placed.extras().image_marks.is_none());
 }
 
+/// Outline Stroke keeps the look of an image of copies that each carry a Drop Shadow, which a Transform
+/// effect listed after the Rasterize scales to 50 % with the room around the art.
+#[test]
+fn an_outlined_stroke_keeps_the_scaled_image_of_copies_with_shadows() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let effects = [
+        new_effect("stylize.dropShadow", &shadow).unwrap(),
+        new_effect("distort.transform", &json!({"moveH": 30, "copies": 1})).unwrap(),
+        white_image(),
+        new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap(),
+    ];
+    let (mut s, _) = image_object(Painted::Stroke, &[], &effects);
+    let before = render(&s);
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    let mut strokes = 0;
+    selected(&s).walk(&mut |n| strokes += n.appearance.items.iter().filter(|i| !i.is_fill()).count());
+    assert_eq!(strokes, 0);
+}
+
+/// How many gradient and pattern fills the selected art has.
+fn live_fills(s: &Session) -> usize {
+    let mut fills = 0;
+    let live = |i: &&AppearanceItem| i.is_fill() && matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. });
+    selected(s).walk(&mut |n| fills += n.appearance.items.iter().filter(live).count());
+    fills
+}
+
+/// Expand of the fills alone makes art of each copy that a Transform effect makes, as the canvas paints
+/// them: every copy has the whole gradient, copies that are partly transparent show through one another,
+/// and each copy carries the shadow listed before the Transform. One undo step brings the object back.
+#[test]
+fn copies_of_a_gradient_or_pattern_fill_expand_one_by_one() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let copies = |dx: i32| new_effect("distort.transform", &json!({"moveH": dx, "copies": 1})).unwrap();
+    let shaded = || vec![new_effect("stylize.dropShadow", &shadow).unwrap(), copies(20)];
+    let cases = [
+        (Painted::Gradient, vec![copies(50)], 1.0),
+        (Painted::Gradient, vec![copies(20)], 0.5),
+        (Painted::Gradient, shaded(), 1.0),
+        (Painted::Pattern, vec![copies(20)], 0.5),
+        (Painted::Pattern, shaded(), 1.0),
+    ];
+    for (painted, object, opacity) in cases {
+        let what = format!("{painted:?}, opacity {opacity}, {object:?}");
+        let (mut s, id) = image_object(painted, &[], &object);
+        s.edit("Opacity", |d, _| {
+            d.node_mut(id).unwrap().appearance.items.iter_mut().for_each(|i| {
+                if let AppearanceItem::Fill(fill) = i {
+                    fill.opacity = opacity;
+                }
+            });
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "{what}: {off} pixels off the canvas");
+        assert_eq!(live_fills(&s), 0, "{what}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+        assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
+    }
+}
+
+/// A gradient fill that its own Transform effect copies with a shadow on each copy expands copy by copy
+/// beside a stroke whose Rasterize image a Transform effect scales: the stroke stays with its effects.
+#[test]
+fn copies_of_a_gradient_fill_expand_beside_the_placed_image_of_a_stroke() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let own = [new_effect("stylize.dropShadow", &shadow).unwrap(), new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap()];
+    let (mut s, id) = image_object(Painted::Gradient, &own, &[]);
+    s.edit("Stroke", |d, _| {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 8.0);
+        stroke.effects = vec![white_image(), new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap()];
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    assert_eq!(live_fills(&s), 0);
+    let mut kept = vec![];
+    selected(&s).walk(&mut |n| {
+        // The pieces of the expanded fill have a stroke that paints nothing.
+        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill() && vectorcraft_render::effects::paints(i));
+        kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+    });
+    assert_eq!(kept, [["rasterize", "distort.transform"]]);
+}
+
+/// A solid fill with a random Transform effect of its own stays where the canvas drew it in each copy
+/// beside the expanded gradient, with the values it had as its own and Random off. The art of an opacity
+/// mask with such an effect stays in its place too.
+#[test]
+fn a_random_fill_stays_put_in_each_copy_beside_an_expanded_gradient() {
+    use vectorcraft_render::effects::{is_id_seeded, new_effect};
+    for masked in [false, true] {
+        let copies = new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+        let (mut s, id) = image_object(Painted::Gradient, &[], &[copies]);
+        s.edit("Fill", |d, _| {
+            let mut below = vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            below.effects = vec![new_effect("distort.transform", &json!({"scaleV": 300, "rotate": 60, "random": true})).unwrap()];
+            let white = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 200.0, 85.0)), white);
+            art.appearance.effects = vec![new_effect("distort.transform", &json!({"moveV": 60, "random": true})).unwrap()];
+            let n = d.node_mut(id).unwrap();
+            n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            if masked {
+                let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                n.extras_mut().mask = Some(Box::new(mask));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "masked {masked}: {off} pixels off the canvas");
+        let mut seeded = vec![];
+        selected(&s).walk(&mut |n| {
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            seeded.extend(effects.filter(|e| e.id == "distort.transform").map(is_id_seeded));
+        });
+        assert_eq!(seeded, [false, false], "masked {masked}");
+    }
+}
+
+/// The art of an opacity mask that moves by a random Transform effect.
+#[derive(Clone, Copy, Debug)]
+enum RandomMask {
+    RepeaterBoundary,
+    RepeatSource,
+    BlendKeys,
+}
+
+/// White mask art of `kind` over the squares of [`image_object`] and their copies 60 pt to the right.
+fn random_mask_art(d: &mut vectorcraft_doc::Document, kind: RandomMask) -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+    let random = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveV": 24, "random": true})).unwrap();
+    let mut white_path = |rect, effects| {
+        let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        n.appearance.effects = effects;
+        Arc::new(n)
+    };
+    let art = match kind {
+        RandomMask::RepeaterBoundary => {
+            let tile = white_path(Rect::new(65.0, 68.0, 89.0, 92.0), vec![]);
+            let boundary = white_path(Rect::new(65.0, 68.0, 190.0, 105.0), vec![]);
+            let mut spec = RepeatSpec::repeater(vec![tile], boundary);
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![random] }));
+            NodeKind::Repeat(spec)
+        }
+        RandomMask::RepeatSource => {
+            let source = white_path(Rect::new(85.0, 75.0, 110.0, 95.0), vec![random]);
+            NodeKind::Repeat(RepeatSpec::mirror(vec![source], 90.0, 20.0))
+        }
+        RandomMask::BlendKeys => {
+            let keys = [70.0, 150.0].map(|x| white_path(Rect::new(x, 75.0, x + 25.0, 95.0), vec![random.clone()]));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }
+        }
+    };
+    Node::new(d.alloc_id(), art)
+}
+
+/// The opacity mask of a path stays as it is, with the ids and the random Transform effects of its art,
+/// when the copies that another Transform effect makes of the path become art: the canvas goes on
+/// drawing the same mask.
+#[test]
+fn a_mask_with_random_effects_stays_when_the_copies_under_it_become_art() {
+    let expand = json!({"object": false, "stroke": false, "steps": 64});
+    for (painted, command, params) in [(Painted::Gradient, "object.expand", expand), (Painted::Stroke, "object.path.outlineStroke", json!({}))] {
+        for kind in [RandomMask::RepeaterBoundary, RandomMask::RepeatSource, RandomMask::BlendKeys] {
+            let copies = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+            let (mut s, id) = image_object(painted, &[], &[copies]);
+            s.edit("Opacity Mask", |d, _| {
+                let art = random_mask_art(d, kind);
+                let n = d.node_mut(id).unwrap();
+                // The canvas paints partly transparent copies one by one.
+                if let Some(AppearanceItem::Stroke(stroke)) = n.appearance.items.first_mut() {
+                    stroke.opacity = 0.5;
+                }
+                let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                n.extras_mut().mask = Some(Box::new(mask));
+                Ok(())
+            })
+            .unwrap();
+            let mask = node(&s, id).extras().mask.clone();
+            let before = render(&s);
+            run(&mut s, command, params.clone());
+            let art = selected(&s);
+            assert_ne!(art.id, id, "{command}, {kind:?}");
+            assert_eq!(art.extras().mask, mask, "{command}, {kind:?}");
+            let off = differing(&before, &render(&s), 64);
+            assert!(off < 100, "{command}, {kind:?}: {off} pixels differ");
+        }
+    }
+}
+
+/// A path in a knockout group is one element of it also after its gradient fill expands: a partly
+/// transparent stroke above the fill still shows the fill under it.
+#[test]
+fn an_expanded_gradient_shows_through_its_stroke_in_a_knockout_group() {
+    let (mut s, id) = image_object(Painted::Gradient, &[], &[]);
+    s.edit("Stroke", |d, _| {
+        let stroke =
+            vectorcraft_doc::StrokeLayer { opacity: 0.5, ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 20.0) };
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
+        Ok(())
+    })
+    .unwrap();
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "object.setProps", json!({"id": group, "knockout": "on"}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    assert_eq!(live_fills(&s), 0);
+}
+
+/// Expand of a gradient or pattern fill keeps the look of an image of copies that each carry a Drop Shadow
+/// and paint the whole fill, with the effects on the object or on the fill.
+#[test]
+fn an_expanded_fill_keeps_the_scaled_image_of_copies_with_shadows() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let effects = [
+        new_effect("stylize.dropShadow", &shadow).unwrap(),
+        new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap(),
+        white_image(),
+        new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap(),
+    ];
+    for (painted, on_fill) in [(Painted::Gradient, false), (Painted::Gradient, true), (Painted::Pattern, false), (Painted::Pattern, true)] {
+        let (own, object) = if on_fill { (&effects[..], &[][..]) } else { (&[][..], &effects[..]) };
+        let (mut s, _) = image_object(painted, own, object);
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "{painted:?}, on the fill: {on_fill}: {off} pixels off the canvas");
+        assert_eq!(live_fills(&s), 0, "{painted:?}, on the fill: {on_fill}");
+    }
+}
+
 /// The outline of a stroke keeps the Transform effect that places its Rasterize image live, here one
 /// that turns the image about the top left corner of the path. It turns the outline about the same
 /// point, also after the outline is moved.
@@ -3551,33 +3836,68 @@ fn roughen_in_the_tile_art_of_a_scaled_pattern_keeps_its_detail() {
     assert!(mean_diff(&before, &after) < 1.0 && differing(&before, &after, 64) < 100, "every tile as on the canvas");
 }
 
+fn make_symbol_pattern(s: &mut Session) {
+    run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 1}));
+    let inst = run(s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
+    run(s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
+    run(s, "select.set", json!({"ids": [inst]}));
+    run(s, "edit.clear", json!({}));
+}
+
 #[test]
 fn a_scaled_pattern_whose_tiles_hold_a_symbol_stays_live() {
     // The canvas draws the tile scaled, the symbol's 1 pt stroke included; a scaled instance keeps
     // its stroke weight. A pattern that only moves expands.
     for scaled in [false, true] {
         let mut s = session();
-        run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
-        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
-        run(&mut s, "stroke.set", json!({"weight": 1}));
-        let inst = run(&mut s, "symbol.new", json!({"name": "Box"}))["id"].as_u64().unwrap();
-        run(&mut s, "object.pattern.make", json!({"ids": [inst], "name": "Boxes", "width": 20, "height": 20, "edit": false}));
-        run(&mut s, "select.set", json!({"ids": [inst]}));
-        run(&mut s, "edit.clear", json!({}));
+        make_symbol_pattern(&mut s);
         let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}))["id"].as_u64().unwrap();
         run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
         run(&mut s, "paint.setStroke", json!({"none": true}));
         if scaled {
             run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [2, 0, 0, 2, 0, 0]}));
-            assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+            let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+            assert_eq!(error.to_string(), crate::cmd::expand::TILE_ART_UNPLACED);
             assert!(matches!(node(&s, NodeId(id)).appearance.fill_paint(), Paint::Pattern { .. }));
+            // At a tiny scale the pattern exceeds the tile limit. At zero scale it draws nothing.
+            for (scale, reason) in [(1e-20_f64, crate::cmd::expand::TILES_OVER_LIMIT), (0.0, crate::cmd::expand::NOTHING_TO_EXPAND)] {
+                run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+                let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+                assert_eq!(error.to_string(), reason);
+            }
             continue;
         }
         let before = render(&s);
         expand_to_tiles(&mut s);
         assert_eq!(differing(&before, &render(&s), 2), 0, "looks the same");
     }
+}
+
+#[test]
+fn expanding_symbol_pattern_fills_reports_both_reasons_fills_stay_live() {
+    use crate::cmd::expand::{TILE_ART_LEFT, TILES_LEFT};
+
+    let mut s = session();
+    make_symbol_pattern(&mut s);
+    let ids = [20, 70, 120].map(|x| {
+        let id = run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"swatch": "Boxes"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        id
+    });
+    for (id, scale) in [(ids[0], 1e-20), (ids[1], 2.0)] {
+        run(&mut s, "pattern.transform", json!({"ids": [id], "matrix": [scale, 0, 0, scale, 0, 0]}));
+    }
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let out = run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    assert_eq!(out["warningDetails"], json!([TILES_LEFT, TILE_ART_LEFT]));
+    for id in &ids[..2] {
+        assert!(matches!(node(&s, NodeId(*id)).appearance.fill_paint(), Paint::Pattern { .. }));
+    }
+    assert!(s.doc().unwrap().selection.objects.iter().any(|id| node(&s, *id).clips()));
 }
 
 #[test]
@@ -3700,10 +4020,12 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.options", json!({"name": "Dots", "width": 0.1, "height": 0.1}));
-    // Fill alone: nothing to expand, and the live rectangle is left as it was.
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    // Fill alone changes nothing, and the live rectangle is left as it was.
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).kind, NodeKind::Path { live: Some(_), .. }));
-    run(&mut s, "object.expand", json!({}));
+    let out = run(&mut s, "object.expand", json!({}));
+    assert_eq!(out["warningDetails"], json!([crate::cmd::expand::TILES_LEFT]));
     let n = selected(&s);
     assert!(matches!(n.kind, NodeKind::Path { live: None, .. }), "Object still expands the rectangle");
     assert!(matches!(n.appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
@@ -3711,8 +4033,49 @@ fn a_pattern_fill_that_lays_no_tiles_stays_live() {
     let mut s = session();
     let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), false);
     run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [1e-20, 0, 0, 1e-20, 0, 0]}));
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err());
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::TILES_OVER_LIMIT);
     assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }), "the fill is kept");
+}
+
+/// The tiles of a stretched pattern keep the corners of a live rectangle in it as the canvas draws them:
+/// stretched with the pattern.
+#[test]
+fn a_stretched_pattern_expands_with_stretched_corners() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(20.0, 20.0, 140.0, 100.0), false);
+    let shape = vectorcraft_doc::LiveShape::Rectangle {
+        w: 10.0,
+        h: 8.0,
+        radii: [2.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: Default::default(),
+    };
+    let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut card = Node::path(NodeId(0), shape.to_path(), red);
+    let NodeKind::Path { live, .. } = &mut card.kind else { panic!("not a path") };
+    *live = Some(Box::new(shape));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(card)];
+    run(&mut s, "pattern.transform", json!({"ids": [id.0], "matrix": [3, 0, 0, 1, 0, 0]}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false}));
+    let g = selected(&s);
+    let (_, tiles) = clip_parts(&g);
+    let mut corners = vec![];
+    for tile in tiles {
+        tile.walk(&mut |n| {
+            if let Some(path) = n.path_data() {
+                assert!(n.live_shape().is_none(), "the shape would cut circular corners");
+                let anchors = &path.subpaths[0].anchors;
+                let corner = anchors[2].p - anchors[1].p;
+                corners.push((corner.x.abs(), corner.y.abs()));
+            }
+        });
+    }
+    assert!(!corners.is_empty(), "the tiles hold the rectangle");
+    assert!(corners.iter().all(|(w, h)| (w - 6.0).abs() < 1e-6 && (h - 2.0).abs() < 1e-6), "{corners:?}");
 }
 
 #[test]

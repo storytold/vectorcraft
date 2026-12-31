@@ -7,7 +7,10 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, Document, Effect, EnvelopeKind, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeKind,
+    RepeatKind, RepeatSpec,
+};
 use vectorcraft_render::{Rendered, Renderer, effects};
 
 include!("../../../engine/src/tests/support/pdfraster.rs");
@@ -286,6 +289,164 @@ fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
     assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
 }
 
+/// An SVG, a metafile and a print job name the objects whose raster effects have an image that a size
+/// limit makes coarser than they ask for, and only those that they show.
+#[test]
+fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
+    let mut d = two_wide_artboards();
+    // On the first artboard, in a symbol there, and beside both artboards.
+    let [shown, held, beside] = [20.0, 60.0, 1500.0].map(|y| {
+        let mut strip = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+        strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+        strip
+    });
+    let ids = [shown.id, held.id, beside.id];
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(held), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    for n in [shown, instance, beside] {
+        add(&mut d, n);
+    }
+    // How many of `warnings` name each strip.
+    let named = |warnings: &[String]| {
+        ids.map(|id| {
+            let warning = format!("raster effects on object {}: requested 2400.0 ppi", id.0);
+            warnings.iter().filter(|w| w.starts_with(&warning)).count()
+        })
+    };
+
+    for (format, params, want) in [
+        ("svg", json!({"artboard": 0}), [1, 1, 0]),
+        ("svg", json!({"artboard": 0, "profile": "tiny12"}), [1, 1, 0]),
+        ("svg", json!({"artboard": 1}), [0, 0, 0]),
+        ("emf", json!({"artboard": 0}), [1, 1, 0]),
+    ] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &params).unwrap();
+        assert_eq!(named(&warnings), want, "{format} {params}: {warnings:?}");
+    }
+
+    // A WMF or PICT writes one color for a pattern, so its tile has no image there.
+    let mut tiled = two_wide_artboards();
+    let mut strip = rect(&mut tiled, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    let tile_warnings = |warnings: &[String]| warnings.iter().filter(|w| w.starts_with(&warning)).count();
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    tiled.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Strip", vec![Arc::new(strip)]) });
+    let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(tiled.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    let filled_id = filled.id;
+    add(&mut tiled, filled);
+    for (format, want) in [("svg", 1), ("emf", 1), ("wmf", 0), ("pict", 0)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(tile_warnings(&warnings), want, "{format}: {warnings:?}");
+    }
+
+    // A staged tile draws into the shadow's image.
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    Arc::make_mut(&mut tiled.patterns[0].art[0]).appearance.effects.push(transform);
+    *tiled.node_mut(filled_id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 24.0));
+    for with_shadow in [false, true] {
+        if with_shadow {
+            let effect = Effect { params: json!({"x": 1.0, "y": 1.0, "blur": 0.0}), ..shadow() };
+            tiled.node_mut(filled_id).unwrap().appearance.effects.push(effect);
+        }
+        for format in ["wmf", "pict"] {
+            let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+            assert_eq!(tile_warnings(&warnings), usize::from(with_shadow), "{format}, shadow: {with_shadow}: {warnings:?}");
+        }
+    }
+
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+    s.doc_mut().unwrap().doc = Arc::new(d);
+    for format in ["pdf", "postscript"] {
+        let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+        let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+        assert_eq!(named(&warnings), [1, 1, 0], "print to {format}: {warnings:?}");
+    }
+}
+
+#[test]
+fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
+    for (rasterized, template) in [(false, false), (true, false), (false, true)] {
+        let mut d = two_wide_artboards();
+        // SVG Tiny has no filters and makes no image of a blur, but it does of a Rasterize effect.
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), rasterize());
+        let warning = format!("raster effects on object {}:", strip.id.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+        if rasterized {
+            instance.appearance.effects.push(rasterize());
+        }
+        let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+        if template {
+            let mut layer = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                *template = true;
+                children.push(Arc::new(instance));
+            }
+            let art = Node::group(d.alloc_id(), vec![Arc::new(layer), Arc::new(beside)]);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art: Arc::new(art), dynamic: false });
+            let sheet = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            add(&mut d, sheet);
+        } else {
+            add(&mut d, beside);
+            add(&mut d, instance);
+        }
+        let names_strip = |warnings: &[String]| warnings.iter().any(|w| w.starts_with(&warning));
+        let expected = !rasterized && !template;
+        let params = json!({"artboard": 0, "profile": "tiny12", "hiddenLayers": true});
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &params).unwrap();
+        assert_eq!(names_strip(&warnings), expected, "SVG, rasterized {rasterized}, template {template}: {warnings:?}");
+
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+        s.doc_mut().unwrap().doc = Arc::new(d);
+        for format in ["pdf", "postscript"] {
+            let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+            let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+            assert_eq!(names_strip(&warnings), expected, "print to {format}, rasterized {rasterized}, template {template}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn svg_tiny_names_a_symbols_reduced_image_in_a_rasterized_groups_masked_member() {
+    let mut d = two_wide_artboards();
+    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
+    strip.appearance.effects = moved_image();
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
+    member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    add(&mut d, with(group, rasterize()));
+
+    let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
+}
+
+#[test]
+fn only_emf_names_a_symbols_reduced_image_in_a_vector_pattern() {
+    let mut d = two_wide_artboards();
+    let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(instance)]) });
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    add(&mut d, filled);
+
+    for (format, want) in [("wmf", 0), ("emf", 1)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "{format}: {warnings:?}");
+    }
+}
+
 /// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
 #[derive(Clone, Copy, Debug)]
 enum Use {
@@ -320,6 +481,12 @@ enum Use {
     OtherArtboard,
     /// By an object with a drop shadow on an artboard that is not exported.
     OtherArtboardShadowed,
+    /// By a member of a group with Offset Path.
+    Reshaped,
+    /// By a member of a group with Offset Path on an artboard that is not exported.
+    OtherArtboardReshaped,
+    /// By a member of a group with Offset Path in a symbol, on an artboard that is not exported.
+    OtherArtboardReshapedInSymbol,
     /// By the brush that a stroke draws with.
     Brush,
     /// By nothing, while a brush of the same name that no stroke draws with is in the document.
@@ -420,6 +587,18 @@ fn strip_is_named(pattern: bool, used: Use, strip_effects: Vec<Effect>) -> bool 
             }
             add(&mut d, user);
         }
+        Use::Reshaped | Use::OtherArtboardReshaped | Use::OtherArtboardReshapedInSymbol => {
+            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true };
+            let mut object = with(Node::group(d.alloc_id(), vec![Arc::new(user)]), offset);
+            if matches!(used, Use::OtherArtboardReshapedInSymbol) {
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(object), dynamic: false });
+                object = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+            }
+            if !matches!(used, Use::Reshaped) {
+                object.transform(Affine::translate((0.0, 200.0)), false);
+            }
+            add(&mut d, object);
+        }
         Use::Brush => {
             let line = brushed_line(&mut d, user);
             add(&mut d, line);
@@ -439,12 +618,14 @@ fn hard_blur() -> Effect {
     Effect { params: json!({"radius": 0.0}), ..blur() }
 }
 
+/// A Rasterize effect at the resolution of the document.
+fn rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }
+}
+
 /// A Rasterize effect and a Transform effect that moves its image, which is made before other images.
 fn moved_image() -> Vec<Effect> {
-    vec![
-        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
-        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
-    ]
+    vec![rasterize(), Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true }]
 }
 
 /// A line for `d` whose stroke draws with a scatter brush of `art`, the only brush of `d`.
@@ -669,6 +850,15 @@ fn pdf_resolution_cap_names_the_symbols_and_patterns_in_the_brush_of_a_stroke() 
 fn pdf_resolution_cap_names_the_art_of_a_shadowed_symbol_instance_only_on_the_exported_artboard() {
     for (used, named) in [(Use::Shadowed, true), (Use::TransparentShadowed, false), (Use::OtherArtboardShadowed, false)] {
         assert_eq!(strip_is_named(false, used, vec![hard_blur()]), named, "{used:?}");
+    }
+}
+
+/// A group whose effects reshape the image in the symbol that its member shows makes an image of its own,
+/// which counts only when the exported artboard shows the group, or the symbol instance that the group is in.
+#[test]
+fn pdf_resolution_cap_names_the_art_that_a_group_reshapes_only_on_the_exported_artboard() {
+    for (used, named) in [(Use::Reshaped, true), (Use::OtherArtboardReshaped, false), (Use::OtherArtboardReshapedInSymbol, false)] {
+        assert_eq!(strip_is_named(false, used, moved_image()), named, "{used:?}");
     }
 }
 
@@ -1060,4 +1250,366 @@ fn flattening_bakes_the_live_masks_of_objects_and_not_those_of_symbols() {
     };
     assert!(!live(flat.node(square.id).unwrap()), "the layer's mask");
     assert!(live(&flat.symbols[0].art), "the symbol's mask");
+}
+
+/// A 24 pt teal square at (`x`, `y`) with the effects `fx`.
+fn teal(d: &mut Document, (x, y): (f64, f64), fx: &[Effect]) -> Arc<Node> {
+    let mut n = rect(d, Rect::new(x, y, x + 24.0, y + 24.0), Color::rgb(0.0, 0.5, 0.5));
+    n.appearance.effects = fx.to_vec();
+    Arc::new(n)
+}
+
+/// A grid repeat of `source` with `side` copies along each side, `gap` pt apart.
+fn grid(d: &mut Document, source: Arc<Node>, side: u32, gap: f64) -> Node {
+    let mut spec = RepeatSpec::grid(vec![source], gap, gap);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (side, side);
+    }
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// Live object `kind` whose members have the effects `fx`, and the number of objects it draws.
+fn live_object(d: &mut Document, kind: &str, fx: &[Effect]) -> (Node, usize) {
+    if kind == "repeat" {
+        let source = teal(d, (20.0, 20.0), fx);
+        return (grid(d, source, 3, 20.0), 9);
+    }
+    let children = vec![teal(d, (30.0, 40.0), fx), teal(d, (120.0, 90.0), fx)];
+    let (kind, drawn) = match kind {
+        "blend" => (NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() }) }, 3),
+        "Intertwine group" => (NodeKind::Intertwine { children }, 2),
+        "envelope" => {
+            let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let (kind, options, frame) = (Box::new(arc), Default::default(), Box::new(Affine::IDENTITY));
+            (NodeKind::Envelope { content: children, kind, fidelity: 50.0, editing: false, options, frame }, 2)
+        }
+        other => panic!("{other}"),
+    };
+    (Node::new(d.alloc_id(), kind), drawn)
+}
+
+/// The sum of the differences between the pixels of `a` and `b`.
+fn difference(a: &Rendered, b: &Rendered) -> u64 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    a.pixels.iter().zip(&b.pixels).map(|(a, b)| u64::from(a.abs_diff(*b))).sum()
+}
+
+/// The shadows and blurs of the members of a blend, a repeat, an Intertwine group and an envelope are
+/// images in the PDF, one for each object that the live object draws, and it looks like the canvas.
+#[test]
+fn pdf_has_the_raster_effects_of_the_members_of_live_objects() {
+    for kind in ["blend", "repeat", "Intertwine group", "envelope"] {
+        for fx in [shadow(), blur()] {
+            let what = format!("{} in a {kind}", fx.id);
+            let mut d = Document::new(200.0, 200.0);
+            let (n, drawn) = live_object(&mut d, kind, std::slice::from_ref(&fx));
+            let mut plain = d.clone();
+            let (bare, _) = live_object(&mut plain, kind, &[]);
+            add(&mut plain, bare);
+            add(&mut d, n);
+
+            let flat = crate::flatten_raster_effects(&d).unwrap();
+            assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }), "{what}");
+            assert_eq!(image_sizes(&flat).len(), drawn, "{what}");
+            let canvas = render(&d);
+            let (left, lost) = (difference(&render(&flat), &canvas), difference(&render(&plain), &canvas));
+            assert!(left * 4 < lost, "{what}: {left} off the canvas, {lost} without the effect");
+            let written = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+            assert!(!written.warnings.iter().any(|w| w.contains(&fx.id) || w.contains("raster effects")), "{what}: {:?}", written.warnings);
+        }
+    }
+}
+
+/// The step between two hidden keys of a blend shows, and its blur is an image in the PDF.
+#[test]
+fn the_step_between_hidden_blurred_keys_gets_an_image() {
+    let mut d = Document::new(200.0, 200.0);
+    let (mut blend, _) = live_object(&mut d, "blend", &[blur()]);
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).visible = false;
+    }
+    let drawn = effects::expanded_live_group(Some(&d), &blend).children().unwrap().iter().filter(|c| c.visible).count();
+    add(&mut d, blend);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!((drawn, image_sizes(&flat).len()), (1, 1));
+}
+
+/// SVG has no Rasterize effect, so the art of members with one is an image there. A shadow on a member
+/// stays a filter, and the live object stays as it is.
+#[test]
+fn svg_has_images_for_the_rasterized_members_of_live_objects() {
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true };
+    for kind in ["blend", "repeat", "Intertwine group", "envelope"] {
+        let mut d = Document::new(200.0, 200.0);
+        let (n, drawn) = live_object(&mut d, kind, std::slice::from_ref(&rasterize));
+        add(&mut d, n);
+        let flat = crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap();
+        assert_eq!(image_sizes(&flat).len(), drawn, "{kind}");
+
+        let mut shaded = Document::new(200.0, 200.0);
+        let (n, _) = live_object(&mut shaded, kind, &[shadow()]);
+        add(&mut shaded, n);
+        assert!(crate::cmd::rasterfx::flatten_pixel_effects(&shaded).is_none(), "{kind}");
+    }
+}
+
+/// A repeat with a geometry effect of its own still gives an image for each blurred copy.
+#[test]
+fn a_repeat_with_its_own_geometry_effect_gives_the_blurs_of_its_copies() {
+    let mut d = Document::new(200.0, 200.0);
+    let (n, drawn) = live_object(&mut d, "repeat", &[blur()]);
+    add(&mut d, with(n, Effect { id: "path.offsetPath".into(), params: json!({"offset": 2}), visible: true }));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!(image_sizes(&flat).len(), drawn);
+}
+
+/// Two overlapping translucent squares with blurs.
+fn translucent_pair(d: &mut Document) -> Vec<Arc<Node>> {
+    let mut pair = vec![teal(d, (60.0, 60.0), &[blur()]), teal(d, (72.0, 72.0), &[blur()])];
+    for square in &mut pair {
+        Arc::make_mut(square).opacity = 0.5;
+    }
+    pair
+}
+
+/// Translucent overlapping steps of a blend, or members of a group, knock each other out in the PDF as on
+/// the canvas, above the image of the object's own shadow. A neutral object takes the setting of the group
+/// around it.
+#[test]
+fn an_objects_own_shadow_lies_under_its_members_that_knock_out() {
+    for (kind, drawn) in [("blend", 3), ("group", 2)] {
+        for neutral in [false, true] {
+            let what = format!("{kind}, neutral in a knockout group: {neutral}");
+            let mut d = Document::new(200.0, 200.0);
+            let children = translucent_pair(&mut d);
+            let object = if kind == "blend" {
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+                Node::new(d.alloc_id(), NodeKind::Blend { children, spec })
+            } else {
+                Node::group(d.alloc_id(), children)
+            };
+            let mut object = with(object, shadow());
+            if neutral {
+                object = Node::group(d.alloc_id(), vec![Arc::new(object)]);
+            }
+            object.knockout = Knockout::On;
+            add(&mut d, object);
+            let flat = crate::flatten_raster_effects(&d).unwrap();
+            let mut made = &flat.layers[0].children().unwrap()[0];
+            if neutral {
+                assert_eq!(made.knockout, Knockout::On, "{what}");
+                made = &made.children().unwrap()[0];
+            }
+            assert_eq!(made.knockout, Knockout::Off, "{what}");
+            let parts = made.children().unwrap();
+            assert!(parts.len() == 2 && matches!(parts[0].kind, NodeKind::Image(_)), "{what}: the shadow, then the members: {}", parts.len());
+            assert_eq!((parts[1].knockout, parts[1].children().map(Vec::len)), (Knockout::On, Some(drawn)), "{what}");
+        }
+    }
+}
+
+/// The canvas draws a symbol instance with a shadow as one element of a knockout group, whose parts composite
+/// with each other. The group that replaces the instance does too.
+#[test]
+fn an_instance_with_a_shadow_stays_one_element_whose_parts_do_not_knock_out() {
+    let mut d = Document::new(200.0, 200.0);
+    let children = translucent_pair(&mut d);
+    let art = Node::group(d.alloc_id(), children);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Pair".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    let instance = with(instance, shadow());
+    let mut around = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    around.knockout = Knockout::On;
+    add(&mut d, around);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let around = &flat.layers[0].children().unwrap()[0];
+    let [made] = around.children().unwrap().as_slice() else { panic!("the instance stays one object") };
+    let [below, art] = made.children().unwrap().as_slice() else { panic!("the shadow and the art") };
+    assert!(matches!(below.kind, NodeKind::Image(_)));
+    assert_eq!([around.knockout, made.knockout, art.knockout], [Knockout::On, Knockout::Off, Knockout::Neutral]);
+}
+
+/// A clipping layer whose members knock each other out keeps its clipping path, under the image of the
+/// layer's own shadow and the group of the members.
+#[test]
+fn a_knockout_layers_own_shadow_lies_over_its_clipping_path_and_under_its_members() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut clip = rect(&mut d, Rect::new(40.0, 40.0, 120.0, 120.0), Color::BLACK);
+    clip.appearance = Appearance::default().into();
+    clip.set_clipping_path(true);
+    add(&mut d, clip);
+    for square in translucent_pair(&mut d) {
+        add(&mut d, Arc::unwrap_or_clone(square));
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.set_clips(true);
+    layer.knockout = Knockout::On;
+    layer.appearance.effects.push(shadow());
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let layer = &flat.layers[0];
+    let [clip, below, members] = layer.children().unwrap().as_slice() else { panic!("the clipping path, the shadow and the members") };
+    assert!(clip.is_clipping_path() && matches!(below.kind, NodeKind::Image(_)));
+    assert_eq!((layer.knockout, members.knockout, members.children().map(Vec::len)), (Knockout::Off, Knockout::On, Some(2)));
+}
+
+/// The clipping path of a repeated clip group stays a path, and the art it clips gets the image of its
+/// shadow.
+#[test]
+fn a_repeated_clip_group_keeps_its_clipping_path_beside_the_images() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut clip = rect(&mut d, Rect::new(16.0, 16.0, 40.0, 40.0), Color::BLACK);
+    clip.set_clipping_path(true);
+    let art = teal(&mut d, (20.0, 20.0), &[shadow()]);
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), art], clip: true });
+    let repeat = grid(&mut d, Arc::new(group), 2, 20.0);
+    add(&mut d, repeat);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let mut clips = vec![];
+    flat.walk(|n| {
+        if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+            clips.push(n.clipping_path().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. })));
+        }
+    });
+    assert_eq!(clips, [true; 4]);
+    assert_eq!(image_sizes(&flat).len(), 4);
+}
+
+/// A repeat that would need more images than one export makes for the members of live objects stays a
+/// repeat, and the PDF has a warning about the effects that it leaves out.
+#[test]
+fn a_repeat_of_too_many_shadows_stays_live_with_a_warning() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut dot = rect(&mut d, Rect::new(10.0, 10.0, 11.0, 11.0), Color::BLACK);
+    dot.appearance.effects.push(shadow());
+    let side = effects::MAX_IMAGE_DRAWS.isqrt() as u32 + 1;
+    let repeat = grid(&mut d, Arc::new(dot), side, 1.0);
+    add(&mut d, repeat);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)));
+    assert!(image_sizes(&flat).is_empty());
+    let written = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+    assert!(written.warnings.iter().any(|w| w.contains("raster effects")), "{:?}", written.warnings);
+}
+
+/// The group that takes the place of a linked blend keeps its URL, the alt text of its slice and its
+/// Text Wrap Options.
+#[test]
+fn a_linked_blend_keeps_its_url_alt_text_and_text_wrap_as_a_group() {
+    let mut d = Document::new(200.0, 200.0);
+    let (mut blend, _) = live_object(&mut d, "blend", &[shadow()]);
+    let slice = vectorcraft_doc::SliceOptions { alt: "Three squares".into(), ..Default::default() };
+    blend.edit_attrs(|a| a.url = "https://example.com/squares".into());
+    blend.extras_mut().slice = Some(Box::new(slice.clone()));
+    let wrap = vectorcraft_doc::TextWrap { offset: 9.0, invert: true };
+    blend.extras_mut().wrap = Some(wrap);
+    add(&mut d, blend);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let made = &flat.layers[0].children().unwrap()[0];
+    assert!(matches!(made.kind, NodeKind::Group { .. }));
+    assert_eq!(made.extras().attrs.as_ref().map(|a| a.url.as_str()), Some("https://example.com/squares"));
+    assert_eq!(made.extras().slice.as_deref(), Some(&slice));
+    assert_eq!(made.extras().wrap, Some(wrap));
+}
+
+/// A grid of 33 by 33 dots with two fills makes an image for each fill, however many blurs a fill has:
+/// 2,178 images fit where one for each of the 4,356 blurs would not.
+#[test]
+fn a_repeat_counts_one_image_for_each_fill_with_blurs() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut dot = rect(&mut d, Rect::new(10.0, 10.0, 11.0, 11.0), Color::BLACK);
+    dot.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
+    for item in &mut dot.appearance.items {
+        *item.effects_mut() = vec![blur(), blur()];
+    }
+    let fills = dot.appearance.items.iter().filter(|i| effects::paints(i)).count();
+    let repeat = grid(&mut d, Arc::new(dot), 33, 1.0);
+    add(&mut d, repeat);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert_eq!((fills, image_sizes(&flat).len()), (2, 2 * 33 * 33));
+}
+
+/// In a symbol, a blend with a number of steps becomes a group with images. One spaced by distance stays
+/// a blend, as an instance at another size can draw more or fewer steps.
+#[test]
+fn a_blend_spaced_by_distance_stays_live_in_a_symbol() {
+    let mut d = Document::new(200.0, 200.0);
+    let spacings = [BlendSpacing::Steps(1), BlendSpacing::Distance(20.0)];
+    for (name, spacing) in ["Steps", "Distance"].into_iter().zip(spacings) {
+        let children = vec![teal(&mut d, (30.0, 40.0), &[blur()]), teal(&mut d, (120.0, 90.0), &[blur()])];
+        let blend = NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing, ..Default::default() }) };
+        let art = Arc::new(Node::new(d.alloc_id(), blend));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+    }
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let live: Vec<bool> = flat.symbols.iter().map(|s| matches!(s.art.kind, NodeKind::Blend { .. })).collect();
+    assert_eq!(live, [false, true]);
+}
+
+/// A symbol group's fill needs the paths of the repeat it surrounds.
+#[test]
+fn a_symbols_group_fill_keeps_its_repeat_live() {
+    let mut d = Document::new(200.0, 200.0);
+    let (repeat, _) = live_object(&mut d, "repeat", &[blur()]);
+    let mut art = Node::group(d.alloc_id(), vec![Arc::new(repeat)]);
+    art.appearance.set_fill(Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(matches!(flat.symbols[0].art.children().unwrap()[0].kind, NodeKind::Repeat(_)));
+}
+
+/// A symbol whose instances recolor it keeps its repeat, so that the color still reaches the art. An instance
+/// that changes parts of the art draws a symbol of its own, whose art has the changes. Its repeat becomes a
+/// group with images, as does the repeat of another symbol and one in the tile of a pattern with the name of
+/// the first symbol.
+#[test]
+fn a_recolored_symbol_keeps_its_repeat() {
+    let mut d = Document::new(200.0, 200.0);
+    for name in ["Changed", "Recolored", "Plain"] {
+        let (art, _) = live_object(&mut d, "repeat", &[shadow()]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        match name {
+            "Changed" => {
+                instance.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() });
+            }
+            "Recolored" => instance.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0))),
+            _ => {}
+        }
+        add(&mut d, instance);
+    }
+    let (tile, _) = live_object(&mut d, "repeat", &[shadow()]);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Changed", vec![Arc::new(tile)]));
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let live: Vec<(&str, bool)> = flat.symbols.iter().map(|s| (s.name.as_str(), matches!(s.art.kind, NodeKind::Repeat(_)))).collect();
+    assert_eq!(live, [("Recolored", true), ("Plain", false), ("Changed 2", false)]);
+    let drawn = flat.layers[0].children().unwrap().iter().filter_map(|n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => Some((symbol.as_str(), n.extras().symbol_overrides.len())),
+        _ => None,
+    });
+    assert_eq!(drawn.collect::<Vec<_>>(), [("Changed 2", 0), ("Recolored", 0), ("Plain", 0)]);
+    assert_eq!(flat.symbols[2].art.opacity, 0.5, "the art of its own has the change");
+    assert!(matches!(flat.patterns[0].art[0].kind, NodeKind::Group { .. }));
+}
+
+/// Sampled colors reach symbols inside the Repeater's source and the symbols they draw.
+#[test]
+fn a_symbol_recolored_by_a_repeater_keeps_its_nested_symbols_repeat() {
+    let mut d = Document::new(200.0, 200.0);
+    let (art, _) = live_object(&mut d, "repeat", &[shadow()]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Nested".into(), art: Arc::new(art) });
+
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nested".into(), xf: Affine::IDENTITY });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Source".into(), art: Arc::new(nested) });
+    let source = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Source".into(), xf: Affine::IDENTITY });
+    let group = Node::group(d.alloc_id(), vec![Arc::new(source)]);
+    let boundary = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(group)], Arc::new(boundary));
+    if let RepeatKind::Repeater(grid) = &mut spec.kind {
+        grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+    }
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    add(&mut d, repeat);
+
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(matches!(flat.symbols[0].art.kind, NodeKind::Repeat(_)));
 }

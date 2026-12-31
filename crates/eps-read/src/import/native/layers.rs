@@ -10,10 +10,10 @@ use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
     same_ink, scale_symbol_art,
 };
-use super::page_on_layers::{eps_to_page, put_eps_on_layers, put_on_layers};
+use super::page_on_layers::{OnLayers, eps_to_page, put_eps_on_layers, put_on_layers};
 use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
-use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Texts, Vec2, ai};
+use super::{Affine, Arc, Cow, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Texts, Vec2, ai};
 
 #[cfg(test)]
 thread_local! {
@@ -107,7 +107,7 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
     let by = -board.origin().to_vec2();
     let old = std::mem::replace(&mut a.rect, board + by);
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &[old], &[by]);
+        place_art(Arc::make_mut(layer), &[old], &[by], &HashMap::new());
     }
     doc.recenter_canvas();
     for stroke in page.line_strokes.values_mut() {
@@ -412,14 +412,9 @@ pub fn layered_ai_with_mismatch(
     let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
         #[cfg(test)]
         PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
-        let mut read = ai::Names::new(names);
-        let mut board_names = ai::Names::new(names);
-        let (boards, active) = ai::artboards(&data, &mut board_names);
-        if place_pages(&boards, active, &mut visible, unit) {
-            read.absorb(board_names);
-        }
         // The editing data's layers and locks, read again only here (and only when its layers could be
-        // read): the layers read below are spent on the editable document, which most files open as.
+        // read): the layers read below are spent on the editable document, which most files open as. The
+        // pages are still in a row, where none lies over another: the artboards may overlap.
         let mut on_layers = None;
         let mut layer_notes = Vec::new();
         if layers_read {
@@ -437,6 +432,13 @@ pub fn layered_ai_with_mismatch(
                 Err(_) => {}
             }
         }
+        let mut read = ai::Names::new(names);
+        let mut board_names = ai::Names::new(names);
+        let (boards, active) = ai::artboards(&data, &mut board_names);
+        let page_of = on_layers.as_mut().map(|on: &mut OnLayers| std::mem::take(&mut on.page_of)).unwrap_or_default();
+        if place_pages(&boards, active, &mut visible, unit, &page_of) {
+            read.absorb(board_names);
+        }
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
@@ -444,12 +446,13 @@ pub fn layered_ai_with_mismatch(
         let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
         let mut all = match on_layers {
             None => unread(warnings, why),
-            Some(left_empty) => {
+            Some(OnLayers { left_empty, pages_apart, .. }) => {
                 warnings.push(if left_empty {
                     format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}")
                 } else {
                     format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}")
                 });
+                warnings.extend(pages_apart.then(|| PAGES_APART.to_string()));
                 warnings
             }
         };
@@ -594,6 +597,11 @@ pub(crate) const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
 /// What follows [`HOLD_PAGE_ART`] when a layer that the PDF part doesn't draw had art.
 const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty";
 
+/// The note that follows when some pages of the PDF part keep a layer of their own over those
+/// ([`OnLayers::pages_apart`]).
+pub(crate) const PAGES_APART: &str =
+    "the art of some pages wasn't matched with the file's layers: each of those pages comes in on a layer of its own";
+
 /// The end of the [`LAYERS_UNREAD`] note of an EPS, or of a `.ai` in the legacy format, when its page's art
 /// is on the layers of its editing data ([`put_eps_on_layers`]).
 pub(crate) const HOLD_EPS_ART: &str = "they hold the art of its page";
@@ -602,9 +610,9 @@ pub(crate) const HOLD_EPS_ART: &str = "they hold the art of its page";
 pub(crate) const EPS_LEFT_EMPTY: &str = ", and the layers its page doesn't draw come in empty";
 
 /// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part
-/// with the notes `warnings`: its art goes on the layers of the editing copy that `private` decodes, as it
-/// did then, or the note on them says that they come from the PDF part. `unit` and `names` as there. Does
-/// nothing, and decodes nothing, when the notes don't say that the art went on those layers.
+/// with the notes `warnings`. If the notes say its art went on the editing copy's layers, decode `private`
+/// and try that again. Update the notes and place the pages on the editing copy's artboards whenever
+/// the data is available. `unit` and `names` as in [`layered_ai_from`].
 pub fn put_back_on_layers(
     private: impl FnOnce() -> Option<Vec<u8>>,
     visible: &mut Document,
@@ -614,21 +622,29 @@ pub fn put_back_on_layers(
 ) {
     let on_layers = |note: &str| if note.starts_with(LAYERS_UNREAD) { note.rfind(HOLD_PAGE_ART) } else { None };
     let Some((note, end)) = warnings.iter_mut().find_map(|note| on_layers(note).map(|end| (note, end))) else { return };
-    let put = private().and_then(|data| {
-        let layers = ai::read_locks(&data, names).ok()?;
-        let left_empty = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
-        Some((left_empty, layers.warnings))
-    });
+    let (put, board_notes) = private()
+        .map(|data| {
+            let mut put = ai::read_locks(&data, names).ok().and_then(|layers| {
+                let on_layers = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
+                Some((on_layers, layers.warnings))
+            });
+            let mut board_names = ai::Names::new(names);
+            let (boards, active) = ai::artboards(&data, &mut board_names);
+            let page_of = put.as_mut().map(|(on, _): &mut (OnLayers, _)| std::mem::take(&mut on.page_of)).unwrap_or_default();
+            let notes = if place_pages(&boards, active, visible, unit, &page_of) { board_names.notes() } else { Vec::new() };
+            (put, notes)
+        })
+        .unwrap_or_default();
     note.truncate(end);
-    match put {
-        Some((left_empty, notes)) => {
-            note.push_str(HOLD_PAGE_ART);
-            if left_empty {
-                note.push_str(LEFT_EMPTY);
-            }
-            add_legacy_name_notes(warnings, notes);
-        }
-        None => note.push_str(FROM_PDF_PART),
+    note.push_str(if put.is_some() { HOLD_PAGE_ART } else { FROM_PDF_PART });
+    if put.as_ref().is_some_and(|(on_layers, _)| on_layers.left_empty) {
+        note.push_str(LEFT_EMPTY);
+    }
+    warnings.retain(|note| note != PAGES_APART);
+    add_notes(warnings, board_notes);
+    if let Some((on_layers, notes)) = put {
+        warnings.extend(on_layers.pages_apart.then(|| PAGES_APART.to_string()));
+        add_legacy_name_notes(warnings, notes);
     }
 }
 
@@ -1155,9 +1171,9 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, appearance_note } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, notes, appearance_note } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
-    add_notes(warnings, warning.into_iter().chain(appearance_note.map(str::to_owned)).collect());
+    add_notes(warnings, warning.into_iter().chain(notes).chain(appearance_note.map(str::to_owned)).collect());
     if styles.is_empty() {
         return HashMap::new();
     }
@@ -1261,11 +1277,23 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
-    let ai::Symbols { symbols, guides_warning, inks_warning, swatch_warnings, appearance_note, mut images, patterns, swatches, scale, blends_drawn } =
-        read;
+    let ai::Symbols {
+        symbols,
+        guides_warning,
+        inks_warning,
+        swatch_warnings,
+        appearance_note,
+        mut images,
+        patterns,
+        swatches,
+        scale,
+        blends_drawn,
+        limit_note,
+        text_notes,
+    } = read;
     warnings.extend(guides_warning.into_iter().chain(inks_warning));
     add_notes(warnings, swatch_warnings);
-    add_notes(warnings, appearance_note.map(str::to_owned).into_iter().collect());
+    add_notes(warnings, appearance_note.into_iter().chain(limit_note).chain(text_notes).map(str::to_owned).collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {
         scale_symbol_art(&mut symbols, k);
@@ -1406,8 +1434,9 @@ fn board_scale_with_sizes(boards: &[(String, Rect)], sizes: impl ExactSizeIterat
 /// read (#1068); the page of the artboard at `active` (the active one) is the active artboard. Left
 /// as they are unless there are as many artboards as pages, each the size of its page in points,
 /// or, when `unit` is above 1, each the size of its page in units of `unit` points: then the layout
-/// is drawn `unit` times as large. Whether the pages took the artboards' names.
-fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Document, unit: f64) -> bool {
+/// is drawn `unit` times as large. `page_of`: the page of each object that is known ([`OnLayers::page_of`]).
+/// Whether the pages took the artboards' names.
+fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Document, unit: f64, page_of: &HashMap<NodeId, usize>) -> bool {
     let Some(k) = board_scale(boards, doc, unit) else { return false };
     for ((name, _), a) in boards.iter().zip(&mut doc.artboards) {
         a.name.clone_from(name);
@@ -1420,7 +1449,7 @@ fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Docum
     let pages: Vec<Rect> = doc.artboards.iter().map(|a| a.rect).collect();
     let moves: Vec<Vec2> = boards.iter().zip(&pages).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.origin()).collect();
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &pages, &moves);
+        place_art(Arc::make_mut(layer), &pages, &moves, page_of);
     }
     for (a, v) in doc.artboards.iter_mut().zip(&moves) {
         a.rect = a.rect + *v;
@@ -1436,23 +1465,29 @@ fn active_page(active: Option<usize>, doc: &Document) -> Option<u32> {
     active.filter(|i| *i > 0).and_then(|i| doc.artboards.get(i)).map(|a| a.id)
 }
 
-/// The objects in `layer` (and its sublayers) moved by the move of the page they are on.
-fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2]) {
+/// The objects in `layer` (and its sublayers) moved by the move of the page they are on: the one that
+/// `page_of` gives for the object or, for a group of pieces, for its first piece, else the one with most of it.
+fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2], page_of: &HashMap<NodeId, usize>) {
     let Some(children) = layer.children_mut() else { return };
     for child in children {
         if matches!(child.kind, NodeKind::Layer { .. }) {
-            place_art(Arc::make_mut(child), pages, moves);
+            place_art(Arc::make_mut(child), pages, moves, page_of);
             continue;
         }
-        let Some(r) = child.visual_bounds() else { continue };
-        // The page it is on: the one with most of it (pages keep only the art that reaches into
-        // them), else the nearest.
-        let fit = |p: &Rect| (p.intersect(r).area().max(0.0), -(p.center() - r.center()).hypot());
-        let Some((i, _)) = pages.iter().map(fit).enumerate().max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))) else { continue };
+        let drawn_by = |n: &Node| page_of.get(&n.id).copied();
+        let known = drawn_by(child).or_else(|| child.children().and_then(|pieces| pieces.first()).and_then(|piece| drawn_by(piece)));
+        let Some(i) = known.or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) else { continue };
         if let Some(v) = moves.get(i).filter(|v| **v != Vec2::ZERO) {
             Arc::make_mut(child).transform(Affine::translate(*v), PAGE_MOVE);
         }
     }
+}
+
+/// Which of `pages` art with the box `r` is on: the one with most of it (pages keep only the art that
+/// reaches into them), else the nearest.
+pub(super) fn page_with_most(pages: &[Rect], r: Rect) -> Option<usize> {
+    let fit = |p: &Rect| (p.intersect(r).area().max(0.0), -(p.center() - r.center()).hypot());
+    pages.iter().map(fit).enumerate().max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|(i, _)| i)
 }
 
 /// A `.ai` saved without its PDF part (its pages show only a placeholder) from its editing copy

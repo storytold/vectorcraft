@@ -285,6 +285,26 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
     Affine::translate(o.to_vec2()) * lin * Affine::translate(-p.to_vec2())
 }
 
+/// The affine map that a gradient placed at `p` in art with the box `art` follows through the projection
+/// `h`: the derivative of `h` at `p`. At or past the horizon, where `h` has no place for `p`, it is the
+/// derivative at the center of `art`, or at the corner of `art` farthest in front of the horizon when
+/// that center is past the horizon too. When all of `art` is past the horizon, the map is the
+/// identity and the gradient stays where it is. `art` is called only when `h` has no place for `p`.
+pub fn affine_in_front(h: &Homography, p: Point, art: impl FnOnce() -> Option<Rect>) -> Affine {
+    let in_art = || {
+        let b = art()?;
+        h.affine_at(b.center()).or_else(|| {
+            let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from);
+            // How far in front of the horizon a point is: `h` divides its place by this.
+            let [g, k, l] = h.0[2];
+            let depth = |q: Point| g * q.x + k * q.y + l;
+            let maps = corners.into_iter().filter_map(|q| Some((depth(q), h.affine_at(q)?)));
+            maps.max_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, map)| map)
+        })
+    };
+    h.affine_at(p).or_else(in_art).unwrap_or(Affine::IDENTITY)
+}
+
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
 pub const MAX_HOOK_DEPTH: u32 = 16;
@@ -342,7 +362,9 @@ impl Plane {
         let mut out = n.clone();
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             out.pin_gradients();
-            out.appearance.warp_gradients(&|p| self.map.affine_at(p).unwrap_or(Affine::IDENTITY));
+            // Measured at most once, for all the points past the horizon.
+            let bounds = std::cell::LazyCell::new(|| n.geometric_bounds());
+            out.appearance.warp_gradients(&|p| affine_in_front(&self.map, p, || *bounds));
             out.appearance.refit_gradients_of(&n.appearance);
         }
         self.move_shape(&mut out);
@@ -746,7 +768,7 @@ fn paints_as(piece: &Node, items: &[AppearanceItem]) -> bool {
 /// those pieces and combine the faces of each.
 pub fn dress_pieces(from: &Node, to: &mut Node) {
     to.take_effects_on_pieces(from);
-    if from.runs_pathfinder() && to.appearance.effects.len() < from.appearance.effects.len() {
+    if from.runs_pathfinder(None) && to.appearance.effects.len() < from.appearance.effects.len() {
         let combining: Vec<crate::Effect> = from.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned().collect();
         combine_item_faces(to, &combining);
     }
@@ -759,7 +781,7 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
         return;
     }
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        if n.runs_pathfinder() {
+        if n.runs_pathfinder(None) {
             n.appearance.effects.extend_from_slice(effects);
         }
         return;
@@ -1845,6 +1867,7 @@ fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate
     let mut patch = None;
     let mut sources = None;
     let mut corner_inks = None;
+    let mut has_linked_ink = false;
     pieces
         .into_iter()
         .map(|q| {
@@ -1852,15 +1875,12 @@ fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate
             if patch != Some(q.patch) {
                 let (r, c) = q.patch;
                 let corners = [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)];
-                sources = crate::symbol_overrides::source_inks(|| {
-                    corners
-                        .into_iter()
-                        .map(|i| {
-                            let p = &m.points[i];
-                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
-                        })
-                        .collect()
-                });
+                sources = crate::symbol_overrides::source_inks(|| corners.into_iter().flat_map(|i| m.points[i].inks()).collect());
+                has_linked_ink = sources.is_some()
+                    && corners.into_iter().any(|i| {
+                        let point = &m.points[i];
+                        point.swatch.is_some() && point.tint > 0.0
+                    });
                 corner_inks = crate::appearance::kept_corners(|| {
                     corners.map(|i| {
                         let p = &m.points[i];
@@ -1869,10 +1889,7 @@ fn cut_piece_nodes(m: &GradientMesh, pieces: Vec<MeshPiece>, cutting: &mut crate
                 });
                 patch = Some(q.patch);
             }
-            let lost = sources
-                .as_ref()
-                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
-                .cloned();
+            let lost = sources.as_ref().filter(|_| has_linked_ink && matches!(q.paint, Paint::Solid { swatch: None, .. })).cloned();
             let mesh_inks = corner_inks.as_ref().and_then(|corners| crate::MeshInks::new(&q.paint, corners, q.uv)).map(Arc::new);
             let mesh_source = cutting.piece(&q.paint, q.opacity);
             let mut ap = Appearance::default();
@@ -2108,7 +2125,10 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
     let _budget = PlacementBudget::enter(limit, false);
+    let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
+    // A copy that is refused in this work refuses this limit, and not the one around it.
+    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copies_refused, ..work }));
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
         *left -= reserved;
@@ -2130,6 +2150,8 @@ struct CopyWork {
     path: usize,
     /// The subpaths that all copies may still have.
     left: usize,
+    /// Whether a copy exceeds either limit.
+    refused: bool,
 }
 
 std::thread_local! {
@@ -2159,7 +2181,7 @@ impl Drop for RestoreCopyWork {
 /// a path with its copies has more subpaths than `left`, also when a later effect or the outline of a
 /// stroke would join them, and when all copies have more than [`COPY_WORK`] times as many.
 pub fn with_placement_work_limiting_copies<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
-    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK) }));
+    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK), refused: false }));
     with_placement_work(left, build)
 }
 
@@ -2203,6 +2225,27 @@ pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T
     }
     *left -= spent;
     made
+}
+
+/// What `build` makes while it may reserve at most `room` objects ([`reserve_placement_work`]), or `None`
+/// once it asks for more. What it reserves also comes out of a placement limit that is already running,
+/// which still takes art after an object room refusal. A copy limit refusal also refuses the running
+/// placement limit. A running limit that has refused art, has no more than `room` left, or counts
+/// anchors or work ([`counts_work`]) applies alone. In that case this returns `Some(build())`.
+pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Option<T> {
+    let limit = match PLACEMENT_BUDGET.get() {
+        Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
+        _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
+    };
+    let budget = PlacementBudget::replace(Some(limit));
+    let made = build();
+    let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
+    drop(budget);
+    PlacementBudget::reserve(spent);
+    if running_copy_work().is_some_and(|work| work.refused) {
+        PlacementBudget::refuse();
+    }
+    (!refused).then_some(made)
 }
 
 /// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
@@ -2300,7 +2343,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
 /// extras. `charge` takes the objects it makes; `None` when it refuses them. The blend then stays
 /// live and is charged when it is drawn, so the limits running here get back what they took for it,
 /// unless the placement limit has refused art.
-pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+pub fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
     let (repeaters, placement) = (RepeaterCharges::now(), PLACEMENT_BUDGET.get());
     let art = expand_live_hooks(n, Hooks { reserve: Some(charge), ..Default::default() });
     if art.is_empty() {
@@ -3148,9 +3191,11 @@ impl TileWork {
 /// Run `attempt`, whose result is dropped when it is `Err`: the placement work, the generated objects,
 /// the work of distorted Repeaters ([`with_distorted_repeater_work`]) and the room for copies
 /// ([`super::with_copy_room`]) it used, and the refusals it met, are then taken back, so another
-/// evaluation has what it had.
+/// evaluation has what it had. The copies made in paths ([`reserve_copy_work`]) stay counted: that room is
+/// for the work of making them. Only their refusal is taken back.
 pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = (PLACEMENT_BUDGET.get(), GENERATED_LEFT.get(), GENERATION_REFUSALS.get(), REPEATER_WORK.get(), LEFT_OUT.get());
+    let copy_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
@@ -3160,6 +3205,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
         GENERATION_REFUSALS.set(before.2);
         REPEATER_WORK.set(before.3);
         LEFT_OUT.set(before.4);
+        COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copy_refused, ..work }));
         copies.put_back();
     }
     out
@@ -3190,12 +3236,18 @@ pub fn fits_generation(count: usize) -> bool {
     fits
 }
 
+/// Has the placement limit or the [`with_distorted_repeater_work`] running here refused some art, so that
+/// what is evaluated next can be incomplete ([`without_second_charge`])?
+pub(crate) fn budget_refused() -> bool {
+    PlacementBudget::refused() || REPEATER_WORK.get().is_some_and(|work| work.refused)
+}
+
 /// Run `f`, which evaluates again art that this placement, the live evaluation around it and the
 /// running [`with_distorted_repeater_work`] were already charged for, without charging them a second
 /// time. `refusals`: [`generation_refusals`] before the first evaluation. When a budget refused some
 /// of the art, that evaluation does not bound this one, and `f` runs on what the budgets have left.
 pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
-    if PlacementBudget::refused() || generation_refusals() != refusals || REPEATER_WORK.get().is_some_and(|work| work.refused) {
+    if budget_refused() || generation_refusals() != refusals {
         return f();
     }
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
@@ -3221,18 +3273,23 @@ pub fn work_left() -> Option<usize> {
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
 /// placement limit running here limits the work ([`counts_work`]) or the copies
-/// ([`with_placement_work_limiting_copies`]).
+/// ([`with_placement_work_limiting_copies`]). A copy limit refusal also refuses the placement limit
+/// around a smaller object room.
 pub fn reserve_copy_work(subpaths: usize) -> bool {
     if counts_work() {
         return PlacementBudget::reserve(subpaths);
     }
     let Some(work) = running_copy_work() else { return true };
-    let left = work.left.checked_sub(subpaths).filter(|_| !PlacementBudget::refused());
-    match left {
-        Some(left) => COPY_WORK_LEFT.set(Some(CopyWork { left, ..work })),
-        None => PlacementBudget::refuse(),
+    if PlacementBudget::refused() {
+        return false;
     }
-    left.is_some()
+    let Some(left) = work.left.checked_sub(subpaths) else {
+        COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+        PlacementBudget::refuse();
+        return false;
+    };
+    COPY_WORK_LEFT.set(Some(CopyWork { left, ..work }));
+    true
 }
 
 /// The limit on copies in paths of the placement limit running here.
@@ -3241,13 +3298,13 @@ fn running_copy_work() -> Option<CopyWork> {
 }
 
 /// May an effect make copies in a path until it has `subpaths` in all? More than a
-/// [`with_placement_work_limiting_copies`] allows refuses the art.
+/// [`with_placement_work_limiting_copies`] allows makes the placement limit refuse the art, including
+/// the limit around a smaller object room.
 pub fn fits_copied_path(subpaths: usize) -> bool {
-    let fits = running_copy_work().is_none_or(|work| subpaths <= work.path);
-    if !fits {
-        PlacementBudget::refuse();
-    }
-    fits
+    let Some(work) = running_copy_work().filter(|work| subpaths > work.path) else { return true };
+    COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+    PlacementBudget::refuse();
+    false
 }
 
 /// Does the placement limit running here have room for `count` more objects, when it limits the work
@@ -3370,7 +3427,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
-/// are excluded.
+/// and the strokes that a clip group cuts off ([`painted_past_clip`]) are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     outset_of(nodes, symbols, Some(false), 0.0, Reshaping::Keeps)
 }
@@ -3405,6 +3462,7 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
+            _ if cuts_off_members(c) => (painted_past_clip(c), false),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
         let art_turned = turned.map(|turned| turned || turns);
@@ -3430,6 +3488,19 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
     o
 }
 
+/// Returns true when a group or layer clips its members to the clipping path. Pathfinder effects that
+/// replace the members bypass the clip. Trap keeps the clip in place.
+pub(crate) fn cuts_off_members(n: &Node) -> bool {
+    n.clips() && !crate::open_fills::replaces_members(n)
+}
+
+/// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
+/// path when that paints ([`Node::strokes_past_clip`]), as [`Node::visual_bounds`] measures `n`. The
+/// clip cuts off the strokes of the other members.
+pub(crate) fn painted_past_clip(n: &Node) -> &[Arc<Node>] {
+    n.clipping_path().filter(|clip| clip.strokes_past_clip()).map_or(&[], std::slice::from_ref)
+}
+
 /// How far the characters, the type path and the inline graphics of type `n` reach, or the art that
 /// symbol instance `n` shows, as [`outset_of`] counts them. 0 for any other object.
 fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, around: Reshaping) -> f64 {
@@ -3448,7 +3519,9 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
             } else {
                 0.0
             };
-            t.char_paint_outset().max(plane).max(path).max(inline)
+            // The copies of a grid lie as their source does. Other live objects can turn the letters.
+            let chars = if turned == Some(false) { t.char_paint_outset() } else { t.char_paint_outset_turned() };
+            chars.max(plane).max(path).max(inline)
         }
         (NodeKind::SymbolInstance { symbol, xf }, Some(s)) => {
             let Some(art) = s.art(symbol) else { return 0.0 };
@@ -3466,20 +3539,23 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
-/// them: that art can turn more sharply at a step than at either key.
+/// them: that art can turn more sharply at a step than at either key. The instances that a clip group cuts
+/// off ([`painted_past_clip`]) take none.
 pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    let mut steps: f64 = 0.0;
-    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
-        for key in keys {
-            key.walk_art(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
-                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
-                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
-                }
-            });
-        }
+    fn room(n: &Node, s: &crate::SymbolBoxes) -> f64 {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                return (pad(Reshaping::Makes) - pad(Reshaping::Keeps)).max(0.0);
+            }
+            NodeKind::Repeat(r) => r.repeated(),
+            _ if cuts_off_members(n) => painted_past_clip(n),
+            _ => n.children().map_or(&[][..], |children| children.as_slice()),
+        };
+        art.iter().map(|c| room(c, s)).fold(0.0, f64::max)
     }
-    steps
+    let Some(s) = symbols.filter(|s| s.leaves_brush_room()) else { return 0.0 };
+    keys.iter().map(|key| room(key, s)).fold(0.0, f64::max)
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
@@ -3495,6 +3571,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
+        _ if cuts_off_members(art) => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }
@@ -3617,6 +3694,66 @@ mod placement_tests {
     }
 
     #[test]
+    fn a_placement_room_comes_out_of_the_limit_around_it() {
+        // The room, the allowance around it, what the work reserves, whether the room takes it, and what
+        // the allowance has left, or `None` once it refuses the art.
+        let cases =
+            [(5, 10, 3, true, Some(7)), (5, 10, 6, false, Some(10)), (10, 5, 4, true, Some(1)), (10, 5, 6, true, None), (5, 5, 6, true, None)];
+        for (room, outer, work, fits, outer_left) in cases {
+            let mut around = outer;
+            let whole = with_placement_work(&mut around, || (within_placement_room(room, || reserve_placement_work(|| work)).is_some(), 0));
+            let what = format!("{work} objects in a room of {room} inside {outer}");
+            assert_eq!(whole, outer_left.map(|_| (fits, 0)), "{what}");
+            assert_eq!(whole.map(|_| around), outer_left, "{what}: the allowance");
+        }
+    }
+
+    #[test]
+    fn a_copy_refusal_in_a_placement_room_refuses_the_limit_around_it() {
+        type Check = (fn(usize) -> bool, usize);
+        let mut left = 10;
+        let checks: [Check; 2] = [(reserve_copy_work, 10 * COPY_WORK + 1), (fits_copied_path, 11)];
+        for (check, subpaths) in checks {
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                assert!(within_placement_room(5, || assert!(!check(subpaths))).is_none());
+                ((), 0)
+            });
+            assert!(whole.is_none());
+        }
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let room = within_placement_room(5, || {
+                assert!(!reserve_placement_work(|| 6));
+                assert!(!reserve_copy_work(10 * COPY_WORK + 1));
+            });
+            assert!(room.is_none());
+            ((), 0)
+        });
+        assert!(whole.is_some());
+        // An inner limit refuses a copy on its own, before a room that makes no copies and inside one.
+        let refused_alone = || with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none();
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let before = refused_alone();
+            let after = within_placement_room(5, || reserve_placement_work(|| 1));
+            ((before, after, within_placement_room(4, refused_alone)), 0)
+        });
+        assert_eq!(whole, Some(((true, Some(true), Some(true)), 0)));
+    }
+
+    #[test]
+    fn a_placement_room_limits_work_without_a_limit_around_it() {
+        assert_eq!([3, 4].map(|work| within_placement_room(3, || reserve_placement_work(|| work))), [Some(true), None]);
+        assert!(reserve_placement_work(|| 100), "the room ends with the work");
+    }
+
+    /// Work that takes copies in a path as objects is limited by its own limit, not by the room.
+    #[test]
+    fn a_limit_on_the_work_applies_without_a_placement_room() {
+        let mut left = 10;
+        let made = with_inner_placement_work(&mut left, || (within_placement_room(3, || reserve_copy_work(4)), 0));
+        assert_eq!((made, left), (Some((Some(true), 0)), 6));
+    }
+
+    #[test]
     fn unreserved_work_is_charged_once() {
         let mut left = 10;
         let made = with_placement_work(&mut left, || (charging_unreserved(|| reserve_placement_work(|| 3), |_| 5), 0));
@@ -3687,6 +3824,31 @@ mod placement_tests {
         assert_eq!(with_placement_work(&mut left, || (fits_copied_path(11), 0)), Some((true, 0)), "another limit");
     }
 
+    /// A discarded attempt whose path had too many copies does not refuse the art made in its place. The
+    /// copies it made stay counted.
+    #[test]
+    fn a_discarded_attempt_takes_back_the_refusal_of_its_copies() {
+        for discarded in [false, true] {
+            let mut left = 10;
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                let room = within_placement_room(5, || {
+                    if discarded {
+                        assert_eq!(undoing_failed_work(|| if fits_copied_path(11) { Ok(()) } else { Err(()) }), Err(()));
+                    }
+                    reserve_placement_work(|| 4)
+                });
+                (room, 0)
+            });
+            assert_eq!(whole.map(|(room, _)| room), Some(Some(true)), "discarded: {discarded}");
+        }
+        let mut left = 10;
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let failed = undoing_failed_work(|| if reserve_copy_work(38) { Err::<(), ()>(()) } else { Ok(()) });
+            ((failed, reserve_copy_work(2), reserve_copy_work(1)), 0)
+        });
+        assert!(whole.is_none(), "41 copies are more than four times ten");
+    }
+
     #[test]
     fn asking_for_work_room_takes_nothing_and_refuses_nothing() {
         let mut left = 10;
@@ -3749,6 +3911,37 @@ mod placement_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_past_the_horizon_takes_the_map_of_the_art_in_front_of_it() {
+        // A point is in front of the horizon where w = 0.19 - x / 100 + y / 100 is above 0.
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.01, 0.19]]);
+        let at = |x: f64, y: f64| h.affine_at(Point::new(x, y)).expect("in front of the horizon");
+        let past = Point::new(150.0, 10.0);
+        let place = |p, art| affine_in_front(&h, p, || art);
+        assert_eq!(place(Point::new(10.0, 10.0), None), at(10.0, 10.0), "its own derivative in front");
+        assert_eq!(place(past, Some(Rect::new(0.0, 40.0, 20.0, 60.0))), at(10.0, 50.0), "the center of the art");
+        // The center (55, 35) is past the horizon. (10, 10) has w = 0.19 and (10, 60) has w = 0.69.
+        assert_eq!(place(past, Some(Rect::new(10.0, 10.0, 100.0, 60.0))), at(10.0, 60.0), "the corner farthest in front");
+        assert_eq!(place(past, Some(Rect::new(100.0, 10.0, 120.0, 20.0))), Affine::IDENTITY, "all of the art is past the horizon");
+        assert_eq!(place(past, None), Affine::IDENTITY);
+    }
+
+    #[test]
+    fn a_gradient_placed_past_the_horizon_of_a_plane_goes_with_its_path() {
+        // The horizon is at x = 100, and the map is (x, y) / (1 - x / 100).
+        let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]]);
+        let mut paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        paint.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(150.0, 10.0), end: Point::new(160.0, 10.0), aspect: 1.0, focal: None });
+        let art = craft_geom::shapes::rectangle(Rect::new(40.0, 0.0, 60.0, 20.0));
+        let n = Node::path(NodeId(1), art, Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+        let drawn = Plane::of(map, &n, None).draw(&n).expect("a path is drawn on the plane");
+        let Paint::Gradient(g) = drawn.appearance.fill_paint() else { panic!("a gradient") };
+        // At the center (50, 10) the map gives (100, 20), and x grows by 4 and y by 0.4 for each point
+        // to the right.
+        let start = g.geom.expect("placed").start;
+        assert!(start.distance(Point::new(500.0, 60.0)) < 1e-9, "{start:?}");
+    }
 
     fn mesh_fixture() -> Node {
         let color = |_, col, _| (if col == 2 { Color::WHITE } else { Color::BLACK }, 1.0);

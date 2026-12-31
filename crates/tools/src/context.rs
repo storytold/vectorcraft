@@ -542,6 +542,10 @@ pub struct ToolContext<'a> {
     /// bounding box, the Rotate tool, Free Transform) shows angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction.
+    pub rotation_ctrl_axis_lock: bool,
     /// Smart Guides → Angle Tick Step: the degrees from one tick of [`Self::rotation_angle_ticks`] to
     /// the next, in [`crate::rotation_step::RANGE`].
     pub rotation_tick_step: f64,
@@ -584,9 +588,6 @@ pub struct ToolContext<'a> {
     pub plane_widget: Option<distort::perspective::widget::WidgetCorner>,
     /// What Automatic Plane Positioning takes a point from (Perspective Grid Options).
     pub plane_targets: distort::perspective::widget::PlaneTargets,
-    /// General › Use Precise Cursors, or Caps Lock while it is on: the drawing tools' pointers are
-    /// crosshairs ([`crate::Cursor::precise`]), and the Blob Brush and the Eraser show no tip outline.
-    pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
     pub global_edit: &'a [(NodeId, craft_geom::Affine)],

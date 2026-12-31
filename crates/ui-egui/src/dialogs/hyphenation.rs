@@ -16,6 +16,7 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 // PLAN: assumed paths of `UnitKind` and `LengthUnits`
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::warichu::set_shared;
 use crate::VectorcraftApp;
@@ -75,6 +76,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("select some type first".into());
     }
     target.insert("ids".into(), json!(ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+    target.insert(TYPE_SELECTION.into(), json!(true));
     let mut fields = DialogFields::new();
     set_shared(&mut fields, FLAGS[0], crate::panels::paragraph::shared_hyphenate(app));
     set_shared(&mut fields, FLAGS[1], crate::panels::paragraph::shared_hyphenation_field(app, |h| h.capitalized));

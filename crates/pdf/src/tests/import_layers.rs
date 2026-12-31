@@ -787,7 +787,8 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
     let unrouted_membership = "<< /Type /OCMD /OCGs [] /P /AllOn >>";
     let resources = format!(
         "/Properties << /A {a} 0 R /B {b} 0 R /M {member} 0 R /Unrouted {unrouted_member} 0 R >> \
-         /XObject << /Form {form} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>"
+         /XObject << /Form {form} 0 R >> /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> \
+         /T3 << /Type /Font /Subtype /Type3 >> >>"
     );
     let blue = "0 0 1 rg 10 10 4 4 re f";
     let clip = "0 0 12 12 re W n";
@@ -804,6 +805,13 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         (format!("/Form Do {blue}"), "/OC /A BDC 1 0 0 rg 5 5 4 4 re f EMC", true),
         (format!("/Form Do {blue}"), "/OC /A BDC EMC", false),
         ("/Form Do".into(), unrouted_form.as_str(), false),
+        // Text that only clips in the form. The glyphs of a Type 3 font can paint in that mode, and so
+        // can those of a font that the resources lack.
+        (format!("/Form Do {blue}"), "BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET", false),
+        (format!("/Form Do {blue}"), "BT /T3 12 Tf 7 Tr 9 8 Td (H) Tj ET", true),
+        (format!("/Form Do {blue}"), "BT /Lost 12 Tf 7 Tr 9 8 Td (H) Tj ET", true),
+        // A shading that the resources lack draws nothing in the visible group.
+        (format!("/Form Do {blue}"), "/OC /A BDC /Lost sh EMC", false),
         // A clip that cuts through hidden art, claimed first by an empty visible tag, by a
         // membership that hides it in an all-on copy too, or by the hidden art itself.
         (format!("q {clip} /OC /A BDC EMC {blue} Q"), "", false),
@@ -857,7 +865,7 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         let warned = report.warnings.iter().any(|w| w.contains("the art of hidden layers was left out"));
         results.push((draw, form_content, shows_hidden_art, recovered != blocked, warned == blocked));
     }
-    assert_eq!(results.len(), 21, "{results:?}");
+    assert_eq!(results.len(), 25, "{results:?}");
     assert!(results.iter().all(|(_, _, shows_hidden_art, recovered, warned)| !shows_hidden_art && *recovered && *warned), "{results:?}");
 }
 
@@ -1499,6 +1507,30 @@ const AI: &str = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /N
 /// A 100 × 100 pt page of a `.ai` drawing `content`.
 fn ai_page(content: &str) -> PdfPage {
     PdfPage { entries: AI.into(), ..PdfPage::new(100.0, 100.0, content) }
+}
+
+/// #951: a blank page of a `.ai` adds no layer to those of the file, whether they show or not. A `.ai` whose
+/// pages are all blank or that opens without its layers, and a plain PDF, have a layer for each blank page.
+#[test]
+fn a_blank_page_of_an_ai_file_adds_no_layer() {
+    for (config, visible) in [("", true), ("/OFF [{A}]", false)] {
+        let (objs, catalog, [shapes, _]) = groups(3, config);
+        let art = |page: PdfPage| PdfPage { resources: format!("/Properties << /MC0 {shapes} 0 R >>"), ..page };
+        let content = "/OC /MC0 BDC 1 0 0 rg 10 10 30 30 re f EMC";
+        let open = |pages: &[PdfPage]| import(&pdf_with_catalog(pages, &[&objs[0], &objs[1]], &catalog, None)).unwrap();
+
+        let ai = open(&[art(ai_page(content)), ai_page(""), art(ai_page(content))]);
+        assert_eq!((names(&ai), ai.artboards.len()), (vec!["Shapes".to_string()], 3), "{config}");
+        assert_eq!((ai.layers[0].visible, colors(&ai.layers[0]).len()), (visible, 2), "{config}");
+
+        let pages = ["Page 1", "Page 2", "Page 3"];
+        assert_eq!(names(&open(&[ai_page(""), ai_page(""), ai_page("")])), pages);
+        let bytes = pdf_with_catalog(&[art(ai_page(content)), ai_page(""), ai_page("")], &[&objs[0], &objs[1]], &catalog, None);
+        let without_layers = ImportOptions { layers: false, ..Default::default() };
+        assert_eq!(names(&import_with_report(&bytes, &without_layers).unwrap().document), pages, "{config}");
+        let plain = |content: &str| PdfPage::new(100.0, 100.0, content);
+        assert_eq!(names(&open(&[art(plain(content)), plain(""), art(plain(content))])), ["Shapes", "Page 2"], "{config}");
+    }
 }
 
 /// `pages` opened with their trim boxes as the artboards, `extra` objects and `catalog` entries.

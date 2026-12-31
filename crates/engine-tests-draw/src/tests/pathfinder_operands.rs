@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::{PathData, Rect, shapes};
+use craft_geom::{PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Knockout, Node, NodeKind, Symbol, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Knockout, Node, NodeKind, Symbol, TextKind, TextObject, TextRun};
 use vectorcraft_engine::cmd::{OperandTaker, operand_count};
 
 use crate::*;
@@ -274,6 +274,73 @@ fn inline_graphics_in_a_group_with_a_pathfinder_effect_are_counted() {
         edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
         for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
             assert_eq!(operand_count(&s.doc().unwrap().doc, &[g], taker), want, "{taker:?}, graphic: {graphic}");
+        }
+    }
+}
+
+/// A space counts beside an inline graphic when it is underlined or struck through, as the effect takes the bar.
+/// A line separator has no width and no bar.
+#[test]
+fn the_bar_of_a_space_beside_an_inline_graphic_is_counted() {
+    for (space, underline, strikethrough, want) in
+        [("   ", false, false, 1), ("   ", true, false, 2), ("   ", false, true, 2), ("\u{2028}", true, true, 1)]
+    {
+        let mut s = session();
+        let text = type_with_square(&mut s, true);
+        edit(&mut s, text, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.runs[0].text = space.into();
+            t.runs[0].style.underline = underline;
+            t.runs[0].style.strikethrough = strikethrough;
+        });
+        let g = group(&mut s, &[text]);
+        edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
+        let doc = &s.doc().unwrap().doc;
+        for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
+            let what = format!("{taker:?}, {space:?}, underline: {underline}, strikethrough: {strikethrough}");
+            assert_eq!(operand_count(doc, &[g], taker), want, "{what}");
+        }
+        let hook = |n: &Node| vectorcraft_render::effects::outline_object(Some(doc), n);
+        let drawn = vectorcraft_render::effects::pathfinder_children(Some(doc), doc.node(g).unwrap(), Some(&hook)).unwrap();
+        let drawn: Vec<Node> = drawn.iter().map(|n| Node::clone(n)).collect();
+        assert_eq!(area(&drawn, &blue()) > 1.0, want == 2, "the effect takes the bar");
+    }
+}
+
+/// Vertical type, type on a path and type that its area has no room for draw no underline or strikethrough, so
+/// an underlined space in them counts for nothing beside an inline graphic. A letter counts.
+#[test]
+fn an_underlined_space_counts_only_in_type_that_draws_the_bar() {
+    let on_path = || TextKind::OnPath { path: shapes::line(Point::new(20.0, 100.0), Point::new(300.0, 100.0)), start: 0.0, end: None };
+    let area = |height: f64| TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 60.0, 320.0, 60.0 + height)) };
+    for (vertical, kind, letters, want) in [
+        (false, None, "   ", 2),
+        (false, Some(area(200.0)), "   ", 2),
+        (false, Some(area(2.0)), "   ", 1),
+        (true, None, "   ", 1),
+        (false, Some(on_path()), "   ", 1),
+        (true, None, " H ", 2),
+        (false, Some(on_path()), " H ", 2),
+    ] {
+        let mut s = session();
+        let text = type_with_square(&mut s, true);
+        let what = format!("vertical: {vertical}, on a path: {}, {letters:?}", kind.is_some());
+        edit(&mut s, text, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.vertical = vertical;
+            if let Some(kind) = kind {
+                t.kind = kind;
+            }
+            t.runs[0].text = letters.into();
+            t.runs[0].style.underline = true;
+            t.runs[0].style.strikethrough = true;
+        });
+        // Alone, the letters and the symbol of the graphic count for a Pathfinder.
+        assert_eq!(operand_count(&s.doc().unwrap().doc, &[text], OperandTaker::Pathfinder), want, "alone, {what}");
+        let g = group(&mut s, &[text]);
+        edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
+        for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
+            assert_eq!(operand_count(&s.doc().unwrap().doc, &[g], taker), want, "{taker:?}, {what}");
         }
     }
 }

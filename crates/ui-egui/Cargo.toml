@@ -176,6 +176,7 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 # The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
+    "apps",
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
     "crates/ui-dialogs/src",

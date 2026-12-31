@@ -1,6 +1,6 @@
 use super::*;
 use craft_geom::{Point, Rect, Shape, shapes};
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
@@ -41,6 +41,61 @@ fn doc_with(n: Node) -> Document {
     d
 }
 
+/// An envelope bakes a compound shape to its area when bending its members could change that area: for a
+/// member with a pattern fill, whose tiles reach past its path, and for a symbol instance, whose art can
+/// hold strokes. Without a document the instance has no art, and a hidden member takes no part. An
+/// Intertwine group counts as its members do, and the copy of a raised member takes no part. A member with
+/// a visible 3D effect takes part with its outline, not with the faces that the envelope would bend, and
+/// one without paint takes part with the outline that its geometry effects give.
+#[test]
+fn an_envelope_bakes_a_compound_shape_with_a_pattern_or_an_instance_among_its_members() {
+    let square = |fill: Paint| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        Node::path(NodeId(2), path, Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let tiled = || square(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: Affine::IDENTITY });
+    let woven = |member: Node| Node::new(NodeId(5), NodeKind::Intertwine { children: vec![Arc::new(member)] });
+    let copy = |raised: bool| {
+        let mut copy = Node::group(NodeId(6), vec![Arc::new(tiled())]);
+        copy.extras_mut().raised_copy = raised;
+        copy
+    };
+    let solid = || square(Paint::solid(Color::WHITE));
+    let with_effect = |mut member: Node, id: &str, visible: bool| {
+        let mut effect = fx(id, json!({}));
+        effect.visible = visible;
+        member.appearance.effects.push(effect);
+        member
+    };
+    let doc = Document::new(100.0, 100.0);
+    for (what, member, without_document, with_document) in [
+        ("a solid fill", square(Paint::solid(Color::WHITE)), false, false),
+        ("a pattern fill", tiled(), true, true),
+        ("a pattern fill in a group", Node::group(NodeId(4), vec![Arc::new(tiled())]), true, true),
+        ("a hidden pattern fill", Node { visible: false, ..tiled() }, false, false),
+        ("a symbol instance", instance, false, true),
+        ("a solid fill in an Intertwine group", woven(square(Paint::solid(Color::WHITE))), false, false),
+        ("a pattern fill in an Intertwine group", woven(tiled()), true, true),
+        ("the copy of a raised member", copy(true), false, false),
+        ("the same group without the mark", copy(false), true, true),
+        ("a path with Extrude & Bevel", with_effect(solid(), "threeD.extrude", true), true, true),
+        ("a path with Revolve", with_effect(solid(), crate::REVOLVE, true), true, true),
+        ("a path with a hidden Extrude & Bevel", with_effect(solid(), "threeD.extrude", false), false, false),
+        ("a group with Extrude & Bevel", with_effect(Node::group(NodeId(7), vec![Arc::new(solid())]), "threeD.extrude", true), true, true),
+        ("an Intertwine group with Extrude & Bevel", with_effect(woven(solid()), "threeD.extrude", true), true, true),
+        ("a path with Offset Path", with_effect(solid(), "path.offsetPath", true), false, false),
+        ("a path without paint", square(Paint::None), false, false),
+        ("a path without paint with Offset Path", with_effect(square(Paint::None), "path.offsetPath", true), true, true),
+    ] {
+        let mut shape = Node::group(NodeId(1), vec![Arc::new(member)]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        assert_eq!(bakes_container(None, &shape), without_document, "{what}, without a document");
+        assert_eq!(bakes_container(Some(&doc), &shape), with_document, "{what}, in a document");
+    }
+}
+
 #[test]
 fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
     for (darkened, rasterize) in [(false, false), (true, false), (false, true)] {
@@ -66,6 +121,41 @@ fn transparency_stays_on_rows_that_overprint_or_feed_a_white_rasterize() {
             assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply));
             assert_eq!((fill.opacity, fill.blend), (1.0, BlendMode::Normal));
         }
+    }
+}
+
+/// The groups that wait for the faces of their 3D effect are settled wherever a document keeps art: a
+/// square's Pathfinder effect stays on, and that of an empty group, whose 3D effect builds nothing, goes.
+#[test]
+fn waiting_groups_are_settled_in_all_the_art_of_a_document() {
+    let mut from = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec: Default::default() });
+    from.appearance.effects = vec![fx(crate::EXTRUDE, json!({})), fx("pathfinder.add", json!({}))];
+    let waiting = |id: u64, members: Vec<Arc<Node>>| {
+        let mut group = Node::group(NodeId(id), members);
+        group.take_effects_as_group(&from);
+        assert!(group.awaits_faces());
+        Arc::new(group)
+    };
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let art = |id: u64| {
+        let square = Node::path(NodeId(id + 1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look.clone());
+        Arc::new(Node::group(NodeId(id), vec![waiting(id + 2, vec![Arc::new(square)]), waiting(id + 3, vec![])]))
+    };
+    let mut d = doc_with(Arc::unwrap_or_clone(art(100)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: art(200) });
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Art", vec![art(300)]));
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Art".into(), art: art(400) });
+    settle_document_pieces(&mut d);
+    let layer = d.layers[0].children().unwrap()[0].clone();
+    let roots = [("layer", layer), ("symbol", d.symbols[0].art.clone()), ("pattern", d.patterns[0].art[0].clone())];
+    for (what, root) in roots.into_iter().chain([("graph design", d.graph_designs[0].art.clone())]) {
+        let effects = |i: usize| {
+            let group = &root.children().unwrap()[i];
+            assert!(!group.extras().object_pieces, "{what}");
+            group.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(effects(0), [crate::EXTRUDE, "pathfinder.add"], "{what}: a square");
+        assert_eq!(effects(1), [crate::EXTRUDE], "{what}: an empty group");
     }
 }
 
@@ -125,6 +215,21 @@ fn path_fills(d: &Document) -> Vec<Color> {
             && let Some(c) = n.appearance.fill_paint().color()
         {
             out.push(c);
+        }
+    });
+    out
+}
+
+/// The fill colors of the paths under the layers of `d`, in paint order, with the color of each stop of
+/// their gradient fills.
+fn fill_and_stop_colors(d: &Document) -> Vec<Color> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            match n.appearance.fill_paint() {
+                Paint::Gradient(paint) => out.extend(paint.gradient.stops.iter().map(|stop| stop.color)),
+                paint => out.extend(paint.color()),
+            }
         }
     });
     out
@@ -474,10 +579,16 @@ fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
     let mut d = doc_with(moved.clone());
     add_symbol(&mut d, "Mark", blue_square(2, 10.0));
     let art = crate::drawn_container(Some(&d), &moved).unwrap();
+    // The canvas reshapes each instance that the Repeat keeps as it draws it.
+    let mark = &d.symbol("Mark").unwrap().art;
     let (mut paths, mut beveled) = (0, 0);
-    art.walk(&mut |n| {
+    let mut count = |n: &Node| {
         paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
         beveled += usize::from(crate::has_vector_bevel(n));
+    };
+    art.walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => crate::reshape(Some(&d), n, Some(&**mark)).expect("the instance is reshaped").walk(&mut count),
+        _ => count(n),
     });
     assert!(paths > 0, "the Repeat draws the square");
     assert_eq!(beveled, 0);
@@ -700,17 +811,8 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
         let d = doc_with(adjusted.clone());
         assert!(adjusts_evaluated_art(Some(&d), &adjusted));
         // Smooth shading gives a lit face a gradient.
-        let face_colors = |d: &Document| {
-            let mut out = vec![];
-            bake_document(d).unwrap().walk(|n| match n.appearance.fill_paint() {
-                Paint::Solid { color, .. } => out.push(color),
-                Paint::Gradient(g) => out.extend(g.gradient.stops.iter().map(|s| s.color)),
-                _ => {}
-            });
-            out
-        };
-        let inverted = face_colors(&d);
-        let plain = face_colors(&doc_with(plain));
+        let inverted = fill_and_stop_colors(&bake_document(&d).unwrap());
+        let plain = fill_and_stop_colors(&bake_document(&doc_with(plain)).unwrap());
         let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
         assert!(shades.len() > 1, "{shades:?}");
         assert_eq!(inverted.len(), plain.len());
@@ -720,6 +822,52 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
             }
         }
     }
+}
+
+/// Where the effects around an object give a Rendered solid its shaded faces, its adjustment recolors those
+/// faces, as it does for a solid that is shaded itself.
+#[test]
+fn an_adjustment_recolors_the_faces_that_effects_around_an_object_force() {
+    let solid = |params: Value, inverted: bool| {
+        let mut n = with_effects(blue_square(52, 100.0), &[(crate::EXTRUDE, params)]);
+        if inverted {
+            n.appearance.effects.push(fx(crate::addons::color::INVERT, json!({})));
+        }
+        n
+    };
+    let faces = |params: Value, inverted: bool| {
+        let baked = bake_isolated_document(&doc_with(solid(params, inverted)), &[true]).unwrap();
+        fill_and_stop_colors(&baked).iter().map(Color::to_hex).collect::<Vec<_>>()
+    };
+    let rendered = || json!({"depth": 10, "rotateY": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let shaded = || json!({"depth": 10, "rotateY": 30});
+    let plain = faces(rendered(), false);
+    assert!(plain.len() > 1, "{plain:?}");
+    assert_eq!(plain, faces(shaded(), false), "the same faces");
+    let inverted = faces(rendered(), true);
+    assert_eq!(inverted, faces(shaded(), true));
+    assert_ne!(inverted, plain);
+}
+
+/// The copies of an instance's image are counted as they are made: doubled in size each time, 64 of them
+/// stop where they are out of reach, so the group keeps the instance. Without the art or with copies that
+/// all stay in reach there are too many.
+#[test]
+fn copies_out_of_reach_do_not_count_as_images_of_an_instance() {
+    let mark = Node::new(NodeId(52), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+    let group = |params: Value| {
+        let member = with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), ("distort.transform", params)]);
+        let effects = [("distort.transform", json!({"moveH": 30.0})), (crate::addons::color::INVERT, json!({}))];
+        with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects)
+    };
+    let (growing, moving) = (group(json!({"copies": 64, "scaleH": 200, "scaleV": 200})), group(json!({"copies": 64, "moveH": 1.0})));
+    let mut d = doc_with(growing.clone());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(blue_square(60, 10.0)), dynamic: false });
+    let answers = [&growing, &moving].map(|n| [Some(&d), None].map(|d| adjusts_evaluated_art(d, n)));
+    assert_eq!(answers, [[false, true], [true, true]]);
+    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing));
+    let drawn = crate::drawn_container(Some(&d), &growing).unwrap();
+    assert!(matches!(drawn.children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "the canvas keeps the instance");
 }
 
 /// An image makes no solids and no bevel facets, so its 3D effect or Vector Bevel leaves it to be recolored
@@ -1792,6 +1940,52 @@ fn baking_a_clipping_story_keeps_the_groups_paints_on_the_inner_clip() {
     assert_eq!(inner.appearance.stroke_paint(), stroke);
 }
 
+/// A clip group whose clipping path's paint is taken apart becomes a plain group without its own
+/// Pathfinder effect, which does not run on a clip group. Its other effects stay. A clipping layer
+/// keeps the Pathfinder effect, which runs on the layer.
+#[test]
+fn a_clip_group_taken_apart_loses_its_own_pathfinder_effect() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style =
+        CharStyle { font_family: HEIGHT_FAMILY.into(), size: 30.0, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+    let mut moved = Node::new(NodeId(20), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "I", style))));
+    let live = moved.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 10})));
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let copied = transformed(Paint::None, ramp, 2.0, json!({"moveH": 30, "copies": 1}));
+
+    let art = Node::path(NodeId(21), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let effects = vec![fx("pathfinder.subtract", json!({})), fx("stylize.dropShadow", json!({}))];
+    let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    type Apart = fn(&mut Document, &Node) -> Option<Node>;
+    let ways: [(&str, Node, Apart); _] = [
+        ("baked type", moved, clip_group_with_type_clip),
+        ("live type", live, |_, n| crate::separate_clipping_text_paint(n, true)),
+        ("copies of a path", copied, |d, n| region_and_paint(d, n)),
+    ];
+    for (what, clip, apart) in ways {
+        let members = vec![Arc::new(clip), Arc::new(art.clone())];
+        let mut group = Node::new(NodeId(22), NodeKind::Group { children: members.clone(), clip: true });
+        group.appearance.effects = effects.clone();
+        let mut layer = Node::layer(NodeId(22), "Clip", vectorcraft_doc::LayerColor::Preset(0));
+        *layer.children_mut().unwrap() = members;
+        layer.set_clips(true);
+        layer.appearance.effects = effects.clone();
+
+        let mut d = doc_with(group.clone());
+        let parted = apart(&mut d, &group).unwrap();
+        assert!(!parted.clips(), "{what}: the strokes are beside the clip");
+        assert_eq!(ids(&parted), ["stylize.dropShadow"], "{what}");
+        let parted = apart(&mut d, &layer).unwrap();
+        assert!(!parted.clips(), "{what}: the layer's strokes are beside the clip");
+        assert_eq!(ids(&parted), ["pathfinder.subtract", "stylize.dropShadow"], "{what}: the layer");
+    }
+}
+
 #[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
@@ -2268,6 +2462,78 @@ fn type_in_a_moved_group_with_a_fill_of_its_own_is_still_outlined() {
     assert!(type_origins(&bake_document(&doc_with(outer)).unwrap()).is_empty());
 }
 
+/// A path in a group with a fill of its own that holds type keeps the place of its image, beside type that
+/// stays type in a group that a Transform effect moves or copies.
+#[test]
+fn an_image_in_a_painted_group_beside_type_that_stays_type_keeps_its_place() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    for copies in [0, 1] {
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+        let mut turned = Node::path(NodeId(55), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 120.0)), Appearance::default());
+        turned.appearance.items = vec![fill.clone()];
+        turned.appearance.effects = vec![fx(crate::RASTERIZE, json!({})), fx("distort.transform", json!({"rotate": 30}))];
+        let mut painted = Node::group(NodeId(53), vec![Arc::new(type_node(54)), Arc::new(turned)]);
+        painted.appearance.items.push(fill);
+        let mut g = type_group(vec![fx("distort.transform", json!({"moveH": 300, "copies": copies}))]);
+        g.children_mut().unwrap().push(Arc::new(painted));
+        let art = drawn_container_before_raster(&doc_with(g.clone()), &g).unwrap();
+        let (mut kept, mut images) = (0, vec![]);
+        art.walk(&mut |n| {
+            kept += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            if n.appearance.effects.iter().any(|e| e.id == crate::RASTERIZE) {
+                images.push((n.id, n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            }
+        });
+        let made = copies + 1;
+        assert_eq!(kept, made, "the type that stays type, {copies} copies");
+        let image = (NodeId(55), vec![crate::RASTERIZE.to_string(), "distort.transform".to_string()]);
+        assert_eq!(images, vec![image; made], "{copies} copies");
+    }
+}
+
+/// Stroked type in a group with a fill of its own, beside type that stays type in a group that a Transform
+/// effect moves or copies, has its fill and the own fill on the contours of the font and its stroke on the
+/// outside of the letters.
+#[test]
+fn a_painted_group_beside_type_that_stays_type_keeps_the_contours_of_its_type() {
+    fn contours(n: &Node, out: &mut Vec<usize>) {
+        match crate::reshape::leaf_geometry(n) {
+            Some((path, _)) => out.push(path.subpaths.len()),
+            None => n.children().into_iter().flatten().for_each(|c| contours(c, out)),
+        }
+    }
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+        stroke_width: 4.0,
+        ..Default::default()
+    };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(Point::new(100.0, 300.0), false, style).unwrap();
+    let mut painted = Node::group(NodeId(53), vec![Arc::new(Node::new(NodeId(54), NodeKind::Text(Box::new(crossed))))]);
+    painted.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))));
+    let baked = |effect: serde_json::Value| {
+        let mut g = type_group(vec![fx("distort.transform", effect)]);
+        g.children_mut().unwrap().push(Arc::new(painted.clone()));
+        let d = bake_document(&doc_with(g)).unwrap();
+        let mut out = vec![];
+        contours(&d.layers[0], &mut out);
+        (type_origins(&d), out)
+    };
+    let (origins, out) = baked(json!({"moveH": 30}));
+    assert_eq!(origins, [(50.0, 60.0)]);
+    assert_eq!(out, [1, 4, 2, 4], "the square, the fill and the stroke of the type, and the own fill");
+    // The copies of a path can be one path with the contours of each.
+    let (origins, out) = baked(json!({"moveH": 300, "copies": 1}));
+    assert_eq!(origins, [(20.0, 60.0), (320.0, 60.0)]);
+    assert_eq!(out.iter().sum::<usize>(), 22, "the contours of the original and of its copy: {out:?}");
+}
+
 #[test]
 fn type_in_a_moved_group_inside_a_moved_group_is_still_outlined() {
     // The inner copy lands back on the original.
@@ -2624,7 +2890,7 @@ fn placing_symbols_reaches_the_art_of_nested_instances() {
 fn face_readers_ignore_guide_paint() {
     let mut guide = moved_square(800);
     let mut d = doc_with(guide.clone());
-    let reads = |d: &Document, n: &Node| draws_with(d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    let reads = |d: &Document, n: &Node| draws_with(d, n, (false, false), &|_, ap, _| !ap.items.is_empty(), 0, &mut HashMap::new());
     assert!(reads(&d, &guide));
 
     let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the square is a path") };
@@ -2636,6 +2902,23 @@ fn face_readers_ignore_guide_paint() {
     assert!(!reads(&d, &instance(802, "Guide", craft_geom::Affine::IDENTITY)));
 }
 
+/// A group's Outline Stroke effect reads character strokes even when only a later run has one.
+#[test]
+fn face_readers_find_the_stroke_of_a_later_text_run() {
+    let doc = Document::new(400.0, 400.0);
+    let group = |stroke| {
+        let mut text = TextObject::point(Point::new(0.0, 40.0), "A", CharStyle::default());
+        let style = CharStyle { stroke, stroke_width: 6.0, ..Default::default() };
+        text.runs.push(vectorcraft_doc::TextRun::new("B", style));
+        let text = Node::new(NodeId(800), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(NodeId(801), vec![Arc::new(text)]);
+        group.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        group
+    };
+    assert!(!reads_other_paint(&doc, &group(Paint::None)));
+    assert!(reads_other_paint(&doc, &group(Paint::solid(Color::BLACK))));
+}
+
 #[test]
 fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     let deep = instance(900, &format!("s{MAX_DEPTH}"), Affine::IDENTITY);
@@ -2645,7 +2928,7 @@ fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
         let art = instance(800 + level as u64, &format!("s{}", level - 1), Affine::IDENTITY);
         add_symbol(&mut d, &format!("s{level}"), art);
     }
-    let reads = |n: &Node| draws_with(&d, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new());
+    let reads = |n: &Node| draws_with(&d, n, (false, false), &|_, ap, _| !ap.items.is_empty(), 0, &mut HashMap::new());
     assert!(!reads(&deep));
 
     let shallower = instance(901, &format!("s{}", MAX_DEPTH - 1), Affine::IDENTITY);
@@ -2653,10 +2936,15 @@ fn face_readers_count_symbol_paint_only_within_the_instance_limit() {
     assert!(reads(&group));
 }
 
-/// The objects that Expand Appearance leaves in `n` when a 3D effect around `n` builds faces from it.
+/// The objects that Expand Appearance leaves in `n` when a Rotate around `n` builds faces from it.
 fn face_readers(d: &Document, n: &Node) -> Vec<u64> {
+    face_readers_of(d, n, false)
+}
+
+/// [`face_readers`] for a 3D effect that builds solids if `solids`.
+fn face_readers_of(d: &Document, n: &Node, solids: bool) -> Vec<u64> {
     let mut out = HashSet::new();
-    list_face_readers(d, n, &mut out);
+    list_face_readers(d, n, solids, &mut out);
     let mut ids: Vec<u64> = out.into_iter().map(|id| id.0).collect();
     ids.sort_unstable();
     ids
@@ -2717,6 +3005,186 @@ fn a_shadow_in_a_symbol_makes_an_instance_with_an_effect_a_face_reader() {
         let mut d = doc_with(placed.clone());
         add_symbol(&mut d, "Dot", art);
         assert_eq!(face_readers(&d, &placed), expected, "shadow: {shadow}, effect: {moved}");
+    }
+}
+
+/// Under a 3D effect that builds solids, a path is a face reader when expanding it makes an object of each
+/// of its fills and strokes. A basic path expands only in art made of a symbol instance or a live object.
+#[test]
+fn a_path_that_splits_into_its_fills_and_strokes_is_a_face_reader_of_solids() {
+    let path = |items: &Appearance| Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items.clone());
+    let moved = || fx("distort.transform", json!({"moveH": 5.0}));
+    let basic = Appearance::default_art();
+    let mut two_fills = basic.clone();
+    two_fills.items.insert(0, two_fills.items[0].clone());
+    two_fills.items.pop();
+    let mut hidden_fill = two_fills.clone();
+    let AppearanceItem::Fill(lower) = &mut hidden_fill.items[0] else { panic!("a fill") };
+    lower.visible = false;
+    let with_effect = Appearance { effects: vec![moved()], ..basic.clone() };
+    for (what, items, expected) in [
+        ("two fills", &two_fills, vec![800_u64]),
+        ("a hidden fill under a fill", &hidden_fill, vec![]),
+        ("a fill and a stroke", &basic, vec![]),
+        ("a fill and a stroke with an effect", &with_effect, vec![800]),
+    ] {
+        let n = path(items);
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers_of(&d, &n, true), expected, "{what}");
+        assert!(face_readers_of(&d, &n, false).is_empty(), "{what}, Rotate");
+    }
+
+    let spec = Box::new(vectorcraft_doc::BlendSpec::default());
+    let mut other = path(&basic);
+    other.id = NodeId(801);
+    let blend = Node::new(NodeId(802), NodeKind::Blend { children: vec![Arc::new(path(&basic)), Arc::new(other)], spec });
+    for (what, mut n, expected) in [("instance", instance(802, "Dot", Affine::IDENTITY), vec![802_u64]), ("blend", blend, vec![800, 801, 802])] {
+        let mut d = doc_with(n.clone());
+        add_symbol(&mut d, "Dot", path(&basic));
+        assert!(face_readers_of(&d, &n, true).is_empty(), "{what} without effects stays live");
+        n.appearance.effects.push(moved());
+        assert_eq!(face_readers_of(&d, &n, true), expected, "{what}");
+        assert!(face_readers_of(&d, &n, false).is_empty(), "{what}, Rotate");
+    }
+}
+
+/// A fill that Don't Fill Open Paths hides gives no solid, so an open path with it and a stroke has one paint.
+/// A hidden member of a blend counts, as the blend's steps can show it.
+#[test]
+fn face_readers_go_by_the_fills_and_members_that_draw() {
+    let open = |closed: bool| {
+        let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        path.subpaths[0].closed = closed;
+        let mut n = Node::path(NodeId(800), path, Appearance::default_art());
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+        n
+    };
+    for (closed, hides, expected) in [(false, true, vec![]), (false, false, vec![800_u64]), (true, true, vec![800])] {
+        let n = open(closed);
+        let mut d = doc_with(n.clone());
+        d.setup.dont_fill_open_paths = hides;
+        assert_eq!(face_readers_of(&d, &n, true), expected, "closed: {closed}, hidden fills: {hides}");
+    }
+
+    let mut blurred = moved_square(801);
+    blurred.appearance.effects.push(fx("blur.gaussian", json!({"radius": 2.0})));
+    blurred.visible = false;
+    let keys = vec![Arc::new(blurred), Arc::new(moved_square(802))];
+    let blend = Node::new(NodeId(803), NodeKind::Blend { children: keys.clone(), spec: Box::default() });
+    for (n, expected) in [(Node::group(NodeId(803), keys), vec![]), (blend, vec![801_u64, 803])] {
+        assert_eq!(face_readers(&doc_with(n.clone()), &n), expected);
+    }
+}
+
+/// A hidden group in a blend key counts when Expand Appearance is given the group itself.
+#[test]
+fn face_readers_include_hidden_members_of_a_group_inside_a_blend() {
+    let mut blurred = moved_square(800);
+    blurred.appearance.effects.push(fx("blur.gaussian", json!({"radius": 2.0})));
+    blurred.visible = false;
+    let mut group = Node::group(NodeId(801), vec![Arc::new(blurred)]);
+    group.visible = false;
+    let d = doc_with(group.clone());
+    assert!(face_readers_of(&d, &group, false).is_empty());
+
+    let key = Node::group(NodeId(802), vec![Arc::new(group.clone())]);
+    let children = vec![Arc::new(key), Arc::new(moved_square(803))];
+    let d = doc_with(Node::new(NodeId(804), NodeKind::Blend { children, spec: Box::default() }));
+    assert_eq!(face_readers_of(&d, &group, false), [800]);
+}
+
+/// Type with a fill and a stroke of its own splits into them under a 3D effect that builds solids. In an
+/// envelope that becomes art it becomes one object, as the faces have it.
+#[test]
+fn type_with_a_fill_and_a_stroke_is_a_face_reader_of_solids_outside_an_envelope() {
+    let mut blank = type_node(800);
+    let NodeKind::Text(t) = &mut blank.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    blank.appearance = Appearance::default_art().into();
+    let d = doc_with(blank.clone());
+    assert_eq!(face_readers_of(&d, &blank, true), [800]);
+    assert!(face_readers_of(&d, &blank, false).is_empty(), "Rotate draws the fill and the stroke");
+
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let kind = vectorcraft_doc::live::EnvelopeKind::TopObject { path, corners: None, axes: None };
+    let mut envelope = Node::new(
+        NodeId(801),
+        NodeKind::Envelope {
+            content: vec![Arc::new(blank.clone())],
+            kind: Box::new(kind),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    let mut group = Node::group(NodeId(802), vec![Arc::new(blank)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    for (what, n, expected) in [("envelope", envelope, vec![]), ("group", group, vec![800_u64, 802])] {
+        assert_eq!(face_readers_of(&doc_with(n.clone()), &n, true), expected, "{what}");
+    }
+}
+
+/// The faces draw a brushed stroke without its brush, and expanding the path makes its brush art.
+#[test]
+fn a_brushed_stroke_makes_its_path_a_face_reader() {
+    for (brush, visible, expected) in [(Some("Brush"), true, vec![800_u64]), (Some("Brush"), false, vec![]), (None, true, vec![])] {
+        let mut n = Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let stroke = n.appearance.items.iter_mut().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }).unwrap();
+        (stroke.brush, stroke.visible) = (brush.map(Into::into), visible);
+        let d = doc_with(n.clone());
+        assert_eq!(face_readers(&d, &n), expected, "brush: {brush:?}, visible: {visible}");
+    }
+}
+
+/// A compound shape supplies the stroke for its operands, including paths inside an operand group.
+#[test]
+fn only_the_compound_shapes_own_brush_makes_it_a_face_reader() {
+    let mut path = moved_square(800);
+    path.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+    let operand = Node::group(NodeId(801), vec![Arc::new(path.clone())]);
+    let mut shape = compound_shape(Node::group(NodeId(802), vec![Arc::new(operand)]));
+    let d = doc_with(shape.clone());
+    assert!(face_readers_of(&d, &shape, false).is_empty());
+    assert!(face_readers_of(&d, &path, false).is_empty());
+
+    shape.appearance = path.appearance;
+    assert_eq!(face_readers_of(&doc_with(shape.clone()), &shape, false), [802]);
+}
+
+/// Compound operands in a symbol supply geometry. A raster effect on an operand can still make the
+/// instance a face reader.
+#[test]
+fn compound_operands_in_symbols_do_not_split_solids_or_draw_brushes() {
+    let mut placed = instance(802, "Dot", Affine::IDENTITY);
+    placed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    for (brush, solids, shadow, expected) in [(false, true, false, vec![]), (true, false, false, vec![]), (true, true, true, vec![802_u64])] {
+        let mut path = moved_square(800);
+        path.appearance.stroke_mut().unwrap().brush = brush.then(|| "Brush".into());
+        if shadow {
+            path.appearance.effects.push(fx("stylize.dropShadow", json!({})));
+        }
+        let art = compound_shape(Node::group(NodeId(801), vec![Arc::new(path)]));
+        let mut d = doc_with(placed.clone());
+        add_symbol(&mut d, "Dot", art);
+        assert_eq!(face_readers_of(&d, &placed, solids), expected, "brush: {brush}, solids: {solids}, shadow: {shadow}");
+    }
+}
+
+/// The paints of type in a compound shape do not draw, so type in two colors is a face reader only outside one.
+#[test]
+fn type_in_two_colors_is_a_face_reader_only_outside_a_compound_shape() {
+    let mut text = type_node(800);
+    let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::rgb8(255, 0, 0)), ..Default::default() };
+    t.runs.push(vectorcraft_doc::TextRun::new("B", style));
+    text.appearance.effects.push(fx("distort.transform", json!({"moveH": 5.0})));
+    let group = Node::group(NodeId(801), vec![Arc::new(text)]);
+    let shape = compound_shape(group.clone());
+    for solids in [false, true] {
+        assert_eq!(face_readers_of(&doc_with(group.clone()), &group, solids), [800], "solids: {solids}");
+        assert!(face_readers_of(&doc_with(shape.clone()), &shape, solids).is_empty(), "solids: {solids}");
     }
 }
 
@@ -2995,6 +3463,10 @@ fn place_symbol_s() -> Restore {
         most_nodes: 1_000,
         layers: ALL.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
         clip_elements: Default::default(),
@@ -3077,6 +3549,10 @@ fn placing_no_symbols(layers: WrittenLayers) -> Placing {
         most_nodes: u64::MAX,
         layers: layers.into(),
         masks: Default::default(),
+        graphics: Default::default(),
+        inline_moves: Default::default(),
+        symbol_names: Default::default(),
+        graphic_objects: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
         clip_elements: Default::default(),
@@ -3316,6 +3792,31 @@ fn the_layers_take_the_repeater_allowance_before_the_tiles() {
         assert_eq!(matches!(out.patterns[0].art[0].kind, NodeKind::Repeat(_)), tile_live, "room for {room}, {cost} each");
     }
     drop(budget);
+}
+
+/// Only the patterns whose tiles find too little left of the shared limit are named, and none when a tile has room.
+#[test]
+fn patterns_with_an_incomplete_tile_are_named() {
+    let mut d = doc_with(distorted_repeater(900));
+    let layer = d.layers[0].id;
+    for (at, name) in [(1, "Tile"), (2, "Plain")] {
+        d.insert(Some(layer), at, patterned(700 + at as u64, name)).unwrap();
+    }
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(910))]));
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Plain", vec![Arc::new(moved_square(800))]));
+    let named = |d: &Document, room: usize| -> Vec<String> {
+        let before = (group_effects_left_out(), crate::incomplete_bakes());
+        let mut names: Vec<_> = with_repeater_allowance(room, || patterns_left_incomplete(d, ALL)).into_iter().collect();
+        names.sort_unstable();
+        assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
+        names
+    };
+    let mut alone = d.clone();
+    alone.remove(NodeId(900)).unwrap();
+    let room = (1..1000).find(|room| named(&alone, *room).is_empty()).expect("room for one Repeater");
+    assert_eq!(named(&alone, room - 1), ["Tile"], "too little room");
+    assert_eq!(named(&d, room), ["Tile"], "the Repeater in the layer takes the room");
+    assert_eq!(named(&d, 2 * room), [""; 0], "room for both");
 }
 
 /// A symbol whose art holds an instance of itself is placed until the depth limit, and the export
@@ -3567,6 +4068,65 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
 /// `leaf` in `levels` groups, with ids from `id` up.
 fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
     (0..levels).fold(leaf, |n, i| Node::group(NodeId(id + i), vec![Arc::new(n)]))
+}
+
+/// Run `f` on a thread with a stack of `bytes`, and give what it returns.
+fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().stack_size(bytes).spawn_scoped(s, f).unwrap();
+        thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// `d`'s objects of kind `is`, in its layers and the opacity masks there.
+fn count_drawn(d: &Document, is: fn(&NodeKind) -> bool) -> usize {
+    fn count(n: &Node, is: fn(&NodeKind) -> bool) -> usize {
+        let mask = n.extras().mask.as_ref().map_or(0, |m| count(&m.art, is));
+        usize::from(is(&n.kind)) + mask + n.children().into_iter().flatten().map(|c| count(c, is)).sum::<usize>()
+    }
+    d.layers.iter().map(|l| count(l, is)).sum()
+}
+
+/// The deepest document that can be drawn is baked in the 1 MB of stack that the main thread has on Windows,
+/// half of what a test's thread has: each object around another one keeps its frames on the stack.
+#[test]
+fn placing_symbols_down_to_the_drawn_depth_fits_a_small_stack() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+    let plain = |id: u64, n: Node| in_groups(id, 1, n);
+    let painted = |id: u64, n: Node| {
+        let mut group = in_groups(id, 1, n);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group
+    };
+    let masked = |id: u64, n: Node| masked_square(id, n, false);
+    let as_it_is = |_: u64, n: Node| n;
+    let reshaped = |_: u64, mut n: Node| {
+        n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+        n
+    };
+    type Around<'a> = &'a dyn Fn(u64, Node) -> Node;
+    // What is around each object in the symbols, and what becomes of each instance there.
+    let cases: [(&str, Around, Around); 4] = [
+        ("groups", &plain, &as_it_is),
+        ("groups with a fill of their own", &painted, &as_it_is),
+        ("opacity masks", &masked, &as_it_is),
+        ("groups and reshaped instances", &plain, &reshaped),
+    ];
+    for (what, around, placed) in cases {
+        // The instance on the layer is 2 deep, A to D each hold the next 31 objects down, and E holds 2:
+        // 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
+        let mut d = doc_with(placed(900, instance(900, "A", Affine::IDENTITY)));
+        for (i, (name, next)) in [("A", "B"), ("B", "C"), ("C", "D"), ("D", "E")].into_iter().enumerate() {
+            let base = 1000 * (i as u64 + 1);
+            let art = (0..30).fold(placed(base + 100, instance(base + 100, next, Affine::IDENTITY)), |n, i| around(base + i, n));
+            add_symbol(&mut d, name, art);
+        }
+        add_symbol(&mut d, "E", in_groups(5000, 1, moved_square(5100)));
+        assert_eq!(DrawnHeights::of(&d).deepest(&d.layers[0], 1), MAX_DRAWN_DEPTH, "{what}");
+        let out = with_stack(1 << 20, || bake_document_placing_symbols(&d, true, ALL).unwrap());
+        assert_eq!(count_drawn(&out, |kind| matches!(kind, NodeKind::SymbolInstance { .. })), 0, "{what}: every instance is placed");
+    }
 }
 
 /// Placed art is drawn no deeper than the document may draw: an instance whose art's effects add
@@ -4967,6 +5527,22 @@ fn a_distorted_repeater_in_a_placed_document_is_baked_as_its_file_shows_it() {
     }
 }
 
+/// The pieces that baking makes of a placed file get ids past those of the objects in the file.
+#[test]
+fn baking_a_placed_file_gives_out_no_id_of_the_file() {
+    let mut d = doc_with(Node::group(NodeId(700), vec![]));
+    assert!(d.clone().alloc_id() < NodeId(20_000));
+    let key = "repeater-high-ids";
+    let art = Node::group(NodeId(899), vec![Arc::new(distorted_repeater(20_000))]);
+    let n = placed_in(&mut d, key, 701, Affine::IDENTITY, (Document::new(100.0, 100.0), art));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    let mut out = bake(&d, None).unwrap();
+    assert!(!holds_live(out.baked_placed_art(key).unwrap()));
+    // The square in the Repeater and its boundary have the two ids after its own.
+    assert!(out.alloc_id() > NodeId(20_002));
+}
+
 /// The art of a file placed in a placed file is baked for the name that the document has it under.
 #[test]
 fn a_distorted_repeater_in_a_file_placed_in_a_placed_file_is_baked() {
@@ -5012,6 +5588,76 @@ fn baked_placed_art_keeps_the_layout_of_a_blend_and_a_repeat() {
         let out = bake_document(&d).unwrap();
         assert_boxes(&written_boxes(&out, out.node(n.id).unwrap()), &want, "the copies");
     }
+}
+
+/// Art baked for a file with an effect whose plug-in is missing is counted once, and is baked as without
+/// that effect, with the same ids and out of the same allowance. An evaluation that requires whole
+/// effects learns of the effect instead.
+#[test]
+fn art_baked_for_a_file_counts_an_effect_left_incomplete() {
+    fn boxes(n: &Node) -> Vec<(NodeId, Option<Rect>)> {
+        let mut all = vec![];
+        n.walk(&mut |n| all.push((n.id, n.geometric_bounds())));
+        all
+    }
+    type Baked = (Vec<(NodeId, Option<Rect>)>, u64, ArtAllowance);
+    let allowance = || ArtAllowance::new(vectorcraft_doc::live::MAX_GENERATED);
+    let of_document = |d: Option<Document>, left: ArtAllowance| -> Baked {
+        let d = d.unwrap();
+        (d.layers.iter().flat_map(|l| boxes(l)).collect(), d.peek_next_id(), left)
+    };
+    type Bake<'a> = &'a dyn Fn(&Document) -> Baked;
+    let bakes: [(&str, Bake); 5] = [
+        ("placing symbols", &|d| of_document(bake_document_placing_symbols(d, true, WrittenLayers::default()), allowance())),
+        ("by layer", &|d| of_document(bake_document_placing_symbols_by_layer(d, true, &|_| WrittenLayers::default()), allowance())),
+        ("without masks", &|d| of_document(bake_document_without_masks(d), allowance())),
+        ("leaving files", &|d| {
+            let mut left = allowance();
+            of_document(bake_document_leaving_files_within(d, &mut left), left)
+        }),
+        ("an object", &|d| {
+            let (mut d, mut left) = (d.clone(), allowance());
+            let n = d.node(NodeId(700)).unwrap().clone();
+            let baked = bake_art_for_export_within(&mut d, &n, &mut left).unwrap();
+            (boxes(&baked), d.peek_next_id(), left)
+        }),
+    ];
+    let [whole, incomplete] = [false, true].map(|incomplete| {
+        let mut n = moved_square(700);
+        n.appearance.effects = vec![fx("distort.transform", json!({"moveH": 100.0, "copies": 2}))];
+        if incomplete {
+            n.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
+        }
+        doc_with(n)
+    });
+    for (what, bake) in bakes {
+        let counted = |d: &Document| {
+            let before = crate::incomplete_bakes();
+            let baked = bake(d);
+            (baked, crate::incomplete_bakes() - before)
+        };
+        let (want, none) = counted(&whole);
+        assert_eq!((none, counted(&incomplete)), (0, (want, 1)), "{what}");
+        let before = crate::incomplete_bakes();
+        assert!(crate::noting_incomplete_effects(|| bake(&incomplete)).1, "{what}");
+        assert_eq!(crate::incomplete_bakes(), before, "{what}");
+    }
+}
+
+#[test]
+fn checking_for_an_incomplete_effect_preserves_loss_counts() {
+    let (_, group) = holders()[0];
+    let mut n = group(900);
+    n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+    let doc = doc_with(n);
+    let written = WrittenLayers::default();
+    let before = (group_effects_left_out(), crate::incomplete_bakes());
+
+    assert!(with_repeater_allowance(0, || leaves_effect_incomplete(&doc, written)));
+    assert_eq!((group_effects_left_out(), crate::incomplete_bakes()), before);
+
+    with_repeater_allowance(0, || bake_document_placing_symbols(&doc, true, written)).unwrap();
+    assert!(group_effects_left_out() > before.0);
 }
 
 /// The Repeater in a placed document stays live where its copies do not fit in the allowance, and where
@@ -6521,6 +7167,51 @@ fn blend_steps_past_the_copy_limit_give_way_to_the_copies_of_the_keys() {
     assert_eq!((first, lost, left_out), (None, 0, false), "room for everything");
 }
 
+/// A bake that runs again because an effect was left incomplete starts from the copies counted before it: a
+/// copy that just fits stays. So it is in two bakes one after another, and what an earlier object holds stays.
+#[test]
+fn a_bake_that_runs_again_counts_its_copies_once() {
+    let object = |id: u64| {
+        let mut n = with_effects(blue_square(id, 10.0), &[("distort.transform", json!({"moveV": 60, "copies": 1}))]);
+        n.appearance.effects.insert(0, fx("plugin.test.effects.absent", json!({})));
+        n
+    };
+    let own = vectorcraft_doc::live::own_anchors(&object(820));
+    let mut d = doc_with(object(820));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, object(830)).unwrap();
+    let copied = |limit: usize| {
+        let bake = || crate::counting_incomplete_bakes(|| bake(&d, None).unwrap());
+        let (out, copies) = with_copied_anchor_limit(limit, bake);
+        let tall = [820, 830].map(|id| out.node(NodeId(id)).unwrap().geometric_bounds().unwrap().height() > 60.0);
+        (tall, copies.anchors, copies.left_out)
+    };
+    assert_eq!(copied(2 * own), ([true; 2], 2 * own, false), "room for both copies");
+    assert_eq!(copied(own), ([true, false], own, true), "room for one");
+    let ((), copies) = with_copied_anchor_limit(2 * own, || {
+        let first = doc_with(object(840));
+        drop(bake(&first, None));
+        crate::counting_incomplete_bakes(|| drop(bake(&doc_with(object(820)), None)));
+    });
+    assert_eq!((copies.anchors, copies.left_out), (2 * own, false), "beside an object baked before");
+}
+
+/// An incomplete effect in an opacity mask is reported by an export that writes masks, and not by one that
+/// leaves them out. On the page both report it. The effect is in the art of a symbol.
+#[test]
+fn an_incomplete_effect_in_a_mask_counts_for_exports_with_masks() {
+    let lost = with_effects(blue_square(910, 10.0), &[("plugin.test.effects.absent", json!({}))]);
+    let instance = Node::new(NodeId(920), NodeKind::SymbolInstance { symbol: "Lost".into(), xf: Default::default() });
+    let mask = vectorcraft_doc::OpacityMask::new(instance.clone(), true);
+    let masked = blue_square(900, 10.0).with_mask(Some(Box::new(mask)));
+    let reports = [masked, instance].map(|n| {
+        let mut d = doc_with(n);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Lost".into(), art: Arc::new(lost.clone()), dynamic: false });
+        [true, false].map(|masks| leaves_effect_incomplete(&d, WrittenLayers { masks, ..Default::default() }))
+    });
+    assert_eq!(reports, [[true, false], [true, true]], "in the mask, on the page");
+}
+
 /// Blends whose steps give way to the copies of their keys leave later objects the rest of the limit:
 /// each of five blends and the square after them has its copy.
 #[test]
@@ -7498,8 +8189,224 @@ fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
     let group = Node::group(NodeId(820), vec![Arc::new(blend), Arc::new(shows("Member")), hidden("Hidden"), clear("Clear")]);
     for (hidden_objects, shown) in [(false, &["Key", "Clear key", "Member"][..]), (true, &["Key", "Clear key", "Member", "Hidden"][..])] {
         let mut names = vec![];
-        shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |name| names.push(name.to_owned()));
+        shown_instances(&group, false, WrittenLayers { hidden_objects, ..Default::default() }, &mut |_, name| names.push(name.to_owned()));
         assert_eq!(names, shown, "hidden objects written: {hidden_objects}");
+    }
+}
+
+/// A Pathfinder operation takes in the inline graphics of type as it does instances, so a symbol whose type
+/// shows a distorted Repeater inline counts as one that shows it, and type at 0% opacity shows none.
+#[test]
+fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
+    let typed = |id: u64, name: &str| showing_inline(id, vec![vectorcraft_doc::InlineArt::new(name)]);
+    let clear = Node { opacity: 0.0, ..typed(812, "Clear") };
+    let group = Node::group(NodeId(820), vec![Arc::new(typed(811, "Inline")), Arc::new(shows("Member")), Arc::new(clear)]);
+    let mut names = vec![];
+    shown_instances(&group, false, WrittenLayers::default(), &mut |_, name| names.push(name.to_owned()));
+    assert_eq!(names, ["Inline", "Member"]);
+
+    let mut d = doc_with_copies();
+    d.symbols.push(symbol("Typed", typed(813, "Copies")));
+    d.symbols.push(symbol("Clear", Node { opacity: 0.0, ..typed(814, "Copies") }));
+    assert_eq!(repeater_symbols(&d, WrittenLayers::default()).shown, HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+}
+
+/// The Repeaters of an instance with an effect in perspective, or with one on its fill or stroke, take from
+/// the objects of the export too. With room for one instance, the second one stays as it is and is counted
+/// for the warning.
+#[test]
+fn the_repeaters_of_instances_in_perspective_or_with_fill_and_stroke_effects_share_the_allowance() {
+    let plain = |id| instance(id, "Copies", craft_geom::Affine::IDENTITY);
+    let painted = |id, stroke: bool| {
+        let mut n = plain(id);
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+        for item in n.appearance.items.iter_mut().filter(|item| matches!(item, AppearanceItem::Stroke(_)) == stroke) {
+            item.effects_mut().push(fx("distort.transform", json!({"moveV": 5})));
+        }
+        n
+    };
+    let projected = |id| {
+        let projection = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0];
+        let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+        let mut n = offset_instance(id, "Copies");
+        n.extras_mut().perspective = Some(Box::new(at));
+        n
+    };
+    let cases: [(&str, &dyn Fn(u64) -> Node); 3] =
+        [("an effect in perspective", &projected), ("fill", &|id| painted(id, false)), ("stroke", &|id| painted(id, true))];
+    for (what, make) in cases {
+        let mut d = doc_with(make(900));
+        d.symbols.push(symbol("Copies", distorted_repeater(701)));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, make(910)).unwrap();
+        // The copies in the first instance get new ids, which must not include 910.
+        d.fix_next_id();
+        let cost = repeater_cost(&d, &make(900));
+        assert!(cost > 0, "{what}");
+        for (limit, left) in [(cost, 1), (2 * cost, 0)] {
+            let lost = art_left_out();
+            let out = with_repeater_allowance(limit, || bake(&d, None)).unwrap();
+            assert_eq!(art_left_out() - lost, left, "{what}, room for {limit} of {cost}");
+            assert!(!is_instance(&out, 900), "{what}, room for {limit} of {cost}");
+            assert_eq!(out.node(NodeId(910)) == d.node(NodeId(910)), left == 1, "{what}, room for {limit} of {cost}");
+        }
+    }
+}
+
+/// An instance can show a distorted Repeater that is at 0% opacity in its symbol. A Pathfinder group
+/// around it, or around an instance of a symbol that holds it, then takes from the objects of the export.
+#[test]
+fn a_repeater_that_an_instance_shows_with_an_opacity_of_its_own_is_charged() {
+    let shown = || {
+        let mut n = shows("Clear");
+        n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() });
+        n
+    };
+    let max = vectorcraft_doc::live::MAX_GENERATED;
+    // An instance without the override shows no Repeater, so its group needs no room.
+    let cases = [("overridden", shown(), true), ("holds an overridden one", shows("Holds"), true), ("plain", shows("Clear"), false)];
+    for (what, member, charged) in cases {
+        let mut d = doc_with(with_effects(Node::group(NodeId(700), vec![Arc::new(member)]), &[("pathfinder.add", json!({}))]));
+        let clear = Node { opacity: 0.0, ..distorted_repeater(900) };
+        d.symbols.push(symbol("Clear", Node::group(NodeId(890), vec![Arc::new(clear)])));
+        d.symbols.push(symbol("Holds", Node::group(NodeId(880), vec![Arc::new(shown())])));
+        for limit in [0, max] {
+            let out = with_repeater_allowance(limit, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+            let n = out.node(NodeId(700)).unwrap();
+            assert_eq!(!n.appearance.effects.is_empty(), charged && limit == 0, "{what}, room for {limit}: the effect stays");
+            if charged {
+                assert_eq!(holds_live(n), limit == 0, "{what}, room for {limit}");
+            }
+        }
+    }
+}
+
+/// In a bake that leaves instances as they are, a Pathfinder group takes the Repeater from the art of
+/// an instance in it too, at any depth. When it does not fit, the group keeps its effect around the
+/// instance, and since a writer finds no Repeater there, the group is counted for the warning.
+#[test]
+fn a_pathfinder_group_charges_the_repeater_of_an_instance_that_other_bakes_leave() {
+    for name in ["Copies", "Outer"] {
+        let group = Node::group(NodeId(700), vec![Arc::new(shows(name))]);
+        let mut d = doc_with(with_effects(group, &[("pathfinder.add", json!({}))]));
+        d.symbols = doc_with_copies().symbols;
+        for limit in [0, vectorcraft_doc::live::MAX_GENERATED] {
+            let before = group_effects_kept();
+            let baked = with_repeater_allowance(limit, || bake(&d, None));
+            let out = baked.as_ref().unwrap_or(&d);
+            let n = out.node(NodeId(700)).unwrap();
+            assert_eq!(
+                (n.appearance.effects.len(), is_instance(out, 850)),
+                if limit == 0 { (1, true) } else { (0, false) },
+                "{name}, room for {limit}"
+            );
+            assert!(!found(out, n), "{name}, room for {limit}");
+            assert_eq!(group_effects_kept() - before, u64::from(limit == 0), "{name}, room for {limit}");
+        }
+    }
+}
+
+/// A bake that runs a second time, because an effect in it was incomplete, counts what stays live once.
+#[test]
+fn a_second_run_counts_a_kept_effect_once() {
+    let group = Node::group(NodeId(700), vec![Arc::new(shows("Copies"))]);
+    let mut d = doc_with(with_effects(group, &[("pathfinder.add", json!({}))]));
+    d.symbols = doc_with_copies().symbols;
+    let before = group_effects_kept();
+    let mut runs = 0;
+    let ((), incomplete) = with_repeater_allowance(0, || {
+        crate::noting_incomplete_effects_as_drawn(|| {
+            runs += 1;
+            crate::note_incomplete_effect();
+            drop(bake(&d, None));
+        })
+    });
+    assert_eq!((incomplete, runs, group_effects_kept() - before), (true, 2, 1));
+}
+
+/// The distorted Repeater in an opacity mask that the effect of a group or instance moves is expanded
+/// within the limit on what effects make. The first object whose mask does not fit stays as it is, and so
+/// does the second one, whose mask is not expanded. Of an instance around others, only the ones in it stay
+/// when it is the first: its own effect moves them and expands no mask.
+#[test]
+fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
+    const ROOM: usize = 1_000_000;
+    let moved = |n| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+    let masked = |id| masked_square(id, distorted_repeater_over(960, 400.0), false);
+    let group = |id| moved(Node::group(NodeId(id), vec![Arc::new(masked(id + 1))]));
+    let shown = |id| moved(instance(id, "Masked", craft_geom::Affine::IDENTITY));
+    let nested = |id| moved(instance(id, "Shows", craft_geom::Affine::IDENTITY));
+    let around_two = |id| moved(instance(id, "Shows two", craft_geom::Affine::IDENTITY));
+    // With how many instances the first object holds that stay in its place.
+    type Case<'a> = (&'a str, &'a dyn Fn(u64) -> Node, u64);
+    let cases: [Case; 4] = [
+        ("a group", &group, 0),
+        ("an instance", &shown, 0),
+        ("an instance around another", &nested, 1),
+        ("an instance around two others, one in a group", &around_two, 2),
+    ];
+    for (what, make, inside) in cases {
+        let mut d = doc_with(make(900));
+        d.symbols.push(symbol("Masked", masked(700)));
+        d.symbols.push(symbol("Shows", shown(750)));
+        d.symbols.push(symbol(
+            "Shows two",
+            Node::group(NodeId(760), vec![Arc::new(shown(761)), Arc::new(Node::group(NodeId(762), vec![Arc::new(shown(763))]))]),
+        ));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, make(910)).unwrap();
+        d.fix_next_id();
+        // The export with the limit lowered to `limit`, the objects it left, and the work done for it.
+        let baked = |limit| {
+            let (before, lost, mut left) = (made::LIMIT.replace(limit), art_left_out(), ROOM);
+            let out = vectorcraft_doc::live::with_placement_work(&mut left, || (bake(&d, Some((true, u64::MAX, WrittenLayers::default()))), 0));
+            made::LIMIT.set(before);
+            (out.and_then(|(out, _)| out).unwrap_or_else(|| d.clone()), art_left_out() - lost, ROOM - left)
+        };
+        let (whole, lost, work) = baked(ROOM);
+        assert_eq!(lost, 0, "{what}");
+        let (short, lost, bounded) = baked(20);
+        assert_eq!(lost, inside.max(1) + 1, "{what}");
+        for id in [900, 910].map(NodeId) {
+            assert_ne!(whole.node(id), d.node(id), "{what}: {id:?} fits");
+            if id == NodeId(900) && inside > 0 {
+                continue;
+            }
+            assert_eq!(short.node(id), d.node(id), "{what}: {id:?} stays as it is");
+        }
+        if inside > 0 {
+            assert!(!is_instance(&short, 900), "{what}: the outer instance is placed");
+            let mut left = 0;
+            short.node(NodeId(900)).unwrap().walk(&mut |n| {
+                let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return };
+                assert_eq!((symbol.as_str(), n.appearance.effects.len()), ("Masked", 1), "{what}: the inner instance keeps its effect");
+                assert_ne!(*xf, craft_geom::Affine::IDENTITY, "{what}: the outer effect moves the inner instance");
+                left += 1;
+            });
+            assert_eq!(left, inside, "{what}: the inner instances stay");
+        }
+        assert!(bounded < work / 4, "{what}: {bounded} of {work}");
+    }
+}
+
+/// The limit on masks that effects move also finds a distorted Repeater in the source of a Repeat or in a
+/// symbol that the mask's art shows, and in the mask of a boundary that clips a Repeater's copies.
+#[test]
+fn effects_reshape_masks_with_repeaters_in_repeat_sources_symbols_or_boundaries() {
+    let d = doc_with_copies();
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![], Arc::new(masked_square(960, distorted_repeater(900), false)));
+    let vectorcraft_doc::RepeatKind::Repeater(repeater) = &mut spec.kind else { panic!("a Repeater") };
+    repeater.clipped = true;
+    let cases = [
+        ("a Repeat source", masked_square(951, grid(distorted_repeater(900)), false)),
+        ("a symbol", masked_square(951, shows("Copies"), false)),
+        ("a clipping boundary", Node::new(NodeId(951), NodeKind::Repeat(spec))),
+    ];
+    for (what, member) in cases {
+        let group = Node::group(NodeId(950), vec![Arc::new(member)]);
+        assert!(!reshapes_repeater_masks(&d, &group, false), "{what} without an effect");
+        let moved = with_effects(group, &[("distort.transform", json!({"moveV": 5}))]);
+        assert!(reshapes_repeater_masks(&d, &moved, false), "{what} with an effect");
     }
 }
 
@@ -8342,6 +9249,40 @@ fn copies_in_the_mask_of_a_plain_path_stay_within_the_anchor_limit() {
     assert_eq!(baked(11), (8, true));
 }
 
+/// A path that Simplify takes alone, and not with a copy of it, reports the incomplete effect when the
+/// copy is kept, and not when the path is baked without it.
+#[test]
+fn only_the_form_kept_with_or_without_copies_reports_an_incomplete_effect() {
+    let points: Vec<Point> = (0..crate::addons::path::MAX_SIMPLIFY_ANCHORS * 3 / 5).map(|i| Point::new(i as f64, 0.0)).collect();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let mut n = Node::path(NodeId(100), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    n.appearance.effects = vec![fx("distort.transform", json!({"moveV": 20.0, "copies": 1})), fx(crate::addons::path::SIMPLIFY, json!({}))];
+    let d = doc_with(n);
+    for (limit, left_out) in [(usize::MAX, false), (points.len() / 2, true)] {
+        let ((_, copies), incomplete) = crate::noting_incomplete_effects(|| with_copied_anchor_limit(limit, || bake_document(&d)));
+        assert_eq!((copies.left_out, incomplete), (left_out, !left_out), "room for {limit}");
+    }
+}
+
+/// An incomplete effect is reported when the anchor limit drops the copies, or when a Transform
+/// cannot make its first copy within the geometry reach limit.
+#[test]
+fn incomplete_effects_are_reported_when_no_copies_are_kept() {
+    let reach = crate::distort::MAX_REACH;
+    let cases = [(0.0, 1, true), (reach - 15.0, usize::MAX, false)];
+    for (x, limit, left_out) in cases {
+        let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let mut n = Node::path(NodeId(100), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 1})));
+        if left_out {
+            n.appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+        }
+        let d = doc_with(n);
+        let ((_, copies), incomplete) = crate::noting_incomplete_effects(|| with_copied_anchor_limit(limit, || bake_document(&d)));
+        assert_eq!((copies.anchors, copies.left_out, incomplete), (0, left_out, true), "room for {limit}");
+    }
+}
+
 /// A group whose copies don't fit is baked without those of its type too, and with them when they do.
 #[test]
 fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
@@ -8465,6 +9406,23 @@ fn a_groups_own_gradient_counts_its_lines_for_each_shape() {
     group.appearance = Appearance::basic(ramp, Paint::None, 0.0).into();
     // GUARDS: the lines of a group's gradient counted once, however many paths are painted with it.
     assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2 * 4 * 4 + 3 * 10);
+}
+
+/// A horizontal gradient of 12 stops that fills a group of two vertical lines, one above the other, is
+/// written as a color, since the group has no width, and counts no lines. With the lines apart, it counts
+/// 10 for each.
+#[test]
+fn a_groups_own_gradient_counts_no_lines_across_bounds_without_width() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let upright = |id, x, y| Arc::new(Node::path(NodeId(id), shapes::line(Point::new(x, y), Point::new(x, y + 5.0)), Appearance::default_art()));
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let written = |x: f64| {
+        let mut group = Node::group(NodeId(70), vec![upright(71, 3.0, 0.0), upright(72, x, 10.0)]);
+        group.appearance = Appearance::basic(ramp.clone(), Paint::None, 0.0).into();
+        crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX)
+    };
+    assert_eq!((written(3.0), written(9.0)), (2 * 2 * 2, 2 * 2 * 2 + 2 * 10));
 }
 
 /// A group's own fill and stroke each count the glyph outlines of area or point type. The text
@@ -9438,7 +10396,7 @@ fn an_object_with_copies_stops_while_it_is_made() {
     let before = made::LIMIT.replace(10);
     let mut steps = 0;
     let ((art, spent), refused) = made::in_object(|| {
-        let art = made::made(&group, || {
+        let art = made::made(&Document::new(0.0, 0.0), &group, || {
             steps = (0..100).take_while(|_| vectorcraft_doc::live::reserve_copy_work(10)).count();
             Some(group.clone())
         });
@@ -9459,7 +10417,7 @@ fn an_object_with_copies_can_fit_after_two_evaluations() {
     result.children_mut().unwrap().extend((902..912).map(|id| Arc::new(Node::group(NodeId(id), vec![]))));
     let before = made::LIMIT.replace(10);
     let (art, refused) = made::in_object(|| {
-        made::made(&group, || {
+        made::made(&Document::new(0.0, 0.0), &group, || {
             for _ in 0..2 {
                 if !reserve_copy_work(10) || !reserve_placement_work(|| 10) {
                     return None;
@@ -9486,7 +10444,8 @@ fn an_object_with_copies_charges_the_callers_placement_budget() {
         let mut outcome = None;
         let outer = with_placement_work(&mut left, || {
             assert!(reserve_placement_work(|| 3));
-            let (art, refused) = made::in_object(|| made::made(&group, || (0..attempts).all(|_| reserve_copy_work(7)).then(|| group.clone())));
+            let copied = || (0..attempts).all(|_| reserve_copy_work(7)).then(|| group.clone());
+            let (art, refused) = made::in_object(|| made::made(&Document::new(0.0, 0.0), &group, copied));
             outcome = Some((art.is_some(), refused));
             ((), 0)
         });
@@ -9505,7 +10464,7 @@ fn an_object_with_copying_descendants_skips_evaluation_after_the_limit() {
     made::Counts { objects: (11, 0), ..Default::default() }.put_back();
     let mut evaluated = false;
     let (art, refused) = made::in_object(|| {
-        made::made(&group, || {
+        made::made(&Document::new(0.0, 0.0), &group, || {
             evaluated = true;
             Some(group.clone())
         })
@@ -10903,6 +11862,270 @@ fn opened_clips_tell_whether_a_group_around_them_paints_their_shape() {
     }
 }
 
+/// Type `id` that shows each of `graphics` inline, twice the size of its characters.
+fn showing_inline(id: u64, graphics: Vec<vectorcraft_doc::InlineArt>) -> Node {
+    let mut text = TextObject::point(Point::new(10.0, 40.0), "A", CharStyle::default());
+    text.xf = craft_geom::Affine::scale(2.0);
+    text.runs.extend(graphics.into_iter().map(|art| vectorcraft_doc::TextRun::inline(art, CharStyle::default())));
+    Node::new(NodeId(id), NodeKind::Text(Box::new(text)))
+}
+
+/// The symbols that type `n` shows inline in `d`, each with the box of its art where the type draws it.
+fn inline_art(d: &Document, n: &Node) -> Vec<(String, Rect)> {
+    let NodeKind::Text(t) = &n.kind else { panic!("expected type") };
+    let t = d.inline_resolved(t);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let shown = laid.inlines.iter().map(|graphic| {
+        let name = t.runs[graphic.run].inline.as_ref().unwrap().symbol.clone();
+        let mut art = Node::clone(&d.symbols.iter().find(|s| s.name == name).unwrap().art);
+        d.inline_placement(&name, t.xf * graphic.xf).place(&mut art);
+        (name, art.geometric_bounds().unwrap())
+    });
+    shown.collect()
+}
+
+/// Type shows the art of an inline graphic with the effects in it applied at the size the type gives it, as
+/// the canvas does: a Transform effect moves the scaled art its 100 pt. Graphics of the same size share one
+/// symbol, and the symbol of the document keeps its art.
+#[test]
+fn placing_symbols_bakes_the_art_of_inline_graphics_at_their_size() {
+    use vectorcraft_doc::InlineArt;
+    let small = InlineArt { scale: 0.5, ..InlineArt::new("S") };
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S"), small]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let unmoved = inline_art(&d, d.node(NodeId(900)).unwrap());
+    let shown = inline_art(&out, out.node(NodeId(900)).unwrap());
+    assert_eq!((unmoved.len(), shown.len()), (3, 3));
+    for ((_, before), (name, after)) in unmoved.iter().zip(&shown) {
+        assert!(near_rect(*after, *before + craft_geom::Vec2::new(100.0, 0.0)), "{name}: {before:?} to {after:?}");
+    }
+    assert_eq!(shown[0].0, shown[1].0);
+    assert_ne!(shown[0].0, shown[2].0);
+    assert_eq!(out.symbols.len(), 3);
+    assert_eq!(out.symbols[0].art.appearance.effects.len(), 1);
+}
+
+/// Inline graphics of symbols with different natural sizes get separate baked art even when they share the source art.
+#[test]
+fn inline_graphics_of_symbols_with_shared_art_bake_separately() {
+    use vectorcraft_doc::{InlineArt, SYMBOL_SIZES, Symbol};
+
+    // Both graphics fit the same cap height, so the type scales the larger symbol half as much.
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Small"), InlineArt::new("Large")]));
+    let art = Arc::new(moved_square(800));
+    d.symbols.push(Symbol { name: "Small".into(), art: art.clone(), dynamic: false });
+    d.symbols.push(Symbol { name: "Large".into(), art, dynamic: false });
+    d.unknown.insert(SYMBOL_SIZES.into(), json!({"Small": [20, 20], "Large": [40, 40]}));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(names.iter().all(|name| out.symbols.iter().skip(d.symbols.len()).any(|s| s.name == *name)));
+}
+
+/// Generating a symbol for an inline graphic leaves a separate graphic of a missing symbol unresolved.
+#[test]
+fn baking_inline_graphics_keeps_missing_symbols_missing() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S 1")]));
+    add_symbol(&mut d, "S", moved_square(800));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], "S");
+    assert_eq!(names[1], "S 1");
+    assert!(out.symbols.iter().all(|s| s.name != names[1]));
+}
+
+/// Inline graphics at different positions keep separate baked art when a nested mask stays in place.
+#[test]
+fn inline_graphics_with_an_unlinked_mask_bake_at_each_position() {
+    use vectorcraft_doc::{InlineArt, OpacityMask};
+
+    let text = showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]);
+    let mut d = doc_with(text);
+    let mut art = moved_square(800);
+    let mut mask = OpacityMask::new(moved_square(801), false);
+    mask.linked = false;
+    art.extras_mut().mask = Some(Box::new(mask));
+    add_symbol(&mut d, "S", Node::group(NodeId(802), vec![Arc::new(art)]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.iter().all(|name| *name != "S"));
+    assert_ne!(names[0], names[1]);
+}
+
+/// Inline graphics share baked art only when their effects move with them.
+#[test]
+fn inline_graphics_with_page_position_effects_bake_at_each_position() {
+    use vectorcraft_doc::InlineArt;
+
+    let cases = [
+        (crate::addons::halftone::HALFTONE, false),
+        ("video.deinterlace", false),
+        ("pixelate.colorHalftone", true),
+        ("sketch.halftonePattern", true),
+    ];
+    for (id, shares) in cases {
+        for layer in ["object", "fill", "stroke"] {
+            let mut art = moved_square(800);
+            let look = &mut art.appearance;
+            let effects = match layer {
+                "fill" => &mut look.fill_mut().unwrap().effects,
+                "stroke" => &mut look.stroke_mut().unwrap().effects,
+                _ => &mut look.effects,
+            };
+            effects.push(fx(id, json!({})));
+            let mut d = doc_with(showing_inline(900, vec![InlineArt::new("S"), InlineArt::new("S")]));
+            add_symbol(&mut d, "S", art);
+
+            let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+            let names: Vec<_> = inline_symbols(out.node(NodeId(900)).unwrap()).collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.iter().all(|name| *name != "S"), "{id} on {layer}");
+            assert_eq!(names[0] == names[1], shares, "{id} on {layer}");
+        }
+    }
+}
+
+/// A collapsed inline graphic leaves the placed and dropped art allowances alone.
+#[test]
+fn a_collapsed_inline_graphic_spends_no_placed_art_allowance() {
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    let placing = Rc::new(placing_no_symbols(ALL));
+    let counts = (5, 7);
+    let _restore = Restore(
+        PLACING.with(|p| p.replace(Some(placing.clone()))),
+        PLACED_NODES.replace(counts.0),
+        DROPPED_NODES.replace(counts.1),
+        LEVEL.get(),
+        UNWRITTEN.get(),
+        COUNTING.get(),
+        CLIPPING_PATH.get(),
+        DRAWN_HEIGHTS.with(|heights| heights.take()),
+    );
+    let placement = d.inline_placement("S", craft_geom::Affine::scale_non_uniform(1.0, 0.0));
+
+    assert!(graphics::symbol_for(&mut d, &placing, "S", placement).is_none());
+    assert_eq!((PLACED_NODES.get(), DROPPED_NODES.get()), counts);
+}
+
+/// A discarded bake removes the inline symbols it adds and keeps those made before it.
+#[test]
+fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
+    use vectorcraft_doc::InlineArt;
+
+    let mut d = Document::new(100.0, 100.0);
+    add_symbol(&mut d, "S", moved_square(800));
+    d.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"S": [30, 20]}));
+    let placing = Rc::new(Placing { symbols: HashSet::from(["S".into()]), ..placing_no_symbols(ALL) });
+    let _restore = Restore(PLACING.with(|p| p.replace(Some(placing.clone()))), 0, 0, 0, false, false, false, OnceCell::new());
+    let show = |d: &mut Document, scale| {
+        let text = showing_inline(900, vec![InlineArt { scale, ..InlineArt::new("S") }]);
+        let baked = graphics::bake_inline_graphics(d, &text).unwrap();
+        inline_symbols(&baked).next().unwrap().to_owned()
+    };
+    let kept = show(&mut d, 1.0);
+    let attempt = copies::ImageAdditions::start(&d);
+    let dropped = show(&mut d, 0.5);
+    assert_ne!(dropped, kept);
+    assert!(d.inline_art_bounds(&dropped).is_some());
+    let natural = d.symbol_natural_xf("S");
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural; 2]);
+    attempt.discard(&mut d);
+
+    assert_eq!(d.symbols.len(), 2);
+    assert_eq!(d.inline_art_bounds(&dropped), None);
+    assert_eq!([&kept, &dropped].map(|name| d.symbol_natural_xf(name)), [natural, craft_geom::Affine::IDENTITY]);
+    assert_eq!(placing.graphics.borrow().len(), 1);
+    assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
+    assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they
+/// show baked art. Those of type without a paint, or in a clip group that is a clipping path itself, draw
+/// nothing and keep their symbol.
+#[test]
+fn placing_symbols_bakes_the_inline_graphics_of_type_that_paints_as_a_clipping_path() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+    let clipped = |id, mut clip: Node| {
+        clip.set_clipping_path(true);
+        Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clip), square(id + 1)], clip: true })
+    };
+    for (painted, clips, own) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let mut text = showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]);
+        if let NodeKind::Text(t) = &mut text.kind {
+            for run in &mut t.runs {
+                run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            }
+        }
+        let mut group = clipped(910, text);
+        if clips {
+            group = clipped(920, group);
+        }
+        let mut d = doc_with(group);
+        add_symbol(&mut d, "S", moved_square(800));
+
+        let out = bake_document_placing_symbols(&d, true, ALL).unwrap_or_else(|| d.clone());
+        let text = out.node(NodeId(900)).unwrap();
+        let what = format!("painted: {painted}, in a clipping path: {clips}");
+        assert!(text.is_clipping_path(), "{what}");
+        let name = inline_symbols(text).next().unwrap();
+        assert_eq!(name != "S", own, "{what}");
+        let art = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(art.appearance.effects.is_empty(), own, "{what}");
+    }
+}
+
+/// The type in the art of a symbol that other type shows inline shows its own graphics baked too.
+#[test]
+fn placing_symbols_bakes_inline_graphics_in_inline_graphics() {
+    use vectorcraft_doc::InlineArt;
+    let mut d = doc_with(showing_inline(900, vec![InlineArt::new("Outer")]));
+    add_symbol(&mut d, "Inner", moved_square(800));
+    add_symbol(&mut d, "Outer", showing_inline(801, vec![InlineArt::new("Inner")]));
+
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let shown = |n: &Node| {
+        let name = inline_symbols(n).next().unwrap().to_string();
+        out.symbols.iter().find(|s| s.name == name).unwrap()
+    };
+    let outer = shown(out.node(NodeId(900)).unwrap());
+    assert_ne!(outer.name, "Outer");
+    let inner = shown(&outer.art);
+    assert_ne!(inner.name, "Inner");
+    assert!(inner.art.appearance.effects.is_empty());
+
+    // The type in the art and the square that it shows take two objects from the limit.
+    for (most, own) in [(1, false), (2, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        let shown = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(inline_symbols(shown).next().unwrap() != "Inner", own, "room for {most} objects");
+    }
+}
+
+/// Inline graphics take their art from the objects that the art of symbol instances can have, and one that
+/// does not fit keeps the symbol it shows.
+#[test]
+fn inline_graphics_keep_to_the_limit_on_placed_art() {
+    let mut d = doc_with(showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]));
+    add_symbol(&mut d, "S", moved_square(800));
+    for (most, own) in [(0, false), (1, true)] {
+        let out = bake(&d, Some((true, most, ALL))).unwrap_or_else(|| d.clone());
+        let name = inline_symbols(out.node(NodeId(900)).unwrap()).next().unwrap();
+        assert_eq!(name != "S", own, "room for {most} objects");
+    }
+}
+
 /// Hidden instances that the export omits have their own allowance for copies.
 #[test]
 fn copies_in_omitted_instances_leave_room_for_visible_instances() {
@@ -10930,4 +12153,48 @@ fn copies_in_omitted_instances_leave_room_for_visible_instances() {
     }
     let visible = out.node(NodeId(902)).unwrap();
     assert!(matches!(visible.kind, NodeKind::Group { .. }), "the visible instance fits");
+}
+
+/// The outlines of type have the art of its inline graphics, which the faces of a 3D effect leave out, and that of
+/// its color glyphs, which the faces draw in one paint.
+#[test]
+fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let style = CharStyle { font_family: colr_family(false).into(), font_style: "Regular".into(), size: 40.0, ..CharStyle::default() };
+    let of = |runs: Vec<TextRun>| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "", style.clone());
+        t.runs = runs;
+        Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+    };
+    let letters = || TextRun::new("I", style.clone());
+    let graphic = || TextRun::inline(InlineArt::new("Dot"), style.clone());
+    let color = TextRun::new(COLOUR_CHAR.to_string(), style.clone());
+    let cases = [
+        ("letters", vec![letters()], false),
+        ("letters and a graphic", vec![letters(), graphic()], true),
+        ("a graphic", vec![graphic()], true),
+        ("a color glyph", vec![color], true),
+    ];
+    for (what, runs, more) in cases {
+        assert_eq!(paints_type_in_more_than_one_look(&of(runs)), more, "{what}");
+    }
+
+    let mut framed = of(vec![letters()]);
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 70.0)) };
+    assert!(!paints_type_in_more_than_one_look(&framed), "a frame without paint");
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(0, 128, 0)), Paint::None, 0.0)));
+    assert!(paints_type_in_more_than_one_look(&framed), "a painted frame");
+
+    // Characters without paint, and a fill of the type itself.
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.runs[0].style.fill = Paint::None;
+    framed.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0).into();
+    assert!(paints_type_in_more_than_one_look(&framed), "a painted frame around letters in the type's own fill");
+    let NodeKind::Text(t) = &mut framed.kind else { panic!("type") };
+    t.type_path_paint = None;
+    assert!(!paints_type_in_more_than_one_look(&framed), "letters in the type's own fill alone");
 }

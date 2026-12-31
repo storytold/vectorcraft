@@ -14,9 +14,9 @@
 //! `.bounds().is_none()`. It does not follow a second local, a parameter, the result of another function, or
 //! a value that a branch gives.
 
-use super::flow::{Callable, Source, Span, arguments, callables, receiver, source, unborrowed, whole_call};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, whole_call};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, is_ident, matching};
+use super::{File, Hit, Rule, calls_at, contains, is_ident};
 
 /// What code that tests for an empty path takes a refusal for.
 const NOTHING: &str = "and this takes it for a result with nothing in it";
@@ -74,10 +74,10 @@ fn read_result(m: &[u8], at: usize, name: &str, method: bool) -> Option<(Span, &
             _ => None,
         },
         ("is_empty", true) => {
-            let tested = receiver(m, at);
+            let tested = bare(m, receiver(m, at));
             Some((without(m, tested, &[b".", b"subpaths"]).unwrap_or(tested), NOTHING))
         }
-        ("is_some" | "is_none", true) => Some((without(m, receiver(m, at), &[b".", b"bounds", b"(", b")"])?, NOTHING)),
+        ("is_some" | "is_none", true) => Some((without(m, bare(m, receiver(m, at)), &[b".", b"bounds", b"(", b")"])?, NOTHING)),
         _ => None,
     }
 }
@@ -86,15 +86,6 @@ fn read_result(m: &[u8], at: usize, name: &str, method: bool) -> Option<(Span, &
 fn without(m: &[u8], (from, to): Span, end: &[&[u8]]) -> Option<Span> {
     let left = end.iter().rev().try_fold(&m[from..to], |left, token| left.trim_ascii_end().strip_suffix(*token))?;
     Some((from, from + left.trim_ascii_end().len()))
-}
-
-/// The expression without the `&` in front of it and the parentheses around it.
-fn bare(m: &[u8], span: Span) -> Span {
-    let (mut from, mut to) = unborrowed(m, span);
-    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
-        (from, to) = unborrowed(m, (from + 1, to - 1));
-    }
-    (from, to)
 }
 
 /// The value of the `let` that binds the local `path` at `at`, or `None` for any other expression.
@@ -154,6 +145,9 @@ mod tests {
                 assert_eq!(in_tool(&format!("    {cut}{test}")), 1, "{cut}{test}");
                 assert_eq!(in_tool(&format!("    let left = {cut};\n    !left{test}")), 1, "{test} of a local that holds {cut}");
             }
+            for test in ["(left.subpaths).is_empty()", "(left.bounds()).is_some()", "((left).bounds()).is_none()", "(left).is_empty()"] {
+                assert_eq!(in_tool(&format!("    let left = {cut};\n    {test}")), 1, "{test} of a local that holds {cut}");
+            }
             assert_eq!(in_tool(&format!("    nonempty({cut}).is_some()")), 1, "{cut}");
             assert_eq!(in_tool(&format!("    let left = {cut};\n    keep(nonempty(left))")), 1, "{cut}");
         }
@@ -168,6 +162,7 @@ mod tests {
             "    art.is_empty()",
             "    art.bounds().is_none()",
             "    hit.closed.is_empty()",
+            "    (hit.closed).is_empty()",
             "    hit.name().is_some()",
             "    hit.is_some()",
             "    hit.inflated().bounds().is_some()",

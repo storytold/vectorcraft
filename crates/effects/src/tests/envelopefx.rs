@@ -214,6 +214,34 @@ fn repeated(n: Node) -> Node {
     Node::new(NodeId(112), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 2.0, 2.0)))
 }
 
+/// The art of an envelope for effects of its own bends the instance in it, as it bends the same paths without
+/// a symbol. The paths cover the square that stands for the instance, so both map from one box.
+#[test]
+fn the_art_of_an_envelope_bends_the_instances_in_it() {
+    type Art = fn(Option<&Document>, &Node, Option<&Node>) -> Option<Node>;
+    let path = |id, r| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(r), look))
+    };
+    let middle = Rect::new(-4.0, -4.0, 4.0, 4.0);
+    let paths = Node::group(NodeId(104), vec![path(102, Rect::new(-10.0, -10.0, 10.0, 10.0)), path(103, middle)]);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(paths.clone()) });
+    let functions: [(&str, Art); _] = [("canvas_art", crate::canvas_art), ("outline_art", crate::outline_art)];
+    for options in [bending(), EnvelopeOptions::default()] {
+        for (what, art) in functions {
+            let drawn = art(Some(&doc), &squeezed(instance(), options), None).unwrap();
+            let plain = art(Some(&doc), &squeezed(paths.clone(), options), None).unwrap();
+            let mut instances = 0;
+            drawn.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!((instances, painted(&plain).len()), (0, 2), "{what}");
+            let bent = painted(&plain)[1].0;
+            assert!((bent.height() - middle.height()).abs() + (bent.width() - middle.width()).abs() > 1.0, "{what}: bent to {bent:?}");
+            assert_moved(&drawn, &plain, 0.0, what);
+        }
+    }
+}
+
 /// An envelope in a repeat keeps the effect of its own when the group around the repeat has one too.
 #[test]
 fn an_effect_on_a_group_keeps_the_effects_of_an_envelope_in_a_repeat() {
@@ -502,22 +530,22 @@ fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
 }
 
 /// A live object in an envelope draws with its geometry, 3D and raster effects. A Pathfinder effect
-/// stays when the 3D effect of a blend, an envelope or a repeat builds faces for it to combine.
+/// stays when the 3D effect of the live object builds faces for it to combine.
 #[test]
 fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
     let children = || vec![Arc::new(stroked()), Arc::new(stroked())];
-    let faces = &[crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"];
+    let effects = [crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"];
     let file = placed("envelope-live-effects", Document::new(400.0, 400.0), stroked());
-    let kinds: [(&str, NodeKind, &[&str]); 5] = [
-        ("blend", NodeKind::Blend { children: children(), spec: Default::default() }, faces),
-        ("envelope", squeezed(stroked(), EnvelopeOptions::default()).kind, faces),
-        ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0)), faces),
-        ("intertwine", NodeKind::Intertwine { children: children() }, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
-        ("placed document", file.kind, &[crate::EXTRUDE, "distort.transform", "stylize.dropShadow"]),
+    let kinds = [
+        ("blend", NodeKind::Blend { children: children(), spec: Default::default() }),
+        ("envelope", squeezed(stroked(), EnvelopeOptions::default()).kind),
+        ("repeat", NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(children(), 2.0, 2.0))),
+        ("intertwine", NodeKind::Intertwine { children: children() }),
+        ("placed document", file.kind),
     ];
-    for (name, kind, drawn) in kinds {
+    for (name, kind) in kinds {
         let mut live = Node::new(NodeId(110), kind);
-        for id in [crate::EXTRUDE, "pathfinder.add", "distort.transform", "stylize.dropShadow"] {
+        for id in effects {
             live.appearance.effects.push(fx(id, json!({})));
         }
         // Without Distort Appearance the effects stay on the bent art.
@@ -526,7 +554,7 @@ fn a_live_object_in_an_envelope_draws_the_effects_of_its_kind() {
         for n in &art {
             n.walk(&mut |c| ids.extend(c.appearance.effects.iter().map(|e| e.id.clone())));
         }
-        assert_eq!(ids, drawn, "{name}");
+        assert_eq!(ids, effects, "{name}");
     }
 }
 
@@ -1394,6 +1422,49 @@ fn a_pathfinder_effect_combines_the_faces_of_a_bent_object() {
             let twice = painted_faces(&doc, &drawn(with_effects(&extruded(&object, false), &later)));
             assert_eq!(twice, combined, "{what}, with a second 3D effect");
         }
+    }
+}
+
+/// A Pathfinder effect combines the faces that a 3D effect builds from a live object inside another
+/// live object, as it does for the object on its own.
+#[test]
+fn a_pathfinder_effect_combines_the_faces_of_a_live_object_in_another() {
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let doc = Document::new(400.0, 400.0);
+    let squares = |id: u64| two_squares(id).children().expect("the squares").clone();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let kinds = [
+        ("blend", NodeKind::Blend { children: squares(110), spec: Box::new(spec) }),
+        ("repeat", NodeKind::Repeat(RepeatSpec::mirror(squares(110), 90.0, 0.0))),
+        ("Intertwine group", NodeKind::Intertwine { children: squares(110) }),
+        ("envelope", squeezed(two_squares(110), EnvelopeOptions::default()).kind),
+    ];
+    for (what, kind) in kinds {
+        let apart = extruded(&Node::new(NodeId(102), kind), false);
+        let united = with_effects(&apart, &[fx("pathfinder.add", json!({}))]);
+        let faces = |n: Node| {
+            let alone = painted_faces(&doc, &n).len();
+            let woven = Node::new(NodeId(101), NodeKind::Intertwine { children: vec![Arc::new(n.clone())] });
+            let repeated = Node::new(NodeId(101), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(n.clone())], 90.0, 0.0)));
+            let bent = squeezed(n, EnvelopeOptions::default());
+            let inside = [woven, repeated, bent].map(|outer| {
+                let mut art = crate::reshape::evaluated(Some(&doc), &outer);
+                assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
+                let drawn = painted_faces(&doc, &art).len();
+                // Expanded into a document, it draws the same faces.
+                crate::settle_object_pieces(&doc, &mut art, false);
+                assert_eq!(painted_faces(&doc, &art).len(), drawn, "{what}: settled");
+                drawn
+            });
+            (alone, inside)
+        };
+        let ((one, [woven, repeated, bent]), (more, plain)) = (faces(united), faces(apart));
+        assert!(one > 0 && one < more, "{what}: {one} and {more} faces");
+        assert_eq!(woven, one, "{what} in an Intertwine group");
+        assert!(repeated > 0 && repeated < plain[1], "{what} in a repeat: {repeated} and {}", plain[1]);
+        assert!(bent > 0 && bent < plain[2], "{what} in an envelope: {bent} and {}", plain[2]);
     }
 }
 

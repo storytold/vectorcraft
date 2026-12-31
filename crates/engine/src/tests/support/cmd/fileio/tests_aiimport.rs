@@ -56,7 +56,7 @@ const CARRIED_FONT_TEXT: &str = "BT /F1 14 Tf 50 50 Td (Hi) Tj ET";
 /// A `.ai` with PDF page `content` and art box `art`. The page has an embedded font resource
 /// (`Zyxwvu-Serif`, with the bundled Source Serif 4's program) that the editing data sets type in.
 fn carried_font_ai(content: &str, art: Option<[f64; 4]>) -> Vec<u8> {
-    let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let data = std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
     let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let widths: Vec<String> =
         (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();

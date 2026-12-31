@@ -1481,7 +1481,7 @@ thread_local! {
 
 /// Evaluate art that `placed` then places: its stroke outlines are as close to the strokes there as
 /// other outlines are, however much `placed` enlarges them.
-pub(crate) fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
+pub fn with_outlines_placed<T>(placed: craft_geom::Affine, evaluate: impl FnOnce() -> T) -> T {
     struct Restore(craft_geom::Affine);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1500,7 +1500,7 @@ pub(crate) fn outlines_placed() -> craft_geom::Affine {
 
 /// The filled outline of stroke `st` along `path` as the art being evaluated is placed
 /// ([`with_outlines_placed`]), with an error for a stroke too complex to outline completely.
-pub(crate) fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
+pub fn try_live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLayer) -> Result<PathData, stroke::TooComplex> {
     stroke::try_outline_region_placed(path, rule, st, OUTLINES_PLACED.get())
 }
 
@@ -1556,6 +1556,11 @@ thread_local! {
     /// Whether the current caller requires whole geometry effects, and whether one was left
     /// incomplete.
     static EFFECT_INCOMPLETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How many times an effect was left incomplete on this thread where whole effects are required,
+    /// in trials and measurements too ([`noting_incomplete_effects_as_drawn`]).
+    static INCOMPLETE_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`incomplete_bakes`].
+    static INCOMPLETE_BAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A geometry effect that could not be applied in full ([`try_whole_effects`]).
@@ -1581,8 +1586,8 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
-/// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// Transform effect made fewer copies than it asks for, a path was too complex for Offset Path, a
+/// live-effect plug-in failed, is missing or is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
 /// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
 /// `Err` as well when the steps counted pass those left for 3D geometry
 /// ([`vectorcraft_three_d::within_geometry_work`]).
@@ -1596,6 +1601,71 @@ pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, Incomplet
 pub fn noting_incomplete_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
     let (output, state) = with_effect_state(Some(false), evaluate);
     (output, state == Some(true))
+}
+
+pub(crate) fn probe_incomplete_effects(evaluate: impl FnOnce()) -> bool {
+    let notes = INCOMPLETE_NOTES.get();
+    let ((), incomplete) = noting_incomplete_effects(evaluate);
+    INCOMPLETE_NOTES.set(notes);
+    incomplete
+}
+
+/// What `evaluate` draws outside an evaluation that requires whole effects, and whether an effect in it
+/// was left incomplete. [`noting_incomplete_effects`] can leave out effects that follow an incomplete
+/// one, which are drawn otherwise, so `evaluate` runs a second time, without that requirement, when an
+/// effect in it was incomplete, also in a trial or a measurement ([`measuring_effects`]). The flag
+/// comes from the first run. An effect incomplete only in a measurement causes a second run and
+/// gives `false`. Each run of `evaluate` must start from the same input. Both runs count toward an
+/// enclosing limit on 3D geometry ([`vectorcraft_three_d::within_geometry_work`]), so it is for callers
+/// without one, such as a file save. What the first run spent of the other limits around it, and the
+/// losses it reported, are taken back before the second.
+pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) -> (T, bool) {
+    let notes = INCOMPLETE_NOTES.get();
+    let (spent, unbaked, inlines) = (crate::bake::Spent::now(), crate::live::files_shown_unbaked(), crate::reshape::inline_counts());
+    let copies = crate::bake::CopiesMark::now();
+    let (output, incomplete) = noting_incomplete_effects(&mut evaluate);
+    if !incomplete && INCOMPLETE_NOTES.get() == notes {
+        return (output, false);
+    }
+    drop(output);
+    spent.put_back();
+    if let Some(copies) = copies {
+        copies.put_back();
+    }
+    crate::live::set_files_shown_unbaked(unbaked);
+    crate::reshape::set_inline_counts(inlines);
+    (with_effect_state(None, evaluate).0, incomplete)
+}
+
+/// Warning when an effect in the art baked for a file could not be applied in full
+/// ([`incomplete_bakes`]).
+pub const INCOMPLETE_EFFECTS: &str = "some live effects could not be applied in full, because their art is too complex or too large or their \
+     plug-in is missing, turned off or failed: where the output holds the art that effects make, it holds what could be applied of them";
+
+/// How many times this thread has baked art for a file so far with an effect in it left incomplete
+/// ([`counting_incomplete_bakes`]). An export compares the count before and after it bakes
+/// ([`INCOMPLETE_EFFECTS`]).
+pub fn incomplete_bakes() -> u64 {
+    INCOMPLETE_BAKES.get()
+}
+
+pub(crate) fn note_incomplete_bake() {
+    INCOMPLETE_BAKES.set(INCOMPLETE_BAKES.get().wrapping_add(1));
+}
+
+/// What `bake` makes, counted in [`incomplete_bakes`] when an effect in it was left incomplete. `bake`
+/// can run twice, as in [`noting_incomplete_effects_as_drawn`], and must start from the same input each
+/// time. In an evaluation that requires whole effects ([`try_whole_effects`]) it runs once, and the
+/// evaluation learns of the effect instead.
+pub fn counting_incomplete_bakes<T>(mut bake: impl FnMut() -> T) -> T {
+    if requires_whole_effects() {
+        return bake();
+    }
+    let (baked, incomplete) = noting_incomplete_effects_as_drawn(bake);
+    if incomplete {
+        note_incomplete_bake();
+    }
+    baked
 }
 
 /// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?
@@ -1614,6 +1684,7 @@ pub fn whole_effects_failed() -> bool {
 /// whole effects ([`try_whole_effects`]); nothing outside one.
 pub fn note_incomplete_effect() {
     if requires_whole_effects() {
+        INCOMPLETE_NOTES.set(INCOMPLETE_NOTES.get().wrapping_add(1));
         EFFECT_INCOMPLETE.set(Some(true));
     }
 }
@@ -1660,8 +1731,11 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
                 Ok(offset) => offset,
                 Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
-                // A path too complex to offset stays as it is (#4145).
-                Err(_) => path.clone(),
+                // A path too complex to offset stays as it is (#4145), and the effect is incomplete.
+                Err(_) => {
+                    note_incomplete_effect();
+                    path.clone()
+                }
             }
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its

@@ -1,0 +1,311 @@
+//! Whether an object shows art that no 3D effect builds faces from: an image or a missing symbol, at any
+//! depth, in the art of its symbols and placed documents too.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
+
+use super::{Affine, Node, NodeKind, Rect};
+use crate::depth::MAX_DRAWN_DEPTH;
+use crate::placed_document::ReadDocument;
+use crate::symbol_variants::VariantLookup;
+use crate::{AppearanceItem, Document, PlacedDocument, Symbol, SymbolNineSlice};
+
+/// The most objects looked at for one object, the art of its symbols and placed documents counted at
+/// each place. The 3D effects refuse art that takes more steps than this.
+const MAX_OBJECTS: usize = 1 << 18;
+
+/// What [`Node::shows_image_in`] found.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownImage {
+    /// Does the object show art that no 3D effect builds faces from?
+    pub shows: bool,
+    /// The art of symbols and placed documents that the search looked at. The answer stays the same
+    /// while the object and all of that art stay the same ([`Looked::is_current`]).
+    pub looked: Vec<Looked>,
+}
+
+/// Art outside an object that a document has for it. The weak pointers keep other art from getting
+/// the address of art that was dropped.
+#[derive(Clone, Debug)]
+pub(crate) enum Looked {
+    /// The art and the 9-slice guides of the symbol called `name`.
+    Symbol { name: String, art: Option<Weak<Node>>, guides: Option<SymbolNineSlice> },
+    /// Symbols that a Template Repeater draws instances of without names of their own, each with the name that
+    /// matches the instance to an area ([`crate::repeater_template::template_name_in`]).
+    Sources(Vec<(String, String)>),
+    /// What a placed document shows.
+    File(Box<(PlacedDocument, FileArt)>),
+}
+
+/// What a placed document shows: the read of its file and the art that the document has in place of
+/// that, or the crossed box of Outline mode.
+#[derive(Clone, Debug)]
+pub(crate) struct FileArt {
+    read: Option<Weak<ReadDocument>>,
+    baked: Option<Weak<Node>>,
+    crossed: bool,
+}
+
+/// Do `a` and `b` point to the same thing, or both to none?
+fn same<T>(a: Option<&Weak<T>>, b: Option<&Weak<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl FileArt {
+    fn of(doc: &Document, p: &PlacedDocument) -> Self {
+        if crate::placed_document::crossed() {
+            return Self { read: None, baked: None, crossed: true };
+        }
+        let read = p.art_read(Some(doc)).0;
+        Self { read: read.as_ref().map(Arc::downgrade), baked: doc.baked_placed_art(&p.key).map(Arc::downgrade), crossed: false }
+    }
+}
+
+impl Looked {
+    fn symbol(doc: &Document, name: &str) -> Self {
+        let art = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
+        Self::Symbol { name: name.to_owned(), art, guides: doc.symbol_nine_slice(name) }
+    }
+
+    /// Does `doc` still have this art? `variants` looks up the symbols of `doc`.
+    pub(crate) fn is_current(&self, doc: &Document, variants: &VariantLookup) -> bool {
+        match self {
+            Self::Symbol { name, art, guides } => {
+                let now = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
+                same(art.as_ref(), now.as_ref()) && *guides == doc.symbol_nine_slice(name)
+            }
+            Self::Sources(names) => names.iter().all(|(symbol, base)| variants.base_symbol(doc, symbol) == base),
+            Self::File(file) => {
+                let (p, was) = &**file;
+                let now = FileArt::of(doc, p);
+                was.crossed == now.crossed && same(was.read.as_ref(), now.read.as_ref()) && same(was.baked.as_ref(), now.baked.as_ref())
+            }
+        }
+    }
+}
+
+/// The place of the art that is looked at.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// The document that the object is in.
+    host: &'a Document,
+    /// The document that has the symbols of the art.
+    symbols: &'a Document,
+    /// The placed document whose file the art is in, where the art has the names of that file.
+    file: Option<&'a PlacedDocument>,
+    /// From the art to the object.
+    xf: Affine,
+}
+
+#[derive(Default)]
+struct Search {
+    objects: usize,
+    looked: Vec<Looked>,
+    /// The names of the symbols in `looked`.
+    symbols: HashSet<String>,
+    /// The symbols named in [`Looked::Sources`].
+    sources: HashSet<String>,
+    /// The keys and paths of the placed documents in `looked`.
+    files: HashSet<(String, String)>,
+}
+
+impl Node {
+    /// Is this object an image that shows, or does it hold one at any depth? A clipping path around an
+    /// image is compared by its box, so an image beside the path but inside its box counts. The art of
+    /// symbols and placed documents counts as `doc` shows it, so a file that shows its saved preview is
+    /// an image. Art past the limits and a missing symbol count as one, inside a clipping path or not: the
+    /// 3D effects refuse them too. A missing symbol also counts in a group whose Pathfinder effect an
+    /// envelope with Distort Appearance runs first, and in such a compound shape, although that operation
+    /// leaves the instance out. A file that is not read yet is left out, because an export can ask before
+    /// it reads the files. Without `doc` all symbols and placed documents are left out.
+    pub(crate) fn shows_image_in(&self, doc: Option<&Document>) -> ShownImage {
+        let mut search = Search::default();
+        let place = doc.map(|d| Place { host: d, symbols: d, file: None, xf: Affine::IDENTITY });
+        let shows = search.shows(self, place, None, 0);
+        ShownImage { shows, looked: search.looked }
+    }
+}
+
+/// Is `n` a compound shape with paint of its own, which a 3D effect builds from the area of its members?
+/// The members of one without paint count as those of a group.
+fn builds_area(n: &Node) -> bool {
+    n.is_compound_shape() && n.appearance.items.iter().any(paints)
+}
+
+/// Does `i` paint: is it visible, with a paint, and a stroke of a weight above 0?
+fn paints(i: &AppearanceItem) -> bool {
+    i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+}
+
+fn has_visible_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible)
+}
+
+/// The box that the clipping path of `n` shows, moved by `xf`. `None` without a clipping path, for one of
+/// type, with a symbol instance or with effects, whose region is not its own box, and once `objects`
+/// passes [`MAX_OBJECTS`]. Each object of the path adds to `objects` twice: for this look and for its box.
+fn clip_box(n: &Node, xf: Affine, objects: &mut usize) -> Option<Rect> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let path = n.clipping_path()?;
+    let unknown = |n: &Node| {
+        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+            || has_visible_effects(n)
+            || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
+    };
+    let mut look = |n: &Node| {
+        *objects += 2;
+        if *objects > MAX_OBJECTS || unknown(n) { Break(()) } else { Continue(()) }
+    };
+    if path.try_walk(&mut look).is_break() {
+        return None;
+    }
+    // An empty clipping path shows nothing.
+    Some(path.geometric_bounds().map_or(Rect::ZERO, |b| xf.transform_rect_bbox(b)))
+}
+
+impl Search {
+    /// Does `n` show an image? `shown` is the box that the clipping paths around `n` show together, in
+    /// the coordinates of the object. `None` for `place` leaves out symbols and placed documents.
+    fn shows(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
+        self.objects += 1;
+        if self.objects > MAX_OBJECTS || depth > MAX_DRAWN_DEPTH {
+            return true;
+        }
+        // Effects and perspective can move the art into the clip.
+        let shown = shown.filter(|_| !has_visible_effects(n) && n.projection().is_none());
+        let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+        match &n.kind {
+            NodeKind::Image(_) => {
+                let inside = |clip: Rect| n.geometric_bounds().is_none_or(|b| xf.transform_rect_bbox(b).intersect(clip).area() > 0.0);
+                n.appearance.items.iter().any(|i| i.visible()) || shown.is_none_or(inside)
+            }
+            NodeKind::SymbolInstance { symbol, xf } => place.is_some_and(|place| self.symbol_shows(n, (symbol.as_str(), *xf), place, shown, depth)),
+            NodeKind::PlacedDocument(p) => place.is_some_and(|place| self.file_shows(p, place, shown, depth)),
+            _ if builds_area(n) => place.is_some_and(|place| self.misses_symbol(n, place, depth)),
+            _ => self.members_show(n, place, shown, depth),
+        }
+    }
+
+    /// The symbol `name` of the art at `place`.
+    fn symbol<'a>(&mut self, name: &str, place: Place<'a>) -> Option<&'a Symbol> {
+        // The symbols of a file stay the same as long as its read does.
+        if std::ptr::eq(place.symbols, place.host) && !self.symbols.contains(name) {
+            self.symbols.insert(name.to_owned());
+            self.looked.push(Looked::symbol(place.host, name));
+        }
+        place.symbols.symbol(name)
+    }
+
+    /// The members of `n` that it draws: of a Repeat the art that it repeats, without the boundary of a Repeater,
+    /// which only clips the copies. Which sources a Template draws depends on the names of their symbols, those
+    /// it leaves out included.
+    fn shown_members<'a>(&mut self, n: &'a Node, place: Option<Place<'_>>) -> Cow<'a, [Arc<Node>]> {
+        let NodeKind::Repeat(repeat) = &n.kind else { return Cow::Borrowed(n.editing_children()) };
+        if let Some(place) = place.filter(|place| repeat.template_layout() && std::ptr::eq(place.symbols, place.host)) {
+            let mut names = vec![];
+            let variants = VariantLookup::default();
+            for source in repeat.repeated() {
+                if let NodeKind::SymbolInstance { symbol, .. } = &source.kind
+                    && source.name.as_deref().is_none_or(str::is_empty)
+                    && self.sources.insert(symbol.clone())
+                {
+                    names.push((symbol.clone(), variants.base_symbol(place.host, symbol).to_owned()));
+                }
+            }
+            if !names.is_empty() {
+                self.looked.push(Looked::Sources(names));
+            }
+        }
+        repeat.drawn_art(place.map(|place| place.symbols))
+    }
+
+    /// Is the symbol of a visible instance in `n` missing? `n` is a compound shape at `place` that
+    /// [`builds_area`] is true of, or part of one. With a missing symbol no area is built from it. The
+    /// images in it add nothing to that area.
+    fn misses_symbol(&mut self, n: &Node, place: Place<'_>, depth: usize) -> bool {
+        self.objects += 1;
+        if self.objects > MAX_OBJECTS || depth > MAX_DRAWN_DEPTH {
+            return true;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none(),
+            _ => self
+                .shown_members(n, Some(place))
+                .iter()
+                .any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
+        }
+    }
+
+    /// Counts an object that shows nothing, and is true once the search has looked at [`MAX_OBJECTS`].
+    fn passes_limit(&mut self) -> bool {
+        self.objects += 1;
+        self.objects > MAX_OBJECTS
+    }
+
+    /// [`Self::shows`] of `n`, the instance with matrix `xf` of the symbol `name`, at `place`. Its own paints
+    /// decide which compound shapes in the art are built from their area ([`builds_area`]). The copy that
+    /// has them counts toward the limit.
+    fn symbol_shows(&mut self, n: &Node, (name, xf): (&str, Affine), place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+        let Some(def) = self.symbol(name, place) else { return true };
+        // 9-slice guides place the parts of the art apart.
+        let shown = shown.filter(|_| place.symbols.symbol_nine_slice(name).is_none());
+        let own = if crate::symbol_overrides::repaints(n) {
+            self.objects = self.objects.saturating_add(def.art.count());
+            if self.objects > MAX_OBJECTS {
+                return true;
+            }
+            Some(crate::symbol_overrides::instance_art(&def.art, n))
+        } else {
+            None
+        };
+        // An instance draws the root of the art even when that is hidden.
+        self.shows(own.as_ref().unwrap_or(&*def.art), Some(Place { xf: place.xf * xf, ..place }), shown, depth + 1)
+    }
+
+    /// [`Self::shows`] of the art of `p`, a placed document at `place`.
+    fn file_shows(&mut self, p: &PlacedDocument, place: Place<'_>, shown: Option<Rect>, depth: usize) -> bool {
+        let nested = place.file.map(|outer| p.within(outer, Some(place.host)));
+        let p = nested.as_ref().unwrap_or(p);
+        if self.files.insert((p.key.clone(), p.link.path.clone())) {
+            self.looked.push(Looked::File(Box::new((p.clone(), FileArt::of(place.host, p)))));
+        }
+        // Outline mode shows a crossed box in place of the art.
+        if crate::placed_document::crossed() {
+            return false;
+        }
+        let Some(read) = p.art_read(Some(place.host)).0 else { return false };
+        if read.is_preview() {
+            return true;
+        }
+        let Some(art_xf) = p.art_xf(read.frame) else { return false };
+        let xf = place.xf * art_xf;
+        // Art given in place of the file's has the names of the host's resources.
+        match place.host.baked_placed_art(&p.key).or_else(|| read.replaced_art()) {
+            Some(art) => art.visible && self.shows(art, Some(Place { symbols: place.host, file: None, xf, ..place }), shown, depth + 1),
+            None => {
+                let art = read.shown_art();
+                art.visible && self.shows(art, Some(Place { symbols: &read.doc, file: Some(p), xf, ..place }), shown, depth + 1)
+            }
+        }
+    }
+
+    /// Does a visible member of `n` show an image? Its clipping path does not, but the objects in it count
+    /// toward the limit.
+    fn members_show(&mut self, n: &Node, place: Option<Place<'_>>, shown: Option<Rect>, depth: usize) -> bool {
+        let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
+        let index = n.clipping_path_index();
+        let shown = clip_box(n, xf, &mut self.objects).map(|inner| shown.map_or(inner, |outer| inner.intersect(outer))).or(shown);
+        if self.objects > MAX_OBJECTS {
+            return true;
+        }
+        self.shown_members(n, place)
+            .iter()
+            .enumerate()
+            .any(|(i, c)| if c.visible && !c.is_guide() && index != Some(i) { self.shows(c, place, shown, depth + 1) } else { self.passes_limit() })
+    }
+}

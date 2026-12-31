@@ -1447,7 +1447,7 @@ fn a_failing_color_answers_the_closest_passing_color_of_its_hue() {
     assert!((oklch_hue(&aa) - want).abs() < 1.0, "{} {want}", oklch_hue(&aa));
     assert!(matches!(aa, vectorcraft_color::Color::Rgb { .. }), "an RGB color answers RGB: {aa:?}");
     // White on #355F78 is 6.87:1 and black 3.05:1, so no color reaches AAA's 7:1.
-    assert!(r["fix"]["aaa"].is_null(), "{r}");
+    assert_eq!(r["fix"].get("aaa"), Some(&Value::Null), "{r}");
     let large = s.execute("color.contrast", &json!({"color": "#fdc96e", "against": "#355f78", "for": "largeText"})).unwrap();
     let aaa = s.execute("color.contrast", &json!({"color": large["fix"]["aaa"], "against": "#355f78"})).unwrap();
     assert!((4.5..4.57).contains(&ratio(&aaa)), "large text AAA is AA's 4.5:1 for normal text: {aaa}");
@@ -1516,7 +1516,7 @@ fn a_translucent_fix_passes_at_eight_bits() {
     let p = json!({"color": "#202020", "against": "#ffffff", "opacity": 41.7, "for": "graphics"});
     let r = s.execute("color.contrast", &p).unwrap();
     assert_eq!(r["graphics"]["aa"], false, "{r}");
-    assert!(r["fix"]["aa"].is_null(), "{r}");
+    assert_eq!(r["fix"].get("aa"), Some(&Value::Null), "{r}");
 }
 
 #[test]
@@ -1531,7 +1531,7 @@ fn a_passing_color_has_no_fix_and_graphics_have_no_aaa_fix() {
     let back = s.execute("color.contrast", &json!({"color": g["fix"]["aa"], "against": "#ffffff"})).unwrap();
     assert!((3.0..3.04).contains(&ratio(&back)), "{back}");
     let large = s.execute("color.contrast", &json!({"color": "#fdc96e", "against": "#355f78", "for": "largeText"})).unwrap();
-    assert!(large["fix"]["aa"].is_null(), "4.49:1 meets large text AA: {large}");
+    assert_eq!(large["fix"].get("aa"), Some(&Value::Null), "4.49:1 meets large text AA: {large}");
     assert!(!large["fix"]["aaa"].is_null(), "{large}");
 }
 
@@ -1554,7 +1554,7 @@ fn a_fix_is_drawn_at_the_same_opacity_and_none_passes_out_of_reach() {
     let p = json!({"color": "#808080", "against": "#ffffff", "opacity": 50, "for": "largeText"});
     let r = s.execute("color.contrast", &p).unwrap();
     assert_eq!(r["largeText"]["aa"], false, "{r}");
-    assert!(r["fix"]["aaa"].is_null(), "no gray at 50 % reaches 4.5:1: {r}");
+    assert_eq!(r["fix"].get("aaa"), Some(&Value::Null), "no gray at 50 % reaches 4.5:1: {r}");
     let back = s.execute("color.contrast", &json!({"color": r["fix"]["aa"], "against": "#ffffff", "opacity": 50})).unwrap();
     assert!((3.0..3.04).contains(&ratio(&back)), "{back}");
 }
@@ -2026,9 +2026,10 @@ fn with_nothing_selected_the_color_is_drawn_as_new_art() {
     assert!((ratio(&quarter) - light).abs() < 1e-3, "the 50 % layer draws it at 25 %: {quarter}");
 }
 
-/// Staining replaces a spot-linked solid with an unlinked solid, even at a partial tint.
+/// A full stain gives a spot-linked solid the paint of the stain: no swatch for a plain color, which the
+/// Duotone recolors, and the swatch of a stain in a spot ink, which the Duotone skips.
 #[test]
-fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
+fn stained_spot_parts_take_the_swatch_link_of_the_stain() {
     let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
     let mut s = black_square();
     s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
@@ -2044,9 +2045,14 @@ fn stained_spot_parts_are_recolored_but_unstained_parts_keep_their_link() {
     assert!(ratio(&plain) > 1.5, "the unstained spot keeps its link: {plain}");
     s.active_mut().unwrap().selection.symbol_part = None;
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: path.clone() });
     let stained = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
     assert!(ratio(&stained) < ratio(&plain) && ratio(&stained) < 1.01, "the unlinked stain is recolored white: {stained}");
+    s.active_mut().unwrap().selection.symbol_part = None;
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 100})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path });
+    let linked = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!(ratio(&linked) > ratio(&plain), "the stain in the full ink is darker than half of it: {linked}");
 }
 
 /// Two selected navy objects with the same adjustment, one spot-linked and one unlinked.

@@ -345,8 +345,13 @@ fn a_double_click_makes_a_ligature_and_takes_it_apart() {
     select(&mut app, 0, 1);
     assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('f'), cell('W')]);
     let undo = undo_len(&app);
+    let start = app.session.journal.len();
     activate(&mut app, cell('W'));
     assert_eq!(undo_len(&app), undo + 1, "one undo step; status: {}", app.ui.status);
+    let journal = app.session.journal.since(start);
+    assert_eq!(journal[0].0, "text.setRangeStyle");
+    assert_eq!(journal[0].1["typeSelection"], true);
+    assert_eq!(journal[0].1["glyphSpan"], json!([0, 1]));
     assert_eq!(glyph_ids(&app, &id), [g('W'), g('C'), g('b')], "one glyph for the f and the i");
     assert_eq!(plain_of(&app, id.as_u64().unwrap()), "fiab", "the text keeps its characters");
     assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('W'), cell('f')], "the ligature, then the f by itself");
@@ -358,8 +363,10 @@ fn a_double_click_makes_a_ligature_and_takes_it_apart() {
     // The a before b is drawn with its contextual form; the plain a turns that off for it alone.
     select(&mut app, 2, 3);
     assert_eq!(listed(&mut app, "Alternates for Selection"), [cell('C'), cell('a')]);
+    let start = app.session.journal.len();
     activate(&mut app, cell('a'));
     assert_eq!(glyph_ids(&app, &id), [g('f'), g('i'), g('a'), g('b')], "status: {}", app.ui.status);
+    assert_eq!(app.session.journal.since(start)[0].1.get("glyphSpan"), None);
 }
 
 /// The ligature of a stylistic set comes apart from its second character too, on both characters, in one undo step.
@@ -376,8 +383,10 @@ fn a_stylistic_sets_ligature_comes_apart_from_its_last_character() {
     select(&mut app, 1, 2);
     assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(i)]);
     let undo = undo_len(&app);
+    let start = app.session.journal.len();
     activate(&mut app, GlyphCell::Glyph(i));
     assert_eq!(undo_len(&app), undo + 1, "one undo step; status: {}", app.ui.status);
+    assert_eq!(app.session.journal.since(start)[0].1["glyphSpan"], json!([1, 0]));
     assert_eq!(glyph_ids(&app, &id), [d, i]);
     let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
     assert_eq!(text.runs.iter().map(|r| r.style.features.len()).sum::<usize>(), 0, "the set is off on both characters");
@@ -1832,6 +1841,7 @@ fn type_tool_glyph_insertion_reports_font_substitution() {
         app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
         let reply = insert(&mut app, 'B').unwrap();
         assert!(reply["warning"].as_str().unwrap().contains("Unavailable Glyph Family 11735"));
+        assert_eq!(reply["warningDetails"], json!([reply["warning"]]));
         assert!(app.ui.status.contains("Unavailable Glyph Family 11735"), "{}", app.ui.status);
         let face = FontDb::global().face(ALIASED_JOINING_FAMILY, "Regular").unwrap();
         insert_character(&mut app, &face, '\u{FE91}', face.glyph_for('\u{FE91}'));

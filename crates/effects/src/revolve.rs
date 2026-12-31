@@ -14,7 +14,7 @@ use crate::solids::graphics::{self, SymbolArt};
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
     Build, Profile, Scope, built_group, is_container, members, object_profile, object_shapes, own_shape, past_effect, profile, reshape_members,
-    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_instance_pathfinder, without_shown_three_d,
+    resolve_for, solid_members, solid_paints, solid_shapes, union_bounds, without_idle_pathfinder, without_shown_three_d,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, is_geometry, merged_params};
@@ -1403,7 +1403,7 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
         }
     };
     if is_container(n) {
-        return group_art(doc, n, expand, build, warning).map(|art| without_instance_pathfinder(object, art));
+        return group_art(doc, n, expand, build, warning).map(|art| without_idle_pathfinder(object, art));
     }
     let (path, rule) = profile(n)?;
     let mut children = vec![];
@@ -1501,8 +1501,10 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
                 {
                     // The shadow keeps its own blur (the light's Softness) below the later effects.
                     shadow.appearance.effects.extend(art.appearance.effects.iter().cloned());
+                    crate::solids::flag_solid_art(&mut shadow);
                     shadows.push(Arc::new(shadow));
                 }
+                crate::solids::flag_solid_art(&mut art);
                 children.push(Arc::new(art));
             } else {
                 let path = &own.shape.path;
@@ -1516,6 +1518,7 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
+    crate::solids::flag_solid_art(&mut art);
     Some(art)
 }
 

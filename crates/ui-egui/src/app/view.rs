@@ -127,6 +127,10 @@ impl VectorcraftApp {
         self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
         let closed: Vec<u64> = self.view_uids.iter().filter(|u| !uids.contains(u)).copied().collect();
         self.closed_memory.closed(&closed);
+        for &uid in &closed {
+            self.ui.stroke_panel.forget_document(uid);
+            self.ui.popup_views.forget_document(uid);
+        }
         if let Some(ctx) = &self.ui_ctx {
             for uid in closed {
                 panels::layers::forget(ctx, uid);
@@ -510,7 +514,6 @@ impl VectorcraftApp {
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             ruler_ticks: crate::canvas::rulers::video_ticks(self, zoom),
-            precise: self.precise_cursors(),
             // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
             // handle.
             theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
@@ -519,7 +522,7 @@ impl VectorcraftApp {
 
     /// Whether the drawing tools show precise cursors: General › Use Precise Cursors is on, or Caps Lock is
     /// (`Session::caps_lock`, which the canvas keeps at the host's state and `view.capsLock` sets). The canvas's pointer
-    /// and the tools' brush tips both follow it.
+    /// follows it.
     pub(crate) fn precise_cursors(&self) -> bool {
         self.session.prefs.use_precise_cursors || self.session.caps_lock
     }
@@ -537,7 +540,9 @@ impl VectorcraftApp {
         if first_reading && self.session.caps_lock_set {
             return;
         }
-        if self.session.caps_lock != on
+        // During an interaction the command runs for the same value too: a preview may have set it, and Cancel
+        // would then put back the state from before the preview over the host's.
+        if (self.session.caps_lock != on || self.session.in_interaction())
             && let Err(err) = self.run("view.capsLock", serde_json::json!({ "on": on }))
         {
             log::error!("Could not update the Caps Lock state: {err}");

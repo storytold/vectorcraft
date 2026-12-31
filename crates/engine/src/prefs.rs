@@ -458,6 +458,10 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction. Off by default.
+    pub rotation_ctrl_axis_lock: bool,
     /// Angle Tick Step: the degrees from one tick of `rotation_angle_ticks` to the next
     /// ([`rotation_step`]).
     pub rotation_tick_step: f64,
@@ -556,7 +560,7 @@ pub struct Prefs {
     /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
     /// The menu lists the tools directly by default.
     pub add_tool_submenus: bool,
-    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// User Interface › Tool Icons: "classic" (the default), pictures based on the tools' icons in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
     /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
@@ -593,7 +597,8 @@ pub struct Prefs {
     pub system_title_bar: bool,
     /// Linux and the BSDs: draw the app bar as the title bar in sessions where the desktop draws
     /// the frame (X11, Wayland compositors with server-side decorations, XWayland), as on GNOME.
-    /// Read when the app starts; System Title Bar and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take precedence over it.
+    /// Read when the app starts; `system_title_bar` and `VECTORCRAFT_TITLEBAR` set to `app`, `system` or `desktop` take
+    /// precedence over it. The Preferences window shows both preferences as one choice, Title Bar.
     pub app_title_bar: bool,
     // Performance
     pub gpu_performance: bool,
@@ -809,8 +814,8 @@ pub struct Prefs {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
-    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
-    /// Not a Preferences dialog field.
+    /// Print or Done or a script: a document with no print settings of its own prints on it
+    /// ([`crate::Session::first_print_settings`]). Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// The choices the Export for Screens window was last accepted with
@@ -1396,6 +1401,7 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_tick_step: rotation_step::DEFAULT_TICK,
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,

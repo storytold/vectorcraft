@@ -42,6 +42,150 @@ fn held_canvas_modifiers_follow_the_window_platform() {
     }
 }
 
+/// Off macOS Ctrl is folded into Cmd, but a Ctrl-held Rotate press only keeps the axis lock when the preference and
+/// Smart Guides are on; with either off, Cmd stays and the press borrows the last-used selection tool, as it always
+/// did.
+#[test]
+fn a_ctrl_rotate_press_only_keeps_the_axis_lock_when_the_preference_is_on() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("directSelection");
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL)], ..Default::default() }, |_| {})
+        .textures_delta
+        .clear();
+    let held = |app: &VectorcraftApp| held_mods_for(app, &ctx);
+
+    app.session.prefs.rotation_ctrl_axis_lock = false;
+    let off = held(&app);
+    assert!(off.cmd, "with the preference off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&off), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let on = held(&app);
+    assert!(!on.cmd, "with the preference on, off macOS the folded Cmd is cleared");
+    assert_eq!(app.session.hover_tool_id(&on), "rotate", "Rotate keeps the gesture for the axis lock");
+
+    app.ui.view.smart_guides = false;
+    let no_guides = held(&app);
+    assert!(no_guides.cmd, "with Smart Guides off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_guides), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.ui.view.smart_guides = true;
+    app.session.prefs.allow_snapping = false;
+    let no_snapping = held(&app);
+    assert!(no_snapping.cmd, "with Allow Snapping off Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&no_snapping), "directSelection", "Ctrl borrows the last-used selection tool");
+
+    app.session.prefs.allow_snapping = true;
+    app.ui.view.pixel_preview = true;
+    let pixel = held(&app);
+    assert!(pixel.cmd, "with Pixel Preview on Ctrl still counts as Cmd for the borrow");
+    assert_eq!(app.session.hover_tool_id(&pixel), "directSelection", "Ctrl borrows the last-used selection tool");
+}
+
+#[test]
+fn ctrl_held_rotate_cursor_uses_the_adjusted_mods_of_the_press() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("directSelection");
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let raw = |events: Vec<egui::Event>| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+        events,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![]));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::PointerMoved(at)]));
+    let mods = held_mods_for(&app, &ctx);
+    assert!(mods.ctrl && !mods.cmd, "Rotate keeps the Ctrl press instead of lending it: {mods:?}");
+    let (id, with, cursor) = app.canvas.hover_cursor.expect("the canvas asks the tool for a cursor");
+    assert_eq!(id, "rotate");
+    assert_eq!(with, mods, "the cursor uses the same adjusted modifiers as the press");
+    let doc_at = app.canvas_view().unwrap().to_doc(at);
+    assert_eq!(cursor, app.session.cursor(doc_at, mods, app.view_info()), "the cursor is the Rotate tool's");
+}
+
+/// Off macOS Ctrl is folded into Cmd for the tools; only Rotate with its axis lock active keeps
+/// physical Ctrl. With the Selection tool active on Windows, Ctrl alone gives the cursor Cmd, as
+/// the press does.
+#[test]
+fn selection_cursor_keeps_cmd_and_no_ctrl_on_windows() {
+    use craft::keymap::Platform;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let raw = |events: Vec<egui::Event>| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+        events,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![]));
+    let at = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::ModifiersChanged(egui::Modifiers::CTRL), egui::Event::PointerMoved(at)]));
+    let (id, mods, _) = app.canvas.hover_cursor.expect("the canvas asks the tool for a cursor");
+    assert_eq!(id, "selection");
+    assert!(mods.cmd && !mods.ctrl, "Selection keeps Cmd and no physical Ctrl for the cursor: {mods:?}");
+}
+
+/// On Windows a fast Rotate drag with Ctrl held, whose button comes up in the pass that starts the drag, reports its
+/// release in the next pass. Letting go of Ctrl before that pass must still commit the locked turn: the release keeps
+/// the Ctrl the button came up with, not the keyboard's state when the release reaches the tool.
+#[test]
+fn a_fast_ctrl_locked_rotate_drag_commits_the_locked_turn_after_ctrl_is_let_go() {
+    use craft::keymap::Platform;
+    use egui::{Event, Modifiers};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("rotate");
+    app.ui.view.smart_guides = true;
+    app.session.prefs.rotation_ctrl_axis_lock = true;
+    let ctx = crate::testing::ui_context();
+    craft::ui::testing::windows::set_os(&ctx, Platform::Windows);
+    let frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    frame(&mut app, vec![]);
+    let view = app.canvas_view().unwrap();
+    // The rectangle turns about its centre (150, 130); press level to its right and drag 80° down.
+    let from = view.to_screen(Point::new(250.0, 130.0));
+    let (dx, dy) = (80.0_f64.to_radians().cos(), 80.0_f64.to_radians().sin());
+    let to = view.to_screen(Point::new(150.0 + 100.0 * dx, 130.0 + 100.0 * dy));
+    let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+    // Press with Ctrl held.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::CTRL), Event::PointerMoved(from), button(from, true, Modifiers::CTRL)]);
+    // Move and let go of the button in one frame: the canvas starts the drag in this pass and gets the release in the next.
+    frame(&mut app, vec![Event::PointerMoved(to), button(to, false, Modifiers::CTRL)]);
+    // Let go of Ctrl before the pass that reports the release.
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    let node = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    let bounds = node.geometric_bounds().unwrap();
+    assert!(
+        (bounds.width() - 60.0).abs() < 1e-3 && (bounds.height() - 100.0).abs() < 1e-3,
+        "the turn locks upright at 90°, not the free 80° angle: {bounds:?}"
+    );
+    assert!(bounds.center().distance(Point::new(150.0, 130.0)) < 1e-3, "the turn keeps the centre: {bounds:?}");
+}
+
 #[test]
 fn the_perspective_hide_grid_button_is_a_named_button_that_keys_and_screen_readers_press() {
     let ctx = crate::testing::ui_context();
@@ -190,6 +334,41 @@ fn canvas_accessibility_refreshes_preview_bounds_and_keeps_literal_text_labels()
     app.run("select.set", json!({"ids": [text]})).unwrap();
     let (text, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 170.0);
     assert!(text.contains("Type, <Type>"), "the actual text keeps its Layers label: {text}");
+}
+
+/// A stroke with more brush art than one description measures says that its bounds are approximate, also in the
+/// art of a symbol. The plain object after it does not.
+#[test]
+fn canvas_accessibility_says_when_brush_bounds_are_approximate() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
+
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let past_limit = vectorcraft_effects::MAX_LOOKED_AT + 1;
+    for (count, in_symbol, approximate) in [(10, false, 0), (past_limit, false, 1), (10, true, 0), (past_limit, true, 1)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+        let plain = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+        let brushed = {
+            let points: Vec<Point> = (0..count).map(|i| Point::new((i % 100) as f64, (i % 2) as f64)).collect();
+            let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            let id = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            let line = Node::path(id, PathData::new(vec![SubPath::polyline(&points, false)]), look);
+            json!(doc.insert(Some(layer), 0, line).unwrap().0)
+        };
+        let shown = if in_symbol { app.run("symbol.new", json!({"name": "Mark", "ids": [brushed]})).unwrap()["id"].clone() } else { brushed };
+        app.session.prefs.use_preview_bounds = true;
+        app.run("select.set", json!({"ids": [shown, plain]})).unwrap();
+        let win = doc_windows::current(&app).unwrap();
+        let (said, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.0);
+        assert_eq!(said.matches("height ").count(), 2, "{count} anchors, in a symbol: {in_symbol}: {said}");
+        assert_eq!(said.matches("Approximate bounds.").count(), approximate, "{count} anchors, in a symbol: {in_symbol}: {said}");
+    }
 }
 
 #[test]
@@ -5835,6 +6014,7 @@ fn the_render_worker_waits_for_a_frame_only_as_long_as_asked() {
 
     w.pending = Some(job.key.clone());
     done_tx.send(finished(&job)).unwrap();
+    // test-lint: allow short-limit the frame is in the channel before the wait starts, so the wait takes it at once
     assert_eq!(w.wait(super::raster::FIRST_FRAME_GRACE).map(|d| d.key), Some(job.key.clone()), "finished before the wait");
     assert!(w.pending.is_none());
 

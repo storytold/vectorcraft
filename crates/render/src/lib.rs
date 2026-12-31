@@ -238,9 +238,9 @@ pub struct Renderer {
     /// view's coefficients (see [`Self::drawn_clip_of`]).
     snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
     /// The regions of all that art paints, for the raster effects around it, kept as `snapped_clips`
-    /// keeps its own, by the bits of the raster effects resolution and by the view items that the frame
-    /// leaves out (see [`Self::painted_region`]).
-    painted_clips: FrameCache<(frame::ArtInView, u64, view_items::ViewItems), SnappedClipEntry>,
+    /// keeps its own, by the bits of the raster effects resolution, by the view items that the frame
+    /// leaves out and by whether it draws dashed lines as solid lines (see [`Self::painted_region`]).
+    painted_clips: FrameCache<(frame::ArtInView, u64, view_items::ViewItems, bool), SnappedClipEntry>,
     /// The view and edge smoothing that the last raster of an object with raster effects drew its
     /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
     /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.
@@ -764,7 +764,7 @@ use frame::{
 };
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
-pub use geometry::region_pixels;
+pub use geometry::{may_overlap, region_pixels};
 pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;

@@ -73,6 +73,21 @@ fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
     assert_eq!((fill.contour().map(|c| c.distance), fill.swatch.as_deref()), (Some(14.0), Some("Edge")));
 }
 
+/// A swatch given together with a gradient paints as the swatch alone: the aspect ratio of the gradient is not read.
+#[test]
+fn a_swatch_given_with_a_gradient_takes_no_aspect_from_it() {
+    let mut s = session();
+    let id = rect(&mut s, 60.0, 60.0, 90.0, 40.0);
+    let radial = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Ball", "gradient": radial})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball"})).unwrap();
+    let alone = fill_gradient(&s, id);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ball", "gradient": {"aspect": 40}})).unwrap();
+    assert_eq!(fill_gradient(&s, id), alone);
+}
+
 #[test]
 fn contour_gradient_edits_keep_valid_geometry() {
     let mut s = session();
@@ -877,7 +892,7 @@ fn marked_gradient(kind: GradientKind, x: f64, count: usize) -> Paint {
     Paint::Gradient(Box::new(g))
 }
 
-fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
+pub(super) fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
     use std::sync::Arc;
     use vectorcraft_doc::Node;
 
@@ -2497,6 +2512,84 @@ fn a_warp_moves_a_conic_by_its_center() {
     let (conic, radial, linear) = (warped("conic"), warped("radial"), warped("linear"));
     assert!(conic.start.distance(radial.start) < 1e-9, "{conic:?} vs {radial:?}");
     assert!(conic.start.distance(linear.start) > 0.1, "a linear gradient moves by its middle: {linear:?}");
+}
+
+/// A gradient placed past the warp's horizon, on a path or on a layer, and a freeform point there follow
+/// the warp at the center of the art. A freeform point in front of the horizon goes where the warp takes it.
+#[test]
+fn a_gradient_placed_past_the_warps_horizon_goes_with_the_art() {
+    // The warp is (x, y) / (1 - x / 200). At the center (50, 10) it gives (200, 40) / 3, and x grows by
+    // 16 / 9 and y by 4 / 45 for each point to the right.
+    let warp = |s: &mut Session, id: NodeId| {
+        s.execute("object.distort", &json!({"ids": [id.0], "from": [0, 0, 100, 100], "corners": [[0, 0], [200, 0], [200, 200], [0, 100]]})).unwrap();
+    };
+    let want = Point::new(200.0 / 3.0 + 170.0 * 16.0 / 9.0, 40.0 / 3.0 + 170.0 * 4.0 / 45.0);
+    let radial = json!({"gradient": {"kind": "radial", "start": [220, 10], "end": [230, 10]}});
+    for place in ["a path", "a layer", "a layer of an instance"] {
+        let mut s = session();
+        let path = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+        s.execute("paint.setFill", &radial).unwrap();
+        let mut id = path;
+        if place != "a path" {
+            let look = node(&s, path).appearance.clone();
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            id = d.layers[0].id;
+            d.node_mut(id).unwrap().appearance = look;
+            if place == "a layer of an instance" {
+                // The art is drawn where the path is. The square that stands for the instance is around
+                // (300, 0), past the horizon.
+                let art = craft_geom::shapes::rectangle(craft_geom::Rect::new(-260.0, 0.0, -240.0, 20.0));
+                let art = std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), art, vectorcraft_doc::Appearance::default_art()));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Far".into(), art });
+                let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Far".into(), xf: craft_geom::Affine::translate((300.0, 0.0)) };
+                let instance = std::sync::Arc::new(vectorcraft_doc::Node::new(d.alloc_id(), kind));
+                *d.node_mut(id).unwrap().children_mut().unwrap() = vec![instance];
+            }
+        }
+        warp(&mut s, id);
+        let start = fill_geom(&s, id).start;
+        assert!(start.distance(want) < 1e-6, "on {place}: {start:?}, not {want:?}");
+    }
+    // All of this path is past the horizon, so its gradient stays.
+    let mut s = session();
+    let id = rect(&mut s, 210.0, 0.0, 20.0, 20.0);
+    s.execute("paint.setFill", &radial).unwrap();
+    warp(&mut s, id);
+    assert_eq!(fill_geom(&s, id).start, Point::new(220.0, 10.0));
+    // At (220, 10), the derivative maps the axes to (100, 5) and (0, -10).
+    // For this mirror, the closest counterclockwise angle to zero is -atan(5 / 100).
+    let expected_angle = -0.05_f64.atan().to_degrees();
+    let angle = node(&s, id).bbox_angle;
+    assert!((angle - expected_angle).abs() < 1e-6, "expected {expected_angle} degrees, got {angle}");
+    let mut s = session();
+    let id = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
+    let points = json!([{"at": [40, 10], "color": "#ff0000"}, {"at": [220, 10], "color": "#0000ff"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}})).unwrap();
+    warp(&mut s, id);
+    let at: Vec<Point> = fill_gradient(&s, id).freeform.expect("freeform").points.iter().map(|p| p.at).collect();
+    assert_eq!(at.len(), 2);
+    assert!(at[0].distance(Point::new(50.0, 12.5)) < 1e-6 && at[1].distance(want) < 1e-6, "{at:?}, not {want:?}");
+}
+
+#[test]
+fn a_placed_linear_gradient_follows_the_derivative_near_the_warps_horizon() {
+    let mut s = session();
+    let id = rect(&mut s, 198.0, 10.0, 1.75, 10.0);
+    s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "start": [199.25, 12], "end": [199.75, 12]}})).unwrap();
+    s.execute("object.distort", &json!({"from": [0, 0, 100, 100], "corners": [[0, 0], [200, 0], [200, 200], [0, 100]]})).unwrap();
+
+    // The warp is (x, y) / (1 - x / 200). The midpoint is 0.5 pt before the horizon.
+    let (x, y) = (199.5, 12.0);
+    let w = 1.0 - x / 200.0;
+    let center = Point::new(x / w, y / w);
+    let slope = craft_geom::Vec2::new(1.0, y / 200.0) / (w * w);
+    let start = center - slope * 0.25;
+    // The derivative keeps the isolines vertical, so the gradient vector stays horizontal.
+    let end = start + craft_geom::Vec2::new(slope.x * 0.5, 0.0);
+    let g = fill_geom(&s, id);
+    // The coordinates are near 80,000, so the solved warp gives them less exactly.
+    assert!(g.start.distance(start) < 1e-3, "{g:?}, not {start:?}");
+    assert!(g.end.distance(end) < 1e-3, "{g:?}, not {end:?}");
 }
 
 /// A negative aspect mirrors a conic's sweep where the gradient is given one, and a mirrored
