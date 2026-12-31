@@ -3,7 +3,7 @@
 //! can name either one for a glyph, so the glyph's outline tells which bracket it draws.
 
 use super::closed_subpaths;
-use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, ParamCurveExtrema, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
+use kurbo::{Affine, BezPath, ParamCurve, ParamCurveDeriv, ParamCurveExtrema, PathSeg, Point, Shape, common::GAUSS_LEGENDRE_COEFFS_8};
 use std::collections::HashMap;
 use vectorcraft_doc::ParaDirection;
 use vectorcraft_text::mirrored_char;
@@ -163,8 +163,12 @@ fn tip(outline: &BezPath) -> f64 {
     let bounds = outline.bounding_box();
     let near = 0.03 * bounds.width();
     let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
-    let along = || (0..=8).map(|i| f64::from(i) / 8.0);
-    for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain(along()).map(move |t| seg.eval(t))) {
+    // The straight side of a stem passes the middle height without a tip there, so only its ends count.
+    let along = |seg: &PathSeg| {
+        let steps = if matches!(seg, PathSeg::Line(_)) { 1 } else { 8 };
+        (0..=steps).map(move |i| f64::from(i) / f64::from(steps))
+    };
+    for p in outline.segments().flat_map(|seg| seg.extrema().into_iter().chain(along(&seg)).map(move |t| seg.eval(t))) {
         let off = (p.y - bounds.center().y).abs();
         if p.x <= bounds.x0 + near {
             left = left.min(off);

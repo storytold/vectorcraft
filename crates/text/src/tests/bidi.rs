@@ -561,6 +561,23 @@ fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
     assert_eq!(spaced, Some((vec![0, 1], false)), "right to left, the space would go before the word");
 }
 
+/// The first bracket is typed as its mirror in a right-to-left line, so it makes no pair with the second one,
+/// and the line needs no other direction than that of its first letter.
+#[test]
+fn a_line_is_compared_with_its_brackets_as_they_are_typed() {
+    let read = reading_order(&["א", "A", ")", "A", "("]).unwrap();
+    assert_eq!((read.order, read.right_to_left), (vec![4, 1, 2, 3, 0], true));
+    assert_eq!(read.turned, [true, false, false, false, true]);
+}
+
+#[test]
+fn a_character_and_its_mirror_name_each_other() {
+    for (left, right) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('⊢', '⊣'), ('∼', '∽')] {
+        assert_eq!((mirrored_char(left), mirrored_char(right)), (Some(right), Some(left)));
+    }
+    assert_eq!(mirrored_char('a'), None);
+}
+
 #[test]
 fn the_first_strong_character_tells_how_a_unit_orders() {
     for (text, told) in [("(ab ש)", Some('a')), ("12 ש", Some('ש')), (" 12", Some('1')), ("--", Some('-')), ("\u{2029}", Some(' ')), ("", None)] {

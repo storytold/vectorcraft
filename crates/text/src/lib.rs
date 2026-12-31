@@ -1411,7 +1411,8 @@ pub fn drawn_order(text: &str, direction: Option<vectorcraft_doc::ParaDirection>
 /// `c` with that one's glyph where it is set right to left and the font has it. `None` for a character
 /// without such a pair.
 pub fn mirrored_char(c: char) -> Option<char> {
-    unicode_bidi_mirroring::get_mirrored(c)
+    use icu_properties::{CodePointMapData, props::BidiMirroringGlyph};
+    CodePointMapData::<BidiMirroringGlyph>::new().get(c).mirroring_glyph
 }
 
 /// Whether layout treats this character as a space it can leave out at the end of a line.
@@ -1451,7 +1452,14 @@ pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
     let chars: Vec<char> = units.iter().map(|unit| direction_char(unit.as_ref()).unwrap_or(' ')).collect();
     let visual: String = chars.iter().collect();
     // Next to letters, digits and the space at the end of a unit may go another way in a paragraph of the
-    // other direction.
+    // other direction. A bracket set right to left is typed as its mirror, and pairs with others as that one.
+    let typed = |unit: &str, turned: bool| {
+        let mut chars = unit.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if turned => mirrored_char(c).unwrap_or(c).to_string(),
+            _ => unit.to_string(),
+        }
+    };
     let draws = |read: &ReadingOrder| {
         let mut text = String::new();
         let mut placed: Vec<Vec<usize>> = vec![vec![]; units.len()];
@@ -1460,7 +1468,7 @@ pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
             let (Some(unit), Some(placed)) = (units.get(i), placed.get_mut(i)) else { return false };
             *placed = drawn_order(unit.as_ref(), None).into_iter().map(|at| start + at).collect();
             start += unit.as_ref().chars().count();
-            text.push_str(unit.as_ref());
+            text.push_str(&typed(unit.as_ref(), read.turned.get(i) == Some(&true)));
         }
         drawn_order(&text, Some(if read.right_to_left { RightToLeft } else { LeftToRight })) == placed.concat()
     };

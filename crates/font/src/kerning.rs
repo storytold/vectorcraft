@@ -88,7 +88,7 @@ pub(crate) fn runs_right_to_left(first: Option<Direction>, second: Option<Direct
 /// The glyph for `ch` in text that runs from right to left. Text layout takes the mirror image of a bracket there, before
 /// it kerns, when the font has a character for it.
 pub(crate) fn mirrored_glyph(ids: &BTreeMap<char, u16>, ch: char) -> Option<u16> {
-    unicode_bidi_mirroring::get_mirrored(ch).and_then(|mirror| ids.get(&mirror)).or_else(|| ids.get(&ch)).copied()
+    vectorcraft_text::mirrored_char(ch).and_then(|mirror| ids.get(&mirror)).or_else(|| ids.get(&ch)).copied()
 }
 
 /// The change of the first glyph of a pair that moves the two `amount` units apart. The space after a glyph is on its
