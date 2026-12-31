@@ -1149,33 +1149,53 @@ impl Document {
         self.carry_set_densities(source, copy, &src.set_densities_of(std::slice::from_ref(source)));
     }
 
-    /// Does the art of this document hold symbol set `set`: a group of its id and name with the same
-    /// objects in it, as far apart ([`spaced_alike`])? They can be painted otherwise there. An object on a
-    /// layer goes before stored art with its id, which a symbol pasted from another document can have.
-    fn holds_set(&self, set: &Node) -> bool {
-        fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
-            n.children().into_iter().flatten().map(|c| c.id)
-        }
-        fn is(n: &Node, set: &Node) -> bool {
-            n.id == set.id
-                && n.name == set.name
-                && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind)
-                && ids(n).eq(ids(set))
-                && (n == set || spaced_alike(n, set))
-        }
-        // `masks` holds the opacity masks looked in, which objects can share.
-        fn holds(n: &Node, set: &Node, masks: &mut HashSet<*const Node>) -> bool {
-            is(n, set)
-                || n.extras().mask.as_deref().is_some_and(|mask| masks.insert(Arc::as_ptr(&mask.art)) && holds(&mask.art, set, masks))
-                || n.children().into_iter().flatten().any(|c| holds(c, set, masks))
-        }
-        if let Some(n) = self.node(set.id) {
-            return is(n, set);
-        }
-        // Copies of a symbol's art are the most common, so the layers, which only hold `set` in opacity
-        // masks here, come last.
+    /// The Symbol Set Densities that copies of `parts` and of what they hold, opacity masks included, take
+    /// from this document: those recorded for the sets that its art holds too ([`same_set`]). An object on a
+    /// layer goes before stored art with its id, which a symbol pasted from another document can have. One
+    /// walk through the stored art looks for all of the sets.
+    fn densities_to_copy<'a>(&self, parts: impl Iterator<Item = &'a Node>) -> SourceDensities {
+        let mut found = SourceDensities::new();
+        let record = match self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY) {
+            Some(serde_json::Value::Object(record)) if !record.is_empty() => record,
+            _ => return found,
+        };
+        // The sets to look for in stored art, by id.
+        let mut wanted: HashMap<NodeId, Vec<(&'a Node, &serde_json::Value)>> = HashMap::new();
         let mut masks = HashSet::new();
-        self.art_roots().skip(self.layers.len()).chain(self.layers.iter()).any(|art| holds(art, set, &mut masks))
+        let mut left: Vec<&'a Node> = parts.collect();
+        while let Some(set) = left.pop() {
+            if let Some(density) = record.get(&set.id.0.to_string()) {
+                match self.node(set.id) {
+                    Some(n) if same_set(n, set) => {
+                        found.insert(set, density.clone());
+                    }
+                    Some(_) => {}
+                    None => wanted.entry(set.id).or_default().push((set, density)),
+                }
+            }
+            push_held(set, &mut masks, &mut left);
+        }
+        // Copies of a symbol's art are the most common, so the layers, which only hold these sets in
+        // opacity masks, come last. The parts can share their masks with this art.
+        masks.clear();
+        for art in self.art_roots().skip(self.layers.len()).chain(self.layers.iter()) {
+            let mut left: Vec<&Node> = vec![&**art];
+            while let Some(n) = left.pop() {
+                if wanted.is_empty() {
+                    return found;
+                }
+                if let Some(sets) = wanted.get_mut(&n.id) {
+                    for (set, density) in sets.extract_if(.., |(set, _)| same_set(n, set)) {
+                        found.insert(set, density.clone());
+                    }
+                    if sets.is_empty() {
+                        wanted.remove(&n.id);
+                    }
+                }
+                push_held(n, &mut masks, &mut left);
+            }
+        }
+        found
     }
 
     /// Give `copy`, a [`Self::reid`] copy, the id `id` of the symbol instance it replaces. The Symbol Set
@@ -1230,7 +1250,13 @@ impl Document {
     /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
-        let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let densities = self.densities_to_copy(parts.iter().map(|part| &**part));
+        self.reid_parts_with(parts, &densities)
+    }
+
+    /// [`Self::reid_connector_parts`] with the Symbol Set Densities that the copies take.
+    fn reid_parts_with(&mut self, parts: &[Arc<Node>], densities: &SourceDensities) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid_with(part, densities)).collect();
         self.restore_copied_connectors(parts, &mut copies, false);
         copies
     }
@@ -1382,22 +1408,25 @@ impl Document {
     }
 
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
-    /// in ([`Self::adopt_pixels`]).
+    /// in ([`Self::adopt_pixels`]). A copy of a symbol set keeps the Symbol Set Density recorded for its
+    /// source, when the source is this document's set with that id, on a layer or in stored art such as a
+    /// symbol's; a node from another document may share the id of an unrelated set here.
     pub fn reid(&mut self, node: &Node) -> Node {
+        let densities = self.densities_to_copy(std::iter::once(node));
+        self.reid_with(node, &densities)
+    }
+
+    /// [`Self::reid`] with the Symbol Set Densities that the copies take.
+    fn reid_with(&mut self, node: &Node, densities: &SourceDensities) -> Node {
         let mut n = node.clone();
         self.set_fresh_id(&mut n);
         if node.is_clipping_path() && self.node(node.id) == Some(node) {
             self.clipping_copies.push(n.id);
         }
-        // A copy of a symbol set keeps the Symbol Set Density recorded for its source, when the source
-        // is this document's set with that id, on a layer or in stored art such as a symbol's; a node
-        // from another document may share the id of an unrelated set here.
-        let density =
-            self.unknown.get(Self::SYMBOL_SET_DENSITY_KEY).and_then(|m| m.get(node.id.0.to_string())).filter(|_| self.holds_set(node)).cloned();
-        if let Some(v) = density
+        if let Some(density) = densities.get(&std::ptr::from_ref(node))
             && let Some(serde_json::Value::Object(m)) = self.unknown.get_mut(Self::SYMBOL_SET_DENSITY_KEY)
         {
-            m.insert(n.id.0.to_string(), v);
+            m.insert(n.id.0.to_string(), density.clone());
         }
         if let NodeKind::Image(im) = &mut n.kind {
             self.adopt_image_pixels(im);
@@ -1431,7 +1460,9 @@ impl Document {
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid_with_connectors(&art));
+            // One part always gives one copy.
+            let copy = self.reid_parts_with(std::slice::from_ref(&art), densities).pop();
+            let art = Arc::new(copy.unwrap_or_else(|| self.reid_with(&art, densities)));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }
@@ -1441,7 +1472,7 @@ impl Document {
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
-            *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
+            *ch = old.iter().map(|c| Arc::new(self.reid_with(c, densities))).collect();
             crate::fitted_text::relink(&old, ch);
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
@@ -1478,6 +1509,33 @@ impl Document {
         }
         n
     }
+}
+
+/// The Symbol Set Densities that copies take, by the node that is copied ([`Document::densities_to_copy`]).
+type SourceDensities = HashMap<*const Node, serde_json::Value>;
+
+/// Adds the children of `n` and the art of its opacity mask to `left`. `masks` holds the masks added so
+/// far, which objects can share.
+fn push_held<'a>(n: &'a Node, masks: &mut HashSet<*const Node>, left: &mut Vec<&'a Node>) {
+    if let Some(mask) = n.extras().mask.as_deref()
+        && masks.insert(Arc::as_ptr(&mask.art))
+    {
+        left.push(&mask.art);
+    }
+    left.extend(n.children().into_iter().flatten().map(|c| &**c));
+}
+
+/// Is `n` the symbol set `set`: a group of its id and name with the same objects in it, as far apart
+/// ([`spaced_alike`])? They can be painted otherwise.
+fn same_set(n: &Node, set: &Node) -> bool {
+    fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
+        n.children().into_iter().flatten().map(|c| c.id)
+    }
+    n.id == set.id
+        && n.name == set.name
+        && std::mem::discriminant(&n.kind) == std::mem::discriminant(&set.kind)
+        && ids(n).eq(ids(set))
+        && (n == set || spaced_alike(n, set))
 }
 
 /// Are the symbol instances in `a` placed as those in `b`, apart from one transform of them all? A set

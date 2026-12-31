@@ -990,6 +990,39 @@ fn reid_copies_the_density_of_a_set_in_a_symbols_art() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// Each copy of the sets nested in a symbol's art, and in an opacity mask that two of its objects share,
+/// takes the density of its own source.
+#[test]
+fn reid_copies_the_densities_of_all_the_sets_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let object = d.node(a).cloned().unwrap();
+    let mut set = |children: Vec<Arc<Node>>| {
+        let mut inner = object.clone();
+        inner.id = d.alloc_id();
+        let id = d.alloc_id();
+        (id, Node::group(id, children.into_iter().chain([Arc::new(inner)]).collect()))
+    };
+    let (deep, inside) = set(vec![]);
+    let (masking, mask_art) = set(vec![]);
+    let (outer, mut first) = set(vec![Arc::new(inside)]);
+    let (beside, mut second) = set(vec![]);
+    let mask = OpacityMask::new(mask_art, true);
+    first.extras_mut().mask = Some(Box::new(mask.clone()));
+    second.extras_mut().mask = Some(Box::new(mask));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+    let sources = [(outer, 2.0), (deep, 3.0), (masking, 4.0), (beside, 5.0)];
+    let record: serde_json::Map<_, _> = sources.iter().map(|(id, density)| (id.0.to_string(), serde_json::json!(density))).collect();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+    d.symbols.push(Symbol { name: "Rows".into(), art: Arc::new(art.clone()), dynamic: false });
+
+    let copy = d.reid(&art);
+    let density = |n: &Node| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(n.id.0.to_string()).cloned();
+    let [first, second] = copy.children().unwrap().as_slice() else { panic!("two sets") };
+    let masks = [first, second].map(|n| n.extras().mask.as_ref().unwrap().art.clone());
+    let copies = [first, &first.children().unwrap()[0], &masks[0], &masks[1], second].map(|n| density(n));
+    assert_eq!(copies, [2.0, 3.0, 4.0, 4.0, 5.0].map(|density| Some(serde_json::json!(density))));
+}
+
 /// A copy of a set whose instances were turned, scaled and moved together takes the density of the set on a
 /// layer, and art with the same ids whose instances are closer together takes none. Art that is drawn again
 /// takes none either, and the record stays as it is.
