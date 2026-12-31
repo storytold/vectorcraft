@@ -947,10 +947,10 @@ fn stroked(draft: &BrushDraft, arts: &HashMap<String, BrushArt>) -> bool {
 /// Do `effects`, those of a path, need its brushed stroke checked against its drawn look? Any does
 /// for an Art brush, hidden ones included. Its art is drawn along the path the visible effects leave. Another brush is
 /// checked with Zig Zag and Pucker & Bloat, hidden or not, as `read::ops`' `styled` leaves the outlines
-/// of their looks to this check.
+/// of their looks to this check. A visible Transform that makes copies has every brush checked.
 fn checks_effects(effects: &[Effect], art: bool) -> bool {
     let places = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
-    effects.iter().any(|e| art || places(e))
+    effects.iter().any(|e| art || places(e)) || super::envelope::copies_by(effects) > 0
 }
 
 /// Does a brush comparison refuse the live style before spending its budget?
@@ -1072,9 +1072,21 @@ pub(super) struct Drawn {
     pub(super) group: Node,
     brushed: Vec<bool>,
     has_other_paint: bool,
+    /// The same drawn with fewer copies, for an object whose Transforms make some and that draws
+    /// something.
+    pub(super) copies: Option<Box<super::envelope::CopiesDrawn>>,
 }
 
 impl Drawn {
+    /// Change the group, and those with fewer copies, by `change`.
+    pub(super) fn each_group(&mut self, mut change: impl FnMut(&mut Node)) {
+        change(&mut self.group);
+        if let Some(parts) = &mut self.copies {
+            change(&mut parts.fewer);
+            change(&mut parts.original);
+        }
+    }
+
     /// Weigh the comparison by what the brushes add when there is other paint, or a shadow, glow,
     /// feather or blur, whose pixels aren't the brushes'.
     pub(super) fn weighed(&self) -> Option<super::envelope::WeighedStroke> {
@@ -1117,12 +1129,77 @@ impl Drawn {
 /// A Calligraphic brush pays for what it draws, with a minimum of one eighth of the estimate. A count
 /// that stops takes the work it did ([`vectorcraft_brush::CountStopped`]).
 /// Returns `None` when the budget is insufficient, the object is unsupported, an effect reshapes the
-/// lines of a Scribble or is a Transform with copies, or `brush` cannot supply a stroke's brush.
+/// lines of a Scribble, or `brush` cannot supply a stroke's brush.
+///
+/// With Transforms that make copies, the object is drawn twice more from the same budget: without the
+/// last copy, and without its Transforms.
 pub(super) fn as_drawn<'a>(
     object: &Node,
     appearance: &Appearance,
     brush: impl Fn(&str) -> Option<&'a BrushDraft>,
-    (sections, art): (&HashMap<String, Node>, &HashMap<String, BrushArt>),
+    sources: (&HashMap<String, Node>, &HashMap<String, BrushArt>),
+    first: NodeId,
+    left: &mut usize,
+) -> Option<Drawn> {
+    let mut drawn = drawn_once(object, appearance, &brush, sources, first, left)?;
+    let copies = super::envelope::copies(appearance);
+    if copies > 0 && !drawn.brushed.is_empty() {
+        let mut live = object.clone();
+        live.appearance = appearance.clone().into();
+        let mut without = |n: &Node| Some(drawn_once(object, &n.appearance, &brush, sources, first, left)?.group);
+        let fewer = without(&super::envelope::with_one_copy_fewer(&live)?)?;
+        let original = without(&super::envelope::without_transforms(&live))?;
+        drawn.copies = Some(Box::new(super::envelope::CopiesDrawn { copies, fewer, original }));
+    }
+    Some(drawn)
+}
+
+/// The brush pieces and the other fills and strokes of an object, as [`as_drawn`] draws them.
+#[derive(Default)]
+struct Pieces {
+    children: Vec<Arc<Node>>,
+    /// Which of the children a brush draws.
+    brushed: Vec<bool>,
+    has_other_paint: bool,
+}
+
+/// `n` shown, opaque and in the Normal mode, without an opacity mask.
+fn plain(mut n: Node) -> Node {
+    (n.visible, n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
+        (true, 1.0, vectorcraft_color::BlendMode::Normal, false, vectorcraft_doc::Knockout::Neutral, false);
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    n
+}
+
+/// The paths and compound paths that baked art `n` draws, bottom first, into `found`: `n`, or those in
+/// it when it is a group of the copies that Transforms make. `None` when something in such a group
+/// draws otherwise than its paths do: with an effect, a mask, a clip or transparency.
+fn painting_paths<'n>(n: &'n Node, found: &mut Vec<&'n Node>) -> Option<()> {
+    let NodeKind::Group { children, clip } = &n.kind else {
+        found.push(n);
+        return Some(());
+    };
+    let as_paths = |c: &Node| {
+        c.visible
+            && c.opacity == 1.0
+            && c.blend == vectorcraft_color::BlendMode::Normal
+            && c.extras().mask.is_none()
+            && !c.appearance.effects.iter().any(|e| e.visible)
+    };
+    if *clip || !n.appearance.items.is_empty() || !children.iter().all(|c| as_paths(c)) {
+        return None;
+    }
+    children.iter().try_for_each(|c| painting_paths(c, found))
+}
+
+/// [`as_drawn`] without the drawings with fewer copies.
+fn drawn_once<'a>(
+    object: &Node,
+    appearance: &Appearance,
+    brush: &impl Fn(&str) -> Option<&'a BrushDraft>,
+    sources: (&HashMap<String, Node>, &HashMap<String, BrushArt>),
     first: NodeId,
     left: &mut usize,
 ) -> Option<Drawn> {
@@ -1133,19 +1210,8 @@ pub(super) fn as_drawn<'a>(
     }
     // Holds nothing the pieces need: only the brush's name seeds its random values.
     let mut doc = Document::new(1.0, 1.0);
-    let plain = |mut n: Node| {
-        (n.visible, n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
-            (true, 1.0, vectorcraft_color::BlendMode::Normal, false, vectorcraft_doc::Knockout::Neutral, false);
-        if n.extras().mask.is_some() {
-            n.extras_mut().mask = None;
-        }
-        n
-    };
     let mut reshaped = None;
     if vectorcraft_effects::has_geometry(&appearance.effects) {
-        if super::envelope::copies(appearance) > 0 {
-            return None;
-        }
         let work = reshaping_work(art_weight(object), &appearance.effects)?;
         *left = left.checked_sub(work)?;
         let mut live = plain(object.clone());
@@ -1155,12 +1221,44 @@ pub(super) fn as_drawn<'a>(
             if appearance.effects.iter().any(|e| e.visible && e.id == SCRIBBLE) { within_work(left, || bake(&mut doc))? } else { bake(&mut doc) };
         reshaped = Some(made?);
     }
-    let (object, appearance) = reshaped.as_ref().map_or((object, appearance), |n| (n, &*n.appearance));
+    let mut pieces = Pieces::default();
+    let effects = match &reshaped {
+        Some(made) => {
+            let mut paths = vec![];
+            painting_paths(made, &mut paths)?;
+            for path in paths {
+                draw_items(&mut pieces, (path, &*path.appearance), &doc, brush, sources, left)?;
+            }
+            &made.appearance.effects
+        }
+        None => {
+            draw_items(&mut pieces, (object, appearance), &doc, brush, sources, left)?;
+            &appearance.effects
+        }
+    };
+    let Pieces { children, brushed, has_other_paint } = pieces;
+    let mut group = Node::group(first, children);
+    let effects: Vec<Effect> = effects.iter().filter(|e| e.visible).cloned().collect();
+    if !effects.is_empty() {
+        group.appearance = Appearance { effects, ..Appearance::default() }.into();
+    }
+    number(&mut group, &mut { first.0 });
+    Some(Drawn { group, brushed, has_other_paint, copies: None })
+}
+
+/// Add to `pieces` what each fill and stroke of `appearance` that shows draws on `object`, a path or
+/// compound path without effects of its own, spending `left` as [`as_drawn`] does.
+fn draw_items<'a>(
+    pieces: &mut Pieces,
+    (object, appearance): (&Node, &Appearance),
+    doc: &Document,
+    brush: &impl Fn(&str) -> Option<&'a BrushDraft>,
+    (sections, art): (&HashMap<String, Node>, &HashMap<String, BrushArt>),
+    left: &mut usize,
+) -> Option<()> {
+    let Pieces { children, brushed, has_other_paint } = pieces;
     let outline = vectorcraft_brush::node_bezpath(object)?;
     let weight = art_weight(object);
-    let mut children = vec![];
-    let mut brushed = vec![];
-    let mut has_other_paint = false;
     for item in appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
         if !spend(left, weight) {
             return None;
@@ -1182,7 +1280,7 @@ pub(super) fn as_drawn<'a>(
                     return None;
                 }
             };
-            let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &outline, stroke);
+            let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &outline, stroke);
             *left -= match &draft.kind {
                 // The count allows for a sharp corner at the end of every segment; few have one.
                 DraftKind::Calligraphic(..) => pieces.iter().fold(0usize, |sum, p| sum.saturating_add(art_weight(p))).clamp(work / 8, work),
@@ -1198,16 +1296,10 @@ pub(super) fn as_drawn<'a>(
             copy.appearance = Appearance { items: vec![item.clone()], ..Appearance::default() }.into();
             children.push(Arc::new(copy));
             brushed.push(false);
-            has_other_paint |= item.opacity() > 0.0;
+            *has_other_paint |= item.opacity() > 0.0;
         }
     }
-    let mut group = Node::group(first, children);
-    let effects: Vec<Effect> = appearance.effects.iter().filter(|e| e.visible).cloned().collect();
-    if !effects.is_empty() {
-        group.appearance = Appearance { effects, ..Appearance::default() }.into();
-    }
-    number(&mut group, &mut { first.0 });
-    Some(Drawn { group, brushed, has_other_paint })
+    Some(())
 }
 
 /// The id of the Scribble effect.
@@ -1228,11 +1320,11 @@ fn within_work<T>(left: &mut usize, make: impl FnOnce() -> T) -> Option<T> {
 }
 
 /// Sums the estimated output weights of the visible geometry effects, starting from [`art_weight`]
-/// `weight`. Pucker & Bloat, Tweak, and Transform without copies preserve the weight. Zig Zag grows
-/// it by the ridge count plus two, and other effects use a growth factor of 64. The lines Scribble
-/// draws depend on the area and their spacing, so its work is counted as they are made
-/// ([`within_work`]). Returns `None` for an effect that reshapes those lines, as their number is not
-/// known ahead.
+/// `weight`. Pucker & Bloat, Tweak, and Transform without copies preserve the weight. A Transform with
+/// copies grows it by the number of copies plus one, Zig Zag by the ridge count plus two, and other
+/// effects use a growth factor of 64. The lines Scribble draws depend on the area and their spacing,
+/// so its work is counted as they are made ([`within_work`]). Returns `None` for an effect that
+/// reshapes those lines, as their number is not known ahead.
 fn reshaping_work(mut weight: usize, effects: &[Effect]) -> Option<usize> {
     let mut work = 0usize;
     let mut scribbled = false;
@@ -1245,7 +1337,8 @@ fn reshaping_work(mut weight: usize, effects: &[Effect]) -> Option<usize> {
                 scribbled = true;
                 1
             }
-            "distort.puckerBloat" | "distort.tweak" | "distort.transform" => 1,
+            "distort.puckerBloat" | "distort.tweak" => 1,
+            "distort.transform" => super::envelope::copies_by(std::slice::from_ref(e)).saturating_add(1),
             "distort.zigZag" => e.params["ridges"].as_f64().unwrap_or(4.0).clamp(0.0, 100.0) as usize + 2,
             _ => 64,
         };
@@ -2244,14 +2337,14 @@ impl BrushesRead {
     /// settings on `object`, a path or compound path of `parts` subpaths with the style's fills and
     /// strokes. `accepts` sees the settings the reader gives the strokes ([`own_settings`]), in
     /// style order, and can refuse them before any budget is spent. Returns `None` if `accepts`
-    /// refuses, the style can't be read, or a brush is missing. A stroke in Tints and Shades
-    /// needs comparison budget ([`shades_compare`]). A stroke that needs a check, on its own
-    /// ([`drawn_apart`]) or for the style's effects ([`checks_effects`]), also fails if the
-    /// check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to compare
-    /// ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when there
-    /// is other paint. Asked once for each path written, and
-    /// again for one taken out and written once more ([`Self::compare_back`]). The result says
-    /// whether the reader refuses the live style for its outline-dependent effects without a check.
+    /// refuses, a Transform copies a brushed stroke, the style can't be read, or a brush is missing.
+    /// A stroke in Tints and Shades needs comparison budget ([`shades_compare`]). A stroke that needs
+    /// a check, on its own ([`drawn_apart`]) or for the style's effects ([`checks_effects`]), also
+    /// fails if the check budget is spent ([`ChecksLeft`]), its settings are random, it is too thin to
+    /// compare ([`super::envelope::compares`]), or its brush pieces change no comparison pixels when
+    /// there is other paint. Asked once for each path written, and again for one taken out and written
+    /// once more ([`Self::compare_back`]). The result says whether the reader refuses the live style
+    /// for its outline-dependent effects without a check.
     pub fn style_reads(
         &mut self,
         parsed: &crate::import::ParsedStyle,
@@ -2278,7 +2371,8 @@ impl BrushesRead {
             }
             read.push(own);
         }
-        if !accepts(&read) {
+        // The copies that a Transform makes of a brushed stroke aren't written live.
+        if !accepts(&read) || (!read.is_empty() && super::envelope::copies_by(&st.effects) > 0) {
             return None;
         }
         // The random values follow from where the path is, and the reader moves the art to its first

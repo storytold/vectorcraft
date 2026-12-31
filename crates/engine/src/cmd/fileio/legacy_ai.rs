@@ -376,9 +376,10 @@ fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type
     (with_plain_templates(d), visible.map(with_plain_templates))
 }
 
-/// `d` with its template layers, those in symbols included, as ordinary layers.
+/// `d` with its template layers, those in symbols and pattern tiles included, as ordinary layers.
 fn with_plain_templates(mut d: Document) -> Document {
-    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
         make_templates_plain(Arc::make_mut(art));
     }
     d
