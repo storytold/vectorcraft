@@ -310,8 +310,8 @@ impl SaveOptions {
 }
 
 /// Is the document in `b` at most `limit` bytes as pretty-printed JSON, indented as a pretty file
-/// holds it? Serializing stops as soon as it is past the limit, so a large document costs no more
-/// than `limit` bytes of work.
+/// holds it? Serializing stops when a buffer of it passes the limit, so most of a large document is
+/// not serialized.
 fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
     struct Capped {
         left: usize,
@@ -326,7 +326,7 @@ fn pretty_size_at_most(b: &Body, limit: usize) -> bool {
         }
     }
     // The document is a member of the file's top-level object, indented one level more.
-    write_body(Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
+    write_body(&mut Indent { inner: Capped { left: limit }, on: true }, b.v1.as_ref(), &b.d, true).is_ok()
 }
 
 /// The document as [`save_to`] writes it, with the images it lists outside the document.
@@ -679,7 +679,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
     let mut images = None;
     if !blobs.is_empty() && (!o.profiles.is_empty() || o.pdf.is_some()) {
         let mut scan = KeyScan::new(std::io::sink());
-        write_body(std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan), v1.as_ref(), &d, pretty)?;
+        write_body(&mut scan, v1.as_ref(), &d, pretty).map_err(encode_err)?;
         images = Some(entries.images(&scan.keys, &mut out_blobs));
     }
     let profiles: BTreeMap<&str, Image> = o.profiles.iter().map(|(name, icc)| (name.as_str(), out_blobs.image(ICC_MIME, icc, false))).collect();
@@ -699,26 +699,7 @@ fn save_to_within(doc: &Document, o: &SaveOptions, limits: Limits, budget: Budge
         let mut scan = KeyScan::new(document);
         // Without blobs no key matters.
         scan.active = images.is_none() && !blobs.is_empty();
-        let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, &mut scan);
-        match v1.as_ref() {
-            Some(v) => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, v)
-                } else {
-                    serde_json::to_writer(&mut buffered, v)
-                }
-            }
-            None => {
-                if pretty {
-                    serde_json::to_writer_pretty(&mut buffered, &d)
-                } else {
-                    serde_json::to_writer(&mut buffered, &d)
-                }
-            }
-        }
-        .map_err(std::io::Error::other)?;
-        buffered.flush()?;
-        drop(buffered);
+        write_body(&mut scan, v1.as_ref(), &d, pretty)?;
         let used = std::mem::take(&mut scan.keys);
         Ok(images.unwrap_or_else(|| entries.images(&used, &mut out_blobs)))
     })
@@ -769,17 +750,21 @@ fn encode_err(e: impl std::fmt::Display) -> FormatError {
     FormatError::Encode(e.to_string())
 }
 
-/// The document's JSON: its version 1 form `v1`, else `d` (generic, not `dyn Write`: serde_json
-/// writes token by token).
-fn write_body(w: impl Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> Result<(), FormatError> {
+/// The document's JSON: its version 1 form `v1`, else `d`, through a buffer of [`JSON_CHUNK`] bytes.
+/// `w` is a `dyn Write`, because the program holds a copy of the code that writes a document for each
+/// type of writer.
+fn write_body(w: &mut dyn Write, v1: Option<&serde_json::Value>, d: &Document, pretty: bool) -> std::io::Result<()> {
+    let mut buffered = std::io::BufWriter::with_capacity(JSON_CHUNK, w);
     match v1 {
-        Some(v) => write_json(w, v, pretty),
-        None => write_json(w, d, pretty),
+        Some(v) => write_json(&mut buffered, v, pretty),
+        None => write_json(&mut buffered, d, pretty),
     }
+    .map_err(std::io::Error::other)?;
+    buffered.flush()
 }
 
-fn write_json(w: impl Write, v: &impl Serialize, pretty: bool) -> Result<(), FormatError> {
-    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }.map_err(encode_err)
+fn write_json(w: &mut std::io::BufWriter<&mut dyn Write>, v: &impl Serialize, pretty: bool) -> serde_json::Result<()> {
+    if pretty { serde_json::to_writer_pretty(w, v) } else { serde_json::to_writer(w, v) }
 }
 
 pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {

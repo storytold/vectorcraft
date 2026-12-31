@@ -311,17 +311,20 @@ it fetches from beside the wasm, `startup` (before the app starts), `background`
 (only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
-  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
-- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files
-  there, checking each one's SHA-256. A listed face the checkout lacks is skipped with a warning, as
-  in `build.rs`, so an older craft-fonts just means fewer fonts.
-- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, logging `web font …` for any
-  that fail. A request that gets no bytes for 30 seconds is ended (`font_download.rs`). When it brought
-  at least 64 KiB, the app asks at once for the rest of the file with a `Range` request; a server
-  without byte ranges sends the whole file again. Otherwise the fetch fails. The interface font stack
-  fetches its `startup` and `demand` faces again later and continues from the bytes that arrived. The
-  document font database does without a `startup` or `background` face until the page loads again. The
-  app checks each complete file against its SHA-256.
+  `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
+  `startup` and `demand` faces, with their URLs in `fonts/ui/`).
+- `cargo xtask web-fonts` (`xtask/src/web_fonts.rs`), the Trunk `post_build` hook, copies the files,
+  checking each one's SHA-256. The `startup` and `background` faces go to `fonts/<sha16>/`, and the
+  `startup` and `demand` faces to `fonts/ui/`. A listed face the checkout lacks is skipped with a
+  warning, as in `build.rs`, so an older craft-fonts just means fewer fonts.
+- `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, for documents from the URLs in
+  `WEB_FONTS` (without the `demand` faces) and for the interface from those in `SERVED_FONTS`. It logs
+  `web font …` for any document font that fails. A request that gets no bytes for 30 seconds is ended
+  (`font_download.rs`). When it brought at least 64 KiB, the app asks at once for the rest of the file
+  with a `Range` request; a server without byte ranges sends the whole file again. Otherwise the fetch
+  fails. The interface font stack fetches its `startup` and `demand` faces again later and continues
+  from the bytes that arrived. The document font database does without a `startup` or `background` face
+  until the page loads again. The app checks each complete file against its SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.

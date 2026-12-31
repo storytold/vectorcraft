@@ -27,6 +27,13 @@ pub(crate) enum EditValidation<'a> {
     },
 }
 
+/// The change an edit makes to the document, the selection and the Repeaters whose placed samples
+/// belong to it, returning the unselected objects to check.
+type EditClosure<'a> = Box<dyn FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<BTreeSet<NodeId>> + 'a>;
+
+/// Checks an edit at each [`EditValidation`] stage, and refuses it with an error.
+type EditValidator<'a> = &'a dyn Fn(EditValidation<'_>) -> Result<()>;
+
 /// One callback identifies the unselected objects to check, and the other validates the edit.
 struct EditChecks<U, V> {
     unselected: U,
@@ -983,6 +990,36 @@ impl Session {
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
         EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<impl FnOnce(&T) -> I, impl Fn(EditValidation<'_>) -> Result<()>>,
     ) -> Result<(T, Propagation, bool)> {
+        let mut value = None;
+        let (spread, snapped) = self.edit_compiled_once(
+            label,
+            rename,
+            trimmed,
+            mesh_effect,
+            Box::new(|doc, selection, placed| {
+                let made = f(doc, selection, placed)?;
+                let ids = unselected(&made).into_iter().collect();
+                value = Some(made);
+                Ok(ids)
+            }),
+            EditChecks { unselected: (), validate: &validate, keep_peer_profiles },
+        )?;
+        // Set by every edit that is not refused.
+        value.map(|value| (value, spread, snapped)).ok_or(EngineError::Cancelled)
+    }
+
+    /// The part of [`Self::edit_unwatched`] that is the same for every edit. It has no type parameters,
+    /// so the program holds it once and not once for each of the hundreds of closures it is called
+    /// with. `f` returns the unselected objects to check.
+    fn edit_compiled_once(
+        &mut self,
+        label: &str,
+        rename: Option<(&str, &str)>,
+        trimmed: Option<&[NodeId]>,
+        mesh_effect: MeshEffect<'_>,
+        f: EditClosure<'_>,
+        EditChecks { unselected: (), validate, keep_peer_profiles }: EditChecks<(), EditValidator<'_>>,
+    ) -> Result<(Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -1031,7 +1068,7 @@ impl Session {
             held_keys: held_keys.as_ref(),
             keep_peer_profiles,
         };
-        let result = edited.and_then(|v| {
+        let result = edited.and_then(|mut edited| {
             let settled =
                 settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
@@ -1039,7 +1076,6 @@ impl Session {
             (spread, snapped) = (settled.spread, settled.snapped);
             // Each object is measured once, however many of its points the edit names, and `settle`
             // has measured the selected ones.
-            let mut edited: BTreeSet<NodeId> = unselected(&v).into_iter().collect();
             if !edited.is_empty() {
                 for id in &st.selection.objects {
                     edited.remove(id);
@@ -1064,15 +1100,15 @@ impl Session {
                 st.inline_resolved = settled.inline;
                 wrap_warnings = settled.wrap_warnings;
             }
-            Ok(v)
+            Ok(())
         });
         let r = match result {
-            Ok(v) if !commit => {
+            Ok(()) if !commit => {
                 st.doc = before;
                 st.selection = before_sel;
-                Ok(v)
+                Ok(())
             }
-            Ok(v) => {
+            Ok(()) => {
                 // The clips are settled: the next edit starts from none.
                 if st.doc.has_clipping_records() {
                     Arc::make_mut(&mut st.doc).clear_clipping_records();
@@ -1133,7 +1169,7 @@ impl Session {
                     }
                 }
                 st.record_swatch_edits(&swatch_edits);
-                Ok(v)
+                Ok(())
             }
             Err(e) => {
                 st.doc = before;
@@ -1151,7 +1187,7 @@ impl Session {
         if r.is_ok() && self.depth == 0 && !self.in_tool_actions {
             self.trim_histories();
         }
-        r.map(|value| (value, spread, snapped))
+        r.map(|()| (spread, snapped))
     }
 
     /// [`Session::edit`] with the step named `template`, its `{name}` placeholder filled with `name`
@@ -4075,7 +4111,26 @@ fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::Session;
+    use super::{EngineError, Session};
+
+    #[test]
+    fn an_edit_returns_its_value_and_keeps_only_a_change() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+        let start = s.doc().unwrap().doc.title.clone();
+        let mut edit = |title: &str, end: fn() -> super::Result<(i32, bool)>| {
+            let value = s.edit_with_placed_backdrops_if_changed("Rename", |doc, _, _| {
+                doc.title = title.to_owned();
+                end()
+            });
+            let st = s.doc().unwrap();
+            (value.ok(), st.doc.title.clone(), st.history.undo.len() - steps)
+        };
+        assert_eq!(edit("Unchanged", || Ok((7, false))), (Some(7), start.clone(), 0));
+        assert_eq!(edit("Refused", || Err(EngineError::Cancelled)), (None, start, 0));
+        assert_eq!(edit("Changed", || Ok((8, true))), (Some(8), "Changed".to_owned(), 1));
+    }
 
     #[test]
     fn reply_warnings_skips_empty_and_non_string_details() {
