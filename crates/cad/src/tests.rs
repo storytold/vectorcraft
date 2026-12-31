@@ -3193,7 +3193,9 @@ fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
 #[test]
 fn export_bytes_match_shared_writer_goldens() {
     use std::path::PathBuf;
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    // The crate's folder where the test runs, which a test archive can take to another machine.
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let dir = PathBuf::from(krate).join("tests/data");
     let cases: [(&str, DxfVersion, Document); 2] =
         [("shapes_r12.dxf", DxfVersion::R12, shapes_doc()), ("shapes_r2018.dxf", DxfVersion::R2018, shapes_doc())];
     for (name, version, doc) in cases {

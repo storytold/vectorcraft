@@ -2049,7 +2049,7 @@ mod tests {
 
     #[test]
     fn the_rows_apply_only_to_the_repository_with_the_table() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(TABLE).is_file(), "the check does nothing when {TABLE} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         let found = check(&root, &[TABLE.to_owned()]);

@@ -896,6 +896,12 @@ pub(crate) fn wrapped_as_stored(doc: &Document) -> bool {
     })
 }
 
+/// Whether all wrapped type of `doc` is known to have the shapes the wrap objects give it now. False also
+/// when there is too much of it to tell, or some of it in stored art or opacity masks.
+pub(crate) fn wrapped_now(doc: &Document) -> bool {
+    !super::repeater::stored_art_has_wrap(doc) && (vectorcraft_doc::text::wrap_copy_units(doc) == 0 || wrapped_as_stored(doc))
+}
+
 /// Re-resolve the wrap shapes of every area text object (called after each edit). False when some type
 /// keeps shapes that no longer fit ([`lay_out_wrapped`]).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {

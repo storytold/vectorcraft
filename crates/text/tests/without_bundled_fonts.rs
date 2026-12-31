@@ -27,7 +27,9 @@ fn fonts_come_from_the_embedder() {
     }
     // The embedder adds its fonts: text lays out in them, and a family the database lacks (the
     // default style's Source Sans 3 too) falls back to them.
-    let font = |file: &str| std::fs::read(format!("{}/../../assets/fonts/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    // The crate's folder where the test runs, which a test archive can take to another machine.
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let font = |file: &str| std::fs::read(std::path::Path::new(&krate).join("../../assets/fonts").join(file)).unwrap();
     assert_eq!(db.add_font(font("Inter-Regular.ttf")), 1);
     assert!(db.families().iter().any(|f| f == "Inter"));
     if CRAFT_FONTS.is_empty() {

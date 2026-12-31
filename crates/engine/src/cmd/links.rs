@@ -238,6 +238,8 @@ struct Group {
     place: Option<String>,
     /// The stored relative paths of the objects that belong to the group ([`Showing::relatives`]).
     relatives: Option<Arc<BTreeSet<Option<String>>>>,
+    /// The objects outside the layer tree that keep what they show ([`Showing::left_out`]).
+    left_out: Arc<BTreeSet<u64>>,
 }
 
 /// A link as it is stored: its path and its relative path.
@@ -265,7 +267,7 @@ impl Group {
 
     /// What the group's objects show.
     fn showing(&self) -> Showing {
-        Showing { path: self.link.path.clone(), key: self.key.clone(), relatives: self.relatives.clone() }
+        Showing { path: self.link.path.clone(), key: self.key.clone(), relatives: self.relatives.clone(), left_out: self.left_out.clone() }
     }
 }
 
@@ -277,6 +279,8 @@ struct Showing {
     key: String,
     /// The links' stored relative paths. `None` when the file is the same one for every relative path.
     relatives: Option<Arc<BTreeSet<Option<String>>>>,
+    /// The ids of objects that do not count, as their file was read later.
+    left_out: Arc<BTreeSet<u64>>,
 }
 
 /// What tells links apart ([`groups_apart`]), by their stored path and relative path.
@@ -568,6 +572,7 @@ fn groups_where(
                 matched: None,
                 place,
                 relatives: None,
+                left_out: Arc::default(),
             });
             out.len() - 1
         });
@@ -2806,10 +2811,33 @@ fn install_read(
 fn shows(n: &Node, what: &Showing, document: bool) -> bool {
     linked(n).is_some_and(|(link, key, shown)| {
         shown.is_some() == document
+            && !what.left_out.contains(&n.id.0)
             && key == what.key
             && link.path == what.path
             && what.relatives.as_ref().is_none_or(|relatives| relatives.contains(&link.relative))
     })
+}
+
+/// The objects of `d` outside the layer tree that an update of `groups` reads again too, though it does not
+/// name them: those that show the content of one ([`Group::showing`]).
+fn shown_elsewhere<'a>(d: &Document, groups: impl Iterator<Item = &'a Group>) -> Vec<u64> {
+    let mut by_content: BTreeMap<(&str, &str), Vec<(Showing, &Group)>> = BTreeMap::new();
+    for g in groups {
+        by_content.entry((&g.link.path, &g.key)).or_default().push((g.showing(), g));
+    }
+    let mut out = vec![];
+    if by_content.is_empty() {
+        return out;
+    }
+    with_brush_art(d).visit_stored(|n, place| {
+        let Some((link, key, _)) = linked(n).filter(|_| !place.in_layers() && n.id.0 != 0) else { return };
+        let leads = |g: &Group| g.document.is_none() || g.matched.as_ref().is_none_or(|links| links.contains(&stored_link(link)));
+        let mut alike = by_content.get(&(link.path.as_str(), key)).into_iter().flatten();
+        if alike.any(|(what, g)| shows(n, what, g.document.is_some()) && leads(g)) {
+            out.push(n.id.0);
+        }
+    });
+    out
 }
 
 /// Does `n`, an object outside the layer tree, take the image installed for `nested`, the ids there
@@ -4758,15 +4786,18 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         let row = rows(std::iter::once(&g), base.doc);
         let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
         let eps_preview = keep_eps_preview(low_res_proxy_eps, &g, d);
-        // Read by an earlier read of the document. A placed document can show its saved preview there unread.
-        let was_read = first.is_some_and(|doc| {
-            let mut shown = g.ids.iter().filter_map(|id| first_links.get(id));
-            shown.any(|first| !is_unread(doc, &first.link, &first.key, first.document.is_some()))
+        // Those that an earlier read of the document read. A placed document can show its saved preview there unread.
+        let read_first = first.map_or_else(Vec::new, |doc| {
+            let mut shown: Vec<&Group> = g.ids.iter().filter_map(|id| first_links.get(id).copied()).collect();
+            shown.retain(|first| !is_unread(doc, &first.link, &first.key, first.document.is_some()));
+            shown
         });
+        let was_read = !read_first.is_empty();
         let (status, mut found) = match find_file(&g, base) {
-            // Its bytes are not read to compare them either.
-            Some(f) if (unread || (stale(d, &g) && !eps_preview)) && !reads.room.admits(&g, &f) => {
-                leave_unread(&g, &f, was_read, false, row, &mut out, &mut reads.room);
+            // Its bytes are compared only with those of an earlier read, after which the file can have changed again.
+            Some(mut f) if (unread || (stale(d, &g) && !eps_preview)) && !reads.room.admits(&g, &f) => {
+                let shows_it = was_read && all_show_file(read_first.into_iter(), &mut f);
+                leave_unread(&g, &f, shows_it, was_read && !shows_it, row, &mut out, &mut reads.room);
                 continue;
             }
             Some(f) => compare_file(&g, f, None),
@@ -5583,6 +5614,7 @@ fn update_where(
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
+    let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
     let mut ahead = ahead.filter(|read| read.follows(st, &policies, ids.as_deref()));
     let included = |g: &Group| path.is_none_or(|p| g.document.is_some() && g.link.path == p);
     let places = match &mut ahead {
@@ -5590,23 +5622,29 @@ fn update_where(
         None => FilePlaces::find(&st.doc, ids.as_deref(), LinkBase::of(st), &included),
     };
     // The objects that already show their files as those are.
-    let mut unchanged = vec![];
+    let mut unchanged: Vec<Group> = vec![];
     for mut file in FileToUpdate::all(&st.doc, ids.as_deref(), &places, &policies, &included) {
         let updated = match ahead.as_mut().and_then(|ahead| ahead.take(&file)) {
             Some(updated) => updated,
             None => file.read(LinkBase::of(st), asked, &mut image_reads)?,
         };
         file.group.matched.clone_from(&matched);
+        file.group.left_out.clone_from(&left_out);
         for (group, updated) in file.parts(updated.len()).into_iter().zip(updated) {
             match updated {
                 Updated::Missing => missing.extend(ids_json(&group.ids)),
-                Updated::Unchanged => unchanged.extend(group.ids.iter().map(|id| id.0)),
+                Updated::Unchanged => unchanged.push(group),
                 Updated::Read(read) => reads.push((group, *read)),
                 Updated::Refused(why) => warnings.push(why),
             }
         }
     }
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
+    // All the objects whose files were read, for a look that reads those files too meanwhile.
+    let mut looked_at: BTreeSet<u64> = updated.iter().copied().chain(unchanged.iter().flat_map(|g| ids_json(&g.ids))).collect();
+    if s.notes_newer_updates() {
+        looked_at.extend(shown_elsewhere(&st.doc, reads.iter().map(|(g, _)| g).chain(&unchanged)));
+    }
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     for note in reads.iter().flat_map(|(g, read)| new_document_notes(g.document.is_some(), read)) {
@@ -5638,7 +5676,7 @@ fn update_where(
     warnings.extend(read_notes.profiles.warnings());
     warnings.extend(read_notes.colors.warnings());
     clear_markers(s, &updated)?;
-    s.note_newer_updates(updated.iter().copied().chain(unchanged));
+    s.note_newer_updates(looked_at.into_iter());
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

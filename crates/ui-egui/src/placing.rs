@@ -871,12 +871,14 @@ fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLin
         return;
     }
     match r {
-        Ok(Read::Changed(read, mut followed)) => {
+        Ok(Read::Changed(mut read, mut followed)) => {
             let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
             if !newer.is_disjoint(followed.objects()) {
                 app.session.look_again(&changed);
                 followed.leave_out(&newer);
             }
+            // Nor through another object that shows the same file.
+            read.leave_out(newer);
             app.session.hand_in_update(Some(*read));
             let r = app.session.update_changed_links(changed, &followed, &lost);
             app.session.hand_in_update(None);

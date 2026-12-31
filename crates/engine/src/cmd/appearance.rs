@@ -2645,10 +2645,10 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let own = picked.own_characters(id);
         run_attrs(st, own.unwrap_or(&source_rows), &attrs.appearance, own.is_some());
         if attrs.appearance.fill.color {
-            st.fill = super::gradient::unplaced_in_shape(&st.fill);
+            st.fill = super::gradient::fitted_to_labels(&st.fill);
         }
         if attrs.appearance.stroke.color {
-            st.stroke = super::gradient::unplaced_in_shape(&st.stroke);
+            st.stroke = super::gradient::fitted_to_labels(&st.stroke);
         }
     };
     // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options

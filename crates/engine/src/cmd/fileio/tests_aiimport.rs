@@ -1096,6 +1096,15 @@ fn an_edited_thread_keeps_its_saved_references_beside_a_copy_that_cannot_measure
         assert_eq!(now, then, "{id:?}");
         assert_eq!(now.0, &saved, "{id:?}");
     }
+
+    // So does a frame that takes the text of the others in its thread.
+    let parts = [a, b].map(|id| imported_frame(&before, id));
+    let mut whole = parts[0].clone();
+    whole.runs.extend(parts[1].runs.iter().cloned());
+    let taken = load::in_story_fonts(&before, &parts, parts[0], whole);
+    assert_eq!(taken.plain_text(), format!("{story}mn"));
+    assert_eq!(taken.file_fonts_in_use().len(), 0, "the frame has other text than the references were made for");
+    assert_eq!(taken.file_fonts, parts[0].file_fonts);
 }
 
 /// A subset that has é only as a part of its éf ligature does not take a story with é alone from the

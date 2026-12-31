@@ -250,6 +250,13 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
+    /// The steps of the batch that the open interaction previews that give an SVG filter's origin: their index,
+    /// their params, and those with the origin relative to the object they ran on
+    /// ([`cmd::actionstudio::relative_effect_params`]). Dropped with that preview, and once its commit is recorded.
+    preview_effect_origins: Vec<(usize, Value, Value)>,
+    /// Set while the `links.update` runs that a requested look at the linked files ends with
+    /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
+    updating_changed_links: bool,
     /// Set when a command that draws a shape was journaled outside saved steps
     /// ([`Session::take_shape_drawn`]).
     shape_drawn: bool,
@@ -733,9 +740,10 @@ pub struct Session {
     pub(crate) font_search: Option<cmd::fontfiles::FontSearch>,
     /// Open documents whose Type selection ended during font reflow before a caller could report it.
     font_reflow_selection_lost: std::collections::HashSet<u64>,
-    /// Open documents whose area type kept the wrap shapes it had when their type was last measured, each
-    /// with its warning ([`Session::take_type_wrap_warning`]).
-    type_wrap_warnings: std::collections::HashMap<u64, &'static str>,
+    /// Open documents whose area type kept the wrap shapes it had when their type was measured, each
+    /// with its warning ([`Session::take_type_wrap_warning`]). A Revert that replaces the document leaves
+    /// its warning behind.
+    type_wrap_warnings: std::collections::HashMap<action_art::DocumentKey, &'static str>,
     /// The last search for the files of linked images and placed documents (`links.findFiles`),
     /// until another starts; dropping it stops it.
     pub(crate) link_search: Option<cmd::linkfiles::LinkSearch>,

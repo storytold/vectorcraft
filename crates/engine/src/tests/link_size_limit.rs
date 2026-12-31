@@ -343,4 +343,11 @@ fn a_changed_placed_document_stays_as_the_first_read_updated_it() {
     let change = || assert_ne!(std::fs::copy(&next, &art).unwrap(), 0);
     let r = opened_in_two_reads(&doc, true, [u64::MAX, 0], change);
     assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 1, 0], 1), "{r}");
+
+    // So is one of which the document knew only a preview.
+    save_tagged_with_placed(&doc, &art, true);
+    save_linking(&next, &[]);
+    let change = || assert_ne!(std::fs::copy(&next, &art).unwrap(), 0);
+    let r = opened_in_two_reads(&doc, true, [u64::MAX, 0], change);
+    assert_eq!(listed_and_named(&r, "art.vectorcraft"), ([0, 1, 0], 1), "{r}");
 }
