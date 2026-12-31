@@ -48,6 +48,9 @@ const TURN_STRETCHES: usize = 16;
 /// of its length, to tell a path that runs straight there from a curve that passes through.
 const CENTER_LOOK: f64 = 0.06;
 
+/// The number of distances to try, halving the distance each time.
+const CENTER_LOOK_STEPS: usize = 6;
+
 /// How far to sample on either side, as a fraction of the path length, to find short straight spans.
 const CENTER_NEAR_LOOK: f64 = 0.002;
 
@@ -69,8 +72,14 @@ fn center_curve_lean(s: f64, length: f64, center: Point, here: Option<(Vec2, f64
         let (lean, dir) = at(s);
         lean.filter(|&(_, sine)| sine >= GRAVITY_MIN_SINE).map(|(down, _)| down.dot(dir) < 0.0)
     };
-    let look = CENTER_LOOK * length;
-    Some((leans_back(s - look)?, leans_back(s + look)?))
+    let mut look = CENTER_LOOK * length;
+    for _ in 0..CENTER_LOOK_STEPS {
+        if let (Some(before), Some(after)) = (leans_back(s - look), leans_back(s + look)) {
+            return Some((before, after));
+        }
+        look *= 0.5;
+    }
+    None
 }
 
 /// The point of `ap` at `s` along it, held within `stretch`, and the unit vector down the vertical
@@ -1503,6 +1512,23 @@ mod tests {
             let dir = ap.at(s).1;
             assert!(down.cross(dir).abs() < 0.05, "{i} pt from the middle: {down:?} along {dir:?}");
             assert!(down.dot(first) > 0.9, "{i} pt from the middle: {down:?}, in the middle {first:?}");
+        }
+    }
+
+    #[test]
+    fn bent_edges_lie_flat_at_a_center_crossing_between_long_straight_tails() {
+        let mut path = BezPath::new();
+        path.move_to((-1000.0, 0.0));
+        path.line_to((-30.0, 0.0));
+        path.curve_to((-10.0, -40.0), (10.0, 40.0), (30.0, 0.0));
+        path.line_to((1000.0, 0.0));
+        let ap = ArcPath::new(&PathData::from_bezpath(&path));
+        let middle = ap.len() * 0.5;
+        for offset in [-0.05, 0.0, 0.05] {
+            let s = middle + offset;
+            let (_, down) = bend_edge(&ap, s, BendEdges::Center(Point::ZERO), None);
+            let dir = ap.at(s).1;
+            assert!(down.cross(dir).abs() < 0.05, "{offset} pt from the middle: {down:?} along {dir:?}");
         }
     }
 
