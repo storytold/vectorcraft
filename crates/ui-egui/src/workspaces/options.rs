@@ -6,6 +6,9 @@
 //! [`UiState::shared_options`] keeps the shared one, which comes back when a workspace that does not set it becomes
 //! current. A View switch or a shortcut set chosen meanwhile changes the current workspace alone, as the rulers do.
 
+use std::collections::HashMap;
+
+use craft::keymap::Profiles;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::prefscmds;
@@ -131,25 +134,143 @@ pub fn current(ui: &UiState) -> WorkspaceOptions {
     options
 }
 
-/// Keep the selected shortcut set until Reset if the current workspace sets its own.
+/// The shortcut sets named beside the one in use: the current workspace's own and the shared one.
+#[derive(Clone, Debug, PartialEq)]
+struct SetNames {
+    workspace: Option<String>,
+    shared: Option<String>,
+}
+
+impl SetNames {
+    fn of(ui: &UiState) -> Self {
+        Self { workspace: ui.workspace_options.shortcut_set.clone(), shared: ui.shared_options.shortcut_set.clone() }
+    }
+
+    fn put(self, ui: &mut UiState) {
+        (ui.workspace_options.shortcut_set, ui.shared_options.shortcut_set) = (self.workspace, self.shared);
+    }
+
+    /// The set `name` was selected in place of `previous`. It becomes the workspace's if that sets its own, else the
+    /// shared one, whose name is kept here while a switch to it waits.
+    fn select(&mut self, name: &str, previous: &str) {
+        if let Some(own) = &mut self.workspace {
+            self.shared.get_or_insert_with(|| previous.to_owned());
+            name.clone_into(own);
+        } else if let Some(shared) = &mut self.shared {
+            name.clone_into(shared);
+        }
+    }
+}
+
+/// Keep the selected shortcut set: until Reset if the current workspace sets its own, else as the shared one.
 pub(crate) fn keep_selected_set(ui: &mut UiState, previous: &str) {
-    if let Some(name) = &mut ui.workspace_options.shortcut_set {
-        ui.shared_options.shortcut_set.get_or_insert_with(|| previous.to_owned());
-        ui.shortcut_sets.active_name(&BUILTINS).clone_into(name);
+    let mut names = SetNames::of(ui);
+    names.select(ui.shortcut_sets.active_name(&BUILTINS), previous);
+    names.put(ui);
+}
+
+/// What Cancel in Keyboard Shortcuts goes back to: the sets as the dialog opened or as its last Save left them, and
+/// the names of the workspace's set and the shared one then. A name that changed outside the dialog since, as another
+/// workspace became current, is the one to go back to.
+pub(crate) struct CancelPoint {
+    sets: Profiles,
+    names: SetNames,
+    /// The current workspace and the names as the dialog's last pass left them.
+    workspace: String,
+    seen: SetNames,
+    /// For each workspace left since that point: the name to go back to and the one it was left with.
+    left: HashMap<String, (Option<String>, Option<String>)>,
+    /// The sets renamed since that point, old name and new.
+    renamed: Vec<(String, String)>,
+}
+
+impl CancelPoint {
+    /// The point of a dialog that opens now.
+    pub(crate) fn new(ui: &UiState) -> Self {
+        let names = SetNames::of(ui);
+        let workspace = ui.workspaces.set.current.clone();
+        Self { sets: ui.shortcut_sets.clone(), names: names.clone(), workspace, seen: names, left: HashMap::new(), renamed: Vec::new() }
+    }
+
+    /// Whether `sets` differ from those to go back to, as they do after a Save. An edited shortcut alone is in no set.
+    pub(crate) fn sets_changed(&self, sets: &Profiles) -> bool {
+        self.sets != *sets
+    }
+
+    /// Take the names that changed since the dialog's last pass. Run before each pass.
+    pub(crate) fn refresh(&mut self, ui: &UiState) {
+        let now = SetNames::of(ui);
+        let current = &ui.workspaces.set.current;
+        if self.workspace != *current {
+            let left = std::mem::replace(&mut self.workspace, current.clone());
+            self.left.insert(left, (self.names.workspace.take(), self.seen.workspace.take()));
+            // A workspace that comes back as it was left still goes back to its earlier name.
+            let earlier = self.left.remove(current).filter(|(_, seen)| *seen == now.workspace);
+            self.names.workspace = earlier.map_or_else(|| now.workspace.clone(), |(name, _)| name);
+        } else if self.seen.workspace != now.workspace {
+            self.names.workspace.clone_from(&now.workspace);
+        }
+        if self.seen.shared != now.shared {
+            self.names.shared.clone_from(&now.shared);
+        }
+        self.seen = now;
+    }
+
+    /// Cancel closed the dialog: put the names back, those of renamed sets in every workspace.
+    pub(crate) fn restore(&mut self, ui: &mut UiState) {
+        self.names.clone().put(ui);
+        for (from, to) in self.renamed.drain(..).rev() {
+            rename_in_workspaces(ui, &to, &from);
+        }
+        self.names = SetNames::of(ui);
+        self.seen = self.names.clone();
+    }
+
+    /// A pass that Cancel did not end, before which the sets had the names `before`: follow a set it renamed and keep
+    /// the one it `selected` in place of `previous`. `on_cancel` are the sets that Cancel would bring back now, when
+    /// they can be others: others than before mean that the pass saved.
+    pub(crate) fn keep(&mut self, ui: &mut UiState, before: &[String], selected: bool, previous: &str, on_cancel: Option<Profiles>) {
+        if let Some((from, to)) = follow_renamed_set(ui, before) {
+            for (_, seen) in self.left.values_mut().filter(|(_, seen)| seen.as_ref() == Some(&from)) {
+                *seen = Some(to.clone());
+            }
+            self.renamed.push((from, to));
+        }
+        if selected {
+            keep_selected_set(ui, previous);
+        }
+        if let Some(sets) = on_cancel.filter(|sets| *sets != self.sets) {
+            // Save Changes saves the set that was in use and then selects another. A built-in set's edits become a copy.
+            self.names = self.seen.clone();
+            let saved = sets.active_name(&BUILTINS);
+            if saved != previous {
+                self.names.select(saved, previous);
+            }
+            self.sets = sets;
+            self.left.clear();
+            self.renamed.clear();
+        }
+        self.seen = SetNames::of(ui);
     }
 }
 
 /// The names of the shortcut sets were `before`, and Keyboard Shortcuts has run since: when it renamed a set, the
-/// workspaces that use it and the shared set follow to its new name.
-pub(crate) fn follow_renamed_set(ui: &mut UiState, before: &[String]) {
+/// workspaces that use it and the shared set follow to its new name. Gives the old name and the new one.
+fn follow_renamed_set(ui: &mut UiState, before: &[String]) -> Option<(String, String)> {
     let after = ui.shortcut_sets.names(&BUILTINS);
     let mut gone = before.iter().filter(|name| !after.contains(name));
     let mut new = after.iter().filter(|name| !before.contains(name));
-    let (Some(from), Some(to), None, None) = (gone.next(), new.next(), gone.next(), new.next()) else { return };
+    let (Some(from), Some(to), None, None) = (gone.next(), new.next(), gone.next(), new.next()) else { return None };
+    rename_in_workspaces(ui, from, to);
+    Some((from.clone(), to.clone()))
+}
+
+/// Name the shortcut set `to` in every workspace that names `from`, and as the shared set.
+fn rename_in_workspaces(ui: &mut UiState, from: &str, to: &str) {
     let records = ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut()).map(|record| &mut record.options);
     for options in records.chain([&mut ui.workspace_options, &mut ui.shared_options]) {
-        if options.shortcut_set.as_ref() == Some(from) {
-            options.shortcut_set = Some(to.clone());
+        if options.shortcut_set.as_deref() == Some(from) {
+            options.shortcut_set = Some(to.to_owned());
         }
     }
 }
@@ -393,6 +514,14 @@ mod tests {
         VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default())
     }
 
+    /// The app after its window's first frame, which `shortcuts.set` takes the commands from.
+    fn drawn_app() -> VectorcraftApp {
+        let mut app = crate::testing::windowed(app());
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        app
+    }
+
     fn views(app: &VectorcraftApp) -> [bool; 6] {
         let mut view = app.ui.view.clone();
         VIEW_OPTIONS.each_ref().map(|row| *(row.view)(&mut view))
@@ -596,7 +725,7 @@ mod tests {
     /// others is in use again after a switch.
     #[test]
     fn a_workspaces_shortcut_set_is_in_use_only_there() {
-        let mut app = app();
+        let mut app = drawn_app();
         app.ui.shortcut_sets.save_as("Drawing", Overrides::new(), &BUILTINS).unwrap();
         app.run("shortcuts.set", json!({"id": "object.group", "shortcut": "Cmd+Alt+Shift+F10", "force": true})).unwrap();
         let drawing = app.shortcut_overrides.clone();
@@ -619,7 +748,7 @@ mod tests {
     /// A window adopting settings uses the saved keys even when the workspace and shared sets have the same name.
     #[test]
     fn adopted_settings_refresh_the_shortcut_set_in_use() {
-        let mut other = app();
+        let mut other = drawn_app();
         other.ui.shortcut_sets.save_as("Shared", Overrides::new(), &BUILTINS).unwrap();
         other.run("shortcuts.set", json!({"id": "object.group", "shortcut": "Cmd+Alt+Shift+F10", "force": true})).unwrap();
         set(&mut other, &json!({"shortcutSet": "Shared"})).unwrap();

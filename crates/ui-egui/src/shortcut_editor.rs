@@ -30,6 +30,7 @@ use crate::menus::{Node, opt_text};
 use crate::shortcut_sheet::PageSize;
 use crate::shortcuts::switches;
 use crate::type_editing::{TypeEditorCommand, copied_command};
+use crate::workspaces::options::CancelPoint;
 use crate::{VectorcraftApp, menus};
 
 mod params_doc;
@@ -1595,6 +1596,8 @@ pub(crate) struct ShortcutsDialogState {
     pub pending_import: Option<String>,
     /// The set under review, for the answers the review reports.
     pub reviewed: Option<ForeignSet>,
+    /// The sets and the names of the sets in use that Cancel goes back to, from the first [`show`] of the dialog.
+    cancel_point: Option<CancelPoint>,
 }
 
 /// Opens Keyboard Shortcuts on the Tools tab, with the Hold Shortcuts preferences.
@@ -1610,6 +1613,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
         pending_review: None,
         pending_import: None,
         reviewed: None,
+        cancel_point: None,
     }));
 }
 
@@ -1715,6 +1719,18 @@ fn leave_deleted_set(keymap: &mut Keymap, sets: &mut Profiles, shared: &mut Stri
     keymap.set_overrides(sets.active_overrides(&BUILTINS).clone());
 }
 
+/// The sets that Cancel would bring back now, those of the last Save or of the start, or `None` once Cancel has closed
+/// the dialog. Cancel after a Save reports [`Outcome::Ok`] as OK does, so this runs Cancel on a copy: only a dialog that
+/// Cancel has not closed still has a hold setting to put back.
+fn sets_on_cancel(ui: &egui::Ui, keymap: &Keymap, sets: &Profiles, state: &DialogState, options: &Options) -> Option<Profiles> {
+    let (mut keymap, mut sets, mut state) = (keymap.clone(), sets.clone(), state.clone());
+    // No dialog opens with this delay range.
+    let unset = HoldSetting::new(false, 0.0, 0.0..=0.0);
+    let mut hold = unset.clone();
+    dialog(&mut keymap, &mut sets, &mut hold, options).cancel(ui, &mut state);
+    (hold != unset).then_some(sets)
+}
+
 /// Keyboard Shortcuts for this pass, while it is open: the review or the set waiting for it, the
 /// dialog, and what it reports.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -1729,7 +1745,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         current.keymap = Some(fresh);
         current.window = Some(window);
     }
-    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, .. } = &mut *current else {
+    let ShortcutsDialogState { state, keymap: Some(keymap), hold, pending_review, pending_import, reviewed, cancel_point, .. } = &mut *current else {
         // The window's keymap comes with its first frame: the dialog shows from the next.
         app.shortcuts_dialog = Some(current);
         return;
@@ -1756,6 +1772,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         }
         app.shortcuts_pinned = Some(active);
     }
+    let cancel_point = cancel_point.get_or_insert_with(|| CancelPoint::new(&app.ui));
+    cancel_point.refresh(&app.ui);
+    let sets = &mut app.ui.shortcut_sets;
+    // Before an import, which selects the set it adds.
+    let names = sets.names(&BUILTINS);
+    let before_show = sets.active_name(&BUILTINS).to_string();
     if let Some((set, import)) = pending_review.take() {
         *reviewed = Some(set.clone());
         dialog(keymap, sets, hold, &options).review_import(ui, state, set, import);
@@ -1772,13 +1794,16 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         )))
     });
     read_keyed_value_commands(keymap);
-    let names = sets.names(&BUILTINS);
-    let before_show = sets.active_name(&BUILTINS).to_string();
     let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
+    let closed = matches!(outcome, Some(Outcome::Ok | Outcome::Cancel));
+    let asks_cancel = closed || (outcome.is_some() && cancel_point.sets_changed(sets));
+    let on_cancel = if asks_cancel { sets_on_cancel(ui, keymap, sets, state, &options) } else { None };
+    let cancelled = closed && on_cancel.is_none();
     let mut selected_another = false;
     if sets.active_name(&BUILTINS) != before_show {
         selected_another = sets.get(&before_show, &BUILTINS).is_some();
-        if let Some(shared) = &mut app.ui.shared_options.shortcut_set {
+        // Cancel removes the sets added in the dialog: that deletes none.
+        if let Some(shared) = app.ui.shared_options.shortcut_set.as_mut().filter(|_| !cancelled) {
             leave_deleted_set(keymap, sets, shared, &names);
         }
         migrate_dialog_set(keymap, sets);
@@ -1798,12 +1823,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
     let setting = hold.clone();
     let reviewed = if matches!(outcome, Some(Outcome::Remembered { .. })) { reviewed.take() } else { None };
+    if cancelled {
+        cancel_point.restore(&mut app.ui);
+    } else {
+        cancel_point.keep(&mut app.ui, &names, selected_another, &before_show, on_cancel);
+    }
     if state.is_open() {
         app.shortcuts_dialog = Some(current);
-    }
-    crate::workspaces::options::follow_renamed_set(&mut app.ui, &names);
-    if selected_another {
-        crate::workspaces::options::keep_selected_set(&mut app.ui, &before_show);
     }
     match outcome {
         Some(Outcome::Ok) => {
