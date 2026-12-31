@@ -4778,7 +4778,7 @@ fn moved_by_effects(n: &Node) -> bool {
         if let Some(params) = plain.params.as_object_mut() {
             params.insert("patterns".into(), false.into());
         }
-        e.params["objects"].as_bool() == Some(false)
+        !vectorcraft_doc::random_transform::flag(&e.params, "objects", true)
             || vectorcraft_effects::transform_translation(&plain).is_some_and(|(by, _)| by == craft_geom::Vec2::ZERO)
     };
     let moves = |effects: &[vectorcraft_doc::Effect]| {
@@ -6213,6 +6213,19 @@ mod candidate_tests {
     use vectorcraft_doc::ImageObject;
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
+
+    /// A Transform with Transform Objects off leaves the path where it is, also when the switch is stored
+    /// as a number.
+    #[test]
+    fn a_transform_moves_a_path_as_its_objects_switch_says() {
+        for (objects, moved) in [(serde_json::json!(1), true), (serde_json::json!(0), false), (serde_json::json!(false), false)] {
+            let path = PathData::single(craft_geom::SubPath::polyline(&[(0.0, 0.0), (90.0, 0.0)].map(craft_geom::Point::from), false));
+            let mut n = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            let params = serde_json::json!({"moveH": 30.0, "objects": objects});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            assert_eq!(moved_by_effects(&n), moved, "{objects}");
+        }
+    }
 
     #[test]
     fn exhausted_story_line_work_leaves_the_file_to_its_page() {

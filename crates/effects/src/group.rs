@@ -3982,7 +3982,7 @@ fn tidied(path: PathData, options: &PathfinderEffectOptions) -> PathData {
 }
 
 fn mixing_rate(params: &Value) -> f64 {
-    params.get("mixingRate").and_then(|v| v.as_f64()).filter(|r| r.is_finite() && *r > 0.0 && *r <= 100.0).map(|r| r / 100.0).unwrap_or(0.5)
+    crate::util::number(params, "mixingRate").filter(|r| *r > 0.0 && *r <= 100.0).map_or(0.5, |r| r / 100.0)
 }
 
 fn fill_cmyk(src: &Node) -> Option<[f32; 4]> {

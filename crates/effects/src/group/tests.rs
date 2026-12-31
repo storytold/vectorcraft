@@ -432,6 +432,9 @@ fn soft_mix_weighs_the_fill_behind_by_the_rate_and_drops_strokes() {
         let mut g = two_overlapping_cmyk_squares();
         g.appearance.effects.push(effect("pathfinder.softMix", serde_json::json!({"mixingRate": rate})));
         assert_near(overlap_cmyk(&g), want, &format!("rate {rate}"));
+        // Text counts as the number it starts with.
+        g.appearance.effects[0].params = serde_json::json!({"mixingRate": format!("{rate} %")});
+        assert_near(overlap_cmyk(&g), want, &format!("rate {rate} as text"));
     }
 }
 

@@ -37,6 +37,7 @@ use vectorcraft_doc::live::{
     CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
+use vectorcraft_doc::random_transform::{flag, num, number};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Arrowhead, CustomArrowhead, Document, Effect, ImageBlob, Knockout, LayerColor, LineCap, Node, NodeId, NodeKind,
     PatternDef, StrokeAlign, StrokeLayer, SymbolBoxes,
@@ -188,7 +189,7 @@ pub fn copies(appearance: &Appearance) -> usize {
 /// [`copies`] for the Transforms among `effects`, those of an object or of one fill or stroke.
 fn copies_by(effects: &[Effect]) -> usize {
     // A cast from a float past the range of `usize` gives its end.
-    let made = effects.iter().filter(|e| transforms(e)).filter_map(|e| e.params["copies"].as_f64());
+    let made = effects.iter().filter(|e| transforms(e)).filter_map(|e| number(&e.params, "copies"));
     made.fold(1usize, |all, n| all.saturating_mul((n as usize).saturating_add(1))) - 1
 }
 
@@ -1210,16 +1211,15 @@ fn strokes_scale<'a>(effects: impl IntoIterator<Item = &'a Effect>) -> f64 {
     let (mut scale, mut outlined) = (1.0, false);
     for e in effects.into_iter().filter(|e| e.visible) {
         outlined |= e.id == "path.outlineStroke";
-        let objects = e.params["objects"] != false;
-        let applies = if outlined { objects } else { e.params["strokes"] == true };
+        let objects = flag(&e.params, "objects", true);
+        let applies = if outlined { objects } else { flag(&e.params, "strokes", false) };
         if e.id != "distort.transform" || !applies {
             continue;
         }
-        let of = |key: &str| (e.params[key].as_f64().unwrap_or(100.0) / 100.0).abs();
+        let of = |key: &str| (num(&e.params, key, 100.0) / 100.0).abs();
         let (h, v) = (of("scaleH"), of("scaleV"));
         let once = if outlined { h.min(v) } else { (h * v).sqrt() };
-        // Transform Objects off makes no copies.
-        scale *= match e.params["copies"].as_i64().filter(|_| objects).unwrap_or(0).clamp(0, 1000) as i32 {
+        scale *= match vectorcraft_doc::random_transform::copies(&e.params) as i32 {
             0 => once,
             copies => once.powi(copies).min(1.0),
         };
@@ -3383,7 +3383,7 @@ fn without_transforms(live: &Node) -> Node {
 fn with_one_copy_fewer(live: &Node) -> Option<Node> {
     let mut fewer = live.clone();
     fewer.appearance.effects.iter_mut().rev().filter(|e| transforms(e)).find_map(|e| {
-        let n = e.params["copies"].as_f64().filter(|n| *n >= 1.0)? as u64;
+        let n = number(&e.params, "copies").filter(|n| *n >= 1.0)? as u64;
         // Without copies, a Transform moves the object itself.
         e.visible = n > 1;
         e.params["copies"] = (n - 1).into();
@@ -4133,11 +4133,22 @@ mod tests {
         };
         assert_eq!(made(serde_json::json!({"copies": 2}), true), 2);
         assert_eq!(made(serde_json::json!({"copies": 2.0}), true), 2);
+        assert_eq!(made(serde_json::json!({"copies": "2"}), true), 2, "text, as a document can store it");
         assert_eq!(made(serde_json::json!({"copies": 2}), false), 0);
         assert_eq!(made(serde_json::json!({"copies": 2, "objects": false}), true), 2);
         assert_eq!(made(serde_json::json!({}), true), 0);
         let twice = Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true };
         assert_eq!(copies(&Appearance { effects: vec![twice.clone(), twice], ..Appearance::default() }) + 1, 3 * 3);
+    }
+
+    /// The last copy is taken off a Transform that stores its copies as text too.
+    #[test]
+    fn a_copy_is_taken_off_a_number_stored_as_text() {
+        for (stored, left) in [(serde_json::json!(3), Some(2)), (serde_json::json!("3"), Some(2)), (serde_json::json!("0"), None)] {
+            let mut n = square_node(1, None);
+            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({ "copies": stored }), visible: true }];
+            assert_eq!(with_one_copy_fewer(&n).map(|fewer| copies(&fewer.appearance)), left, "{:?}", n.appearance.effects);
+        }
     }
 
     /// Copies that shrink or lie almost over each other add little ink, and one of them that the look
@@ -5386,6 +5397,9 @@ mod tests {
             (vec![geometry(), outline()], 1.0),
             (vec![outline(), half(0, false)], 1.0),
             (vec![Effect { visible: false, ..half(0, true) }], 1.0),
+            // Copies as a decimal number or as text, and switches as numbers.
+            (vec![transform(serde_json::json!({"scaleH": "50", "scaleV": 50.0, "copies": 3.0, "strokes": 1}))], 0.125),
+            (vec![transform(serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "copies": "3", "objects": 0, "strokes": true}))], 0.5),
         ] {
             assert_eq!(strokes_scale(&effects), scale, "{effects:?}");
         }
