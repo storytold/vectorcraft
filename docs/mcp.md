@@ -16879,8 +16879,12 @@ freeform art. A freeform default recolors its points along the edited stops.
 Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
 the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
-edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
-there does not recolor selected freeform points.
+edits. The Gradient tool sends it with the stops of the vector gradient bar it shows when a stop is
+added, copied or deleted there, and sends it inside `stop` when a stop or a midpoint is moved, so
+neither recolors selected freeform points.
+With objects selected, a preview that gives a stop another `offset`, or that uses `reverse`, also edits the
+default for new art. Each such preview starts from the default the previews began with, as it does from the
+drawing, and canceling the interaction restores that default.
 `paint.freeform.setPoint` also accepts `colorMode` with the same four values. It converts each targeted
 point's own color and preserves the other point fields. `colorMode` cannot accompany `color`.
 
