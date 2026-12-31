@@ -977,7 +977,7 @@ impl Page<'_> {
                     NodeKind::Text(t) => Some(t.plain_text()),
                     _ => None,
                 });
-                let lines: Vec<String> = text.unwrap_or_default().split(['\n', '\r', '\u{2029}']).map(attr).collect();
+                let lines: Vec<String> = text.unwrap_or_default().split(['\n', '\r', '\u{2028}', '\u{2029}']).map(attr).collect();
                 lines.join(&html.tag("br", &[], true))
             }
             _ if s.output_settings.xhtml => match markup::xhtml(&o.text) {

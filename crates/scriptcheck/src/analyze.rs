@@ -564,9 +564,7 @@ impl Chain {
                 .and_then(|m| m.strip_prefix(name))
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         };
-        let collection = base.rsplit('.').next().unwrap_or(base);
-        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
-            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
+        let member = collection_member(base, name);
         let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
@@ -591,6 +589,22 @@ impl Chain {
             self.append(s, cap);
         }
     }
+}
+
+/// Whether `name` is a member that every object has, or one the collection at the end of the chain
+/// `base` lists, and so no lookup of an item by its name.
+fn collection_member(base: &str, name: &str) -> bool {
+    let collection = base.rsplit('.').next().unwrap_or(base);
+    catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+        || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name))
+}
+
+/// Whether the chain `path` names an open document as a member of the documents collection
+/// (`app.documents.Draft`).
+fn names_document(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(base, name)| {
+        matches!(base, "documents" | "app.documents") && !name.is_empty() && !name.contains(['[', '(', '…']) && !collection_member(base, name)
+    })
 }
 
 /// A function body being read: the bracket depth inside it, and what each name declared in it
@@ -1342,6 +1356,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     // ---------- brackets ----------
 
+    /// The member that a string literal alone in the brackets just closed names: `app['activeDocument']`,
+    /// or `app[('activeDocument')]` with the literal in parentheses.
+    fn literal_key(&self) -> Option<String> {
+        let [h0, h1, h2, h3] = self.h;
+        let key = if is(h1, "[") {
+            h0
+        } else if is(h0, ")") && is(h2, "(") && is(h3, "[") {
+            h1
+        } else {
+            None
+        };
+        key.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+    }
+
     /// An open or close bracket: `Some` for the `)` that ends a call of `File` or `Folder`, or grouping
     /// parentheses that hold a File or Folder object ([`Analyzer::close_parens`]), `Some(true)` when
     /// the object is a Folder object.
@@ -1410,10 +1438,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
-                        // `app['activeDocument']`: a string literal in the brackets names a member.
                         if t.text == "]"
-                            && is(self.h[1], "[")
-                            && let Some(name) = self.h[0].filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
+                            && let Some(name) = self.literal_key()
                         {
                             let cap = self.chain_cap();
                             if let Some(c) = self.active.as_mut() {

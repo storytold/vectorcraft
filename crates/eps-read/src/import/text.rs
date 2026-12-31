@@ -3427,7 +3427,8 @@ fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
 }
 
 /// Decode a glyph name directly or look it up in the printable ASCII range of the standard
-/// encoding (PLRM 3rd ed., Appendix E.6) or among the Windows-1252 names at code `code`.
+/// encoding (PLRM 3rd ed., Appendix E.6), among the Windows-1252 names at code `code` or in the
+/// Adobe Glyph List ([`super::glyph_list`]).
 pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
     if let Some(c) = glyph_char(name) {
         return Some(c);
@@ -3441,7 +3442,7 @@ pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
             c => char::from(c),
         });
     }
-    crate::latin::glyph(code, name)
+    crate::latin::glyph(code, name).or_else(|| super::glyph_list::char_named(name))
 }
 
 /// The entries [`Interp::transformed`] and [`Interp::named_cid_font`] set in a font's copy.

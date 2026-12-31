@@ -220,6 +220,18 @@ fn named_fonts_set_the_characters_their_glyph_names_say() {
     assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "Hié");
 }
 
+/// Names that only the Adobe Glyph List has, of Cyrillic and Central European letters, set those
+/// letters too. A name for a small capital, which has no character of its own, leaves its code.
+#[test]
+fn named_fonts_set_the_letters_of_the_glyph_list() {
+    let r = read(
+        "/Helvetica findfont dup length dict begin { 1 index /FID ne { def } { pop pop } ifelse } forall\n\
+         /Encoding StandardEncoding 256 array copy dup 200 /afii10049 put dup 201 /ccaron put dup 202 /ohungarumlaut put dup 65 /Asmall put def\n\
+         currentdict end /Helv-Re exch definefont pop /Helv-Re 20 selectfont 10 20 moveto (\\310\\311\\312A) show",
+    );
+    assert_eq!(texts(&r).iter().map(|t| t.plain_text()).collect::<String>(), "ЯčőA");
+}
+
 /// A font whose encoding is a copy of `StandardEncoding` (a different array, so not known as the
 /// standard encoding) still finds each code's glyph by its character's name, not `.notdef`.
 #[test]

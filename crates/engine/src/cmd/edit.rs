@@ -33,6 +33,15 @@ pub fn specs() -> Vec<CommandSpec> {
             super::newdoc::file_new
         ),
         cmd!("file.close", "Close", ["File"], Some("Cmd+W"), "{index?}", has_doc, file_close),
+        cmd!(
+            query "document.list",
+            "List Open Documents",
+            [],
+            None,
+            "{} → {documents: [{index, title, dirty}], activeIndex: index or null}: open documents in tab order, with the zero-based indices document.activate takes, their displayed tab titles (not paths), and whether they have unsaved changes; does not activate or modify documents",
+            always,
+            doc_list
+        ),
         cmd!("document.activate", "Activate Document", [], None, "{index}", always, doc_activate),
         cmd!(
             "document.move",
@@ -277,6 +286,12 @@ fn file_close(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.close", "no such document"));
     }
     ok()
+}
+
+fn doc_list(s: &mut Session, _: &Value) -> Result<Value> {
+    let documents: Vec<_> =
+        s.documents().iter().enumerate().map(|(index, d)| json!({"index": index, "title": d.title(), "dirty": d.is_dirty()})).collect();
+    Ok(json!({"documents": documents, "activeIndex": s.active_index()}))
 }
 
 fn doc_activate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1715,8 +1730,7 @@ fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
 /// removes the same points regardless of the active point selection. A saved step without either list
 /// deletes the selected objects whole, regardless of the active tool's picks.
 fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
-    let outline_points = p.get("points").filter(|v| !v.is_null());
-    let mesh_points = p.get("meshPoints").filter(|v| !v.is_null());
+    let (outline_points, mesh_points) = (super::given(p, "points"), super::given(p, "meshPoints"));
     if outline_points.is_some() && mesh_points.is_some() {
         return Err(bad("edit.clear", "use either `points` or `meshPoints`"));
     }
@@ -1776,10 +1790,10 @@ pub(super) fn remove_point_picks(d: &mut Document, picks: &[PointPicks]) -> Resu
 /// Delete objects or the selection, or the points picked on a gradient mesh or an envelope.
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let has_ids = p.get("ids").is_some();
-    if has_ids && p.get("points").is_some_and(|v| !v.is_null()) {
+    if has_ids && super::given(p, "points").is_some() {
         return Err(bad("edit.clear", "`points` goes without `ids`"));
     }
-    if has_ids && p.get("meshPoints").is_some_and(|v| !v.is_null()) {
+    if has_ids && super::given(p, "meshPoints").is_some() {
         return Err(bad("edit.clear", "`meshPoints` goes without `ids`"));
     }
     let picks = if has_ids { vec![] } else { point_picks(s, p)? };

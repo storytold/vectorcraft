@@ -380,12 +380,13 @@ impl OverlapBudget {
 }
 
 /// Is `n` a group that wraps by its members? The drawn steps of a blend that waits to become live
-/// wrap by the bounds of that blend ([`crate::NodeExtras::blend_box`]).
+/// wrap by the bounds of that blend ([`crate::NodeExtras::blend_box`]), unless they are all guides.
 fn wraps_by_members(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. }) && n.extras().blend_box.is_none()
+    matches!(n.kind, NodeKind::Group { .. }) && (n.extras().blend_box.is_none() || n.holds_only_guides())
 }
 
-/// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
+/// Outline of a wrap object in document coordinates: its paths, or its bounds for other art. Guides
+/// and live objects that hold only guides have none.
 fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
     match &n.kind {
         NodeKind::Group { .. } if !wraps_by_members(n) => {
@@ -409,6 +410,8 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
                 }
             }
         }
+        // A guide is no artwork and keeps no text away.
+        _ if n.holds_only_guides() => {}
         _ => {
             if let Some(b) = n.geometric_bounds() {
                 out.subpaths.extend(shapes::rectangle(b).subpaths);
@@ -631,6 +634,7 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
             .map(|c| outline_size(c, budget))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         NodeKind::Group { clip: true, .. } => n.clipping_path().map_or((0, 0), |clip| clip_outline_size(clip, budget)),
+        _ if n.holds_only_guides() => (0, 0),
         // A rectangle of the object's bounds.
         _ => {
             if n.geometric_bounds().is_some() {
