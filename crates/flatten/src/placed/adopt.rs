@@ -185,6 +185,12 @@ fn refs(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(Ref)) {
             if let Some(graph) = extras.graph.as_deref_mut() {
                 graph_refs(graph, f);
             }
+            if let Some(shaper) = extras.shaper.as_deref_mut() {
+                for look in shaper.looks_mut() {
+                    appearance_refs(look, f);
+                    look.items.iter_mut().for_each(|item| paint_refs(item.paint_mut(), f));
+                }
+            }
         }
         // A color-masked image's masked pixels come along, and the key they were made from
         // follows the image's.
@@ -1894,6 +1900,9 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     let lacks = |name: &&String| !held.iter().any(|b| b.name == **name);
     let brushes: Vec<Brush> = used.brushes.iter().filter(lacks).filter_map(|name| src_brushes.iter().find(|b| b.name == *name)).cloned().collect();
     vectorcraft_brush::append(dst, &brushes);
+    for Brush { name, .. } in &brushes {
+        vectorcraft_brush::set_seed_name(dst, name, vectorcraft_brush::seed_name(src, name));
+    }
     dst.add_set_densities(src.set_densities_in(brushes.iter().flat_map(Brush::art)));
     let named =
         |name: &String| CompositeFont::named(&src.composite_fonts, name).filter(|f| CompositeFont::named(&dst.composite_fonts, &f.name).is_none());
@@ -1965,6 +1974,12 @@ fn node_names(n: &Node, f: &mut dyn FnMut(ArtName<'_>)) {
     }
     if let Some(graph) = &n.extras().graph {
         graph.design_names().for_each(|name| f(ArtName::GraphDesign(name)));
+    }
+    if let Some(shaper) = n.extras().shaper.as_deref() {
+        for look in shaper.looks() {
+            look_names(look, f);
+            pattern_names(look.items.iter().map(AppearanceItem::paint), f);
+        }
     }
     if let Some(cm) = n.extras().color_mask.as_deref() {
         f(ArtName::Image(&cm.key));
@@ -3913,6 +3928,20 @@ mod reference_tests {
         }
     }
 
+    #[test]
+    fn copy_added_preserves_the_brush_seed_name() {
+        let mut target = Document::new(10.0, 10.0);
+        vectorcraft_brush::store(&mut target, &[]);
+        let mut source = holding(Color::BLACK, 1, 2);
+        vectorcraft_brush::set_seed_name(&mut source, "Nib", "Pen");
+        let [_, _, mut text, _] = art();
+
+        copy_added(&mut target, &source, &mut text);
+
+        assert!(vectorcraft_brush::find(&target, "Nib").is_some());
+        assert_eq!(vectorcraft_brush::seed_name(&target, "Nib"), "Pen");
+    }
+
     /// Two files whose brushes differ only in the name their random variation starts from bring in two.
     #[test]
     fn brushes_with_different_seed_names_stay_separate_when_placed_again() {
@@ -4020,6 +4049,8 @@ mod reference_tests {
     /// [`node_names`] visits the same resources as [`refs`].
     #[test]
     fn the_names_read_from_art_are_those_that_placing_changes() {
+        use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
+
         let mut nodes = art().to_vec();
         let mut bars = Node::group(NodeId(6), vec![]);
         let fill = Some(vectorcraft_doc::pattern::pattern_paint("Bars"));
@@ -4027,6 +4058,20 @@ mod reference_tests {
         bars.extras_mut().graph = Some(Box::new(GraphSpec { series_paints, ..Default::default() }));
         nodes.push(bars);
         nodes.push(Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY }));
+
+        let fill = vectorcraft_doc::pattern::pattern_paint("Tiles");
+        let stroke = Paint::Solid { color: Color::BLACK, swatch: Some("Edge Ink".into()), tint: 1.0 };
+        let mut look = Appearance::basic(fill, stroke, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Quill".into());
+        look.effects.push(Effect {
+            id: "threeD.extrude".into(),
+            params: json!({"graphics": [{"symbol": "Badge"}], "material": {"maps": {"baseColor": {"key": "edge-texture"}}}}),
+            visible: true,
+        });
+        let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: Point::ZERO, erase: false, paint: Some(look) };
+        let mut shaper = Node::group(NodeId(8), vec![]);
+        shaper.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+        nodes.push(shaper);
 
         let mut used = Used::default();
         nodes.push(graph("Coin", "Bar"));
@@ -4045,7 +4090,11 @@ mod reference_tests {
             refs(n, &mut ChangedMasks::default(), &mut |r| used.note(r));
         }
         assert_eq!(read, [used.images, used.symbols, used.patterns, used.brushes, used.graph_designs]);
-        assert_eq!(read, [vec!["texture"], vec!["Leaf", "Star"], vec!["Bars"], vec!["Nib"], vec!["Coin", "Bar"]]);
+        assert_eq!(
+            read,
+            [vec!["texture", "edge-texture"], vec!["Leaf", "Star", "Badge"], vec!["Bars", "Tiles"], vec!["Nib", "Quill"], vec!["Coin", "Bar"]]
+        );
+        assert_eq!(used.swatches, ["Mesh Ink", "Graph Ink", "Edge Ink"]);
     }
 
     /// A symbol of the file whose art shows a symbol that the file lacks does not show the document's of
