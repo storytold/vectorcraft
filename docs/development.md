@@ -1250,6 +1250,7 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   then, and its result says how many of the tests passed. It fails when a test failed, and names it, or when the build
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
+- The result also counts the tests that ended early because something was missing, such as a font. The log names them.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1266,6 +1267,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps. nextest ends a
   test that runs for 30 minutes as failed (`slow-timeout` in `.config/nextest.toml`); `cargo test` has
   no such limit.
+- Below each nextest run, `cargo xtask` lists the tests that passed but printed that they skip something
+  (a line with `SKIPPED:`), with that line. A plain `cargo nextest run` does not show what a passing test prints. In a
+  build with `CRAFT_FONTS_REQUIRED=1`, the run fails when a test misses a font of the build: its line says
+  `built without …` or names `craft-fonts` or `CRAFT_FONTS_DIR`.
 - On main, and on a pull request [once a label starts them](#when-ci-runs), CI builds the tests in
   one job for each group of crates in `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
   crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
@@ -1392,7 +1397,8 @@ macOS reads synchronously. Keep helper target gates aligned with their callers i
 dead-code warnings across the workspace.
 
 `Cargo.toml` denies these clippy lints for the whole workspace, and `cargo xtask ci` runs clippy with
-`-D warnings`. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
+`-D warnings`. The step also fails when Cargo itself warns about the workspace, for example about a key in a manifest
+that it does not use. Its last step, `cargo xtask wasm`, runs clippy again for `wasm32-unknown-unknown`, which
 covers the web app and the code of the other crates that only the web build compiles. The gate targets the current stable Rust (`rust-version` in `Cargo.toml` is only the
 minimum that builds the app, and no toolchain is pinned): when a new stable adds lints, they are fixed
 in the code:
