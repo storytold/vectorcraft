@@ -2531,6 +2531,8 @@ fn container_cull_bounds(
         crate::bounds::retain_painted_results(symbols.document(), n, art);
     }
     let art = art.as_ref().unwrap_or(n);
+    // Culling keeps the original shapes of a Shaper group, which paint nothing.
+    let originals = usize::from((painted_results || work.letters.get()) && art.extras().shaper.is_some());
     let painted_results = painted_results && !crate::bounds::needs_result_source(art);
     let filter_results = painted_results && effects::has_pathfinder(n);
     let b = if art.clips() {
@@ -2544,6 +2546,7 @@ fn container_cull_bounds(
     } else {
         art.children()?
             .iter()
+            .skip(originals)
             .filter(|c| !filter_results || crate::bounds::result_piece_paints(c))
             .fold(None, |acc, c| craft_geom::union_opt(acc, member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work)))
     }?;

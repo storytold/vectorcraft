@@ -245,9 +245,17 @@ pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bo
 }
 
 /// Does `n` hold art that effect and export measurements measure otherwise than viewport bounds do: a
-/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance or a placed document?
+/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance, a placed document or a Shaper group,
+/// whose original shapes paint nothing?
 pub(crate) fn holds_output_art(n: &Node) -> bool {
-    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n)
+    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n) || holds_shaper(n)
+}
+
+/// Does `n` hold a Shaper group?
+fn holds_shaper(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= c.extras().shaper.is_some());
+    holds
 }
 
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
