@@ -404,11 +404,11 @@ struct Scan<'a> {
 }
 
 /// What a declaration is, up to its last byte, with the braces of its body.
-struct Declared {
-    kind: &'static str,
-    name: String,
-    end: usize,
-    body: Option<(usize, usize)>,
+pub(super) struct Declared {
+    pub(super) kind: &'static str,
+    pub(super) name: String,
+    pub(super) end: usize,
+    pub(super) body: Option<(usize, usize)>,
 }
 
 impl Scan<'_> {
@@ -478,7 +478,7 @@ impl Scan<'_> {
 }
 
 /// The `]` of the attribute that starts at `at`.
-fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
+pub(super) fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
     let rest = m.get(at..)?.strip_prefix(b"#")?;
     let inner = usize::from(rest.starts_with(b"!"));
     let open = skip_ws(m, at + 1 + inner);
@@ -486,7 +486,7 @@ fn attribute_end(m: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The declaration or macro call at `at` of masked code, after its attributes.
-fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
+pub(super) fn declared(m: &[u8], mut at: usize) -> Option<Declared> {
     let name_from = |at: usize| {
         let (start, end) = name_at(m, at);
         (String::from_utf8_lossy(&m[start..end]).into_owned(), end)
