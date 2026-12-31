@@ -20983,7 +20983,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   in the journal and leaves the make available to redo; when an Action recording is then at its step limit, Cancel keeps the repeat and the status bar shows the
   limit's error. The make clears the steps to redo as any edit does, and Cancel does not bring them back. A recording
   started after the make records Cancel's Undo as it records Edit › Undo, and the make
-  stays available to redo.
+  stays available to redo. A make that leaves the selected repeat as it was (Mirror on a mirror repeat with the
+  default values) records no undo step and keeps the steps to redo, so Cancel undoes nothing and takes the make out of
+  the journal under the same conditions; when an Action recording keeps the make, the status bar says so.
 
   Repeat Options for a radial, grid or mirror repeat has a Preview checkbox, off when the dialog opens: while it is on
   the repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one

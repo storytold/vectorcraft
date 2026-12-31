@@ -1493,6 +1493,12 @@ impl DocState {
         }
     }
 
+    /// Whether the last edit left the document as it was, so it recorded no undo step. The newest step is then an
+    /// earlier edit's, which can be typing that this edit ended. The next edit or command clears it.
+    pub fn last_edit_unchanged(&self) -> bool {
+        self.unchanged_step.is_some()
+    }
+
     /// Record the step of the last edit when it left the document as it was, for a command that also changed
     /// something an undo step keeps outside the document, such as the paints of new art.
     pub(crate) fn record_unchanged_step(&mut self) {
