@@ -1691,15 +1691,20 @@ impl DocState {
         }
     }
 
-    /// The name a save suggests: the file's stem or, without a file, the last component of the
-    /// title. For a title, removes a known file extension unless the document was recovered.
+    /// The name a save suggests: the file's stem or, without a file, [`Self::title_file_stem`].
     pub fn save_stem(&self) -> String {
-        if let Some(name) = self.file_name() {
-            return cmd::fileio::file_stem(&name);
+        self.file_name().map_or_else(|| self.title_file_stem(), |name| cmd::fileio::file_stem(&name))
+    }
+
+    /// The name a file made from the document's title takes, whether or not the document has a file
+    /// ([`cmd::fileio::title_file_stem`]). A title that is the name of the document's file loses
+    /// whatever extension the file has. Data Recovery names a document without its file, and that
+    /// name has no extension; one that keeps its file keeps the title it was stored with.
+    pub fn title_file_stem(&self) -> String {
+        match self.file_name() {
+            Some(name) if name == self.doc.title => cmd::fileio::file_stem(&name),
+            file => cmd::fileio::title_file_stem(&self.doc.title, self.recovered && file.is_none()),
         }
-        let title = self.doc.title.as_str();
-        let name = std::path::Path::new(title).file_name().and_then(|name| name.to_str()).unwrap_or(title);
-        if self.recovered { name.to_string() } else { cmd::fileio::title_stem(name) }
     }
 
     /// The name of the document's file, if it has one.

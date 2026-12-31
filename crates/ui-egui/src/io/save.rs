@@ -2178,9 +2178,9 @@ fn with_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool) -> Str
 /// The active document's file name with extension `ext`, and its folder.
 pub(super) fn suggested(app: &VectorcraftApp, ext: &str) -> (String, Option<String>) {
     let st = app.session.active();
-    let t = st.map(|d| d.path.clone().unwrap_or_else(|| d.doc.title.clone())).unwrap_or_else(|| "Untitled".into());
+    let stem = st.map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let folder = st.and_then(|d| d.path.as_deref()).and_then(|p| std::path::Path::new(p).parent()).map(|p| p.to_string_lossy().to_string());
-    (format!("{}.{ext}", fileio::file_stem(&t)), folder.filter(|f| !f.is_empty()))
+    (format!("{stem}.{ext}"), folder.filter(|f| !f.is_empty()))
 }
 
 /// The save panel's file type, `(label, extensions)`, for the files `write_named` and

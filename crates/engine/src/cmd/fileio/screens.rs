@@ -894,8 +894,8 @@ pub fn naming_time(s: &Session) -> Option<i64> {
 }
 
 impl Naming {
-    /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
-    fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
+    /// The naming of params `o` for a document whose files are named `stem` ([`crate::DocState::save_stem`]).
+    fn of(o: &ScreenParams, stem: &str, default_time: Option<i64>) -> Result<Self> {
         let folders = Folders::of(o)?;
         // A prefix names files, not folders.
         let prefix = file_part(o.prefix.as_deref().unwrap_or(""));
@@ -913,13 +913,13 @@ impl Naming {
             Some("single") => true,
             Some(m) => return Err(bad(C, format!("pdfs `{m}`: single or multiple"))),
         };
-        let filename = safe_name(&super::file_stem(title)).unwrap_or_else(|| "Untitled".into());
+        let filename = safe_name(stem).unwrap_or_else(|| "Untitled".into());
         let pattern = o.name.clone().filter(|n| !n.trim().is_empty());
         Ok(Self { pattern, prefix, filename, when, counter_start: o.counter_start.unwrap_or(1), per_file, folders, single_pdf })
     }
 
-    fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
-        Self::of(o, title, naming_time(s))
+    fn for_session(o: &ScreenParams, stem: &str, s: &Session) -> Result<Self> {
+        Self::of(o, stem, naming_time(s))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -1883,7 +1883,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&st.doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
@@ -2540,7 +2540,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         let kinds = RowArt::of_rows(&rows);
         selected = selected.into_iter().find(|id| empty_rows(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
     }
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
+    let naming = Naming::of(&o, &st.save_stem(), time)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     let first = items.first().and_then(|item| Some((item, rows.iter().find(|r| !item.is_empty_in(r))?)));
     let Some((item, r)) = first else { return Err(bad(C, "nothing to export")) };
@@ -2584,7 +2584,7 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
     let st = s.doc()?;
     let doc = &st.doc;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
         rows.iter_mut().for_each(use_document_bleed);

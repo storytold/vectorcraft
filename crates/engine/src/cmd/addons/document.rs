@@ -203,7 +203,7 @@ fn export_all_open(s: &mut Session, p: &Value) -> Result<Value> {
         s.sync_front_profiles();
         let Ok(st) = s.doc() else { continue };
         let title = st.doc.title.clone();
-        let stem = fileio::file_stem(st.path.as_deref().unwrap_or(&title));
+        let stem = st.save_stem();
         let params = json!({ "format": format.id, "options": copy_options(format.id) });
         // Names the copies already took count as taken, as do files on disk.
         let taken = |path: &str| written.iter().any(|w| w == path) || is_taken(path);

@@ -26333,7 +26333,7 @@ File → Export → Save for Web (Legacy) writes optimised web images: `document
 GIF/JPEG comment, and in a JPEG also as an XMP packet, which `copyright` gives the copyright status, notice and URL,
 `contact` the author too, and `all` also the title (unless it is an `Untitled-N` name), author title, description,
 keywords and rating, but not the created and modified dates (a packet over 65,504 bytes is left out with a warning); `convertToSrgb` marks PNGs as sRGB. `<stem>` is the name of `path` without its extension, or
-without `path` the document's title with the characters Windows does not allow in a file name as `-` and a `-` after
+without `path` the document's title without a known file extension and with the characters Windows does not allow in a file name as `-` and a `-` after
 a Windows device name. With slices (`slice.list`) each image slice becomes `images/<slice name>.<ext>`, with a `-`
 after a Windows device name such as `aux`. `slices` is `all` (default), `user` (the user and object slices, without the
 auto slices that fill the rest), `selected` or `none` (one image). `user` is an error when the document has slices and

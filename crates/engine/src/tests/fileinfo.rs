@@ -21,7 +21,7 @@ fn a_file_with_a_title_opened_from_a_path_is_named_after_the_file() {
     assert_eq!((r["title"].as_str(), r["fileInfoTitle"].as_str()), (Some("box.svg"), Some("Access paths")));
     // The default names of what the document exports are made from the file's name, not its title.
     assert_eq!(s.doc().unwrap().doc.title, "box.svg");
-    assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().doc, "png"), "box.png");
+    assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().title_file_stem(), "png"), "box.png");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -53,7 +53,35 @@ fn the_files_own_title_is_kept_by_saves_and_written_by_exports() {
     let png = b64(&s.execute("document.export", &json!({"format": "png"})).unwrap());
     assert!(crate::cmd::fileio::pngtext::text(&png).iter().any(|(k, v)| k == "Title" && v == "Access paths"));
     // The default file names are made from the document's name.
-    assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().doc, "pdf"), "box.pdf");
+    assert_eq!(crate::cmd::fileio::default_name(&s.doc().unwrap().title_file_stem(), "pdf"), "box.pdf");
+}
+
+#[test]
+fn a_default_name_without_a_letter_is_untitled() {
+    for (stem, name) in [("project.v2", "project.v2.png"), ("..", "Untitled.png"), ("", "Untitled.png")] {
+        assert_eq!(crate::cmd::fileio::default_name(stem, "png"), name, "{stem}");
+    }
+}
+
+/// The name a document's title gives a file loses a known extension, and any extension when it is
+/// the name of the document's file. Data Recovery names a document without its file, and that name
+/// has no extension; one that keeps its file keeps its stored title.
+#[test]
+fn the_title_of_a_document_loses_the_extension_of_its_file() {
+    let rows = [
+        ("project.v2", None, false, "project.v2"),
+        ("Poster.backup", Some("/art/Poster.backup"), false, "Poster"),
+        ("project.v2", Some("/art/other.vectorcraft"), false, "project.v2"),
+        ("logo.svg", None, true, "logo.svg"),
+        ("logo.svg", Some("/art/other.svg"), true, "logo"),
+    ];
+    for (title, path, recovered, stem) in rows {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "name": title})).unwrap();
+        let st = s.doc_mut().unwrap();
+        (st.recovered, st.path) = (recovered, path.map(Into::into));
+        assert_eq!(st.title_file_stem(), stem, "{title} of {path:?}, recovered: {recovered}");
+    }
 }
 
 #[test]

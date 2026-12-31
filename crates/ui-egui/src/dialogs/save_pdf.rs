@@ -1182,8 +1182,7 @@ fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String
 /// Write the Summary's `text` (UTF-8) to `path`, else to a picked `<document> PDF Summary.txt`
 /// next to the document → `{path, bytes}`; a failed write is told over the dialog `over`, the one it was asked from.
 fn write_summary(app: &mut VectorcraftApp, over: Option<DialogId>, path: Option<String>, text: &str) -> Result<Value, String> {
-    let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+    let stem = app.session.active().map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let (name, bytes) = (format!("{stem} PDF Summary.txt"), text.len());
     let saved = move |app: &mut VectorcraftApp, path: String| {
         app.status(format!("Saved {path}"));
