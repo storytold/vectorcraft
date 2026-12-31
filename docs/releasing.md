@@ -197,6 +197,9 @@ to the target triple, so host build scripts aren't affected.
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
+  If that list can't be updated, the app removes it and doesn't try those files again, so a file
+  deleted from `VectorCraftData` doesn't come back. Files that don't fit in the list (4 MiB)
+  aren't tried again either. The log says so in both cases.
   If `VectorCraftData` or the initial list can't be written, the app logs a warning and uses
   `%APPDATA%`. Deleting `portable.txt` returns settings to the user profile (the `VectorCraftData`
   folder is left as it is). The MSI has no marker. `VECTORCRAFT_CONFIG_DIR` still wins,

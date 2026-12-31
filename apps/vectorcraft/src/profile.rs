@@ -251,6 +251,9 @@ pub(crate) fn ensure_writable(dir: &Path) -> std::io::Result<()> {
 const COPY_DIR: &str = ".settings-copy";
 /// The file in [`COPY_DIR`] that says what is still to be copied ([`write_copy_record`]).
 const COPY_RECORD: &str = "pending.json";
+/// The folder in [`COPY_DIR`] with the whole content of each setting that is being copied straight
+/// into its place, at the path the setting has in the settings folder ([`place_new`]).
+const COPY_MARKS: &str = "placing";
 /// The longest [`COPY_RECORD`] that is written or read.
 const MAX_COPY_RECORD: u64 = 4 * 1024 * 1024;
 
@@ -295,14 +298,36 @@ fn copy_settings(previous: &Path, data: &Path, copy: &CopyFile<'_>) {
             copied.again.len()
         ),
     }
-    let recorded = if copied.again.is_empty() {
-        std::fs::remove_dir_all(data.join(COPY_DIR)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-    } else {
-        write_copy_record(data, previous, Some(&copied.again))
-    };
+    let recorded = update_copy_record(&copied.again, |left| write_copy_record(data, previous, Some(left)), || remove_copy_record(data));
     if let Err(e) = recorded {
         log::warn!("portable mode: the record of the settings left to copy can't be updated in {}: {e}", data.display());
     }
+}
+
+/// Make the record list only what is `left`, or `remove` it when nothing is. When one fails the
+/// other is tried: with the old record still there, the next start would copy again what the user
+/// has deleted from the portable copy. Without a record, what is left is not tried again.
+fn update_copy_record(
+    left: &[PathBuf],
+    write: impl FnOnce(&[PathBuf]) -> std::io::Result<()>,
+    remove: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if left.is_empty() {
+        return remove().or_else(|_| write(left));
+    }
+    write(left).or_else(|e| {
+        remove()?;
+        log::warn!("portable mode: {} settings that were not copied will not be tried again", left.len());
+        Err(e)
+    })
+}
+
+/// Remove [`COPY_DIR`] from `data`, the record in it first.
+fn remove_copy_record(data: &Path) -> std::io::Result<()> {
+    let gone = |removed: std::io::Result<()>| removed.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+    let dir = data.join(COPY_DIR);
+    gone(std::fs::remove_file(dir.join(COPY_RECORD)))?;
+    gone(std::fs::remove_dir_all(dir))
 }
 
 /// What a [`COPY_RECORD`] lists: paths in the previous settings folder, or `None` for all of it.
@@ -310,15 +335,32 @@ fn copy_settings(previous: &Path, data: &Path, copy: &CopyFile<'_>) {
 struct Pending(Option<Vec<PathBuf>>);
 
 /// Record in `data` that `entries` of `previous` (`None`: everything in it) are still to be copied.
-/// Paths that aren't Unicode are left out, and a list that is too long is recorded as everything.
+/// Paths that aren't Unicode are left out, and so are those that make the record longer than
+/// [`MAX_COPY_RECORD`], which is logged: recording everything instead would bring back what the user
+/// has deleted from the portable copy.
 fn write_copy_record(data: &Path, previous: &Path, entries: Option<&[PathBuf]>) -> std::io::Result<()> {
     let made = made_at(previous);
     let record = |entries: Option<Vec<&str>>| serde_json::json!({ "from": previous.to_string_lossy(), "made": made, "entries": entries }).to_string();
-    let listed = entries.map(|entries| entries.iter().filter_map(|path| path.to_str()).collect());
-    let mut text = record(listed);
-    if text.len() as u64 > MAX_COPY_RECORD {
-        text = record(None);
+    let mut length = record(Some(Vec::new())).len() as u64;
+    let mut too_many = 0_usize;
+    let listed = entries.map(|entries| {
+        let mut listed = Vec::new();
+        for path in entries.iter().filter_map(|path| path.to_str()) {
+            // The path as JSON text and the comma after it.
+            let with_path = length + serde_json::Value::from(path).to_string().len() as u64 + 1;
+            if with_path > MAX_COPY_RECORD {
+                too_many += 1;
+            } else {
+                length = with_path;
+                listed.push(path);
+            }
+        }
+        listed
+    });
+    if too_many > 0 {
+        log::warn!("portable mode: {too_many} settings that were not copied don't fit in the record and will not be tried again");
     }
+    let text = record(listed);
     let dir = data.join(COPY_DIR);
     private_dir(&dir)?;
     vectorcraft_format::write_atomic(&dir.join(COPY_RECORD), text.as_bytes())
@@ -421,18 +463,84 @@ fn look_up(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
 }
 
 /// Move the file `staged` to `dst`, or leave it when the portable copy has saved a file there in the
-/// meantime. A volume whose renames always replace (exFAT on some systems) is asked right before.
-fn place_new(staged: &Path, dst: &Path) -> std::io::Result<()> {
-    place_new_with(staged, dst, vectorcraft_format::rename_no_replace)
+/// meantime. Where no rename does that (a volume whose renames always replace, a folder that is a
+/// link to another volume), its content is copied into a new file at `dst`. The staged file is at
+/// `mark` during that copy, so a later start can complete one that was cut short ([`fill_rest`]).
+fn place_new(staged: &Path, dst: &Path, mark: &Path) -> std::io::Result<()> {
+    place_new_with(staged, dst, mark, vectorcraft_format::rename_no_replace, vectorcraft_format::copy_new)
 }
 
-/// [`place_new`] with the rename that fails when the name is taken.
-fn place_new_with(staged: &Path, dst: &Path, rename_no_replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+/// [`place_new`] with the rename and the copy that fail when the name is taken.
+fn place_new_with(
+    staged: &Path,
+    dst: &Path,
+    mark: &Path,
+    rename_no_replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    copy_new: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
     match rename_no_replace(staged, dst) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(_) if look_up(dst)?.is_none() => std::fs::rename(staged, dst),
-        Err(_) | Ok(()) => Ok(()),
+        Err(e) if !taken(&e) => {}
+        Err(_) | Ok(()) => return Ok(()),
     }
+    if let Some(folder) = mark.parent() {
+        private_dir(folder)?;
+    }
+    // Best effort: only a power failure during the copy needs the staged file on the disk by then.
+    let _ = std::fs::File::open(staged).and_then(|file| vectorcraft_format::sync_file(&file));
+    std::fs::rename(staged, mark)?;
+    #[cfg(unix)]
+    let _ = vectorcraft_format::sync_parent(mark);
+    let placed = match copy_new(mark, dst) {
+        Ok(()) => {
+            like_source(mark, dst);
+            Ok(())
+        }
+        Err(e) if taken(&e) => Ok(()),
+        failed => failed,
+    };
+    // A failed copy that could not be removed again keeps its mark.
+    if placed.is_ok() || matches!(look_up(dst), Ok(None)) {
+        // Best effort: with the file whole or not there, the mark changes nothing.
+        let _ = std::fs::remove_file(mark);
+    }
+    placed
+}
+
+/// Give the new file `dst` the permissions of `src`. Best effort: some volumes keep none.
+fn like_source(src: &Path, dst: &Path) {
+    let _ = std::fs::metadata(src).and_then(|source| std::fs::set_permissions(dst, source.permissions()));
+}
+
+/// Copy into `dst` what it lacks at its end of the file `src`. A file that isn't the start of `src`
+/// is one that the portable copy has saved, and stays as it is.
+fn fill_rest(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let (length, whole) = (std::fs::metadata(dst)?.len(), std::fs::metadata(src)?.len());
+    if length > whole {
+        return Ok(());
+    }
+    let mut source = std::fs::File::open(src)?;
+    // A whole file may lack only its permissions, or be read-only already.
+    let mut part = std::fs::OpenOptions::new().read(true).write(length < whole).open(dst)?;
+    let (mut there, mut wanted) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+    loop {
+        let read = part.read(&mut there)?;
+        if read == 0 {
+            break;
+        }
+        source.read_exact(&mut wanted[..read])?;
+        if there[..read] != wanted[..read] {
+            return Ok(());
+        }
+    }
+    if length < whole {
+        // Both files are now read up to where the part ends.
+        std::io::copy(&mut source, &mut part)?;
+        vectorcraft_format::sync_file(&part)?;
+    }
+    like_source(src, dst);
+    Ok(())
 }
 
 /// The folders that `entry`, a path in the settings folder, is in there, the innermost first.
@@ -466,19 +574,23 @@ impl CopyRun<'_> {
 
     /// Copies everything in `folder`, which `to` has.
     fn contents(&mut self, folder: &Path) {
-        let entries = match std::fs::read_dir(self.from.join(folder)) {
-            Ok(entries) => entries,
+        match std::fs::read_dir(self.from.join(folder)) {
+            Ok(entries) => self.listed(folder, entries.map(|entry| entry.map(|entry| entry.file_name()))),
+            Err(e) => self.skip(folder, e.into()),
+        }
+    }
+
+    /// Copies the entries `names` of `folder`. Nothing is copied when the list breaks off: the whole
+    /// folder is then left for a later start, which must not find files in it that were copied and
+    /// that the user has deleted since.
+    fn listed(&mut self, folder: &Path, names: impl Iterator<Item = std::io::Result<OsString>>) {
+        let names: Vec<OsString> = match names.collect() {
+            Ok(names) => names,
             Err(e) => return self.skip(folder, e.into()),
         };
-        for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    let name = entry.file_name();
-                    if !folder.as_os_str().is_empty() || name != COPY_DIR {
-                        self.entry(&folder.join(name));
-                    }
-                }
-                Err(e) => self.skip(folder, e.into()),
+        for name in names {
+            if !folder.as_os_str().is_empty() || name != COPY_DIR {
+                self.entry(&folder.join(name));
             }
         }
     }
@@ -487,6 +599,8 @@ impl CopyRun<'_> {
         let copied = match look_up(&self.from.join(entry)) {
             Ok(Some(found)) if found.is_dir() => self.folder(entry),
             Ok(Some(_)) => self.file(entry),
+            // The content of a copy that was cut short is at its mark.
+            Ok(None) if matches!(look_up(&self.mark(entry)), Ok(Some(_))) => self.file(entry),
             Ok(None) => Err(Skip::Always("it isn't there anymore".into())),
             Err(e) => Err(e.into()),
         };
@@ -572,12 +686,25 @@ impl CopyRun<'_> {
         Ok(true)
     }
 
+    /// Where the content of `entry` is while it is copied straight into its place ([`COPY_MARKS`]).
+    fn mark(&self, entry: &Path) -> PathBuf {
+        self.to.join(COPY_DIR).join(COPY_MARKS).join(entry)
+    }
+
     /// A symbolic link is copied as what it points to, or skipped when that isn't a file. The file
-    /// is copied in [`COPY_DIR`] and then moved to its place, so a copy that is cut short never
-    /// looks like a setting that the portable copy has saved.
+    /// is copied in [`COPY_DIR`] and then put in its place ([`place_new`]), so a copy that is cut
+    /// short never passes for a setting that the portable copy has saved.
     fn file(&self, entry: &Path) -> Result<(), Skip> {
         let (src, dst) = (self.from.join(entry), self.to.join(entry));
-        if look_up(&dst)?.is_some() {
+        let mark = self.mark(entry);
+        if let Some(found) = look_up(&dst)? {
+            if look_up(&mark)?.is_some() {
+                if found.is_file() {
+                    fill_rest(&mark, &dst)?;
+                }
+                // Best effort: this entry is not looked at again.
+                let _ = std::fs::remove_file(&mark);
+            }
             return Ok(());
         }
         match std::fs::metadata(&src) {
@@ -592,7 +719,7 @@ impl CopyRun<'_> {
             private_dir(folder)?;
         }
         let staged = staging.join(format!("{}.part", std::process::id()));
-        let placed = (self.copy)(&src, &staged).and_then(|_| place_new(&staged, &dst));
+        let placed = (self.copy)(&src, &staged).and_then(|_| place_new(&staged, &dst, &mark));
         // Best effort, and gone already when it was moved: the folder goes once nothing is left to copy.
         let _ = std::fs::remove_file(&staged);
         Ok(placed?)
@@ -992,15 +1119,148 @@ mod tests {
         let folder = temp("place-file");
         let staged = folder.join("staged");
         let dst = folder.join("ui.json");
+        let mark = folder.join(COPY_MARKS).join("ui.json");
         let unsupported = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) };
 
         std::fs::write(&staged, b"previous").unwrap();
-        place_new_with(&staged, &dst, unsupported).unwrap();
+        let marked = |from: &Path, to: &Path| {
+            assert!(mark.is_file(), "a copy that is cut short can be told");
+            vectorcraft_format::copy_new(from, to)
+        };
+        place_new_with(&staged, &dst, &mark, unsupported, marked).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+        assert!(!mark.exists());
 
         std::fs::write(&staged, b"other").unwrap();
-        place_new_with(&staged, &dst, unsupported).unwrap();
+        place_new_with(&staged, &dst, &mark, unsupported, vectorcraft_format::copy_new).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn a_file_saved_right_before_the_placing_stays_without_a_no_replace_rename() {
+        let folder = temp("place-race");
+        let staged = folder.join("staged");
+        let dst = folder.join("ui.json");
+        std::fs::write(&staged, b"previous").unwrap();
+        let saved_first = |from: &Path, to: &Path| {
+            std::fs::write(to, b"portable")?;
+            vectorcraft_format::copy_new(from, to)
+        };
+        let unsupported = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) };
+        place_new_with(&staged, &dst, &folder.join("mark"), unsupported, saved_first).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"portable");
+    }
+
+    #[test]
+    fn a_failed_copy_keeps_its_mark_only_when_a_part_is_left() {
+        let folder = temp("place-failed");
+        let (staged, dst, mark) = (folder.join("staged"), folder.join("ui.json"), folder.join("mark"));
+        let unsupported = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) };
+        let full = |_: &Path, _: &Path| -> std::io::Result<()> { Err(std::io::ErrorKind::StorageFull.into()) };
+        std::fs::write(&staged, b"previous").unwrap();
+        let error = place_new_with(&staged, &dst, &mark, unsupported, full).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(!mark.exists());
+
+        std::fs::write(&staged, b"previous").unwrap();
+        let part_left = |from: &Path, to: &Path| {
+            std::fs::write(to, b"prev")?;
+            full(from, to)
+        };
+        let error = place_new_with(&staged, &dst, &mark, unsupported, part_left).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&mark).unwrap(), b"previous");
+        fill_rest(&mark, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_file_that_lacks_its_permissions_gets_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = temp("place-mode");
+        let (mark, dst) = (folder.join("mark"), folder.join("ui.json"));
+        for (path, mode) in [(&mark, 0o640), (&dst, 0o600)] {
+            std::fs::write(path, b"previous").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fill_rest(&mark, &dst).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn only_a_marked_part_of_a_file_is_completed() {
+        let (exe, previous, data) = partly_copied();
+        let marks = data.join(COPY_DIR).join(COPY_MARKS);
+        std::fs::create_dir_all(marks.join("Swatches")).unwrap();
+        // What a start leaves that ended while it filled a file in place.
+        std::fs::write(data.join("locked.json"), b"prev").unwrap();
+        std::fs::write(marks.join("locked.json"), b"previous").unwrap();
+        std::fs::remove_file(previous.join("locked.json")).unwrap();
+        // The portable copy saved one that is no part of the old file, and one that only looks like it.
+        std::fs::write(data.join("Swatches/locked.ase"), b"new").unwrap();
+        std::fs::write(marks.join("Swatches/locked.ase"), b"previous").unwrap();
+        std::fs::write(data.join("locked-too.json"), b"prev").unwrap();
+
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(data.join("locked.json")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(data.join("Swatches/locked.ase")).unwrap(), b"new");
+        assert_eq!(std::fs::read(data.join("locked-too.json")).unwrap(), b"prev");
+        assert!(!data.join(COPY_DIR).exists());
+    }
+
+    /// `/dev/shm` is a volume of its own, so no rename leads there from the data folder.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_is_copied_into_a_folder_that_links_to_another_volume() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (exe, previous, data) = partly_copied();
+        let other = TestDir(tempfile::Builder::new().prefix("vectorcraft-profile-volume-").tempdir_in("/dev/shm").unwrap());
+        std::fs::set_permissions(previous.join("Swatches/locked.ase"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(data.join("Swatches")).unwrap();
+        std::os::unix::fs::symlink(&other.0, data.join("Swatches")).unwrap();
+
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(other.join("locked.ase")).unwrap(), b"previous");
+        assert_eq!(std::fs::metadata(other.join("locked.ase")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!data.join(COPY_DIR).exists(), "nothing is left to copy");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_updated_brings_no_deleted_file_back() {
+        let failed = || -> std::io::Result<()> { Err(std::io::ErrorKind::StorageFull.into()) };
+        let (exe, previous, data) = partly_copied();
+        // The record of a first start whose copy is over.
+        write_copy_record(&data, &previous, None).unwrap();
+        let left = [PathBuf::from("locked.json")];
+        let error = update_copy_record(&left, |_| failed(), || remove_copy_record(&data)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        std::fs::remove_file(data.join("Swatches/warm.ase")).unwrap();
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert!(!data.join("Swatches/warm.ase").exists());
+
+        // With nothing left, a record that can't be removed lists nothing.
+        write_copy_record(&data, &previous, None).unwrap();
+        update_copy_record(&[], |left| write_copy_record(&data, &previous, Some(left)), failed).unwrap();
+        assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(Some(Vec::new())))));
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert!(!data.join("Swatches/warm.ase").exists());
+        assert!(!data.join(COPY_DIR).exists());
+    }
+
+    #[test]
+    fn a_folder_whose_list_breaks_off_is_left_whole_for_a_later_start() {
+        let from = temp("list-from");
+        let to = temp("list-to");
+        std::fs::create_dir(from.join("Swatches")).unwrap();
+        std::fs::write(from.join("Swatches/warm.ase"), b"previous").unwrap();
+        let mut run = CopyRun { from: &from, to: &to, copy: &plain_copy, done: SettingsCopy::default() };
+        let names = [Ok(OsString::from("warm.ase")), Err(std::io::ErrorKind::Interrupted.into())];
+        run.listed(Path::new("Swatches"), names.into_iter());
+        assert_eq!(run.done.again, [PathBuf::from("Swatches")]);
+        assert!(!to.join("Swatches/warm.ase").exists(), "a file that was copied would be copied again");
     }
 
     #[test]
@@ -1170,14 +1430,16 @@ mod tests {
     }
 
     #[test]
-    fn a_list_too_long_for_the_record_is_recorded_as_everything() {
-        let (_exe, previous, data) = partly_copied();
+    fn a_list_too_long_for_the_record_keeps_the_paths_that_fit() {
+        let (exe, previous, data) = partly_copied();
         let long = PathBuf::from("x".repeat(usize::try_from(MAX_COPY_RECORD).unwrap()));
-        write_copy_record(&data, &previous, Some(&[long])).unwrap();
-        assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(None))));
         let short = PathBuf::from("Swatches").join("locked.ase");
-        write_copy_record(&data, &previous, Some(std::slice::from_ref(&short))).unwrap();
-        assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(Some(vec![short])))));
+        write_copy_record(&data, &previous, Some(&[long, short.clone()])).unwrap();
+        assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(Some(vec![short.clone()])))));
+        std::fs::remove_file(data.join("Swatches/warm.ase")).unwrap();
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(data.join(&short)).unwrap(), b"previous");
+        assert!(!data.join("Swatches/warm.ase").exists(), "a file that was copied and then removed stays removed");
     }
 
     #[cfg(unix)]

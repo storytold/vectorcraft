@@ -967,6 +967,15 @@ fn rename_new(from: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Copy the content of the file `from` into a new file at `path`, which may be on another volume.
+/// Fails with `AlreadyExists` when anything is at `path`, also a file that another program puts there
+/// during the copy, and leaves it. A failed copy removes the new file, but a crash or a power failure
+/// during the copy leaves a partial one. On Unix only the owner can open the new file.
+pub fn copy_new(from: &Path, path: &Path) -> io::Result<()> {
+    let create = if cfg!(unix) { create_private } else { create_held };
+    copy_to_new(from, path, create(path).map_err(mark_name_taken)?)
+}
+
 /// Rename `from` to `to` in one step that fails with `AlreadyExists` when anything is at `to`, a
 /// link included: `renameat2` with `RENAME_NOREPLACE` on Linux, `renameatx_np` with `RENAME_EXCL` on
 /// Apple platforms, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows. Any other error
@@ -1936,6 +1945,23 @@ mod tests {
         assert!(e.to_string().contains("moved outside"), "{e}");
         assert!(!path.exists(), "the refused write created {}", path.display());
         assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn copying_to_a_new_name_replaces_no_file() {
+        let d = dir("copy-new");
+        let (from, path) = (d.join("from.txt"), d.join("doc.txt"));
+        std::fs::write(&from, b"first").unwrap();
+        copy_new(&from, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        std::fs::write(&from, b"second").unwrap();
+        let e = copy_new(&from, &path).unwrap_err();
+        assert_eq!((e.kind(), name_taken(&e)), (io::ErrorKind::AlreadyExists, true));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read(&from).unwrap(), b"second");
         let _ = std::fs::remove_dir_all(d);
     }
 
