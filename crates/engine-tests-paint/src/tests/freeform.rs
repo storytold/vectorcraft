@@ -696,6 +696,87 @@ fn an_implicit_edit_follows_each_new_point_on_mixed_freeform_gradients() {
     assert_eq!(ramps(&s), added, "Undo restores the new point marks for both ramps");
 }
 
+/// The Gradient tool drags and deletes a point added to each gradient of a group, and the Eyedropper samples into it,
+/// also where the point has another index in each. A drag out of the art and back keeps the point selected in each.
+#[test]
+fn the_tools_edit_a_point_added_to_each_gradient_of_a_group() {
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+    let (mut s, square) = freeform_rect();
+    let source = shape(&mut s, "shape.rectangle", 500.0, 100.0, 50.0, 50.0);
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    // Over the square's upper half, so the drags stay on both or leave both.
+    let wide = shape(&mut s, "shape.rectangle", 100.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "object.group", json!({}));
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("gradient", v).unwrap();
+    let ramps = |s: &Session| [square, wide].map(|id| points(s, id));
+    let original = ramps(&s);
+    assert_ne!(original[0].points.len(), original[1].points.len());
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 130], "color": "#800080"}));
+    let added = ramps(&s);
+    let moved_to = |x: f64, y: f64| {
+        let mut moved = added.clone();
+        for ramp in &mut moved {
+            ramp.points.last_mut().unwrap().at = Point::new(x, y);
+        }
+        moved
+    };
+    let selects_added = |s: &Session| s.selected_freeform_point().and_then(|i| s.added_freeform_point_tag(i)).is_some();
+    let send = |s: &mut Session, kind: PointerKind, x: f64, y: f64| s.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+
+    send(&mut s, PointerKind::Down, 150.0, 130.0);
+    send(&mut s, PointerKind::Drag, 140.0, 125.0);
+    assert_eq!(ramps(&s), moved_to(140.0, 125.0), "the drag moves the added point of each gradient");
+    send(&mut s, PointerKind::Drag, 150.0, 400.0);
+    assert_eq!(ramps(&s), original, "out of the art the drag removes the added point of each gradient");
+    send(&mut s, PointerKind::Drag, 160.0, 120.0);
+    assert_eq!(ramps(&s), moved_to(160.0, 120.0), "back over the art the point is there again");
+    send(&mut s, PointerKind::Up, 160.0, 120.0);
+    assert!(selects_added(&s), "the point stays selected in each gradient");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+
+    send(&mut s, PointerKind::Down, 150.0, 130.0);
+    send(&mut s, PointerKind::Drag, 150.0, 400.0);
+    s.drop_tool_press(v).unwrap();
+    assert_eq!(ramps(&s), added);
+    assert!(selects_added(&s), "a canceled removal keeps the point selected in each gradient");
+
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("freeformPoint", &json!("gradient"));
+    send(&mut s, PointerKind::Down, 525.0, 125.0);
+    send(&mut s, PointerKind::Up, 525.0, 125.0);
+    let mut sampled = added.clone();
+    let Paint::Solid { color, .. } = node(&s, source).appearance.fill_paint() else { panic!("the source has a solid fill") };
+    for ramp in &mut sampled {
+        ramp.points.last_mut().unwrap().color = color;
+    }
+    assert_eq!(ramps(&s), sampled, "the sampled color goes to the added point of each gradient");
+
+    s.select_tool("gradient", v).unwrap();
+    s.tool_key(ToolKey::Delete, Mods::default(), v).unwrap();
+    assert_eq!(ramps(&s), original, "Delete removes the added point of each gradient");
+}
+
+/// Undoing a previewed removal selects its point again, unless a command has set the selection since.
+#[test]
+fn a_canceled_removal_keeps_a_later_deselection() {
+    for deselect in [false, true] {
+        let (mut s, _) = freeform_rect();
+        run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+        s.begin_interaction("Gradient").unwrap();
+        s.preview("paint.freeform.deletePoint", &json!({"index": 1})).unwrap();
+        assert_eq!(s.selected_freeform_point(), None);
+        if deselect {
+            run(&mut s, "paint.freeform.selectPoint", json!({"index": null}));
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.selected_freeform_point(), (!deselect).then_some(1), "deselected: {deselect}");
+    }
+}
+
 /// The color of a point added to several gradients is compared at that point's place in each of them.
 #[test]
 fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {

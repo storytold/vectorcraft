@@ -2207,6 +2207,7 @@ impl Session {
             selection: Arc::new(st.selection.clone()),
             mesh_picks_before_drop: [None, None],
             active_appearance_item: None,
+            preview_removed_point: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
             resumed_rollbacks: 0,
@@ -2329,6 +2330,7 @@ impl Session {
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         self.journal_dropped_preview_commands();
         self.restore_preview_appearance_item();
+        self.restore_preview_removed_point();
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
@@ -2811,6 +2813,17 @@ impl Session {
         }
     }
 
+    /// Select the freeform point that the preview on show removed again, as that preview is about to be undone. A
+    /// selection made since stays.
+    fn restore_preview_removed_point(&mut self) {
+        let changed = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.preview_removed_point.take());
+        if let Some(changed) = changed
+            && self.freeform_point == changed.after
+        {
+            self.freeform_point = changed.before;
+        }
+    }
+
     /// Journal the commands run directly in the active document's preview that a cancel or the next
     /// preview drops, after the preview they ran on, as one `command.batch` with `discard: true`: a
     /// replay runs them on that preview and cancels them, so it keeps what they changed outside the
@@ -2934,6 +2947,7 @@ impl Session {
         }
         self.preview_effect_origins.clear();
         self.restore_preview_appearance_item();
+        self.restore_preview_removed_point();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.pending_paint = None;

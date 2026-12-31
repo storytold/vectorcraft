@@ -17,6 +17,7 @@ use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
 use super::{
     CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, is_reading_saved_step, number_or, point_indices, point_param, switch_or,
 };
+use crate::interaction::PreviewPointSelection;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -226,6 +227,12 @@ impl Session {
 
     fn select_freeform_point(&mut self, i: Option<usize>, owner: StopOwner) {
         self.freeform_point = i.map(|i| (i, owner));
+        // The point selected here stays when the preview on show is undone.
+        if !self.previewing
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            it.preview_removed_point = None;
+        }
         // Outside commands change the selection a dropped press restores, including an explicit
         // deselection. Tool actions and previews keep the press's selection for cancellation.
         if !self.in_tool_actions && !self.previewing && self.press_point.is_some() {
@@ -694,10 +701,16 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
             }
         })
     };
-    let selected = adjust(selected, selected_count);
+    let after = adjust(selected, selected_count);
     let saved = if outside { saved.map(|point| adjust(point, saved_count)) } else { saved };
-    s.freeform_point = selected;
+    s.freeform_point = after;
     s.press_point = saved;
+    if s.previewing
+        && let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut())
+    {
+        let before = it.preview_removed_point.map_or(selected, |removed| removed.before);
+        it.preview_removed_point = Some(PreviewPointSelection { before, after });
+    }
     Ok(json!({ "index": removed }))
 }
 
