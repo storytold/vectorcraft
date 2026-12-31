@@ -316,7 +316,9 @@ fn skew_bends_joined_glyphs_so_their_joins_meet() {
         return;
     };
     let (_, l) = point_and_on_path(TEXT, CharStyle { size: 48.0, ..style(&face) }, &circle, PathEffect::Skew);
-    let bent: Vec<_> = l.glyphs.iter().filter_map(|g| g.bend.map(|b| (g.byte, b))).collect();
+    // A mark, such as the dots of a letter, has no advance and bends with its letter.
+    let letters = l.glyphs.iter().filter(|g| g.advance > 0.0);
+    let bent: Vec<_> = letters.filter_map(|g| g.bend.map(|b| (g.byte, b))).collect();
     assert!(bent.len() >= 6, "{bent:?}");
     let word = |b: usize| TEXT.get(..b).map_or(0, |t| t.chars().filter(|c| c.is_whitespace()).count());
     for w in bent.windows(2).filter(|w| word(w[0].0) == word(w[1].0)) {
