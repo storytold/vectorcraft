@@ -1076,6 +1076,12 @@ The `label()` of a type outside the interface, such as `Dither::label`, gives an
 
 `link-on-ui` reads the code of `crates/ui-egui` that ships. It reports a `run` or an `execute` of one of these commands outside the arguments of a `placing::` call. It does not report an id that is not a literal. In a function that one of the shared functions runs, write `// test-lint: allow link-on-ui <reason>` on the line above the call.
 
+### Calls of an egui context in its own closure
+
+`ctx.data_mut(|d| …)` locks the egui context while the closure runs. A call of the same context in the closure, such as `ctx.content_rect()` or `ctx.input(…)`, waits for a lock that is never released: a debug build panics after ten seconds, and a release build hangs. `held-context` reports such a call in the code and in the tests. Take the value before the closure, or let the closure give what the next call needs. Two calls that only read (`data`, `memory` and `options`) do not wait for each other.
+
+The rule compares names, so it misses `ctx` inside `ui.data_mut`, and a function that the closure gives the context to. When the two are different contexts, write `// test-lint: allow held-context <reason>` on the line above the inner call.
+
 ### Command params of the wrong type
 
 `str_param(p, "axis").unwrap_or("vertical")` gives the default for `{"axis": 5}`, so the command runs with a value nobody asked for and returns no error. In the engine, read an optional param with `text_param`, `trimmed_param`, `number_or`, `switch_or` or `index_opt`, or with `choice` for a fixed list of values. In the interface, use `opt_text`, `opt_texts` and `opt_bool`. They give an error for a value of another type. When a command that is recorded in actions read a param without this check in an earlier version, use `recorded_switch_or`, `recorded_text`, `recorded_number_or`, `recorded_index`, `trimmed_param` or `list_param`: they give the same error, and a saved step still plays with the default. For a list of texts, use `recorded_texts` when the earlier version left out the entries that are not strings: a saved step still leaves them out. `texts_param` refuses such an entry in a saved step too, and takes only a value that is not a list as left out. A check of the same param before one of these readers has to let the saved step through as well, unless the earlier version had that check too. A command with a parameter schema needs none of them: `Session::execute` checks new calls and saved steps against the schema before the command runs.

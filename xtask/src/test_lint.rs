@@ -415,6 +415,10 @@
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
 //!
+//! One rule reads the code of the interface and its tests:
+//! - `held-context`: a call of an egui context inside a closure that the same context runs, which waits for
+//!   itself ([`held_context`]).
+//!
 //! One rule reads what the change takes out:
 //! - `removed-message`: a test that compares with a message which the change removed from the code
 //!   ([`removed_message`]). `--all` has no base and leaves this rule out.
@@ -513,6 +517,7 @@ mod font_skip;
 mod font_version;
 mod foreign_href;
 mod hand_caption;
+mod held_context;
 mod held_wait;
 mod hex_alpha;
 pub mod icons;
@@ -708,6 +713,7 @@ pub enum Rule {
     DoubleBorrow,
     DroppedFrame,
     HeldWait,
+    HeldContext,
     UnheldAnswer,
     WrittenId,
     LastByName,
@@ -851,6 +857,7 @@ impl Rule {
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
         Rule::HeldWait,
+        Rule::HeldContext,
         Rule::UnheldAnswer,
         Rule::WrittenId,
         Rule::LastByName,
@@ -994,6 +1001,7 @@ impl Rule {
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
             Rule::HeldWait => "held-wait",
+            Rule::HeldContext => "held-context",
             Rule::UnheldAnswer => "unheld-answer",
             Rule::WrittenId => "written-id",
             Rule::LastByName => "last-by-name",
@@ -1213,6 +1221,7 @@ impl Rule {
             Rule::DroppedFrame => {
                 "end the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`: dropping the output panics when the frame changed a texture"
             }
+            Rule::HeldContext => "call the context before the closure and use the value in it, or after the closure with what it gives",
             Rule::HeldWait => {
                 "let the held work go on first, or wait only for the work that is not held (`font_downloads.join_list()`): the test's thread waits for a thread that waits for the test"
             }
@@ -4357,6 +4366,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
     hits.extend(held_wait::hits(&file));
+    hits.extend(held_context::hits(&file));
     hits.extend(unheld_answer::hits(&file));
     hits.extend(written_id::hits(&file));
     hits.extend(last_by_name::hits(&file));

@@ -1,0 +1,185 @@
+//! The `held-context` rule: a call of an egui context inside a closure that the same context runs.
+//!
+//! `ctx.data_mut(|d| …)` locks the context while the closure runs, so `ctx.content_rect()` in the closure waits
+//! for a lock that is never released. A debug build panics after ten seconds, and a release build hangs. It
+//! compiles, and only a run that reaches the closure shows it.
+//!
+//! The rule reads the closures written out in a call of [`READS`] or [`WRITES`], on a name that ends in `ctx`
+//! or `ui`, or on its `.ctx()`. It reports a call of [`READS`], [`WRITES`], [`ASKS`] or [`CHANGES`] on the
+//! same name in the closure. Two calls that only read do not wait for each other. `input`, `output`, `fonts`
+//! and `graphics` take the lock as a write does.
+//!
+//! It misses a call on another name of the same context, such as `ctx` inside `ui.data_mut`, a function that
+//! gets the context, and the other methods of the context. It leaves out a closure that has the name without a
+//! `.` before the call, which can be a parameter or a local of its own, and a call in a `move` closure
+//! inside it, which can run later.
+
+use super::flow::{arguments, receiver};
+use super::{File, Hit, Rule, calls_at, closure_params_end, contains, is_ident, norm, words};
+
+/// The methods that run a closure and share the context with other reads.
+const READS: [&str; 4] = ["data", "memory", "options", "tessellation_options"];
+/// The methods that run a closure and keep every other call out.
+const WRITES: [&str; 12] = [
+    "data_mut",
+    "memory_mut",
+    "options_mut",
+    "tessellation_options_mut",
+    "input",
+    "input_mut",
+    "output",
+    "output_mut",
+    "fonts",
+    "fonts_mut",
+    "graphics",
+    "graphics_mut",
+];
+/// Methods of the context without a closure that read it.
+const ASKS: [&str; 4] = ["global_style", "os", "theme", "viewport_id"];
+/// Methods of the context without a closure that take the lock as a write does.
+const CHANGES: [&str; 8] = [
+    "content_rect",
+    "copy_text",
+    "pixels_per_point",
+    "read_response",
+    "request_discard",
+    "request_repaint",
+    "request_repaint_after",
+    "viewport_rect",
+];
+
+/// A call that takes the lock of a context.
+struct Lock {
+    at: usize,
+    method: String,
+    /// The name whose context it is: `app.ui` for `app.ui.ctx().input(…)`.
+    of: String,
+    writes: bool,
+    runs_closure: bool,
+}
+
+pub(super) fn hits(file: &File) -> Vec<Hit> {
+    let m = &file.m;
+    if !contains(file.src, b"egui") {
+        return vec![];
+    }
+    let methods = calls_at(m, 0, m.len()).into_iter().filter(|(_, _, method)| *method);
+    let locks: Vec<Lock> = methods.filter_map(|(at, name, _)| lock(m, at, name)).collect();
+    let mut hits = vec![];
+    for outer in locks.iter().filter(|lock| lock.runs_closure) {
+        let [(from, to)] = arguments(m, outer.at)[..] else { continue };
+        let closure = m[from..to].trim_ascii_start();
+        // The method runs its closure at once, also a `move` one.
+        let pipe = to - closure.strip_prefix(b"move").map_or(closure, <[u8]>::trim_ascii_start).len();
+        let Some(end) = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|') else { continue };
+        let first = outer.of.split('.').next().unwrap_or_default().as_bytes();
+        if !words(m, first, pipe, end).is_empty() {
+            continue;
+        }
+        for inner in locks.iter().filter(|inner| end < inner.at && inner.at < to && inner.of == outer.of) {
+            if !(outer.writes || inner.writes) || is_rebound(m, first, end, inner.at) || !words(m, b"move", end, inner.at).is_empty() {
+                continue;
+            }
+            let note = format!("`{}` waits for `{}`, whose closure it is in: both lock the context of `{}`", inner.method, outer.method, outer.of);
+            let mut hit = file.hit(inner.at, Rule::HeldContext, file.test_at(inner.at), note);
+            hit.first = file.lines.of(outer.at);
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+/// The lock that the method `method` at `at` takes, when its receiver is named like a context or a `Ui`.
+fn lock(m: &[u8], at: usize, method: String) -> Option<Lock> {
+    let is_in = |methods: &[&str]| methods.contains(&method.as_str());
+    let (runs_closure, writes) = (is_in(&READS) || is_in(&WRITES), is_in(&WRITES) || is_in(&CHANGES));
+    if !runs_closure && !writes && !is_in(&ASKS) {
+        return None;
+    }
+    let (from, to) = receiver(m, at);
+    let text = norm(&m[from..to]);
+    let of = text.strip_suffix(".ctx()").unwrap_or(&text);
+    if !of.bytes().all(|c| is_ident(c) || c == b'.') {
+        return None;
+    }
+    let last = of.rsplit('.').next().unwrap_or_default();
+    // A `Ui` has only the methods that run a closure.
+    let is_known = if of.len() < text.len() { !last.is_empty() } else { last.ends_with("ctx") || (last.ends_with("ui") && runs_closure) };
+    let of = of.to_owned();
+    is_known.then_some(Lock { at, method, of, writes, runs_closure })
+}
+
+/// Whether the code between `from` and `to` has `name` without a `.` after it, as the pattern of a local or a
+/// parameter does.
+fn is_rebound(m: &[u8], name: &[u8], from: usize, to: usize) -> bool {
+    words(m, name, from + 1, to).into_iter().any(|at| !m[at + name.len()..].trim_ascii_start().starts_with(b"."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Ctx, finish, lint_file};
+
+    /// The lines of the hits in a function of code that ships with the body `body`.
+    fn hits(body: &str) -> Vec<(usize, String)> {
+        let src = format!("use egui::Context;\nfn f(ctx: &Context, ui: &mut egui::Ui) {{\n{body}\n}}\n");
+        let found = lint_file("crates/ui-egui/src/panel.rs", &src, &Ctx::default());
+        found.into_iter().filter(|hit| hit.rule.id() == "held-context").map(|hit| (hit.line, hit.note)).collect()
+    }
+
+    #[test]
+    fn a_call_of_the_context_in_its_own_closure_is_reported() {
+        for body in [
+            "ctx.data_mut(|d| d.insert_temp(id, ctx.content_rect()));",
+            "ctx.input(|i| i.pointer.any_down() && ctx.memory(|m| m.focused().is_some()));",
+            "ctx.memory(|m| m.focused().map(|id| ctx.read_response(id)));",
+            "ctx.data(|d| ctx.data_mut(|e| e.clear()));",
+            "ctx.data_mut(|d| ctx.data(|e| e.len()));",
+            "ctx.output_mut(|o| { let ppp = ctx.pixels_per_point(); o.copy(ppp); });",
+            "ctx.data_mut(move |_| ctx.request_repaint());",
+            "app.ctx.memory_mut(|m| { app.ctx.request_repaint(); });",
+            "ui.data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
+            "ui.ctx().data_mut(|d| d.insert_temp(id, ui.input(|i| i.time)));",
+            "ui.data_mut(|d| d.insert_temp(id, ui.ctx().content_rect()));",
+        ] {
+            assert_eq!(hits(body).len(), 1, "{body}");
+        }
+        let found = hits("ctx.data_mut(|d| {\n    ctx.request_repaint();\n});");
+        assert_eq!(found, [(4, "`request_repaint` waits for `data_mut`, whose closure it is in: both lock the context of `ctx`".to_owned())]);
+    }
+
+    #[test]
+    fn a_call_that_does_not_wait_is_not_reported() {
+        for body in [
+            "let rect = ctx.content_rect();\nctx.data_mut(|d| d.insert_temp(id, rect));",
+            "ctx.data_mut(|d| d.insert_temp(id, 1.0));\nctx.request_repaint();",
+            "ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));",
+            "ctx.data(|d| ctx.memory(|m| m.focused()));",
+            "ctx.data_mut(|d| d.insert_temp(id, ctx.clone()));",
+            "ctx.data_mut(|d| d.insert_temp(id, other.ctx.content_rect()));",
+            "ctx.data_mut(|ctx| ctx.options(|o| o.len()));",
+            "ctx.data_mut(|d| { let ctx = d.inner(); ctx.request_repaint(); });",
+            "ctx.data_mut(|d| d.each(|ctx| ctx.request_repaint()));",
+            "ctx.data_mut(|d| d.insert_temp(id, later(move || ctx.request_repaint())));",
+            "ui.data_mut(|d| d.insert_temp(id, ui.layer_id()));",
+            "ui.data_mut(|d| d.insert_temp(id, ui.available_width()));",
+            "table.data_mut(|d| table.input(|i| i.len()));",
+        ] {
+            assert_eq!(hits(body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn the_hit_covers_the_outer_call_and_takes_a_reason() {
+        let src = "fn f(ctx: &egui::Context) {\n    ctx.data_mut(|d| {\n        ctx.request_repaint();\n    });\n}\n";
+        let of = |src: &str| -> Vec<super::super::Hit> {
+            let found = lint_file("crates/ui-egui/src/panel.rs", src, &Ctx::default());
+            found.into_iter().filter(|hit| hit.rule.id() == "held-context").collect()
+        };
+        let found = of(src);
+        assert_eq!((found[0].first, found[0].line, found[0].last), (2, 3, 3));
+        let failed = finish(&found, 0, 1, "main").unwrap_err();
+        assert!(failed.contains("held-context") && failed.contains("before the closure"), "{failed}");
+        let allowed = src.replace("        ctx.", "        // test-lint: allow held-context the two are different contexts\n        ctx.");
+        assert_eq!(of(&allowed), []);
+    }
+}
