@@ -85,18 +85,22 @@ fn exported_png_of_a_red_square_is_red() {
 }
 
 #[test]
-fn exported_png_reports_dimensions_at_the_minimum_scale() {
-    let mut s = session();
-    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": 200, "height": 100}));
-    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-    run(&mut s, "paint.setStroke", json!({"none": true}));
-    run(&mut s, "edit.copy", json!({}));
+fn exported_png_reports_the_dimensions_of_the_file() {
+    for (width, height, scale) in [(200, 100, 0.005), (30, 30, 0.45)] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": width, "height": height}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "edit.copy", json!({}));
 
-    let r = run(&mut s, "clipboard.exportPng", json!({"scale": 0.005}));
-    let (width, height) = craft_image_codecs::decode(&decode(&r)).unwrap().dimensions();
-    assert_eq!((width, height), (2, 1));
-    assert_eq!(r["width"], json!(width));
-    assert_eq!(r["height"], json!(height));
+        let r = run(&mut s, "clipboard.exportPng", json!({"scale": scale}));
+        let (width, height) = craft_image_codecs::decode(&decode(&r)).unwrap().dimensions();
+        if scale < 0.01 {
+            assert_eq!((width, height), (2, 1));
+        }
+        assert_eq!(r["width"], json!(width), "scale {scale}");
+        assert_eq!(r["height"], json!(height), "scale {scale}");
+    }
 }
 
 #[test]

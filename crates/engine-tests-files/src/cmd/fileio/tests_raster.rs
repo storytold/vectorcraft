@@ -1627,9 +1627,15 @@ fn a_ppi_or_scale_under_the_limit_reports_the_written_size() {
         let note = format!("{key} {requested} needs less than 0.01 pixels per point: artboard 1 was written 2 × 1 px");
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
     }
-    // At the limit nothing is said.
-    let r = s.execute("document.export", &json!({"format": "png", "scale": 0.01})).unwrap();
-    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{r}");
+    // Only the option that sets the size can trigger the warning.
+    for p in [
+        json!({"format": "png", "scale": 0.01}),
+        json!({"format": "png", "ppi": 72, "scale": 0.005}),
+        json!({"format": "png", "width": 2, "ppi": 0.36}),
+    ] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
 }
 
 #[test]

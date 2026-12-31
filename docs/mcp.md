@@ -24956,14 +24956,15 @@ periods or spaces, and a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`
 is the whole name or comes before its first period gets a `-` after it (`CON-.png`). When a row's file would take a
 name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix, or
 with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
-the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows
-with the same format, folder, suffix, and options write one file if they are identical or specify a scale from
-0.01 to 64 pixels per point and its equivalent resolution (`2x` and `144ppi`). Row folders that differ only in case (`Print`, `print`) are one folder,
-spelled as the first row spells it. The document remembers the last params: `document.exportSettings`. As in `document.export`,
-the reply's `warnings` lists the notes of every file exported (an image that couldn't be decoded, type written in the
-fallback font…), each note once, what any of the files loses before the notes on the options; the export still
-writes or returns every file. The note on type written in the fallback font counts only the type a file writes
-(#13143): hidden type and the type on hidden layers are left out unless the file writes them. A PDF with
+the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows write
+one file when they have the same format, suffix, options, and size and use the same file name and folder. A scale from
+0.01 to 64 pixels per point and its equivalent resolution count as the same size (`2x` and `144ppi`). A file counter
+in the name pattern (`####` with `counterPer: "file"`) gives each row its own file. Row folders that differ only in case
+(`Print`, `print`) are one folder, spelled as the first row spells it. The document remembers the last params in `document.exportSettings`.
+As in `document.export`, the reply's `warnings` lists the notes of every file exported (an image that couldn't be
+decoded, type written in the fallback font…), each note once, what any of the files loses before the notes on the
+options; the export still writes or returns every file. The note on type written in the fallback font counts only the
+type a file writes (#13143): hidden type and the type on hidden layers are left out unless the file writes them. A PDF with
 `createLayers` writes hidden layers only at PDF 1.5 or later and when the document's page knockout is off. A PDF
 leaves out layers that don't print unless `includeNonPrinting` or `createLayers` keeps them. An SVG with `hiddenLayers`
 counts every hidden object. A PSD with `layers` and `hiddenLayers` counts the hidden layers it writes, and with
