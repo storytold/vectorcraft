@@ -2371,9 +2371,10 @@ fn a_linked_image_in_a_changed_instances_symbol_is_one_link() {
 }
 
 /// Redefining the replaced nested symbol at another size leaves the replacement as it is, and so does
-/// replacing with the same symbol again.
+/// replacing with the same symbol again. Redefining the replacement gives it the size of its new art.
 #[test]
-fn a_replacement_keeps_its_size_when_the_replaced_symbol_is_redefined() {
+fn a_replacement_has_the_size_of_its_own_symbol_when_either_symbol_is_redefined() {
+    let gap = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
     let mut s = session();
     let (inst, _) = card(&mut s);
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
@@ -2387,10 +2388,40 @@ fn a_replacement_keeps_its_size_when_the_replaced_symbol_is_redefined() {
     let was = variant(&s);
     assert_eq!(was.1, "Star");
     let big = id(&s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 90, "height": 60})).unwrap());
-    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0]})).unwrap();
-    assert_eq!(variant(&s), was);
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    let now = variant(&s);
+    assert_eq!((&now.0, &now.1), (&was.0, &was.1));
+    assert!(gap(now.2, was.2) < 1e-9, "{now:?} for {was:?}");
     s.execute("symbol.replace", &json!({"name": "Star", "ids": [inst.0], "path": [0]})).unwrap();
-    assert_eq!(variant(&s), was);
+    let again = variant(&s);
+    assert_eq!((&again.0, &again.1), (&was.0, &was.1));
+    assert!(gap(again.2, was.2) < 1e-9, "{again:?} for {was:?}");
+    // Star was 20 × 20, and its new art is 90 × 60.
+    s.execute("symbol.update", &json!({"name": "Star", "ids": [big.0]})).unwrap();
+    let [a, b, c, d, e, f] = was.2;
+    let larger = variant(&s);
+    assert!(gap(larger.2, [a * 4.5, b * 4.5, c * 3.0, d * 3.0, e, f]) < 1e-9, "{larger:?} for {was:?}");
+}
+
+/// Redefining a dynamic symbol keeps the changes of an instance in another symbol's art to the objects
+/// that the new art still has, and drops the others.
+#[test]
+fn redefining_the_symbol_fits_the_changes_of_an_instance_in_another_symbols_art() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("symbol.instance.setAppearance", &json!({"id": inst.0, "path": [1], "fill": "#ff0000"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Badge", "ids": [inst.0]})).unwrap();
+    let nested = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.symbols.iter().find(|y| y.name == "Badge").unwrap().art.extras().symbol_overrides.len()
+    };
+    let (a, b) = (square(&mut s, 10.0), square(&mut s, 120.0));
+    s.execute("symbol.update", &json!({"name": "Pair", "ids": [a.0, b.0]})).unwrap();
+    assert_eq!(nested(&s), 1);
+    // Art of one object has nothing at path [1].
+    let c = square(&mut s, 10.0);
+    s.execute("symbol.update", &json!({"name": "Pair", "ids": [c.0]})).unwrap();
+    assert_eq!(nested(&s), 0);
 }
 
 /// A connector to an instance with a replaced nested symbol follows it in the same edit of its

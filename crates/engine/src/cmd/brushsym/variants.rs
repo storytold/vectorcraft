@@ -165,6 +165,35 @@ fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut Wr
     Ok(name)
 }
 
+/// Follow symbols `names`, whose art became `by` times as large, across and down, in the replacements of
+/// variants. One of them that is a replacement is drawn that much larger. What replaces an instance of one
+/// keeps its size, although the replaced instance is scaled by `by`.
+pub(super) fn resize_replacements(d: &mut Document, names: &[String], by: [f64; 2]) {
+    let lookup = VariantLookup::default();
+    let mut resized = vec![];
+    for (variant, mut v) in d.symbol_variants() {
+        let Some(base) = lookup.symbol(d, &v.of) else { continue };
+        let mut changed = false;
+        for swap in &mut v.swaps {
+            let own = symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind);
+            let replaced = matches!(own, Some(NodeKind::SymbolInstance { symbol, .. }) if names.contains(symbol));
+            let [x, y] = match (replaced, names.contains(&swap.symbol)) {
+                (true, false) => [1.0 / by[0], 1.0 / by[1]],
+                (false, true) => by,
+                _ => continue,
+            };
+            swap.scale = [swap.scale[0] * x, swap.scale[1] * y];
+            changed = true;
+        }
+        if changed {
+            resized.push((variant, v));
+        }
+    }
+    for (variant, v) in resized {
+        d.set_symbol_variant(&variant, Some(&v));
+    }
+}
+
 /// The document keys that hold a setting of each symbol, by name.
 const SETTINGS: [&str; 6] = [
     vectorcraft_doc::SYMBOL_VARIANTS,

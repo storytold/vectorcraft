@@ -11,12 +11,12 @@ use super::{
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
 use crate::cmd::object::check_shared_masks;
-use crate::cmd::repeater::same_stored_wrap_inputs;
+use crate::cmd::repeater::{refresh_stored_inline_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap_results::{
     append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
-use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
+use vectorcraft_doc::{ChangedMasks, VariantBases, VariantLookup, live::max_generated};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget, edited_layer_with_overrides};
 pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
@@ -910,18 +910,12 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             sym.art = Arc::new(art);
         }
         set_natural_size(d, &name, Some(size));
-        let fix = Affine::scale_non_uniform(size.0 / old.0, size.1 / old.1);
-        let instances = family_instances(d, &name);
-        for i in &instances {
-            if let Some(NodeKind::SymbolInstance { xf, .. }) = d.node_mut(*i).map(|n| &mut n.kind) {
-                *xf *= fix;
-            }
-        }
         let mut wrap = WrapRefreshBudget::new();
+        resize_instances(d, &name, [size.0 / old.0, size.1 / old.1], &mut wrap)?;
         // A nested symbol replaced for one instance stays replaced while the new art has it.
         super::variants::derive_variants(d, &mut wrap)?;
         // Each instance keeps its appearance changes to the objects the new art still has.
-        fit_overrides(d, &instances);
+        fit_all_overrides(d, &name);
         if keep_art {
             // The art stays where it is and stays selected, apart from art that is hidden or
             // locked, in a hidden or locked group or layer, or on a locked artboard.
@@ -944,6 +938,94 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         crate::cmd::symboledit::leave_editing(s, se)?;
     }
     Ok(json!({ "name": name, "id": id.map(|i| i.0) }))
+}
+
+/// Scale each instance of symbol `name` and of its variants by `by`, across and down, from its middle, so
+/// that it shows the symbol's new art at the size that art has: in the layers and in stored art
+/// ([`edit_instances`]). The replacements in variants follow ([`super::variants::resize_replacements`]), and
+/// area type in the symbols, graph designs, pattern tiles and opacity masks flows around the instances at
+/// their new size. Fails when that exceeds the limit of `wrap`.
+fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapRefreshBudget) -> Result<()> {
+    let scale = Affine::scale_non_uniform(by[0], by[1]);
+    if scale == Affine::IDENTITY {
+        return Ok(());
+    }
+    let before = d.clone();
+    let names = d.symbol_family(name);
+    edit_instances(d, &names, &mut |n| {
+        if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+            *xf *= scale;
+        }
+    });
+    super::variants::resize_replacements(d, &names, by);
+    refresh_stored_inline_wrap(&before, d, wrap)?;
+    Ok(())
+}
+
+/// [`fit_overrides`] for each instance of symbol `name` and of its variants, in the layers and in stored
+/// art ([`edit_instances`]).
+fn fit_all_overrides(d: &mut Document, name: &str) {
+    let names = d.symbol_family(name);
+    let arts: HashMap<String, Arc<Node>> =
+        d.symbols.iter().rev().filter(|sym| sym.dynamic && names.contains(&sym.name)).map(|sym| (sym.name.clone(), sym.art.clone())).collect();
+    edit_instances(d, &names, &mut |n| {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => arts.get(symbol),
+            _ => return,
+        };
+        let mut extras = n.extras_mut();
+        match art {
+            Some(art) => super::dynamic::fit_parts(&mut extras.symbol_overrides, art),
+            None => extras.symbol_overrides.clear(),
+        }
+    });
+}
+
+/// Run `f` on each instance of the symbols `names` in `d`: in the layers, the art of symbols, graph
+/// designs, pattern tiles (with the tile that pattern editing's Cancel puts back) and the stored brushes,
+/// their opacity masks included. Trees without such an instance stay shared.
+fn edit_instances(d: &mut Document, names: &[String], f: &mut dyn FnMut(&mut Node)) {
+    let mut masks = ChangedMasks::default();
+    for tree in d.art_roots_mut() {
+        if places_any(tree, names) {
+            edit_instances_in(Arc::make_mut(tree), names, &mut masks, f);
+        }
+    }
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
+    // An entry that does not parse, or that shows none, stays as it was read, and a changed one keeps the
+    // fields the brush definition does not read, as in [`rename_in_brushes`].
+    for raw in stored {
+        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
+        if !b.art().into_iter().any(|n| places_any(n, names)) {
+            continue;
+        }
+        let base = json!(b);
+        b.art_mut().into_iter().for_each(|art| edit_instances_in(art, names, &mut masks, f));
+        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+    }
+}
+
+/// [`edit_instances`] for the tree `n`. `masks` is for all the trees of one pass, whose objects go on
+/// sharing their opacity masks.
+fn edit_instances_in(n: &mut Node, names: &[String], masks: &mut ChangedMasks, f: &mut dyn FnMut(&mut Node)) {
+    if instance_of(n, names) {
+        f(n);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        let edited = masks.changed(&mask.art, |art, masks| {
+            let mut art = places_any(art, names).then(|| art.clone())?;
+            edit_instances_in(Arc::make_mut(&mut art), names, masks, f);
+            Some(art)
+        });
+        if let Some(art) = edited {
+            mask.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if places_any(c, names) {
+            edit_instances_in(Arc::make_mut(c), names, masks, f);
+        }
+    }
 }
 
 /// Is `n` an instance of one of the symbols `names`?

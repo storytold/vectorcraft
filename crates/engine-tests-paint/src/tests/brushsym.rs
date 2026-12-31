@@ -3304,6 +3304,71 @@ fn new_symbol_with_keep_art_selects_only_selectable_art_and_refuses_a_bad_switch
     assert_eq!(instance_count(&s), 1, "no new instance");
 }
 
+/// Redefine Symbol gives the instances in opacity masks, the art of other symbols, graph designs, pattern
+/// tiles and brushes the size of the new art, as it does those on the layers, in one undo step. Objects
+/// that share an opacity mask go on sharing it.
+#[test]
+fn redefining_a_symbol_resizes_its_instances_in_stored_art() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{GraphDesign, OpacityMask, PatternDef, Symbol, swatches::walk_with_masks};
+    let mut s = session();
+    let dot = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    s.execute("symbol.new", &json!({"name": "Dot", "ids": [dot.0]})).unwrap();
+    let masked = [100.0, 160.0].map(|x| rect(&mut s, x, 20.0, 40.0, 40.0));
+    let big = rect(&mut s, 200.0, 200.0, 90.0, 60.0);
+    s.edit("Store Instances", |d, _| {
+        let [mask, badge, bar, tile, spray] = std::array::from_fn(|_| {
+            let xf = craft_geom::Affine::new([0.5, 0.0, 0.1, 0.25, 3.0, 4.0]);
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf })
+        });
+        let mask = OpacityMask::new(mask, true);
+        for id in masked {
+            d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(mask.clone()));
+        }
+        d.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false });
+        d.graph_designs.push(GraphDesign { name: "Bar".into(), art: Arc::new(bar) });
+        vectorcraft_doc::pattern::add_pattern(d, PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let kind = BrushKind::Scatter(Scatter { art: spray, ..Default::default() });
+        vectorcraft_brush::store(d, &[Brush { name: "Spray".into(), kind }]);
+        Ok(())
+    })
+    .unwrap();
+    // The transform of each instance of Dot: on the layer, in the two masks, and in the four definitions.
+    let instances = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let library = vectorcraft_brush::library(d);
+        let mut found = vec![];
+        for art in d.art_roots().map(|n| &**n).chain(library.iter().flat_map(Brush::art)) {
+            walk_with_masks(art, &mut |n| {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+                    && symbol == "Dot"
+                {
+                    found.push(*xf);
+                }
+            });
+        }
+        found
+    };
+    let was = instances(&s);
+    assert_eq!(was.len(), 7);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let now = instances(&s);
+    assert_eq!(now.len(), 7);
+    for (i, (was, now)) in was.iter().zip(&now).enumerate() {
+        let wanted = (*was * craft_geom::Affine::scale_non_uniform(2.25, 1.5)).as_coeffs();
+        for (a, b) in now.as_coeffs().into_iter().zip(wanted) {
+            assert!((a - b).abs() < 1e-9, "instance {i}: {now:?}");
+        }
+    }
+    let [first, second] = masked.map(|id| node(&s, id).extras().mask.as_ref().unwrap().art.clone());
+    assert!(Arc::ptr_eq(&first, &second), "the mask is still shared");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(instances(&s), was);
+}
+
 /// Redefine Symbol refuses art that holds an instance of the symbol it redefines, directly, in a
 /// group, in an opacity mask, or through the art of another symbol it holds an instance of, and
 /// then changes nothing and adds no undo step. An instance of an unrelated symbol still redefines
