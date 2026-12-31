@@ -133,7 +133,9 @@ impl State {
     }
 
     fn beside_refusal(&self) -> Option<&'static str> {
-        if self.download.running() {
+        if !self.beside.offered {
+            Some(beside::NOT_OFFERED)
+        } else if self.download.running() {
             Some("a font download is running; stop it before using the fonts next to the document")
         } else if self.searching() {
             Some("a font folder search is running; stop it before using the fonts next to the document")
@@ -271,7 +273,7 @@ impl StackDialog for MissingFontsDialog {
 
     /// Find Fonts (`discard`): Type › Find Font on the first font the document misses, to replace it;
     /// this Missing Fonts dialog doesn't come back. Otherwise (agents), what the download's fields ask,
-    /// and stay open; with `useForDocument`, Use for This Document, unless a search or download runs; with
+    /// and stay open; with `useForDocument`, Use for This Document if offered and no search or download runs; with
     /// `searchFolder`, search that folder, and stay open; else Add Fonts, which needs chosen files.
     fn confirm(&mut self, _: &Context) -> Option<Answer> {
         let state = &self.state;
@@ -530,11 +532,11 @@ pub(crate) fn waiting(app: &mut VectorcraftApp) -> bool {
     askable(app).into_iter().any(|uid| missing_rows(app, uid).is_some_and(|fonts| !fonts.is_empty()))
 }
 
-/// Whether Missing Fonts is the top dialog and a font download has ended or a document font read is pending.
+/// Whether Missing Fonts is the top dialog and downloaded fonts or a document font read are waiting to be applied.
 /// Plug-in results can then be applied while the dialog is open ([`crate::plugin_runs::poll`]). The dialog
 /// refreshes its rows after the fonts are applied so it reflects changes from those results.
 pub(crate) fn fonts_wait_for_runs(app: &VectorcraftApp) -> bool {
-    if !download::ended(app) && app.document_fonts.is_empty() {
+    if download::ended(app) != Some(true) && app.document_fonts.is_empty() {
         return false;
     }
     app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.openings().last().is_some_and(|dialog| dialog.id == dialog_id(KIND))))

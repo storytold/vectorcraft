@@ -70,8 +70,8 @@ pub(super) fn set_fonts(state: &mut State, fonts: Vec<Value>) {
 }
 
 /// No download ends here.
-pub(super) fn ended(_: &VectorcraftApp) -> bool {
-    false
+pub(super) fn ended(_: &VectorcraftApp) -> Option<bool> {
+    None
 }
 
 pub(super) fn finish(_: &mut VectorcraftApp) {}

@@ -288,6 +288,12 @@ fn a_dialog_opened_during_the_read_lists_the_fonts_still_missing() {
     assert_eq!(f["canUseForDocument"], json!(false), "the folder was looked in");
     assert_eq!(f["useForDocument"], json!(true));
     assert!(app.ui.pending_fonts.is_empty(), "the document does not ask twice");
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(!host(&app, |h| h.confirm_by_id(&ctx, dialog_id(KIND))));
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert_eq!(reply, json!({"ok": false, "error": NOT_OFFERED}));
 }
 
 #[test]

@@ -635,9 +635,10 @@ impl Runtime {
         }
     }
 
-    /// Whether a download ended that [`Self::take_end`] has not taken.
-    pub(crate) fn ended(&self) -> bool {
-        self.job.as_ref().is_some_and(|job| job.worker.is_finished())
+    /// Whether the ended download installed a font, or `None` if no ended download is pending.
+    pub(crate) fn ended(&self) -> Option<bool> {
+        let job = self.job.as_ref().filter(|job| job.worker.is_finished())?;
+        Some(lock(&job.shared).results.iter().any(Result::is_ok))
     }
 
     /// The download that ended since the last call.

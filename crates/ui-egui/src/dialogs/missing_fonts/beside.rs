@@ -22,6 +22,8 @@ use super::POLL;
 use crate::VectorcraftApp;
 
 const READING: &str = "Reading the fonts next to the document…";
+/// The refusal of `useForDocument` when [`Part::offered`] is false.
+pub(super) const NOT_OFFERED: &str = "there is no Fonts folder next to the document that wasn't looked in already";
 
 /// What the dialog shows and edits for Use for This Document.
 #[derive(Clone, Default)]
@@ -49,9 +51,7 @@ impl Part {
     /// Set `useForDocument`; `None` for another field.
     pub fn set(&mut self, field: &str, value: &Value) -> Option<Result<(), String>> {
         match (field, value) {
-            ("useForDocument", Value::Bool(true)) if !self.offered => {
-                Some(Err("there is no Fonts folder next to the document that wasn't looked in already".into()))
-            }
+            ("useForDocument", Value::Bool(true)) if !self.offered => Some(Err(NOT_OFFERED.into())),
             ("useForDocument", Value::Bool(on)) => {
                 self.asked = (*on).then(ScopeHandle::capture);
                 Some(Ok(()))
