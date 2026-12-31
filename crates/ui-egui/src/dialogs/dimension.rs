@@ -468,7 +468,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     };
     if source.reverts != pick.document.1 {
-        app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+        app.status("The document was reverted. Reopen this dialog to continue.");
         return;
     }
     let style = match pick.target {

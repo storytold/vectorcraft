@@ -103,7 +103,8 @@ fn suite_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("VECTORCRAFT_TEST262_DIR") {
         return Some(PathBuf::from(dir));
     }
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/test262");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let corpus = Path::new(&krate).join("../../corpus/test262");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(corpus).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
     dirs.sort();
     dirs.pop()

@@ -64,7 +64,7 @@ fn rename_of(id: &str) -> Option<&'static str> {
 pub fn open(app: &mut VectorcraftApp, id: &str, preselect: Option<&str>) -> bool {
     let Some(label) = opened(id) else { return false };
     let Some(st) = app.session().active() else {
-        app.status(tl!("no document").to_string());
+        app.status("no document");
         return true;
     };
     let document = (st.uid, st.reverts);
@@ -121,7 +121,7 @@ pub fn open(app: &mut VectorcraftApp, id: &str, preselect: Option<&str>) -> bool
         }
     }
     let Some(ctx) = app.ui_ctx() else {
-        app.status(tl!("no window").to_string());
+        app.status("no window");
         return true;
     };
     let (command, title) = (id.to_string(), tl!(label).to_string());
