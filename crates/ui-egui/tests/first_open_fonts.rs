@@ -207,6 +207,9 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
 
     drop(held);
     db.wait_for_installed();
+    assert!(app.session.type_out_of_date(), "the catalog can finish between the frame's font poll and Preflight drawing");
+    assert!(preflight_waits(&mut app, &ctx), "Preflight keeps waiting for the active document to reflow");
+    assert!(!craft::ui::runtime::frame::take_output(&ctx).announcements.iter().any(|text| text == "Preflight results updated."));
     edited.session.poll_fonts();
     recovery::frame(&mut edited, 122.0);
     assert_eq!(copies(&store), 2, "the document with type is copied before the next round");
@@ -218,6 +221,10 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     assert!((0..4).any(|_| frame(&mut app, &ctx)), "the font that is missing is asked about");
     assert!(app.ui.pending_fonts.is_empty(), "the document whose font is installed is not");
     assert!(!preflight_waits(&mut app, &ctx));
+    let announcements = craft::ui::runtime::frame::take_output(&ctx).announcements;
+    assert_eq!(announcements.iter().filter(|text| text.as_str() == "Preflight results updated.").count(), 1);
+    assert!(!preflight_waits(&mut app, &ctx));
+    assert!(!craft::ui::runtime::frame::take_output(&ctx).announcements.iter().any(|text| text == "Preflight results updated."));
     let inspection = (0..10).find_map(|_| {
         frame(&mut app, &ctx);
         inspected.try_recv().ok()

@@ -14,13 +14,13 @@ use crate::tests_links::{Folder, place, save, session, write};
 use crate::*;
 
 /// A new 40 × 40 pt square of `s` with its corner at `x`, `y`.
-fn square(s: &mut Session, x: f64, y: f64) -> NodeId {
+pub(super) fn square(s: &mut Session, x: f64, y: f64) -> NodeId {
     let made = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 40})).unwrap();
     NodeId(made["id"].as_u64().unwrap())
 }
 
 /// A connector of `s` along `route` from the right of `start` to the left of `end`.
-fn connect(s: &mut Session, start: NodeId, end: NodeId, route: &str) -> NodeId {
+pub(super) fn connect(s: &mut Session, start: NodeId, end: NodeId, route: &str) -> NodeId {
     let ends = json!({"start": {"object": start, "port": "right"}, "end": {"object": end, "port": "left"}, "route": route});
     NodeId(s.execute("connector.create", &ends).unwrap()["id"].as_u64().unwrap())
 }
@@ -35,7 +35,7 @@ fn linked_squares(path: &str) -> [NodeId; 2] {
 }
 
 /// The connectors in the art of object `root`.
-fn connectors(s: &Session, root: NodeId) -> Vec<(NodeId, Connector)> {
+pub(super) fn connectors(s: &Session, root: NodeId) -> Vec<(NodeId, Connector)> {
     let mut found = vec![];
     s.doc().unwrap().doc.node(root).unwrap().walk(&mut |n| found.extend(n.extras().connector.map(|c| (n.id, c))));
     found
@@ -43,7 +43,7 @@ fn connectors(s: &Session, root: NodeId) -> Vec<(NodeId, Connector)> {
 
 /// The one connector in the art of `root`, with the objects at its start and its end, which the art
 /// of `root` holds.
-fn attached(s: &Session, root: NodeId) -> (NodeId, [NodeId; 2]) {
+pub(super) fn attached(s: &Session, root: NodeId) -> (NodeId, [NodeId; 2]) {
     let found = connectors(s, root);
     let [(wire, connector)] = found[..] else { panic!("one connector in the placed art: {found:?}") };
     let ends = [connector.start, connector.end].map(|end| end.expect("an attached end").object);
@@ -56,15 +56,15 @@ fn attached(s: &Session, root: NodeId) -> (NodeId, [NodeId; 2]) {
 }
 
 /// The anchors of the path `id`.
-fn anchors(s: &Session, id: NodeId) -> Vec<Point> {
+pub(super) fn anchors(s: &Session, id: NodeId) -> Vec<Point> {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect()
 }
 
-fn moved_right(s: &mut Session, id: NodeId, dx: f64) {
+pub(super) fn moved_right(s: &mut Session, id: NodeId, dx: f64) {
     s.execute("object.move", &json!({"ids": [id], "dx": dx, "dy": 0})).unwrap();
 }
 
-fn close(a: Point, b: Point) -> bool {
+pub(super) fn close(a: Point, b: Point) -> bool {
     a.distance(b) < 1e-6
 }
 
@@ -174,7 +174,7 @@ fn an_end_whose_square_is_not_placed_stays_where_it_is() {
 }
 
 /// Two squares and an elbow connector between them, of `d`.
-fn linked_nodes(d: &mut Document) -> Vec<Arc<Node>> {
+pub(super) fn linked_nodes(d: &mut Document) -> Vec<Arc<Node>> {
     let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
     let [a, b] = [0.0, 60.0].map(|at| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(at, at, at + 20.0, at + 20.0)), look()));
     let line = Route::Elbow.path(Point::new(20.0, 10.0), Point::new(60.0, 70.0), Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0));

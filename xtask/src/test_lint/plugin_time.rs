@@ -81,7 +81,7 @@ fn is_short(manifest: &str) -> bool {
 }
 
 /// The package that a dependency's entry names: `package = "NAME"` in its table, or the value of its field `package`.
-fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
+pub(super) fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
     let parts: Vec<&str> = value.split(['"', '\'']).collect();
     if field == "package" {
         return parts.get(1).copied();
@@ -92,7 +92,7 @@ fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
 
 /// The entries of a manifest, with each key prefixed by its table name. Arrays and inline tables can span
 /// several lines. Multiline strings are unsupported, and no workspace manifest uses them.
-fn entries(manifest: &str) -> Vec<(String, String)> {
+pub(super) fn entries(manifest: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = vec![];
     let (mut table, mut depth) = (String::new(), 0);
     for line in manifest.lines() {
@@ -103,14 +103,21 @@ fn entries(manifest: &str) -> Vec<(String, String)> {
             }
             depth += nesting(line);
         } else if line.starts_with('[') {
-            table = line.trim_matches(['[', ']']).trim().to_owned();
+            table = dotted(line.trim_matches(['[', ']']));
         } else if let Some((key, value)) = line.split_once('=') {
-            let key = if table.is_empty() { key.trim().to_owned() } else { format!("{table}.{}", key.trim()) };
+            let key = if table.is_empty() { dotted(key) } else { format!("{table}.{}", dotted(key)) };
             found.push((key, value.trim().to_owned()));
             depth = nesting(value);
         }
     }
     found
+}
+
+/// The key of a manifest without the space around its dots: `dev-dependencies.a` for `dev-dependencies . a`. One in
+/// quotes keeps its space.
+fn dotted(key: &str) -> String {
+    let spaces: Vec<usize> = outside_strings(key).filter(|(_, c)| c.is_whitespace()).map(|(at, _)| at).collect();
+    key.char_indices().filter(|(at, _)| spaces.binary_search(at).is_err()).map(|(_, c)| c).collect()
 }
 
 /// The line without the comment at its end.

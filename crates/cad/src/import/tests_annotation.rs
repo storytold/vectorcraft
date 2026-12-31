@@ -709,6 +709,15 @@ fn a_multileader_is_its_lines_arrowheads_and_text() {
 }
 
 #[test]
+fn a_caret_line_feed_keeps_multileader_paragraphs_separate() {
+    let mut note = NOTE.to_vec();
+    let (_, content) = note.iter_mut().find(|(code, _)| *code == 304).unwrap();
+    *content = "Note^JTwo^J^JFour";
+    let r = Parts::entities(&[note.as_slice(), TWO_LINES, &[(170, "0"), (172, "2")]].concat()).open();
+    assert_eq!(text(&art_only(&r.document)), "Note\nTwo\n\nFour");
+}
+
+#[test]
 fn a_multileaders_text_takes_its_own_color_and_place() {
     let r = note(&[(170, "0"), (172, "2")]).open();
     // Without lines the text is the only part, so it is not in a group.
@@ -880,6 +889,12 @@ fn owned_drawing(tables: &[(i32, String)], blocks: &[(i32, String)], entities: &
 
 /// [`owned_drawing`] with `$ATTMODE` `mode`.
 fn drawing_in_mode(mode: Option<&str>, tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> Imported {
+    let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..ImportOptions::default() };
+    import(drawing_text(mode, tables, blocks, entities).as_bytes(), &o).unwrap()
+}
+
+/// The DXF text of a drawing with `$ATTMODE` `mode`, `tables`, `blocks` and `entities`.
+fn drawing_text(mode: Option<&str>, tables: &[(i32, String)], blocks: &[(i32, String)], entities: &[(i32, String)]) -> String {
     let header: OwnedTags = mode.map(|m| vec![(9, "$ATTMODE".to_string()), (70, m.to_string())]).unwrap_or_default();
     let mut s = String::new();
     for (name, tags) in [("HEADER", &header[..]), ("TABLES", tables), ("BLOCKS", blocks), ("ENTITIES", entities)] {
@@ -890,8 +905,7 @@ fn drawing_in_mode(mode: Option<&str>, tables: &[(i32, String)], blocks: &[(i32,
         s.push_str("  0\nENDSEC\n");
     }
     s.push_str("  0\nEOF\n");
-    let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..ImportOptions::default() };
-    import(s.as_bytes(), &o).unwrap()
+    s
 }
 
 /// A multileader without lines placing block `B1` at (60, 50), twice the size, with the values of
@@ -1143,13 +1157,20 @@ fn on_layer(entities: &[(i32, String)], kind: &str, layer: &str) -> OwnedTags {
     out
 }
 
-#[test]
-fn attributes_on_hidden_layers_stay_out() {
+/// The tables and blocks of [`tag_block`] with one attribute definition, and the layers `Off`,
+/// `Frozen` and `Notes`, which shows.
+fn tag_block_and_hidden_layers() -> (OwnedTags, OwnedTags) {
     let (tables, blocks) = tag_block(1);
     let mut layers = vec![(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Off"), (70, "0"), (62, "-1"), (6, "CONTINUOUS")];
     layers.extend([(0, "LAYER"), (2, "Frozen"), (70, "1"), (62, "7"), (6, "CONTINUOUS")]);
     layers.extend([(0, "LAYER"), (2, "Notes"), (70, "0"), (62, "7"), (6, "CONTINUOUS"), (0, "ENDTAB")]);
-    let tables: OwnedTags = tables.into_iter().chain(layers.into_iter().map(|(c, v)| (c, v.to_string()))).collect();
+    let tables = tables.into_iter().chain(layers.into_iter().map(|(c, v)| (c, v.to_string()))).collect();
+    (tables, blocks)
+}
+
+#[test]
+fn attributes_on_hidden_layers_stay_out() {
+    let (tables, blocks) = tag_block_and_hidden_layers();
     let insert = tag_insert("A-1");
     for (layer, shown) in [("off", 0), ("Frozen", 0), ("Notes", 1)] {
         // Mode 2 shows invisible attributes, not the ones on hidden layers.
@@ -1167,6 +1188,23 @@ fn attributes_on_hidden_layers_stay_out() {
         assert_eq!(texts(&r.document).len(), 1);
         let [layer] = &r.document.layers[..] else { panic!("{} layers", r.document.layers.len()) };
         assert!(!layer.visible);
+    }
+}
+
+#[test]
+fn merged_layers_leave_out_attributes_on_hidden_layers() {
+    let (tables, blocks) = tag_block_and_hidden_layers();
+    let insert = tag_insert("A-1");
+    let o = ImportOptions { merge_layers: true, ..ImportOptions::default() };
+    // The layers of the attribute and of its insert, how many attributes come in, and whether the insert shows.
+    let cases =
+        [("Off", "Notes", 0, true), ("Frozen", "Notes", 0, true), ("Notes", "0", 1, true), ("Off", "Off", 1, false), ("Frozen", "Frozen", 1, false)];
+    for (attribute, placed, count, visible) in cases {
+        let entities = on_layer(&on_layer(&insert, "INSERT", placed), "ATTRIB", attribute);
+        let r = import(drawing_text(None, &tables, &blocks, &entities).as_bytes(), &o).unwrap();
+        assert_eq!(texts(&r.document).len(), count, "{attribute} on {placed}");
+        let art = art(&r.document);
+        assert_eq!(art.iter().map(|n| n.visible).collect::<Vec<_>>(), [visible], "{attribute} on {placed}");
     }
 }
 

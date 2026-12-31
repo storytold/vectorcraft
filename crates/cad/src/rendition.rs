@@ -1,15 +1,16 @@
 //! The bytes the DXF and DWG readers read: a drawing's file through the shared source
 //! ([`Source`]), and the DXF a DWG drawing converts to ([`Rendition`]), which is in memory while it
-//! is small and in a temporary file once it is large. [`Reader`] reads either from any place.
+//! is small and in a temporary file once it is large ([`files`]). [`Reader`] reads either from any place.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
-#[cfg(not(target_family = "wasm"))]
-use std::sync::{Mutex, PoisonError};
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::source::Source;
 #[cfg(not(target_family = "wasm"))]
 use vectorcraft_doc::source::need_disk;
+
+#[cfg(not(target_family = "wasm"))]
+mod files;
 
 /// The largest [`Rendition`] that stays in memory (64 MiB).
 const IN_MEMORY: usize = 64 << 20;
@@ -88,9 +89,9 @@ pub(crate) struct Rendition {
 #[derive(Debug)]
 enum Kept {
     Memory(Vec<u8>),
-    /// A temporary file without a name, which the system removes once it is closed.
+    /// In a temporary file.
     #[cfg(not(target_family = "wasm"))]
-    File(Mutex<std::fs::File>),
+    File(files::Part),
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -133,6 +134,27 @@ impl Rendition {
         self.len
     }
 
+    /// The whole of it, for when the caller has written everything. Other renditions can then share its
+    /// temporary file when it is in one, and a write to that file fails.
+    pub fn finished(self) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut whole = self;
+            if let Kept::File(file) = &mut whole.kept {
+                file.finish();
+            }
+            whole
+        }
+        #[cfg(target_family = "wasm")]
+        self
+    }
+
+    /// Whether both are in one temporary file.
+    #[cfg(all(test, not(any(target_family = "wasm", all(target_os = "freebsd", target_arch = "aarch64")))))]
+    pub fn shares_file_with(&self, other: &Self) -> bool {
+        matches!((&self.kept, &other.kept), (Kept::File(one), Kept::File(two)) if one.shares_file_with(two))
+    }
+
     /// Moves the bytes to a temporary file when `more` bytes would take them past what stays in memory, and
     /// fails with [`io::ErrorKind::StorageFull`] when the disk has no room for them. The web build has no
     /// files, and keeps them in memory.
@@ -157,9 +179,9 @@ impl Rendition {
                 };
             }
             if let Kept::Memory(bytes) = &self.kept {
-                let mut file = tempfile::tempfile()?;
+                let mut file = files::Part::new()?;
                 file.write_all(bytes)?;
-                self.kept = Kept::File(Mutex::new(file));
+                self.kept = Kept::File(file);
             }
         }
         #[cfg(target_family = "wasm")]
@@ -177,7 +199,7 @@ impl Write for Rendition {
                 kept.extend_from_slice(bytes);
             }
             #[cfg(not(target_family = "wasm"))]
-            Kept::File(file) => file.get_mut().unwrap_or_else(PoisonError::into_inner).write_all(bytes)?,
+            Kept::File(file) => file.write_all(bytes)?,
         }
         self.len = self.len.saturating_add(bytes.len() as u64);
         Ok(bytes.len())
@@ -203,13 +225,8 @@ impl ReadFrom for &Rendition {
                 }
                 Ok(n)
             }
-            // The place is set and read under one lock, so readers of one rendition don't move each other.
             #[cfg(not(target_family = "wasm"))]
-            Kept::File(file) => {
-                let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
-                file.seek(SeekFrom::Start(at))?;
-                file.read(out)
-            }
+            Kept::File(file) => file.read_from(at, out),
         }
     }
 }

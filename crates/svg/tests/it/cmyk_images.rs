@@ -9,7 +9,7 @@ use vectorcraft_color::cms::{self, Cms, ColorSettings};
 use vectorcraft_doc::cmyk::{jpeg_components, jpeg_with_icc, with_image_room};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_render::{RenderOptions, Renderer};
-use vectorcraft_svg::{ExportOptions, ImageMode, export_full, import};
+use vectorcraft_svg::{CMYK_IMAGES, CMYK_NO_MEMORY, ExportOptions, ImageMode, export_full, import};
 
 /// Pixels a side of one flat area of [`file`].
 const AREA: u32 = 16;
@@ -175,6 +175,21 @@ fn a_cmyk_image_without_the_memory_for_its_inks_is_reported() {
             assert_eq!(warnings.iter().any(|w| w.contains("CMYK images are written as sRGB")), !lacking, "{what}: {warnings:?}");
         }
     }
+}
+
+#[test]
+fn a_cmyk_tiff_read_in_parts_is_reported() {
+    let row = INKS.map(|inks| inks.repeat(AREA as usize)).concat();
+    let img = Image::from_raw(AREA * 4, AREA, ChannelLayout::Cmyk, SampleType::U8, row.repeat(AREA as usize)).unwrap();
+    let opts = EncodeOptions { tiff_compression: craft_image_codecs::TiffCompression::PackBits, ..Default::default() };
+    let bytes = craft_image_codecs::encode(&img, Format::Tiff, &opts).unwrap();
+    let d = page(ColorMode::Rgb, blob(Format::Tiff, bytes), &[false]);
+    vectorcraft_doc::with_max_raster_alloc(2_000, || {
+        assert!(vectorcraft_doc::cmyk::InkRows::open(&d.images["pic"].bytes).is_some());
+        let warnings = export_full(&d, &ExportOptions::default(), None).warnings;
+        assert!(warnings.iter().any(|w| w.contains(CMYK_NO_MEMORY)), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains(CMYK_IMAGES)), "{warnings:?}");
+    });
 }
 
 /// Linked CMYK files that stay links are named in a warning. With linked images, an embedded CMYK

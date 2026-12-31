@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use craft::behavior::{Mixed, PointerButton};
 use craft::keymap::Mods;
+use craft::theme::variant::Tone;
 use craft::ui::contract::Role;
 use craft::ui::runtime::windows::{Released, WindowHost};
 use egui::{Key, Modifiers, UiBuilder, pos2, vec2};
@@ -9,6 +10,7 @@ use vectorcraft_doc::{CharStyle, FillLayer, NodeId, StrokeLayer, TextRun};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::panels::find_replace_art::ConditionKind;
 use crate::panels::swatch_strip;
 use crate::tests::panel_harness::Panel;
 
@@ -574,6 +576,66 @@ fn swap_exchanges_the_colors() {
     assert_eq!(texts(&panel), (String::new(), "Ink".to_owned()));
     assert_eq!(params(&panel)["replaceColor"], json!({"swatch": "Ink"}));
     assert_eq!(params(&panel)["anyColor"], Value::Null);
+}
+
+/// The notice of a color that was set names the color of that side as it is now, and goes when the side is empty or its
+/// condition is gone or of another kind.
+#[test]
+fn the_notice_of_a_color_follows_the_color() {
+    let mut panel = window(app());
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Warm");
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.frame();
+    assert!(panel.is_live("Find: Ink"));
+
+    panel.click("Swap Find and Replace Colors");
+    panel.frame();
+    assert!(!panel.is_live("Find: Ink"));
+    assert!(panel.is_live("Find: cmyk 0 40 80 0"));
+    panel.click("Clear Find Color");
+    panel.frame();
+    assert!(!panel.is_live("Find: cmyk 0 40 80 0"));
+
+    panel.click("Pick Replace Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.app().run("swatch.edit", json!({"name": "Ink", "newName": "Deep"})).unwrap();
+    panel.frame();
+    assert!(panel.is_live("Replace: Deep"));
+    for (kind, shown) in [(ConditionKind::Name, false), (ConditionKind::Color, true)] {
+        panel.app().ui.find_replace_art_panel.conditions[0].kind = kind;
+        panel.frame();
+        assert_eq!(panel.is_live("Replace: Deep"), shown, "{kind:?}");
+    }
+    panel.click("Remove Condition");
+    panel.frame();
+    assert!(!panel.is_live("Replace: Deep"));
+}
+
+/// The notice of a color names a swatch exactly, with the spaces around its name.
+#[test]
+fn the_notice_of_a_color_keeps_the_spaces_of_a_swatch_name() {
+    let mut app = app();
+    let document = app.session.active().unwrap().uid;
+    let picked = PickedSwatch { document, name: " Ink ".to_owned(), tint: None };
+    let paint = Paint::Solid { color: Color::rgb(0.0, 1.0, 0.0), swatch: Some(" Ink ".to_owned()), tint: 1.0 };
+    find_replace_art::set_color(&mut app, 1, false, ColorPick { paint, swatch: Some(picked) });
+    assert_eq!(app.ui.find_replace_art_panel.notice().map(|(_, text)| text).as_deref(), Some("Find:  Ink "));
+}
+
+/// The error of a Replace that fails takes the place of the notice of a color.
+#[test]
+fn a_failed_replace_takes_the_place_of_the_color_notice() {
+    let mut panel = window(app());
+    panel.click("Pick Find Color");
+    click_swatch(&mut panel, STRIP, "Ink");
+    panel.app().ui.find_replace_art_panel.conditions[0].replace_color = "no color".into();
+    panel.click_role("Replace", Role::BUTTON);
+    panel.frame();
+    assert!(!panel.is_live("Find: Ink"));
+    let notice = panel.app().ui.find_replace_art_panel.notice();
+    assert_eq!(notice.map(|(tone, _)| tone), Some(Tone::Bad));
 }
 
 /// A renamed swatch keeps its pick, a deleted one leaves its color, and typing replaces the pick.

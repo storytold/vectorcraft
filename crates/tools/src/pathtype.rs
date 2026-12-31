@@ -466,12 +466,12 @@ impl BracketDrag {
         let mut m = Map::new();
         m.insert("ids".into(), json!([b.id.0]));
         match self.which {
-            // Open paths keep the start before the end.
+            // Open paths keep the start before the end. A bracket stays on the path, from 0 to 1.
             Bracket::Start => {
-                m.insert("start".into(), json!(if closed { u } else { u.min(e) }));
+                m.insert("start".into(), json!(if closed { u } else { u.min(e) }.clamp(0.0, 1.0)));
             }
             Bracket::End => {
-                m.insert("end".into(), json!(if closed { u } else { u.max(s) }));
+                m.insert("end".into(), json!(if closed { u } else { u.max(s) }.clamp(0.0, 1.0)));
             }
             Bracket::Centre => {
                 let mut d = u - self.grab;

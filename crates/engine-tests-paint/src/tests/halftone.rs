@@ -249,6 +249,28 @@ fn halftone_keeps_a_white_stroke_as_a_stroke() {
     assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
 }
 
+/// Two frames with white strokes in a knockout group, and a white object outside it: nothing is dark
+/// enough for dots, and the strokes stay strokes.
+#[test]
+fn halftone_keeps_the_white_strokes_of_a_knockout_group_beside_other_art() {
+    let mut s = session();
+    let ids = [(10, false), (60, false), (110, true)].map(|(x, filled)| {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
+        let (fill, stroke) =
+            if filled { (json!({"color": "#ffffff"}), json!({"none": true})) } else { (json!({"none": true}), json!({"color": "#ffffff"})) };
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &stroke).unwrap();
+        made["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": ids[..2]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().knockout = vectorcraft_doc::Knockout::On;
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert_eq!(r["dots"], 0);
+    assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff", "#ffffff"]);
+}
+
 #[test]
 fn a_live_halftones_white_stroke_is_exported_and_expanded() {
     let mut s = session();

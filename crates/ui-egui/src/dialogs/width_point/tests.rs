@@ -873,6 +873,22 @@ fn new_width_point_profile_and_compound_target() {
 }
 
 #[test]
+fn width_point_edit_sets_the_width_of_a_stored_point_past_the_end() {
+    let (mut app, id) = app();
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let stroke = doc.node_mut(NodeId(id)).unwrap().appearance.stroke_mut().unwrap();
+    stroke.profile.as_mut().unwrap().points[2].0 = 1.1;
+
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 2})).unwrap();
+    set(&app, "linked", json!(false));
+    set(&app, "side1", json!(7));
+    ok(&mut app).unwrap();
+
+    assert!(!is_open(&app));
+    assert_eq!(points(&app, id), vec![(0.0, 1.0, 1.0), (0.5, 0.8, 0.8), (1.0, 1.4, 1.0)]);
+}
+
+#[test]
 fn new_width_point_command_opens_pending_point() {
     let (mut app, id) = creation_app();
     let before = app.session.doc().unwrap().doc.clone();

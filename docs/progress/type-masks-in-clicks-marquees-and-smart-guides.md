@@ -1,0 +1,1 @@
+Clicks, marquees, Direct Selection, the Blend tool and Smart Guides reach art that type clips where the letters show it. A click in the hole of a letter or between letters goes to the art below. The selection tools still pick the clipping type on its baseline, frame or path there, and Outline view keeps the frame of the type. Scores and hours unchanged.

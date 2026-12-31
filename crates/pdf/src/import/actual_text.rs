@@ -7,6 +7,7 @@
 
 use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
+use super::entry::{SPAN_STROKES_OVER_FILLS, SPAN_TEXT_ON_FIRST_LINES};
 use super::state::{Builder, FrameKind, GlyphRun, GlyphText, HeldStroke, OpenGroups, fill_rule, same_stroke};
 use super::stretched::same_ctm;
 use super::{
@@ -55,6 +56,9 @@ pub(super) struct ActualText {
     /// None of the owner's glyphs is placed yet, so the first of them take the replacement
     /// ([`Builder::place_span`]).
     gathering: bool,
+    /// The owner's first glyphs took all of the replacement because no more could wait
+    /// ([`Builder::place_full_span`]), so the lines after theirs have no text.
+    cut: bool,
     /// The owner's glyphs that wait to be placed, and the changes among them: all so far while
     /// [`Self::gathering`], and then those since the last ones placed.
     waiting: Waiting,
@@ -676,6 +680,11 @@ pub(super) struct Waiting {
     bytes: usize,
     /// How many of [`Self::changes`] can end the open line ([`SpanGlyph::stretch`]).
     stretch: usize,
+    /// How many of [`Self::glyphs`] are drawn up to the last one that leaves something in the art:
+    /// one that isn't [blank](SpanGlyph::blank), or a [space with ink](Builder::keeps_space_ink).
+    shown: usize,
+    /// One of [`Self::glyphs`] has a stroke.
+    stroked: bool,
     /// How many of [`Self::glyphs`] the changes have added to the art.
     emitted: usize,
     /// The blend mode after [`Self::changes`], when one of them sets it.
@@ -690,7 +699,7 @@ pub(super) struct Waiting {
     /// any flush at the opening. Completing a pair or closing a clip clears the entry.
     last_clip: Option<(usize, usize)>,
     /// The clip that began or ended last among [`Self::changes`] is the inner one of a pair, which ended
-    /// with no glyph in it. `None`: no clip begins or ends among them.
+    /// with no glyph in it that [leaves something in the art](Self::shown). `None`: no clip begins or ends among them.
     empty_pair: Option<bool>,
     /// How many of the clips that begin before [`Self::changes`] end there.
     ended: usize,
@@ -709,6 +718,8 @@ pub(super) struct ActualLetter {
     /// far that reaches if it is known.
     pub(super) art: Vec<Arc<Node>>,
     pub(super) reach: Option<Rect>,
+    /// Maps the glyph to the page when its ink is read ([`Builder::reads_type3_ink`]).
+    pub(super) over: Option<Affine>,
     /// Its art may show what is below it.
     pub(super) see_through: bool,
     /// How many of the import's objects the art takes.
@@ -750,6 +761,7 @@ struct SpanLetter {
     key: u128,
     art: Vec<Arc<Node>>,
     reach: Option<Rect>,
+    over: Option<Affine>,
     see_through: bool,
     objects: usize,
     /// The text-showing operator that shows it.
@@ -1302,9 +1314,9 @@ impl Builder<'_> {
     pub(super) fn actual_type3_glyph(&mut self, font: u128, at: Placement, look: Look, opacity: f32, advance: f64, letter: ActualLetter) {
         // Glyphs of a Type 3 font kept as art before the span are below its type.
         self.flush_type3();
-        let ActualLetter { own, key, art, reach, see_through, objects } = letter;
+        let ActualLetter { own, key, art, reach, over, see_through, objects } = letter;
         let text = GlyphText { spanned: true, ..self.glyph_text() };
-        let letter = Some(Box::new(SpanLetter { key, art, reach, see_through, objects, text }));
+        let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, objects, text }));
         let (glyph, placement, top, outline, look) = (None, None, None, None, Arc::new(look));
         let (stretch, blended, over) = (0, false, false);
         self.span_glyph(SpanGlyph { stretch, blended, font, glyph, at, placement, look, opacity, advance, top, own, outline, letter, over });
@@ -1366,14 +1378,46 @@ impl Builder<'_> {
             _ => bytes = bytes.saturating_add(g.look_bytes()),
         }
         if waiting.glyphs.len() >= MAX_SPAN_GLYPHS || bytes > MAX_SPAN_BYTES {
-            self.place_span();
+            self.place_full_span();
             bytes = g.own.len().saturating_add(g.look_bytes());
         }
         self.actual.waiting_unseen |= self.actual.gathering && g.paint().is_none();
+        let shows = !g.blank() || self.keeps_space_ink(&g);
         let waiting = &mut self.actual.waiting;
         g.stretch = waiting.stretch;
         waiting.bytes = bytes;
+        waiting.stroked |= g.look.stroke.is_some();
+        if shows {
+            waiting.shown = waiting.glyphs.len().saturating_add(1);
+        }
         waiting.glyphs.push(g);
+    }
+
+    /// Whether `g` is a space that paints ink in a font kept with the document: it comes in as an outline where
+    /// it has no text. One in another font, a Type 3 font included, leaves nothing in the art there.
+    fn keeps_space_ink(&self, g: &SpanGlyph) -> bool {
+        let Some(o) = g.outline.as_deref().filter(|_| g.space() && g.paint().is_some()) else { return false };
+        if o.glyph.outline().elements().is_empty() {
+            return false;
+        }
+        self.file_fonts.get(&g.font).map_or_else(|| self.keeps_file_font(g.font, &o.glyph, &g.look), Option::is_some)
+    }
+
+    /// The open span holds too much to wait on: [place](Self::place_span) its glyphs so far. They take all
+    /// of its replacement ([`ActualText::cut`]).
+    fn place_full_span(&mut self) {
+        self.actual.cut |= self.actual.gathering;
+        self.place_span();
+    }
+
+    /// Returns whether to read the next Type 3 glyph's ink. A stroke may be under it, or the open span
+    /// has placed its replacement text ([`ActualText::cut`]) or reached its glyph limit.
+    pub(super) fn reads_type3_ink(&self) -> bool {
+        self.actual.cut
+            || self.actual.waiting.glyphs.len() >= MAX_SPAN_GLYPHS
+            || self.actual.waiting.stroked
+            || !self.held.is_empty()
+            || self.text.as_ref().is_some_and(TextLine::has_strokes_over)
     }
 
     /// Does `change` wait with the glyphs of the open span drawn before it? Not when none waits, nor when
@@ -1386,7 +1430,7 @@ impl Builder<'_> {
         }
         let bytes = self.actual.waiting.bytes.saturating_add(std::mem::size_of::<(usize, Change)>()).saturating_add(path);
         if bytes > MAX_SPAN_BYTES {
-            self.place_span();
+            self.place_full_span();
             return false;
         }
         let change = change();
@@ -1462,8 +1506,8 @@ impl Builder<'_> {
                     && waiting.empty_pair.is_none()
                     && self.text.is_none()
                     && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty())
-                    && waiting.glyphs.iter().all(SpanGlyph::blank);
-                let empty = inner == Some(waiting.glyphs.len()) || empty_repeated_frame;
+                    && waiting.shown == 0;
+                let empty = inner.is_some_and(|before| waiting.shown <= before) || empty_repeated_frame;
                 let after_empty = waiting.empty_pair.replace(empty).unwrap_or_else(|| self.clip_pair.ended_empty());
                 waiting.last_clip = None;
                 return layerless || !idle || after_empty;
@@ -1636,7 +1680,11 @@ impl Builder<'_> {
     /// the open one has a stroke of an earlier span that would be over it ([`Self::under_strokes`]).
     fn start_span(&mut self, waiting: &[SpanGlyph]) -> Vec<(usize, Range<usize>)> {
         // The changes that end the open line end it for the glyphs after them.
-        if waiting.iter().take_while(|g| g.stretch == 0).any(|g| self.under_strokes(|| g.drawn())) {
+        let under = |g: &SpanGlyph| match &g.letter {
+            Some(letter) => letter.over.is_some_and(|on_page| self.type3_under_strokes(letter.key, on_page)),
+            None => self.under_strokes(|| g.drawn()),
+        };
+        if waiting.iter().take_while(|g| g.stretch == 0).any(under) {
             self.park_text(false);
         }
         if let Some(line) = &mut self.text {
@@ -1825,9 +1873,18 @@ impl Builder<'_> {
             return;
         }
         self.resume_span();
+        let over = g.letter.as_ref().and_then(|letter| Some((letter.key, letter.over?)));
+        let covered = over.is_some_and(|(key, on_page)| self.type3_under_strokes(key, on_page));
         self.push_span_glyph(g, (spaces, false), false, Self::flush_text);
         if let Some(line) = &mut self.text {
             line.has_type3 = true;
+            // The strokes of the line's earlier glyphs come in over all of it. Another line has none yet.
+            if covered && line.has_strokes_over() {
+                self.warn(SPAN_STROKES_OVER_FILLS);
+            }
+        }
+        if spaces.is_none() || over.is_some_and(|(key, _)| self.type3_sizes.may_draw(key)) {
+            self.note_left_out(g);
         }
     }
 
@@ -1861,6 +1918,7 @@ impl Builder<'_> {
                 overprint: g.look.overprint_stroke,
                 glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, o.text),
                 actual: Some(SpanGlyphId(g.glyph)),
+                operator: None,
                 apart: false,
                 first: (0, 0),
             };
@@ -1883,9 +1941,21 @@ impl Builder<'_> {
         let kept = self.file_font(g.font, &outline.glyph, &g.look).is_some();
         // Nor does a stroke after a glyph over others go on a line below that one.
         self.push_span_glyph(g, (spaces, kept), textless, |builder| builder.park_text(!stroking && !g.over));
+        if !kept && self.actual.cut && (spaces.is_none() || !outline.glyph.outline().elements().is_empty()) {
+            self.note_left_out(g);
+        }
         self.keep_span_outline(g, outline);
         if g.look.fill.is_some() && !g.over {
             self.actual.filled(g.place(), owner, shows, kept);
+        }
+    }
+
+    /// Warn when glyph `g`, which shows something and was just added to the open line, is left out because
+    /// the replacement is on lines before it ([`ActualText::cut`]). Type with no text shows nothing, but a
+    /// textless line comes in as outlines.
+    fn note_left_out(&mut self, g: &SpanGlyph) {
+        if self.actual.cut && g.paint().is_some() && self.text.as_ref().is_some_and(|line| !line.textless && !line.has_text()) {
+            self.warn(SPAN_TEXT_ON_FIRST_LINES);
         }
     }
 

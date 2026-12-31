@@ -138,6 +138,10 @@ pub struct FillLayer {
     /// The subpaths that this fill paints, where its path no longer tells them. Never saved.
     #[serde(skip)]
     pub part: Option<std::sync::Arc<crate::open_fills::FillPart>>,
+    /// Hidden where a clipping path or its pieces draw Crop Marks without this fill, but still used to
+    /// place the marks, so that they go around what the fill's own effects make it paint. Never saved.
+    #[serde(skip)]
+    pub measure_for_marks: bool,
 }
 
 impl FillLayer {
@@ -163,6 +167,7 @@ impl FillLayer {
             darkened: false,
             open: Default::default(),
             part: None,
+            measure_for_marks: false,
         }
     }
 }
@@ -180,10 +185,19 @@ pub struct StrokeLayer {
     /// Transient owner of a linked brush. Its name stays local to that file.
     #[serde(skip)]
     pub brush_placement: Option<std::sync::Arc<str>>,
-    /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
-    /// used for stroke bounds.
+    /// The transform from the coordinates of the placed file named by [`Self::brush_placement`] to
+    /// those of the path: the brush art is made in the file's coordinates, as the canvas draws the
+    /// file, and then transformed. It does nothing without a placement, and is never saved.
+    #[serde(skip)]
+    pub brush_space: Option<Box<craft_geom::Affine>>,
+    /// Hidden in the fills of a clipping path, in the region that clipping type gives, or where a plate
+    /// is drawn without the stroke ([`crate::overprint::leave_out_item`]), but still used for stroke bounds.
     #[serde(skip)]
     pub measure_in_clip_fill: bool,
+    /// Hidden on a piece of a clipping path, or a group of its pieces, that is there for Crop Marks alone,
+    /// but still used for visual bounds, so that the marks go around what the stroke paints.
+    #[serde(skip)]
+    pub measure_for_marks: bool,
     /// Weight in points.
     pub width: f64,
     #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
@@ -335,7 +349,9 @@ impl StrokeLayer {
             source_inks: None,
             plate_source: None,
             brush_placement: None,
+            brush_space: None,
             measure_in_clip_fill: false,
+            measure_for_marks: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

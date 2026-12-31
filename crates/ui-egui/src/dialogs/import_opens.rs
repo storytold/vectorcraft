@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft::ui::dialog::DialogId;
 use serde_json::Value;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{self, Source};
 use vectorcraft_engine::cmd::fileio::{self, FileBytes, OpenFile};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -18,6 +18,9 @@ use crate::{VectorcraftApp, file_asks, io};
 
 /// The dialogs that ask for import options.
 const KINDS: [&str; 4] = [import_pdf::KIND, dxf_import::KIND, text_import::KIND, psd_import::KIND];
+
+/// How many full input buffers may wait behind an import options dialog.
+const WAITING_MEMORY: usize = 256 << 20;
 
 /// The files File › Open asks import options for.
 #[derive(Debug, Default)]
@@ -32,6 +35,17 @@ impl ImportOpens {
     /// Whether no file waits for its dialog.
     pub(crate) fn is_empty(&self) -> bool {
         self.waiting.is_empty()
+    }
+
+    fn queued_bytes_fit(&self, bytes: usize, limit: usize) -> bool {
+        self.waiting
+            .iter()
+            .filter_map(|w| match &w.file {
+                Held::Bytes(bytes) => Some(bytes.capacity()),
+                Held::OnDisk(_) => None,
+            })
+            .try_fold(bytes, |used, held| used.checked_add(held).filter(|&total| total <= limit))
+            .is_some_and(|total| total <= limit)
     }
 
     /// Drops the files that wait for their dialog and returns the path of each, `None` for one without.
@@ -114,21 +128,42 @@ struct Asked {
 /// file while any modal dialog or popup is open; a panel in an icon column's flyout does not count
 /// ([`VectorcraftApp::dialog_has_keys`]). A shared file is held without a copy unless its buffer has
 /// much spare room at the end ([`FileBytes::to_shared`]).
-pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<&str>, p: &Value) -> bool {
-    let file = file.into();
+pub(crate) fn offer<'a>(app: &mut VectorcraftApp, name: &str, file: impl Into<FileBytes<'a>>, path: Option<&str>, p: &Value) -> Result<bool, String> {
+    offer_with_limit(app, name, file.into(), path, p, WAITING_MEMORY)
+}
+
+fn offer_with_limit(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&str>, p: &Value, limit: usize) -> Result<bool, String> {
     let bytes = file.bytes();
     let text = text_import::asks(app, name, bytes, p);
     if app.import_opens.is_empty() && !asking(app) && !(text && app.dialog_has_keys()) {
-        return ask(app, name, file, path, p);
+        return Ok(ask(app, name, file, path, p));
     }
     let asks = text
         || import_pdf::asks_to_open(name, file)
         || dxf_import::asks(name, bytes)
         || (!gives_layers(p) && psd_import::asks(Source::Borrowed(bytes)));
     if asks {
-        wait(app, name, Held::Bytes(file.to_shared()), path, p);
+        wait_for_bytes(app, name, file, path, p, limit)?;
     }
-    asks
+    Ok(asks)
+}
+
+/// Check the waiting budget before copying or retaining another full-file buffer.
+fn wait_for_bytes(app: &mut VectorcraftApp, name: &str, file: FileBytes<'_>, path: Option<&str>, p: &Value, limit: usize) -> Result<(), String> {
+    let len = file.bytes().len();
+    let full = || tl!("Too many file bytes are waiting for import options. Finish an import and open the file again.").to_string();
+    if !app.import_opens.queued_bytes_fit(len, limit) {
+        return Err(full());
+    }
+    if file.copies_to_shared() && source::free_memory().is_some() {
+        source::need_memory(len as u64).map_err(|e| e.to_string())?;
+    }
+    let shared = file.to_shared();
+    if shared.capacity() > len && !app.import_opens.queued_bytes_fit(shared.capacity(), limit) {
+        return Err(full());
+    }
+    wait(app, name, Held::Bytes(shared), path, p);
+    Ok(())
 }
 
 /// [`offer`] of `file`, opened at `path` and left on disk for its reader ([`fileio::opens_in_parts`]):
@@ -315,6 +350,29 @@ mod tests {
         assert!(app.import_opens.is_empty() && !asking(&app));
     }
 
+    #[test]
+    fn queued_import_options_limit_the_bytes_waiting_in_memory() {
+        let mut app = dialog::app();
+        let first = pages(&[100.0, 200.0]);
+        let second = pages(&[300.0, 400.0]);
+        let limit = second.len();
+        let p = json!({});
+        assert!(offer(&mut app, "first.pdf", &first, None, &p).unwrap());
+        assert!(offer_with_limit(&mut app, "second.pdf", (&second).into(), None, &p, limit).unwrap());
+        assert_eq!(
+            offer_with_limit(&mut app, "extra.pdf", (&second).into(), None, &p, limit).unwrap_err(),
+            "Too many file bytes are waiting for import options. Finish an import and open the file again.",
+        );
+        assert_eq!(dialog::fields(&app, import_pdf::KIND)["name"], "first.pdf");
+        cancel(&mut app, import_pdf::KIND);
+        assert_eq!(dialog::fields(&app, import_pdf::KIND)["name"], "second.pdf");
+        assert!(offer_with_limit(&mut app, "retry.pdf", (&second).into(), None, &p, limit).unwrap());
+        cancel(&mut app, import_pdf::KIND);
+        assert_eq!(dialog::fields(&app, import_pdf::KIND)["name"], "retry.pdf");
+        confirm(&mut app, import_pdf::KIND);
+        assert_eq!(widths(&app), [vec![300.0, 400.0]]);
+    }
+
     /// Each kind of dialog keeps a second file of its kind until the first one is answered, and a
     /// file without a question opens meanwhile.
     #[test]
@@ -348,10 +406,10 @@ mod tests {
         for (kind, name, bytes) in files {
             let mut app = dialog::app();
             let bytes = fileio::share_file(bytes);
-            assert!(offer(&mut app, name, &bytes, None, &json!({})));
+            assert!(offer(&mut app, name, &bytes, None, &json!({})).unwrap());
             assert!(dialog::is_open(&app, kind));
             assert_eq!(Arc::strong_count(&bytes), 2, "{kind}: the dialog holds the file");
-            assert!(offer(&mut app, name, &bytes, None, &json!({})));
+            assert!(offer(&mut app, name, &bytes, None, &json!({})).unwrap());
             assert_eq!(app.import_opens.len(), 1, "{kind}");
             assert_eq!(Arc::strong_count(&bytes), 3, "{kind}: so does the second one, which waits");
         }

@@ -104,7 +104,8 @@ impl Color {
     }
     /// The display (sRGB) color `rgb` expressed in `model`, each model worked out from the display
     /// numbers themselves: RGB in the working space ([`Color::from_display_rgb`]), CMYK by the
-    /// profile-free formula of [`Color::to_cmyk`], Gray as ink from luminance, and Lab.
+    /// profile-free formula of [`Color::to_cmyk`], Gray as the ink of the neutral of the same L*,
+    /// and Lab. A neutral `rgb` is the gray of its own value.
     pub fn from_display_rgb_in(rgb: [f32; 3], model: cms::Model) -> Self {
         match model {
             cms::Model::Rgb => Color::from_display_rgb(rgb),
@@ -114,7 +115,7 @@ impl Color {
             }
             cms::Model::Gray => {
                 let [r, g, b] = rgb;
-                Color::gray((1.0 - (0.299 * r + 0.587 * g + 0.114 * b)).clamp(0.0, 1.0))
+                if r == g && g == b { Color::gray((1.0 - r).clamp(0.0, 1.0)) } else { cms::gray_of_lab(cms::lab::srgb_to_lab(rgb)) }
             }
             cms::Model::Lab => {
                 let lab = cms::lab::srgb_to_lab(rgb);
@@ -130,7 +131,6 @@ impl Color {
         if self.model() != cms::Model::Cmyk {
             return Color::from_display_rgb_in(rgb, self.model());
         }
-        let [r, g, b] = rgb;
         let spread = |[r, g, b]: [f32; 3]| r.max(g).max(b) - r.min(g).min(b);
         let hue_added = || {
             // Black ink shows a trace of a hue. A lighter gray shows it stronger, at the same
@@ -147,20 +147,59 @@ impl Color {
         if cms::cmyk_is_device() {
             return Color::from_display_rgb_in(rgb, cms::Model::Cmyk);
         }
-        // The black that shows as bright.
+        Color::with_black_as_bright([0.0; 3], rgb)
+    }
+    /// The CMYK color of the cyan, magenta and yellow `inks` with the black that makes it show as
+    /// bright as the display (sRGB) color `rgb`: no black where it is no brighter without it, and
+    /// full black where it is no darker with it.
+    fn with_black_as_bright([c, m, y]: [f32; 3], rgb: [f32; 3]) -> Self {
+        let bright: f32 = rgb.iter().sum();
         let (mut light, mut dark) = (0.0, 1.0);
         for _ in 0..16 {
             let k = (light + dark) / 2.0;
-            let shown: f32 = Color::cmyk(0.0, 0.0, 0.0, k).to_rgb().iter().sum();
-            if shown > r + g + b { light = k } else { dark = k }
+            let shown: f32 = Color::Cmyk { c, m, y, k }.to_rgb().iter().sum();
+            if shown > bright { light = k } else { dark = k }
         }
-        Color::cmyk(0.0, 0.0, 0.0, dark)
+        Color::Cmyk { c, m, y, k: if light > 0.0 { dark } else { 0.0 } }
+    }
+    /// Apply `change` to this color's display (sRGB) values and keep its color model.
+    /// See [`Color::changed_as`] for how the result is converted back.
+    pub fn changed_by(self, change: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+        let shown = self.to_rgb();
+        let changed = change(shown);
+        self.changed_as(shown, changed, change)
+    }
+
+    /// Convert the adjusted display (sRGB) values `changed` back to this color's model.
+    /// If `changed` equals the original display values `shown`, return this color as is.
+    /// Evaluate `change` only on neutral probes for near-gray CMYK colors. If the probes stay
+    /// neutral, favor adjusting black ink ([`Color::inked_gray_or`]).
+    pub fn changed_as(self, shown: [f32; 3], changed: [f32; 3], change: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+        if changed == shown {
+            return self;
+        }
+        let Color::Cmyk { c, m, y, .. } = self else { return self.changed_to(changed) };
+        let separated = || {
+            let [c, m, y, k] = cms::display_inks(changed);
+            Color::Cmyk { c, m, y, k }
+        };
+        if c.max(m).max(y) >= Color::INK_TINT {
+            return separated();
+        }
+        if shown.into_iter().any(|value| {
+            let [r, g, b] = change([value; 3]);
+            r.max(g).max(b) - r.min(g).min(b) > 1e-3
+        }) {
+            return separated();
+        }
+        self.inked_gray_or(Color::with_black_as_bright([c, m, y], changed), separated)
     }
     /// This color changed to the display (sRGB) color `rgb` as its own model holds it
-    /// ([`Color::from_display_rgb_in`]: Gray keeps its luminance, and the working RGB space clips
-    /// what it can't show); the color as it is when it shows as `rgb` already.
+    /// ([`Color::changed_to`]: CMYK is separated through the active CMYK profile, Gray keeps the
+    /// lightness, and the working RGB space clips what it can't show); the color as it is when it
+    /// shows as `rgb` already.
     pub fn showing(self, rgb: [f32; 3]) -> Self {
-        if self.to_rgb() == rgb { self } else { Color::from_display_rgb_in(rgb, self.model()) }
+        if self.to_rgb() == rgb { self } else { self.changed_to(rgb) }
     }
     /// Profile-free display RGB (`(1−c)(1−k)` …), the pre-colour-management formula (Lab, being
     /// device independent, is its sRGB colour).
@@ -349,6 +388,8 @@ impl Color {
     /// The most cyan, magenta and yellow, each about one 8-bit level, of a color that counts as black
     /// ink alone.
     const INK_TRACE: f32 = 0.005;
+    /// The least cyan, magenta or yellow of a CMYK color that doesn't count as gray at all.
+    const INK_TINT: f32 = 0.05;
     /// Whether this is a CMYK color of black ink alone, or with no more than a trace of the other
     /// inks (0.5%): a gray, whatever trace of a hue its black shows.
     fn is_inked_gray(&self) -> bool {
@@ -359,7 +400,7 @@ impl Color {
     /// so near grays that differ by a trace of ink, as in a scan, stay close.
     pub fn inked_gray_or(&self, gray: Color, colored: impl FnOnce() -> Color) -> Color {
         let Color::Cmyk { c, m, y, .. } = *self else { return colored() };
-        let tinted = (c.max(m).max(y) - Color::INK_TRACE) / (0.05 - Color::INK_TRACE);
+        let tinted = (c.max(m).max(y) - Color::INK_TRACE) / (Color::INK_TINT - Color::INK_TRACE);
         if tinted <= 0.0 {
             gray
         } else if tinted >= 1.0 {
@@ -390,10 +431,11 @@ impl Color {
             Color::Lab { .. } => cms::Model::Lab,
         }
     }
-    /// This colour expressed in `model`: RGB in the working RGB space ([`Color::from_display_rgb`]
-    /// of the display colour), and by profile-free formulas CMYK ([`Color::to_cmyk`]; Edit Colors
-    /// and Recolor Artwork convert with [`Color::separated`]), Gray as ink from luminance, and Lab
-    /// ([`Color::to_lab`]). Unchanged when it is in `model` already.
+    /// This color expressed in `model`. RGB uses the display color in the working RGB space
+    /// ([`Color::from_display_rgb`]). CMYK uses profile-free formulas ([`Color::to_cmyk`]). Edit
+    /// Colors and Recolor Artwork convert with [`Color::separated`]. Gray matches the lightness of
+    /// the color as it appears on screen, while Lab colors keep their own L* in Gray. Conversion to
+    /// Lab uses [`Color::to_lab`]. A color already in `model` is returned unchanged.
     pub fn in_model(self, model: cms::Model) -> Color {
         if self.model() == model {
             return self;
@@ -403,6 +445,10 @@ impl Color {
             cms::Model::Lab => {
                 let cms::Lab { l, a, b } = self.to_lab();
                 Color::Lab { l, a, b }
+            }
+            cms::Model::Gray => {
+                let cms = cms::active();
+                cms.convert(&self, model, cms.settings().intent)
             }
             _ => Color::from_display_rgb_in(self.to_rgb(), model),
         }
@@ -627,6 +673,34 @@ impl Paint {
             Paint::Pattern { pattern, .. } => format!("pattern {pattern}"),
         }
     }
+    /// [`Self::map_links`] with a gradient stop that prints its ink with process plates left in the color of that mix,
+    /// which is no tint of the ink.
+    pub fn map_links_keeping_mixes(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) -> bool {
+        self.map_links_mixing(f, &|_| None)
+    }
+    /// [`Self::map_links`], after which each gradient stop that is still linked and has process plates takes the color
+    /// `mix` gives for it, or the color it had before `f` when `mix` gives none. `mix` gets the stop as `f` left it, and
+    /// may take its plates off. Returns whether anything changed.
+    pub fn map_links_mixing(
+        &mut self,
+        f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool,
+        mix: &dyn Fn(&mut GradientStop) -> Option<Color>,
+    ) -> bool {
+        let mixes = matches!(&*self, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.plates.is_some()));
+        let before = mixes.then(|| self.clone());
+        let changed = self.map_links(f);
+        let Some(before) = before else { return changed };
+        if let (Paint::Gradient(g), Paint::Gradient(was)) = (&mut *self, &before) {
+            for (s, was) in g.gradient.stops.iter_mut().zip(&was.gradient.stops).filter(|(s, _)| s.plates.is_some()) {
+                match mix(s) {
+                    None => (s.color, s.tints) = (was.color, was.tints),
+                    Some(color) if color != s.color => (s.color, s.tints) = (color, None),
+                    Some(_) => {}
+                }
+            }
+        }
+        *self != before
+    }
     /// Apply `f` to the colours of this paint that can link to a swatch (a solid colour, each
     /// gradient stop) with their link and tint; `f` returns true when it changed them. A colour
     /// left without a link gets tint 1, and a stop left without one also loses its process plates and
@@ -813,7 +887,7 @@ mod tests {
             assert!(matches!(inks, Color::Cmyk { .. }));
             assert!(inks.to_rgb_uncalibrated().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "the profile-free inks: {inks:?}");
             let Color::Gray { k } = Color::from_display_rgb_in(want, cms::Model::Gray) else { panic!("not Gray") };
-            assert!((k - 0.533).abs() < 0.001, "ink from luminance: {k}");
+            assert!((k - 0.519).abs() < 0.001, "the neutral of the same L*: {k}");
             shows(c.showing(want), want, "changed");
             let green = Color::rgb(0.0, 1.0, 0.0);
             assert_eq!(green.showing(green.to_rgb()), green, "a color outside the display's gamut that shows as asked stays");
@@ -964,6 +1038,70 @@ mod tests {
         assert_eq!(keep_model(red, Color::rgb(0.0, 0.5, 1.0)), Color::rgb(0.0, 0.5, 1.0));
     }
 
+    /// RGB and CMYK become the gray of their display color. Lab keeps its own L*, and a neutral
+    /// keeps its own value.
+    #[test]
+    fn a_color_becomes_the_gray_of_its_lightness() {
+        use cms::Model;
+        let ink = |c: Color| {
+            let Color::Gray { k } = c else { panic!("not Gray: {c:?}") };
+            k
+        };
+        let cms = cms::active();
+        // sRGB red is L* 54.3, and so is a neutral of 50.9% display value.
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        for gray in [
+            red.in_model(Model::Gray),
+            Color::from_display_rgb_in([1.0, 0.0, 0.0], Model::Gray),
+            cms.convert(&red, Model::Gray, cms::Intent::RelativeColorimetric),
+        ] {
+            assert!((ink(gray) - 0.491).abs() < 0.001, "{gray:?}");
+        }
+        for c in [Color::cmyk(0.1, 0.8, 0.3, 0.05), Color::cmyk(1.0, 0.0, 0.0, 0.0)] {
+            assert_eq!(c.in_model(Model::Gray), Color::from_display_rgb_in(c.to_rgb(), Model::Gray), "{c:?}");
+        }
+        let lab = Color::lab(60.0, 40.0, -30.0);
+        let (own, gray) = (lab.to_lab().l, lab.in_model(Model::Gray).to_lab().l);
+        assert!((own - gray).abs() < 0.05, "{lab:?}: L* {own}, not {gray}");
+        assert_eq!(Color::rgb(0.25, 0.25, 0.25).in_model(Model::Gray), Color::gray(0.75), "a neutral");
+    }
+
+    /// Black ink alone stays that through a change that keeps neutrals neutral, also when that is
+    /// an inversion, and takes other inks from one that adds a hue. A CMYK color with a hue takes
+    /// the inks of the changed display color.
+    #[test]
+    fn a_change_of_display_colors_keeps_black_ink_alone() {
+        let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        cms::with_active(cms.clone(), || {
+            let invert = |rgb: [f32; 3]| rgb.map(|v| 1.0 - v);
+            let text = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+            let light = text.changed_by(invert);
+            assert!(light.black_ink().is_some_and(|k| k > 0.02 && k < 0.5), "{light:?}");
+            let back = light.changed_by(invert);
+            assert!(back.black_ink().is_some_and(|k| k > 0.99), "{back:?}");
+            assert_eq!(text.changed_by(|_| [1.0; 3]), Color::cmyk(0.0, 0.0, 0.0, 0.0), "white is bare paper");
+            assert_eq!(Color::cmyk(0.0, 0.0, 0.0, 0.0).changed_by(invert), text, "bare paper");
+            let black = Color::cmyk(0.0, 0.0, 0.0, 0.5);
+            let [r, g, b] = black.to_rgb();
+            let threshold = (r.min(g).min(b) + r.max(g).max(b)) / 2.0;
+            let thresholded = black.changed_by(|rgb| rgb.map(|v| if v < threshold { 0.0 } else { 1.0 }));
+            assert!(thresholded.black_ink().is_some_and(|k| k > 0.0 && k < 1.0), "{thresholded:?}");
+            for step in [0.2, 0.005] {
+                let warm = Color::cmyk(0.0, 0.0, 0.0, 0.5).changed_by(|[r, g, b]| [r + step, g, b - step]);
+                assert_eq!(warm.black_ink(), None, "a hue takes other inks: {warm:?}");
+            }
+            let mean = (r + g + b) / 3.0;
+            assert_ne!(r, mean);
+            let red_shifted = black.changed_by(|[r, g, b]| [if r == mean { r } else { r + 0.2 }, g, b]);
+            assert_eq!(red_shifted.black_ink(), None, "a red shift takes other inks: {red_shifted:?}");
+            let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
+            let [c, m, y, k] = cms.srgb_to_cmyk(invert(ink.to_rgb()), cms::Intent::RelativeColorimetric);
+            assert_eq!(ink.changed_by(invert), Color::cmyk(c, m, y, k));
+            assert_eq!(ink.showing(invert(ink.to_rgb())), Color::cmyk(c, m, y, k));
+        });
+    }
+
     #[test]
     fn tints_scale_inks_and_mix_rgb_toward_white() {
         let close = |a: Color, b: Color| {
@@ -1041,6 +1179,31 @@ mod tests {
         let Paint::Gradient(pp) = &p else { panic!("a gradient") };
         assert_eq!(pp.gradient.stops.len(), 2);
         assert!(pp.gradient.stops.iter().all(|s| s.plates.is_none()));
+    }
+
+    #[test]
+    fn a_linked_stop_with_process_plates_takes_the_color_of_its_mix() {
+        let (mix, shown) = (Color::cmyk(0.3, 0.4, 0.0, 0.0), Color::cmyk(0.0, 0.8, 0.0, 0.0));
+        let linked = |plates| GradientStop { swatch: Some("Ink".into()), tint: 0.4, plates, ..GradientStop::new(0.0, mix) };
+        let stops = vec![linked(Some([0.3, 0.0, 0.0, 0.0])), linked(None)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let recolor = &mut |c: &mut Color, _: &mut Option<String>, _: &mut f32| std::mem::replace(c, shown) != shown;
+        let colors = |p: &Paint| match p {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let mut kept = paint.clone();
+        assert!(kept.map_links_keeping_mixes(recolor));
+        assert_eq!(colors(&kept), [mix, shown]);
+        assert!(!kept.map_links_keeping_mixes(recolor), "nothing is left to change");
+        let new = Color::cmyk(0.3, 0.8, 0.0, 0.0);
+        let mut mixed = paint.clone();
+        assert!(mixed.map_links_mixing(recolor, &|_| Some(new)));
+        assert_eq!(colors(&mixed), [new, shown]);
+        // An unlinked stop has no mix: it keeps the color `f` leaves it.
+        let mut unlinked = paint;
+        assert!(unlinked.map_links_mixing(&mut |_, l, _| l.take().is_some(), &|_| Some(new)));
+        assert_eq!(colors(&unlinked), [mix, mix]);
     }
 
     #[test]

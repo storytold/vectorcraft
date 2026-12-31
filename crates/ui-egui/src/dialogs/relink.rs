@@ -394,7 +394,9 @@ fn places_apart(places: &[Place]) -> Vec<(usize, RowDetail)> {
 }
 
 /// The relink rule: one `links.relink` call with the answer's parameters, and the status it earns. OK is refused in
-/// another document, and in the opening document after File > Revert has replaced its content.
+/// another document, and in the opening document after File > Revert has replaced its content. The files are read off
+/// the UI thread where Place reads them there ([`crate::placing::relink`]): the dialog then closes, and the status bar
+/// says when one can't be read.
 fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64), Value)) -> Result<(), String> {
     let refusal = match app.session.active() {
         Some(st) if st.uid == *document && st.reverts == *reverts => None,
@@ -405,11 +407,13 @@ fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64),
         app.status(reason);
         return Err(reason.to_owned());
     }
-    let r = app.run(CMD, params.clone())?;
-    let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
-    app.status(crate::panels::links::with_warnings(status, &r));
-    Ok(())
+    crate::placing::relink_one(app, params.clone(), |app, p| {
+        let r = app.run(CMD, p)?;
+        let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
+        app.status(crate::panels::links::with_warnings(status, &r));
+        Ok(())
+    })
 }
 
 /// The link names as the list's rows; a row's key is its place.

@@ -4,8 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::kurbo::PathEl;
+use craft_geom::{Point, Rect};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeKind, PlacedDocument, TextObject, TextRun};
 use vectorcraft_render::effects::{self, RasterFx};
 
 use super::{blended_inner_glow, is_container, loses_blend, see_through, soft_edges, translucent};
@@ -16,14 +18,16 @@ use super::{blended_inner_glow, is_container, loses_blend, see_through, soft_edg
 /// where the members let it show. [`super::image_loses_blend`] looks at what `n` has itself. An
 /// image among the members can show the art behind it through transparent pixels. JPEGs and images
 /// with missing or undecodable pixels count as opaque. Art that shows only an opaque member under it
-/// counts as if it showed what is behind the object.
+/// counts as if it showed what is behind the object, but for an opaque background of a placed
+/// document. An image counts as such a background only when its decoded pixels are known to be opaque
+/// ([`background`]). A mesh shows the art behind it through points that are not opaque.
 pub(crate) fn members_lose_blend(doc: &Document, n: &Node) -> bool {
     if n.isolate || paints_itself(n) {
         return false;
     }
     let own = effects::raster_effects(&n.appearance.effects);
     let looks = Looks { glow: blended_inner_glow(&own) && !white_background(&own), direct: draws_directly(&own) };
-    Members { doc, seen: HashSet::new(), changed_left: 1_000, transparency: HashMap::new() }.inside(n, looks)
+    Members { doc, seen: HashSet::new(), files: HashMap::new(), changed_left: 1_000, transparency: HashMap::new() }.inside(n, looks)
 }
 
 /// What an object is looked at for.
@@ -39,6 +43,9 @@ struct Members<'a> {
     doc: &'a Document,
     /// The symbols looked in already, which bounds the work on symbols in symbols.
     seen: HashSet<(&'a str, Looks)>,
+    /// Whether an opaque background covers the frame of each placed document looked in already, by its
+    /// key, as copies show the same art.
+    files: HashMap<String, bool>,
     /// How many more instances that change their symbol's art are looked in. One past them counts as art
     /// that has what is looked for.
     changed_left: usize,
@@ -64,6 +71,13 @@ impl Members<'_> {
             self.changed_left = left;
             return self.shown(&vectorcraft_render::instance_art(&symbol.art, n), looks);
         }
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            return self.placed(n, p, looks);
+        }
+        // A mesh paints all of its outline, with the opacity of its points.
+        if let NodeKind::Mesh(m) = &n.kind {
+            return looks.glow && m.points.iter().any(|p| p.opacity < 1.0);
+        }
         let Some(clip) = n.clipping_path() else {
             return n.children().into_iter().flatten().any(|c| c.visible && self.shown(c, looks));
         };
@@ -85,6 +99,20 @@ impl Members<'_> {
             looks
         };
         n.children_over_clipping_path().skip(1).any(|c| c.visible && self.shown(c, looks))
+    }
+
+    /// Does the art of the placed document `p` that `n` is have what `looks` asks for? An Inner Glow
+    /// paints in the whole frame of the document, so art without an opaque background shows what is
+    /// behind it there.
+    fn placed(&mut self, n: &Node, p: &PlacedDocument, looks: Looks) -> bool {
+        // A file in `files` has no blend modes that reach the art behind it.
+        if let Some(covered) = self.files.get(&p.key) {
+            return looks.glow && !covered;
+        }
+        let Some(read) = p.art_read(Some(self.doc)).0 else { return false };
+        let covered = background(&read.doc, read.shown_art(), read.frame);
+        self.files.insert(p.key.clone(), covered);
+        !covered && (looks.glow || p.art_in(n, Some(self.doc)).iter().any(|art| self.inside(art, looks)))
     }
 
     /// Does `n`, a visible object, or an object in it have what `looks` asks for?
@@ -116,9 +144,9 @@ impl Members<'_> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => painted,
             NodeKind::Text(t) => {
-                let mut fills = t.runs.iter().map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
+                let mut fills = drawn_runs(t).map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
                 let characters = fills.peek().is_some();
-                fills.any(see_through) || (painted && !characters)
+                fills.any(see_through) || drawn_runs(t).any(stroked_only) || (painted && !characters)
             }
             NodeKind::Image(im) => self.doc.image_blob(im).is_some_and(|blob| {
                 blob.mime != "image/jpeg" && *self.transparency.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| blob.has_transparency())
@@ -126,6 +154,87 @@ impl Members<'_> {
             _ => false,
         }
     }
+}
+
+/// The runs of `t` that draw something. Spaces, tabs and line breaks draw only their underline or
+/// strikethrough, and a tab the leader of its tab stop in the paint of its run. When any tab stop of
+/// `t` has a leader, all its tabs count.
+pub(super) fn drawn_runs(t: &TextObject) -> impl Iterator<Item = &TextRun> {
+    let leaders = t.para_styles().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
+    let marks = move |c: char| (leaders && c == '\t') || (!c.is_whitespace() && !c.is_control());
+    t.runs.iter().filter(move |r| r.style.underline || r.style.strikethrough || r.text.chars().any(marks))
+}
+
+/// Do the characters of `run` have a stroke and no fill? The paint of a run does not apply to an inline
+/// graphic.
+pub(super) fn stroked_only(run: &TextRun) -> bool {
+    run.inline.is_none() && run.style.fill.is_none() && run.style.has_stroke()
+}
+
+/// Does `n`, or an object in it, paint all of `frame` opaquely over what is behind the art? It counts
+/// where no transparency, mask or effect changes it, as one path with straight sides or one image. The
+/// members of a knockout group do not count, as those above them cut through them.
+fn background(doc: &Document, n: &Node, frame: Rect) -> bool {
+    let plain = n.visible && n.opacity >= 1.0 && n.blend == BlendMode::Normal && !masked(n) && !n.is_template() && !n.is_guide();
+    if !plain || n.knockout == Knockout::On || n.appearance.effects.iter().any(|e| e.visible) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let unchanged = |item: &AppearanceItem| covers(item) && item.blend() == BlendMode::Normal && !item.effects().iter().any(|e| e.visible);
+            n.appearance.items.iter().any(unchanged) && fills_box(n, frame)
+        }
+        NodeKind::Image(im) => {
+            let [_, b, c, ..] = im.xf.as_coeffs();
+            let upright = b == 0.0 && c == 0.0;
+            let area = im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
+            upright && holds(area, frame) && doc.image_blob(im).is_some_and(|blob| blob.is_opaque())
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            let Some(clip) = n.clipping_path() else {
+                return n.children().into_iter().flatten().any(|c| background(doc, c, frame));
+            };
+            if !clip.appearance.effects.is_empty() {
+                return false;
+            }
+            if clip.visible {
+                let paint = clip.clip_paint();
+                // These parts paint behind the clipped members.
+                for mut part in [paint.background, paint.fill].into_iter().flatten() {
+                    part.set_clipping_path(false);
+                    if background(doc, &part, frame) {
+                        return true;
+                    }
+                }
+            }
+            fills_box(clip, frame) && n.children_over_clipping_path().skip(1).any(|c| background(doc, c, frame))
+        }
+        _ => false,
+    }
+}
+
+/// Is the outline of `n`, a path or compound path, one upright rectangle that holds `frame`?
+fn fills_box(n: &Node, frame: Rect) -> bool {
+    let Some(outline) = vectorcraft_brush::node_bezpath(n) else { return false };
+    let elements = outline.elements();
+    let mut sides = elements.strip_suffix(&[PathEl::ClosePath]).unwrap_or(elements);
+    if let [PathEl::MoveTo(first), .., PathEl::LineTo(last)] = sides
+        && first == last
+    {
+        sides = &sides[..sides.len() - 1];
+    }
+    let [PathEl::MoveTo(a), PathEl::LineTo(b), PathEl::LineTo(c), PathEl::LineTo(d)] = sides else { return false };
+    if !a.is_finite() || !c.is_finite() || a.x == c.x || a.y == c.y {
+        return false;
+    }
+    // The first and third vertices form a diagonal, and the other two fix the order around the box.
+    let (ac, ca) = (Point::new(a.x, c.y), Point::new(c.x, a.y));
+    ((*b, *d) == (ac, ca) || (*b, *d) == (ca, ac)) && holds(Rect::from_points(*a, *c), frame)
+}
+
+/// Does `area` hold `frame`, but for less than a hundredth of a point?
+fn holds(area: Rect, frame: Rect) -> bool {
+    area.inflate(0.01, 0.01).contains_rect(frame)
 }
 
 /// Is `n` a path, a compound path, type or an image?

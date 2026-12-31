@@ -2,7 +2,7 @@
 //! [`Backend`].
 
 use serde_json::{Map, Value, json};
-use vectorcraft_engine::cmd::fileio::{ARTBOARD_PARAMS, FORMATS, SAVE_FORMATS, format, open_exts, writable_format};
+use vectorcraft_engine::cmd::fileio::{ARTBOARD_PARAMS, SAVE_FORMATS, format, open_exts, writable_format, written_formats};
 
 use crate::backend::Backend;
 

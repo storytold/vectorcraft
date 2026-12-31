@@ -876,6 +876,30 @@ fn refuses_too_complex(s: &mut Session, cmd: &str, p: serde_json::Value) {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p}");
 }
 
+/// Divide Objects Below with a closed path keeps a path that is too complex to cut. The reply says so when
+/// the closed path cuts another object, and it is the error when it does not.
+#[test]
+fn divide_objects_below_with_a_closed_path_keeps_a_path_too_complex_to_cut() {
+    const CMD: &str = "object.path.divideObjectsBelow";
+    let mut s = session();
+    let bars = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    make_too_complex(&mut s, bars);
+    let square = rect(&mut s, 640.0, 100.0, 20.0, 20.0);
+    let whole = path(&s, bars);
+    let cutter = rect(&mut s, 100.0, 90.0, 550.0, 20.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let r = s.execute(CMD, &json!({})).unwrap();
+    assert_eq!(r["ids"].as_array().map(Vec::len), Some(2), "the square is cut: {r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("an object was not cut")), "{r}");
+    assert!(s.doc().unwrap().doc.node(square).is_none() && path(&s, bars) == whole);
+
+    let cutter = rect(&mut s, 100.0, 200.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [cutter.0]})).unwrap();
+    let error = s.execute(CMD, &json!({})).unwrap_err().to_string();
+    assert!(!error.contains("cuts no object below it"), "{error}");
+    assert!(s.doc().unwrap().doc.node(cutter).is_some() && path(&s, bars) == whole);
+}
+
 /// The Eraser over a path too complex to cut is an error that changes nothing: with a plain tip, one
 /// that varies, and the marquee. Between that path's contours it still erases other art.
 #[test]
@@ -5176,8 +5200,7 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let filled = grid(&mut s, CMD, with(&base, json!({"fill": true})));
     assert!(filled.iter().all(|n| is_filled(n)), "Fill Grid paints the current fill");
     assert_eq!(filled[0].appearance.fill().unwrap().paint, s.paint.fill);
-    // Skew: toward the top and the right when positive, the bottom and the left when negative;
-    // past ±500 % is ±500 %.
+    // Positive skew crowds dividers toward the top and right. Negative skew crowds them toward the bottom and left.
     let top_right = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 100, "columnSkew": 100}))));
     for (got, want) in top_right.iter().zip([6.25, 25.0, 56.25, 43.75, 75.0, 93.75]) {
         assert!((got - want).abs() < 1e-9, "{top_right:?}");
@@ -5185,8 +5208,12 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let bottom_left = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": -100, "columnSkew": -100}))));
     assert!(bottom_left[1] > 50.0 && bottom_left[4] < 50.0, "{bottom_left:?}");
     let most = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 500, "columnSkew": -500}))));
-    let beyond = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}))));
-    assert_eq!(most, beyond);
+    let past = with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}));
+    let error = s.execute(CMD, &past).unwrap_err().to_string();
+    assert!(error.contains("`rowSkew` must be"), "{error}");
+    let id = NodeId(s.replay(CMD, &past).unwrap()["id"].as_u64().unwrap());
+    let replayed = s.doc().unwrap().doc.node(id).unwrap().children().unwrap();
+    assert_eq!(most, dividers(replayed));
     assert_eq!(most.len(), 6, "{most:?}");
     assert!(most.iter().all(|v| *v > 0.0 && *v < 100.0), "{most:?}");
 }

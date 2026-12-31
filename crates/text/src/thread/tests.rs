@@ -1307,6 +1307,64 @@ fn the_spelling_of_greek_frames_is_read_from_their_text() {
     assert_eq!(cut("και\nλέγοντες εγώ", false, true, "και\nλέγον"), (false, true), "the letter is in the frame after");
 }
 
+/// The style of characters filled with a pattern, placed by `place` in their type's own space.
+fn patterned(place: Affine) -> CharStyle {
+    let mut style = CharStyle { fill: vectorcraft_doc::pattern::pattern_paint("Dots"), ..CharStyle::default() };
+    style.transform_placed_paints(place);
+    style
+}
+
+/// A story in one type object's space keeps each frame's patterns where they are on the page: equal
+/// placements in frames that lie apart stay two runs, and one place on the page makes one run.
+#[test]
+fn a_story_in_one_space_keeps_the_places_of_its_patterns() {
+    let apart = Affine::translate((300.0, 0.0));
+    let (mut a, mut b) = (frame(0.0), frame(0.0));
+    b.xf = apart;
+    a.runs = vec![TextRun::new("one ", patterned(Affine::IDENTITY))];
+    b.runs = vec![TextRun::new("two", patterned(Affine::IDENTITY))];
+    assert_eq!(story(&[&a, &b]).len(), 1, "the runs are equal in their own spaces");
+    let expected = vec![TextRun::new("one ", patterned(Affine::IDENTITY)), TextRun::new("two", patterned(apart))];
+    assert_eq!(story_placed(&[&a, &b], a.xf), expected);
+
+    b.xf = Affine::translate((300.0, 20.0)) * craft_geom::rotate_deg(30.0);
+    b.runs = vec![TextRun::new("two", patterned(b.xf.inverse()))];
+    let joined = [TextRun::new("one two", patterned(Affine::IDENTITY))];
+    assert_eq!(story_placed(&[&a, &b], a.xf), joined);
+    // Frames are filled with the runs that the page shows.
+    assert_eq!(*runs_to_fit(&story(&[&a, &b]), &[&a, &b]), joined);
+}
+
+/// Text that a slice takes from another frame has its pattern mapped into the space of the slice's
+/// frame. Text that stays in its frame keeps its pattern exactly.
+#[test]
+fn a_slice_takes_the_patterns_of_another_frame_into_its_space() {
+    let apart = Affine::translate((300.0, 0.0));
+    let own = patterned(Affine::translate((0.1, 0.7)));
+    let (mut a, mut b) = (frame(0.0), frame(0.0));
+    b.xf = apart;
+    a.runs = vec![TextRun::new("one ", patterned(Affine::IDENTITY))];
+    b.runs = vec![TextRun::new("two", own.clone())];
+    let part = |runs: Vec<TextRun>| Slice {
+        runs,
+        paras: vec![ParaStyle::default()],
+        ruby: vec![],
+        list_count: 0,
+        list_level_counts: vec![],
+        continues: false,
+        polytonic_ends: PolytonicEnds::default(),
+    };
+    let mut parts = vec![
+        part(vec![TextRun::new("one ", patterned(Affine::IDENTITY)), TextRun::new("t", own.clone())]),
+        part(vec![TextRun::new("wo", own.clone())]),
+    ];
+    place_paints(&mut parts, &story(&[&a, &b]), &[&a, &b], [a.xf, b.xf]);
+    let mut moved = own.clone();
+    moved.transform_placed_paints(apart);
+    assert_eq!(parts[0].runs, [TextRun::new("one ", patterned(Affine::IDENTITY)), TextRun::new("t", moved)]);
+    assert_eq!(parts[1].runs, [TextRun::new("wo", own)]);
+}
+
 #[test]
 fn joining_frame_ruby_uses_story_byte_offsets() {
     let mut a = frame(0.0);

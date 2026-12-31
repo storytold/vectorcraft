@@ -771,6 +771,53 @@ fn recorded_gradient_preserves_mixed_and_single_frame_editing() {
 }
 
 #[test]
+fn a_gradient_stop_action_edits_the_next_selected_text_frames() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    let mut frame = |y| {
+        let value = s.execute("text.create", &json!({"x": 10, "y": y, "text": "Frame", "area": {"width": 180, "height": 48}})).unwrap();
+        value["id"].as_u64().unwrap()
+    };
+    let sources = [frame(10), frame(70)];
+    let targets = [frame(130), frame(190)];
+    for (ids, last_color) in [(sources, "#0000ff"), (targets, "#000000")] {
+        s.execute("select.typePath", &json!({"ids": ids})).unwrap();
+        s.execute(
+            "paint.setFill",
+            &json!({"gradient": {"stops": [
+                {"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": last_color},
+            ]}}),
+        )
+        .unwrap();
+    }
+    let paint = |s: &Session, id| {
+        let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let characters = text.runs.iter().map(|run| run.style.fill.clone()).collect::<Vec<_>>();
+        (text.type_path_paint.as_ref().unwrap().fill_paint(), characters)
+    };
+    let before = targets.map(|id| paint(&s, id));
+    s.execute("select.typePath", &json!({"ids": sources})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#008000"}})).unwrap();
+    let action = s.journal_for_action(start);
+    let [(command, params)] = action.as_slice() else { panic!("one gradient action") };
+    assert_eq!(params["recordedTypePath"], true);
+    assert_eq!(params["stroke"], false);
+    s.execute("select.set", &json!({"ids": targets})).unwrap();
+    s.replay(command, params).unwrap();
+
+    for (id, (original, characters)) in targets.into_iter().zip(before) {
+        let (actual, after_chars) = paint(&s, id);
+        let Paint::Gradient(mut expected) = original else { panic!("frame gradient fixture") };
+        expected.gradient.stops.first_mut().unwrap().set_color(Color::rgb8(0, 128, 0), None);
+        assert_eq!(actual, Paint::Gradient(expected), "the replayed stop edit takes the frame's own ramp");
+        assert_eq!(after_chars, characters, "the frame's character colors stay the same");
+    }
+}
+
+#[test]
 fn first_gradient_frame_fill_remaps_only_a_selected_frame_row() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};

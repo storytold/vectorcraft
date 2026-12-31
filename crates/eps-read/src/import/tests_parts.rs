@@ -5,6 +5,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source::{OpenFile, SPARE_MEMORY, Source, SourceError, with_free};
 use vectorcraft_doc::{Document, NodeKind};
 use vectorcraft_testkit::TempDir;
+use vectorcraft_testkit::type1::{OWN, font};
 
 use super::data::with_data_limit;
 use super::graphics::{GState, Out};
@@ -12,7 +13,6 @@ use super::interp::Interp;
 use super::lex::Lexer;
 use super::tests::{eps, fill, objects};
 use super::tests_images::{fax_data, picture};
-use super::tests_type1::{OWN, font};
 use super::{Dsc, Imported, NOT_POSTSCRIPT, NameEncoding, Program, import_file, import_names, run_within};
 use crate::file::{EpsFile, ReadError};
 use crate::ps::{ascii85, deflate};

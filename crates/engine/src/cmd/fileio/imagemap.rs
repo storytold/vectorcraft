@@ -264,13 +264,11 @@ fn on_a_line(pts: &[kurbo::Point]) -> bool {
     pts.iter().all(|p| far.cross(*p - *first).abs() <= ON_LINE * length)
 }
 
-/// The box that stroke `s` paints along `line`, subpath `number` of the path `whole`, with bounds `b`. It
-/// covers the line at its whole length, and the reach of the arrowheads that this subpath has. When the
-/// whole path is closed, an outside stroke is drawn twice as wide along every subpath, open ones too, and
-/// cut to the outside of the path.
+/// The stroke box of a subpath with no area, including its arrowheads. The box allows the full
+/// width of an outside stroke on both sides when the whole path ends closed.
 fn stroke_box(s: &StrokeLayer, line: &kurbo::BezPath, b: Rect, whole: Whole, number: usize) -> Rect {
     let mut plain = StrokeLayer { start_arrow: None, end_arrow: None, ..s.clone() };
-    if s.align == StrokeAlign::Outside {
+    if s.align == StrokeAlign::Outside || !whole.closed {
         (plain.width, plain.align) = (aligned_width(s, whole.closed), StrokeAlign::Center);
     }
     let mut painted = plain.bounds_on(line, b);

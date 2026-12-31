@@ -52,8 +52,10 @@ pub use live_paint::{
     LP_BUCKET_EDGE_FRACTION, LP_BUCKET_WIDTH, LP_BUCKET_WIDTH_RANGE, LP_FILL_CHUNK_POINTS, LP_SELECT_WIDTH, LP_SELECT_WIDTH_RANGE,
     LivePaintBucketTool, LivePaintSelectionTool,
 };
-use live_paint::{check_live_paint_options, lp_color, lp_rgb_color};
-pub use live_paint_masks::{live_paint_masks, made_face_shows, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches};
+use live_paint::{check_live_paint_options, lp_color};
+pub use live_paint_masks::{
+    MasksKey, live_paint_masks, made_face_shows, masks_around, masks_key, shown_edge_near, shown_edges_along, shown_face_at, shown_stretches,
+};
 pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
@@ -332,6 +334,12 @@ fn background_finished() -> Finished {
 /// How close (screen px) the pointer must come to a line piece or an edge to delete it.
 const LINE_TOL_PX: f64 = 4.0;
 
+/// [`LINE_TOL_PX`] in points, as a command's `tolerance`: at most the 1000 pt the commands accept,
+/// which the view reaches below 0.4% zoom.
+fn line_tolerance(cx: &ToolContext) -> f64 {
+    cx.tol(LINE_TOL_PX).min(1000.0)
+}
+
 /// How far (screen px) the pointer may move between press and release for the gesture to be a
 /// click, which with In Merge Mode, Clicking Stroke Splits the Path splits the stroke at the press.
 const CLICK_TOL_PX: f64 = 3.0;
@@ -347,8 +355,8 @@ impl ShapeBuilderTool {
         if alt || !self.opts.click_stroke_splits {
             return None;
         }
-        self.cache.get(cx, self.opts.open_filled_as_closed);
-        self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, cx.tol(LINE_TOL_PX)).map(|(_, run)| run)
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
+        self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, line_tolerance(cx)).map(|(_, run)| run)
     }
 
     /// What the pointer at `p` is over: a stroke a click would split, else what a gesture there
@@ -395,7 +403,7 @@ impl ShapeBuilderTool {
     }
 
     fn line_tol(cx: &ToolContext, alt: bool) -> Option<f64> {
-        alt.then(|| cx.tol(LINE_TOL_PX))
+        alt.then(|| line_tolerance(cx))
     }
 
     /// Starts computing the merge `params` describe on another thread when the map of the
@@ -403,7 +411,7 @@ impl ShapeBuilderTool {
     /// did not (small selections, the web build), and the command computes it.
     fn start_merge(&mut self, cx: &ToolContext, params: &Value) -> bool {
         let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
-        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || self.cache.key.as_ref() != Some(&key) {
+        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || !self.map_current(cx) {
             return false;
         }
         let map = Arc::clone(&self.cache.built.map);
@@ -529,7 +537,7 @@ impl ShapeBuilderTool {
     fn touch(&mut self, cx: &ToolContext, from: Option<Point>, to: Point) {
         let pts: Vec<Point> = from.into_iter().chain([to]).collect();
         let tol = Self::line_tol(cx, self.alt);
-        let touched = self.cache.get(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
+        let touched = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
         self.touched.extend(&touched);
     }
 
@@ -555,7 +563,7 @@ impl ShapeBuilderTool {
         if start == p {
             self.touch(cx, None, start);
         } else {
-            self.touched.regions = self.cache.get(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
+            self.touched.regions = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
         }
     }
 
@@ -565,7 +573,7 @@ impl ShapeBuilderTool {
     /// neither ([`NO_REGION`]).
     fn nothing_built(&mut self, cx: &ToolContext, p: Point) -> Action {
         self.diagnosed = true;
-        self.cache.get(cx, self.opts.open_filled_as_closed);
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
         if self.cache.built.inputs.shapes.is_empty() {
             return Action::Status(SELECT_PATHS.into());
         }
@@ -694,7 +702,7 @@ impl Tool for ShapeBuilderTool {
                 // where the press was; a marquee splits nothing.
                 let press = points.first().copied().filter(|s| marquee.is_none() && !self.far && s.distance(p) <= cx.tol(CLICK_TOL_PX));
                 let split = press.filter(|q| self.stroke_at(cx, *q, erase).is_some());
-                let limited = self.cache.get(cx, self.opts.open_filled_as_closed).gaps_limited();
+                let limited = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).gaps_limited();
                 let nothing = std::mem::take(&mut self.touched).is_empty() && split.is_none();
                 if limited || nothing {
                     // Nothing is built, so the hover is for where the drag ended, in the mode of the
@@ -721,12 +729,11 @@ impl Tool for ShapeBuilderTool {
                     let points = split.map_or(points, |q| vec![q]);
                     params["points"] = Value::Array(points.iter().map(|q| json!([q.x, q.y])).collect());
                 }
-                if let Some(t) = Self::line_tol(cx, erase) {
-                    params["tolerance"] = json!(t);
+                if erase || split.is_some() {
+                    params["tolerance"] = json!(line_tolerance(cx));
                 }
                 if split.is_some() {
                     params["splitStroke"] = json!(true);
-                    params["tolerance"] = json!(cx.tol(LINE_TOL_PX));
                 }
                 if !self.opts.open_filled_as_closed {
                     params["openFilledAsClosed"] = json!(false);
@@ -1020,7 +1027,7 @@ pub fn check_builder_options(tool: &str, values: &serde_json::Map<String, Value>
             "pickColorFrom" => one_of(key, v, &["artwork", "swatches"]),
             "selection" => one_of(key, v, &["freeform", "straightLine"]),
             "gapLength" => (!v.as_f64().is_some_and(f64::is_finite)).then(|| format!("`{key}` must be a number")),
-            "highlightColor" => (!lp_rgb_color(v)).then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
+            "highlightColor" => lp_color(v).is_none().then(|| format!("`{key}` must be a #rrggbb color or a layer color name")),
             _ => Some(format!("unknown Shape Builder option `{key}`")),
         };
         if let Some(e) = error {

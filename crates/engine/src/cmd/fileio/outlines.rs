@@ -88,8 +88,8 @@ struct Around {
     fitted: Option<NodeId>,
     /// An object with a fill or stroke, which paints the letters of type, and of outlines all the art.
     painted: bool,
-    /// A compound shape or an object with a Pathfinder effect, which takes the letters of type, and of
-    /// outlines all the art.
+    /// A compound shape or an object with a Pathfinder effect, which can join type with its inline graphics
+    /// to one shape in the style of the letters, and outlines in that of the art in front.
     combined: bool,
     /// An object with a 3D effect, which paints all the characters of type like the first ones and
     /// each piece of its outlines by itself.
@@ -152,9 +152,10 @@ impl TypeOutliner {
         let page = Use { on_page: true, ..Use::default() };
         let threads = doc.text_threads.clone();
         self.layers(doc, &threads, page);
+        let on_page = doc.layers_in_knockout_page();
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
-            let used = Use { hidden: !layer.visible, knocks_out: doc.page_knockout, ..page };
+            let used = Use { hidden: !layer.visible, knocks_out: on_page(layer.id), ..page };
             self.masks(doc, layer, used);
         }
         doc.layers = layers;
@@ -824,8 +825,9 @@ fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mu
     if let NodeKind::Text(t) = &n.kind {
         let tiled = |paint: &Paint| matches!(paint, Paint::Pattern { .. });
         // Whether its outlines can hold the art of inline graphics. The geometry effects of flat type
-        // measure its letters alone, and those of its outlines all the art they hold. The fill, the
-        // stroke and the Pathfinder operation of an object around it likewise take only its letters. A
+        // measure its letters alone, and those of its outlines all the art they hold. The fill and the
+        // stroke of an object around it likewise take only its letters. A Pathfinder operation that joins
+        // shapes gives type with graphics the style of its letters, and outlines that of the art in front. A
         // mirrored copy of type works out the effects in the art of the graphics where it stands, and
         // one of outlines mirrors what they made.
         let graphics = used.on_page

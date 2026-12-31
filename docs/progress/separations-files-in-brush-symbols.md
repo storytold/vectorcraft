@@ -1,0 +1,1 @@
+Separations warn about a gradient mesh that lost its spot ink also when its file is placed in a symbol or a pattern that the art of a brush uses. A symbol that draws a brushed stroke is left out of the brush, so a file in it gives no warning there.

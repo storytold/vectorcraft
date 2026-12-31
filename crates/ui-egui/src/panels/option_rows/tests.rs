@@ -171,6 +171,26 @@ fn each_row_is_checked_with_checkmarks_for_menu_toggles() {
     }
 }
 
+/// A control outside the panel that sets a row's preference ends Hide Options too. It also sets preferences of no row.
+#[test]
+fn a_setting_changed_from_outside_the_panel_ends_hide_options() {
+    for case in cases() {
+        let Some((hide, params)) = &case.hide_options else { continue };
+        let key = ROWS.iter().find(|row| row.id == case.id).unwrap().key;
+        let mut app = (case.app)();
+        app.run(hide, params.clone()).unwrap();
+        let mut panel = with_menu(app, &case);
+        set_setting(&mut panel.app(), key, true).unwrap();
+        panel.frame();
+        assert!(panel.shows(case.control), "{}: shows {}", case.id, case.control);
+        set_setting(&mut panel.app(), key, false).unwrap();
+        assert_eq!(panel.app().session.prefs.to_json()[key], json!(false), "{}", case.id);
+    }
+    let mut app = new_app();
+    set_setting(&mut app, "rotationLevelGuides", true).unwrap();
+    assert_eq!(app.session.prefs.to_json()["rotationLevelGuides"], json!(true));
+}
+
 /// Showing controls that Hide Options keeps out of sight ends Hide Options; hiding them leaves it on.
 #[test]
 fn showing_the_controls_ends_hide_options() {

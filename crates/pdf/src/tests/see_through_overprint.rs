@@ -125,17 +125,115 @@ fn a_see_through_overprinting_stroke_keeps_the_group_of_brush_art_that_blends() 
     assert_eq!((isolated_groups(&r), knock_outs(&r)), (3, 1), "{:?}", r.warnings);
 }
 
-/// A group that isn't isolated would take in the art below it before it blends with that art.
+/// A paint in a blend mode of its own does not overprint, so its opacity stays an isolated group. One in an
+/// object with a blend mode overprints first and the object blends the result (ISO 32000-1, 11.7.4.3).
 #[test]
-fn a_see_through_overprinting_paint_that_blends_stays_in_an_isolated_group() {
+fn a_see_through_paint_overprints_in_the_blend_mode_of_its_object_and_not_in_its_own() {
     let fill = || filled(gold_gradient(GradientKind::Diamond), true);
     let mut own = fill();
     own.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
     let mut object = fill();
     object.blend = BlendMode::Multiply;
-    for (case, n) in [("the fill", own), ("the object", object)] {
+    for (case, n, masked) in [("the fill", own, false), ("the object", object, true)] {
         let (r, pdf) = written(&over_yellow(n, square(0.0, 5.0, CYAN)));
-        assert!(pdf.contains("/BM/Multiply") && !pdf.contains("/S/Alpha"), "{case} blends");
-        assert_eq!((isolated_groups(&r), knock_outs(&r)), (2, 0), "{case} blends: {:?}", r.warnings);
+        assert_eq!((pdf.contains("/BM/Multiply"), pdf.contains("/S/Alpha")), (true, masked), "{case} blends");
+        assert_eq!((isolated_groups(&r), knock_outs(&r)), (if masked { 1 } else { 2 }, 0), "{case} blends: {:?}", r.warnings);
+    }
+}
+
+/// `n` in a group at `opacity`, in `blend`.
+fn grouped(n: Node, (opacity, blend): (f32, BlendMode)) -> Node {
+    let mut group = Node::group(NodeId(0), vec![n.into()]);
+    (group.opacity, group.blend) = (opacity, blend);
+    group
+}
+
+/// An opaque cyan square that overprints or not.
+fn cyan_square(overprint: bool) -> Node {
+    let mut n = square(20.0, 60.0, CYAN);
+    n.appearance.fill_mut().unwrap().overprint = overprint;
+    n
+}
+
+/// Overprinting paint leaves the inks below a see-through object, group or layer, and below a group whose
+/// blend mode applies to it as a whole: none of them opens an isolated group, next to the page's own. An
+/// object that isolates blending does, and so does art that knocks out.
+#[test]
+fn overprinting_paint_reaches_below_a_see_through_object_that_does_not_isolate() {
+    let (normal, multiply) = (BlendMode::Normal, BlendMode::Multiply);
+    // The groups around the art, from the inside out. Without one, the art itself is see-through.
+    let cases = [
+        ("the object", vec![]),
+        ("in a group", vec![(0.5, normal)]),
+        ("in a see-through group in a group", vec![(0.5, normal), (0.5, normal)]),
+        ("in a see-through group in one that multiplies", vec![(0.5, normal), (1.0, multiply)]),
+        ("in a group that multiplies", vec![(1.0, multiply)]),
+    ];
+    for (case, around) in cases {
+        let object = |overprint: bool, isolate: bool| {
+            let mut n = cyan_square(overprint);
+            for (opacity, blend) in &around {
+                n = grouped(n, (*opacity, *blend));
+            }
+            if around.is_empty() {
+                n.opacity = 0.5;
+            }
+            n.isolate = isolate;
+            n
+        };
+        let groups = |overprint: bool, isolate: bool| {
+            let (r, _) = written(&over_yellow(object(overprint, isolate), square(0.0, 5.0, CYAN)));
+            assert_eq!(knock_outs(&r), 0, "{case}, overprint {overprint}, isolate {isolate}: {:?}", r.warnings);
+            isolated_groups(&r)
+        };
+        assert_eq!(groups(true, false), 1, "{case} overprints");
+        assert!(groups(false, false) > 1, "{case} knocks out");
+        assert!(groups(true, true) > 1, "{case} isolates its overprint");
+    }
+}
+
+/// The pieces of brush art below full opacity overprint with their stroke. Pieces that isolate blending are
+/// drawn in isolated groups, which knock out, with a warning.
+#[test]
+fn brush_art_below_full_opacity_keeps_the_inks_below_an_overprinting_stroke() {
+    let mut dot = square(0.0, 5.0, CYAN);
+    dot.opacity = 0.5;
+    let stroke = |overprint: bool| {
+        stroked(50.0, overprint, |st| {
+            brushed(st);
+            st.opacity = 1.0;
+        })
+    };
+    let [over, out] = [true, false].map(|overprint| written(&over_yellow(stroke(overprint), dot.clone())));
+    assert_eq!((isolated_groups(&over.0), knock_outs(&over.0)), (1, 0), "{:?}", over.0.warnings);
+    assert!(isolated_groups(&out.0) > 1, "the art of a stroke that knocks out");
+    dot.isolate = true;
+    let (r, _) = written(&over_yellow(stroke(true), dot));
+    assert!(isolated_groups(&r) > 1);
+    assert_eq!(knock_outs(&r), 1, "{:?}", r.warnings);
+}
+
+/// Slices of a gradient along an opaque stroke that are written in different inks knock out the parts of
+/// each other that they cover, instead of adding their inks there. Slices in one ink are left alone.
+#[test]
+fn slices_in_different_inks_along_an_overprinting_stroke_do_not_mix() {
+    let magenta = || GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let spot = |plates: Option<[f32; 4]>, offset: f32| {
+        let mut stop = GradientStop::new(offset, gold());
+        (stop.swatch, stop.plates) = (Some("Gold".into()), plates);
+        stop
+    };
+    for (case, stops, overprint, knockout) in [
+        ("a spot ink to magenta", vec![spot(None, 0.0), magenta()], true, true),
+        ("a spot ink to magenta, without overprint", vec![spot(None, 0.0), magenta()], false, false),
+        ("two process inks", vec![GradientStop::new(0.0, gold()), magenta()], true, false),
+        ("a spot ink with magenta to the ink alone", vec![spot(Some([0.0, 1.0, 0.0, 0.0]), 0.0), spot(None, 0.4), spot(None, 1.0)], true, true),
+    ] {
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(Paint::None, paint, 8.0));
+        let stroke = n.appearance.stroke_mut().unwrap();
+        (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, overprint);
+        let (_, pdf) = written(&over_yellow(n, square(0.0, 5.0, CYAN)));
+        assert_eq!(pdf.contains("/Ktrue"), knockout, "{case}: {pdf}");
     }
 }

@@ -107,6 +107,52 @@ fn a_lost_blend_mode_in_a_repeat_counts_where_its_copies_lie() {
     }
 }
 
+/// A symbol instance over two artboards draws its image on one of them, directly or through another
+/// symbol. With a visible effect of its own, the instance counts as a whole.
+#[test]
+fn a_lost_blend_mode_in_a_symbol_counts_where_the_instance_places_it() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeKind, Symbol};
+
+    for (nested, effect) in [(false, false), (true, false), (false, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+        let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+        d.images.insert("pic".into(), blob);
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 30,
+            xf: Affine::translate((110.0, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut picture = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        if nested {
+            d.symbols.push(Symbol { name: "Picture".into(), art: Arc::new(picture), dynamic: false });
+            picture = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Picture".into(), xf: Affine::IDENTITY });
+        }
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), Appearance::default_art());
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(picture)]);
+        d.symbols.push(Symbol { name: "Wide".into(), art: Arc::new(art), dynamic: false });
+        // The square is on the artboard at 100, and the image on the one at 200.
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::translate((100.0, 0.0)) });
+        if effect {
+            instance.appearance.effects.push(Effect { id: "distort.transform".into(), visible: true, params: json!({"moveH": 1}) });
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        for (x, warns) in [(0.0, false), (100.0, effect), (200.0, true)] {
+            let artboard = Rect::new(x, 0.0, x + 100.0, 100.0);
+            assert_eq!(writes_blend_loss(&d, &[artboard], HiddenArtwork::Omitted, &lost), warns, "artboard at {x}, nested {nested}, effect {effect}");
+        }
+    }
+}
+
 /// A group with a disabled Transform keeps its members on their own artboards.
 #[test]
 fn a_disabled_group_transform_keeps_blend_loss_on_its_artboard() {

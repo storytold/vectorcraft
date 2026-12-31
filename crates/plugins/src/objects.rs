@@ -605,10 +605,9 @@ fn rgba_pixels(b: &ImageBlob, (w, h): (u32, u32), own: Option<&mut Vec<ProfileId
     if cmyk {
         return cmyk_rgba(b, w, h, icc);
     }
-    let mut opts = craft_image_codecs::DecodeOptions::default();
     // The decoder's own buffers besides the RGBA it gives.
-    opts.limits.max_alloc = 64 << 20;
-    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &opts).ok()?;
+    let limits = craft_image_codecs::Limits { max_alloc: 64 << 20, ..Default::default() };
+    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &limits).ok()?;
     (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
@@ -758,7 +757,7 @@ pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
             g.angle = g.angle.rem_euclid(360.0);
             g.gradient.repeats = g.gradient.repeat_count();
             let no_focal = matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond);
-            if let Some(geom) = &mut g.geom {
+            for geom in [g.geom.as_mut(), g.shape.as_mut()].into_iter().flatten() {
                 check_point(geom.start, at)?;
                 check_point(geom.end, at)?;
                 if let Some(f) = geom.focal {

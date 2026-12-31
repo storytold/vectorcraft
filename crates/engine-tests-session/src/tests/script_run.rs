@@ -290,12 +290,12 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
         assert!(e.contains("SyntaxError"), "{name}: {e}");
     }
     // Script text given without a file keeps the ExtendScript language.
-    assert!(run(&mut s, "const c = 1;").unwrap_err().to_string().contains("SyntaxError"));
+    assert!(run(&mut s, "let c = 1;").unwrap_err().to_string().contains("SyntaxError"));
     // A named engine reads each run the way that run's script does.
     s.execute("script.run", &path(&write("first.jsx", "#targetengine kept\nvar kept = 1;"))).unwrap();
     let modern = s.execute("script.run", &path(&write("second.js", "#targetengine kept\nlet k2 = kept + 1;\nvc.log(k2);"))).unwrap();
     assert_eq!(modern["log"], json!([2]), "{modern}");
-    let legacy = s.execute("script.run", &path(&write("third.jsx", "#targetengine kept\nvc.log(k2);\nconst c = 1;")));
+    let legacy = s.execute("script.run", &path(&write("third.jsx", "#targetengine kept\nvc.log(k2);\nlet c = 1;")));
     assert!(legacy.unwrap_err().to_string().contains("SyntaxError"));
     let fourth = "#targetengine kept\nvc.log(k2 + kept);\ntry { eval('let x = 1'); } catch (e) { vc.log(e.name); }";
     let legacy = s.execute("script.run", &path(&write("fourth.jsx", fourth))).unwrap();
@@ -310,6 +310,36 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     assert_eq!(kept["log"], json!(["1xy"]), "{kept}");
     let e = s.execute("script.run", &path(&write("pattern.jsx", "var [a] = [1];"))).unwrap_err().to_string();
     assert!(e.contains("SyntaxError"), "{e}");
+}
+
+#[test]
+fn a_jsx_script_and_the_files_it_reads_may_declare_constants() {
+    let dir = fresh_folder("jsx-const");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        json!({"path": p.to_string_lossy()})
+    };
+    write("lib.jsxinc", "const libVersion = 'one';\nfunction version() { return libVersion; }\n");
+    write("more.jsx", "const more = libVersion + '+';\nmore;\n");
+    let main = "#include \"lib.jsxinc\"\nlibVersion = 'two';\nvc.log(version());\nvc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n";
+    let mut s = two_docs();
+    let r = s.execute("script.run", &write("main.jsx", main)).unwrap();
+    assert_eq!(r["log"], json!(["one", "one+"]), "{r}");
+    let r = run(&mut s, "const c = 1; c = 2; vc.log(c);").unwrap();
+    assert_eq!(r["log"], json!([1]), "{r}");
+    // `#strict on` makes the assignment an error.
+    let e = run(&mut s, "#strict on\nconst c = 1; c = 2;").unwrap_err().to_string();
+    assert!(e.contains("TypeError"), "{e}");
+    // A kept engine keeps a constant between runs, and a run that declares it again gives it the new value.
+    let kept = |n: i32| format!("#targetengine jsxconst\nconst k = {n};\nk = 0;\nvc.log(k);");
+    assert_eq!(run(&mut s, &kept(1)).unwrap()["log"], json!([1]));
+    assert_eq!(run(&mut s, "#targetengine jsxconst\nk = 5;\nvc.log(k);").unwrap()["log"], json!([1]));
+    assert_eq!(run(&mut s, &kept(2)).unwrap()["log"], json!([2]));
+    // An engine that a `.js` script started reads the statement in a later `.jsx` run too.
+    s.execute("script.run", &write("start.js", "#targetengine jsconst\nlet started = 1;\n")).unwrap();
+    let later = "#targetengine jsconst\nconst k = 1;\nk = 2;\nvc.log(k + ' ' + new Function('const f = 3; return f;')());";
+    assert_eq!(run(&mut s, later).unwrap()["log"], json!(["1 3"]));
 }
 
 #[test]

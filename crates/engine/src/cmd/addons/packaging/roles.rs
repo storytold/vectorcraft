@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::super::appearance::{count_changed, series_children_in_paint_order, without_design_art};
-use super::super::super::edit::{outermost, refuse_symbol_part, roots_of};
+use super::super::super::edit::{outermost, refuse_symbol_part, roots_in_paint_order};
 use super::super::super::graph::{
     RowWrites, SeriesBands, SeriesCounts, capture_line_row_writes, capture_series_opacity, capture_series_overprint, capture_series_top_paints,
     graph_line, in_graph, kept_graph_stroke, kept_line_rows, label_rows, line_slot, without_bands,
@@ -61,7 +61,7 @@ pub(super) fn taken_roots(s: &Session, p: &Value, command: &str) -> Result<(Vec<
     let st = s.doc()?;
     // An object inside another selected one is left out first, as it is from `ids`.
     let (kept, left) = editable_members(&st.doc, outermost(&st.doc, st.selection.in_paint_order(&st.doc)));
-    Ok((roots_of(&st.doc, kept), left))
+    Ok((roots_in_paint_order(&st.doc, &kept), left))
 }
 
 /// Every object of the document that can carry a role, through layers and groups.

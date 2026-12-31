@@ -441,10 +441,10 @@ pub fn needs_document(id: &str, params: &Value, path: &PathData, bounds: Rect, r
 /// pieces, each to draw by itself in order with the paints it gives ([`painted::appearance`],
 /// [`painted::items`]). Every swatch and pattern the pieces name must be in `doc`; without a
 /// document, pieces that name one are refused ([`painted::check_references`]). A paint linked to a
-/// global swatch has that swatch's current color. `None` when the
-/// plug-in isn't installed, doesn't declare `paintOutput`, fails, or Safe Mode is on; the caller then
-/// draws its input unchanged, and [`last_error`] says why a run failed (a refusal for want of a
-/// document is not recorded).
+/// global swatch has that swatch's current color, and a gradient stop with process plates the color
+/// of its mix. `None` when the plug-in isn't installed, doesn't declare `paintOutput`, fails, or Safe
+/// Mode is on; the caller then draws its input unchanged, and [`last_error`] says why a run failed (a
+/// refusal for want of a document is not recorded).
 pub fn apply_painted(
     id: &str,
     params: &Value,
@@ -459,7 +459,7 @@ pub fn apply_painted(
     let Out::Pieces(pieces) = out else { return None };
     references_found(id, &plugin, &pieces, doc, at)?;
     Some(match doc {
-        Some(d) => painted::with_swatch_colors(pieces, d),
+        Some(d) => painted::with_swatch_colors(pieces, d, paints.appearance),
         None => pieces,
     })
 }
