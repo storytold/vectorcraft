@@ -1449,8 +1449,10 @@ fn arabic_lines_come_back_as_they_were_typed() {
         };
         opened.walk(|n| {
             let NodeKind::Text(read) = &n.kind else { return };
+            assert!(!read.runs.is_empty(), "{text}");
             assert!(read.runs.iter().all(|run| run.style.font_style == "Regular" && run.style.baseline_shift == 0.0), "{text}: {:?}", read.runs);
             let (was, is) = (ink(&t), ink(read));
+            assert!(!was.is_empty(), "{text}");
             assert_eq!(is.len(), was.len(), "{text}");
             let off = was.iter().zip(&is).map(|(a, b)| (a.center() - b.center()).hypot()).fold(0.0, f64::max);
             assert!(off < 1.0, "{text}: a glyph moved by {off} pt");

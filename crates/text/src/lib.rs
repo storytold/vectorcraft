@@ -1552,12 +1552,13 @@ pub fn letter_forms(face: &FontFace, c: char) -> Vec<u32> {
         font_version: Some(face.version.clone()),
         ..Default::default()
     };
+    let mut seen = std::collections::HashSet::from([nominal]);
     for (before, after) in [("", ""), ("", "\u{200D}"), ("\u{200D}", "\u{200D}"), ("\u{200D}", "")] {
         let laid = layout(FontDb::global(), &TextObject::point(Point::ORIGIN, &format!("{before}{c}{after}"), style.clone()));
         // A font without the joiner draws it as an empty glyph.
         let drawn = |glyph: &PositionedGlyph| glyph.font_id == face.id() && glyph.gid != 0 && !glyph.outline.elements().is_empty();
         for glyph in laid.glyphs.iter().filter(|glyph| drawn(glyph)) {
-            if !forms.contains(&glyph.gid) {
+            if seen.insert(glyph.gid) {
                 forms.push(glyph.gid);
             }
         }

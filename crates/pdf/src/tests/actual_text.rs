@@ -904,6 +904,7 @@ fn spans_of_right_to_left_letters_with_marks_make_one_line_in_reading_order() {
         let report = import_with_report(&custom_pdf(&content, font.as_bytes(), "", &objects), &ImportOptions::default()).unwrap();
         let read = texts(&report);
         assert_eq!(read.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["שלום"], "mark first: {mark_first}, at {second}, {font}");
+        assert!(!read[0].runs.is_empty());
         assert!(read[0].runs.iter().all(|run| run.style.baseline_shift == 0.0), "the letters stay on the baseline: {:?}", read[0].runs);
     }
     // The same glyph as a letter of its own is on a line of its own.
