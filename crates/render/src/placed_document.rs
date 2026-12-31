@@ -2291,9 +2291,8 @@ struct PastBitmap {
 }
 
 /// The plug-in revision, the layout inputs, for a file that places others the revision of the files
-/// read, whether the placed document is cropped to the bounds of the art, and whether the frame draws
-/// Layer Options ([`LayerMode::options`]), with which a layer whose Preview is off paints past its clip.
-type PastInputs = (u64, u64, Option<u64>, bool, bool);
+/// read, and whether the placed document is cropped to the bounds of the art.
+type PastInputs = (u64, u64, Option<u64>, bool);
 
 impl PastBitmap {
     /// Does it change how `n`, which shows the file, draws?
@@ -2375,14 +2374,28 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
 static PAST_BITMAPS: LazyLock<Mutex<HashMap<PastKey, PastBitmap>>> = LazyLock::new(Default::default);
 const PAST_BITMAPS_KEPT: usize = 1024;
 
-/// The key of a file, the folder it is in and the number of the caller that reads it.
-type PastKey = (String, String, u64);
+/// The key of a file, the folder it is in, the number of the caller that reads it and whether Layer Options
+/// count.
+type PastKey = (String, String, u64, bool);
 
 /// The [`PastKey`] of `p`'s file here: equal files in two folders, and the reads of two callers, can show
-/// different linked files.
+/// different linked files, and with Layer Options ([`LayerMode::options`]) a layer whose Preview is off
+/// paints without its effects and past its clip.
 fn past_key(p: &PlacedDocument) -> PastKey {
     use vectorcraft_doc::placed_document::{caller_number, link_folder};
-    (p.key.clone(), link_folder(&p.link.path).to_owned(), caller_number())
+    let options = LayerMode::now().is_some_and(|m| m.options);
+    (p.key.clone(), link_folder(&p.link.path).to_owned(), caller_number(), options)
+}
+
+/// Whether the bitmap of `p`'s file could not show how `n` draws, as found last with or without Layer
+/// Options: the bitmap is made without them, and the canvas draws with them.
+fn remembered_past_shows_in(p: &PlacedDocument, n: &Node) -> bool {
+    let mut key = past_key(p);
+    let known = lock(&PAST_BITMAPS);
+    [false, true].into_iter().any(|options| {
+        key.3 = options;
+        known.get(&key).is_some_and(|past| past.shows_in(n))
+    })
 }
 
 /// What was found last of `p`'s file ([`past_bitmap`]), also after its read was let go.
@@ -2401,8 +2414,7 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
 /// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
-    let options = LayerMode::now().is_some_and(|m| m.options);
-    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding, options);
+    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
     let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
     let key = past_key(p);
@@ -2466,8 +2478,7 @@ fn ask_for_let_go_file(f: &Frame, n: &Node, p: &PlacedDocument) {
         let key = bitmap_key(f, p, &vectorcraft_color::cms::active());
         key.is_some_and(|(key, _)| lock(&BITMAPS).map.get(&key).is_some_and(|b| b.inputs.image_places))
     };
-    let past = || remembered_past(p).is_some_and(|past| past.shows_in(n));
-    if past() || vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
+    if remembered_past_shows_in(p, n) || vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
         ask_for_file(f, p.clone(), |p| {
             let times = lock(&FILE_READS).get(&unread_key(p)).map_or(0, |known| known.times);
             times < MOST_READS && read_at_hand(f, p).is_none()
@@ -3213,6 +3224,42 @@ mod tests {
             let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
             let painted = painted_past_crop(&host, &p).expect("the shadow reaches past the crop");
             assert_eq!(painted.x1 > 500.0, options, "with Layer Options {options}: {painted:?}");
+        }
+    }
+
+    /// The stroke of a layer whose Preview is off reaches past the crop only where Layer Options do not count.
+    /// What was found for each of the two is remembered.
+    #[test]
+    fn what_a_layer_without_preview_draws_past_the_crop_is_remembered_for_layer_options() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::placed_document::{prime, read_cached_file};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let key = "past-crop-layer-options";
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut file = Document::new(40.0, 20.0);
+        let id = file.layers[0].id;
+        file.insert(Some(id), 0, Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look)).unwrap();
+        let layer = Arc::make_mut(&mut file.layers[0]);
+        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+        let NodeKind::Layer { preview, .. } = &mut layer.kind else { panic!("a layer") };
+        *preview = false;
+        let art = Node::group(NodeId(90), vec![file.layers[0].clone()]);
+
+        let p = PlacedDocument { bounding: true, ..linked_placement(key, "/art/layer-options.vectorcraft") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (file, art, frame));
+        let read = read_cached_file(&p, &blob.bytes).expect("the read");
+        let mode = |options: bool| LayerMode { options, ..LayerMode::EXPORT }.enter();
+        for options in [false, true] {
+            let _mode = mode(options);
+            assert_eq!(past_bitmap(&p, &read).painted.is_some(), !options, "measured with Layer Options {options}");
+        }
+        for options in [false, true] {
+            let _mode = mode(options);
+            assert_eq!(remembered_past(&p).unwrap().painted.is_some(), !options, "remembered with Layer Options {options}");
         }
     }
 
