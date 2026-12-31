@@ -2175,9 +2175,10 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let stamp = super::source_stamp(&path);
     let input = super::reader::input(&path, &Value::Null, || read_document_file(&path)).map_err(|e| super::access::naming_in_error(e, &path))?;
     let opts = LoadOptions { svg_sizing: svg_open_sizing, text_as, path: Some(path.clone()), ..Default::default() };
+    let (loaded, own_file) = input.read(|input| load_source_with(&path, input, &opts).map(|loaded| (loaded, OwnFile::given(&path, stamp, input))))?;
     let Loaded {
         mut doc, native_pdf_compatible, native_has_preview, format, restored, svg_physical_size, editing_data, editor_copy, warnings, ..
-    } = input.read(|input| load_source_with(&path, input, &opts))?.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
+    } = loaded.with_grid_prefs(&s.prefs).with_unit_prefs(&s.prefs);
     doc.template = false;
     // The color management policies apply as when the file is opened, after the notes of reading it.
     let (policy_notes, policy_changed) = crate::cmd::colormgmt::apply_open_policies(&mut doc);
@@ -2188,7 +2189,7 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     crate::cmd::recovery::forget(s, uid);
     s.replace_document(index, doc);
     let st = s.doc_mut()?;
-    st.own_file.note_read(OwnFile::read(&path, stamp).or_else(|| OwnFile::now(&path)));
+    st.own_file.note_read(own_file.or_else(|| OwnFile::now(&path)));
     st.svg_open_sizing = svg_open_sizing;
     st.svg_open_restored = matches!(format.id, "svg" | "svgz") && restored;
     st.svg_open_physical = st.svg_open_restored && svg_physical_size;

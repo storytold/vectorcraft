@@ -49,29 +49,43 @@ impl OwnFile {
     pub(crate) fn read(path: &str, stamp: Option<SourceStamp>) -> Option<Self> {
         let stamp = stamp?;
         let digest = (stamp.size <= MAX_COMPARED).then(|| file_sha256(path)).flatten();
+        Some(Self::read_as(path, stamp, digest))
+    }
+
+    /// [`Self::read`] of contents with the SHA-256 `digest`.
+    fn read_as(path: &str, stamp: SourceStamp, digest: Option<[u8; 32]>) -> Self {
         if current(path).is_none_or(|now| now != stamp || now.id != stamp.id) {
-            return Some(Self::changed_during_read(path));
+            return Self::changed_during_read(path);
         }
-        Some(Self { path: path.to_string(), stamp: Some(stamp), digest, unverified: false })
+        Self { path: path.to_string(), stamp: Some(stamp), digest, unverified: false }
     }
 
     /// The version at `path` that `input` holds, the bytes a document was read from. They tell the version:
     /// the file can be a newer one by the time `stamp` was taken, or now when there is no `stamp`.
     pub(crate) fn given(path: &str, stamp: Option<SourceStamp>, input: Source<'_>) -> Option<Self> {
-        if matches!(input, Source::File(_)) && stamp.is_some() {
-            // Its stamp is older than the bytes, which come from the file itself.
-            return Self::read(path, stamp);
+        let digest_of = |input: Source<'_>| {
+            let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+            let mut hashed = Hashed { inner: &mut std::io::sink(), hash: &mut hash };
+            // The open reported its own reads.
+            vectorcraft_doc::cancel::quiet(|| std::io::copy(&mut input.reader(0), &mut hashed)).ok()?;
+            Some(<[u8; 32]>::from(sha2::Digest::finalize(hash)))
+        };
+        if let (Source::File(file), Some(stamp)) = (input, stamp) {
+            if stamp.size > MAX_COMPARED {
+                return Some(Self::read_as(path, stamp, None));
+            }
+            // The stamp is older than the bytes. They are read from the open file again: another one at
+            // `path` by now can have the same size and time.
+            let digest = digest_of(Source::File(&file.again_without_path()));
+            return Some(digest.map_or_else(|| Self::changed_during_read(path), |digest| Self::read_as(path, stamp, Some(digest))));
         }
         let file = Self::read(path, Some(stamp.or_else(|| current(path))?))?;
         if file.stamp.is_none() {
             return Some(file);
         }
-        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
-        let read = std::io::copy(&mut input.reader(0), &mut Hashed { inner: &mut std::io::sink(), hash: &mut hash });
-        let digest = <[u8; 32]>::from(sha2::Digest::finalize(hash));
-        if read.is_err() || file.digest.is_some_and(|there| there != digest) {
+        let Some(digest) = digest_of(input).filter(|digest| file.digest.is_none_or(|there| there == *digest)) else {
             return Some(Self::changed_during_read(path));
-        }
+        };
         Some(Self { unverified: file.digest.is_none(), digest: Some(digest), ..file })
     }
 
@@ -115,6 +129,13 @@ impl OwnFile {
     /// the same contents under another time, has not changed. Neither has one that automation may not
     /// write: the writer refuses it, and no answer tells the state of the file.
     pub fn changed(&self) -> bool {
+        // Automation may write to a folder that it may not read: only the comparison leaves this function.
+        self.changed_from(|| crate::file_access::unconfined(|| file_sha256(&self.path)))
+    }
+
+    /// [`Self::changed`] with the SHA-256 that `contents` takes of the file now; `None` when it can't, or
+    /// when the file changes meanwhile.
+    fn changed_from(&self, contents: impl FnOnce() -> Option<[u8; 32]>) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if crate::file_access::check_write_unrecorded(&self.path).is_err() {
             return false;
@@ -127,10 +148,14 @@ impl OwnFile {
         if now.size != stamp.size {
             return true;
         }
-        // Automation may write to a folder that it may not read: only the comparison leaves this function.
-        let contents = |digest| Some((digest, crate::file_access::unconfined(|| file_sha256(&self.path))?));
-        if let Some((digest, contents)) = self.digest.and_then(contents) {
-            return digest != contents;
+        if let Some(digest) = self.digest {
+            if let Some(contents) = contents() {
+                return digest != contents;
+            }
+            // Another program can have written the file while it was read.
+            if current(&self.path).is_none_or(|later| later != now || later.id != now.id) {
+                return true;
+            }
         }
         // The contents are not known: another file has another device or inode.
         let other_file =
@@ -432,6 +457,41 @@ mod tests {
         assert!(matches!(read.check(), Err(EngineError::ChangedOnDisk)));
     }
 
+    /// Another program puts a version with the same size and time in the place of the file that a document
+    /// is read from: the document's version is the one that was read.
+    #[test]
+    fn a_file_read_in_parts_is_known_by_the_bytes_that_were_read() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-open-file");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"older").unwrap();
+        let digest = file_sha256(&path);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let file = super::super::reader::OpenFile::open(std::path::Path::new(&path)).unwrap();
+        let newer = folder.join("newer.svg");
+        std::fs::write(&newer, b"newer").unwrap();
+        std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&newer, &path).unwrap();
+        // Where a file has no id, the stamp of the newer version is the one of the version read.
+        let read = OwnFile::given(&path, current(&path), Source::File(&file)).unwrap();
+        assert!(digest.is_some());
+        assert_eq!(read.digest, digest);
+    }
+
+    /// Another program writes the file while its contents are read for the comparison, which stops the read:
+    /// the file has changed. A file that can't be read is compared by its size and time.
+    #[test]
+    fn a_file_written_while_it_is_compared_has_changed() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-compared");
+        let path = folder.join("own.svg").to_string_lossy().into_owned();
+        std::fs::write(&path, b"ours").unwrap();
+        let written = OwnFile::just_written(&path, file_sha256(&path).unwrap()).unwrap();
+        assert!(!written.changed_from(|| None));
+        assert!(written.changed_from(|| {
+            std::fs::write(&path, "another program's version").unwrap();
+            None
+        }));
+    }
+
     /// Another program writes the file while the export is encoded: its version stays.
     #[test]
     fn a_version_written_during_the_encoding_is_kept() {
@@ -446,6 +506,34 @@ mod tests {
         });
         assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
+    }
+
+    /// Another program moves the folder within the write folder and changes the file while the export is
+    /// encoded: its version stays.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_version_written_in_a_moved_folder_is_kept() {
+        let folder = vectorcraft_testkit::TempDir::new("own-file-moved");
+        let (inside, moved) = (folder.join("inside"), folder.join("moved"));
+        std::fs::create_dir(&inside).unwrap();
+        let path = inside.join("own.svg").to_string_lossy().into_owned();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": path})).unwrap();
+        let root: &std::path::Path = &folder;
+        let roots = crate::file_access::AutomationRoots::new(&[root], &[root]).unwrap();
+        let r = crate::file_access::confine(roots.as_ref(), || {
+            over_own_file(&mut s, |_| {
+                write_file_with(&path, &mut |w| {
+                    w.write_all(b"export")?;
+                    std::fs::rename(&inside, &moved)?;
+                    std::fs::write(moved.join("own.svg"), "another program's version")
+                })?;
+                Ok(Value::Null)
+            })
+        });
+        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
+        assert_eq!(std::fs::read_to_string(moved.join("own.svg")).unwrap(), "another program's version");
     }
 
     /// Another program puts its file in the place of a hard link to the document's file, before or while the
@@ -493,34 +581,6 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&link).unwrap(), b"second");
         s.execute("document.save", &json!({})).unwrap();
-    }
-
-    /// Another program moves the folder within the write folder and changes the file while the export is
-    /// encoded: its version stays.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn a_version_written_in_a_moved_folder_is_kept() {
-        let folder = vectorcraft_testkit::TempDir::new("own-file-moved");
-        let (inside, moved) = (folder.join("inside"), folder.join("moved"));
-        std::fs::create_dir(&inside).unwrap();
-        let path = inside.join("own.svg").to_string_lossy().into_owned();
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
-        s.execute("document.save", &json!({"path": path})).unwrap();
-        let root: &std::path::Path = &folder;
-        let roots = crate::file_access::AutomationRoots::new(&[root], &[root]).unwrap();
-        let r = crate::file_access::confine(roots.as_ref(), || {
-            over_own_file(&mut s, |_| {
-                write_file_with(&path, &mut |w| {
-                    w.write_all(b"export")?;
-                    std::fs::rename(&inside, &moved)?;
-                    std::fs::write(moved.join("own.svg"), "another program's version")
-                })?;
-                Ok(Value::Null)
-            })
-        });
-        assert!(matches!(r, Err(EngineError::ChangedOnDisk)), "{r:?}");
-        assert_eq!(std::fs::read_to_string(moved.join("own.svg")).unwrap(), "another program's version");
     }
 
     /// The document knows the version a command wrote before it failed at a later file.

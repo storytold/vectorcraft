@@ -242,8 +242,8 @@ fn finish_own_write(app: &mut VectorcraftApp, uid: u64) {
 }
 
 /// When the file of document `uid` is another version than the document knows, waits for the saves
-/// and exports of the document in the background, one of which may have written it. The document in
-/// front stays there.
+/// and exports of the document in the background, one of which may have written it. The document in front
+/// is in front again afterwards, also when the queued work of another document asks something.
 pub(crate) fn wait_for_own_write(app: &mut VectorcraftApp, uid: u64) {
     // The comparison can read the whole file.
     if app.background.writes_for(uid) && app.session.documents().iter().any(|st| st.uid == uid && st.own_file().is_some_and(|file| file.changed())) {

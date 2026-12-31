@@ -907,8 +907,12 @@ fn changed_document(app: &mut VectorcraftApp, path: &Path) {
     let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
     app.run("file.new", json!({"width": 100, "height": 50})).unwrap();
     app.run("shape.rectangle", rect.clone()).unwrap();
-    // With options, so that an SVG file asks for none and is written.
-    app.run("file.saveAs", json!({"path": s(path.to_path_buf()), "options": {}})).unwrap();
+    let mut save = json!({"path": s(path.to_path_buf())});
+    if path.extension().is_some_and(|ext| ext == "svg") {
+        // With an option given, the save doesn't ask for them.
+        save["svg"] = json!({"preserveEditing": true});
+    }
+    app.run("file.saveAs", save).unwrap();
     later_frames(app);
     app.run("shape.rectangle", rect).unwrap();
 }
@@ -1724,7 +1728,7 @@ fn requests_keep_a_version_written_just_before_the_file_is_replaced() {
             ("app.save", json!({"wait": true})),
             ("app.export", json!({"path": own, "wait": true})),
             engine("document.exportSelection", json!({"path": own})),
-            engine("document.exportPdf", json!({"path": own})),
+            engine("file.export.pdf", json!({"path": own})),
         ] {
             std::fs::write(&own, &saved).unwrap();
             std::fs::File::options().write(true).open(&own).unwrap().set_modified(time).unwrap();
@@ -1749,7 +1753,7 @@ fn an_export_that_fails_once_it_is_in_place_is_no_other_programs_version() {
 
     let (mut app, tx, base) = confined("export-in-place");
     let engine = |id: &str, params: Value| ("engine.execute", json!({"command": id, "params": params}));
-    for (name, id) in [("a.vectorcraft", "document.exportSelection"), ("a.svg", "document.exportSelection"), ("b.svg", "document.exportPdf")] {
+    for (name, id) in [("a.vectorcraft", "document.exportSelection"), ("a.svg", "document.exportSelection"), ("b.svg", "file.export.pdf")] {
         let own = base.join("out").join(name);
         changed_document(&mut app, &own);
         let saved = std::fs::read(&own).unwrap();

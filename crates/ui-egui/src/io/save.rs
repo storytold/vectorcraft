@@ -890,11 +890,16 @@ impl std::io::Write for Digesting<'_> {
 }
 
 /// Records the version that a save with the reply `out` wrote (`wrote`) as the one of document `uid`'s own
-/// file, when it wrote that file, also when it stopped at a later file to ask.
+/// file, when it wrote that file, also when it stopped at a later file to ask. When the document was reverted
+/// since the save started, with `reverts` before it, the version of its file stays: the save noted what it
+/// wrote as it wrote it, and Revert may have read a newer one after that.
 #[cfg(not(target_arch = "wasm32"))]
-fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>) {
+fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, String>, wrote: Option<Wrote>, reverts: u64) {
     let path = out.as_ref().ok().filter(|v| v.get("cancelled").is_none()).and_then(|v| v["path"].as_str());
     if let (Some(path), Some((stamp, digest))) = (path, wrote) {
+        if app.session.documents().iter().any(|st| st.uid == uid && st.reverts != reverts && st.own_file_at(path).is_some()) {
+            return;
+        }
         app.session.note_own_file(uid, path, OwnFile::written(path, stamp.len(), stamp.modified(), digest));
     }
 }
@@ -904,7 +909,8 @@ fn note_own_version(app: &mut VectorcraftApp, uid: u64, out: &Result<Value, Stri
 /// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
 /// stamp, taken on the thread that wrote it, with the digest of the bytes written: the watcher records that version, so a change made between the write and this call is
 /// asked about by the next save in place, and the same bytes put back are not. When the save's
-/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest.
+/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest. `reverts` is the
+/// document's count as the save started.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(
     app: &mut VectorcraftApp,
@@ -913,10 +919,11 @@ fn finish(
     scope: ScopeHandle,
     out: &Result<Value, String>,
     (id, wrote): (Option<WriteId>, Option<Wrote>),
+    reverts: u64,
 ) {
     // An engine save not taken in yet is older than the version recorded here.
     engine_saves(app);
-    note_own_version(app, uid, out, wrote);
+    note_own_version(app, uid, out, wrote, reverts);
     let (stamp, own_write) = (wrote.map(|(stamp, _)| stamp), id.is_some());
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
@@ -4111,7 +4118,7 @@ fn write_claimed(
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
             let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
-            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp));
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp), reverts);
         }
         out
     };
@@ -4162,6 +4169,31 @@ mod tests {
 
     use super::{LOSING_EXPORT, LOSING_SAVE, NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, plan_acknowledged, write_plan};
     use crate::{Services, VectorcraftApp};
+
+    /// A save that ends in the background after Revert read a newer version of the file leaves that one as the
+    /// document's version. Without a Revert since it started, its own version is the document's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_save_that_ends_after_a_revert_keeps_the_version_that_was_read() {
+        let folder = vectorcraft_testkit::TempDir::new("save-ends-after-revert");
+        let own = folder.join("own.svg");
+        let path = own.to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let newer = std::fs::read(&own).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("document.save", json!({"path": path})).unwrap();
+        let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let wrote = (super::FileStamp::at(&own).unwrap(), Some(super::content_digest(&std::fs::read(&own).unwrap())));
+        std::fs::write(&own, newer).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        for (started, changed) in [(reverts, false), (reverts + 1, true)] {
+            super::note_own_version(&mut app, uid, &Ok(json!({"path": path})), Some(wrote), started);
+            assert_eq!(app.session.active().unwrap().own_file().unwrap().changed(), changed, "reverts: {started}");
+        }
+    }
 
     /// The questions asked before replacing the file a document was read from show the import's
     /// warnings in the interface language: three of them, and how many more there are.

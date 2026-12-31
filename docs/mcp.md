@@ -35801,8 +35801,10 @@ state; multi-file saves may already have written other output files.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also
-be a hard link to that file: when another program puts its own file there before the write ends, the error is the same.
-The file is left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
+be a hard link to that file: when another program puts its own file there before the last comparison, right before the
+file is replaced, the error is the same. A file with the same bytes does not count as changed. An export that writes a file
+for each artboard finds such a link once its files are encoded: a file that replaced the link before that is written over.
+With the error, the file is left as it is, and the document keeps its path and modified state. Write to another file to keep both versions.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. Export for Screens and font exports do not make
 this check.
