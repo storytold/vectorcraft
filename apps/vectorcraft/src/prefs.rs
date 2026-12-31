@@ -682,6 +682,8 @@ mod tests {
     fn the_window_draws_and_saves_the_preferences_on_a_small_stack() {
         use vectorcraft_ui_egui::testing::{app_frame, window_context};
 
+        assert!(std::mem::size_of::<crate::App>() < std::mem::size_of::<VectorcraftApp>(), "The window keeps the app in a box.");
+
         let dir = temp();
         let start = || {
             let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());

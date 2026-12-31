@@ -423,8 +423,8 @@ impl VectorcraftApp {
         }
     }
 
-    /// [`Self::new`] in a box. An app takes about 100 KB, and only this call's frame holds it on the stack: a host keeps
-    /// the box, so its own frames, which stay for as long as the window is open, stay small.
+    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
+    /// own stack frame. Constructing the app still uses about 100 KB of stack.
     #[inline(never)]
     pub fn boxed(session: Session, services: Services) -> Box<Self> {
         Box::new(Self::new(session, services))
