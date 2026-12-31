@@ -2502,7 +2502,7 @@ fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
 /// keys' arc-length-scaled tangents. It follows the curves rather than the way they were cut into
 /// anchors, which keeps an arc blended to a line from curling. Used when neither key has a true
 /// corner and the keys are not the same curve.
-fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64, segs_a: &[SegFacts], segs_b: &[SegFacts]) -> SubPath {
+fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, fa: &HermiteFacts, fb: &HermiteFacts) -> SubPath {
     let n = a.anchors.len();
     let ps: Vec<Point> = a.anchors.iter().zip(&b.anchors).map(|(x, y)| x.p.lerp(y.p, t)).collect();
     let mut outs = vec![Vec2::ZERO; n];
@@ -2512,17 +2512,17 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64, segs_a
     // keys' lengths. Where it does not (closed contours matched by position, folds, growth), use the
     // mean fraction: the two handles at a smooth anchor stay collinear either way, and where the
     // fractions already agree this is the same number as before.
-    let (la, lb) = (len_a.max(1e-12), len_b.max(1e-12));
+    let (la, lb) = (fa.len.max(1e-12), fb.len.max(1e-12));
     for j in 0..a.segment_count() {
-        let (Some(fa), Some(fb)) = (segs_a.get(j), segs_b.get(j)) else {
+        let (Some(sa), Some(sb)) = (fa.segs.get(j), fb.segs.get(j)) else {
             break;
         };
         let k = (j + 1) % n;
         let chord = ps[k] - ps[j];
         let scale = chord.hypot().max(1e-9);
-        let du = 0.5 * (fa.len / la + fb.len / lb);
-        let start = (fa.start * (du * la * wa) + fb.start * (du * lb * wb)) / 3.0;
-        let end = (fa.end * (du * la * wa) + fb.end * (du * lb * wb)) / 3.0;
+        let du = 0.5 * (sa.len / la + sb.len / lb);
+        let start = (sa.start * (du * la * wa) + sb.start * (du * lb * wb)) / 3.0;
+        let end = (sa.end * (du * la * wa) + sb.end * (du * lb * wb)) / 3.0;
         // Where the keys' tangents oppose, the blend's derivative cancels and the cubic would
         // degenerate (zero speed at the anchor); keep the segment's chord as its direction then,
         // which is the same straight geometry with a regular parameterisation.
@@ -2539,7 +2539,8 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64, segs_a
     SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
 }
 
-/// One segment's length and one-sided unit tangents, measured once for every step of a pair.
+/// One segment's length and one-sided unit tangents, measured once for a pair that takes the
+/// arc-length blend.
 #[derive(Clone, Debug)]
 struct SegFacts {
     /// The segment's length along the curve.
@@ -2550,14 +2551,29 @@ struct SegFacts {
     end: Vec2,
 }
 
-/// The per-segment measurements [`lerp_hermite`] needs, so a step does not remeasure the keys.
-fn segment_facts(sp: &SubPath) -> Vec<SegFacts> {
-    (0..sp.segment_count())
+/// One contour's measurements for [`lerp_hermite`]: its total length and each segment's length and
+/// one-sided unit tangents. [`hermite_facts`] measures them in one pass, so a contour that takes the
+/// plain control-point blend is never measured.
+#[derive(Clone, Debug)]
+struct HermiteFacts {
+    /// The contour's total length, the sum of its segments' lengths.
+    len: f64,
+    /// Per segment, in order.
+    segs: Vec<SegFacts>,
+}
+
+/// Measure `sp` once for [`lerp_hermite`], totalling its segments as it goes.
+fn hermite_facts(sp: &SubPath) -> HermiteFacts {
+    let mut len = 0.0;
+    let segs = (0..sp.segment_count())
         .map(|j| {
             let c = sp.segment(j);
-            SegFacts { len: segment_length(c), start: seg_start_tangent(c), end: seg_end_tangent(c) }
+            let seg_len = segment_length(c);
+            len += seg_len;
+            SegFacts { len: seg_len, start: seg_start_tangent(c), end: seg_end_tangent(c) }
         })
-        .collect()
+        .collect();
+    HermiteFacts { len, segs }
 }
 
 /// What one step needs to know about a prepared contour pair, read from the facts cached on
@@ -2572,14 +2588,9 @@ struct StepFacts<'a> {
     point: bool,
     /// The two keys are the same curve shifted by a constant.
     same_curve: bool,
-    /// Total length of the prepared `a` subpath.
-    len_a: f64,
-    /// Total length of the prepared `b` subpath.
-    len_b: f64,
-    /// Per segment of the prepared `a` subpath: its length and one-sided unit tangents.
-    segs_a: &'a [SegFacts],
-    /// Per segment of the prepared `b` subpath.
-    segs_b: &'a [SegFacts],
+    /// Both contours' arc-length measurements, present only when [`lerp_hermite`] runs for them;
+    /// every other pair was never measured ([`hermite_facts`]).
+    hermite: Option<&'a (HermiteFacts, HermiteFacts)>,
     /// `turns_at` for each anchor of the prepared `a` subpath.
     turns_a: &'a [bool],
     /// `turns_at` for each anchor of the prepared `b` subpath.
@@ -2601,9 +2612,13 @@ struct StepFacts<'a> {
 fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubPath {
     let corner = facts.turns_a.iter().any(|&x| x) || facts.turns_b.iter().any(|&x| x);
     if facts.linear || !facts.aligned || corner || facts.point || facts.same_curve {
-        lerp_anchors(a, b, t)
-    } else {
-        lerp_hermite(a, b, t, facts.len_a, facts.len_b, facts.segs_a, facts.segs_b)
+        return lerp_anchors(a, b, t);
+    }
+    // The measurements are prepared exactly when this branch runs, so a missing one means the pair
+    // was prepared otherwise; keep the exact plain blend rather than assume.
+    match facts.hermite {
+        Some((fa, fb)) => lerp_hermite(a, b, t, fa, fb),
+        None => lerp_anchors(a, b, t),
     }
 }
 
@@ -4119,14 +4134,9 @@ pub struct PathPair {
     linear: Vec<bool>,
     /// Per contour, whether either prepared subpath is a single point.
     point: Vec<bool>,
-    /// Per contour, total length of the prepared `a` subpath.
-    len_a: Vec<f64>,
-    /// Per contour, total length of the prepared `b` subpath.
-    len_b: Vec<f64>,
-    /// Per contour, per segment of the prepared `a` subpath: its length and one-sided tangents.
-    segs_a: Vec<Vec<SegFacts>>,
-    /// Per contour, per segment of the prepared `b` subpath.
-    segs_b: Vec<Vec<SegFacts>>,
+    /// Per contour, both prepared subpaths' arc-length measurements, when the step takes the
+    /// Hermite blend and they were measured once ([`hermite_facts`]); `None` for a plain pair.
+    hermite: Vec<Option<(HermiteFacts, HermiteFacts)>>,
     /// Per contour, `turns_at` for each anchor of the prepared `a` subpath.
     turns_a: Vec<Vec<bool>>,
     /// Per contour, `turns_at` for each anchor of the prepared `b` subpath.
@@ -4441,10 +4451,7 @@ impl PathPair {
         let mut linears = Vec::with_capacity(n);
         let mut aligneds = Vec::with_capacity(n);
         let mut point_flags = Vec::with_capacity(n);
-        let mut len_as = Vec::with_capacity(n);
-        let mut len_bs = Vec::with_capacity(n);
-        let mut seg_facts_as = Vec::with_capacity(n);
-        let mut seg_facts_bs = Vec::with_capacity(n);
+        let mut hermites = Vec::with_capacity(n);
         let mut turns_as = Vec::with_capacity(n);
         let mut turns_bs = Vec::with_capacity(n);
         let mut same_curves = Vec::with_capacity(n);
@@ -4624,17 +4631,22 @@ impl PathPair {
             }
             // The parameterisations agree only when nothing was inserted or split: then anchor `i`
             // of one key is the same local parameter of anchor `i` of the other.
-            linears.push(sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1]);
+            let linear = sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1];
+            let point = point_of(&sa).is_some() || point_of(&sb).is_some();
+            let same_curve = same_curve_shifted(&sa, &sb);
+            let turns_a: Vec<bool> = (0..sa.anchors.len()).map(|i| turns_at(&sa, i)).collect();
+            let turns_b: Vec<bool> = (0..sb.anchors.len()).map(|i| turns_at(&sb, i)).collect();
+            let corner = turns_a.iter().any(|&x| x) || turns_b.iter().any(|&x| x);
+            // Measure a contour for the arc-length Hermite only when its step will use it; every
+            // other pair takes the plain control-point blend and needs no measurement.
+            let hermite = (aligned && !linear && !point && !same_curve && !corner).then(|| (hermite_facts(&sa), hermite_facts(&sb)));
+            linears.push(linear);
             aligneds.push(aligned);
-            point_flags.push(point_of(&sa).is_some() || point_of(&sb).is_some());
-            let (la, lb) = (total_length(&sa), total_length(&sb));
-            len_as.push(la);
-            len_bs.push(lb);
-            seg_facts_as.push(segment_facts(&sa));
-            seg_facts_bs.push(segment_facts(&sb));
-            turns_as.push((0..sa.anchors.len()).map(|i| turns_at(&sa, i)).collect());
-            turns_bs.push((0..sb.anchors.len()).map(|i| turns_at(&sb, i)).collect());
-            same_curves.push(same_curve_shifted(&sa, &sb));
+            point_flags.push(point);
+            hermites.push(hermite);
+            turns_as.push(turns_a);
+            turns_bs.push(turns_b);
+            same_curves.push(same_curve);
             va.push(sa);
             vb.push(sb);
         }
@@ -4654,10 +4666,7 @@ impl PathPair {
             linear: linears,
             aligned: aligneds,
             point: point_flags,
-            len_a: len_as,
-            len_b: len_bs,
-            segs_a: seg_facts_as,
-            segs_b: seg_facts_bs,
+            hermite: hermites,
             turns_a: turns_as,
             turns_b: turns_bs,
             same_curve_shifted: same_curves,
@@ -5008,10 +5017,7 @@ impl PathPair {
                     linear: self.linear.get(i).copied().unwrap_or(false),
                     point: self.point.get(i).copied().unwrap_or(false),
                     same_curve: self.same_curve_shifted.get(i).copied().unwrap_or(false),
-                    len_a: self.len_a.get(i).copied().unwrap_or(0.0),
-                    len_b: self.len_b.get(i).copied().unwrap_or(0.0),
-                    segs_a: self.segs_a.get(i).map(Vec::as_slice).unwrap_or(&[]),
-                    segs_b: self.segs_b.get(i).map(Vec::as_slice).unwrap_or(&[]),
+                    hermite: self.hermite.get(i).and_then(|h| h.as_ref()),
                     turns_a: self.turns_a.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
                     turns_b: self.turns_b.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
                 };
