@@ -11962,8 +11962,8 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
-  `transparency.set` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
+  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor`,
+  `transparency.set`, `library.use` or `swatch.library.add` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
   the file. Other files with an
   `object.repeater.make` step whose `createMode` is non-null use version 13,
   so older builds refuse the file instead of filling another object. Other files with an `object.*` step whose `repeaterExtentDefault` (without
@@ -33207,7 +33207,9 @@ targets, the journal and a recorded action keep that list, so playing the step c
 picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
 point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
 points for selected characters, a type path or an object in a symbol instance, or with a `stop` of `paint.sampleColor`.
-These are VectorCraft's own rules. When the first selected object is a
+`library.use` with a color for the fill and `swatch.library.add` with `apply: "fill"` and a color as the first swatch
+take and record `meshPoints` in the same way; with a stroke, a gradient or a pattern, or for another kind of library
+item, a list with points is an error. These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control
