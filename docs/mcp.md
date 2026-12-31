@@ -3639,8 +3639,8 @@ with a gain of 255 needs a recorded gain of exactly 255 to open live. A gain gre
 live when the recorded gain matches the filter's slope.
 
 In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
-A step comes from the `<filter>` element whose region, color space and primitives it has on that object. If several
-elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
+A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If
+several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
 any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. A side of a primitive's subregion

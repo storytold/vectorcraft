@@ -1297,18 +1297,24 @@ impl PrimitiveForm {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FilterForm {
     pub primitives: Vec<PrimitiveForm>,
+    /// The name of each primitive's result, which the inputs of the later ones refer to.
+    results: Vec<String>,
     /// Which of the primitives work in linear light.
     linear: Vec<bool>,
     region: Rect,
+    /// The subregion of each primitive.
+    subregions: Vec<Rect>,
 }
 
 impl FilterForm {
     pub fn of(filter: &usvg::filter::Filter) -> Self {
-        let r = filter.rect();
+        let rect = |r: usvg::NonZeroRect| Rect::new(r.left().into(), r.top().into(), r.right().into(), r.bottom().into());
         Self {
             primitives: filter.primitives().iter().map(|p| PrimitiveForm::of(p.kind())).collect(),
+            results: filter.primitives().iter().map(|p| p.result().to_string()).collect(),
             linear: filter.primitives().iter().map(|p| p.color_interpolation() == usvg::filter::ColorInterpolation::LinearRGB).collect(),
-            region: Rect::new(r.left().into(), r.top().into(), r.right().into(), r.bottom().into()),
+            region: rect(filter.rect()),
+            subregions: filter.primitives().iter().map(|p| rect(p.rect())).collect(),
         }
     }
 
@@ -1316,7 +1322,8 @@ impl FilterForm {
     /// `box_size` is the width and height of the object's box when that filter's primitives are in units
     /// of it.
     pub fn has_primitives_of(&self, written: &Self, box_size: Option<(f32, f32)>) -> bool {
-        self.primitives.len() == written.primitives.len()
+        self.results == written.results
+            && self.primitives.len() == written.primitives.len()
             && self.primitives.iter().zip(&written.primitives).all(|(drawn, written)| drawn.reads_as(written, box_size))
     }
 
@@ -1328,15 +1335,33 @@ impl FilterForm {
     /// Is the region the one that the filter [`filter_form`] read as `written` has on this one's object?
     /// `object` is the object's box when that filter's region is in units of it.
     pub fn has_region_of(&self, written: &Self, object: Option<Rect>) -> bool {
-        let (r, w) = (self.region, written.region);
-        let expected = object.map_or(w, |b| {
-            let x = |v: f64| b.x0 + v / f64::from(FORM_SIDE) * b.width();
-            let y = |v: f64| b.y0 + v / f64::from(FORM_SIDE) * b.height();
-            Rect::new(x(w.x0), y(w.y0), x(w.x1), y(w.y1))
-        });
-        let far = [r.x0, r.y0, r.x1, r.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
-        [(r.x0, expected.x0), (r.y0, expected.y0), (r.x1, expected.x1), (r.y1, expected.y1)].iter().all(|(a, b)| (a - b).abs() <= 1e-5 * far)
+        is_rect_of(self.region, written.region, object)
     }
+
+    /// Are the subregions of the primitives those that the filter [`filter_form`] read as `written` has on
+    /// this one's object? `object` is the object's box when that filter's region and primitives are both in
+    /// units of it, and `None` when both are in user units. With one of each, the sides that a primitive
+    /// leaves out are in other units than the ones it sets.
+    pub fn has_subregions_of(&self, written: &Self, object: Option<Rect>) -> bool {
+        self.subregions.len() == written.subregions.len()
+            && self.subregions.iter().zip(&written.subregions).all(|(drawn, written)| is_rect_of(*drawn, *written, object))
+    }
+
+    /// Is the subregion of each primitive the filter's region, as it is when no primitive sets a side?
+    pub fn fills_region(&self) -> bool {
+        self.subregions.iter().all(|r| is_rect_of(*r, self.region, None))
+    }
+}
+
+/// Is `r`, up to the rounding of single precision, the rectangle `w` that [`filter_form`] read? `object` is the
+/// box of the object of `r` when `w` is in units of it.
+fn is_rect_of(r: Rect, w: Rect, object: Option<Rect>) -> bool {
+    let along = |r: [f64; 2], w: [f64; 2], b: Option<[f64; 2]>| {
+        let expected = b.map_or(w, |[from, to]| w.map(|v| from + v / f64::from(FORM_SIDE) * (to - from)));
+        let far = r.into_iter().chain(b.unwrap_or_default()).map(f64::abs).fold(0.0, f64::max);
+        r.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 2e-6 * far)
+    };
+    along([r.x0, r.x1], [w.x0, w.x1], object.map(|b| [b.x0, b.x1])) && along([r.y0, r.y1], [w.y0, w.y1], object.map(|b| [b.y0, b.y1]))
 }
 
 /// Filter `xml` as usvg reads it on a square object of [`FORM_SIDE`] at the origin.

@@ -1245,18 +1245,38 @@ fn filter_forms_tell_filters_with_the_same_primitives_apart() {
 /// A filter whose lengths are fractions of the object's box is found on an object of any size.
 #[test]
 fn a_filter_form_in_box_units_is_compared_on_the_object() {
-    let quarter = filter_form(r#"<filter id="a" primitiveUnits="objectBoundingBox"><feOffset dx="0.25" dy="0.1"/></filter>"#).unwrap();
-    let whole = filter_form(r#"<filter id="b" primitiveUnits="objectBoundingBox"><feOffset dx="1" dy="0.1"/></filter>"#).unwrap();
-    // On a box of 40 by 20 the first moves the art as far along x as the second does on the sample.
-    let drawn = filter_form(r#"<filter id="c"><feOffset dx="10" dy="2"/></filter>"#).unwrap();
-    let on_box = Some((40.0, 20.0));
-    assert_eq!([&quarter, &whole].map(|written| drawn.has_primitives_of(written, on_box)), [true, false]);
-    // The region of a filter in user units on the same object, at 100, 50.
-    let region = |xml: &str| filter_form(xml).unwrap();
-    let there = region(r#"<filter id="d" filterUnits="userSpaceOnUse" x="96" y="48" width="48" height="24"><feOffset/></filter>"#);
+    let form = |xml: &str| filter_form(xml).unwrap();
+    let quarter = form(r#"<filter id="a" primitiveUnits="objectBoundingBox"><feOffset dx="0.25" dy="0.1"/></filter>"#);
+    let whole = form(r#"<filter id="b" primitiveUnits="objectBoundingBox"><feOffset dx="1" dy="0.1"/></filter>"#);
+    // On a box of 40 by 20 the first moves the art by 10, 2, and on one of 10 by 20 the second does.
+    let drawn = form(r#"<filter id="c"><feOffset dx="10" dy="2"/></filter>"#);
+    for (size, expected) in [((40.0, 20.0), [true, false]), ((10.0, 20.0), [false, true])] {
+        assert_eq!([&quarter, &whole].map(|written| drawn.has_primitives_of(written, Some(size))), expected, "{size:?}");
+    }
+    // The region of a filter in user units on an object of 40 by 20 at 100, 50.
+    let there = form(r#"<filter id="d" filterUnits="userSpaceOnUse" x="96" y="48" width="48" height="24"><feOffset x="110" width="20"/></filter>"#);
     let object = Some(Rect::new(100.0, 50.0, 140.0, 70.0));
-    let wide = region(r#"<filter id="e" x="-0.5" width="2"><feOffset/></filter>"#);
+    let wide = form(r#"<filter id="e" x="-0.5" width="2"><feOffset/></filter>"#);
     assert_eq!([&quarter, &wide].map(|written| there.has_region_of(written, object)), [true, false]);
+    // Its primitive is cut to the middle half of the object, and along y to the region.
+    let half = form(r#"<filter id="f" primitiveUnits="objectBoundingBox"><feOffset x="0.25" width="0.5"/></filter>"#);
+    assert_eq!([&half, &quarter].map(|written| there.has_subregions_of(written, object)), [true, false]);
+    // How far down the page the object is does not change how closely the sides along x are compared.
+    let on_page = |width: &str| form(&format!(r#"<filter id="g"><feOffset x="1" y="10000000" width="{width}" height="100"/></filter>"#));
+    let ten = on_page("10");
+    assert_eq!([on_page("10"), on_page("20")].map(|written| ten.has_subregions_of(&written, None)), [true, false]);
+}
+
+/// The color space of each primitive counts, set on it or on the filter.
+#[test]
+fn a_filter_form_has_the_color_spaces_of_its_primitives() {
+    let form = |on_filter: &str, on_last: &str| {
+        filter_form(&format!(r#"<filter id="a" {on_filter}><feOffset/><feGaussianBlur stdDeviation="1" {on_last}/></filter>"#)).unwrap()
+    };
+    let (srgb, linear) = (r#"color-interpolation-filters="sRGB""#, r#"color-interpolation-filters="linearRGB""#);
+    let last_in_srgb = form("", srgb);
+    let others = [form(linear, srgb), form("", ""), form(srgb, "")];
+    assert_eq!(others.map(|written| last_in_srgb.has_color_spaces_of(&written)), [true, false, false]);
 }
 
 #[test]

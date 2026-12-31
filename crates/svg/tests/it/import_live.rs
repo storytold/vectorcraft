@@ -2453,9 +2453,30 @@ fn a_box_unit_filter_copy_is_found_by_its_lengths_on_the_object() {
     let (d, warnings) = open(&format!("<defs>{}{user}</defs>{squares}", filter("f", &moved("0.25"))));
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(kept_names(&d), ["f", "f", "g"]);
-    // The primitives of these two are cut to different subregions.
-    let cut = |width: &str| format!(r#"<feOffset in="SourceGraphic" dx="0.1" x="0" y="0" width="{width}" height="1"/>"#);
-    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("f", &cut("0.5")), filter("g", &cut("0.25"))));
+    // The primitives of these two are cut to different subregions, in units of the box as the region is.
+    let cut = |width: &str| format!(r#"<feOffset in="SourceGraphic" dx="0.1" width="{width}"/>"#);
+    let cut_filters = format!("{}{}", filter("f", &cut("0.5")), filter("g", &cut("0.25")));
+    let (d, warnings) = open(&format!("<defs>{cut_filters}</defs>{squares}"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The first of these two is not cut, and two of the squares use the second one.
+    let uncut = r#"<feOffset in="SourceGraphic" dx="0.1"/>"#;
+    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", filter("g", uncut), filter("f", &cut("0.5"))));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // The last primitive of these two reads the flood of another color.
+    let floods = |red: &str, blue: &str| {
+        filter(
+            red,
+            &format!(r#"<feFlood flood-color="red" result="{red}"/><feFlood flood-color="blue" result="{blue}"/><feOffset in="f" dx="0.1"/>"#),
+        )
+    };
+    let (d, warnings) = open(&format!("<defs>{}{}</defs>{squares}", floods("g", "f"), floods("f", "g")));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(kept_names(&d), ["f", "f", "g"]);
+    // With the region in user units, the sides that are left out are not measured against the box.
+    let page = r#"primitiveUnits="objectBoundingBox" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120""#;
+    let (d, warnings) = open(&format!("<defs>{}</defs>{squares}", cut_filters.replace(r#"primitiveUnits="objectBoundingBox""#, page)));
     assert!(matches!(warnings.as_slice(), [w] if w.contains("'second'") && w.ends_with("drawn without it")), "{warnings:?}");
     assert_eq!(kept_names(&d), ["f", "g"]);
 }
@@ -3157,7 +3178,7 @@ fn an_exported_shadow_in_box_units_draws_as_on_the_canvas() {
     let n = line.node_mut(id).unwrap();
     n.kind = Node::path(id, craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M40 40H120").unwrap()), Appearance::default()).kind;
     let effects = std::mem::take(&mut n.appearance.effects);
-    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0);
+    n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0).into();
     n.appearance.effects = effects;
     let out = export(&line, &ExportOptions::default());
     assert!(out.contains("<feFlood") && !out.contains("<image"), "{out}");

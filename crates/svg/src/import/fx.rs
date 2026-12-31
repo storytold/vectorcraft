@@ -133,7 +133,8 @@ pub(super) fn object_box(g: &usvg::Group) -> Rect {
 }
 
 /// Those of `sources`, each with a key, whose primitives read as those of `drawn`, a filter on an object
-/// with the box `object`. When the regions and color spaces of some can be those of `drawn`, only these.
+/// with the box `object`. When the regions, subregions and color spaces of some can be those of `drawn`, only
+/// these.
 fn read_alike<'a, K: Copy>(sources: impl Iterator<Item = (K, &'a Source)>, drawn: &FilterForm, object: Rect) -> Vec<(K, &'a Source)> {
     let alike: Vec<_> = sources.filter(|(_, s)| s.reads_as(drawn, object)).collect();
     let near: Vec<_> = alike.iter().copied().filter(|(_, s)| s.may_cover(drawn, object)).collect();
@@ -216,16 +217,27 @@ impl Source {
         self.form().is_some_and(|form| drawn.has_primitives_of(form, size))
     }
 
-    /// Are its region and color spaces those of `drawn`, a filter on an object with the box `object`? `None`
-    /// when they depend on more than the filter element, and the rest does not differ.
+    /// Are its region, subregions and color spaces those of `drawn`, a filter on an object with the box
+    /// `object`? `None` when some can't be told from the filter element, and the rest does not differ.
     fn covers(&self, drawn: &FilterForm, object: Rect) -> Option<bool> {
         let form = self.form()?;
         let region = (!self.viewport_region).then(|| drawn.has_region_of(form, self.box_region.then_some(object)));
         let spaces = (!self.styled).then(|| drawn.has_color_spaces_of(form));
-        if region == Some(false) || spaces == Some(false) { Some(false) } else { region.and(spaces) }
+        let parts = [region, spaces, self.has_subregions_of(drawn, form, object)];
+        if parts.contains(&Some(false)) { Some(false) } else { parts.iter().all(Option::is_some).then_some(true) }
     }
 
-    /// Can its region and color spaces be those of `drawn` ([`Self::covers`])?
+    /// Are the subregions of its primitives, which read as `form`, those of `drawn` ([`Self::covers`])? When no
+    /// primitive sets a side, each one is the region.
+    fn has_subregions_of(&self, drawn: &FilterForm, form: &FilterForm, object: Rect) -> Option<bool> {
+        if !self.has_subregions {
+            return Some(drawn.fills_region());
+        }
+        let told = self.box_units == self.box_region && !self.viewport_region && self.viewport_subregions == 0;
+        told.then(|| drawn.has_subregions_of(form, self.box_region.then_some(object)))
+    }
+
+    /// Can its region, subregions and color spaces be those of `drawn` ([`Self::covers`])?
     fn may_cover(&self, drawn: &FilterForm, object: Rect) -> bool {
         self.covers(drawn, object) != Some(false)
     }
@@ -401,7 +413,7 @@ fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, object: 
         return named.next().filter(|_| named.next().is_none());
     };
     let unnamed = with_id(&first.xml, "");
-    let draws_the_same = |s: &Source| !s.has_subregions && s.covers(&drawn, object) == Some(true);
+    let draws_the_same = |s: &Source| s.covers(&drawn, object) == Some(true);
     (alike.iter().all(|(_, s)| with_id(&s.xml, "") == unnamed) || alike.iter().all(|(_, s)| draws_the_same(s))).then_some(first)
 }
 
