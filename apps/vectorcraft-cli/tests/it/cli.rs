@@ -17,6 +17,21 @@ fn empty_dir(dir: std::path::PathBuf) -> std::path::PathBuf {
     dir
 }
 
+/// `--version` prints one line with the version the build script picked: the package version unless
+/// this is a Nightly build.
+#[test]
+fn version_is_the_one_of_the_build() {
+    let version = env!("VECTORCRAFT_BUILT_VERSION");
+    if !version.contains("-nightly.") {
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    }
+    for flag in ["--version", "-V"] {
+        let out = Command::new(crate::bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("vectorcraft-cli {version}\n"), "{flag}");
+    }
+}
+
 /// `run` refuses `plugin.install` with this param unless the process was started with
 /// `--allow-plugin-grants`, and `mcp` always does.
 fn approval_param_needs_the_start_up_flag(key: &str, value: Value) {

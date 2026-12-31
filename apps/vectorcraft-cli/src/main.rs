@@ -141,7 +141,8 @@ USAGE:
       --commands reads steps from FILE, or from standard input for -, where it stands among the
       --cmd and --export steps: a JSON array of {\"command\": ID, \"params\": {...}} (or \"id\" for
       \"command\"), or one such object per line (JSON Lines), at most 64 MiB and 100000 steps.
-      Errors name the step, counting from 0 as \"$N\" references do.
+      Errors name the step, counting from 0 as \"$N\" references do. An --export FILE that is the
+      --in FILE under a name with another format's extension stops the run before anything runs.
       --allow-plugin-grants lets plugin.install's grant and allowHeavy take effect in this run,
       so whoever writes the commands can give a plug-in the permissions it lists, and a heavy budget,
       with nobody approving them. Without it they are refused, and a plug-in that lists permissions
@@ -168,7 +169,9 @@ USAGE:
       SVG's data-* attributes; --outline-text writes SVG text as paths, --decimals sets SVG's coordinate
       precision (1–7, default 3). OUT may not be IN when reading
       IN left things out (hidden text, art or layers it could not read; the notes say which) unless
-      --replace-lossy is given. --editing-data opens a .ai or an EPS with editing data from its editing copy
+      --replace-lossy is given, and never a link to IN whose extension picks another format or an
+      IN without an extension.
+      --editing-data opens a .ai or an EPS with editing data from its editing copy
       even where that draws differently from its PDF part or page (which can be older), as long as
       it can be read. --legacy-name-encoding reads the names in a .ai's or an EPS's editing data
       that aren't UTF-8 (layers, objects, artboards, colors, gradients, patterns, graphic styles,
@@ -200,8 +203,8 @@ USAGE:
       file managers run it for .vectorcraft, .drawcraft and .vctemplate files through
       share/thumbnailers/ai.storyteller.vectorcraft.thumbnailer, and the Windows thumbnail
       handler (vectorcraft_thumbnail_handler.dll) runs it for Explorer. It exits with an error
-      and writes nothing when IN is larger than 256 MiB, can't be opened, shows nothing, or takes
-      longer than 20 seconds.
+      and writes nothing when OUT is IN (also through a link), or when IN is larger than 256 MiB,
+      can't be opened, shows nothing, or takes longer than 20 seconds.
 
   vectorcraft-cli bench FILE [--size WxH] [--iters N]
       Render FILE (any readable format) fitted to WxH (default 2880x1800) and print ms per frame
@@ -308,7 +311,7 @@ fn main() -> ExitCode {
         Some("perf") => perf::run(&args[1..]),
         Some("-h" | "--help" | "help") | None => help(),
         Some("-V" | "--version") => {
-            outln!("vectorcraft-cli {}", env!("CARGO_PKG_VERSION"));
+            outln!("vectorcraft-cli {}", env!("VECTORCRAFT_BUILT_VERSION"));
             Ok(())
         }
         Some(other) => Err(format!("unknown subcommand `{other}`\n\n{}", usage())),
@@ -510,6 +513,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| "convert needs IN and OUT")?;
+    refuse_input_in_another_format(&input, &output)?;
     let format = vectorcraft_engine::cmd::fileio::format_for_name(&output);
     if compress && !format.is_some_and(|f| f.id == "vectorcraft") {
         return Err("--compress requires native VectorCraft output (.vectorcraft or .drawcraft)".into());
@@ -561,6 +565,8 @@ fn convert(args: &[String]) -> Result<(), String> {
     for (key, value) in legacy {
         params[key] = json!(value);
     }
+    // OUT can have become a link to IN while IN was read.
+    refuse_input_in_another_format(&input, &output)?;
     let mut r = h.call("engine.execute", json!({"command": command, "params": params})).map_err(|e| format!("export {output}: {e}"))?;
     // What reading the input left out (a missing linked file, an unsupported filter…) matters as
     // much as what writing the output did.
@@ -710,13 +716,13 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     // A DWG worker ends by then too, so the exit below leaves no conversion running.
     vectorcraft_engine::dwg::use_own_worker_for(THUMBNAIL_TIME);
     limit_thumbnail_time(std::thread::Builder::new())?;
+    refuse_input_as_thumbnail(input, output)?;
     let len = std::fs::metadata(input).map_err(|e| format!("{input}: {e}"))?.len();
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
     }
     if let Some(png) = embedded_thumbnail(input, size) {
-        return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr())
-            .map_err(|e| format!("{output}: {e}"));
+        return write_thumbnail(input, output, &png);
     }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
     let mut h = Headless::new();
@@ -731,7 +737,43 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     let img =
         img.filter(|img| img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0)).ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
-    write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out), &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+    write_thumbnail(input, output, &png)
+}
+
+/// Writes the PNG `png` to `output`. `output` is compared with `input` once more right before it is
+/// replaced: it can have become another name of the drawing since `thumbnail` started.
+fn write_thumbnail(input: &str, output: &str, png: &[u8]) -> Result<(), String> {
+    let rename = |tmp: &Path, out: &Path| {
+        refuse_input_as_thumbnail(input, output).map_err(std::io::Error::other)?;
+        std::fs::rename(tmp, out)
+    };
+    write_whole(Path::new(output), png, rename, &mut std::io::stderr()).map_err(|e| format!("{output}: {e}"))
+}
+
+/// An error when `output` is the file `input`, under any name: a thumbnail would replace the drawing.
+fn refuse_input_as_thumbnail(input: &str, output: &str) -> Result<(), String> {
+    if vectorcraft_engine::cmd::fileio::same_file(input, output) {
+        return Err(format!("{input} and {output} are the same file: the thumbnail would replace the drawing, so OUT needs another name"));
+    }
+    Ok(())
+}
+
+/// An error when `output` is the file `input` and its name doesn't have the extension of the format
+/// `input` is named for (a link to it, or a drawing without an extension, which an export would
+/// write as PNG): the export would replace the drawing with another format. In its own format, a
+/// drawing may be written in place.
+fn refuse_input_in_another_format(input: &str, output: &str) -> Result<(), String> {
+    use vectorcraft_engine::cmd::fileio::{format_for_name, same_file};
+    let id = |path: &str| format_for_name(path).map(|f| f.id);
+    // OUT without an extension is written as PNG.
+    let written = id(output).or_else(|| Path::new(output).extension().is_none().then_some("png"));
+    let in_its_format = id(input).is_some() && id(input) == written;
+    if !in_its_format && same_file(input, output) {
+        return Err(format!(
+            "{input} and {output} are the same file: the export would replace the drawing with another format, so OUT needs another name"
+        ));
+    }
+    Ok(())
 }
 
 /// Ends the process once [`THUMBNAIL_TIME`] is up, wherever the work is: OUT is written whole or not
@@ -872,6 +914,28 @@ fn command_step(v: Value) -> Result<Step, String> {
     Ok(Step::Cmd(id, params))
 }
 
+/// Run [`refuse_input_in_another_format`] for each export before any step runs, reporting errors
+/// with the export's zero-based step index.
+fn refuse_exports_over_input(input: &str, steps: &[Step]) -> Result<(), String> {
+    steps.iter().enumerate().try_for_each(|(n, step)| match step {
+        Step::Export(output) => refuse_input_in_another_format(input, output).map_err(|e| format!("step {n}: export {output}: {e}")),
+        Step::Cmd(..) => Ok(()),
+    })
+}
+
+/// Runs one `--export path` of `run`. `path` is compared with the drawing `input` once more: it can
+/// have become a link to it since the run started.
+fn export_step(h: &mut Headless, input: Option<&str>, path: &str, size: &RasterSize) -> Result<Value, String> {
+    if let Some(input) = input {
+        refuse_input_in_another_format(input, path)?;
+    }
+    if is_template(path) {
+        h.call("engine.execute", json!({"command": "file.saveAsTemplate", "params": {"path": path, "format": "ait"}}))
+    } else {
+        h.call("app.export", with_pixel_scale(json!({"path": path}), path, size))
+    }
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let valued = [
         "--in",
@@ -944,6 +1008,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(input) = &input {
+        refuse_exports_over_input(input, &steps)?;
+    }
     let mut h = accepting_grants(with_stores(Headless::new()), allow_grants);
     let mut out = std::io::stdout().lock();
     // A reader that stopped early (a closed pipe) isn't an error, and the batch goes on: its later
@@ -980,12 +1047,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 r
             }
             Step::Export(path) => {
-                let r = if is_template(&path) {
-                    h.call("engine.execute", json!({"command": "file.saveAsTemplate", "params": {"path": path, "format": "ait"}}))
-                } else {
-                    h.call("app.export", with_pixel_scale(json!({"path": path}), &path, &size))
-                };
-                let r = r.map_err(|e| format!("step {n}: export {path}: {e}"))?;
+                let r = export_step(&mut h, input.as_deref(), &path, &size).map_err(|e| format!("step {n}: export {path}: {e}"))?;
                 emit(json!({"step": "export", "result": r}))?;
                 r
             }
@@ -1173,6 +1235,28 @@ mod write_whole_tests {
         assert!(log.is_empty(), "{}", String::from_utf8_lossy(&log));
         assert_eq!(std::fs::read(&tmp).unwrap_or_else(|e| panic!("{e}")), b"someone else's");
         assert!(!out.exists());
+    }
+
+    /// OUT that became a link to IN after `thumbnail` started is not replaced, and no temporary
+    /// file stays.
+    #[test]
+    fn a_thumbnail_is_not_moved_over_its_input() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (input, output) = (dir.path().join("drawing.svg"), dir.path().join("out.png"));
+        std::fs::write(&input, b"drawing").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::hard_link(&input, &output).unwrap_or_else(|e| panic!("{e}"));
+        for out in [&input, &output] {
+            let refused = super::write_thumbnail(&input.to_string_lossy(), &out.to_string_lossy(), b"new picture");
+            assert!(refused.is_err_and(|e| e.contains("same file")), "{out:?}");
+            assert_eq!(std::fs::read(out).unwrap_or_else(|e| panic!("{e}")), b"drawing", "{out:?}");
+        }
+        // An `--export` step compares them again too.
+        let mut h = super::Headless::new();
+        h.ensure_document();
+        let refused = super::export_step(&mut h, Some(&input.to_string_lossy()), &output.to_string_lossy(), &super::RasterSize::default());
+        assert!(refused.is_err_and(|e| e.contains("same file")));
+        assert_eq!(std::fs::read(&input).unwrap_or_else(|e| panic!("{e}")), b"drawing");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap_or_else(|e| panic!("{e}")).count(), 2);
     }
 
     #[test]
