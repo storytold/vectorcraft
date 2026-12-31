@@ -101,12 +101,17 @@ pub enum PathEffect {
     Rainbow,
     /// Vertical edges stay vertical; the baseline follows the path.
     Skew,
-    /// Horizontal edges stay horizontal; vertical edges are perpendicular to the path.
+    /// Horizontal edges stay horizontal. Vertical edges are perpendicular to the path.
+    /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     #[serde(rename = "3dRibbon")]
     Ribbon3d,
-    /// No rotation: the left end of each glyph's baseline sits on the path.
+    /// Glyphs stay upright with the left end of each baseline on the path.
+    /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     StairStep,
-    /// The baseline centre sits on the path and glyphs point away from the path's centre.
+    /// The middle of the glyph's baseline sits on the path. Its vertical edges point at the path's center.
+    /// A glyph stands as with Rainbow when the middle of its baseline is at the center or the line
+    /// from the center runs along the path or nearly so.
+    /// In a joining script, each word stands as one block with the middle of its baseline on the path.
     Gravity,
 }
 

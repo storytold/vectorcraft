@@ -24,7 +24,8 @@ use crate::symbol_nine_slice::{
     transformed, type_path_draws_symbols,
 };
 use crate::{
-    AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES, Symbol,
+    AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SYMBOL_HALF, SYMBOL_SIZES,
+    Symbol,
     brush_room::{self, Reshaping},
 };
 
@@ -408,6 +409,8 @@ pub struct SymbolBoxes<'a> {
     is_brush: Option<fn(&serde_json::Value) -> bool>,
     /// Takes out of a brush tile what strokes do not draw of it ([`Self::with_drawn_tiles`]).
     drawn_tile: Option<fn(&Document, &Node) -> Option<Node>>,
+    /// Tells whether a placed document is drawn with the art of its file ([`Self::with_drawn_files`]).
+    draws_file: Option<fn(&Document, &PlacedDocument, usize) -> bool>,
     /// How many files the document is placed in, for the boxes [`Self::in_file`] makes.
     file_depth: usize,
     /// Whether an answer about blending came from a file placed in the document
@@ -1085,6 +1088,7 @@ impl Document {
             blending: RefCell::default(),
             is_brush: None,
             drawn_tile: None,
+            draws_file: None,
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,

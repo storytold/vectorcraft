@@ -123,7 +123,7 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Value {
         Some(id)
     });
     if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
+        app.status("No window to show the dialog in.");
     }
     json!({ "dialog": KIND })
 }
