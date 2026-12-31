@@ -359,13 +359,24 @@ fn copy_settings(previous: &Path, data: &Path, copy: &CopyFile<'_>, lock: &CopyL
             copied.again.len()
         ),
     }
-    if let Err(e) = lock.first_copy_over() {
+    let noted = lock.first_copy_over();
+    if let Err(e) = &noted {
         log::warn!("portable mode: the end of the first copy can't be noted in {}: {e}", data.display());
     }
-    let recorded = update_copy_record(&copied.again, |left| write_copy_record(data, previous, Some(left)), || remove_copy_record(data));
-    if let Err(e) = recorded {
+    if let Err(e) = record_copied(previous, data, &copied.again, noted.is_ok()) {
         log::warn!("portable mode: the record of the settings left to copy can't be updated in {}: {e}", data.display());
     }
+}
+
+/// Record what a copy has `left` for a later start. When the lock file doesn't tell that the first
+/// copy is over (`noted`), a record with an empty list does, so that no later start takes a folder
+/// for an [`unused`] one after the user has deleted everything in it.
+fn record_copied(previous: &Path, data: &Path, left: &[PathBuf], noted: bool) -> std::io::Result<()> {
+    let write = |left: &[PathBuf]| write_copy_record(data, previous, Some(left));
+    if !noted && left.is_empty() {
+        return write(left).or_else(|_| remove_copy_record(data));
+    }
+    update_copy_record(left, write, || remove_copy_record(data))
 }
 
 /// Make the record list only what is `left`, or `remove` it when nothing is. When one fails the
@@ -486,7 +497,10 @@ type CopyFile<'a> = dyn Fn(&Path, &Path) -> std::io::Result<u64> + 'a;
 fn copy_dir(from: &Path, to: &Path, only: Option<&[PathBuf]>, copy: &CopyFile<'_>) -> SettingsCopy {
     let mut run = CopyRun { from, to, copy, done: SettingsCopy::default() };
     match only {
-        None => run.contents(Path::new("")),
+        None => {
+            run.remove_parts();
+            run.contents(Path::new(""));
+        }
         Some(entries) => run.left(entries),
     }
     run.done
@@ -686,6 +700,18 @@ impl CopyRun<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// Remove the [`COPY_PART`] of every folder of the copy, also of one that the source has no
+    /// longer. Links to folders are not followed.
+    fn remove_parts(&self) {
+        let mut folders = vec![PathBuf::new()];
+        while let Some(folder) = folders.pop() {
+            self.remove_part(&folder);
+            let Ok(entries) = std::fs::read_dir(self.to.join(&folder)) else { continue };
+            let inside = entries.flatten().filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+            folders.extend(inside.map(|entry| folder.join(entry.file_name())));
+        }
     }
 
     /// Remove the [`COPY_PART`] in `folder` of the copy: that of a file that failed, or that a start
@@ -1113,6 +1139,47 @@ mod tests {
         std::fs::remove_file(data.join("locked.json")).unwrap();
         portable_dir_in(&exe, Some(&previous)).unwrap();
         assert!(!data.join("locked.json").exists());
+    }
+
+    #[test]
+    fn a_file_left_unfinished_goes_when_its_source_folder_is_gone() {
+        let exe = temp("part-without-source");
+        std::fs::write(exe.join("portable.txt"), b"").unwrap();
+        let previous = temp("part-without-source-profile");
+        std::fs::write(previous.join("ui.json"), b"previous").unwrap();
+        let data = exe.join(PORTABLE_DATA_DIR);
+        // A first copy that was cut short in a folder that the old profile has lost since.
+        let part = data.join("Swatches").join(COPY_PART);
+        std::fs::create_dir_all(data.join("Swatches")).unwrap();
+        std::fs::write(&part, b"prev").unwrap();
+        write_copy_record(&data, &previous, None).unwrap();
+
+        portable_dir_in(&exe, Some(&previous)).unwrap();
+        assert_eq!(std::fs::read(data.join("ui.json")).unwrap(), b"previous");
+        assert!(!part.exists());
+        assert!(!data.join(COPY_DIR).exists());
+    }
+
+    #[test]
+    fn a_first_copy_that_the_lock_file_cannot_note_is_not_done_again() {
+        let exe = temp("not-noted");
+        std::fs::write(exe.join("portable.txt"), b"").unwrap();
+        let previous = temp("not-noted-profile");
+        std::fs::write(previous.join("ui.json"), b"previous").unwrap();
+        let data = exe.join(PORTABLE_DATA_DIR);
+        std::fs::create_dir(&data).unwrap();
+        // The state after a copy whose lock file stayed empty, once the user has deleted every setting.
+        std::fs::write(data.join(COPY_LOCK), b"").unwrap();
+        write_copy_record(&data, &previous, None).unwrap();
+        record_copied(&previous, &data, &[], false).unwrap();
+        assert_eq!(read_copy_record(&data, &previous), Ok(Some(Pending(Some(vec![])))));
+
+        // The next start notes it and removes the record; a later one still copies nothing.
+        for _ in 0..2 {
+            portable_dir_in(&exe, Some(&previous)).unwrap();
+            assert!(!data.join("ui.json").exists());
+            assert!(!data.join(COPY_DIR).exists());
+        }
     }
 
     #[test]
