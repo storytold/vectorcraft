@@ -158,7 +158,7 @@ fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut Wr
     let name = d.unique_symbol_name(&variant_name(base, swaps));
     // Its area type flows around the new symbols that are wrap objects, or are in one, as on the canvas.
     let art = refresh_changed_stored_wrap(&art, d.art_with_swaps(&art, swaps), wrap)?;
-    let art = Arc::new(d.reid_with_connectors(&art));
+    let art = Arc::new(d.reid_stored(&art));
     d.symbols.push(Symbol { name: name.clone(), art, dynamic });
     SymbolOptions::of(d, base).give(d, &name);
     d.set_symbol_variant(&name, Some(&SymbolVariant { of: base.to_string(), swaps: swaps.to_vec() }));
@@ -262,7 +262,7 @@ pub(super) fn derive_edited_variants(
     for name in &edited {
         let Some(art) = staged.symbols.iter().find(|s| s.name == *name).map(|s| s.art.clone()) else { continue };
         let Some(place) = d.symbols.iter().position(|s| s.name == *name && !Arc::ptr_eq(&s.art, &art)) else { continue };
-        d.symbols[place].art = Arc::new(d.reid_with_connectors(&art));
+        d.symbols[place].art = Arc::new(d.reid_stored(&art));
     }
     Ok(())
 }
@@ -376,7 +376,7 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
         let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
-        let art = if same { own } else { Arc::new(d.reid_with_connectors(&art)) };
+        let art = if same { own } else { Arc::new(d.reid_stored(&art)) };
         if let Some(own) = d.symbols.get_mut(place) {
             (own.art, own.dynamic) = (art, dynamic);
         }

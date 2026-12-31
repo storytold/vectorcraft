@@ -187,7 +187,7 @@ fn bring_pattern(
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    d.reid_connector_parts(art).into_iter().map(Arc::new).collect()
+    d.reid_stored_parts(art).into_iter().map(Arc::new).collect()
 }
 
 fn tile_options(pattern: &PatternDef) -> PatternDef {

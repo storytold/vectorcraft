@@ -554,6 +554,41 @@ fn deeply_nested_translucent_knockouts_release_offscreen_pixels() {
     assert_eq!(renderer.offscreen_live, 0);
 }
 
+/// A see-through fill or stroke of a knockout group itself knocks out the members below it as far as it
+/// paints, over several of them as over one: it mixes with the red square below it either way, and with
+/// the white page beside the square.
+#[test]
+fn a_see_through_paint_of_a_knockout_group_looks_the_same_over_one_member_or_two() {
+    let red = Rect::new(10.0, 10.0, 60.0, 60.0);
+    let apart = Rect::new(75.0, 75.0, 90.0, 90.0);
+    for stroked in [false, true] {
+        for members in [vec![red], vec![red, apart]] {
+            let count = members.len();
+            let (r, _) = draw_new(|d| {
+                let squares = members.iter().map(|&at| square(d, at, [1.0, 0.0, 0.0])).collect();
+                let mut g = group_of(d, Knockout::On, squares);
+                let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+                let (fill, stroke) = if stroked { (Paint::None, blue) } else { (blue, Paint::None) };
+                let mut look = Appearance::basic(fill, stroke, 8.0);
+                if let Some(fill) = look.fill_mut() {
+                    fill.opacity = 0.5;
+                }
+                if let Some(stroke) = look.stroke_mut() {
+                    stroke.opacity = 0.5;
+                }
+                g.appearance = look.into();
+                g
+            });
+            // Inside the first square: on its fill, or on the half of its stroke that is inside it.
+            let over = if stroked { r.pixel(12, 35) } else { r.pixel(35, 35) };
+            assert!(close(over, [128, 0, 128, 255]), "stroked: {stroked}, {count} members: {over:?}");
+            if stroked {
+                assert!(close(r.pixel(8, 35), BLUE_OVER_WHITE), "beside the square, {count} members: {:?}", r.pixel(8, 35));
+            }
+        }
+    }
+}
+
 /// A group of a blue square over a red one, both opaque, knocks out the same inside seven more
 /// knockout groups as on its own, whatever its opacity, mask and Define Knockout Shape are.
 #[test]
