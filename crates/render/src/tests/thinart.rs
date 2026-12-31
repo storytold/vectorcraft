@@ -1,9 +1,9 @@
-//! Art thinner than a pixel of a supersampled export: it shows wherever it lies, as dark as its area.
+//! Art thinner than a pixel of a supersampled export can be drawn as dark as its area.
 
 use super::*;
-use vectorcraft_color::{GradientKind, GradientStop};
+use vectorcraft_color::{ContourDirection, ContourGradient, GradientKind, GradientStop};
 use vectorcraft_doc::text::{CharStyle, TypeAntiAlias};
-use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeGradientMode, StrokeLayer, WidthProfile};
 
 /// A 100×100 page with `n` on white, exported at one pixel a point.
 fn exported(path: craft_geom::PathData, appearance: Appearance, opts: &RenderOptions) -> Rendered {
@@ -140,15 +140,47 @@ fn a_thin_aligned_stroke_is_as_dark_in_every_place() {
         for i in 0..16 {
             // The bottom edge of the shape lies below the page.
             let y = 50.0 + f64::from(i) / 64.0;
-            let mut st = StrokeLayer::new(black(), 0.05);
-            st.align = align;
-            let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
-            for right in [80.0, 400_000.0] {
-                let r = exported(shapes::rectangle(Rect::new(20.0, y, right, 150.0)), look.clone(), &smooth());
-                assert_as_wide(range(&r), 0.05, &format!("{align:?} at {y}, ending at {right}"));
+            for (weight, multiplier) in [(0.05, 1.0), (1.0, 0.1)] {
+                let mut st = StrokeLayer::new(black(), weight);
+                st.align = align;
+                if multiplier < 1.0 {
+                    st.profile = Some(WidthProfile { points: vec![(0.0, multiplier, multiplier), (1.0, multiplier, multiplier)] });
+                }
+                let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
+                for right in [80.0, 400_000.0] {
+                    let r = exported(shapes::rectangle(Rect::new(20.0, y, right, 150.0)), look.clone(), &smooth());
+                    // Alignment doubles the stroke before clipping, so the remaining side has this width.
+                    assert_as_wide(range(&r), weight * multiplier, &format!("{align:?}, weight {weight}, at {y}, ending at {right}"));
+                }
             }
         }
     }
+}
+
+/// An inside stroke of a canceled fill has no region and draws through the ordinary stroke clip.
+#[test]
+fn an_empty_aligned_region_falls_back_to_the_stroke_clip() {
+    let rect = Rect::new(20.0, 50.0, 80.0, 85.0).to_path(0.0);
+    let mut doubled = rect.clone();
+    doubled.extend(rect);
+    let path = craft_geom::PathData::from_bezpath(&doubled);
+    let mut st = StrokeLayer::new(black(), 0.1);
+    st.align = StrokeAlign::Inside;
+    let region = vectorcraft_doc::stroke_geometry::contour_region_placed(&path, FillRule::EvenOdd, &st, Affine::scale(4.0)).unwrap();
+    assert!(region.is_empty());
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
+    let mut n = Node::path(d.alloc_id(), path, look);
+    if let NodeKind::Path { rule, .. } = &mut n.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut r = Renderer::new();
+    r.threads = 0;
+    let before = crate::renderer::STROKES_OUTLINED.get();
+    let img = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { supersample_by: Some(4), ..smooth() });
+    assert!(crate::renderer::STROKES_OUTLINED.get() > before, "the ordinary stroke outline is used");
+    assert_eq!(range(&img), (0.0, 0.0));
 }
 
 /// Check the tone of aligned strokes with gradients at different positions between pixels.
@@ -232,6 +264,36 @@ fn thin_strips_that_meet_leave_no_gap() {
         let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &smooth());
         let lightest = (12..88).map(|x| r.pixel(x, 50)[0]).max();
         assert_eq!(lightest, Some(0), "strips {width} wide");
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut first = strip(0);
+        first.id = d.alloc_id();
+        let mut second = strip(1);
+        second.id = d.alloc_id();
+        let nested = Node::group(d.alloc_id(), vec![Arc::new(first)]);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(nested), Arc::new(second)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { supersample_by: Some(4), ..smooth() });
+        assert!(r.pixel(10, 50)[0] <= 192, "knockout strips {width} wide cover a whole sample");
+    }
+}
+
+/// A fill past the device limit keeps its tone when cut, or covers a sample row beside another strip.
+#[test]
+fn an_infinite_canvas_keeps_thin_fills_that_reach_past_the_device_limit() {
+    let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+    for beside in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        for i in 0..(1 + usize::from(beside)) {
+            let y = 50.08 + i as f64 * 0.05;
+            let mut n = filled(Rect::new(20.0, y, 20_000_000_000.0, y + 0.05));
+            n.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, n).unwrap();
+        }
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_as_wide(range(&r), if beside { 0.25 } else { 0.05 }, "thin fills past the device limit");
     }
 }
 
@@ -256,6 +318,23 @@ fn contour_gradients_widen_thin_strips_that_meet() {
         let fallback = crate::with_contour_work_limit(0, render);
         assert!(crate::contour_fallbacks() > before, "the contour uses its first stop");
         assert_as_wide(range(&fallback), 0.25, "contour strips using the first stop");
+    }
+}
+
+/// An outward contour that is still thin after expansion keeps its tone as it moves across sample rows.
+#[test]
+fn a_thin_outward_contour_keeps_its_tone() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+    let distance = 0.04;
+    paint.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+    for offset in [0.0, 0.0625, 0.125, 0.1875] {
+        let y = 50.0 + offset;
+        let path = shapes::rectangle(Rect::new(20.0, y, 80.0, y + 0.1));
+        let r = exported(path, look.clone(), &opts);
+        assert_as_wide(range(&r), 0.1 + 2.0 * distance, &format!("outward contour at {y}"));
     }
 }
 

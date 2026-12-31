@@ -262,6 +262,11 @@ fn over_background_composites_premultiplied_pixels() {
     assert_eq!(over(SOLID, 255), SOLID);
 }
 
+/// An opaque rectangle filled with the given RGB color.
+fn rect(d: &mut Document, r: Rect, (red, green, blue): (f32, f32, f32)) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(red, green, blue)), Paint::None, 0.0))
+}
+
 #[test]
 fn page_knockout_looks_the_same_when_another_object_blends() {
     // With Page Knockout Group on, a Multiply square on the page makes the renderer draw the page
@@ -270,9 +275,6 @@ fn page_knockout_looks_the_same_when_another_object_blends() {
     // whose opacity defines its knockout shape, a 50% blue square, and an isolated group of a green
     // square and a 50% group holding a Multiply square, which draws its middle half transparent.
     // Each looks the same with and without the Multiply square.
-    let rect = |d: &mut Document, r: Rect, (red, green, blue): (f32, f32, f32)| {
-        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(red, green, blue)), Paint::None, 0.0))
-    };
     let page = |blending: bool| {
         let mut d = Document::new(100.0, 100.0);
         d.page_knockout = true;
@@ -385,6 +387,37 @@ fn opaque_knockout_fills_keep_pixels_without_per_element_backdrop_rasters() {
             }
         }
     }
+}
+
+/// A smooth sliver in an isolated knockout group uses the same passes as a fill with a disabled mask.
+#[test]
+fn a_smooth_knockout_sliver_keeps_partial_coverage() {
+    let draw = |masked| {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), (1.0, 0.0, 0.0));
+        let mut sliver = rect(&mut d, Rect::new(20.0, 50.08, 80.0, 50.18), (0.0, 0.0, 1.0));
+        if masked {
+            let art = rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), (1.0, 1.0, 1.0));
+            let mut mask = vectorcraft_doc::OpacityMask::new(art, false);
+            mask.disabled = true;
+            sliver.extras_mut().mask = Some(Box::new(mask));
+        }
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(lower), Arc::new(sliver)]);
+        g.knockout = Knockout::On;
+        g.isolate = true;
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let opts = RenderOptions { supersample: true, supersample_by: Some(4), precise: true, ..Default::default() };
+        let mut r = Renderer::new();
+        r.threads = 0;
+        let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (img, r.stats.drawn)
+    };
+    let (sliver, draws) = draw(false);
+    let (reference, reference_draws) = draw(true);
+    let [red, _, blue, _] = sliver.pixel(50, 50);
+    assert!(red > blue && blue > 0, "both paints show in the same pixel");
+    assert!(sliver.pixels == reference.pixels, "the sliver matches the general knockout path");
+    assert_eq!(draws, reference_draws, "the sliver is drawn in both knockout passes");
 }
 
 #[test]

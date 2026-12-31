@@ -3,17 +3,16 @@
 //! A supersampled export draws a frame a few times larger with hard edges, where a pixel is painted
 //! when a shape covers at least half of it, and averages its pixels. A shape thinner than a pixel of
 //! that frame can lie across two of them and cover less than half of each. [`fill`] fills such a shape
-//! with smooth edges, so it shows wherever it lies and is as dark as its area, also beside many others.
+//! with smooth edges, so it is as dark as its area, also beside many others.
 //!
 //! Smooth edges let the background through where shapes meet. Thin strips that lie side by side
 //! ([`side_by_side`]) are drawn at least one pixel wide with hard edges instead ([`shown`]). The outline
-//! that cuts the pixels of an effect holds each pixel that the shape covers in part ([`covering`]).
+//! that cuts the pixels of an effect reaches half a pixel past the art ([`covering`]).
 //!
 //! A shape is measured as a whole. A thin part of a shape that is thicker elsewhere, or the thin end
-//! of a taper, can still fall between pixels.
+//! of a taper, can still fall between pixels. Shapes thinner than 1/64 of a pixel can also be left out.
 
 use std::borrow::Cow;
-use std::f64::consts::FRAC_1_SQRT_2;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -152,7 +151,12 @@ pub(crate) fn with_smooth_edges(ctx: &mut RenderContext, smooth: bool, draw: imp
 /// `path` to clip to with smooth edges, filled by the rule it has: when it has a shape thinner than a pixel
 /// under the transform `view`.
 pub(crate) fn smooth_clip(view: Affine, path: &BezPath, outline: Outline) -> Option<BezPath> {
-    (split(&(view * path), outline) != Split::None).then(|| finely(view, path))
+    has_smooth_shapes(view, path, outline).then(|| finely(view, path))
+}
+
+/// Check whether the path has any shapes drawn with smooth edges under the transform `view`.
+pub(crate) fn has_smooth_shapes(view: Affine, path: &BezPath, outline: Outline) -> bool {
+    split(&(view * path), outline) != Split::None
 }
 
 /// `path` with its curves as lines that follow them closely in the pixels of `view`. Curves are otherwise
@@ -265,7 +269,11 @@ pub(crate) fn side_by_side(view: Affine, nodes: &[Arc<Node>], index: usize, pain
                 matches!(item, AppearanceItem::Fill(fill) if fill.visible && fill.opacity > 0.0 && vectorcraft_doc::coverage::draws_color(&fill.paint))
             })
         };
-        if small && paints(n) && filled() && !crate::fx::has_fx(n) { Strip::of(&(view * path.to_bezpath())) } else { None }
+        if small && n.extras().mask.is_none() && paints(n) && filled() && !crate::fx::has_fx(n) && !crate::fx::has_object_fx(n) {
+            Strip::of(&(view * path.to_bezpath()))
+        } else {
+            None
+        }
     };
     let Some(current) = nodes.get(index).and_then(strip) else { return false };
     let meets = |i| nodes.get(i).and_then(strip).is_some_and(|other| current.meets(&other));
@@ -275,17 +283,16 @@ pub(crate) fn side_by_side(view: Affine, nodes: &[Arc<Node>], index: usize, pain
 /// `path` with its shapes that are thinner than a pixel under the transform `view` drawn at least a pixel
 /// thick (twice that for a stroke of which half shows), and the rule that fills it.
 pub(crate) fn shown(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -> (Cow<'_, BezPath>, FillRule) {
-    shown_by(view, path, outline, 0.0)
+    shown_by(view, path, outline, None)
 }
 
-/// `path` with its shapes that are thinner than a pixel under the transform `view` so wide that they hold
-/// the middle of each pixel they cover in part, and the rule that fills it.
+/// Move the edges of thin shapes in `path` out by half a pixel under `view`, and return the path and its fill rule.
 pub(crate) fn covering(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -> (Cow<'_, BezPath>, FillRule) {
-    shown_by(view, path, outline, FRAC_1_SQRT_2)
+    shown_by(view, path, outline, Some(0.5))
 }
 
-/// [`shown`], with the edges of the thin shapes moved out by `reach` pixels at least.
-fn shown_by(view: Affine, path: Cow<'_, BezPath>, outline: Outline, reach: f64) -> (Cow<'_, BezPath>, FillRule) {
+/// Widen thin shapes by the given distance in pixels, or to their minimum thickness when it is absent.
+fn shown_by(view: Affine, path: Cow<'_, BezPath>, outline: Outline, reach: Option<f64>) -> (Cow<'_, BezPath>, FillRule) {
     match widened_by(&(view * &*path), outline, reach).map(|wide| view.inverse() * wide) {
         Some(wide) if wide.is_finite() => (Cow::Owned(wide), FillRule::NonZero),
         _ => (path, outline.rule()),
@@ -603,13 +610,13 @@ pub(crate) fn push_grown(out: &mut BezPath, r: &[Point], side: f64, grow: f64) {
 /// [`widened_by`] as far as each shape needs.
 #[cfg(test)]
 fn widened(path: &BezPath, outline: Outline) -> Option<BezPath> {
-    widened_by(path, outline, 0.0)
+    widened_by(path, outline, None)
 }
 
-/// `path`, in pixels, with the edges of each shape in it that is thinner than [`LEAST`] moved out until it is
-/// that thick, and by `reach` at least. The holes shrink or close. The result is filled with the nonzero
+/// `path`, in pixels, with the edges of each thin shape moved out to its minimum thickness or by
+/// `reach` when given. The holes shrink or close. The result is filled with the nonzero
 /// rule. `None` when the path has no such shape, or when its shapes cannot be told apart.
-fn widened_by(path: &BezPath, outline: Outline, reach: f64) -> Option<BezPath> {
+fn widened_by(path: &BezPath, outline: Outline, reach: Option<f64>) -> Option<BezPath> {
     let rings = rings(path);
     let shapes = shapes(path, &rings, outline);
     let Outline::Fill(rule) = outline else { return widen(path, &rings, &shapes, outline, reach) };
@@ -662,11 +669,11 @@ fn flat_thin(path: &BezPath, rings: &[Ring], shape: &[usize], outline: Outline) 
 }
 
 /// [`widened_by`] for a path with these `rings` and `shapes`.
-fn widen(path: &BezPath, rings: &[Ring], shapes: &[Vec<usize>], outline: Outline, reach: f64) -> Option<BezPath> {
+fn widen(path: &BezPath, rings: &[Ring], shapes: &[Vec<usize>], outline: Outline, reach: Option<f64>) -> Option<BezPath> {
     let mut grown: Vec<Option<BezPath>> = Vec::new();
     for shape in shapes {
         let Some((flat, grow)) = flat_thin(path, rings, shape, outline) else { continue };
-        let grow = grow.max(reach);
+        let grow = reach.unwrap_or(grow);
         grown.resize(rings.len(), None);
         // The ring round the shape and its holes run opposite ways, so all their edges move to the same side.
         let run: f64 = match outline {
@@ -731,11 +738,11 @@ mod tests {
         }
     }
 
-    /// Check that the covering outline holds the sample centers of pixels touched by a thin shape.
+    /// Check that the covering outline reaches both rows that a thin strip crosses.
     #[test]
-    fn a_covering_outline_holds_the_middle_of_each_pixel_that_a_thin_shape_touches() {
-        // It covers half of one row of pixels and a third of the next.
-        let strip = rect(Rect::new(0.0, 0.5, 50.0, 1.3), false);
+    fn a_covering_outline_reaches_half_a_pixel_past_a_thin_shape() {
+        // It crosses rows 0 and 1 and ends 0.62 pixels short of the center of row 2.
+        let strip = rect(Rect::new(0.0, 0.88, 50.0, 1.88), false);
         let (cover, rule) = covering(Affine::IDENTITY, Cow::Borrowed(&strip), FILL);
         assert_eq!(rule, FillRule::NonZero);
         for y in [0.5, 1.5] {
@@ -807,6 +814,9 @@ mod tests {
         assert_eq!(found_in(Affine::rotate(0.5), &nodes), [true; 2], "at an angle");
         assert_eq!(found_in(Affine::scale(4.0), &nodes), [false; 2], "wider than a pixel in the view");
         assert!(!side_by_side(Affine::IDENTITY, &nodes, 0, |n| !std::ptr::eq(n, nodes[1].as_ref())), "excluded by the frame");
+        let mut masked = (*nodes[1]).clone();
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*nodes[0]).clone(), false)));
+        assert_eq!(found(&[nodes[0].clone(), Arc::new(masked)]), [false; 2], "beside a masked object");
         Arc::make_mut(&mut nodes[1]).opacity = 0.0;
         assert_eq!(found(&nodes), [false; 2], "beside a transparent object");
         let stops = [0.0, 1.0].map(|offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, vectorcraft_color::Color::BLACK) });

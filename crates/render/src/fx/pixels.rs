@@ -2012,7 +2012,7 @@ impl Renderer {
     }
 
     /// The outline that an effect cuts art in `frame` to, from the art's own outline `g` filled by `rule`: with
-    /// its thin shapes as wide as the pixels that the frame paints for them ([`crate::thin::covering`]). An
+    /// the edges of its thin shapes moved out by half a pixel ([`crate::thin::covering`]). An
     /// image that Rasterize made on pixels of its own (`own_pixels`) is cut to their own edges.
     fn cut_outline<'p>(&self, frame: &Frame, own_pixels: bool, (g, rule): (&'p BezPath, FillRule)) -> (Cow<'p, BezPath>, FillRule) {
         if own_pixels || !self.shows_thin(frame) {

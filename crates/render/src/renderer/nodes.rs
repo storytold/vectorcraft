@@ -2398,15 +2398,21 @@ impl Renderer {
             }
             self.draw_dimmed_run(ctx, f, rest);
         } else {
-            for (i, c) in children.iter().enumerate().take_while(|_| !f.patch_rejected()) {
-                self.draw_member(ctx, f, c, self.strips_beside(f, children, i));
-            }
+            self.draw_members(ctx, f, children);
+        }
+    }
+
+    /// Draw the members of a container in order, widening neighboring thin strips.
+    fn draw_members(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
+        for (i, c) in children.iter().enumerate().take_while(|_| !f.patch_rejected()) {
+            self.draw_member(ctx, f, c, self.strips_beside(f, children, i));
         }
     }
 
     /// Check whether member `i` of `children` meets a neighboring thin strip, including neighbors outside the view.
     fn strips_beside(&self, f: &Frame, children: &[Arc<Node>], i: usize) -> bool {
-        self.shows_thin(f)
+        !f.opts.outline
+            && self.shows_thin(f)
             && children.len() > 1
             && crate::thin::side_by_side(f.view, children, i, |n| {
                 self.object_composite(f, n).0 > 0.0 && !crate::node_checks::left_out(f.opts, f.doc, n)
@@ -2427,7 +2433,7 @@ impl Renderer {
             return;
         }
         if f.opts.isolation_dim <= 0.0 || f.opts.outline || !self.children_blend(f.symbols, run) {
-            return self.dimmed(ctx, f, None, &mut |r, c, fr| run.iter().for_each(|n| r.draw_arc(c, fr, n)));
+            return self.dimmed(ctx, f, None, &mut |r, c, fr| r.draw_members(c, fr, run));
         }
         // Blending art is drawn over a copy of what is below it: only what is in view, over its bounds.
         let mut shown = run.to_vec();
@@ -2436,7 +2442,7 @@ impl Renderer {
             return;
         }
         let blending = self.children_blend(f.symbols, &shown).then(|| self.offscreen_bounds_of_all(f, &shown));
-        self.dimmed(ctx, f, blending, &mut |r, c, fr| shown.iter().for_each(|n| r.draw_arc(c, fr, n)));
+        self.dimmed(ctx, f, blending, &mut |r, c, fr| r.draw_members(c, fr, &shown));
     }
 
     /// The box `nodes` are drawn offscreen in together ([`Self::offscreen_bounds_of`]).
@@ -2654,8 +2660,7 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
-        // Apply frame exclusions before neutral containers disappear during flattening. Visit the
-        // elements directly in paint order, without collecting a second list for each draw.
+        /// Visit the elements in paint order, applying frame exclusions before flattening neutral containers.
         fn elements(f: &Frame, children: &[Arc<Node>], draw: &mut impl FnMut(&Arc<Node>)) {
             for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
                 match c.children() {
@@ -2665,10 +2670,14 @@ impl Renderer {
             }
         }
         let mut pieces: Vec<Arc<Node>> = vec![];
+        let mut strip_candidates = (self.shows_thin(f) && !f.opts.outline).then(Vec::new);
         if !f.opts.outline {
             elements(f, children, &mut |c| {
                 if c.extras().warp_piece {
                     pieces.push(c.clone());
+                }
+                if let Some(elements) = &mut strip_candidates {
+                    elements.push(c.clone());
                 }
             });
         }
@@ -2684,7 +2693,7 @@ impl Renderer {
         let mut places = images.iter().flat_map(|i| &i.image_of).zip(edge_over.iter().flat_map(|e| e.iter()));
         // The pieces of one mesh-warped image that follow each other, as they are drawn.
         let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
-        elements(f, children, &mut |c| {
+        let mut draw = |c: &Arc<Node>, index: Option<usize>| {
             let place = if c.extras().warp_piece { places.next() } else { None };
             let straight = c.extras().warp_piece && painted_straight(c);
             if self.layer_is_full() || straight && effects::collapsed_warp_piece(c) {
@@ -2710,38 +2719,79 @@ impl Renderer {
             if self.layer_is_full() || self.skipped(f, c) {
                 return;
             }
-            // The passes of an element open layers, so what the context holds is rendered before them.
-            self.render_queued(ctx);
-            // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
-            // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
-            // their intermediate rounding can differ from source-over at partially covered edges.
-            if f.opts.anti_alias == crate::AntiAlias::None && crate::node_checks::opaque_knockout_fill(c) {
-                self.draw_arc(ctx, f, c);
-                return;
+            let beside = index.is_some_and(|i| self.strips_beside(f, strip_candidates.as_deref().unwrap_or_default(), i));
+            let outer = std::mem::replace(&mut self.beside_strip, beside.then_some(c.id));
+            self.draw_knockout_element(ctx, f, c, (as_shape, beside), backdrop.as_ref());
+            self.beside_strip = outer;
+        };
+        if let Some(strips) = &strip_candidates {
+            for (i, c) in strips.iter().enumerate() {
+                draw(c, Some(i));
             }
-            // Each pass draws the element, and so every knockout group in it, again. Elements
-            // drawing only plain leaves, type and effects included, cannot multiply the work of
-            // nested groups, and neither can a piece of a mesh-warped image that is erased by its
-            // outline.
-            let nests = !crate::node_checks::draws_only_leaves(c) && c.knocked_out_outline().is_none();
-            if as_shape {
-                self.knockout_passes += u32::from(nests);
-                self.knockout_pass(ctx, f, c, Compose::SrcOver);
-                self.knockout_passes -= u32::from(nests);
-                return;
-            }
-            if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
-                return self.knockout_once(ctx, f, c, backdrop.as_ref());
-            }
-            self.knockout_passes += u32::from(nests);
-            let made = self.made_art();
-            self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
-            self.knockout_passes -= u32::from(nests);
-        });
+        } else {
+            elements(f, children, &mut |c| draw(c, None));
+        }
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1, as_shape);
         self.warp_tiles.truncate(read);
         self.backdrop = backdrop;
+    }
+
+    /// Draw one knockout element or its shape.
+    fn draw_knockout_element(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        c: &Arc<Node>,
+        (as_shape, beside): (bool, bool),
+        backdrop: Option<&Arc<vello_cpu::Pixmap>>,
+    ) {
+        // The passes of an element open layers, so what the context holds is rendered before them.
+        self.render_queued(ctx);
+        // An opaque fill with binary coverage replaces its knockout shape exactly. At smooth
+        // edges, the intermediate rounding of the erase and add passes can differ from source-over.
+        if f.opts.anti_alias == AntiAlias::None
+            && crate::node_checks::opaque_knockout_fill(c)
+            && (beside || !self.shows_thin(f) || !self.knockout_fill_has_smooth_edges(f, c))
+        {
+            self.draw_arc(ctx, f, c);
+            return;
+        }
+        // Each pass draws the element, and so every knockout group in it, again. Elements
+        // drawing only plain leaves, type and effects included, cannot multiply the work of
+        // nested groups, and neither can a piece of a mesh-warped image that is erased by its
+        // outline.
+        let nests = !crate::node_checks::draws_only_leaves(c) && c.knocked_out_outline().is_none();
+        if !as_shape && nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
+            return self.knockout_once(ctx, f, c, backdrop);
+        }
+        self.knockout_passes += u32::from(nests);
+        if as_shape {
+            self.knockout_pass(ctx, f, c, Compose::SrcOver);
+        } else {
+            let made = self.made_art();
+            self.knockout_pass(ctx, f, c, Compose::DestOut);
+            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop));
+        }
+        self.knockout_passes -= u32::from(nests);
+    }
+
+    /// Check whether a knockout fill has smooth edges in the part of its path that the frame draws.
+    fn knockout_fill_has_smooth_edges(&mut self, f: &Frame, c: &Arc<Node>) -> bool {
+        if f.opts.outline {
+            return false;
+        }
+        let rule = match c.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => rule,
+            _ => return false,
+        };
+        let Some(path) = self.path_of(f.symbols, c) else { return false };
+        let path = if crate::guard::needs_cut(path.control_box(), f.view) {
+            let band = crate::guard::band(f.visible, 0.0);
+            Cow::Owned(crate::guard::clip_fill(&path, band, super::paint::cut_tolerance(f)))
+        } else {
+            Cow::Borrowed(path.as_ref())
+        };
+        crate::thin::has_smooth_shapes(f.view, &path, crate::thin::Outline::Fill(rule))
     }
 
     /// The children of a knockout group on the way down to the isolated object, whose id and ancestry

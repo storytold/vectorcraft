@@ -144,6 +144,7 @@ impl Renderer {
         self.hairline(ctx, f, p.line(), [0, 0, 0, 255]);
     }
 
+    /// Draw the appearance or outline of shape `n` along `bp`. Widen a thin strip that lies beside another.
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         let beside = self.beside_strip == Some(n.id);
         let control = self.control_box(n, bp);
@@ -172,8 +173,14 @@ impl Renderer {
                     ctx.set_transform(f.view);
                     if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, self) {
                         self.fold_alpha(ctx, f.ink, &fill.paint);
-                        ctx.set_fill_rule(fill_rule(rule));
-                        ctx.fill_path(&clipped);
+                        let path = Cow::Owned(clipped);
+                        if beside {
+                            let (path, rule) = self.widened(f.view, f, path, Outline::Fill(rule));
+                            ctx.set_fill_rule(fill_rule(rule));
+                            ctx.fill_path(&path);
+                        } else {
+                            self.fill_shown(ctx, f, path, Outline::Fill(rule));
+                        }
                     }
                 }
             }
@@ -470,7 +477,7 @@ impl Renderer {
         let inside = st.align == StrokeAlign::Inside && closed;
         if inside {
             let clip = self.banded(bp);
-            self.push_counted_clip(ctx, f, &clip, Outline::Fill(rule), self.thin_side(f, xf, width), made);
+            self.push_counted_clip(ctx, f, &clip, Outline::Fill(rule), self.thin_side(f, xf, st, width), made);
         }
         // One paint box for the line and the heads, so a gradient runs on into the heads.
         let paint_bounds = bounds.inflate(st.width / 2.0, st.width / 2.0);
@@ -516,7 +523,7 @@ impl Renderer {
             // Punch out the interior.
             ctx.set_blend_mode(BlendMode::new(Mix::Normal, Compose::DestOut));
             ctx.set_paint(peniko::Color::BLACK);
-            if self.thin_side(f, xf, width) {
+            if self.thin_side(f, xf, st, width) {
                 // Hard edges would leave all or nothing of a side in a pixel.
                 let fine = crate::thin::finely(*ctx.transform(), &self.banded(bp));
                 ctx.set_fill_rule(fill_rule(rule));
@@ -534,10 +541,11 @@ impl Renderer {
         }
     }
 
-    /// Is the side of closed line `st` that shows, drawn `width` wide on both sides under the transform `xf`,
-    /// thinner than a pixel of frame `f`?
-    fn thin_side(&self, f: &Frame, xf: Affine, width: f64) -> bool {
-        self.shows_thin(f) && width / 2.0 * xf.determinant().abs().sqrt() < crate::thin::LEAST * f.px
+    /// Check whether even the widest side of stroke `st` at base width `width` is thin in frame `f`.
+    fn thin_side(&self, f: &Frame, xf: Affine, st: &StrokeLayer, width: f64) -> bool {
+        self.shows_thin(f)
+            && width / 2.0 * st.profile.as_ref().map_or(1.0, widest_profile_side) * vectorcraft_doc::image_quad::max_stretch(f.view * xf)
+                < crate::thin::LEAST
     }
 
     /// Draw a thin inside or outside stroke using the area on its side of the path.
@@ -557,7 +565,7 @@ impl Renderer {
             return false;
         }
         let least = self.least_width(st, f, xf);
-        if !self.thin_side(f, xf, effects::stroke::aligned_width(st, true).max(least)) {
+        if !self.thin_side(f, xf, st, effects::stroke::aligned_width(st, true).max(least)) {
             return false;
         }
         let wide = StrokeLayer { width: st.width.max(least / 2.0), ..st.clone() };
@@ -901,7 +909,7 @@ impl Renderer {
             && let Some(profile) = &st.profile
             && profile.points.iter().all(|(t, l, r)| t.is_finite() && l.is_finite() && r.is_finite())
         {
-            let side = profile.points.iter().flat_map(|&(_, l, r)| [l, r]).fold(1.0_f64, f64::max);
+            let side = widest_profile_side(profile).max(1.0);
             let reach = crop_reach(st, width * side, f.px, tol);
             if let Some(outline) = effects::stroke::line_outline_profile_near(line, st, width, tol, region.inflate(reach, reach)) {
                 let outline = Arc::new(outline);
@@ -1284,6 +1292,11 @@ fn shows_half(st: &StrokeLayer, closed: bool) -> bool {
 pub(crate) fn min_display_width(st: &StrokeLayer, px: f64, xf: Affine) -> f64 {
     let widest = st.profile.as_ref().map_or(1.0, |p| p.widest().max(1e-3));
     px * 0.5 / xf.determinant().abs().sqrt().max(1e-9) / widest
+}
+
+/// Return the largest multiplier on either side of a profile, or one for an empty profile.
+fn widest_profile_side(profile: &vectorcraft_doc::WidthProfile) -> f64 {
+    profile.points.iter().flat_map(|&(_, l, r)| [l, r]).reduce(f64::max).unwrap_or(1.0).max(0.0)
 }
 
 /// How far stroke `st` can paint from its path at the width it draws with ([`min_display_width`]).
