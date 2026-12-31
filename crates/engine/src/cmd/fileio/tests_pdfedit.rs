@@ -8,6 +8,48 @@ use serde_json::{Value, json};
 
 include!("../../tests/support/cmd/fileio/tests_pdfedit.rs");
 
+/// Type whose layout box lies on an artboard is not measured by its outlines to find art outside the
+/// artboards. Type whose box crosses an edge or lies outside is.
+#[test]
+fn only_type_whose_box_crosses_an_edge_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let outside = |x: f64, y: f64, grouped: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let id = s.execute("text.create", &json!({"x": x, "y": y, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+        if grouped {
+            let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].clone();
+            s.execute("object.group", &json!({"ids": [id, square]})).unwrap();
+        }
+        DRAWN_BOXES.set(0);
+        (has_pasteboard_art(&s.doc().unwrap().doc), DRAWN_BOXES.get())
+    };
+    for grouped in [false, true] {
+        assert_eq!(outside(40.0, 60.0, grouped), (false, 0), "inside, grouped: {grouped}");
+        assert_eq!(outside(190.0, 60.0, grouped), (true, 1), "over the right edge, grouped: {grouped}");
+        assert_eq!(outside(300.0, 60.0, grouped), (true, 1), "outside, grouped: {grouped}");
+    }
+}
+
+#[test]
+fn type_with_a_smaller_cached_box_is_measured_by_its_outlines() {
+    use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let created = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap();
+    let id = vectorcraft_doc::NodeId(created["id"].as_u64().unwrap());
+    let mut doc = s.doc().unwrap().doc.as_ref().clone();
+    let vectorcraft_doc::NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected type") };
+    let bounds = t.cached_bounds.unwrap();
+    t.cached_bounds = Some(craft_geom::Rect::new(bounds.x0, bounds.y0, bounds.center().x, bounds.y1));
+
+    DRAWN_BOXES.set(0);
+    assert!(!has_pasteboard_art(&doc));
+    assert_eq!(DRAWN_BOXES.get(), 1);
+}
+
 /// PDF, SVG, and EPS export visible artwork when the native attachment cannot be saved.
 #[test]
 fn oversized_editing_data_is_omitted_with_a_warning() {

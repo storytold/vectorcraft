@@ -498,6 +498,7 @@ pub fn with_png_export_warnings<R>(
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();

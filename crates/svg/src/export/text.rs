@@ -220,7 +220,7 @@ impl Writer<'_> {
             self.warn("type with contour gradient character paint is exported as outlines and images");
         }
         let db = FontDb::global();
-        let lay = vectorcraft_text::layout(db, t);
+        let lay = vectorcraft_text::laid_out(t);
         let has_overrides = !self.opts.outline_text
             && t.file_fonts.is_some()
             && lay.glyphs.iter().any(|g| {

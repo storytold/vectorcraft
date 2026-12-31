@@ -1711,7 +1711,7 @@ impl<'a> Scene<'a> {
         // that a font the document carries draws is bound to that font, whose face is kept until
         // the heights are written, and takes its em size in it.
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = vectorcraft_text::in_file_fonts(db, t);
         let t = carried.as_ref().map_or(t, |(bound, _)| bound);
         let resolved = db.font_heights_resolved(t);

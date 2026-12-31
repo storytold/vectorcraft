@@ -66,7 +66,7 @@ pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     if !plain {
         return clip_outline(clip);
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
     letters.apply_affine(t.xf);
     (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
