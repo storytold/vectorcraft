@@ -26,8 +26,18 @@ VectorCraft has to be pinned again in two cases:
 Windows Installer names an all-users shortcut `vectorcraft` when it replaces one, so after such an
 update the shortcut can read `vectorcraft` in lowercase.
 
-An update with the desktop shortcut box cleared deletes the desktop shortcut that the old version
-installed. A version that stops installing a shortcut has to delete it in the same way.
+The property `INSTALLDESKTOPSHORTCUT` decides about the desktop shortcut:
+
+| Value on the `msiexec` command line | First installation | Update |
+|---|---|---|
+| none, or `""` | The shortcut is created. | The shortcut is kept if `VectorCraft.lnk` is still on the desktop, and is not created again if it was deleted. |
+| `1` | The shortcut is created. | The shortcut is created. |
+| `0`, or any other value | No shortcut is created. | The shortcut of the old version is deleted. |
+
+The update looks on the user's desktop in an installation for one account, and on the common desktop in
+one for everyone. The box in the setup wizard starts with the same choice, and the user can change it.
+An update with the box cleared deletes the desktop shortcut that the old version installed. A version
+that stops installing a shortcut has to delete it in the same way.
 
 An update removes the old version and installs the new one in one transaction. If the update fails,
 Windows Installer puts the old version and its shortcuts back.
@@ -80,7 +90,9 @@ uses the actual package source and compiled database. A safe Windows Installer s
 upgrade identity and the registration and shortcut inventory recorded in `install-policy.json`.
 It fails on a shortcut that is advertised or names an MSI icon, on an update that does not remove the
 old version first and inside its transaction, and on an update that deletes the old version's
-shortcuts. It also fails on a file command without quotes, on a file type that is not in the
+shortcuts. It evaluates the desktop shortcut choice for first installations and updates, in both scopes,
+with and without the wizard, and fails if `INSTALLDESKTOPSHORTCUT` has a default value. The desktop
+searches themselves do not run. It also fails on a file command without quotes, on a file type that is not in the
 `fileTypes` list of `install-policy.json`, on an advertised file type, on a `SupportedTypes` key, on a
 package that deletes the key of an extension or one of its subkeys, or a key that other programs share,
 such as `Classes\SystemFileAssociations` or `App Paths`, and on an uninstall that removes the default value

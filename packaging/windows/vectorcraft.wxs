@@ -45,43 +45,38 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
+    <!-- INSTALLDESKTOPSHORTCUT = 1 installs a desktop shortcut, and any other value installs none. The
+         Shortcuts page's box and the msiexec command line set it. Secure, so the wizard's choice
+         reaches the install. When it is empty, a first install creates the shortcut, and an update
+         keeps it only if it is still on the desktop (#13157).
+         AppSearch runs before the wizard's scope page and before the old version is removed. It
+         looks on the desktop of the user and on the one of all users, and the scope of the
+         installation selects the result. DesktopFolder is not used here, because it follows the scope
+         at the start. The folders are the ones that Windows records, so a moved desktop is found.
+         HKLM\Software has a separate view for 32-bit and 64-bit programs. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
+      <RegistrySearch Id="UserDesktopLink" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Desktop" Type="directory"><FileSearch Name="VectorCraft.lnk" /></RegistrySearch>
+    </Property>
+    <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
+      <RegistrySearch Id="CommonDesktopLink64" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop" Type="directory" Bitness="always64"><FileSearch Name="VectorCraft.lnk" /></RegistrySearch>
+      <RegistrySearch Id="CommonDesktopLink32" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop" Type="directory" Bitness="always32"><FileSearch Name="VectorCraft.lnk" /></RegistrySearch>
+    </Property>
+    <!-- The scope page and FindRelatedProducts (WIX_UPGRADE_DETECTED) come before LaunchConditions in
+         both sequences. With "first", the execute sequence does not run the action again after the
+         wizard, so a cleared box stays cleared. -->
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Action="CraftDesktopShortcutChoice" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
+    <!-- The box is ticked while the property has any value, so the wizard clears a value such as 0. -->
+    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Action="CraftDesktopShortcutBox" Value="" After="CraftDesktopShortcutChoice" Sequence="ui" Condition="INSTALLDESKTOPSHORTCUT AND INSTALLDESKTOPSHORTCUT &lt;&gt; 1" />
     <!-- An update without one deletes the desktop shortcut that the old version installed.
          OLDDESKTOPSHORTCUT is its folder; while it is empty, nothing is deleted (see VectorcraftApp).
-         The old version can be a 32-bit one and the new one 64-bit, or the reverse, and HKLM\Software
-         has a separate view for each. -->
+         The old version can be a 32-bit one and the new one 64-bit, or the reverse. -->
     <Property Id="OLDUSERDESKTOPSHORTCUT" Secure="yes"><RegistrySearch Id="OldUserDesktopShortcut" Root="HKCU" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" /></Property>
     <Property Id="OLDMACHINEDESKTOPSHORTCUT" Secure="yes">
       <RegistrySearch Id="OldMachineDesktopShortcut64" Root="HKLM" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" Bitness="always64" />
       <RegistrySearch Id="OldMachineDesktopShortcut32" Root="HKLM" Key="Software\VectorCraft" Name="DesktopShortcut" Type="raw" Bitness="always32" />
     </Property>
-    <SetProperty Id="OLDDESKTOPSHORTCUT" Value="[DesktopFolder]" After="CostFinalize" Sequence="execute" Condition="WIX_UPGRADE_DETECTED AND NOT INSTALLDESKTOPSHORTCUT AND ((ALLUSERS = 1 AND OLDMACHINEDESKTOPSHORTCUT) OR (ALLUSERS &lt;&gt; 1 AND OLDUSERDESKTOPSHORTCUT))" />
-    <!-- A desktop shortcut: the Shortcuts page's box (ticked for a first install), or
-         INSTALLDESKTOPSHORTCUT=0 on the msiexec command line for none. Secure, so the wizard's
-         choice reaches the install. An update keeps the shortcut only if it is still on the desktop
-         (#13157): the ArtCraft Launcher updates with /passive and no properties, so deleting the
-         shortcut is the only way its users can say no. A value given on the command line wins.
-         AppSearch runs before the old version is removed, and before the wizard's scope page, so
-         both desktops are searched and the one for the chosen scope decides. -->
-    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
-    <Property Id="EXISTINGDESKTOPSHORTCUT_USER">
-      <!-- DesktopFolder follows the initial ALLUSERS. Read this user's expanded desktop path
-           independently, including redirected desktops, before the wizard can change scope. -->
-      <RegistrySearch Id="DesktopRegistryUser" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Desktop" Type="directory">
-        <DirectorySearch Id="DesktopSearchUser" Path="." Depth="0">
-          <FileSearch Name="VectorCraft.lnk" />
-        </DirectorySearch>
-      </RegistrySearch>
-    </Property>
-    <Property Id="EXISTINGDESKTOPSHORTCUT_MACHINE">
-      <RegistrySearch Id="DesktopRegistryMachine" Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" Name="Common Desktop" Type="directory">
-        <DirectorySearch Id="DesktopSearchMachine" Path="." Depth="0">
-          <FileSearch Name="VectorCraft.lnk" />
-        </DirectorySearch>
-      </RegistrySearch>
-    </Property>
-    <!-- After LaunchConditions: the scope page and FindRelatedProducts (WIX_UPGRADE_DETECTED) come
-         before it in both sequences. "first", so the execute sequence keeps the wizard's choice. -->
-    <SetProperty Id="INSTALLDESKTOPSHORTCUT" Action="CraftDesktopShortcutChoice" Value="1" After="LaunchConditions" Sequence="first" Condition="NOT INSTALLDESKTOPSHORTCUT AND (NOT WIX_UPGRADE_DETECTED OR (ALLUSERS = 1 AND EXISTINGDESKTOPSHORTCUT_MACHINE) OR (ALLUSERS &lt;&gt; 1 AND EXISTINGDESKTOPSHORTCUT_USER))" />
+    <SetProperty Id="OLDDESKTOPSHORTCUT" Value="[DesktopFolder]" After="CostFinalize" Sequence="execute" Condition="WIX_UPGRADE_DETECTED AND INSTALLDESKTOPSHORTCUT &lt;&gt; 1 AND ((ALLUSERS = 1 AND OLDMACHINEDESKTOPSHORTCUT) OR (ALLUSERS &lt;&gt; 1 AND OLDUSERDESKTOPSHORTCUT))" />
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
          Apache-2.0; there is nothing to accept). A later NewDialog on the same button wins. -->

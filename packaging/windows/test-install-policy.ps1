@@ -21,6 +21,8 @@ $tables = @{
 }
 # Root 0 is HKEY_CLASSES_ROOT. The component PolicyCase does not exist, so it is not a permanent one.
 $refusals = @(
+  @{ name = 'desktop-shortcut-default'; table = 'Property'; message = 'INSTALLDESKTOPSHORTCUT must have no default value'
+     insert = 'INSERT INTO `Property` (`Property`, `Value`) VALUES (''INSTALLDESKTOPSHORTCUT'', ''1'')' }
   @{ name = 'classes-root-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
      insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''VectorCraft.Document'', ''PolicyCase'')' }
   @{ name = 'system-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
