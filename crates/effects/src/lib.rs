@@ -147,10 +147,10 @@ pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
     GROUP_PAINT_LEFT_OUT, bake_clip_appearance, clip_region_hooks, draws_item_solids, expand_knockout_blend_mounted, expand_live,
-    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed, expand_live_for_drawing,
-    expand_painted, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
-    expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked, outline_object, paint_groups_charged,
-    paint_groups_charged_where, text_outliner,
+    expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed,
+    expand_live_deep_to_check, expand_live_for_drawing, expand_painted, expanded_clipping_live_group, expanded_live_group,
+    expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked,
+    outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,

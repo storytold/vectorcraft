@@ -24708,7 +24708,9 @@ software that the call does not give: version `2000` (the oldest version that ha
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
 cutting paths alone: fills as their outlines, no image files), and `rasterFormat: "png"`. DXF Options has the same choice as its Preset menu,
 which shows Custom again once a field it sets is changed. What DXF can't hold (gradients and patterns as one colour,
-blending, opacity masks, raster effects, clipping) comes back in `warnings`. From 2004 on,
+blending, opacity masks, raster effects, clipping) comes back in `warnings`. Another warning says when symbols nested
+more than 8 deep in symbols and brush art are left out, or may have been left out when the brush art is too large to
+check in full. From 2004 on,
 entities, images included, hold their opacity. Before 2004, entities have no opacity: art below 99.8% opacity is written
 opaque with a warning, and objects, fills and strokes at 0% opacity are left out without that warning. Transparent pixels
 inside an image written in R13 or later are kept with `rasterFormat: "png"` and written over white with `"jpeg"`, and give
