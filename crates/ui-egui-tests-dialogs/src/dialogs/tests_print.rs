@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_engine::Session;
 
-use crate::print::{DriverSheet, Papers, PrintJob, PrintService};
+use crate::print::{DriverSheet, Papers, PrintFailure, PrintJob, PrintService};
 use crate::{Services, VectorcraftApp};
 
 include!("../../../ui-egui/src/tests/support/dialogs/tests_print.rs");
@@ -2384,7 +2384,7 @@ fn driver_options_do_not_select_an_arbitrary_printer_if_the_default_is_missing()
     assert_eq!(&*jobs.borrow(), &[(None, vec![])]);
 }
 
-/// A print service that names no printers, as the browser's.
+/// A print service that names no printers and opens a print dialog, as the browser's.
 struct UnnamedPrinters(OptionJobs);
 
 impl PrintService for UnnamedPrinters {
@@ -2396,6 +2396,59 @@ impl PrintService for UnnamedPrinters {
         self.0.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
         Ok("Printing".into())
     }
+
+    fn opens_dialog(&self) -> bool {
+        true
+    }
+}
+
+/// A print service whose dialog does not open: each job fails after `print` has returned.
+#[derive(Default)]
+struct BlockedDialog(Vec<PrintFailure>);
+
+impl PrintService for BlockedDialog {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.push(PrintFailure { title: job.title.into(), error: "blocked".into() });
+        Ok("Opening the dialog".into())
+    }
+
+    fn opens_dialog(&self) -> bool {
+        true
+    }
+
+    fn take_failures(&mut self) -> Vec<PrintFailure> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// A job handed to a print dialog is not reported as printed, and one whose dialog did not open is shown as failed.
+#[test]
+fn a_job_for_a_print_dialog_is_not_reported_as_printed() {
+    let (mut app, _jobs) = driver_app();
+    app.services.print = Some(Box::new(BlockedDialog::default()));
+    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).title = "Label".into();
+    let receipt = app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();
+    assert_eq!((&receipt["printed"], &receipt["dialogPending"]), (&json!(false), &json!(true)), "{receipt}");
+    assert!(app.ui.status.starts_with("Opening the dialog"), "{}", app.ui.status);
+    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).title = "Poster".into();
+    app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();
+    pump(&mut app);
+    assert!(app.ui.status.contains("Printing Label failed: blocked"), "{}", app.ui.status);
+    assert!(app.ui.status.contains("Printing Poster failed: blocked"), "{}", app.ui.status);
+
+    // The dialog picks the printer, so a name is refused and no job reaches the service.
+    let err = app.run("file.print", json!({"printer": "Office"})).unwrap_err();
+    assert!(err.contains("`printer`"), "{err}");
+    assert!(app.services.print.as_mut().unwrap().take_failures().is_empty());
+
+    // A service that sends the job itself has printed it.
+    let (mut app, _jobs) = driver_app();
+    let receipt = app.run("file.print", json!({"settings": {"copies": 1}})).unwrap();
+    assert_eq!((&receipt["printed"], receipt.get("dialogPending")), (&json!(true), None), "{receipt}");
 }
 
 #[test]
@@ -2408,7 +2461,7 @@ fn a_service_that_names_no_printers_prints_without_the_saved_driver_options() {
     pump(&mut app);
     confirm(&mut app);
     assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
-    assert!(app.ui.status.contains("InputSlot"), "{}", app.ui.status);
+    assert!(app.ui.status.starts_with("Printing") && app.ui.status.contains("InputSlot"), "{}", app.ui.status);
     let receipt = app.run("file.print", json!({"printerOptions": {"MediaType": "Glossy"}})).unwrap();
     assert_eq!(receipt["ignoredPrinterOptions"], json!(["InputSlot", "MediaType"]));
     assert_eq!(receipt["printer"], Value::Null);
