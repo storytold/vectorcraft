@@ -92,7 +92,7 @@ fn the_title_of_a_document_loses_the_extension_of_its_file() {
 #[test]
 fn a_new_title_of_a_recovered_document_loses_its_extension() {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 100, "height": 100, "name": "logo.svg"})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "name": "logo.svg", "artboards": 2})).unwrap();
     s.doc_mut().unwrap().mark_recovered();
     let names = |s: &Session| {
         let st = s.doc().unwrap();
@@ -103,7 +103,10 @@ fn a_new_title_of_a_recovered_document_loses_its_extension() {
     s.execute("file.info", &json!({"title": "Poster.svg"})).unwrap();
     assert!(s.doc().unwrap().recovered, "Save still asks where to save it");
     assert_eq!(names(&s), ("Poster".to_string(), "Poster".to_string(), "Poster [Recovered]".to_string()));
-    assert_eq!(s.execute("document.export", &json!({"format": "png"})).unwrap()["name"], "Poster.png");
+    // Without a path, an export of several artboards returns the name of each file.
+    let r = s.execute("document.export", &json!({"format": "png", "useArtboards": true})).unwrap();
+    let files: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(files, ["Poster-Artboard-1.png", "Poster-Artboard-2.png"]);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(names(&s), recovered);
 }
