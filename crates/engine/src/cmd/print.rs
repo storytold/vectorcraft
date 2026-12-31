@@ -169,6 +169,7 @@ impl Session {
     /// The default print settings, those of the [Default] print preset: on the region's paper
     /// ([`Session::use_print_region`]), whose size a custom paper given no size takes.
     pub fn default_print_settings(&self) -> PrintSettings {
+        // test-lint: allow letter-paper the region's paper goes over it below
         let default = PrintSettings::default();
         let (width, height) = self.region_paper.size().unwrap_or((default.width, default.height));
         PrintSettings { media: self.region_paper, width, height, ..default }
@@ -770,6 +771,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
     super::place::document::warn_placed_preview_limit(limited, &mut warnings);
+    super::place::document::warn_placed_without_file(fallbacks.placed_without_file.len(), &mut warnings);
     warnings
 }
 

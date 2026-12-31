@@ -378,7 +378,7 @@ impl Node {
                 if visual {
                     let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
                     let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
-                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), |key, visual| {
+                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), a, |key, visual| {
                         key.bounds_after_transform(symbols, a, visual, frame)
                     })
                 } else {
