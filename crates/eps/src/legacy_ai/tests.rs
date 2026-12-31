@@ -7404,6 +7404,67 @@ fn data_in_the_hidden_root_of_a_brushs_art_gives_a_warning() {
     }
 }
 
+/// Data in a tile of a Pattern brush gives a warning only where a stroke can draw the tile: a closed path has no
+/// start tile, and its corners turn one way. A reflected symbol turns them the other way, so both corner tiles
+/// count there.
+#[test]
+fn data_in_a_tile_of_a_brush_gives_a_warning_where_the_path_draws_it() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    // A document with a brush whose tile `noted`, by its number, has a note.
+    let with_tiles = |noted: usize| {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut tile = |number: usize| {
+            let mut n = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), red(), Paint::None);
+            if number == noted {
+                n.edit_attrs(|a| a.note = "Cut twice".into());
+            }
+            n
+        };
+        let (side, outer, inner, start) = (tile(0), tile(1), tile(2), tile(3));
+        let tiles = PatternBrush { side, outer_corner: Some(outer), inner_corner: Some(inner), start: Some(start), ..PatternBrush::default() };
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Tiles".into(), kind: BrushKind::Pattern(tiles) }]);
+        doc
+    };
+    let stroked = |doc: &mut Document, path: PathData| {
+        let mut n = shape(doc, path, Paint::None, red());
+        n.appearance.stroke_mut().unwrap().brush = Some("Tiles".into());
+        n
+    };
+    let closed = || shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+    let open = || shapes::line(Point::new(10.0, 80.0), Point::new(90.0, 80.0));
+    for (what, paths, data) in [
+        ("a closed path", vec![closed()], false),
+        ("an open path", vec![open()], true),
+        ("an open path below a closed one", vec![open(), closed()], true),
+        ("an open path above a closed one", vec![closed(), open()], true),
+    ] {
+        let mut doc = with_tiles(3);
+        let paths = paths.into_iter().map(|path| Arc::new(stroked(&mut doc, path))).collect();
+        let group = Node::group(doc.alloc_id(), paths);
+        assert_eq!(data_warned(doc, group), data, "a note in the start tile, {what}");
+    }
+    let corners_warned = |place: Option<Affine>| {
+        let warned = |noted: usize| {
+            let mut doc = with_tiles(noted);
+            let mut n = stroked(&mut doc, closed());
+            if let Some(xf) = place {
+                doc.symbols.push(vectorcraft_doc::Symbol { name: "Frame".into(), art: Arc::new(n), dynamic: false });
+                n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Frame".into(), xf });
+            }
+            data_warned(doc, n)
+        };
+        [1, 2].into_iter().filter(|noted| warned(*noted)).count()
+    };
+    let reflected = Affine::translate((80.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0);
+    for (what, place, tiles) in [
+        ("on the layer", None, 1),
+        ("in a turned symbol", Some(Affine::translate((70.0, 0.0)) * craft_geom::rotate_deg(30.0)), 1),
+        ("in a reflected symbol", Some(reflected), 2),
+    ] {
+        assert_eq!(corners_warned(place), tiles, "the corner tiles of a closed path {what}");
+    }
+}
+
 /// A symbol that shows is written also when the root of its art is hidden, without the other hidden objects
 /// in it. The tile of a pattern is written where a fill, a stroke or characters show the pattern, also from
 /// another pattern's tile, without the hidden objects in it.

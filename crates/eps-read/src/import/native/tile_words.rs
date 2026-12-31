@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use craft_geom::FillRule;
-use kurbo::{BezPath, PathEl, Shape};
+use kurbo::{BezPath, PathEl, PathSeg, Shape};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::art_size;
 use vectorcraft_doc::{
@@ -44,9 +44,10 @@ const EDGE: f64 = 1.0;
 /// How far (points) the lines that stand for the curves of an outline can be from them.
 const FLATNESS: f64 = 0.1;
 
-/// The most anchors and characters of an object whose outline is measured, and the most lines of one.
+/// The most anchors and characters of an object whose outline is measured, and the most lines that one can
+/// take ([`most_lines`]).
 const MAX_OUTLINE: usize = 20_000;
-const MAX_LINES: usize = 100_000;
+const MAX_LINES: f64 = 100_000.0;
 
 /// How far (points) the points of a box that are looked at are from each other, and the fewest and most
 /// steps between them along a side ([`grid`]).
@@ -73,11 +74,12 @@ fn turned_grid(r: Rect, turn: Affine) -> Vec<Point> {
     grid(r).into_iter().map(|p| back * p).collect()
 }
 
-/// The least that `at` scales a length by.
-fn least_scale(at: Affine) -> f64 {
+/// The least and the most that `at` scales a length by.
+fn scales(at: Affine) -> (f64, f64) {
     let [a, b, c, d, ..] = at.as_coeffs();
     let (sum, area) = (a * a + b * b + c * c + d * d, a * d - b * c);
-    ((sum - (sum * sum - 4.0 * area * area).max(0.0).sqrt()) / 2.0).max(0.0).sqrt()
+    let apart = (sum * sum - 4.0 * area * area).max(0.0).sqrt();
+    (((sum - apart) / 2.0).max(0.0).sqrt(), ((sum + apart) / 2.0).sqrt())
 }
 
 /// A line of an outline. A stroke along it can be round at each of its ends: it covers there what is as near
@@ -137,7 +139,7 @@ impl Area {
         }
         let (reach, side) = st.body(closed);
         let edges = subpaths.into_iter().flat_map(|(points, closed)| edges(points, closed, Some(st))).collect();
-        Some(Self { edges, rule, stroke: Some((reach * least_scale(at), side)) })
+        Some(Self { edges, rule, stroke: Some((reach * scales(at).0, side)) })
     }
 
     fn is_inside(&self, p: Point) -> bool {
@@ -161,19 +163,28 @@ impl Area {
     }
 }
 
+/// The most lines that stand for `seg` within [`FLATNESS`], from how far it bends.
+fn most_lines(seg: PathSeg) -> f64 {
+    if matches!(seg, PathSeg::Line(_)) {
+        return 1.0;
+    }
+    let c = seg.to_cubic();
+    let bend = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
+    // A curve of `n` lines is at most 3/4 of its bend over the square of `n` from them. The curves that stand
+    // for it while it is flattened take a part of the distance.
+    1.0 + (bend(c.p0, c.p1, c.p2).max(bend(c.p1, c.p2, c.p3)) / FLATNESS).sqrt().ceil()
+}
+
 /// The subpaths of `path`, placed by `at`, as points joined by lines, and whether each is closed. `None` for a
-/// path that is empty, has more than [`MAX_LINES`] lines or isn't finite.
+/// path that is empty, can take more than [`MAX_LINES`] lines, which is found before any are made, or isn't
+/// finite.
 fn subpaths(mut path: BezPath, at: Affine) -> Option<Vec<(Vec<Point>, bool)>> {
     path.apply_affine(at);
-    if !path.bounding_box().is_finite() {
+    if !path.bounding_box().is_finite() || path.segments().map(most_lines).sum::<f64>() > MAX_LINES {
         return None;
     }
-    let (mut found, mut room) = (Vec::<(Vec<Point>, bool)>::new(), MAX_LINES);
+    let mut found = Vec::<(Vec<Point>, bool)>::new();
     kurbo::flatten(path.iter(), FLATNESS, |el| {
-        room = room.saturating_sub(1);
-        if room == 0 {
-            return;
-        }
         if let PathEl::MoveTo(p) = el {
             found.push((vec![p], false));
             return;
@@ -185,7 +196,7 @@ fn subpaths(mut path: BezPath, at: Affine) -> Option<Vec<(Vec<Point>, bool)>> {
             _ => {}
         }
     });
-    (room > 0 && !found.is_empty()).then_some(found)
+    (!found.is_empty()).then_some(found)
 }
 
 /// The lines that join `points`, and the last to the first when `closed`, for a fill or for the stroke
@@ -280,12 +291,13 @@ struct TileText<'a> {
 }
 
 impl TileText<'_> {
-    /// Do the clips in the tile leave all of `points` where `at` places a repeat of the tile?
+    /// Do the clips in the tile leave all of `points` where `at` places a repeat of the tile, but for [`EDGE`]
+    /// points of the document at most in every direction?
     fn shows(&self, points: &[Point], at: Affine, work: &mut usize) -> bool {
         self.clips.as_ref().is_none_or(|clip| {
             let back = at.inverse();
             let points: Vec<Point> = points.iter().map(|p| back * *p).collect();
-            clip.leaves(&points, EDGE / at.determinant().abs().sqrt(), work)
+            clip.leaves(&points, EDGE / scales(at).1, work)
         })
     }
 
@@ -414,14 +426,19 @@ type PageClip<'p> = (Rc<Clip<'p>>, Point);
 
 /// Points over the part of the page text `n`, whose box is `b`, that the page shows in its clips: over its box
 /// along its own lines. They are where `b` is, which can be moved from the page. A clip whose outline isn't
-/// known cuts it to the clip's box.
-fn seen_points(n: &Node, b: Rect, clip: Option<&PageClip<'_>>, work: &mut usize) -> Vec<Point> {
+/// known cuts it to the clip's box. There are none when the box and those of the clips have no area in common, so
+/// that the page shows nothing of the text. `None` when they have, but no point is in the clips: the page can
+/// show the text between the points.
+fn seen_points(n: &Node, b: Rect, clip: Option<&PageClip<'_>>, work: &mut usize) -> Option<Vec<Point>> {
     let turn = if let NodeKind::Text(t) = &n.kind { leveling(line_way(t)) } else { Affine::IDENTITY };
     let level_box = if spend(work, cost_of(n).saturating_add(type_length(n))) { turned_box(n, b, turn) } else { None };
-    let Some(level_box) = level_box else { return grid(b) };
-    let Some((clip, corner)) = clip else { return turned_grid(level_box, turn) };
+    let Some(level_box) = level_box else { return Some(grid(b)) };
+    let Some((clip, corner)) = clip else { return Some(turned_grid(level_box, turn)) };
     let to_page = *corner - b.origin();
     let shown = clip.bounds - to_page;
+    if shown.intersect(b).is_zero_area() {
+        return Some(vec![]);
+    }
     let mut points = turned_grid(turn.transform_rect_bbox(shown).intersect(level_box), turn);
     let shown = shown.inflate(1e-6, 1e-6);
     points.retain(|p| shown.contains(*p));
@@ -431,7 +448,7 @@ fn seen_points(n: &Node, b: Rect, clip: Option<&PageClip<'_>>, work: &mut usize)
         }
         points.retain(|p| area.is_inside(*p + to_page));
     }
-    points
+    (!points.is_empty()).then_some(points)
 }
 
 /// A tile and a place it paints, with the text of the page looked for there.
@@ -439,8 +456,8 @@ struct OnPage<'t> {
     tile: &'t Tile<'t>,
     place: &'t Place<'t>,
     /// The points that the page shows of the text ([`seen_points`]).
-    seen: &'t [Point],
-    /// Does the place paint all of them?
+    seen: Option<&'t [Point]>,
+    /// Are they known, and does the place paint all of them?
     painted: bool,
 }
 
@@ -576,7 +593,7 @@ impl<'a> TilePlaces<'a> {
     /// as one repeat of type in its tile ([`drawn_alone`]) or as several on a line ([`drawn_together`])? `clip`
     /// has the clips around the text on the page. `false` once `work`, the comparisons left, runs out.
     fn draws(&self, (n, words, b): (&Node, &[String], Rect), clip: Option<&PageClip<'_>>, work: &mut usize) -> bool {
-        let mut seen: Option<Vec<Point>> = None;
+        let seen: OnceCell<Option<Vec<Point>>> = OnceCell::new();
         let compared = words.iter().map(|w| bytes_cost(w)).fold(0, usize::saturating_add);
         for place in &self.places {
             if !spend(work, 1) {
@@ -593,8 +610,8 @@ impl<'a> TilePlaces<'a> {
             if words.iter().any(|w| !texts.iter().any(|t| t.words.contains(w))) {
                 continue;
             }
-            let seen: &[Point] = seen.get_or_insert_with(|| seen_points(n, b, clip, work));
-            let on = OnPage { tile, place, seen, painted: place.paints(seen, work) };
+            let seen = seen.get_or_init(|| seen_points(n, b, clip, work)).as_deref();
+            let on = OnPage { tile, place, seen, painted: seen.is_some_and(|seen| place.paints(seen, work)) };
             if drawn_alone(&on, &texts, (words, b), work) || drawn_together(&on, &texts, (n, words, b), work) {
                 return true;
             }
@@ -692,7 +709,7 @@ fn each_repeat(on: &OnPage<'_>, texts: &[&TileText<'_>], region: Rect, work: &mu
         for (i, text) in texts.iter().enumerate() {
             let drawn = at.transform_rect_bbox(text.bounds);
             let area = text.clips.as_ref().map_or(place.bounds, |clip| place.bounds.intersect(at.transform_rect_bbox(clip.bounds)));
-            let complete = seen.is_empty() || (*painted && text.shows(seen, at, work)) || {
+            let complete = seen.is_some_and(|seen| seen.is_empty() || (*painted && text.shows(seen, at, work))) || {
                 let turn = leveling(text.along(at));
                 let whole = turned_grid(text.box_on_turned(at, turn), turn);
                 place.paints(&whole, work) && text.shows(&whole, at, work)
@@ -1368,6 +1385,82 @@ mod tests {
                 assert_eq!(taken_from(Some(&page), text.clone(), &doc), found, "{what} cuts it at {right}, the page at {shown}");
             }
             assert!(!taken(text, &doc), "{what} cuts it at {right}, the page doesn't");
+        }
+    }
+
+    /// A clip in a tile that is drawn 16 times as wide can cut one point of the document from its type, not two.
+    #[test]
+    fn a_clip_in_a_stretched_tile_cuts_a_point_of_the_document_at_most() {
+        let stretch = Affine::scale_non_uniform(16.0, 1.0);
+        let end = typed("Words", 10.0, 40.0).visual_bounds().unwrap().x1;
+        for (cut, found) in [(0.0, true), (0.5, true), (2.0, false)] {
+            let art = clipped(typed("Words", 10.0, 40.0), 0.0, 0.0, end - cut / 16.0, 60.0);
+            let doc = tiled(vec![art], &|n| {
+                n.kind = rectangle(80.0, 85.0, 2480.0, 105.0).kind;
+                n.appearance = Appearance::basic(Paint::Pattern { pattern: "Words".into(), xf: stretch }, Paint::None, 0.0).into();
+            });
+            let mut text = Node::clone(&typed("Words", 10.0, 100.0));
+            text.transform(stretch, false);
+            assert_eq!(taken(Arc::new(text), &doc), found, "{cut} points cut");
+        }
+        for (at, want) in [(stretch, (1.0, 16.0)), (craft_geom::rotate_deg(30.0) * Affine::scale_non_uniform(-2.0, 3.0), (2.0, 3.0))] {
+            let (least, most) = scales(at);
+            assert!((least - want.0).abs().max((most - want.1).abs()) < 1e-9, "{at:?}: {least} to {most}");
+        }
+    }
+
+    /// Text that the page shows only through an opening between the points looked at isn't a tile's where the
+    /// pattern doesn't paint the whole repeat, as what shows can be unpainted. Text that the page doesn't show is.
+    #[test]
+    fn page_text_that_shows_between_the_points_needs_the_whole_repeat() {
+        let text = typed("Words", 10.0, 100.0);
+        let b = text.visual_bounds().unwrap();
+        // The middle between the last two points across the text.
+        let between = b.x1 - b.width() / (b.width() / STEP).ceil().clamp(STEPS.0, STEPS.1) / 2.0;
+        let mut openings = BezPath::new();
+        // The outer two are beside the text and make the clip's box larger than the text's.
+        for r in [Rect::new(0.0, 50.0, 1.0, 51.0), Rect::new(between - 0.1, 80.0, between + 0.1, 110.0), Rect::new(190.0, 150.0, 191.0, 151.0)] {
+            openings.extend(r.path_elements(0.1));
+        }
+        let openings = Node::path(NodeId(901), craft_geom::PathData::from_bezpath(&openings), Appearance::default());
+        for (what, clip, right, found) in [
+            ("an opening past the painted part", openings.clone(), b.x0 + b.width() / 3.0, false),
+            ("an opening over a repeat painted whole", openings, 155.0, true),
+            ("a clip beside the text", rectangle(150.0, 85.0, 155.0, 105.0), b.x0 + b.width() / 3.0, true),
+        ] {
+            let doc = tiled(vec![typed("Words", 10.0, 40.0)], &|n| n.kind = rectangle(5.0, 85.0, right, 105.0).kind);
+            let mut page = Document::new(200.0, 200.0);
+            members(&mut page).push(clipped_by(clip, text.clone()));
+            assert_eq!(taken_from(Some(&page), text.clone(), &doc), found, "{what}");
+        }
+    }
+
+    /// The lines of a curve are at most as many as are counted before they are made, and an outline that can take
+    /// too many isn't measured.
+    #[test]
+    fn the_lines_of_an_outline_are_counted_before_they_are_made() {
+        let curve = |points: [(f64, f64); 4], size: f64| {
+            let [a, b, c, d] = points.map(|(x, y)| Point::new(x * size, y * size));
+            let mut path = BezPath::new();
+            path.move_to(a);
+            path.curve_to(b, c, d);
+            path
+        };
+        let bow = [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)];
+        let cusp = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)];
+        let raised = [(0.0, 0.0), (1.0, 2.0), (2.0, 2.0), (3.0, 0.0)];
+        for points in [bow, cusp, raised] {
+            for size in [0.01, 1.0, 100.0, 1e4, 1e6] {
+                let path = curve(points, size);
+                let mut lines = 0.0;
+                kurbo::flatten(path.iter(), FLATNESS, |el| lines += if matches!(el, PathEl::LineTo(_)) { 1.0 } else { 0.0 });
+                let most: f64 = path.segments().map(most_lines).sum();
+                assert!(lines <= most, "{points:?} of {size} points: {lines} lines, {most} counted");
+            }
+            for (size, measured) in [(1e6, true), (1e30, false)] {
+                let area = Area::filled((curve(points, size), FillRule::NonZero), Affine::IDENTITY);
+                assert_eq!(area.is_some(), measured, "{points:?} of {size} points");
+            }
         }
     }
 

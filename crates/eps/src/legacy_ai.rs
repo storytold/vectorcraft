@@ -1789,7 +1789,7 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
         strokes: HashSet::new(),
     };
     for layer in &mounted.layers {
-        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, as_paths: false }, true));
+        art.left.push((layer.clone(), Around { with_hidden: !omits || !layer.visible, as_paths: false, redrawn: false }, true));
     }
     art.any(keeps_data)
 }
@@ -1802,6 +1802,9 @@ struct Around {
     /// Type is written as paths that effects or an envelope reshaped, with the art of its inline graphics
     /// ([`writes_as_paths`]). Other type is written without that art.
     as_paths: bool,
+    /// Paths can be written with other ends and corners than the document has them with: reshaped, blended,
+    /// reflected or stretched, in the copies of a Repeat or along the stroke of a brush.
+    redrawn: bool,
 }
 
 /// Art outside the layers that an object shows.
@@ -1823,8 +1826,9 @@ struct WrittenObjects<'a> {
     /// the root of a symbol's art is.
     left: Vec<(Arc<Node>, Around, bool)>,
     seen: HashSet<(Shown, Around)>,
-    /// The brushes added: the key of the placed file that each is from, if any, and its name.
-    strokes: HashSet<(Option<Arc<str>>, String, Around)>,
+    /// The brush tiles added: the key of the placed file that the brush is from, if any, its name and the
+    /// number of the tile ([`vectorcraft_brush::Brush::drawn_art`]).
+    strokes: HashSet<(Option<Arc<str>>, String, usize, Around)>,
 }
 
 impl WrittenObjects<'_> {
@@ -1837,7 +1841,9 @@ impl WrittenObjects<'_> {
             if wants(&n) {
                 return true;
             }
-            let around = Around { as_paths: around.as_paths || writes_as_paths(&n), ..around };
+            let as_paths = around.as_paths || writes_as_paths(&n);
+            let redrawn = around.redrawn || as_paths || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
+            let around = Around { as_paths, redrawn, ..around };
             self.left.extend(n.children().into_iter().flatten().map(|c| (c.clone(), around, false)));
             self.add_shown_by(&n, around);
         }
@@ -1847,7 +1853,9 @@ impl WrittenObjects<'_> {
     /// Adds the art that `n` itself shows. A brush with art takes the place of its stroke's paint.
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => self.add(Shown::Symbol(symbol.clone()), around),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.add(Shown::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
+            }
             NodeKind::PlacedDocument(p) => self.add(Shown::File(p.key.clone()), around),
             NodeKind::Text(_) if around.as_paths => {
                 for symbol in vectorcraft_effects::inline_symbols(n) {
@@ -1857,7 +1865,7 @@ impl WrittenObjects<'_> {
             _ => {}
         }
         for row in own_rows(n) {
-            if !self.add_brush(row, around) {
+            if !self.add_brush(n, row, around) {
                 self.add_pattern(row.paint(), around);
             }
         }
@@ -1887,19 +1895,33 @@ impl WrittenObjects<'_> {
         self.left.extend(art.into_iter().map(|art| (art, around, root)));
     }
 
-    /// Adds the art of the brush that `row` is drawn with. A brush draws the root of its art also when that is
-    /// hidden, without the hidden objects in it. `false` when `row` is drawn with its paint: a fill, or a stroke
-    /// without a brush, with one that has no art, or with one that isn't there.
-    fn add_brush(&mut self, row: &AppearanceItem, around: Around) -> bool {
+    /// Adds the art of the brush that `row`, a fill or stroke of `n`, is drawn with: of a Pattern brush the tiles
+    /// that it can draw along the path, and all of them where the path is `redrawn`. A brush draws the root of its
+    /// art also when that is hidden, without the hidden objects in it. `false` when `row` is drawn with its paint:
+    /// a fill, or a stroke without a brush, with one that has no art, or with one that isn't there.
+    fn add_brush(&mut self, n: &Node, row: &AppearanceItem, around: Around) -> bool {
         let AppearanceItem::Stroke(s) = row else { return false };
         let Some(name) = &s.brush else { return false };
-        let Some((brush, _)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
-        let around = Around { with_hidden: false, ..around };
-        if s.opacity > 0.0 && self.strokes.insert((s.brush_placement.clone(), name.clone(), around)) {
-            self.left.extend(brush.art().into_iter().map(|art| (Arc::new(art.clone()), around, true)));
+        let Some((brush, stroke)) = self.brushes.resolved_stroke(self.doc, s).filter(|(brush, _)| brush.has_art()) else { return false };
+        if s.opacity > 0.0 {
+            let path = || if around.redrawn { None } else { n.stroke_path() };
+            let inside = Around { with_hidden: false, redrawn: true, ..around };
+            for (tile, art) in brush.drawn_art(n, &stroke, path) {
+                if self.strokes.insert((s.brush_placement.clone(), name.clone(), tile, inside)) {
+                    self.left.push((Arc::new(art.clone()), inside, true));
+                }
+            }
         }
         true
     }
+}
+
+/// Do paths placed by `xf` keep their corners, each turning the same way: moved, turned or scaled alike in every
+/// direction, and not reflected?
+fn keeps_corners(xf: Affine) -> bool {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let size = a.abs().max(b.abs());
+    size > 0.0 && (a - d).abs().max((b + c).abs()) <= 1e-9 * size
 }
 
 /// Is type that is `n`, or in it, written as paths with the art of its inline graphics: under an effect that

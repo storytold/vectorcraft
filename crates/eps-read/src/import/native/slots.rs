@@ -83,9 +83,11 @@ pub fn is_loss(note: &str) -> bool {
     while let Some(rest) = own.strip_prefix(ai::IN_PLACED_EPS) {
         own = rest;
     }
+    // The document keeps the bytes of a placed file, with its objects.
+    let in_placed_file = own.len() < note.len();
     note.ends_with(TEXT_LEFT_OUT)
         || note.ends_with(TYPE_LEFT_OUT)
-        || note.ends_with("they came in as the page's art")
+        || (!in_placed_file && note.ends_with("they came in as the page's art"))
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || ai::DRAWN_NOTES.iter().any(|n| note.starts_with(n))
@@ -1181,8 +1183,11 @@ mod tests {
             assert!(is_loss(&format!("{note} (it has too many objects)")) && is_loss(&format!("a placed EPS file: {note}")), "{note}");
         }
         // The document keeps the bytes of a placed file, so its objects are not lost.
-        for note in ai::DRAWN_NOTES {
-            assert_eq!([format!("{note} (2)"), format!("a placed EPS file: {note} (2)")].map(|n| is_loss(&n)), [true, false], "{note}");
+        let drawn = ai::DRAWN_NOTES.iter().map(|note| format!("{note} (2)"));
+        for note in drawn.chain(["symbols (1): they came in as the page's art".to_string()]) {
+            let placed = format!("a placed EPS file: {note}");
+            let twice = format!("a placed EPS file: {placed}");
+            assert_eq!([&note, &placed, &twice].map(|n| is_loss(n)), [true, false, false], "{note}");
         }
     }
 
