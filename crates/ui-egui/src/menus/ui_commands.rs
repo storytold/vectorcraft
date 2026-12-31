@@ -925,6 +925,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
     ),
     (
+        "view.smartGuides.rotationCtrlAxisLock",
+        "Ctrl Locks the Rotation Line to an Axis",
+        "",
+        "{} toggle Smart Guides › Ctrl Locks the Rotation Line to an Axis (the rotationCtrlAxisLock preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
         "view.smartGuides.rotationTickStep",
         "Other Angle Tick Step…",
         "",

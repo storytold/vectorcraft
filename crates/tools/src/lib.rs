@@ -1248,6 +1248,7 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_tick_step: rotation_step::DEFAULT_TICK,
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,

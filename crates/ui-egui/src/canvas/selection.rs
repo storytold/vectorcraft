@@ -1648,7 +1648,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         if let Some(secs) = wait {
             ui.ctx().request_repaint_after_secs(secs as f32);
         }
-        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, wait.is_none()))
+        app.hover_doc.and_then(|at| hover_target(app, tool, at, super::held_mods_for(app, ui.ctx()), space.view.zoom, wait.is_none()))
     } else {
         None
     };
