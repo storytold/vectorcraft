@@ -1770,29 +1770,55 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool) -> bool 
     }
 }
 
-/// Does an object that the file holds, on the layers or in the art of a symbol shown there, keep data that
-/// the file is written without ([`keeps_data`])? `hidden`: what the file does with hidden objects.
+/// Does an object that the file holds, on the layers or in the art of a symbol or the tile of a pattern
+/// shown there, keep data that the file is written without ([`keeps_data`])? `hidden`: what the file does
+/// with hidden objects.
 fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
-    let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
-    let mut shown = HashSet::new();
-    // Each object with whether it is in a hidden layer, which is written with the hidden objects in it.
-    let mut left: Vec<(&Node, bool)> = doc.layers.iter().map(|layer| (&**layer, !layer.visible)).collect();
-    while let Some((n, in_hidden)) = left.pop() {
-        if !is_written(n, hidden == HiddenObjects::Omit && !in_hidden) {
+    // Names stand for the first of the symbols that have them.
+    let symbols: HashMap<&str, &Node> = doc.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
+    let (mut shown, mut painted) = (HashSet::new(), HashSet::new());
+    // Each object with whether the hidden objects in it are written, as in a hidden layer, and whether it is
+    // written when it is hidden itself, as the root of a symbol's art is too.
+    let omits = hidden == HiddenObjects::Omit;
+    let mut left: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (&**layer, !omits || !layer.visible, true)).collect();
+    while let Some((n, with_hidden, root)) = left.pop() {
+        if !is_written(n, !with_hidden && !root) {
             continue;
         }
         if keeps_data(n) {
             return true;
         }
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, in_hidden)));
+        left.extend(n.children().into_iter().flatten().map(|c| (&**c, with_hidden, false)));
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && shown.insert((symbol.as_str(), in_hidden))
+            && shown.insert((symbol.as_str(), with_hidden))
             && let Some(art) = symbols.get(symbol.as_str())
         {
-            left.push((*art, in_hidden));
+            left.push((*art, with_hidden, true));
+        }
+        for pattern in own_patterns(n) {
+            if painted.insert((pattern, with_hidden))
+                && let Some(def) = doc.pattern(pattern)
+            {
+                left.extend(def.art.iter().map(|a| (&**a, with_hidden, false)));
+            }
         }
     }
     false
+}
+
+/// The names of the patterns that `n` itself paints with: its fills and strokes, those of its characters
+/// and its type path, and those that an instance gives its symbol's art.
+fn own_patterns(n: &Node) -> Vec<&str> {
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_appearance()),
+        _ => (&[][..], None),
+    };
+    let rows = std::iter::once(&*n.appearance).chain(type_path).flat_map(|a| &a.items);
+    let own = rows.filter(|item| vectorcraft_effects::paints(item)).map(AppearanceItem::paint);
+    let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+    let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
+    let paints = own.chain(characters).chain(vectorcraft_doc::swatches::override_paints(n));
+    paints.filter_map(|paint| if let Paint::Pattern { pattern, .. } = paint { Some(pattern.as_str()) } else { None }).collect()
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box

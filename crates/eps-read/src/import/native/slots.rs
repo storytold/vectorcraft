@@ -1063,7 +1063,7 @@ mod tests {
     use super::*;
 
     /// What the notes of something left out for a limit, or for a part that isn't read, say.
-    const LEFT_OUT: [&str; 8] = [
+    const LEFT_OUT: &[&str] = &[
         "left out",
         "cut short",
         "were shortened",
@@ -1075,7 +1075,7 @@ mod tests {
     ];
 
     /// The texts of the reader's sources with one of [`LEFT_OUT`] that aren't notes of a loss, and why.
-    const NO_LOSS: [&str; 7] = [
+    const NO_LOSS: &[&str] = &[
         // The document has that type as the outlines the page draws.
         crate::import::native::build::UNSEEN_TEXT,
         // A kind of art, which the note of the art left out names.

@@ -7272,3 +7272,60 @@ fn data_of_objects_that_the_file_does_not_hold_gives_no_warning() {
     assert!(warned(true, true, HiddenObjects::Layer), "a hidden instance on a layer of its own");
     assert!(!warned(true, true, HiddenObjects::Omit), "a hidden instance that is left out");
 }
+
+/// A symbol that shows is written also when the root of its art is hidden, without the other hidden objects
+/// in it. The tile of a pattern is written where a fill, a stroke or characters show the pattern, also from
+/// another pattern's tile, without the hidden objects in it.
+#[test]
+fn data_in_the_art_of_shown_symbols_and_patterns_gives_a_warning() {
+    use vectorcraft_doc::pattern::pattern_paint;
+
+    let noted = |doc: &mut Document, visible: bool| {
+        let mut n = shape(doc, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None);
+        n.edit_attrs(|a| a.note = "Cut twice".into());
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let warned = |doc: &Document| {
+        let out = export_legacy_ai(doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES)
+    };
+    for (what, in_group, found) in [("the root", false, true), ("an object in it", true, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let hidden = noted(&mut doc, false);
+        let art = if in_group { Arc::new(Node::group(doc.alloc_id(), vec![hidden])) } else { hidden };
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art });
+        let mark = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        doc.insert(Some(layer), usize::MAX, mark).unwrap();
+        assert_eq!(warned(&doc), found, "{what} of the symbol's art is hidden");
+    }
+    let square = || shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+    for (what, fill, stroke, visible, found) in [
+        ("a fill", pattern_paint("Marks"), Paint::None, true, true),
+        ("a stroke", Paint::None, pattern_paint("Marks"), true, true),
+        ("a fill, through another pattern", pattern_paint("Outer"), Paint::None, true, true),
+        ("a fill, with the object hidden", pattern_paint("Marks"), Paint::None, false, false),
+        ("no paint", red(), Paint::None, true, false),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let inner = noted(&mut doc, visible);
+        let outer = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), pattern_paint("Marks"), Paint::None);
+        for (name, art) in [("Marks", inner), ("Outer", Arc::new(outer))] {
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![art]) });
+        }
+        let n = shape(&mut doc, square(), fill, stroke);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        assert_eq!(warned(&doc), found, "the pattern with a note as {what}");
+    }
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let art = noted(&mut doc, true);
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![art]));
+    let style = CharStyle { size: 20.0, fill: pattern_paint("Marks"), ..CharStyle::default() };
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 50.0), "Hi", style))));
+    doc.insert(Some(layer), usize::MAX, text).unwrap();
+    assert!(warned(&doc), "the pattern with a note on characters");
+}
