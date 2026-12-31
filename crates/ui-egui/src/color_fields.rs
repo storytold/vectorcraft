@@ -24,7 +24,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
 use crate::panels::swatches::follow;
-use crate::panels::{color_json, find_replace_art, srgba};
+use crate::panels::{color_json, find_replace_art, search_replace, srgba};
 
 /// How far a channel of a sampled color can be from the art's own color, from rounding to 8 bits and blending.
 const SAMPLE_SLACK: f32 = 2.0 / 255.0;
@@ -34,6 +34,8 @@ const SAMPLE_SLACK: f32 = 2.0 / 255.0;
 pub(crate) enum ColorField {
     /// The Find color of a Color condition in the Find & Replace Art panel, or with `replace` its Replace color.
     FindReplaceArt { row: u64, replace: bool },
+    /// The color well of a Color condition in the Advanced Search & Replace panel, or with `replace` its Replace color.
+    SearchReplace { row: u64, replace: bool },
 }
 
 /// A color as it was picked: a swatch of a document, or a color in its own model.
@@ -419,6 +421,7 @@ pub(crate) fn take_drop(app: &mut VectorcraftApp, field: ColorField, drag: &Pane
 fn give(app: &mut VectorcraftApp, field: ColorField, pick: ColorPick) {
     match field {
         ColorField::FindReplaceArt { row, replace } => find_replace_art::set_color(app, row, replace, pick),
+        ColorField::SearchReplace { row, replace } => search_replace::set_color(app, row, replace, pick),
     }
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();

@@ -130,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find and Replace…",
             ["Edit"],
             None,
-            "{find, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}. The search reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. Matches never span style runs. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
+            "{find?, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?, query?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}; or, when `query` is given, run a structured multi-condition Search & Replace query with structured `replace` → {matched, updated, skipped}. The search reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. Matches never span style runs. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
             has_doc,
             find_replace
         ),
@@ -2389,14 +2389,14 @@ fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) 
 
 // ---------- Find and Replace ----------
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// Byte ranges of `needle` in run `i` of `runs`: a whole word looks past the run's ends at the
 /// characters next to it, so a change of style inside a word is not a word boundary (#5901).
 /// Matches stay inside the run.
-fn find_in_run(runs: &[TextRun], i: usize, needle: &str, match_case: bool, whole_word: bool) -> Vec<(usize, usize)> {
+pub(crate) fn find_in_run(runs: &[TextRun], i: usize, needle: &str, match_case: bool, whole_word: bool) -> Vec<(usize, usize)> {
     let Some(run) = runs.get(i) else { return vec![] };
     let before = runs.get(..i).and_then(|r| r.iter().rev().find_map(|r| r.text.chars().next_back()));
     let after = runs.get(i + 1..).and_then(|r| r.iter().find_map(|r| r.text.chars().next()));
@@ -2501,7 +2501,7 @@ impl Query {
 /// the edit, as `text.editRange` moves them, and so does the look of the characters that a
 /// paragraph break put in or taken out moves to another paragraph (`styles`: the document's type
 /// styles). The caller refreshes the bounds.
-fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
+pub(crate) fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
     let mut base = 0;
     let run = t.runs.iter().position(|r| {
         let holds = start < base + r.text.len();
@@ -2527,6 +2527,9 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
 }
 
 fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("query").is_some() {
+        return super::search_replace::run_structured_find_replace(s, p);
+    }
     const C: &str = "edit.findReplace";
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();

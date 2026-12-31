@@ -47,6 +47,11 @@ fn main() -> Result<(), String> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Match the 8 MB default main-thread stack on macOS and Linux so debug builds do not
+        // overflow Windows' 1 MB default during nested serde/TOML preference round-trips.
+        println!("cargo:rustc-link-arg-bin=vectorcraft=/STACK:8388608");
+    }
     println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=VECTORCRAFT_REQUIRE_WINRES");

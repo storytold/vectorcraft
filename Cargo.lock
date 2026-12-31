@@ -9328,6 +9328,7 @@ dependencies = [
  "log",
  "md-5 0.10.6",
  "proptest",
+ "regex",
  "rustix 1.1.6",
  "ruzstd",
  "same-file",
