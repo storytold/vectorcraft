@@ -628,7 +628,7 @@ fn package_checks_an_allowed_file_right_before_writing_over_it() {
         let original = std::fs::read(&source).unwrap();
         let out = dir.path("out");
         let root = std::path::Path::new(&out).join("card Folder");
-        let (document, image) = (root.join("card.vectorcraft"), root.join("Links/pic.png"));
+        let (document, image) = (root.join("card.vectorcraft"), root.join("Links").join("pic.png"));
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
         std::fs::write(&document, b"other document").unwrap();
         std::fs::write(&image, b"other image").unwrap();
