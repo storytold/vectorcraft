@@ -13,7 +13,7 @@ use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects;
 
-use crate::gradient_inks::{InkNotes, noting_inks};
+use crate::gradient_inks::{note_stroke_inks, noting_inks};
 use crate::outline::{compound_shape_path, outlinable, try_outline_compound_shape, try_outline_strokes_with_retry};
 use crate::own_paint::{PaintScope, before_stored, paints_members, reshapes, three_d};
 
@@ -21,51 +21,43 @@ use crate::own_paint::{PaintScope, before_stored, paints_members, reshapes, thre
 /// as objects of `d` ([`vectorcraft_engine_art::placed_as_objects`]). The strokes that an uneven `m`
 /// stretches on the canvas become outlines. Where effects or an envelope reshape the placed document, the
 /// canvas draws its art with the strokes in the mean scale of `m`, and they stay strokes. Returns the art,
-/// and what became of the strokes that should become outlines ([`note_strokes`]).
-pub fn place_art(d: &mut Document, id: NodeId, mut art: Node, m: Affine) -> Result<(Node, StretchedStrokes)> {
+/// and whether a stroke that should become an outline stays one since its outline can't be made
+/// ([`note_strokes_kept`]).
+pub fn place_art(d: &mut Document, id: NodeId, mut art: Node, m: Affine) -> Result<(Node, bool)> {
     let shown = d.stored_node(id).map(|(n, _)| n.clone()).ok_or(EngineError::NoNode(id))?;
     if is_reshaped(d, &shown) {
-        return Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, Some(&shown)), StretchedStrokes::default()));
+        return Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, Some(&shown)), false));
     }
-    let strokes = if d.stored_in_clipping_path(id) { StretchedStrokes::default() } else { outline_stretched(d, &mut art, m)? };
-    Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), strokes))
+    let kept = !d.stored_in_clipping_path(id) && outline_stretched(d, &mut art, m)?;
+    Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), kept))
 }
 
 /// [`place_art`] for the art of a file that goes into `parent`, a layer or group of `d`, without a placed
 /// document that shows it first: the art looks as that of one placed there would. `clips`: it becomes the
 /// clipping path of `parent`.
-pub fn place_new_art(d: &mut Document, (parent, clips): (Option<NodeId>, bool), mut art: Node, m: Affine) -> Result<(Node, StretchedStrokes)> {
+pub fn place_new_art(d: &mut Document, (parent, clips): (Option<NodeId>, bool), mut art: Node, m: Affine) -> Result<(Node, bool)> {
     let reshaped = parent.is_some_and(|id| {
         let own = d.stored_node(id).is_some_and(|(n, _)| makes_art(n));
         own || d.stored_ancestors(id).iter().any(|n| makes_art(n))
     });
     let stays = reshaped || clips || parent.is_some_and(|id| d.stored_in_clipping_path(id));
-    let strokes = if stays { StretchedStrokes::default() } else { outline_stretched(d, &mut art, m)? };
-    Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), strokes))
-}
-
-/// What became of the strokes that an uneven placement stretches.
-#[derive(Debug, Default, PartialEq)]
-pub struct StretchedStrokes {
-    /// Whether a stroke stays one since its outline can't be made.
-    pub kept: bool,
-    /// The objects whose outlines changed the inks of a gradient along or across their strokes, and how.
-    pub inks: Vec<(NodeId, InkNotes)>,
+    let kept = !stays && outline_stretched(d, &mut art, m)?;
+    Ok((vectorcraft_engine_art::placed_as_objects(d, art, m, None), kept))
 }
 
 /// Makes outlines of the strokes in `art`, whose ids are those of `d`, that an uneven `m` stretches.
-fn outline_stretched(d: &mut Document, art: &mut Node, m: Affine) -> Result<StretchedStrokes> {
+/// Returns whether a stroke stays one since its outline can't be made.
+fn outline_stretched(d: &mut Document, art: &mut Node, m: Affine) -> Result<bool> {
     if effects::is_similarity(m) || !holds_stroke(art) {
-        return Ok(StretchedStrokes::default());
+        return Ok(false);
     }
     // The outlines stand for objects of the art, which is not in the document.
     let replacements = d.clipping_replacements.len();
-    let mut outliner =
-        Outliner { brushes: None, left: vectorcraft_doc::live::max_generated(), in_brush: false, strokes: StretchedStrokes::default() };
+    let mut outliner = Outliner { brushes: None, left: vectorcraft_doc::live::max_generated(), in_brush: false, kept: false };
     let outlined = effects::with_outlines_placed(m, || outliner.outline_art(d, art));
     d.clipping_replacements.truncate(replacements);
     outlined?;
-    Ok(outliner.strokes)
+    Ok(outliner.kept)
 }
 
 /// The warning for strokes that [`place_art`] could not make outlines of.
@@ -73,20 +65,9 @@ const STROKES_KEPT: &str =
     "strokes that are too complex to outline in a placed document with an uneven scale took the mean of its horizontal and vertical scale";
 
 /// Adds the warning to `notes`, once, when [`place_art`] `kept` strokes.
-pub(crate) fn note_strokes_kept(notes: &mut Vec<String>, kept: bool) {
+pub fn note_strokes_kept(notes: &mut Vec<String>, kept: bool) {
     if kept && !notes.iter().any(|n| n == STROKES_KEPT) {
         notes.push(STROKES_KEPT.into());
-    }
-}
-
-/// Adds the warnings about `strokes` that [`place_art`] or [`place_new_art`] gave to `notes`, each once.
-pub fn note_strokes(notes: &mut Vec<String>, strokes: &StretchedStrokes) {
-    note_strokes_kept(notes, strokes.kept);
-    let inks = strokes.inks.iter().fold(InkNotes::default(), |all, (_, inks)| all.and(*inks));
-    for warning in inks.warnings() {
-        if !notes.iter().any(|n| n == warning) {
-            notes.push(warning.into());
-        }
     }
 }
 
@@ -135,8 +116,8 @@ struct Outliner {
     left: usize,
     /// Whether the strokes are those in the art of a brush, where a stroke with a brush stays.
     in_brush: bool,
-    /// What became of the strokes.
-    strokes: StretchedStrokes,
+    /// Whether the outline of a stroke could not be made.
+    kept: bool,
 }
 
 impl Outliner {
@@ -148,7 +129,7 @@ impl Outliner {
         collect(art, PaintScope::default(), false, &mut strokes);
         if !strokes.is_empty() {
             let before = art.count_with_masks();
-            self.strokes.kept |= before_stored(d, art, &|n| strokes.contains(&n.id), true, self.left);
+            self.kept |= before_stored(d, art, &|n| strokes.contains(&n.id), true, self.left);
             self.left = self.left.saturating_sub(art.count_with_masks().saturating_sub(before));
         }
         self.outline_in(d, art, PaintScope::default())
@@ -210,19 +191,17 @@ impl Outliner {
             // The strokes paint nothing.
             Ok(Ok(None)) => return Ok(None),
             Ok(Err(_)) | Err(_) => {
-                self.strokes.kept = true;
+                self.kept = true;
                 return Ok(None);
             }
         };
         let added = outlined.count_with_masks().saturating_sub(n.count_with_masks());
         let Some(left) = self.left.checked_sub(added) else {
-            self.strokes.kept = true;
+            self.kept = true;
             return Ok(None);
         };
         self.left = left;
-        if inks != InkNotes::default() {
-            self.strokes.inks.push((n.id, inks));
-        }
+        note_stroke_inks(n.id, inks);
         crate::wraps::note_dropped(outlined.take_text_wrap(n));
         outlined.id = n.id;
         if brushed(n) && holds_stroke(&outlined) {

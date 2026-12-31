@@ -418,9 +418,9 @@ fn new_art_in_a_reshaped_group_or_for_a_clipping_path_keeps_its_strokes() {
         let n = frame(&mut d);
         let art = Node::group(d.alloc_id(), vec![Arc::new(n)]);
         let stretch = Affine::scale_non_uniform(0.5, 2.0);
-        let (placed, strokes) = vectorcraft_flatten::placed::place_new_art(&mut d, (Some(layer), clips), art, stretch).unwrap();
+        let (placed, kept) = vectorcraft_flatten::placed::place_new_art(&mut d, (Some(layer), clips), art, stretch).unwrap();
         d.insert(Some(layer), usize::MAX, placed).unwrap();
-        assert_eq!((tally(&d).strokes, strokes.kept), (usize::from(clips), false), "clipping path: {clips}");
+        assert_eq!((tally(&d).strokes, kept), (usize::from(clips), false), "clipping path: {clips}");
     }
 }
 

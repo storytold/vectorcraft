@@ -12,7 +12,7 @@ use super::analysis::{OutlineOutput, draws_nothing_at_opacity};
 use super::apply::{EFFECT_INCOMPLETE, paints_stroke, stroked};
 use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Rect, Result, effects};
-use crate::gradient_inks::{InkNotes, in_one_set};
+use crate::gradient_inks::{InkNotes, in_one_set, noting_stroke_inks};
 use crate::placed::{box_nodes, expand_read};
 use crate::symbols::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 
@@ -78,11 +78,11 @@ pub struct Files {
     nested: Vec<String>,
     /// A file's art nested too deep, even if its placed document's frame does not show on the pages.
     pub(super) nested_anywhere: bool,
-    /// What outlining the strokes that uneven placements stretch changed about the inks of their gradients.
-    pub(super) stroke_inks: InkNotes,
     /// When pages are set, `nested` reports only files whose placed document's frame shows on those pages, and
-    /// `stroke_inks` only strokes that show on them. With `None`, both report files regardless of where they show.
+    /// `inks` only strokes that show on them. With `None`, both report files regardless of where they show.
     pub(super) pages: Option<Vec<Rect>>,
+    /// What outlining strokes in the files' art changed about their inks, for those that show on the pages.
+    pub(super) inks: InkNotes,
 }
 
 impl Default for Files {
@@ -109,8 +109,8 @@ impl Files {
             left: MAX_EXPAND_NODES as u64,
             nested: vec![],
             nested_anywhere: false,
-            stroke_inks: InkNotes::default(),
             pages: None,
+            inks: InkNotes::default(),
         }
     }
 
@@ -141,21 +141,21 @@ impl Files {
         Ok(())
     }
 
-    /// Adds what outlining the objects in `inks`, in the art of the opened file `id`, changed about the inks of
-    /// their strokes. When pages are set, only an object that shows on one of them counts. The whole art stands
-    /// for an object that isn't in it under its own id, such as one in an opacity mask.
-    fn note_stroke_inks(&mut self, d: &Document, id: NodeId, inks: Vec<(NodeId, InkNotes)>) {
-        for (stroke, inks) in inks {
-            let all = self.stroke_inks.and(inks);
-            if all == self.stroke_inks {
+    /// Adds what outlining `strokes`, those of objects in the art `id` of a file, changed about their inks. When
+    /// pages are set, the stroke must show on one of them.
+    fn note_inks(&mut self, d: &Document, id: NodeId, strokes: Vec<(NodeId, InkNotes)>) {
+        for (stroke, inks) in strokes {
+            let all = self.inks.and(inks);
+            if all == self.inks {
                 continue;
             }
             let shows = self.pages.as_deref().is_none_or(|pages| {
-                let id = if d.node(stroke).is_some() { stroke } else { id };
-                d.is_visible(id) && d.node(id).is_some_and(|n| !OutlineOutput::new(pages, d, id).misses_with_masks(d, n))
+                // Art of an opacity mask shows where the file's art does.
+                let shown = if d.node(stroke).is_some() { stroke } else { id };
+                d.is_visible(shown) && d.node(shown).is_some_and(|n| !OutlineOutput::new(pages, d, shown).misses_with_masks(d, n))
             });
             if shows {
-                self.stroke_inks = all;
+                self.inks = all;
             }
         }
     }
@@ -388,13 +388,14 @@ impl Files {
         let placed = self.pages.is_some().then(|| n.clone());
         let planned = (n.count_with_masks() as u64).saturating_sub(1) + made;
         let mut notes = vec![];
-        // Nothing flattens the outlines of the strokes that the placement stretches after this.
-        if let Some(inks) = in_one_set(|| expand_read(d, id, &read, boxed, &mut notes, C))? {
+        // Nothing flattens the outlines that this makes of strokes.
+        let (expanded, strokes) = noting_stroke_inks(|| in_one_set(|| expand_read(d, id, &read, boxed, &mut notes, C)));
+        if expanded? {
             // Paths whose effects can't follow the placement are the art of the effects now.
             let more = d.node(id).map_or(0, |n| (n.count_with_masks() as u64).saturating_sub(planned));
             let left = left.checked_sub(more).ok_or_else(too_many)?;
             self.note_nested(d, id, placed, notes)?;
-            self.note_stroke_inks(d, id, inks);
+            self.note_inks(d, id, strokes);
             self.left = left;
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);

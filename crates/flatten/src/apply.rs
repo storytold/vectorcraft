@@ -7926,8 +7926,8 @@ fn put_plan(
         let options = (o, plan.output_regions.as_deref());
         ids.push(d.keep_envelope_sources(&enveloped, |d| outline_kept(d, &brushes, k, options, &mut live_clips, &outlined_text, applied))?);
     }
+    applied.inks = applied.inks.and(files.inks);
     applied.nested_anywhere = files.nested_anywhere;
-    applied.inks = applied.inks.and(files.stroke_inks);
     applied.nested = files.into_nested();
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());

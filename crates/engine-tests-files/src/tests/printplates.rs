@@ -1859,21 +1859,22 @@ fn a_flattened_gradient_stroke_becomes_one_set_of_meshes_in_its_colors() {
         let origin = doc.artboards[0].rect.origin();
         Renderer::new().render_region(doc, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true)
     };
-    let dir = Folder::new("flattened-gradient-strokes");
-    for (color_mode, placed) in [("rgb", false), ("cmyk", false), ("rgb", true), ("cmyk", true)] {
-        let mode = if placed { format!("{color_mode}, placed") } else { color_mode.to_owned() };
-        let mut s = two_inks(color_mode);
-        let stroke = |s: &mut Session| gradient_stroke(s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
-        let id = if placed {
-            let mut source = two_inks(color_mode);
-            stroke(&mut source);
-            place_stretched(&mut s, &mut source, &dir.file(&format!("{color_mode}.vectorcraft")), 100.0)
-        } else {
-            let id = stroke(&mut s);
-            run(&mut s, "object.flattenTransparency", json!({}));
-            assert!(matches!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind, NodeKind::Path { .. }), "{mode}: the opaque stroke stays");
-            id
-        };
+    let dir = Folder::new("placed-gradient-stroke");
+    for (mode, placed) in [("rgb", false), ("cmyk", false), ("rgb", true), ("cmyk", true)] {
+        let mut s = two_inks(mode);
+        let mut id = gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        if placed {
+            // An uneven scale turns the strokes of a placed file into outlines.
+            let src = dir.file(&format!("{mode}.vectorcraft"));
+            save(&mut s, &src);
+            s = two_inks(mode);
+            id = run(&mut s, "file.place", json!({"path": src, "at": [100, 100]}))["ids"][0].as_u64().unwrap();
+            run(&mut s, "object.scale", json!({"sx": 50, "sy": 100}));
+        }
+        let mode = if placed { format!("{mode}, placed") } else { mode.to_owned() };
+        run(&mut s, "object.flattenTransparency", json!({}));
+        let kind = s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind.clone();
+        assert!(matches!(kind, NodeKind::Path { .. } | NodeKind::PlacedDocument(_)), "{mode}: the opaque stroke stays");
         let before = drawn(&s.doc().unwrap().doc);
         let settings = json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true}});
         let file = run(&mut s, "document.exportPdf", settings);

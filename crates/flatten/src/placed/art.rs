@@ -9,9 +9,6 @@ use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_engine_base::{EngineError, Result, bad};
 
-use super::StretchedStrokes;
-use crate::gradient_inks::InkNotes;
-
 /// `nodes` as one group, clipped to `clip` (its own ids: what drawing reads).
 pub fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     let mut children: Vec<Arc<Node>> = nodes.into_iter().map(Arc::new).collect();
@@ -41,8 +38,8 @@ fn editable_art(
         children.insert(0, Arc::new(crate::placed::clip_path(d.alloc_id(), r)));
     }
     let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
-    let (art, strokes) = crate::placed::place_art(d, id, art, m)?;
-    Ok(EditableArt { art, renamed, strokes, random_blend_refused: random_blend_refused || definition_blend_refused })
+    let (art, strokes_kept) = crate::placed::place_art(d, id, art, m)?;
+    Ok(EditableArt { art, renamed, strokes_kept, random_blend_refused: random_blend_refused || definition_blend_refused })
 }
 
 /// A placed document's art as a group of another document ([`editable_art`]).
@@ -51,8 +48,8 @@ struct EditableArt {
     art: Node,
     /// The keys of placed documents and images that changed ([`crate::placed::adopt::adopt`]).
     renamed: BTreeMap<String, String>,
-    /// What became of the stretched strokes ([`crate::placed::place_art`]).
-    strokes: StretchedStrokes,
+    /// Whether a stretched stroke could not become an outline ([`crate::placed::place_art`]).
+    strokes_kept: bool,
     /// Whether a blend's random keys stayed live ([`crate::placed::settle_random`]).
     random_blend_refused: bool,
 }
@@ -78,28 +75,19 @@ pub fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 {
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
 /// before. Art that nests too deep in `d` is merged or left out, as the engine's `expand` does, and
-/// `notes` get what was done, each once. `None` when the art has no size to be placed by, and otherwise
-/// what outlining its stretched strokes changed about the inks of their gradients
-/// ([`StretchedStrokes::inks`]).
-pub fn expand_read(
-    d: &mut Document,
-    id: NodeId,
-    read: &ReadDocument,
-    boxed: bool,
-    notes: &mut Vec<String>,
-    cmd: &str,
-) -> Result<Option<Vec<(NodeId, InkNotes)>>> {
+/// `notes` get what was done, each once. → whether the art has a size to be placed by.
+pub fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, notes: &mut Vec<String>, cmd: &str) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let NodeKind::PlacedDocument(p) = &n.kind else { return Err(bad(cmd, format!("object {} is not a placed document", id.0))) };
-    let Some(m) = p.art_xf(read.frame) else { return Ok(None) };
+    let Some(m) = p.art_xf(read.frame) else { return Ok(false) };
     // The art as read is one group, clipped to the frame by its clipping path unless the art's
     // bounds are shown.
     let clips = read.art.clips();
     let nodes: Vec<Node> = read.art.children_over_clipping_path().skip(usize::from(clips)).map(|n| Node::clone(n)).collect();
     // Threaded frames stay apart: a thread would flow again.
-    let EditableArt { mut art, renamed, strokes, random_blend_refused } =
+    let EditableArt { mut art, renamed, strokes_kept, random_blend_refused } =
         editable_art(d, id, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
-    super::strokes::note_strokes_kept(notes, strokes.kept);
+    crate::placed::note_strokes_kept(notes, strokes_kept);
     crate::placed::note_random_blend_refused(notes, random_blend_refused);
     d.keep_placed_reads_of(read, &renamed);
     if boxed && box_nodes(p, read) > 0 {
@@ -124,5 +112,5 @@ pub fn expand_read(
     }
     vectorcraft_render::effects::settle_object_pieces(d, &mut out, crate::analysis::in_clipping_path(d, id));
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
-    Ok(Some(strokes.inks))
+    Ok(true)
 }
