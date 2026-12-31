@@ -599,6 +599,8 @@ mod tests_plugin_import;
 mod tests_plugin_tool;
 #[cfg(test)]
 mod tests_raster_formats;
+#[cfg(test)]
+mod tests_tool_reset;
 
 #[cfg(test)]
 mod tests_custom_rows;

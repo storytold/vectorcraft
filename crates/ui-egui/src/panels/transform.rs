@@ -322,7 +322,10 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<(Point, bool)> {
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let shown = drawn_object(&st.doc, *id)?;
-    let (flat, projected) = st.doc.instance_registration_points(&shown, &st.doc.symbol_boxes())?;
+    if !matches!(shown.kind, NodeKind::SymbolInstance { .. }) {
+        return None;
+    }
+    let (flat, projected) = st.doc.instance_registration_points(&shown, st.doc.node_boxes().of(&shown))?;
     Some((projected.unwrap_or(flat), projected.is_some() && st.selection.anchors.is_empty()))
 }
 

@@ -18,7 +18,7 @@ use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Knockout, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 
-use super::super::{Clipboard, SymbolOptions};
+use super::super::{Clipboard, SymbolOptions, id_above};
 use super::budget::{NoRoom, SymbolBudget, paint_weight, weight};
 use super::images::ImageFiles;
 use super::text;
@@ -975,9 +975,7 @@ impl<'a> Writer<'a> {
         let shows = self.symbols.room_for(&self.doc, n).ok()? > 0;
         let placed = holds_placed_document(n);
         let mut doc = self.doc.clone();
-        let mut top = 0;
-        n.walk(&mut |c| top = top.max(c.id.0));
-        let mut layer = Node::layer(vectorcraft_doc::NodeId(top.saturating_add(1)), "Fallback", vectorcraft_doc::LayerColor::Preset(0));
+        let mut layer = Node::layer(id_above(std::slice::from_ref(n), 0), "Fallback", vectorcraft_doc::LayerColor::Preset(0));
         layer.children_mut()?.push(Arc::new(n.clone()));
         doc.layers = vec![Arc::new(layer)];
         doc.fix_next_id();
