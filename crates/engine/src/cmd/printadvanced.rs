@@ -468,6 +468,8 @@ struct OutlineDepth<'a> {
     // perspective on their planes itself, outside the live objects in it (`in_live`).
     in_envelope: bool,
     in_live: bool,
+    // [`Surroundings::painted_in_envelope`].
+    painted_in_envelope: bool,
     // What becomes of type frames that only Crop Marks draw.
     frames: MarkedFrames,
     // A symbol instance around the art puts it on its plane.
@@ -486,6 +488,7 @@ impl OutlineDepth<'_> {
             clip_groups: None,
             in_envelope: self.in_envelope,
             in_live: self.in_live,
+            painted_in_envelope: self.painted_in_envelope,
             frames: self.frames,
             on_plane: self.on_plane,
             type_use: self.type_use,
@@ -503,6 +506,9 @@ impl OutlineDepth<'_> {
 struct Surroundings {
     /// An envelope bends the outlines later.
     in_envelope: bool,
+    /// Between the innermost such envelope and the object, a group has a fill or stroke of its own
+    /// ([`painted_in_envelope`]).
+    painted_in_envelope: bool,
     /// What the objects around the object draw from the type in it.
     type_use: TypeUse,
     /// The object is in a repeat, which can scale its copies.
@@ -705,12 +711,19 @@ fn paints_own(node: &Node, around: Surroundings) -> bool {
     !kept && !around.painted_around && effects::has_own_paint(node)
 }
 
+/// Does a group in the envelope around the members of `node` paint them with a fill or stroke of its own?
+/// `painted` says so for `node` itself, and `in_envelope` whether an envelope is around it.
+fn painted_in_envelope(node: &Node, in_envelope: bool, painted: bool) -> bool {
+    !matches!(node.kind, NodeKind::Envelope { .. }) && (painted || (in_envelope && effects::has_own_paint(node)))
+}
+
 impl Surroundings {
     /// Those of an artwork root of the document, a layer or stored art, which can be in a knockout group
     /// (`knockout`).
     fn root(is_layer: bool, knockout: bool) -> Self {
         Self {
             in_envelope: false,
+            painted_in_envelope: false,
             type_use: if is_layer { TypeUse::Page } else { TypeUse::Faces },
             in_repeat: false,
             frames: MarkedFrames::Members,
@@ -727,6 +740,7 @@ impl Surroundings {
         let (frames, left_out) = self.frames.in_members_of(node, false);
         let members = Self {
             in_envelope: self.in_envelope || matches!(node.kind, NodeKind::Envelope { .. }),
+            painted_in_envelope: painted_in_envelope(node, self.in_envelope, self.painted_in_envelope),
             type_use: self.type_use.in_members_of(doc, node, self.in_envelope),
             in_repeat: self.in_repeat || matches!(node.kind, NodeKind::Repeat(_)),
             frames,
@@ -973,13 +987,14 @@ impl<'a> CharacterOutlines<'a> {
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
             // With `in_live`, objects in perspective are put on their planes here, and the envelope bends the result.
-            let Surroundings { in_envelope, frames, type_use, .. } = around;
+            let Surroundings { in_envelope, painted_in_envelope, frames, type_use, .. } = around;
             let depth = OutlineDepth {
                 remaining: depth,
                 slice_levels: 0,
                 clip_groups: None,
                 in_envelope,
                 in_live: in_envelope,
+                painted_in_envelope,
                 frames,
                 on_plane: false,
                 type_use,
@@ -1197,6 +1212,7 @@ impl<'a> CharacterOutlines<'a> {
             // The enclosing group and the cell group each take one of the source object's levels.
             depth.slice_levels += 2;
         }
+        depth.painted_in_envelope = painted_in_envelope(node, depth.in_envelope, depth.painted_in_envelope);
         depth.in_envelope |= matches!(node.kind, NodeKind::Envelope { .. });
         let flat = depth.leaves_flat();
         // Live objects are made from art that is on its plane.
@@ -1380,7 +1396,15 @@ impl<'a> CharacterOutlines<'a> {
             let frames = MarkedFrames::here();
             // The caller makes the art of type from its outlines. It bends the type in an instance as other type.
             let type_use = depth.type_use.in_inline_graphics().or_shapes(!instance);
-            let depth = OutlineDepth { in_envelope: true, in_live: false, frames, type_use, ..depth.descend(levels, slice_levels) };
+            // The groups between the envelope and `node` are not known here, so they count as painting it.
+            let depth = OutlineDepth {
+                in_envelope: true,
+                in_live: false,
+                painted_in_envelope: true,
+                frames,
+                type_use,
+                ..depth.descend(levels, slice_levels)
+            };
             // An envelope or a geometry effect reshapes the outlines as the canvas does, with a fill and
             // stroke on one path.
             let _shapes = effects::TypeOnOnePath::enter();
@@ -1521,9 +1545,10 @@ impl<'a> CharacterOutlines<'a> {
         }
         let mut group = Node::group(node.id, vec![placed]);
         group.bbox_angle = node.bbox_angle;
-        if !depth.in_envelope {
-            // The fills and strokes of the groups around the instance do not paint its art. Those in an
-            // envelope do, as it bends the instance as plain art.
+        if !depth.painted_in_envelope {
+            // The fills and strokes of the groups around the instance do not paint its art. Those of a group
+            // in an envelope do, as the envelope bends the instance as plain art. The mark cannot tell that
+            // group from one around the envelope, which then paints the art too.
             group.extras_mut().symbol_art = true;
         }
         Ok(Some(group))

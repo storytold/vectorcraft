@@ -4454,7 +4454,8 @@ fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_
 
 /// The fill of a group or layer in the document paints the region that clipping type in it clips to, and
 /// not the frame and the character strokes that the type paints beside its clip group. It paints nothing for
-/// symbol instances, as on the canvas. The outlines have ids of their own.
+/// symbol instances, as on the canvas, except for those that an envelope around the group bends. The outlines
+/// have ids of their own.
 #[test]
 fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fills() {
     use vectorcraft_doc::{Effect, RepeatSpec};
@@ -4504,6 +4505,21 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
         let group = in_group(doc);
         print_envelope(doc, vec![Arc::new(group)], 55.0)
     }
+    fn clip_instance(doc: &mut Document) -> Node {
+        let clip = stroked_clip(doc);
+        define(doc, "Clip symbol", clip);
+        instance(doc, "First", "Clip symbol", Affine::IDENTITY)
+    }
+    fn in_bent_instance(doc: &mut Document) -> Node {
+        let placed = clip_instance(doc);
+        let bent = print_envelope(doc, vec![Arc::new(placed)], 55.0);
+        filled(doc, vec![bent])
+    }
+    fn in_bent_group_of_an_instance(doc: &mut Document) -> Node {
+        let placed = clip_instance(doc);
+        let group = filled(doc, vec![placed]);
+        print_envelope(doc, vec![Arc::new(group)], 55.0)
+    }
     fn in_repeat(doc: &mut Document) -> Node {
         let clip = stroked_clip(doc);
         let copies = repeat(doc, clip);
@@ -4519,6 +4535,8 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
         ("a filled group in a repeat", in_repeated_group, 1),
         ("a filled group with a Transform effect in a repeat", in_repeated_moved_group, 1),
         ("a filled group in an envelope", in_envelope, 1),
+        ("a symbol instance in an envelope in a filled group", in_bent_instance, 0),
+        ("a symbol instance in a filled group in an envelope", in_bent_group_of_an_instance, 1),
         ("a repeat in a filled group", in_repeat, 9),
     ];
     for (what, art, regions) in cases {
