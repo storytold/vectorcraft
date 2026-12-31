@@ -45917,8 +45917,8 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends whose key objects have linear or radial gradient fills are written live without the warning
 /// for blends, and their steps have the same bounds and the same colors once they are read back: two
-/// gradients, a gradient and a color, gradients along a spine that turns the steps, and those of a
-/// compound path.
+/// gradients, a gradient and a color, gradients along a bent spine that turns the steps and the
+/// gradients on them, and those of a compound path.
 #[test]
 fn blends_of_gradient_fills_come_back_live() {
     // GUARDS: a blend with a gradient fill in a key object opened as its steps.
@@ -45945,7 +45945,15 @@ fn blends_of_gradient_fills_come_back_live() {
         n.transform(Affine::translate((x, 100.0)), false);
         Arc::new(n)
     });
-    let along = BlendSpec { orientation: BlendOrientation::AlignToPath, ..three() };
+    // From the first key 150 pt to the right, then down to the last one. The middle step, half way
+    // along, is on the second part.
+    let bent = [(30.0, 150.0), (180.0, 150.0), (230.0, 350.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let along = BlendSpec {
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(PathData::single(craft_geom::SubPath::polyline(&bent, false))),
+        key_anchors: vec![0, 2],
+        ..three()
+    };
     for (what, keys, spec) in [("linear", linear, three()), ("mixed", mixed, three()), ("turned", turned, along), ("rings", rings.to_vec(), three())]
     {
         let n = named(blend_of(&mut doc, keys, spec), what);
@@ -45966,11 +45974,23 @@ fn blends_of_gradient_fills_come_back_live() {
             other => panic!("{other:?}"),
         }
     };
+    let steps = |n: &Node| match &n.kind {
+        NodeKind::Blend { children, spec } => vectorcraft_doc::blend::blend_expand(children, spec),
+        other => panic!("{other:?}"),
+    };
+    let angle = |n: &Node| match n.appearance.fill_paint() {
+        Paint::Gradient(g) => g.resolve(n.geometric_bounds().unwrap()).angle_deg(),
+        other => panic!("{other:?}"),
+    };
+    // The middle step of the third blend turns as the second part of its spine does, clockwise.
+    let down = 200.0_f64.atan2(50.0).to_degrees();
+    for (whose, n) in [("drawn", &ours[2]), ("read", &theirs[2])] {
+        let laid = steps(n);
+        assert_eq!(laid.len(), 5, "{whose}");
+        let turn = angle(&laid[2]) - angle(&laid[0]);
+        assert!((turn + down).abs() < 0.1, "{whose}: {turn} degrees");
+    }
     for (a, b) in ours.iter().zip(&theirs) {
-        let steps = |n: &Node| match &n.kind {
-            NodeKind::Blend { children, spec } => vectorcraft_doc::blend::blend_expand(children, spec),
-            other => panic!("{other:?}"),
-        };
         let what = format!("{:?}", a.name);
         let (want, got) = (steps(a), steps(b));
         assert_same_objects(&got, &want, &what);
@@ -45981,6 +46001,76 @@ fn blends_of_gradient_fills_come_back_live() {
             assert!(near, "{what}, object {i}: {g:?} for {w:?}");
         }
     }
+}
+
+/// A blend with one step between two squares with one gradient fill comes back live, also with 64
+/// stops. It is written as its steps where the gradient has 65 stops, a stop linked to a swatch, a
+/// midpoint off center, repeats, is dithered, or is half a point long or half a point across. So are
+/// blends of a square with a gradient and a group, and of gradients that fit their objects where the
+/// step's own fit is not halfway between them: at two angles, and radial ones on objects of other
+/// proportions.
+#[test]
+fn blends_of_gradient_fills_past_the_limits_are_written_as_their_steps() {
+    use vectorcraft_color::gradient::{GradientGeom, GradientSpread};
+    type Change = fn(&mut GradientPaint);
+    fn stops(count: u8) -> Vec<GradientStop> {
+        (0..count)
+            .map(|i| {
+                let t = f32::from(i) / f32::from(count - 1);
+                GradientStop::new(t, Color::rgb(1.0 - t, 0.0, t))
+            })
+            .collect()
+    }
+    /// On the first square, from (30, 30), `length` to the right.
+    fn placed(length: f64, aspect: f64) -> Option<GradientGeom> {
+        let start = craft_geom::Point::new(30.0, 30.0);
+        Some(GradientGeom { start, end: craft_geom::Point::new(30.0 + length, 30.0), aspect, focal: None })
+    }
+    let red_to_blue = |kind: GradientKind| GradientPaint::new(Gradient::new(kind, stops(2)));
+    let filled = |doc: &mut Document, at: Rect, g: GradientPaint| {
+        let look = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(at), look))
+    };
+    let one = || BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() };
+    let squares = [Rect::new(20.0, 20.0, 40.0, 40.0), Rect::new(120.0, 20.0, 140.0, 40.0)];
+    let changes: [(&str, Change); _] = [
+        ("live", |_| {}),
+        ("live", |g| g.gradient.stops = stops(64)),
+        ("65 stops", |g| g.gradient.stops = stops(65)),
+        ("a stop linked to a swatch", |g| g.gradient.stops[0].swatch = Some("Brand".into())),
+        ("a midpoint off center", |g| g.gradient.stops[0].midpoint = 0.3),
+        ("a gradient that repeats", |g| (g.gradient.spread, g.gradient.repeats) = (GradientSpread::Repeat, 3)),
+        ("a dithered gradient", |g| g.gradient.dither = true),
+        ("a gradient half a point long", |g| g.geom = placed(0.5, 1.0)),
+        ("a radial gradient half a point across", |g| (g.gradient.kind, g.geom) = (GradientKind::Radial, placed(10.0, 0.05))),
+    ];
+    for (what, change) in changes {
+        let mut first = red_to_blue(GradientKind::Linear);
+        change(&mut first);
+        let mut second = first.clone();
+        second.transform(Affine::translate((100.0, 0.0)));
+        written_as_steps(what, &|doc: &mut Document| {
+            doc.swatches.push(Swatch { name: "Brand".into(), paint: solid(Color::rgb(1.0, 0.0, 0.0)), global: true, spot: false });
+            let keys = vec![filled(doc, squares[0], first.clone()), filled(doc, squares[1], second.clone())];
+            blend_of(doc, keys, one())
+        });
+    }
+    written_as_steps("a gradient and a group", &|doc: &mut Document| {
+        let member = key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 1.0, 0.0));
+        let held = Arc::new(Node::group(doc.alloc_id(), vec![member]));
+        let keys = vec![filled(doc, squares[0], red_to_blue(GradientKind::Linear)), held];
+        blend_of(doc, keys, one())
+    });
+    written_as_steps("fitted gradients at two angles", &|doc: &mut Document| {
+        let upright = GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) };
+        let keys = vec![filled(doc, squares[0], red_to_blue(GradientKind::Linear)), filled(doc, squares[1], upright)];
+        blend_of(doc, keys, one())
+    });
+    written_as_steps("fitted radial gradients on a tall and a wide key", &|doc: &mut Document| {
+        let boxes = [Rect::new(20.0, 20.0, 40.0, 60.0), Rect::new(120.0, 30.0, 160.0, 50.0)];
+        let keys = boxes.map(|at| filled(doc, at, red_to_blue(GradientKind::Radial)));
+        blend_of(doc, keys.into(), one())
+    });
 }
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as

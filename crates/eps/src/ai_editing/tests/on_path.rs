@@ -306,13 +306,23 @@ fn a_shadowed_group_written_again_without_its_effect_stays_an_object_on_its_path
     }
 }
 
-/// A path with a Warp on its fill or on its stroke stays an object on its path, with the Warp live.
+/// A path with a Warp on its fill or on its stroke stays an object on its path, with the Warp live. So
+/// does one with a Warp of the earlier map that has no bend or is hidden.
 #[test]
 fn a_warped_path_stays_an_object_on_its_path() {
     let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    // GUARDS: a path with one of these was written as its drawn look, without the Warp.
+    let flat = || earlier_warp("warp.arc", serde_json::json!({"bend": 0.0}));
+    let hidden = || Effect { visible: false, ..earlier_warp("warp.arc", serde_json::json!({"bend": 40.0})) };
     let fill = || AppearanceItem::Fill(FillLayer::new(solid(LEAF)));
     let stroke = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0));
-    for (what, items) in [("on a fill", vec![with_effect(fill(), arc())]), ("on a stroke", vec![fill(), with_effect(stroke(), arc())])] {
+    let looks = [
+        ("on a fill", vec![with_effect(fill(), arc())]),
+        ("on a stroke", vec![fill(), with_effect(stroke(), arc())]),
+        ("of the earlier map without a bend", vec![with_effect(fill(), flat())]),
+        ("of the earlier map, hidden", vec![with_effect(fill(), hidden())]),
+    ];
+    for (what, items) in looks {
         let mut doc = Document::new(200.0, 200.0);
         let path = spine(&mut doc, bend());
         let mut members = tags(&mut doc);

@@ -47,7 +47,7 @@ pub(in crate::ai_editing) const DEFINITION_STYLES: &str = "on a large canvas, ob
 pub(in crate::ai_editing) const FOLDED_STYLES: &str = "objects in the opacity masks of patterns written as one repeat of their tiles are written without an art style in the editing data for other apps: a plain fill and stroke stay editable, but live effects and stacks of fills and strokes no longer stay together as one editable style";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp that shows and bends is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const MASK_COMPARISONS: &str = "objects in opacity masks whose effects or dashes are compared with artboards when the file is opened are written as their drawn look, without live effects, in the editing data for other apps past the 2,048 comparisons with artboards that they share with envelopes, images, paths and type, and once the effects compared with drawn looks have made 8 million points or 32 million lines";
@@ -6609,6 +6609,33 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
+    /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which
+    /// changes the outlines of its members.
+    #[test]
+    fn a_group_takes_an_art_style_around_a_repeat_of_plain_art() {
+        use craft_geom::shapes;
+        let square = |size: f64, fills: usize| {
+            let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+            let look = Appearance { items: vec![fill; fills], ..Appearance::default() };
+            Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+        };
+        let grid = |fills: usize| RepeatSpec::grid(vec![square(5.0, fills)], 8.0, 12.0);
+        let shadow = ("stylize.dropShadow", serde_json::json!({}));
+        let offset = ("path.offsetPath", serde_json::json!({"offset": 3.0}));
+        let cases = [
+            ("a grid", grid(1), &shadow, true),
+            ("a grid of a square with two fills", grid(2), &shadow, false),
+            ("a Repeater", RepeatSpec::repeater(vec![square(5.0, 1)], square(50.0, 1)), &shadow, false),
+            ("a grid, with an Offset Path", grid(1), &offset, false),
+        ];
+        for (what, repeat, (effect, params), styled) in cases {
+            let mut n = Node::group(NodeId(2), vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeat)))]);
+            n.appearance.effects = vec![vectorcraft_effects::new_effect(effect, params).unwrap()];
+            assert_eq!(styled_group(&n, true), styled, "{what}");
+        }
+    }
 
     /// Only a written live brush style warns that its drawn look omits the fade.
     #[test]
