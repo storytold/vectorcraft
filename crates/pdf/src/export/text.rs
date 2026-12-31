@@ -143,36 +143,46 @@ impl Exporter<'_> {
             let fill = &run.style.fill;
             // Colour bitmap glyphs (emoji) real text doesn't write: all of them, or those it leaves.
             let mut images: Option<Vec<usize>> = None;
+            let mut as_outlines = false;
             let overprint = PaintOverprint::Character(run.style.overprint_fill);
             overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
                 s.push_transform(&text_space);
-                // The outlines left to fill as paths: all of them, or those real text leaves.
-                let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
-                    Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
-                        images = Some(unwritten);
-                        left.extend(run_bars.iter());
-                        if faded.is_some() {
-                            faded_rest.extend(left.iter());
-                            left = BezPath::new();
-                        }
-                        Cow::Owned(left)
-                    }
-                    None if fill.is_none() => Cow::Borrowed(outlined.fill()),
-                    None => Cow::Borrowed(outlined.fill_with_stroke()),
-                };
-                let style = (1.0, BlendMode::Normal, overprint);
-                let rule = krilla::paint::FillRule::NonZero;
                 let page = text_page.unwrap_or(page);
-                if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
-                    && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
-                {
-                    if let Some(paint) = ex.paint(s, fill, layout.bounds) {
-                        ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
-                    } else {
-                        ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
-                    }
-                }
+                as_outlines = ex.fills_outlines(fill, glyphs.of(i).map(|(_, g)| g));
+                ex.without_ink(
+                    s,
+                    fill,
+                    |ex, ms, g| ex.fade(ms, g, layout.bounds, outlined.fill().bounding_box(), true, page),
+                    |ex, s, fill| {
+                        // The outlines left to fill as paths: all of them, or those real text leaves.
+                        let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !as_outlines) {
+                            Some(text) => {
+                                let (mut left, unwritten) =
+                                    ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, shown, Some(false), faded.is_some());
+                                images = Some(unwritten);
+                                left.extend(run_bars.iter());
+                                if faded.is_some() {
+                                    faded_rest.extend(left.iter());
+                                    left = BezPath::new();
+                                }
+                                Cow::Owned(left)
+                            }
+                            None if fill.is_none() => Cow::Borrowed(outlined.fill()),
+                            None => Cow::Borrowed(outlined.fill_with_stroke()),
+                        };
+                        let style = (1.0, BlendMode::Normal, overprint);
+                        let rule = krilla::paint::FillRule::NonZero;
+                        if let Some(path) = ex.art_path(s, &outlines, 0.0, shown.filter(|_| ex.paint_shows(fill, 1.0)))
+                            && !ex.area(s, (&path, &outlines), rule, fill, style, layout.bounds, outlines.bounding_box(), true, page)
+                        {
+                            if let Some(paint) = ex.paint(s, fill, layout.bounds) {
+                                ex.fill_path(s, (&outlines, &path), Fill { paint, opacity: NormalizedF32::ONE, rule }, opaque_paint(fill), page);
+                            } else {
+                                ex.paint_past_limits(s, fill, outlines.bounding_box(), shown);
+                            }
+                        }
+                    },
+                );
                 s.pop();
             });
             // They paint themselves, whatever the fill.
@@ -192,11 +202,11 @@ impl Exporter<'_> {
             }
             s.pop();
             // Characters with neither fill nor stroke (a scanned page's recognized text), or whose
-            // fill is drawn as art (a dithered gradient's image, a pattern: outlines, not text),
+            // fill is drawn as art ([`Self::fills_outlines`]: a dithered gradient's image, a pattern),
             // are still text: written invisible (rendering mode 3), so they can still be selected
             // and searched.
             let unpainted = fill.is_none() && !run.style.has_stroke();
-            if let Some(text) = plain.as_deref().filter(|_| unpainted || self.area_paint(fill, true)) {
+            if let Some(text) = plain.as_deref().filter(|_| unpainted || as_outlines) {
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
@@ -271,6 +281,26 @@ impl Exporter<'_> {
         if let Some(outer) = outer {
             self.end_tag(s, outer, n.id, t, &layout);
         }
+    }
+
+    /// Whether `fill` fills the outlines of a run's characters (`glyphs`), over which they are written as
+    /// invisible text: an area paint ([`Self::area_paint`]), or a gradient without ink drawn through a soft
+    /// mask ([`Self::without_ink`]) in a run with color glyphs. Those paint themselves, whatever the fill, so
+    /// they are drawn after the outlines and not as text in that mask.
+    fn fills_outlines<'g>(&mut self, fill: &Paint, mut glyphs: impl Iterator<Item = &'g PositionedGlyph>) -> bool {
+        if self.area_paint(fill, true) {
+            return true;
+        }
+        let Paint::Gradient(g) = fill else { return false };
+        let masked = self.holds_groups() && self.inkless_blend(g) == Some(true);
+        if !masked || !glyphs.any(|g| g.image.is_some() || g.colour.is_some()) {
+            return false;
+        }
+        // Invisible text skips color glyphs.
+        if let Tagging::Inside(tag) = &mut self.tagging {
+            tag.written = false;
+        }
+        true
     }
 
     /// Start the type object `n` (`t` laid out as `layout`) in the structure tree, for
@@ -419,23 +449,30 @@ impl Exporter<'_> {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
-                        let style = (fl.opacity, fl.blend, overprint);
-                        let rule = krilla::paint::FillRule::NonZero;
-                        if ex.area(s, (path, bp), rule, &fl.paint, style, tb, bp.bounding_box(), true, page) {
-                            return;
-                        }
-                        let Some(paint) = ex.paint(s, &fl.paint, tb) else {
-                            ex.paint_past_limits(s, &fl.paint, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
-                            return;
-                        };
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
-                        }
-                        ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(&fl.paint), page);
-                        if bl {
-                            s.pop();
-                        }
+                        ex.without_ink(
+                            s,
+                            &fl.paint,
+                            |ex, ms, g| ex.fade(ms, g, tb, bp.bounding_box(), true, page),
+                            |ex, s, own| {
+                                let style = (fl.opacity, fl.blend, overprint);
+                                let rule = krilla::paint::FillRule::NonZero;
+                                if ex.area(s, (path, bp), rule, own, style, tb, bp.bounding_box(), true, page) {
+                                    return;
+                                }
+                                let Some(paint) = ex.paint(s, own, tb) else {
+                                    ex.paint_past_limits(s, own, bp.bounding_box(), (fl.opacity > 0.0).then_some(page));
+                                    return;
+                                };
+                                let bl = fl.blend != BlendMode::Normal;
+                                if bl {
+                                    s.push_blend_mode(blend(fl.blend));
+                                }
+                                ex.fill_path(s, (bp, path), Fill { paint, opacity: norm(fl.opacity), rule }, opaque_paint(own), page);
+                                if bl {
+                                    s.pop();
+                                }
+                            },
+                        );
                     });
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {

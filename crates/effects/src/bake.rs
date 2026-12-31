@@ -1524,14 +1524,14 @@ fn reaches_repeater(d: &Document, n: &Node, in_blend: bool) -> bool {
     if names.is_empty() {
         return false;
     }
-    let source = (d.symbols.as_ptr() as usize, d.symbols.len());
     let holds = |reached: &HashSet<String>| names.iter().any(|name| reached.contains(name));
-    let known = REACHED.with_borrow(|r| r.as_ref().filter(|r| r.source == source).map(|r| holds(&r.symbols)));
+    let known = REACHED.with_borrow(|r| r.as_ref().filter(|r| r.is_of(d)).map(|r| holds(&r.symbols)));
     known.unwrap_or_else(|| {
         let symbols = symbols_holding_repeaters(d, layers);
         let holds = holds(&symbols);
         REACHED.with_borrow_mut(|r| {
             if let Some(r) = r {
+                let source = d.symbols.iter().map(|s| (s.name.clone(), Arc::clone(&s.art))).collect();
                 *r = ReachedRepeaters { source, symbols };
             }
         });
@@ -1539,12 +1539,21 @@ fn reaches_repeater(d: &Document, n: &Node, in_blend: bool) -> bool {
     })
 }
 
-/// The symbols that [`reaches_repeater`] looks for, kept while one bake runs.
+/// The symbols that [`reaches_repeater`] looks for, kept while one bake or [`evaluating_before_raster`] runs.
 #[derive(Default)]
 struct ReachedRepeaters {
-    /// The address and number of the symbols of the document they were looked for in.
-    source: (usize, usize),
+    /// The name and art of each symbol of the document they were looked for in. The art is held, so that no
+    /// other art takes its address.
+    source: Vec<(String, Arc<Node>)>,
     symbols: HashSet<String>,
+}
+
+impl ReachedRepeaters {
+    /// Were they looked for among the symbols that `d` has now?
+    fn is_of(&self, d: &Document) -> bool {
+        self.source.len() == d.symbols.len()
+            && self.source.iter().zip(d.symbols.iter()).all(|((name, art), s)| Arc::ptr_eq(art, &s.art) && *name == s.name)
+    }
 }
 
 /// Restores what [`REACHED`] held before a bake.
@@ -3649,6 +3658,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && makes_copies(n) && made::spent_by_objects() {
         return None;
     }
+    let _masks = made::MaskScan::enter(n);
     let own_three_d = crate::has_solid(n) || crate::has_revolve(n);
     // A clipping path clips by the frames of its placed documents, not by their art. An object that
     // only holds members to bake stays as it is, so that a live object is evaluated after them. A
@@ -4448,6 +4458,7 @@ pub fn draws_members(n: &Node) -> bool {
 /// the corresponding allowances for this evaluation. The bake after it has its own.
 pub fn evaluating_before_raster<T>(f: impl FnOnce() -> T) -> T {
     let _budget = RepeaterBudget::enter();
+    let _reached = ReachedBefore::enter();
     let before = nested_counts();
     restore_nested((0, 0));
     let out = f();
