@@ -2497,6 +2497,87 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
     }
 }
 
+/// Type "H" with a red Extrude & Bevel fill of its own over black characters, which can overprint.
+fn type_with_a_3d_fill(doc: &mut Document, overprints: bool) -> Node {
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let mut word = text(doc, overprints, &[]);
+    word.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    word.appearance.fill_mut().unwrap().effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+    word
+}
+
+/// Characters of type with a 3D effect on its own fill paint nothing, so their overprints change nothing in
+/// print, on the page and in an envelope: the type prints as the canvas draws it without them.
+#[test]
+fn simulated_character_outlines_keep_type_with_a_3d_fill_as_it_is_drawn() {
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    for bent in [false, true] {
+        let fixture = |overprints| {
+            let mut doc = Document::new(300.0, 100.0);
+            let word = type_with_a_3d_fill(&mut doc, overprints);
+            let art = if bent { print_envelope(&mut doc, vec![Arc::new(word)], 55.0) } else { word };
+            insert(&mut doc, art);
+            doc
+        };
+        let (mut doc, page) = (fixture(true), pixels(&fixture(false), RenderOptions::default()));
+        assert!(page != blank, "bent: {bent}: the faces are on the page");
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut overprints = vec![];
+        doc.layers[0].walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                overprints.push(t.runs[0].style.overprint_fill);
+            }
+        });
+        assert_eq!(overprints, [false], "bent: {bent}: the type stays type, without the overprint");
+        let printed = pixels(&doc, RenderOptions::default());
+        assert!(printed == page, "bent: {bent}: print draws what the canvas draws");
+    }
+}
+
+/// Type with a 3D effect on its own fill stays type in a symbol instance and in a group with a Transform
+/// effect too, and becomes outlines where an object around it draws from those: a symbol instance with an
+/// effect, a group with a Pathfinder effect and a group with a fill of its own.
+#[test]
+fn simulated_character_outlines_outline_type_with_a_3d_fill_for_what_takes_its_outlines() {
+    use vectorcraft_doc::Effect;
+
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let moved = || effect("distort.transform", json!({"moveH": 3}));
+    let holders = [("instance", true), ("moved instance", false), ("moved group", true), ("filled group", false), ("combined group", false)];
+    for ((holder, stays), bent) in holders.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut doc = Document::new(300.0, 100.0);
+        let word = type_with_a_3d_fill(&mut doc, true);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(word), Arc::new(chip)]);
+        let mut art = match holder {
+            "instance" | "moved instance" => {
+                define(&mut doc, "Artwork", group);
+                let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+                placed.appearance.effects.extend((holder == "moved instance").then(moved));
+                placed
+            }
+            "filled group" => {
+                group.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+                group
+            }
+            _ => {
+                let own = if holder == "moved group" { moved() } else { effect("pathfinder.add", json!({})) };
+                group.appearance.effects.push(own);
+                group
+            }
+        };
+        if bent {
+            art = print_envelope(&mut doc, vec![Arc::new(art)], 55.0);
+        }
+        insert(&mut doc, art);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut type_left = 0;
+        doc.layers[0].walk(&mut |n| type_left += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(type_left, usize::from(stays), "{holder}, bent: {bent}");
+    }
+}
+
 /// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
 /// their solids from the art on the plane, as groups with that effect do.
 #[test]

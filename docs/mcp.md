@@ -32211,7 +32211,9 @@ its solid from the bent art, and the effects listed with it apply in order, with
 Distort Appearance on too. Type with a 3D effect on a fill or stroke of its own bends as one outline of all its
 characters that only its own fills and strokes paint, as it is drawn outside an envelope. Its outlines stay separate
 when that 3D effect builds nothing before the bend, and where an object around it takes the shapes of its members, as
-a group with a Pathfinder effect does. The own geometry
+a group with a Pathfinder effect does. A composite print that flattens transparency with `advanced.overprints` set to
+`simulate` draws such type as the canvas does, in an envelope or not, and leaves out the overprints of its characters,
+which paint nothing there. The own geometry
 effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
