@@ -23,6 +23,13 @@ pub(super) struct OwnTarget {
 pub(super) type Reached = (String, OwnFile);
 
 impl OwnTarget {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn unasked_for_test(file: OwnFile) -> Self {
+        let target = Self { unasked: true, ..Self::default() };
+        target.file.set(Some(file));
+        target
+    }
+
     /// The file of document `uid`, for a write to `path` that starts now. An error when `path` is that
     /// file and must not be replaced. `answered`: the changed file was asked about before.
     pub(super) fn of(app: &VectorcraftApp, uid: u64, path: &str, answered: bool) -> Result<Self, String> {

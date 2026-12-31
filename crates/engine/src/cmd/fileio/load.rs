@@ -4983,21 +4983,38 @@ fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
 
 /// The [`file_id`] of the file at `path` and how many names it has.
 fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
+    identity(path, true)
+}
+
+/// The identity of the entry at `path`, without following a symbolic link there.
+pub(super) fn entry_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    identity(path, false).map(|(id, _)| id)
+}
+
+fn identity(path: &std::path::Path, follow_links: bool) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
+        let meta = if follow_links { std::fs::metadata(path) } else { std::fs::symlink_metadata(path) }.ok()?;
+        Some(((meta.dev(), meta.ino()), meta.nlink()))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = std::fs::OpenOptions::new();
+        options.access_mode(0);
+        if !follow_links {
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        let file = options.open(path).ok()?;
         let info = winapi_util::file::information(&file).ok()?;
         Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = path;
+        let _ = (path, follow_links);
         None
     }
 }

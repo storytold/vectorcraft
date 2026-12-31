@@ -234,7 +234,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         document_fonts,
     } = export;
     wait_for_own_write(app, uid);
-    let own_file = OwnTarget::of(app, uid, &path, false)?;
+    let mut own_file = OwnTarget::of(app, uid, &path, false)?;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -316,6 +316,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let stream = staging.clone().filter(|_| fileio::writes_native(f));
     // A native export writes one file: nothing to encode before its step is known to fit.
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) && stream.is_none() {
+        own_file = own_file.reaching_beside([path.as_str()]);
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)
     } else {
         None
@@ -2132,6 +2133,8 @@ impl OutputBatch {
         self.reply = reply;
     }
 
+    /// Checks all remaining files before the first write and returns `replaces` when one needs
+    /// approval. A later call keeps the files already written.
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
@@ -2262,14 +2265,57 @@ fn committed_note(written: usize) -> &'static str {
     if written == 0 { "" } else { tl!("Some files have already been exported. Cancel skips only the remaining files.") }
 }
 
-/// Keep a failed output identifiable when a host reports only the operating system's reason.
+/// Adds the output path when missing and preserves changed-file refusals as reported.
 fn export_write_error(path: &str, error: String) -> String {
-    if error.contains(path) { error } else { format!("{path}: {error}") }
+    if error.starts_with(vectorcraft_engine::CHANGED_ON_DISK) || error.contains(path) { error } else { format!("{path}: {error}") }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod staging_tests {
     use super::StagedFiles;
+
+    #[test]
+    fn streaming_keeps_a_file_changed_while_staged_bytes_are_copied() {
+        use super::*;
+        use std::io::{self, Write};
+        use std::path::Path;
+
+        const OTHER: &[u8] = b"another program's version";
+
+        struct ChangeDuringCopy<'a> {
+            staged: &'a mut dyn Write,
+            path: &'a Path,
+        }
+
+        impl Write for ChangeDuringCopy<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.staged.write(bytes)?;
+                std::fs::write(self.path, OTHER)?;
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.staged.flush()
+            }
+        }
+
+        let dir = vectorcraft_testkit::TempDir::new("staged-changed-own-file");
+        let path = dir.join("own.svg");
+        std::fs::write(&path, b"original").unwrap();
+        let path = path.to_str().unwrap();
+        let own_file = OwnTarget::unasked_for_test(fileio::OwnFile::now(path).unwrap());
+        let mut files = StagedFiles::default();
+        files.push(path, b"exported bytes").unwrap();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        let rules = ReplaceAsk::new(&mut app, path).rules();
+        let stream: SharedStreamFn = Arc::new(|path, fill| {
+            let path = Path::new(path);
+            vectorcraft_format::write_atomic_with(path, |staged| fill(&mut ChangeDuringCopy { staged, path })).map_err(|e| e.to_string())
+        });
+
+        assert_eq!(files.stream_over(0, &stream, &rules, &own_file), Err(EngineError::ChangedOnDisk.to_string()));
+        assert_eq!(std::fs::read(path).unwrap(), OTHER);
+    }
 
     /// A picked file's replacement approval also applies when staged bytes are committed.
     #[test]

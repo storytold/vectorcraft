@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use super::access::{file_sha256, source_stamp};
-use super::load::links_in;
+use super::load::{entry_identity, links_in};
 use super::{folder_of, same_file};
 use crate::{DocState, EngineError, Result, Session, SourceStamp};
 
@@ -123,9 +123,10 @@ impl OwnFile {
     }
 }
 
-/// Whether the paths have the same text or lead to one file with neither path itself a symbolic link.
+/// Whether the paths have the same text or their entries have the same identity.
+/// A symbolic link at either path is compared as an entry itself.
 pub fn one_file(a: &str, b: &str) -> bool {
-    a == b || ([a, b].into_iter().all(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_symlink())) && same_file(a, b))
+    a == b || matches!((entry_identity(a.as_ref()), entry_identity(b.as_ref())), (Some(a), Some(b)) if a == b)
 }
 
 /// The version of a document's own file, which the document shares with its writes in the background:
@@ -345,14 +346,28 @@ mod tests {
         assert!(one_file(a, a));
         assert!(!one_file(a, b.to_str().unwrap()));
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
+            let hard_link = folder.join("hard-link");
+            std::fs::hard_link(a, &hard_link).unwrap();
+            assert!(one_file(a, hard_link.to_str().unwrap()));
+
             let link = folder.join("link");
+            #[cfg(unix)]
             std::os::unix::fs::symlink(a, &link).unwrap();
+            #[cfg(windows)]
+            if let Err(error) = std::os::windows::fs::symlink_file(a, &link) {
+                const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+                assert_eq!(error.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD), "{error}");
+                return;
+            }
             let link = link.to_str().unwrap();
             assert!(one_file(link, link));
             assert!(!one_file(link, a));
             assert!(!one_file(a, link));
+            if std::fs::File::open(folder.join("A")).is_ok() {
+                assert!(one_file(link, folder.join("LINK").to_str().unwrap()));
+            }
         }
     }
 

@@ -1761,7 +1761,13 @@ fn encoded_exports_keep_another_programs_file_in_the_place_of_a_hard_link() {
         let _ = std::fs::remove_file(link);
         std::fs::hard_link(&own, link).unwrap();
         let reply = request(&mut app, &tx, "engine.execute", json!({"command": id, "params": params}));
-        let refused = reply["error"].as_str().is_some_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK));
+        let refused = reply["error"].as_str().is_some_and(|e| {
+            if *id == "file.saveForWeb" {
+                e.starts_with(vectorcraft_engine::CHANGED_ON_DISK)
+            } else {
+                e.contains(vectorcraft_engine::CHANGED_ON_DISK)
+            }
+        });
         if !refused || std::fs::read(link).unwrap() != OTHER.as_bytes() {
             replaced.push(format!("{id} {params}: {reply}"));
         }
