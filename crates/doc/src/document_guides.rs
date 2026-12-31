@@ -1553,6 +1553,27 @@ pub fn is_symbol_set(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.name.as_deref() == Some(SYMBOL_SET)
 }
 
+/// `art` with Random off in the Transform effects of its symbol sets, which keep the values they have under
+/// their ids: what [`Document::with_own_symbol_sets`] gives apart from the new ids. Stored art is compared with
+/// the art it was copied from in this form.
+pub fn with_settled_symbol_sets(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let (mut sets, mut masks) = (HashSet::new(), HashSet::new());
+    for n in art {
+        crate::swatches::walk_with_masks_once(n, &mut masks, &mut |n| {
+            if is_symbol_set(n) {
+                sets.insert(n.id);
+            }
+        });
+    }
+    let mut art = art.to_vec();
+    if !sets.is_empty() {
+        for n in &mut art {
+            crate::random_transform::settle_where(Arc::make_mut(n), &|id| sets.contains(&id));
+        }
+    }
+    art
+}
+
 /// Whether `n` has the id and name of `set` and the same objects in it, as far apart ([`spaced_alike`]).
 fn same_set(n: &Node, set: &Node) -> bool {
     fn ids(n: &Node) -> impl Iterator<Item = NodeId> {

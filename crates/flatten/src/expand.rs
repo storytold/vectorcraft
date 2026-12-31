@@ -257,7 +257,7 @@ pub(crate) fn drawn_pieces(d: &mut Document, l: &Node) -> Option<Node> {
 }
 
 /// `art`, which the canvas draws for a path or compound shape, with new ids so that it can take the
-/// place of that object ([`Document::reid_drawn`]). Random in a Transform effect takes its seed from the
+/// place of that object ([`vectorcraft_brush::reid_drawn`]). Random in a Transform effect takes its seed from the
 /// id, so the ones in the paths of `art` get the values they have there, with Random off. The opacity mask
 /// of `art` moves to the new art as it is, with the ids and the Random of its objects.
 pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
@@ -271,7 +271,7 @@ pub(crate) fn with_own_ids(d: &mut Document, mut art: Node) -> Node {
     }
     let mask = art.extras_if_any().and_then(|e| e.mask.take());
     settle(&mut art);
-    let mut own = d.reid_drawn(art);
+    let mut own = vectorcraft_brush::reid_drawn(d, art);
     if mask.is_some() {
         own.extras_mut().mask = mask;
     }

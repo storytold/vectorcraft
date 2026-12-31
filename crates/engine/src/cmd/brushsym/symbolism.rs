@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::symbols::{instance_center, is_symbol_set, stored_natural_size};
 use super::{
-    Affine, Document, EngineError, HALF, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, Vec2, bad, ids_json, json, named_ids,
+    Affine, Brush, Document, EngineError, HALF, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, Vec2, bad, brush, ids_json, json,
+    named_ids,
 };
 
 /// Method: how the Scruncher, Sizer, Spinner, Stainer, Screener and Styler adjust instances.
@@ -95,9 +96,21 @@ fn set_density_of(d: &Document, set: NodeId) -> Option<f64> {
     d.unknown.get(SET_DENSITY_KEY)?.get(set.0.to_string())?.as_f64().filter(|v| (1.0..=10.0).contains(v))
 }
 
+/// Adds to `out` the ids of the symbol sets in `art`, opacity masks included, as the density record names them.
+fn note_sets<'a>(art: impl Iterator<Item = &'a Node>, out: &mut HashSet<String>) {
+    let mut masks = HashSet::new();
+    for n in art {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |n| {
+            if is_symbol_set(n) {
+                out.insert(n.id.0.to_string());
+            }
+        });
+    }
+}
+
 /// Record `density` as the Symbol Set Density of `sets`, and drop the records of ids that are no
-/// longer symbol sets on the layers or in the art of symbols, graph designs, patterns and opacity masks. A
-/// set in the art of a brush alone has none: its id is that of the set the brush was made of.
+/// longer symbol sets on the layers or in the art of symbols, graph designs, patterns, brushes and opacity
+/// masks.
 pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64) {
     let mut map = match d.unknown.get(SET_DENSITY_KEY) {
         Some(Value::Object(m)) => m.clone(),
@@ -110,14 +123,12 @@ pub(crate) fn record_set_density(d: &mut Document, sets: &[NodeId], density: f64
     // The other ids are looked for in one pass over all art.
     let mut stored = HashSet::new();
     if !map.keys().all(on_layers) {
-        let mut masks = HashSet::new();
-        for art in d.art_roots() {
-            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut masks, &mut |n| {
-                if is_symbol_set(n) {
-                    stored.insert(n.id.0.to_string());
-                }
-            });
-        }
+        note_sets(d.art_roots().map(|art| &**art), &mut stored);
+    }
+    // The brush library is read only for an id that is in no other art. The default brushes of a document that
+    // stores none have no symbol sets.
+    if d.unknown.contains_key(brush::DOC_KEY) && !map.keys().all(|k| stored.contains(k) || on_layers(k)) {
+        note_sets(brush::library(d).iter().flat_map(Brush::art), &mut stored);
     }
     map.retain(|k, _| stored.contains(k) || on_layers(k));
     if map.is_empty() {

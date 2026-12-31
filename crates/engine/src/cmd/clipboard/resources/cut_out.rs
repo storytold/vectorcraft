@@ -53,7 +53,7 @@ fn with_used_resources(mut d: Document) -> Document {
     let keeps = |w: &Swatch| used.keeps(w) || plates_unknown && w.spot;
     let swatches: HashSet<String> = d.swatches_iter().filter(|w| keeps(w)).map(|w| w.name.clone()).collect();
     if d.unknown.contains_key(Document::SYMBOL_SET_DENSITY_KEY) {
-        hold_stored(&d, &used, &mut held);
+        hold_stored(&d, &used, &brushes, &mut held);
     }
     d.unknown = used_records(&d.unknown, &used, &brushes, &swatches, &held).into();
     d.symbols.retain(|s| used.has(Res::Symbol, &s.name));
@@ -147,13 +147,15 @@ fn drop_other_records(d: &mut Document) -> HashSet<NodeId> {
 }
 
 /// Adds to `held` the ids of the objects in the opacity masks on the layers of `d`, and in the art of the
-/// symbols, patterns and graph designs `used` and of the tile that pattern editing's Cancel puts back.
-fn hold_stored(d: &Document, used: &Used, held: &mut HashSet<NodeId>) {
+/// symbols, patterns and graph designs `used`, of `brushes`, the brushes used, and of the tile that pattern
+/// editing's Cancel puts back.
+fn hold_stored(d: &Document, used: &Used, brushes: &[Brush], held: &mut HashSet<NodeId>) {
     let symbols = d.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).map(|s| &s.art);
     let designs = d.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).map(|g| &g.art);
     let original = d.pattern_edit.iter().filter_map(|edit| edit.original.as_ref());
     let patterns = d.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).chain(original).flat_map(|p| &p.art);
-    for art in d.layers.iter().chain(symbols).chain(designs).chain(patterns) {
+    let art = d.layers.iter().chain(symbols).chain(designs).chain(patterns).map(|art| &**art);
+    for art in art.chain(brushes.iter().flat_map(Brush::art)) {
         walk_with_masks(art, &mut |n| {
             held.insert(n.id);
         });
@@ -506,6 +508,28 @@ mod tests {
 
         let d = with_used_resources(d);
         assert_eq!(d.unknown[key], json!({"3": 3.0, "4": 4.0}));
+    }
+
+    /// The density of a set in the art of a brush stays while an object uses the brush.
+    #[test]
+    fn symbol_set_densities_stay_for_the_art_of_the_brushes_used() {
+        let mut brushed = filled(2, Paint::None);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Leaves".into());
+        brushed.appearance = look.into();
+        let mut d = doc_of(vec![brushed]);
+        let brush = |name: &str, id: u64| {
+            let mut b = vectorcraft_brush::defaults().iter().find(|b| !b.art().is_empty()).unwrap().clone();
+            b.name = name.into();
+            b.art_mut().into_iter().for_each(|art| *art = filled(id, Paint::None));
+            b
+        };
+        vectorcraft_brush::store(&mut d, &[brush("Leaves", 20), brush("Unused", 30)]);
+        let key = Document::SYMBOL_SET_DENSITY_KEY;
+        d.unknown.insert(key.into(), json!({"20": 2.0, "30": 3.0}));
+
+        let d = with_used_resources(d);
+        assert_eq!(d.unknown[key], json!({"20": 2.0}));
     }
 
     /// The document's redefined Normal styles decide how type without other styles looks.

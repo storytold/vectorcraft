@@ -18,6 +18,7 @@ use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{
     AppearanceItem, ArtTrees, ChangedMasks, CompositeFont, Document, GraphDesign, GraphSpec, ImageBlob, Node, NodeId, NodeKind, PatternDef,
     PlacedDocument, StrokeLayer, Symbol, SymbolVariant, VariantLookup, name_template_sources_in_with, numbered_by_place, same_art_exactly,
+    with_settled_symbol_sets,
 };
 pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_engine_art::each_mut_with;
@@ -480,10 +481,17 @@ fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool 
 }
 
 /// Is brush `ours` of `dst` brush `theirs` to place, once its art has the names that `theirs` has
-/// got ([`named`])?
+/// got ([`named`]), whatever ids the art has ([`same_brush_art`])?
 fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
     let ((ours, our_art), (theirs, their_art)) = (ours.apart(), theirs.apart());
-    ours == theirs && same_art_exactly(&named(dst, &our_art), &their_art)
+    ours == theirs && (same_art_exactly(&named(dst, &our_art), &their_art) || same_brush_art(dst, &our_art, &their_art))
+}
+
+/// Is `ours`, the pieces of art of a brush of `dst`, the art `theirs` of a brush to place, whatever ids they
+/// have ([`canon`])? The symbol sets of `ours` can have got ids of `dst` ([`with_settled_symbol_sets`]).
+fn same_brush_art(dst: &Document, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    let (ours, theirs) = (with_settled_symbol_sets(ours), with_settled_symbol_sets(theirs));
+    ours.len() == theirs.len() && canon(dst, &named(dst, &ours)).same(&canon(dst, &theirs))
 }
 
 /// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
@@ -1036,11 +1044,10 @@ fn reusable_name(
                 refs(art, &mut masks, &mut rename);
             }
             let (incoming, art) = incoming.apart();
-            let art = canon(dst, &art);
             held.brushes.matching(&key.1, &key.1, only, |candidate| {
                 let (mut normalized, own) = candidate.apart();
                 normalized.name = incoming.name.clone();
-                normalized == incoming && canon(dst, &named(dst, &own)).same(&art)
+                normalized == incoming && same_brush_art(dst, &own, &art)
             })
         }
         ResourceKind::GraphDesign => {
@@ -2084,6 +2091,9 @@ pub(super) fn adopt_beside(
             for a in brush_art(&mut def) {
                 refs(a, &mut masks, &mut rename);
             }
+            // The ids in the art are those of `src`, which other sets of `dst` can have.
+            let densities = src.set_densities_in(def.art());
+            def.own_symbol_sets(dst, &densities);
             new_brushes.push(def);
         }
     }
