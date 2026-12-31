@@ -10020,7 +10020,9 @@ opacity masks. Changed line endings and changes in `<metadata>` do not count, un
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
-then composite against the art below it). SVG isolates a group with any of these. SVG export writes a knockout group as
+then composite against the art below it). This holds for the fills and strokes of the group itself too, and for their
+brush art when a translucent brushed stroke paints several shapes; one that paints a single shape keeps its art isolated.
+SVG isolates a group with any of these. SVG export writes a knockout group as
 a plain group with masks, so that its elements blend with the art below it, when all of these are true:
 
 - the group is at full opacity in the Normal blend mode, and Isolate Blending is off;
@@ -24665,7 +24667,9 @@ software that the call does not give: version `2000` (the oldest version that ha
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
 cutting paths alone: fills as their outlines, no image files), and `rasterFormat: "png"`. DXF Options has the same choice as its Preset menu,
 which shows Custom again once a field it sets is changed. What DXF can't hold (gradients and patterns as one colour,
-blending, opacity masks, raster effects, clipping) comes back in `warnings`. From 2004 on,
+blending, opacity masks, raster effects, clipping) comes back in `warnings`. Another warning says when symbols nested
+more than 8 deep in symbols and brush art are left out, or may have been left out when the brush art is too large to
+check in full. From 2004 on,
 entities, images included, hold their opacity. Before 2004, entities have no opacity: art below 99.8% opacity is written
 opaque with a warning, and objects, fills and strokes at 0% opacity are left out without that warning. Transparent pixels
 inside an image written in R13 or later are kept with `rasterFormat: "png"` and written over white with `"jpeg"`, and give
@@ -27025,7 +27029,8 @@ A layer also stays one pixel layer when PSD layers can't hold the blending in it
 the art of a symbol, of a placed document or of a brush, in the tiles that an opaque stroke in Normal mode draws; one
 inside a clipping mask, opacity mask, knockout group, Shaper group or object with effects; one inside an object with a
 blend mode of its own; or more blending objects, counting the groups that hold them, than are left of the 2000 that one
-file splits out of its layers. A brush tile that the path is too short for counts too, and every tile of the brush counts
+file splits out of its layers. A translucent brushed stroke of a group or layer itself counts too when it paints several
+shapes. A brush tile that the path is too short for counts too, and every tile of the brush counts
 for a stroke with dashes or effects, and where an effect, a symbol, a placed document or a live object can change the
 path. An inline graphic that its type doesn't draw, such as one past the end of an area type frame, doesn't count (in a
 symbol or a brush, one in type with Shrink Text or Dynamic Text does, because a larger instance or stroke may draw it).
