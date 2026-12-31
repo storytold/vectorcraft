@@ -1219,9 +1219,12 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // The print outliner projects what it outlines, but not the live art it leaves in a symbol
     // instance. Type and instances go to it flat, and the envelope draws all of their art on the plane.
     // The attachment stays, since it hides type's own frame.
-    let outline = |node: &Node, level, clipping| {
-        let flat = unprojected(node);
-        outline(flat.as_ref().unwrap_or(node), transfer.level + level, transfer.slice_levels, clipping)
+    let outline = |node: &Node, level: usize, clipping: bool| {
+        let whole = if clipping { None } else { crate::live::type_with_item_solid(transfer.doc, node) };
+        whole.or_else(|| {
+            let flat = unprojected(node);
+            outline(flat.as_ref().unwrap_or(node), transfer.level + level, transfer.slice_levels, clipping)
+        })
     };
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
@@ -5662,7 +5665,7 @@ fn resolved_with(
             _ => clipping_text_region(m),
         },
         // An envelope maps the instances in it as plain art, which the groups in it paint.
-        _ => {
+        _ => crate::live::type_with_item_solid(paint_doc.or(doc), m).or_else(|| {
             let _type_shapes = TypeOnOnePath::enter();
             // Also where `outline` only outlines type. With `reserve`, and in a clipping path, the
             // instances stay in place.
@@ -5684,7 +5687,7 @@ fn resolved_with(
                 crate::marks::mark_bent_instance(m, &mut art);
                 art
             })
-        }
+        }),
     };
     // What the type paints is laid out as its region is.
     let separate = |n: &Node| {
@@ -10924,9 +10927,10 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let _shapes = PathShapes::for_members_of(art);
             let _total = live_total(art);
+            let outline = |n: &Node| crate::live::type_with_item_solid(doc, n).or_else(|| outline_text(n));
             let mut out = crate::live::with_distort_hooks(doc, Some(&hook_charge), |h| {
                 let hooks = Hooks {
-                    outline: Some(&outline_text),
+                    outline: Some(&outline),
                     outline_clip: Some(&clipping_text_region),
                     separate_clip: Some(&separate_type_paint),
                     symbols: doc,

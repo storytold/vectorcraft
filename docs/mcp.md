@@ -32252,7 +32252,10 @@ its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The piece
 the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
 weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
 its solid from the bent art, and the effects listed with it apply in order, with
-Distort Appearance on too. The own geometry
+Distort Appearance on too. Type with a 3D effect on a fill or stroke of its own bends as one outline of all its
+characters that only its own fills and strokes paint, as it is drawn outside an envelope. Its outlines stay separate
+when that 3D effect builds nothing before the bend, and where an object around it takes the shapes of its members, as
+a group with a Pathfinder effect does. The own geometry
 effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
