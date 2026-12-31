@@ -217,8 +217,9 @@ fn remove_option_changes(value: &mut Value, changes: &Value) {
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
 
-/// Preferences › AI Integrations: the agent settings ([`agent_settings`]), then the setup command for an AI app
-/// ([`super::agent_setup`]), a section apart as the groups of the other pages are. Returns whether the draft changed.
+/// Preferences › AI Integrations: the agent settings ([`agent_settings`]), then Let agents use files outside their
+/// folders ([`super::outside_folders`]) and the setup command for an AI app ([`super::agent_setup`]), a section apart
+/// as the groups of the other pages are. Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     use craft::ui::contract::{Gap, ShowContainer as _};
@@ -226,6 +227,7 @@ fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     let mut changed = false;
     Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
         Stack::new().id_salt("prefs-agent-settings").fill_width().show(ui, |ui, _| changed = agent_settings(live, ui));
+        Stack::new().id_salt("prefs-agent-outside-folders").fill_width().show(ui, |ui, _| super::outside_folders::show(live.app, live.w, ui));
         super::agent_setup::show(live.app, live.w, ui);
     });
     changed
@@ -246,9 +248,15 @@ fn agent_settings(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     let before = live.w.draft.get::<Value>(AGENTS_KEY);
     let mut changed = false;
     if !mcp_flag {
-        Text::new(tl!(
-            "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft."
-        ))
+        Text::new(if live.app.files_outside_folders() {
+            tl!(
+                "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp."
+            )
+        } else {
+            tl!(
+                "While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft."
+            )
+        })
         .shade(Shade::Muted)
         .show(ui);
         let key = format!("{AGENTS_KEY}.{}", crate::agents::CONNECT_AGENTS);
@@ -788,6 +796,8 @@ impl Live<'_> {
                 self.set_color(&done.key, done.picked.color);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        super::outside_folders::take_answer(self.app, self.w);
         let _ = self.take_options_answer();
     }
 
@@ -1123,7 +1133,7 @@ impl Live<'_> {
             (!path.is_empty()).then_some((key, given))
         });
         let (given, personal): (Vec<_>, Vec<_>) = folders.partition(|(_, given)| *given);
-        let roots = self.app.automation_roots.clone().filter(|_| !given.is_empty());
+        let roots = self.app.dialog_roots().filter(|_| !given.is_empty());
         let params = json!({ "values": values, "documentUnits": document_units });
         let run = || self.app.run("prefs.set", params);
         if let Some(roots) = roots.as_ref()
