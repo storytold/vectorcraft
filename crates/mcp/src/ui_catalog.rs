@@ -227,7 +227,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} shows the Home screen (new file presets, Open) over the open documents, and choosing a document tab returns to it. While Home covers the active document, menus, shortcuts, and the command palette disable commands that require the document to be visible. File and Window commands remain available, and an edit to the covered document (from a File command, a panel, a script, a placed file, or an automation call) closes the Home screen",
     ),
-    ("edit.preferences", "Preferences…", "Cmd+K", "{category?} open Preferences (engine: prefs.get / prefs.set / prefs.list)"),
+    (
+        "edit.preferences",
+        "Preferences…",
+        "Cmd+K",
+        "{category?, setting?} open Preferences on the page `category` or at the row with the key `setting` in the window. The row's control takes focus if it can (engine: prefs.get / prefs.set / prefs.list)",
+    ),
     (
         "prefs.agents",
         "AI Integrations",
@@ -547,6 +552,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
+        "view.objectCenters",
+        "Show Object Centers",
+        "",
+        "{} toggle marking the center of every visible object that shows one (Attributes › Show Center, on by default for live rectangles, ellipses, polygons and stars), selected or not, while edges show. Marks use the layer color and Selection & Anchor Display › Size. Locked objects and art in clipping groups have marks. The content of envelopes and repeats and what an Image Trace object hides behind its source image have none. With more than 20,000 centers in view, one is marked in each square of the page as big as a mark. In isolation and in Pattern Editing Mode, only the art being edited has marks. Trim View hides marks for deselected objects whose centers fall outside the artboards, if there are any. A selected object keeps its own mark. Presentation Mode, 3D editing, and Halftone Preview show no marks from this setting. The setting belongs to the view and makes no undo step → true when on",
+    ),
+    (
         "type.hiddenCharacters",
         "Show Hidden Characters",
         "Cmd+Alt+I",
@@ -578,7 +589,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.bulletsAndNumbering",
         "Bullets and Numbering…",
         "",
-        "{tab?: \"bullets\"|\"numbers\"} open Bullets and Numbering (More Options in the Paragraph panel's Bullets and Numbered List presets) on the paragraphs the Paragraph panel acts on, filled in with the values it shows, on that tab (without it, Numbers when the paragraphs are a numbered list, else Bullets) (dialog `bulletsAndNumbering`: tab (bullets|numbers), list (none|bullet|number: the kind of the preset picked), bullet (dot|dash|circle|square), number (arabic|upperLetters|lowerLetters|upperRoman|lowerRoman|twoDigits|threeDigits), listAlign (left|right), listLevel (1..9; 1 for paragraphs in no list), leftIndent, firstLineIndent (pt), startAt (bool: the Numbers tab's Start at box, on when the paragraphs have the same number of their own, blank when those differ; on sends startNumber, off sends restartNumbering false), startNumber (1..999999999: its number, 1 until one is typed)): the type shows the dialog's values while it is open, OK runs text.setFormat with the values that changed (and the indents it shows when a preset puts the paragraphs in a list), as one undo step, and Cancel puts the type back; a preset picked for paragraphs in no list whose indents are 0 fills in 18 and -18 pt; an error with no type selected or an unknown tab",
+        "{tab?: \"bullets\"|\"numbers\"} open Bullets and Numbering (More Options in the Paragraph panel's Bullets and Numbered List presets) on the paragraphs the Paragraph panel acts on, filled in with the values it shows, on that tab (without it, Numbers when the paragraphs are a numbered list, else Bullets) (dialog `bulletsAndNumbering`: tab (bullets|numbers), list (none|bullet|number: the kind of the preset picked), bullet (dot|dash|circle|square), number (arabic|upperLetters|lowerLetters|upperRoman|lowerRoman|twoDigits|threeDigits), listAlign (left|right), listLevel (1..9; 1 for paragraphs in no list), leftIndent, firstLineIndent (pt), startAt (bool: the Numbers tab's Start at box, on when the paragraphs have the same number of their own, blank when those differ; on sends startNumber, off sends restartNumbering false), startNumber (1..999999999: its number, 1 until one is typed)): the type shows the dialog's values while it is open, OK runs text.setFormat with the values that changed (and the indents it shows when a preset puts the paragraphs in a list), as one undo step, and Cancel puts the type back; a preset picked for paragraphs in no list whose indents are 0 fills in 18 and -18 pt; None shows the indents the paragraphs have without their list, 0 for both where they were exactly 18 and -18 pt; an indent set in the dialog stays through both; an error with no type selected or an unknown tab",
     ),
     (
         "type.convertListToText",
@@ -2000,6 +2011,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Set Panel View",
         "",
         "{panel: swatches|graphicStyles|symbols, view?, popup?: bool (default false)} set a panel's view, as the view items of its panel menu do: for swatches smallThumb|mediumThumb (the default)|largeThumb|smallList|largeList, for graphicStyles and symbols thumbnail (the default)|smallList|largeList; without `view`, answer the current one. With `popup` true, it is the view of the Swatches pop-up of the Fill and Stroke chips or of the Graphic Styles pop-up of the Control bar's Style link, which they keep apart from the panel's; symbols has no pop-up. The view lasts the session and does not change the document; an unknown panel or view, or `popup` with symbols, is an error and changes nothing → {panel, view}",
+    ),
+    (
+        "ui.libraries.thumbnails",
+        "Set Library Thumbnail Size",
+        "",
+        "{size: small|medium|large} set how large the Libraries panel's thumbnail view draws colors, color themes, gradients, patterns, text and graphics, as Small, Medium (the default) and Large Thumbnails in its panel menu do. The size is saved with the preferences; text styles and the rows of the list view keep their height. A missing or unknown size is an error and changes nothing → {size}",
     ),
     (
         "ui.tileEdgeColor",

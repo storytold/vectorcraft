@@ -1424,8 +1424,8 @@ fn symbol_bar_reset_names_its_shortcut_in_the_hover_text() {
     let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
     app.run("select.set", json!({"ids": [leaf.0]})).unwrap();
     app.run("object.rotate", json!({"angle": 30})).unwrap();
-    app.run("shortcuts.set", json!({"id": "symbol.instance.resetTransform", "shortcut": "Shift+F11", "force": true})).unwrap();
     let mut panel = harness(app, symbol_bar);
+    panel.app().run("shortcuts.set", json!({"id": "symbol.instance.resetTransform", "shortcut": "Shift+F11", "force": true})).unwrap();
     panel.hover("Reset");
     panel.advance(2.0);
     panel.frame();
@@ -1444,8 +1444,8 @@ fn edit_symbol_names_its_shortcut_in_the_hover_text() {
     let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
     let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [card]})).unwrap();
-    app.run("shortcuts.set", json!({"id": "symbol.edit", "shortcut": "Shift+F11", "force": true})).unwrap();
     let mut p = harness(app, symbol_bar);
+    p.app().run("shortcuts.set", json!({"id": "symbol.edit", "shortcut": "Shift+F11", "force": true})).unwrap();
     let named = crate::keymap::with_keys("Edit Symbol", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
     for (part, wanted) in [(false, [1, 0]), (true, [0, 1])] {
         if part {

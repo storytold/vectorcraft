@@ -267,8 +267,23 @@ Compress-Archive -Path $Portable -DestinationPath $Zip
 $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 if ($Arch -ne 'arm64' -or $HostArch -eq 'arm64') {
   Invoke-Native 'vectorcraft-cli --version' { & (Join-Path $Stage 'vectorcraft-cli.exe') --version }
+  # Start the app from the folder in the portable zip, open a document and check that it keeps running.
+  # Without Python, `python` is either unknown or the Microsoft Store's alias, which ends with an error.
+  try {
+    python --version *> $null
+    $HasPython = $LASTEXITCODE -eq 0
+  } catch {
+    $HasPython = $false
+  }
+  if ($HasPython) {
+    Invoke-Native 'start check' { python (Join-Path $Root 'packaging\start-check.py') (Join-Path $Portable 'vectorcraft.exe') }
+  } elseif ($env:GITHUB_ACTIONS) {
+    throw 'the start check needs Python'
+  } else {
+    Write-Output 'skipping the start check: Python is not installed'
+  }
 } else {
-  Write-Output "skipping vectorcraft-cli --version: an $Arch build doesn't run on this $HostArch machine"
+  Write-Output "skipping vectorcraft-cli --version and the start check: an $Arch build doesn't run on this $HostArch machine"
 }
 # Load the thumbnail handler and find its four COM exports when this process has its architecture
 # (a DLL loads only into a process of the same architecture). This registers nothing.

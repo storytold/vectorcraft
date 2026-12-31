@@ -294,8 +294,8 @@ fn the_unite_quick_action_names_the_shortcut_for_a_permanent_unite() {
     let mut app = new_app();
     let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
     app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
     let mut panel = Panel::new(app, |app, ui| super::selection_sections::quick_actions(app, ui, false));
+    panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
     let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
     for (compound, mods, expected) in [(false, Modifiers::NONE, true), (true, Modifiers::NONE, false), (true, Modifiers::ALT, true)] {
         panel.app().ui.shape_modes_compound = compound;
@@ -316,8 +316,8 @@ fn the_more_quick_actions_unite_row_shows_the_shortcut_for_a_permanent_unite() {
     app.run("select.set", json!({"ids": [a, b]})).unwrap();
     let command = quick_actions::UNITE;
     app.run("ui.quickActions.remove", json!({"command": command})).unwrap();
-    app.run("shortcuts.set", json!({"id": command, "shortcut": "Shift+F11", "force": true})).unwrap();
     let mut panel = Panel::new(app, quick_action_buttons);
+    panel.app().run("shortcuts.set", json!({"id": command, "shortcut": "Shift+F11", "force": true})).unwrap();
     panel.click("More Quick Actions");
     let shortcut = crate::keymap::chord_text("Shift+F11");
     for (compound, mods, expected) in [

@@ -1425,8 +1425,8 @@ fn expand_as_wireframes_names_its_shortcut_above_the_help() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = app();
     set_type(&mut app, "plane").unwrap();
-    app.run("shortcuts.set", json!({"id": "effect.expandAsWireframes", "shortcut": "Shift+F11", "force": true})).unwrap();
     let mut panel = Panel::new(app, show);
+    panel.app().run("shortcuts.set", json!({"id": "effect.expandAsWireframes", "shortcut": "Shift+F11", "force": true})).unwrap();
     let button = "Expand as Wireframes";
     panel.hover(button);
     panel.advance(2.0);

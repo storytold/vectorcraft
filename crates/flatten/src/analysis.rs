@@ -3293,12 +3293,15 @@ fn settle_piece(
             restore_visibility(Arc::make_mut(child), hidden);
         }
     }
-    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = (NodeId, bool)>, copies: &mut Vec<(NodeId, NodeId)>) {
+    /// A type object: its id, whether its first paragraph goes on from another frame, and its
+    /// [`vectorcraft_doc::TextObject::first_para_lead`].
+    type Source = (NodeId, bool, Option<char>);
+    fn pair(n: &mut Node, sources: &mut impl Iterator<Item = Source>, copies: &mut Vec<(NodeId, NodeId)>) {
         let id = n.id;
         if let NodeKind::Text(t) = &mut n.kind
-            && let Some((source, continues)) = sources.next()
+            && let Some((source, continues, lead)) = sources.next()
         {
-            t.first_para_continues = continues;
+            (t.first_para_continues, t.first_para_lead) = (continues, lead);
             copies.push((source, id));
         }
         for c in n.children_mut().into_iter().flatten() {
@@ -3326,7 +3329,7 @@ fn settle_piece(
     let mut sources = vec![];
     piece.walk(&mut |c| {
         if let NodeKind::Text(t) = &c.kind {
-            sources.push((c.id, t.first_para_continues));
+            sources.push((c.id, t.first_para_continues, t.first_para_lead));
         }
     });
     *piece = d.reid_drawn(piece.clone());
@@ -3439,7 +3442,7 @@ fn outline_parts(
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid_drawn(outlines) };
             // Lay out the text piece as part of the original paragraph.
             if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
-                t.first_para_continues = source.first_para_continues;
+                (t.first_para_continues, t.first_para_lead) = (source.first_para_continues, source.first_para_lead);
             }
             if region {
                 out.wrap_dropped |= piece.take_text_wrap(text);

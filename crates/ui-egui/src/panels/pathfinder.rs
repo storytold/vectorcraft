@@ -353,8 +353,8 @@ mod tests {
         let member = shape.children().unwrap().last().unwrap().id;
         app.run("select.set", json!({"ids": [member.0]})).unwrap();
         assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&app.session), [ShapeMode::Subtract]);
-        app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
         let mut panel = Panel::new(app, show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
         hover_unite(&mut panel);
         let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
         assert!(!panel.painted("Unite").is_empty());
@@ -368,8 +368,8 @@ mod tests {
         let path = app.session.active().unwrap().selection.objects[0];
         app.run("select.set", json!({"ids": [path.0]})).unwrap();
         app.ui.shape_modes_compound = true;
-        app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
         let mut panel = Panel::new(app, show);
+        panel.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
         hover_unite(&mut panel);
         assert!(!panel.painted(UNITE_ALT_HINT).is_empty(), "{:?}", panel.texts());
         panel.frame_with(vec![egui::Event::ModifiersChanged(Modifiers::ALT)]);

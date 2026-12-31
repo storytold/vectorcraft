@@ -14,7 +14,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
-use crate::prefs_dialog::moved::{of_command, window_command};
+use crate::prefs_dialog::moved::window_command;
 use crate::{VectorcraftApp, menus};
 
 mod panel_options;
@@ -230,10 +230,13 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
-/// Lists UI command `id` unless it is the palette toggle, only returns a value, or its params doc names a field
-/// the caller must supply to run the command's named action.
+/// Lists UI command `id` unless it is the palette toggle, sets the size of the Libraries panel's thumbnails, which its
+/// panel menu picks, only returns a value, or its params doc names a field the caller must supply to run the command's
+/// named action.
 fn lists_ui_command(id: &str) -> bool {
-    id != PALETTE_TOGGLE && !crate::shortcut_editor::UI_ANSWERS.contains(&id) && !crate::shortcut_editor::ui_command_needs_params(id)
+    ![PALETTE_TOGGLE, crate::panels::libraries::THUMBNAILS].contains(&id)
+        && !crate::shortcut_editor::UI_ANSWERS.contains(&id)
+        && !crate::shortcut_editor::ui_command_needs_params(id)
 }
 
 /// The palette's results before their names are made distinct: every listed engine command and
@@ -998,7 +1001,8 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// paths of panels and `window.` commands are searched. The build key includes the menu layout, so a layout change
 /// rebuilds the index. When the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
 /// labels are searched. The options of the panels are read again when the palette opens and when the
-/// menus' states change while it is open, and the index is made again only when their names change.
+/// menus' states or, with settings listed, the preferences change while it is open, and the index is made again only when their
+/// names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
@@ -1006,6 +1010,7 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         Some((kept, built)) if kept == key => built,
         _ => {
             app.canvas.palette_options = Some(app.menus.states.revision());
+            app.canvas.palette_prefs = app.session.prefs.search_finds_settings.then(|| Box::new(app.session.prefs.clone()));
             Arc::new(build(app, ui))
         }
     };
@@ -1029,8 +1034,14 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         renamed = true;
     }
     let states_now = Some(app.menus.states.revision());
-    if app.ui.palette_open && app.canvas.palette_options != states_now {
+    // The menus' states do not follow every preference that a row shows.
+    let prefs = &app.session.prefs;
+    let prefs_changed = prefs.search_finds_settings && app.canvas.palette_prefs.as_deref() != Some(prefs);
+    if app.ui.palette_open && (app.canvas.palette_options != states_now || prefs_changed) {
         app.canvas.palette_options = states_now;
+        if prefs_changed {
+            app.canvas.palette_prefs = Some(Box::new(app.session.prefs.clone()));
+        }
         let options = panel_options::rows(app, ui.ctx(), &built.entries, &built.by_id);
         let b = Arc::make_mut(&mut built);
         renamed |= !panel_options::same_names(&b.options, &options);
@@ -1219,6 +1230,7 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.palette_open {
         app.canvas.palette_options = None;
+        app.canvas.palette_prefs = None;
         return;
     }
     let built = kept_build(app, ui);
@@ -1235,11 +1247,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
-    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
-    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
-        let panel = window_command(setting);
+    // A setting picked is listed among the recent picks as its panel or Preferences page, as the other settings of a
+    // panel are.
+    if let Some(window) = recent_commands.first().map(window_command).filter(|window| recent_commands.first() != Some(window)) {
         *recent_commands = before;
-        CommandPalette::remember(recent_commands, panel);
+        CommandPalette::remember(recent_commands, window);
     }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;

@@ -30,9 +30,10 @@ fn task_bar_unite_names_the_shortcut_for_a_permanent_unite() {
     let mut app = app();
     let ids = two_shapes(&mut app);
     select(&mut app, &ids);
-    app.run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
     let named = crate::keymap::with_keys("Unite", &[craft::keymap::Chord::parse("Shift+F11").unwrap()]);
     on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        rig.app().run("shortcuts.set", json!({"id": "object.pathfinder.unite", "shortcut": "Shift+F11", "force": true})).unwrap();
         for (compound, mods, expected) in [(false, Modifiers::NONE, true), (true, Modifiers::NONE, false), (true, Modifiers::ALT, true)] {
             rig.app().ui.shape_modes_compound = compound;
             rig.fx.hold(mods);

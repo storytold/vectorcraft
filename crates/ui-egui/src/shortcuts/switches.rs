@@ -54,7 +54,7 @@ const fn view(command: &'static str, label: &'static str, flag: fn(&mut ViewFlag
     ViewSwitch { command, label, flag: Some(flag) }
 }
 
-static VIEW_SWITCHES: [ViewSwitch; 22] = [
+static VIEW_SWITCHES: [ViewSwitch; 23] = [
     view("view.smartGuides", tl_later!("Smart Guides"), |v| &mut v.smart_guides),
     view("view.snapToGrid", tl_later!("Snap to Grid"), |v| &mut v.snap_to_grid),
     view("view.snapToPoint", tl_later!("Snap to Point"), |v| &mut v.snap_to_point),
@@ -75,6 +75,7 @@ static VIEW_SWITCHES: [ViewSwitch; 22] = [
     view("view.gradientAnnotator", tl_later!("Gradient Annotator"), |v| &mut v.gradient_annotator),
     view("view.livePaintGaps", tl_later!("Live Paint Gaps"), |v| &mut v.live_paint_gaps),
     view("view.curvatureComb", tl_later!("Curvature Comb"), |v| &mut v.curvature_comb),
+    view("view.objectCenters", tl_later!("Object Centers"), |v| &mut v.object_centers),
     view("view.template", tl_later!("Template"), |v| &mut v.templates),
     view("type.hiddenCharacters", tl_later!("Hidden Characters"), |v| &mut v.hidden_chars),
 ];
@@ -216,13 +217,24 @@ fn say_state(app: &VectorcraftApp, label: &str, on: bool) {
     }
 }
 
+/// The preference that `command` turns on or off ([`TOGGLE`]).
+pub(crate) fn toggled(command: &CommandRef) -> Option<&str> {
+    (command.id == TOGGLE).then(|| command.params.get("key")?.as_str()).flatten()
+}
+
 /// Whether the on/off preference `key` is on.
 fn preference(app: &VectorcraftApp, key: &str) -> Option<bool> {
-    // Every session of the process draws with one value of this setting.
-    if key == "trimInnerStrokeLobes" {
-        return Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally());
+    preferences(app)(key)
+}
+
+/// Whether each on/off preference is on now, by its key. The preferences are read once.
+pub(crate) fn preferences(app: &VectorcraftApp) -> impl Fn(&str) -> Option<bool> + use<> {
+    let values = app.session.prefs.to_json();
+    move |key| match key {
+        // Every session of the process draws with one value of this setting.
+        "trimInnerStrokeLobes" => Some(vectorcraft_render::effects::stroke::trims_inner_lobes_globally()),
+        _ => values.get(key).and_then(Value::as_bool),
     }
-    app.session.prefs.to_json().get(key).and_then(Value::as_bool)
 }
 
 // ---------- held keys ----------
