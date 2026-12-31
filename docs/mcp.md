@@ -11953,8 +11953,14 @@ already walks Image Trace. Short agent entry points:
   stepIndex, batchStep?, command}]`, the first 1,000 such steps (`step` and `batchStep` count from 1, `actionIndex` and
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
-  characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  characters. An action whose `key` is not a function key, or whose `color` is not a color name, comes in without it. The
+  answer then also has `unknownOptions: [{action, actionIndex, option, value}]`, the first 1,000 of them (`option` is
+  `key` or `color`, and `value` is what the file holds as text, a value that is not text as its JSON, with control
+  characters replaced and cut at 80 characters), and `unknownOptionCount`, how many there are; the status bar
+  names the first such action and the count. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
+  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`,
+  `key` the action's function key as `{"key": 1 to 15, "cmd"?, "shift"?}` and `color` its Button Mode color (`red`, `orange`,
+  `yellow`, `green`, `blue`, `violet` or `gray`; an empty name or `null` is none), each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
@@ -11994,9 +12000,9 @@ already walks Image Trace. Short agent entry points:
   text (`.aia`); see "Action sets from other apps".
   `ui.actionSet.replace {path? | data?}` is the Actions panel menu's Replace Actions…. It reads the file at `path`, else
   a picked one, or the file's text `data`, as `ui.actionSet.load` does, with the same formats (`.vcactions` and `.aia`),
-  limits, errors and reports of left-out steps and unknown commands, and replaces every set in the panel, the built-in
+  limits, errors and reports of left-out steps, unknown commands, and unknown function keys and colors, and replaces every set in the panel, the built-in
   Default Actions set included, with the file's set, which keeps its name. It returns `{changed, set: 0, name,
-  actions}` with `unknownCommands` and `unknownCount`, or `skipped` and `leftOut`, as a load does. The set becomes
+  actions}` with `unknownCommands`, `unknownCount`, `unknownOptions` and `unknownOptionCount`, or `skipped` and `leftOut`, as a load does. The set becomes
   current and selected, the panel's selected action and step and its expanded actions are cleared, and an open Set
   Options, New Action, Batch or step dialog that names a set closes; when the panel already holds only a set that saves
   alike, in that state, nothing changes, the set keeps its ids and `changed` is false. Omitted params count as `{}`.
