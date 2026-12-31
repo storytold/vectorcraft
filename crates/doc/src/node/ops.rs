@@ -891,7 +891,7 @@ impl Node {
     }
 
     /// The first child of an Image Trace object when it is an image: the bitmap the trace keeps.
-    fn trace_source(&self) -> Option<&Arc<Node>> {
+    pub(crate) fn trace_source(&self) -> Option<&Arc<Node>> {
         self.extras().trace.as_ref()?;
         self.children()?.first().filter(|n| matches!(n.kind, NodeKind::Image(_)))
     }

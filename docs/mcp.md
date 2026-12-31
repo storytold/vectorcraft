@@ -32127,6 +32127,10 @@ It scales with the envelope, counts with and without `distortAppearance`, and st
 edited later. On leaving Edit Contents, the margins hold how far strokes reach past that box. A `.ai` has no
 place for the difference, so such an envelope is saved there as its art.
 
+An envelope also keeps its box when an image in it is traced, when the view of the tracing changes and when the tracing is
+released: `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.setView` and `imageTrace.release`. A trace that
+makes no paths leaves the envelope with the box of the image.
+
 With `keepStrokeWeight`, which needs `distortAppearance` and goes off with it, the strokes of paths in an envelope
 paint along the distorted paths at their own weight, as those of type do, and geometry effects still bend. An envelope
 opened from a `.ai` that draws its strokes so has it on. `object.envelope.options` sets it, and `object.envelope.info`
@@ -32205,7 +32209,16 @@ its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The piece
 the finished art. In a group with geometry effects, a stroke with a gradient along or across it in an envelope keeps its
 weight through that envelope and bends as a filled outline only with the envelopes around the group. A 3D effect builds
 its solid from the bent art, and the effects listed with it apply in order, with
-Distort Appearance on too. The own geometry
+Distort Appearance on too. Type with a 3D effect on a fill or stroke of its own bends as one outline of all its
+characters that only its own fills and strokes paint, as it is drawn outside an envelope. Its outlines stay separate
+when that 3D effect builds nothing before the bend, and where an object around it takes the shapes of its members, as
+a group with a Pathfinder effect does. A composite print that flattens transparency with `advanced.overprints` set to
+`simulate` draws such type as the canvas does, in an envelope or not, and leaves out the overprints of its characters,
+which paint nothing there. It still draws the outlines, which the characters paint, in a group or layer with a fill or
+stroke of its own or with a Pathfinder, 3D, Crop Marks or Vector Halftone effect, in a compound shape or Shaper group,
+for the fills and strokes of type that is a clipping path, in a repeat, blend or symbol instance with effects, and in a
+symbol instance in perspective on the page. In an envelope, a repeat, blend or symbol instance whose only effects are
+raster effects and color adjustments on the object itself keeps such type as the canvas draws it. The own geometry
 effects of a live object that is itself a clipping path reshape the region it clips to. Without Distort Appearance all these
 effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the

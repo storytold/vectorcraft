@@ -472,6 +472,8 @@ struct OutlineDepth<'a> {
     frames: MarkedFrames,
     // A symbol instance around the art puts it on its plane.
     on_plane: bool,
+    // An object around the art takes the outlines of the type in it ([`takes_outlines`]).
+    gives_outlines: bool,
 }
 
 impl OutlineDepth<'_> {
@@ -486,6 +488,7 @@ impl OutlineDepth<'_> {
             in_live: self.in_live,
             frames: self.frames,
             on_plane: self.on_plane,
+            gives_outlines: self.gives_outlines,
         }
     }
 
@@ -500,6 +503,8 @@ impl OutlineDepth<'_> {
 struct Surroundings {
     /// An envelope bends the outlines later.
     in_envelope: bool,
+    /// An object around the object takes the outlines of the type in it ([`takes_outlines`]).
+    gives_outlines: bool,
     /// The object is in a repeat, which can scale its copies.
     in_repeat: bool,
     /// What becomes of type frames that only Crop Marks draw.
@@ -544,6 +549,27 @@ impl ClearArt {
     }
 }
 
+/// Does `node` draw from the outlines of the type in it, which its characters paint? A compound shape, a Shaper
+/// group and a group or layer with a fill or stroke of its own do, and one with effects that do not reshape
+/// the faces of its members ([`effects::reshapes_three_d_members`]). So does a symbol instance or live object
+/// with effects, also on its fill or stroke, but not an envelope, which bends such type as one object. An
+/// envelope around `node` (`in_envelope`) bends the type in such an instance or live object so too, and puts
+/// the raster effects and color adjustments of `node` itself on the bent art, so those do not count there.
+fn takes_outlines(node: &Node, in_envelope: bool) -> bool {
+    let shown = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+    let on_bent_art = |id: &str| in_envelope && (effects::is_raster(id) || effects::is_adjustment(id));
+    match &node.kind {
+        NodeKind::Envelope { .. } | NodeKind::Text(_) => false,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            effects::has_pathfinder(node)
+                || effects::has_own_paint(node)
+                || node.extras().shaper.is_some()
+                || (shown(&node.appearance.effects) && !effects::reshapes_three_d_members(node))
+        }
+        _ => node.appearance.effects.iter().any(|e| e.visible && !on_bent_art(&e.id)) || node.appearance.items.iter().any(|i| shown(i.effects())),
+    }
+}
+
 /// Is `node`, a group or layer in the surroundings `around`, painted before the outlines in it get ids of
 /// their own? An envelope takes the fills and strokes of the groups in it as they are, and a repeat can
 /// scale its copies, but not the distances of the geometry effects in them.
@@ -557,6 +583,7 @@ impl Surroundings {
     fn root(knockout: bool) -> Self {
         Self {
             in_envelope: false,
+            gives_outlines: false,
             in_repeat: false,
             frames: MarkedFrames::Members,
             shared_ids: false,
@@ -572,6 +599,7 @@ impl Surroundings {
         let (frames, left_out) = self.frames.in_members_of(node, false);
         let members = Self {
             in_envelope: self.in_envelope || matches!(node.kind, NodeKind::Envelope { .. }),
+            gives_outlines: self.gives_outlines || takes_outlines(node, self.in_envelope),
             in_repeat: self.in_repeat || matches!(node.kind, NodeKind::Repeat(_)),
             frames,
             painted_around: self.painted_around && matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
@@ -763,12 +791,13 @@ impl<'a> CharacterOutlines<'a> {
     /// The marks that characters carry, and what clipping type paints beside its clip group, are told by
     /// the ids they share, so a group or layer with a fill or stroke of its own is painted before the
     /// outlines in it get ids of their own ([`paints_own`]).
-    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, around: Surroundings) -> Result<()> {
+    fn replace(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, mut around: Surroundings) -> Result<()> {
         cancel::check()?;
         if depth == 0 || !paints(node) {
             return Ok(());
         }
         if matches!(node.kind, NodeKind::Blend { .. }) {
+            around.gives_outlines |= takes_outlines(node, around.in_envelope);
             let Some(mut art) = self.expand_character_blend(node, depth, 0)? else { return Ok(()) };
             super::live::fix_ids(placed, &mut art);
             *node = Arc::new(art);
@@ -792,10 +821,15 @@ impl<'a> CharacterOutlines<'a> {
     fn replace_parts(&self, node: &mut Arc<Node>, placed: &mut Document, depth: usize, around: Surroundings) -> Result<()> {
         effects::unmark_empty_type_clip(node, around.frames);
         let (members, _) = around.in_members_of(node);
+        let contents = member_pointers(node);
+        let mut replace_part = |part: &mut Arc<Node>| {
+            // What the clipping type paints is drawn as outlines.
+            let gives_outlines = members.gives_outlines || !contents.contains(&Arc::as_ptr(part));
+            self.replace(part, placed, depth - 1, Surroundings { gives_outlines, ..members })
+        };
         if let Some(clip) = clipping_text(node)
             && self.reaches_characters(clip, depth - 1, 0, CharacterScan::Ink)?
-            && let Some(mut separated) =
-                effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), |child| self.replace(child, placed, depth - 1, members))?
+            && let Some(mut separated) = effects::try_separate_type_clip_reserving(node, |nodes| self.charge(nodes), &mut replace_part)?
         {
             self.charge(effects::carry_marks_without_region(node, &mut separated, members.frames))?;
             let mut separated = Arc::new(separated);
@@ -809,12 +843,24 @@ impl<'a> CharacterOutlines<'a> {
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
             // With `in_live`, objects in perspective are put on their planes here, and the envelope bends the result.
-            let Surroundings { in_envelope, frames, .. } = around;
-            let depth =
-                OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames, on_plane: false };
+            let Surroundings { in_envelope, frames, gives_outlines, .. } = around;
+            let depth = OutlineDepth {
+                remaining: depth,
+                slice_levels: 0,
+                clip_groups: None,
+                in_envelope,
+                in_live: in_envelope,
+                frames,
+                on_plane: false,
+                gives_outlines,
+            };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
             clear_overprints(node);
+            if matches!(node.kind, NodeKind::Text(_)) {
+                // It stays the object it is, with its id and effects ([`Self::stays_type`]).
+                return Ok(());
+            }
             let keeps_ids = around.shared_ids && (around.clip_id == Some(node.id) || effects::shares_ids(node));
             if !in_envelope && !(keeps_ids && around.painted_around) {
                 self.paint_groups_of_shared_ids(node)?;
@@ -1025,6 +1071,10 @@ impl<'a> CharacterOutlines<'a> {
         let flat = depth.leaves_flat();
         // Live objects are made from art that is on its plane.
         depth.in_live |= live::is_live(node);
+        depth.gives_outlines |= takes_outlines(node, depth.in_envelope);
+        if self.stays_type(node, depth) {
+            return Ok(());
+        }
         if self.outline_framed_type(node, depth, inline_depth, rows)? {
             return Ok(());
         }
@@ -1086,6 +1136,13 @@ impl<'a> CharacterOutlines<'a> {
             *node = Arc::new(art);
         }
         Ok(())
+    }
+
+    /// Does `node` print as it is: type with a 3D effect on a fill or stroke of its own, which does not paint
+    /// its characters ([`effects::draws_item_solids`])? Type that something takes as outlines does not, nor
+    /// does type that the plane of an instance around it takes, as a plane takes paths alone.
+    fn stays_type(&self, node: &Node, depth: OutlineDepth) -> bool {
+        !depth.gives_outlines && !depth.on_plane && effects::draws_item_solids(Some(self.doc), node)
     }
 
     /// Outline type whose frame only Crop Marks draw, and give the art that frame as
@@ -1179,7 +1236,9 @@ impl<'a> CharacterOutlines<'a> {
             // Count inline graphics entered since this outliner was created.
             let inline_depth = inline_depth.saturating_add(effects::inline_graphics_held().saturating_sub(held));
             let frames = MarkedFrames::here();
-            let depth = OutlineDepth { in_envelope: true, in_live: false, frames, ..depth.descend(levels, slice_levels) };
+            // The caller makes the art of type from its outlines. It bends the type in an instance as other type.
+            let gives_outlines = depth.gives_outlines || !instance;
+            let depth = OutlineDepth { in_envelope: true, in_live: false, frames, gives_outlines, ..depth.descend(levels, slice_levels) };
             // An envelope or a geometry effect reshapes the outlines as the canvas does, with a fill and
             // stroke on one path.
             let _shapes = effects::TypeOnOnePath::enter();
@@ -1224,15 +1283,15 @@ impl<'a> CharacterOutlines<'a> {
             self.check_outline_depth(clip, depth, inline_depth)?;
         }
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
-        let outline = |child: &mut Arc<Node>| {
+        let outline = |child: &mut Arc<Node>, depth: OutlineDepth| {
             if paints(child) { self.outline(child, depth, inline_depth, rows) } else { Ok(()) }
         };
-        // What the clipping type paints takes no effects of an instance around it, also as separate art. The
-        // other parts are the members of the group.
-        let members: HashSet<_> = clip.and_then(|_| node.children()).into_iter().flatten().map(Arc::as_ptr).collect();
+        // What the clipping type paints takes no effects of an instance around it, also as separate art, and
+        // is drawn as outlines. The other parts are the members of the group.
+        let members = member_pointers(node);
         let outline_part = |part: &mut Arc<Node>| -> Result<()> {
             let member = members.contains(&Arc::as_ptr(part));
-            outline(part)?;
+            outline(part, OutlineDepth { gives_outlines: depth.gives_outlines || !member, ..depth })?;
             if !member {
                 effects::mark_clip_paint(Arc::make_mut(part));
             }
@@ -1251,7 +1310,7 @@ impl<'a> CharacterOutlines<'a> {
             && let Some(children) = Arc::make_mut(node).children_mut()
         {
             for (_, child) in children.iter_mut().enumerate().filter(|(i, _)| clip != Some(*i)) {
-                outline(child)?;
+                outline(child, depth)?;
             }
         }
         if source.is_some() {
@@ -1432,6 +1491,12 @@ fn slice_groups(root: &Node, sliced: &HashSet<NodeId>) -> HashSet<*const Node> {
 /// the solid of its flat art.
 fn drawn_projection(node: &Node) -> Option<craft_geom::Homography> {
     node.projection().filter(|_| !(effects::has_solid(node) || effects::has_revolve(node)))
+}
+
+/// The members of `node` when it is a clip group whose clipping path is type ([`clipping_text`]), by which
+/// they are told from what that type paints. Empty for other objects.
+fn member_pointers(node: &Node) -> HashSet<*const Node> {
+    clipping_text(node).and_then(|_| node.children()).into_iter().flatten().map(Arc::as_ptr).collect()
 }
 
 /// A clipping text's glyph region and painted artwork must be processed separately.

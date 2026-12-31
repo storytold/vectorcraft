@@ -2858,6 +2858,140 @@ fn simulated_character_outlines_keep_the_box_an_envelope_maps_from() {
     }
 }
 
+/// Type "H" with a red Extrude & Bevel fill of its own over black characters, which can overprint.
+fn type_with_a_3d_fill(doc: &mut Document, overprints: bool) -> Node {
+    type_with_a_3d_row(doc, overprints, "extruded fill")
+}
+
+/// Type "H" over black characters, which can overprint, with the red fill or stroke that `row` names: an
+/// "extruded fill", also of type "in perspective", a "revolved fill" or an "extruded stroke".
+fn type_with_a_3d_row(doc: &mut Document, overprints: bool, row: &str) -> Node {
+    use vectorcraft_render::effects::{EXTRUDE, REVOLVE, new_effect};
+
+    let mut word = text(doc, overprints, &[]);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let effect = if row == "revolved fill" { new_effect(REVOLVE, &json!({"segments": 8})) } else { new_effect(EXTRUDE, &json!({})) };
+    if row == "extruded stroke" {
+        word.appearance = Appearance::basic(Paint::None, red, 4.0).into();
+        word.appearance.stroke_mut().unwrap().effects.push(effect.unwrap());
+    } else {
+        word.appearance = Appearance::basic(red, Paint::None, 0.0).into();
+        word.appearance.fill_mut().unwrap().effects.push(effect.unwrap());
+    }
+    if row == "extruded fill in perspective" {
+        attach_projection(&mut word, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]).to_array());
+    }
+    word
+}
+
+/// Characters of type with a 3D effect on its own fill or stroke paint nothing, so their overprints change
+/// nothing in print, on the page and in an envelope: the type prints as the canvas draws it without them.
+#[test]
+fn simulated_character_outlines_keep_type_with_a_3d_fill_as_it_is_drawn() {
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    let rows = ["extruded fill", "extruded fill in perspective", "revolved fill", "extruded stroke"];
+    for (row, bent) in rows.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+        let fixture = |overprints| {
+            let mut doc = Document::new(300.0, 100.0);
+            let word = type_with_a_3d_row(&mut doc, overprints, row);
+            let art = if bent { print_envelope(&mut doc, vec![Arc::new(word)], 55.0) } else { word };
+            insert(&mut doc, art);
+            doc
+        };
+        let (mut doc, page) = (fixture(true), pixels(&fixture(false), RenderOptions::default()));
+        assert!(page != blank, "{row}, bent: {bent}: the faces are on the page");
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut overprints = vec![];
+        doc.layers[0].walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                overprints.push(t.runs[0].style.overprint_fill);
+            }
+        });
+        assert_eq!(overprints, [false], "{row}, bent: {bent}: the type stays type, without the overprint");
+        let printed = pixels(&doc, RenderOptions::default());
+        assert!(printed == page, "{row}, bent: {bent}: print draws what the canvas draws");
+    }
+}
+
+/// Type with a 3D effect on its own fill, which can overprint, beside a chip in the object that `holder`
+/// names, a group, a symbol instance or a repeat with an effect or fill of its own, in an envelope when `bent`.
+fn type_with_a_3d_fill_in(holder: &str, overprints: bool, bent: bool) -> Document {
+    use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let word = type_with_a_3d_fill(&mut doc, overprints);
+    let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(60.0, 10.0, 90.0, 40.0));
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(word), Arc::new(chip)]);
+    let mut art = if holder.ends_with("instance") {
+        define(&mut doc, "Artwork", group);
+        instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY)
+    } else if holder.ends_with("repeat") {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(group)], 2.0, 2.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 2);
+        }
+        Node::new(doc.alloc_id(), NodeKind::Repeat(grid))
+    } else {
+        group
+    };
+    let effect = match holder.split(' ').next() {
+        Some("moved") => Some(("distort.transform", json!({"moveH": 3}))),
+        Some("shadowed") => Some(("stylize.dropShadow", json!({}))),
+        Some("adjusted") => Some(("adjust.brightnessContrast", json!({"brightness": 40}))),
+        Some("combined") => Some(("pathfinder.add", json!({}))),
+        _ => None,
+    };
+    art.appearance.effects.extend(effect.map(|(id, params)| Effect { id: id.into(), params, visible: true }));
+    if holder == "filled group" {
+        art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+    }
+    if bent {
+        // The frame holds the box of the instance and its art, so both give the envelope the same bounds.
+        let frame =
+            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 200.0, 80.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        art = print_envelope(&mut doc, vec![Arc::new(frame), Arc::new(art)], 15.0);
+    }
+    insert(&mut doc, art);
+    doc
+}
+
+/// Type with a 3D effect on its own fill stays type in a symbol instance and in a group with a Transform
+/// effect too, where print gives the pixels of the canvas. It becomes outlines where an object around it draws
+/// from those: a symbol instance or repeat with an effect, a group with a Pathfinder effect and a group with a
+/// fill of its own. On the page, that includes a raster effect or color adjustment, with which the canvas draws
+/// the type in the symbol or repeat as outlines. An envelope bends that type with its faces and puts such an
+/// effect on the bent art, so the type stays type there.
+#[test]
+fn simulated_character_outlines_outline_type_with_a_3d_fill_for_what_takes_its_outlines() {
+    let blank = pixels(&Document::new(300.0, 100.0), RenderOptions::default());
+    // Whether the type stays type on the page and in an envelope.
+    let holders = [
+        ("plain instance", [true, true]),
+        ("moved instance", [false, false]),
+        ("shadowed instance", [false, true]),
+        ("adjusted instance", [false, true]),
+        ("shadowed repeat", [false, true]),
+        ("moved group", [true, true]),
+        ("filled group", [false, false]),
+        ("combined group", [false, false]),
+    ];
+    for (holder, [on_page, in_envelope]) in holders {
+        for (bent, stays) in [(false, on_page), (true, in_envelope)] {
+            let mut doc = type_with_a_3d_fill_in(holder, true, bent);
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            let mut type_left = 0;
+            doc.layers[0].walk(&mut |n| type_left += usize::from(matches!(n.kind, NodeKind::Text(_))));
+            assert_eq!(type_left, usize::from(stays), "{holder}, bent: {bent}");
+            if stays {
+                let shown = pixels(&type_with_a_3d_fill_in(holder, false, bent), RenderOptions::default());
+                assert!(shown != blank, "{holder}, bent: {bent}: the art is on the page");
+                let printed = pixels(&doc, RenderOptions::default());
+                assert!(printed == shown, "{holder}, bent: {bent}: print draws what the canvas draws");
+            }
+        }
+    }
+}
+
 /// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
 /// their solids from the art on the plane, as groups with that effect do.
 #[test]
