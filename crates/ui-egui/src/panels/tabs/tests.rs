@@ -1202,6 +1202,8 @@ fn clearing_a_recovered_picks_text_keeps_the_stop_shown_for_the_selected_one() {
     assert_eq!(shown(&app), (other, 1), "clearing the first text leaves the pick in the other one");
     app.run("select.set", json!({"ids": [id]})).unwrap();
     assert_eq!(shown(&app), (id, 0), "the stops made again start at the first one");
+    app.run("text.editRange", json!({"id": id, "start": 0, "end": 0, "insert": "\n"})).unwrap();
+    assert_eq!(shown(&app), (id, 1), "a new paragraph before it takes its index, and has the stop picked in other text");
 }
 
 /// Which document the steps of a batch leave in front, of `1` in front and `2` behind it. A command that shows a document

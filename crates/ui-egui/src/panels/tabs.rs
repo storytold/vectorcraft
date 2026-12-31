@@ -89,8 +89,9 @@ pub(crate) struct TabsPanel {
     /// The paragraph of the recovered pick that set [`Self::stop`]; `None` for an index picked in any other way.
     stop_recovered_in: Option<StopParagraph>,
     /// The paragraph that lost all its stops after its recovered pick set [`Self::stop`]. Its first stop is picked in
-    /// place of that index, which other text keeps.
-    stop_cleared_in: Option<StopParagraph>,
+    /// place of that index, which other text keeps. With the number of paragraphs its text had then: another number
+    /// means that the paragraph can have another index, which ends this ([`retire_replaced_pick`]).
+    stop_cleared_in: Option<(StopParagraph, usize)>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
     marker: Option<RulerItem>,
     /// The alignment the buttons show while no stop is picked, and the one a new stop takes.
@@ -148,7 +149,7 @@ pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[Gestur
 impl TabsPanel {
     /// Read the recovered pick only on the paragraph and stop list that own it.
     fn stop_for(&self, target: StopTarget, stops: &[TabStop]) -> usize {
-        let stop = if self.stop_cleared_in == Some(target.paragraph) { 0 } else { self.stop };
+        let stop = if self.stop_cleared_in.is_some_and(|(paragraph, _)| paragraph == target.paragraph) { 0 } else { self.stop };
         self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
     }
 
@@ -159,14 +160,15 @@ impl TabsPanel {
         self.stop_cleared_in = None;
     }
 
-    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared`), the pick there goes back to the
-    /// first stop until another one is picked, so stops made again do not inherit the index that the recovered pick
-    /// set. In a list that replaced the stops the index is from then on one like any other.
-    fn retire_recovered_pick(&mut self, cleared: bool) {
+    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared_among`, the number of paragraphs of its
+    /// text), the pick there goes back to the first stop until another one is picked, so stops made again do not
+    /// inherit the index that the recovered pick set. In a list that replaced the stops the index is from then on one
+    /// like any other.
+    fn retire_recovered_pick(&mut self, cleared_among: Option<usize>) {
         let Some(pick) = self.recovered_pick.take() else { return };
         let set_the_index = self.stop_recovered_in.take().filter(|paragraph| *paragraph == pick.target.paragraph);
-        if cleared && set_the_index.is_some() {
-            self.stop_cleared_in = set_the_index;
+        if let Some(cleared) = set_the_index.zip(cleared_among) {
+            self.stop_cleared_in = Some(cleared);
         }
     }
 }
@@ -944,6 +946,18 @@ struct StopParagraph {
     index: usize,
 }
 
+impl StopParagraph {
+    /// The committed text of the paragraph. `None` when it or its document is gone.
+    fn committed_text(self, app: &VectorcraftApp) -> Option<&TextObject> {
+        let state = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == self.document)?;
+        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        match &doc.node(self.node)?.kind {
+            NodeKind::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// The visible paragraph and the restore counters that guard a pick still in transit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StopTarget {
@@ -990,9 +1004,7 @@ impl PositionPick {
     /// The committed stops of the pick's paragraph. `None` when its document or the paragraph is gone.
     fn committed_stops<'a>(&self, app: &'a VectorcraftApp) -> Option<&'a [TabStop]> {
         let owner = self.target.paragraph;
-        let state = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == owner.document)?;
-        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
-        let Some(NodeKind::Text(text)) = doc.node(owner.node).map(|node| &node.kind) else { return None };
+        let text = owner.committed_text(app)?;
         (owner.index == 0 || owner.index < text.paragraph_count()).then(|| text.para_at(owner.index).tabs.as_slice())
     }
 
@@ -1024,7 +1036,13 @@ impl PositionPick {
 pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
     if let Some(pick) = app.ui.tabs_panel.recovered_pick.as_ref().filter(|pick| !pick.is_committed(app)) {
         let cleared = pick.committed_stops(app).is_some_and(<[TabStop]>::is_empty);
-        app.ui.tabs_panel.retire_recovered_pick(cleared);
+        let among = pick.target.paragraph.committed_text(app).filter(|_| cleared).map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
+    }
+    if let Some((paragraph, among)) = app.ui.tabs_panel.stop_cleared_in
+        && paragraph.committed_text(app).map(TextObject::paragraph_count) != Some(among)
+    {
+        app.ui.tabs_panel.stop_cleared_in = None;
     }
     if pending_pick(app).is_some_and(|pick| !pick.is_committed(app))
         && let Some(edit) = &mut app.ui.tabs_panel.edit
@@ -1170,7 +1188,9 @@ fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) 
 /// Drop those of the recovered pick and the pick of an X edit whose preview is kept that `cleared` names.
 pub(crate) fn retire_picks(app: &mut VectorcraftApp, cleared: ClearedPicks) {
     if cleared.recovered {
-        app.ui.tabs_panel.retire_recovered_pick(true);
+        let text = app.ui.tabs_panel.recovered_pick.as_ref().and_then(|pick| pick.target.paragraph.committed_text(app));
+        let among = text.map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
     }
     if cleared.pending
         && pending_pick(app).is_some()
