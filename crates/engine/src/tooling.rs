@@ -1202,6 +1202,10 @@ impl Session {
             keyboard_increment: self.prefs.keyboard_increment,
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             freeform_point_added: self.selected_freeform_point().is_some_and(|i| self.added_freeform_point_tag(i).is_some()),
+            freeform_point_removed: self
+                .active()
+                .and_then(|st| st.interaction.as_ref()?.preview_removed_point)
+                .is_some_and(|removed| removed.after == self.freeform_point),
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,

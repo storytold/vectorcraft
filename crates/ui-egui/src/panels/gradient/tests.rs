@@ -2796,6 +2796,19 @@ fn a_location_scrub_joins_a_preview_that_reverses_the_stops() {
     }
 }
 
+/// Another caller's preview that moves the scrubbed stop elsewhere takes the place of the scrub's move: a color edit then
+/// recolors the stop shown at the index it names.
+#[test]
+fn a_color_edit_after_another_move_of_the_scrubbed_stop_recolors_the_stop_shown() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#808080", "#000000"]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stop": {"index": 1, "offset": 0.5}})).unwrap();
+    edit_stop(&mut app, 2, json!({"color": "#ff0000"}), true, None, Live::Dragging).unwrap();
+    assert_eq!(hexes(&app), ["#ffffff", "#808080", "#ff0000", "#000000"]);
+}
+
 /// A swatch dropped on a stop of the slider recolors that stop of each selected ramp and keeps its other stops.
 #[test]
 fn a_swatch_dropped_on_a_stop_recolors_it_in_each_selected_ramp() {

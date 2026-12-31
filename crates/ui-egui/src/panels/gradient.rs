@@ -1193,6 +1193,8 @@ pub(crate) struct MovedStop {
     offset: f32,
     /// The stop's index in the gradient shown.
     at: usize,
+    /// The location the step gives the stop.
+    to: f32,
 }
 
 impl MovedStop {
@@ -1227,7 +1229,7 @@ fn open_move(app: &VectorcraftApp, (command, params): &PreviewCommand) -> Option
     };
     (command == "paint.editGradient"
         && params["stop"]["index"].as_u64() == Some(moved.from as u64)
-        && params["stop"].get("offset").is_some()
+        && params["stop"]["offset"].as_f64().is_some_and(|offset| offset as f32 == moved.to)
         && params["stroke"].as_bool().unwrap_or(false) != app.session.fill_active)
         .then_some(moved)
 }
@@ -1269,8 +1271,13 @@ fn run_move(app: &mut VectorcraftApp, joined: (Value, Vec<Value>), before: &[Gra
         app.status(error);
     }
     let at = move_stop(before, index, offset).1;
-    app.ui.gradient_panel.moved =
-        open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop { interaction, from: index, offset: stop.offset, at });
+    app.ui.gradient_panel.moved = open_interaction(app).zip(before.get(index)).map(|(interaction, stop)| MovedStop {
+        interaction,
+        from: index,
+        offset: stop.offset,
+        at,
+        to: offset,
+    });
     at
 }
 

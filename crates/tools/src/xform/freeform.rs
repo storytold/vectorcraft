@@ -342,8 +342,8 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
 pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
     let (Grab::Point(index) | Grab::Spread { index, .. }) = g.grab else { return vec![] };
     if g.added {
-        // A previewed removal clears the selection. A different selection leaves the last preview in place.
-        let still_selected = if cx.freeform_point.is_none() { g.out } else { cx.freeform_point_added && cx.freeform_point == Some(index) };
+        // A previewed removal clears the selection. Another selection, or none, leaves the last preview in place.
+        let still_selected = cx.freeform_point_removed || (cx.freeform_point_added && cx.freeform_point == Some(index));
         if !still_selected {
             return vec![];
         }
@@ -649,6 +649,16 @@ mod tests {
         (cx.freeform_point, cx.freeform_point_added) = (Some(0), false);
         assert!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)).is_empty());
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)), [Action::Commit]);
+
+        // A drag goes on after its own preview removed the point, and stops once a command deselects the point.
+        for (removed, previews) in [(true, 1), (false, 0)] {
+            let mut t = GradientTool::default();
+            (cx.freeform_point, cx.freeform_point_added, cx.freeform_point_removed) = (Some(2), true, false);
+            t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0));
+            t.pointer(&cx, &ev(PointerKind::Drag, 400.0, 400.0));
+            (cx.freeform_point, cx.freeform_point_added, cx.freeform_point_removed) = (None, false, removed);
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)).len(), previews, "removed by the preview: {removed}");
+        }
 
         let (mut d, mut s) = doc(FreeformMode::Points);
         let id = s.objects[0];
