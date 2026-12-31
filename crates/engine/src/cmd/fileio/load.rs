@@ -4751,11 +4751,10 @@ pub(super) fn check_losses_kept<'a>(source: &LossySource, targets: impl IntoIter
 /// gets that refusal.
 pub(super) fn check_drawing_kept<'a>(source: &LossySource, targets: impl IntoIterator<Item = &'a str>, cmd: &str) -> Result<()> {
     targets.into_iter().try_for_each(|target| {
-        source.check_drawing(target).or_else(|refusal| {
-            #[cfg(not(target_arch = "wasm32"))]
-            super::may_write(target)?;
-            Err(bad(cmd, refusal))
-        })
+        let Err(refusal) = source.check_drawing(target) else { return Ok(()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        super::may_write(target)?;
+        Err(bad(cmd, refusal))
     })
 }
 
