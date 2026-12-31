@@ -180,6 +180,8 @@ The command replaces the saved settings; leaving out these fields loses the draf
 `document.exportFontFeatures` reads the draft or saved settings, returns `source`
 and `bytes` when no `path` is given, or writes a feature file at that path.
 Export refuses unsupported authored layout rules rather than omitting them.
+Feature-file export refuses kerning pairs of right-to-left scripts, and pairs of
+two punctuation marks in a font with letters of such a script.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
@@ -250,7 +252,9 @@ filled area after rounding to font units.
    whole list, the next run starts over and can make the deleted pairs again.
    One undo step takes the result back. If the settings saved in the drawing cannot
    be read, choose **Save Settings** before you start a run.
-   You can also enter kerning pairs such as `AV -60, To -30`.
+   You can also enter kerning pairs such as `AV -60, To -30`. Enter Hebrew, Arabic
+   and other right-to-left pairs in reading order: the second letter stands to
+   the left of the first.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
    wait when jobs run on worker threads. A drag in progress is drawn when it ends.
@@ -266,7 +270,7 @@ filled area after rounding to font units.
 5. Choose **Save Settings** in the **More font actions** menu, then save the native
    document to keep the settings with the artwork. In **Export format**, choose **TTF font** for TrueType
    outlines, **OTF font** for cubic CFF outlines, **WOFF font** or
-   **WOFF2 font** for web fonts, **SVG font** for a legacy SVG font or
+   **WOFF2 font** for web fonts, both compressed, **SVG font** for a legacy SVG font or
    **UFOZ font source** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance by default.
 
@@ -466,6 +470,10 @@ sets or a custom set. The built-in sets are:
 | Greek | U+0386, U+0388 to U+038A, U+038C, U+038E to U+03A1 and U+03A3 to U+03CE (69) |
 | Cyrillic | U+0400 to U+045F (96) |
 | Digits | `0` to `9` (10) |
+| Latin Additions | `Œ`, `œ`, `Ÿ`, `Ș`, `ș`, `Ț`, `ț` and `ẞ` (8) |
+| Cyrillic Additions | letters of Ukrainian, Kazakh, Kyrgyz, Mongolian, Tajik and Tatar that the Cyrillic set does not have, such as `Ґ` and `ґ` (28) |
+| Punctuation | ASCII and European punctuation, such as quotation marks, dashes, brackets, `@`, `&`, `%`, `§` and `•` (46) |
+| Currency | `$`, `¢`, `£`, `¤`, `¥`, `₩`, `₪`, `₫`, `€`, `₴`, `₸`, `₹`, `₺`, `₼`, `₽` and `₾` (16) |
 
 To make a custom set, enter its characters, type a **Character set name** and
 click **Save as character set**. **Remove character set** deletes the selected
@@ -493,7 +501,9 @@ returns `sets`, one entry per built-in set and then per saved custom set, each
 with `name`, `custom`, `total` (distinct characters), `mapped` and `missing`.
 `document.setFontSettings` saves custom sets as `characterSets`, an object of
 up to 32 names to their characters. A name has 1 to 64 characters,
-no leading or trailing spaces, and is not a built-in set name; each set has 1
+no leading or trailing spaces, and is not the name of one of the first six
+built-in sets in the table. With the name of one of the other built-in sets,
+the custom set is the one that `characterSet` finds. Each set has 1
 to 4,096 characters, and every character can have a glyph artboard, so a set
 holds no spaces, line breaks or control characters. Omitting `characterSets`
 clears the saved sets. Click **Replace character set** to save new characters
@@ -618,9 +628,12 @@ specimen that sets the sample text in the font. The files are named after
 the family and style, for example `Proof-Regular.woff2`. The rule gives the
 face's weight and style; a variable font's rule gives the weight, width and
 slant ranges of its axes. The specimen repeats the rule with both fonts
-embedded, so it opens from the extracted folder without a web server. The
-specimen accepts up to 20 lines of up to 80 characters each; a bare carriage
-return also starts a line. An empty sample sets the mapped characters.
+embedded, so it opens from the extracted folder without a web server. When
+`fsType` forbids embedding (2) or allows bitmap embedding only (512), also
+together with 256 or another level, the specimen links to the font files in
+its folder instead. The specimen accepts up to 20 lines of up to 80
+characters each; a bare carriage return also starts a line. An empty sample
+sets the mapped characters.
 Characters the font does not map are shown in the browser's fallback font.
 If a browser save fails, the panel shows the error. Automation can set
 `format` to `web` in `document.exportFont`; the result lists the archive's
@@ -756,7 +769,7 @@ other names, such as `Light`. Without a `styleName`, and with no style that
 else Regular. The weight class is not kept. An italic style keeps its italic
 angle, rounded to a whole degree; a rounded angle outside -45 to 45 becomes 0.
 The drawing also keeps the version, copyright, trademark, manufacturer, designer,
-description, manufacturer and designer URLs, license and license URL. A field
+description, manufacturer and designer URLs, license, license URL and embedding restriction. A field
 that Create Font cannot store, such as a license of more than 2,048 bytes or a
 URL that is not HTTP or HTTPS, is left out without a warning.
 Kerning groups become kerning classes. A group that Create Font cannot store as a class becomes
@@ -984,6 +997,17 @@ Use absolute HTTP or HTTPS URLs without credentials for website fields.
 Percent-encode unsupported characters, such as literal brackets in query
 strings, and use two hexadecimal digits after each percent sign.
 
+`fsType` in `features.metadata` is the embedding that the font allows, as the
+[`fsType` value](https://learn.microsoft.com/en-us/typography/opentype/spec/os2#fstype)
+of its `OS/2` table. 0, the default, sets no restriction. 2 forbids embedding,
+4 allows it for previews and printing, and 8 allows it in editable documents.
+Add 256 to forbid subsetting and 512 to allow bitmap embedding only.
+`document.setFontSettings` and font exports refuse other values. UFOZ stores
+the value as `openTypeOS2Type`. `document.importFontOutlines` keeps the least
+strict level when a font specifies several levels and leaves out reserved
+bits. When importing several fonts or sources, it keeps the strictest level
+and combines their subsetting and bitmap-only restrictions.
+
 These fields and the family and style names are in US English. To add names
 in other languages, open **Localized names** on the **Info** tab, enter a
 language tag such as `fr-FR`, choose a name, type its text, and click
@@ -1015,7 +1039,7 @@ and links come only from their own keys in the source, such as `familyName`
 and `copyright`. The style becomes Regular, Italic, Bold or Bold Italic, so
 a `styleName` such as `Medium` is not kept. The import does not read a US
 English full name: an exported font builds it from the family and the style.
-Importing a TTF, OTF, WOFF or WOFF2 font takes the family from its names and does not fill
+Importing a TTF, OTF, WOFF or WOFF2 font takes the family from its names and the embedding restriction from its `OS/2` table. It does not fill
 `localizedNames` or the other metadata.
 
 ### Glyph components and accent anchors

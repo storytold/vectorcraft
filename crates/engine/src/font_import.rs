@@ -1,10 +1,12 @@
 use crate::cmd::{bad, fileio};
 use crate::font_export::{Features, KEY, artboard_to_font};
 use crate::font_letters::LetterArt;
+use crate::font_metadata::stored_fs_type;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use vectorcraft_doc::{Appearance, Document, Node};
+use vectorcraft_text::embed::stricter_fs_type;
 
 mod face;
 mod several;
@@ -562,6 +564,13 @@ enum Part<'a> {
 }
 
 impl Part<'_> {
+    fn fs_type(&self) -> u16 {
+        match self {
+            Self::Face(part) => part.fs_type,
+            Self::Source(part) => part.fs_type(),
+        }
+    }
+
     fn heights(&self) -> Vec<(f64, f64)> {
         match self {
             Self::Face(part) => part.heights().collect(),
@@ -631,6 +640,9 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     if let Some((_, Part::Source(first))) = parts.first() {
         first.describe(&mut features, baseline);
     }
+    // Glyphs of several fonts make one font, so the restriction of each of them applies to it.
+    let fs_type = parts.iter().map(|(_, part)| Some(part.fs_type())).reduce(stricter_fs_type).flatten().unwrap_or_default();
+    features.metadata.fs_type = stored_fs_type(fs_type);
     let mut doc = sheet.doc;
     let composed = if vertical.has_composed_glyphs() {
         let margin = crate::font_export::default_margin();
@@ -869,6 +881,63 @@ mod tests {
         let sources = json!([entry("Second.otf", &second, json!({})), entry("First.ttf", &first, json!({"characters": "B"}))]);
         session.execute(CMD, &json!({"sources": sources, "characters": "B"})).map_err(|error| error.to_string())?;
         assert_eq!(imported(&session)?.1[&'B'].advance, 150);
+        Ok(())
+    }
+
+    /// `font` with this `fsType`.
+    fn restricted(mut font: Vec<u8>, fs_type: u16) -> Result<Vec<u8>, String> {
+        let table = FontRef::new(&font).map_err(|error| error.to_string())?.data_for_tag(skrifa::Tag::new(b"OS/2")).ok_or("Missing OS/2 table")?;
+        let table = table.as_bytes().to_vec();
+        let at = font.windows(table.len()).position(|bytes| bytes == table).ok_or("Missing OS/2 table")?;
+        font[at + 8..at + 10].copy_from_slice(&fs_type.to_be_bytes());
+        Ok(font)
+    }
+
+    fn fs_type(font: &[u8]) -> Result<u16, String> {
+        Ok(FontRef::new(font).and_then(|font| font.os2()).map_err(|error| error.to_string())?.fs_type())
+    }
+
+    /// An export of imported glyphs has the restriction of their font. With several fonts, the strictest one counts.
+    #[test]
+    fn an_import_keeps_the_embedding_restriction_of_its_fonts() -> Result<(), String> {
+        let font = |family, characters, fs_type| restricted(boxes(family, characters, [0., 100., 500.], "ttf")?, fs_type);
+        // Two levels at once stand for the less strict one, and the reserved bits 0 and 4 say nothing.
+        for (stored, kept) in [(0, 0), (0x2, 0x2), (0x104, 0x104), (0x208, 0x208), (0x6, 0x4), (0x11, 0)] {
+            let doc = import(&font("Free", "A", stored)?, "A")?;
+            for format in ["ttf", "otf"] {
+                assert_eq!(fs_type(&crate::font_export::export_saved(&doc, format)?)?, kept, "{format} {stored:#x}");
+            }
+        }
+        // The table of some old fonts ends before the last fields of its first version.
+        let mut short = font("Short", "A", 0x2)?;
+        let row = short.windows(4).position(|tag| tag == b"OS/2").ok_or("Missing OS/2 table")?;
+        short[row + 12..row + 16].copy_from_slice(&68_u32.to_be_bytes());
+        assert_eq!(fs_type(&crate::font_export::export_saved(&import(&short, "A")?, "ttf")?)?, 0x2);
+        for (first, second, kept) in [(0, 0x4, 0x4), (0x8, 0x2, 0x2), (0x104, 0x8, 0x104), (0x8, 0x200, 0x208)] {
+            let mut session = crate::Session::new();
+            let sources =
+                json!([entry("First.ttf", &font("First", "A", first)?, json!({})), entry("Second.ttf", &font("Second", "B", second)?, json!({}))]);
+            session.execute(CMD, &json!({"sources": sources, "characters": "AB"})).map_err(|error| error.to_string())?;
+            let doc = &session.doc().map_err(|error| error.to_string())?.doc;
+            assert_eq!(fs_type(&crate::font_export::export_saved(doc, "ttf")?)?, kept, "{first:#x} {second:#x}");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    #[test]
+    fn an_import_combines_embedding_restrictions_from_a_binary_font_and_a_source() -> Result<(), String> {
+        let ttf = restricted(boxes("First", "A", [0., 100., 500.], "ttf")?, 0x4)?;
+        let mut letters = Letters::from([('B', (Rect::new(0., 0., 100., 500.).to_path(0.1), 150))]);
+        let mut features = Features::default();
+        features.metadata.fs_type = 0x108;
+        features.apply(&mut letters)?;
+        let ufoz = export(&letters, "Second", "", "ufoz")?;
+        let sources = [entry("First.ttf", &ttf, json!({})), entry("Second.ufoz", &ufoz, json!({}))];
+        let mut session = crate::Session::new();
+        session.execute(CMD, &json!({"sources": sources, "characters": "AB"})).map_err(|error| error.to_string())?;
+        let doc = &session.doc().map_err(|error| error.to_string())?.doc;
+        assert_eq!(fs_type(&crate::font_export::export_saved(doc, "ttf")?)?, 0x104);
         Ok(())
     }
 
