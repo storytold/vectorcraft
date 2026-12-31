@@ -374,7 +374,8 @@ pub fn layered_ai_with_mismatch(
         warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
         warnings
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but, art_pages } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, pdf_part } = layers;
+    let PdfPart { srgb_but, art_pages } = *pdf_part;
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -478,8 +479,7 @@ pub fn layered_ai_with_mismatch(
     // to it, to be compared with them and to come in among them. The page as it was read stays for
     // when the layers aren't used.
     let profile = structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc));
-    let in_profile = srgb_but.zip(profile.as_ref()).map(|(numbers, profile)| {
-        let (numbers, apart) = *numbers;
+    let in_profile = srgb_but.zip(profile.as_ref()).map(|((numbers, apart), profile)| {
         let mut converted = apart.map_or_else(|| visible.clone(), |page| with_ink_names(*page, vec![], &data, names).0);
         profile.convert_page(&mut converted, &numbers);
         converted
@@ -813,8 +813,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
-                srgb_but: None,
-                art_pages: Default::default(),
+                pdf_part: Box::default(),
             });
         }
     };
@@ -827,8 +826,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
-            art_pages: Default::default(),
+            pdf_part: Box::default(),
         });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
@@ -843,8 +841,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
-                srgb_but: None,
-                art_pages: Default::default(),
+                pdf_part: Box::default(),
             });
         }
     };
@@ -867,8 +864,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
-            art_pages: Default::default(),
+            pdf_part: Box::default(),
         });
     }
     match build_without_page(structure, &data, pages, unit, &mut text, fonts) {
@@ -881,8 +877,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
-            art_pages: Default::default(),
+            pdf_part: Box::default(),
         }),
         Err(structure) => Err(AiLayers {
             data: Ok(data),
@@ -892,8 +887,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
-            art_pages: Default::default(),
+            pdf_part: Box::default(),
         }),
     }
 }
@@ -922,9 +916,16 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
-    /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
-    srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
-    /// The page of the PDF part that drew each of its objects ([`Self::with_art_pages`]).
+    /// What the import of the PDF part tells about its art.
+    pdf_part: Box<PdfPart>,
+}
+
+/// What the import of a `.ai`'s PDF part tells about its art.
+#[derive(Default)]
+struct PdfPart {
+    /// How its RGB colors came in, and the page with them ([`AiLayers::with_srgb_but`]).
+    srgb_but: Option<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>,
+    /// The page that drew each of its objects ([`AiLayers::with_art_pages`]).
     art_pages: vectorcraft_pdf::ArtPages,
 }
 
@@ -965,8 +966,7 @@ impl AiLayers {
             page_widths: Default::default(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
-            art_pages: Default::default(),
+            pdf_part: Box::default(),
         }
     }
 
@@ -975,14 +975,14 @@ impl AiLayers {
     /// the page those numbers are for, when it isn't the document that came in
     /// ([`vectorcraft_pdf::ImportReport::apart`]).
     pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>, apart: Option<Box<Document>>) -> Self {
-        self.srgb_but = srgb_but.map(|numbers| Box::new((numbers, apart)));
+        self.pdf_part.srgb_but = srgb_but.map(|numbers| (numbers, apart));
         self
     }
 
     /// The page that drew each object of the PDF part ([`vectorcraft_pdf::ImportReport::art_pages`]). An object
     /// whose page isn't known is taken for the page with most of it.
     pub fn with_art_pages(mut self, art_pages: vectorcraft_pdf::ArtPages) -> Self {
-        self.art_pages = art_pages;
+        self.pdf_part.art_pages = art_pages;
         self
     }
 
