@@ -2406,24 +2406,8 @@ impl Renderer {
             return;
         }
         let casting = self.fx_casting;
-        // Only the last MAX_RASTERIZE Rasterize effects are drawn.
-        let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
-        let capped: Vec<RasterFx>;
-        let rfx = if count > MAX_RASTERIZE {
-            let mut left_out = count - MAX_RASTERIZE;
-            capped = rfx
-                .iter()
-                .filter(|fx| {
-                    let out = left_out > 0 && matches!(fx, RasterFx::Rasterize(_));
-                    left_out -= usize::from(out);
-                    !out
-                })
-                .cloned()
-                .collect();
-            &capped[..]
-        } else {
-            rfx
-        };
+        let capped = with_last_rasterizes(rfx);
+        let rfx = &capped[..];
         // Rasterize at the document's raster effects resolution takes it here.
         let resolved: Vec<RasterFx>;
         let rfx = if rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.ppi.is_none())) {
@@ -2838,6 +2822,21 @@ impl Renderer {
         // Keep the grid of the content draw for effects after a split.
         content.set_seen_letters_grid(drawn);
     }
+}
+
+/// `rfx` with only the last [`MAX_RASTERIZE`] of its Rasterize effects, the ones that are drawn.
+fn with_last_rasterizes(rfx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+    let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
+    let mut left_out = count.saturating_sub(MAX_RASTERIZE);
+    if left_out == 0 {
+        return Cow::Borrowed(rfx);
+    }
+    let drawn = rfx.iter().filter(|fx| {
+        let out = left_out > 0 && matches!(fx, RasterFx::Rasterize(_));
+        left_out -= usize::from(out);
+        !out
+    });
+    Cow::Owned(drawn.cloned().collect())
 }
 
 /// How far what `fx` paints around art over `reach` can reach, with raster grid lines `line` apart: a
