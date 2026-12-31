@@ -6655,10 +6655,13 @@ fn a_symbol_in_a_nested_tile_is_reported() {
 }
 
 /// A symbol in the tile of a pattern that fills a clipping path counts as written, and one in a tile that no
-/// path is filled with does not.
+/// path is filled with does not. The tile of a hidden clipping path counts only when hidden objects are written.
 #[test]
 fn a_symbol_in_the_tile_of_a_clipping_path_counts_as_written() {
-    for painted in [false, true] {
+    use HiddenObjects::{Layer, Omit};
+    for (painted, visible, hidden, written) in
+        [(false, true, Layer, false), (true, true, Layer, true), (true, true, Omit, true), (true, false, Layer, true), (true, false, Omit, false)]
+    {
         let mut doc = Document::new(200.0, 100.0);
         let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
         let [mark, member] = [(); 2].map(|()| Arc::new(shape(&mut doc, square.clone(), red(), Paint::None)));
@@ -6668,9 +6671,10 @@ fn a_symbol_in_the_tile_of_a_clipping_path_counts_as_written() {
         if !painted {
             clip.appearance.set_fill(Paint::None);
         }
+        clip.visible = visible;
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
         doc.insert(doc.default_layer(), 0, group).unwrap();
-        assert_eq!(writes_live_objects(&doc, HiddenObjects::Layer), painted);
+        assert_eq!(writes_live_objects(&doc, hidden), written, "painted: {painted}, visible: {visible}, hidden objects: {hidden:?}");
     }
 }
 

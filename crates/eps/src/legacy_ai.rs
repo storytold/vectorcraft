@@ -1966,7 +1966,8 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
             // A clipping path is written as its outline. One without an outline hides the clipped art.
             let clip = n.clipping_path();
-            let painted_clip = || clip.is_some_and(|clip| clip.opacity > 0.0 && written_paints(clip).any(live_paint));
+            let omit = hidden == HiddenObjects::Omit && !in_hidden;
+            let painted_clip = || clip.is_some_and(|clip| is_written(clip, omit) && written_paints(clip).any(live_paint));
             (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
