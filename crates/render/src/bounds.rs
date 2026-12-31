@@ -677,9 +677,25 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
 /// Measure objects as [`drawn_bounds_with_brush_art`] does, using one brush measurement pass.
 /// The objects share the brush lookups, placement allowance and cached measurements.
 pub fn drawn_bounds_with_brush_art_each<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    let _brushes = BrushOwners::name();
     fx::with_brush_art_bounds(symbols, |brush_art, _, work| {
         let live = |n: &Node| fx::made_live_brush_art_within(symbols, n, work);
         f(&|n| with_brush_art(symbols, || live(n), || brush_art(n), |symbols| drawn_bounds_with(symbols, n)))
+    })
+}
+
+/// Measure objects as [`drawn_bounds_with_brush_art`] does, each in the boxes given with it and with a
+/// placement allowance of its own: its bounds do not depend on the objects measured before it. The
+/// objects are in one document and share the brush lookups.
+pub fn drawn_bounds_with_brush_art_apart<R>(f: impl FnOnce(&dyn Fn(&SymbolBoxes, &Node) -> Option<Rect>) -> R) -> R {
+    let _brushes = BrushOwners::name();
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    brush_fx::without_points(|| {
+        f(&|symbols, n| {
+            let live = || fx::made_live_brush_art_with(symbols, &brushes, n);
+            let brush_art = || fx::object_brush_bounds(symbols, &brushes, n, false);
+            with_brush_art(symbols, live, brush_art, |symbols| drawn_bounds_with(symbols, n))
+        })
     })
 }
 

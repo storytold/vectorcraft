@@ -1183,6 +1183,9 @@ fn pictures_of_several_repeats_share_the_limit_on_brush_art() {
     let left = crate::drawn_bounds_with_brush_art_each(&d.symbol_boxes(), |measure| [&grids[0], &grids[1]].map(|n| measure(n).unwrap().x0));
     assert!((left[0] - 40.0).abs() < 0.5, "the first repeat: {left:?}");
     assert!(left[1] < 39.0, "the second repeat: {left:?}");
+    let symbols = d.symbol_boxes();
+    let apart = crate::drawn_bounds_with_brush_art_apart(|measure| [&grids[0], &grids[1]].map(|n| measure(&symbols, n).unwrap().x0));
+    assert!(apart[0] > 39.5 && apart[1] > 39.5, "each repeat with a limit of its own: {apart:?}");
 }
 
 /// The shadow in the art of a scatter brush paints past the room that culling leaves for the brush. A

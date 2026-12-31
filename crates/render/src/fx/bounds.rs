@@ -2285,7 +2285,7 @@ pub(crate) fn made_live_brush_art(symbols: &SymbolBoxes, n: &Node) -> Option<Opt
 }
 
 /// [`made_live_brush_art`], with `brushes` to look up the brushes of the document of `symbols`.
-fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
+pub(crate) fn made_live_brush_art_with(symbols: &SymbolBoxes, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> Option<Option<Rect>> {
     if outline_view() || !draws_live_brushes(symbols, n) {
         return None;
     }
