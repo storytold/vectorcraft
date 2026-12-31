@@ -10061,6 +10061,60 @@ fn image_trace_release_and_expand() {
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
 }
 
+/// An envelope maps an image, its tracing in every view and the released image from the box of the image. The
+/// traced disc covers less than the image, and the views that show the image cover all of it.
+#[test]
+fn tracing_an_image_in_an_envelope_keeps_the_box_of_the_envelope() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    let env = NodeId(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap());
+    let place = Rect::new(50.0, 50.0, 250.0, 250.0);
+    let check = |s: &Session, what: &str, fills_box: bool| {
+        let n = node(s, env);
+        let NodeKind::Envelope { options, .. } = &n.kind else { panic!("{what}: the envelope stays") };
+        let b = vectorcraft_doc::live::envelope_source(&n).unwrap().bounds;
+        let off = [b.x0 - place.x0, b.y0 - place.y0, b.x1 - place.x1, b.y1 - place.y1].into_iter().fold(0.0, |most: f64, side| most.max(side.abs()));
+        assert!(off < 1e-6, "{what}: the envelope maps from {b:?}");
+        let shift = options.bounds_shift;
+        let as_expected = if fills_box { shift == [0.0; 4] } else { shift.iter().fold(f64::INFINITY, |least, side| least.min(*side)) > 0.0 };
+        assert!(as_expected, "{what}: {shift:?}");
+    };
+    check(&s, "image", true);
+    let traced = |s: &mut Session, command: &str, id: NodeId| {
+        NodeId(s.execute(command, &json!({"id": id.0, "params": {"ignoreWhite": true}})).unwrap()["id"].as_u64().unwrap())
+    };
+    let tracing = traced(&mut s, "imageTrace.make", img);
+    check(&s, "tracing", false);
+    for (view, shows_image) in [("sourceImage", true), ("outlines", false), ("split", true)] {
+        s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": view})).unwrap();
+        check(&s, view, shows_image);
+    }
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "tracing again in the split view", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "tracing result", false);
+    // A trace that makes no paths leaves the hidden image alone in the envelope.
+    let without_paths = |s: &mut Session, id: NodeId| {
+        let made = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"keepColors": ["#00ff00"]}})).unwrap();
+        assert_eq!(made["paths"], json!(0));
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths", true);
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "paths after a tracing without paths", false);
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths again", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "sourceImage"})).unwrap();
+    check(&s, "source image of a tracing without paths", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "result of a tracing without paths", true);
+    assert_eq!(ids(&s.execute("imageTrace.release", &json!({"id": tracing.0})).unwrap()), [img]);
+    check(&s, "released image", true);
+    traced(&mut s, "imageTrace.makeAndExpand", img);
+    check(&s, "expanded paths", false);
+}
+
 /// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and
 /// Release moves it back. Expand leaves it on the group of paths.
 #[test]

@@ -3544,7 +3544,7 @@ pub fn take_live_effects(doc: &Document, art: &mut Node, from: &Node, clipping: 
 /// limits it is drawn with. An evaluation around this one is not charged for the art and does not
 /// fail for an effect or a stroke outline left incomplete in it, and its room for copies isn't taken
 /// by it ([`vectorcraft_doc::live::with_copy_room`]).
-fn builds_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+pub(crate) fn builds_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
     let refusals = vectorcraft_doc::live::generation_refusals();
     let built = || vectorcraft_doc::live::without_copy_room(|| crate::three_d_bounds_art_in(doc, n)).is_some();
     crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
@@ -3568,21 +3568,41 @@ fn flat_steps_knock_out(n: &Node) -> bool {
 /// whether solids are built does not depend on their Knockout Groups, and asking at each level would
 /// take twice the time for each blend around.
 pub(crate) fn draws_flat_steps(doc: Option<&Document>, n: &Node) -> bool {
-    thread_local! {
-        static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    /// Lets the next object be asked again when dropped.
-    struct Asked;
-    impl Drop for Asked {
-        fn drop(&mut self) {
-            ASKED.set(false);
-        }
-    }
-    if !flat_steps_knock_out(n) || ASKED.replace(true) {
+    if !flat_steps_knock_out(n) {
         return false;
     }
-    let _asked = Asked;
+    let Some(_asked) = Asked::enter() else { return false };
     !builds_three_d_art(doc, n)
+}
+
+/// [`builds_three_d_art`] for type `n` that an envelope is to bend. Type in the art of an object that is
+/// asked about, such as in a symbol on its faces, is taken to build it, as asking at each level would take
+/// twice the time for each object around.
+pub(crate) fn bends_with_three_d_art(doc: Option<&Document>, n: &Node) -> bool {
+    let Some(_asked) = Asked::enter() else { return true };
+    builds_three_d_art(doc, n)
+}
+
+thread_local! {
+    /// Is an object on this thread asked about ([`Asked`])?
+    static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Held while [`draws_flat_steps`] or [`bends_with_three_d_art`] asks about an object, so that they do
+/// not ask about the objects in it.
+struct Asked;
+
+impl Asked {
+    /// `None` while another is held.
+    fn enter() -> Option<Self> {
+        if ASKED.replace(true) { None } else { Some(Self) }
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        ASKED.set(false);
+    }
 }
 
 /// Is `n` a blend that has only color adjustments of its own, which it takes on its steps?

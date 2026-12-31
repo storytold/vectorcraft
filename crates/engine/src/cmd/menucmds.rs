@@ -1999,13 +1999,14 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * Affine::translate(-o)
             * bi.xf;
     }
+    let read_png = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| bad(C, e.to_string()));
     // The image drawn as a PNG, with its size and drawing warnings.
     let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
         let (png, w, h, warnings) =
             render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
         // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
         let Some(t) = target else { return Ok((png, w, h, warnings)) };
-        let drawn = image::load_from_memory(&png).map_err(|e| bad(C, e.to_string()))?.into_rgba8();
+        let drawn = read_png(&png)?.into_rgba8();
         // Only the decoded pixels are held while they are resampled.
         drop(png);
         let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
@@ -2027,11 +2028,10 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             let mut tmp = isolated_doc(&st.doc, vec![bare]);
             tmp.images.insert(key, blob);
             let (masked, _, _, masked_warnings) = draw(tmp)?;
-            let read = |png: &[u8]| image::load_from_memory(png).map_err(|e| bad(C, e.to_string()));
             // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
             if masked_warnings != warnings {
                 None
-            } else if hides_any(&read(&png)?, &read(&masked)?) {
+            } else if hides_any(&read_png(&png)?, &read_png(&masked)?) {
                 Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
             } else {
                 Some(MaskPixels::Own)

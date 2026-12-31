@@ -41,6 +41,19 @@ fn doc_with(n: Node) -> Document {
     d
 }
 
+/// While an object is asked whether its 3D effect builds art, the objects in its art are not asked: an
+/// envelope takes the type there to build art.
+#[test]
+fn an_object_in_one_that_is_asked_about_is_taken_to_build_its_solid() {
+    let flat = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+    let builds = || bends_with_three_d_art(None, &flat);
+    let alone = builds();
+    let asked = Asked::enter();
+    let inside = builds();
+    drop(asked);
+    assert_eq!([alone, inside, builds()], [false, true, false]);
+}
+
 /// An envelope bakes a compound shape to its area when bending its members could change that area: for a
 /// member with a pattern fill, whose tiles reach past its path, and for a symbol instance, whose art can
 /// hold strokes. Without a document the instance has no art, and a hidden member takes no part. An
