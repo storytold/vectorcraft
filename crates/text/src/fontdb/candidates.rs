@@ -51,20 +51,17 @@ impl PostscriptCandidates {
         let catalog = db.lookup_catalog();
         let loaded = db.read_faces().clone();
         let documents = db.document_faces();
-        if loaded
+        let covered = !loaded
             .iter()
             .chain(&documents)
-            .any(|face| face.keys.postscript.contains(&self.key) && !self.faces.iter().any(|candidate| candidate.id == face.id))
-        {
-            return false;
-        }
+            .any(|face| face.keys.postscript.contains(&self.key) && !self.faces.iter().any(|candidate| candidate.id == face.id));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.files_hold_no_other(catalog, &loaded)
+            covered && self.files_hold_no_other(catalog, &loaded)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            true
+            covered
         }
     }
 
