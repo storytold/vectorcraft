@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use kurbo::Point;
-use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+use vectorcraft_doc::color::{ContourGradient, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{CharStyle, CompositeFont, FileFont, FileFontFace, FileFonts, TextObject};
 
-use crate::kept::{KEPT_LAYOUTS_PER_HASH, layout_bytes, text_bytes};
-use crate::output_layouts::laid_out_within;
+use crate::kept::{KEPT_LAYOUTS_BUDGET, KEPT_LAYOUTS_PER_HASH, LayoutStamp, layout_bytes, text_bytes, text_hash};
+use crate::output_layouts::{keep_if_current, laid_out_within};
 use crate::test_fonts::{layouts_on_this_thread, steady_fonts};
 use crate::{FontDb, OutputLayouts, TextLayout, laid_out, layout};
 
@@ -57,14 +57,38 @@ fn changed_type_and_changed_fonts_are_laid_out_again() {
     assert!(Arc::ptr_eq(&first, &laid_out(&t)));
 }
 
-/// Type filled with a gradient, and type drawn in fonts that its file carried, is laid out once too, and
-/// what those hold counts toward the budget.
+#[test]
+fn a_stamp_change_during_layout_prevents_reuse() {
+    let db = FontDb::global();
+    let _steady = steady_fonts(db);
+    let _scope = OutputLayouts::begin();
+    let t = object("Shared layout");
+    let stamp = LayoutStamp::now();
+    let first = Arc::new(layout(db, &t));
+    let _loan = db.lend_composite_fonts(&[CompositeFont::new("Output stamp test", "Source Sans 3", "Regular")]);
+    let now = LayoutStamp::now();
+    assert_ne!(stamp, now);
+    keep_if_current((stamp, now), text_hash(&t), &t, Box::default(), &first, KEPT_LAYOUTS_BUDGET);
+    assert_eq!(Arc::strong_count(&first), 1);
+
+    let before = layouts_on_this_thread();
+    let next = laid_out(&t);
+    assert!(!Arc::ptr_eq(&first, &next));
+    assert_eq!(layouts_on_this_thread() - before, 1);
+    assert!(Arc::ptr_eq(&next, &laid_out(&t)));
+}
+
+/// Gradients, plate sources, and file fonts count toward the layout budget.
 #[test]
 fn gradients_and_file_fonts_count_toward_the_budget() {
     let _steady = steady_fonts(FontDb::global());
     let plain = object("Shared layout");
     let mut painted = plain.clone();
     painted.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut fill_plate = plain.clone();
+    fill_plate.runs[0].style.fill_plate_source = Some(Box::new(painted.runs[0].style.fill.clone()));
+    let mut stroke_plate = plain.clone();
+    stroke_plate.runs[0].style.stroke_plate_source = Some(Box::new(painted.runs[0].style.fill.clone()));
     let mut carried = plain.clone();
     let font = FileFont { family: "Carried".into(), style: "Regular".into(), key: "carried".into() };
     carried.file_fonts = Some(Box::new(FileFonts::new(vec![font], "Shared layout")));
@@ -72,11 +96,17 @@ fn gradients_and_file_fonts_count_toward_the_budget() {
     let scope = OutputLayouts::begin();
     assert!(Arc::ptr_eq(&laid_out_within(&plain, budget), &laid_out_within(&plain, budget)));
     drop(scope);
-    for t in [painted, carried] {
+    for t in [painted, fill_plate, stroke_plate, carried] {
         let _scope = OutputLayouts::begin();
         assert!(!Arc::ptr_eq(&laid_out_within(&t, budget), &laid_out_within(&t, budget)));
         assert!(Arc::ptr_eq(&laid_out(&t), &laid_out(&t)));
     }
+    let mut contour = GradientPaint::new(Gradient::default());
+    contour.contour = Some(ContourGradient::default());
+    let mut plate = plain;
+    plate.runs[0].style.stroke_plate_source = Some(Box::new(Paint::Gradient(Box::new(contour))));
+    let _scope = OutputLayouts::begin();
+    assert!(!Arc::ptr_eq(&laid_out(&plate), &laid_out(&plate)));
 }
 
 #[test]

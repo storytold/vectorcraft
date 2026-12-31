@@ -1083,7 +1083,7 @@ fn type_stroke_differs(stage: &Node, text: &vectorcraft_doc::TextObject) -> bool
     if !object_stroke && !run_strokes {
         return false;
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    let layout = vectorcraft_text::laid_out(text);
     layout.glyphs.iter().filter(|g| !g.off_path).chain(&layout.ruby).any(|g| {
         (object_stroke || text.runs.get(g.run).is_some_and(|r| r.style.has_stroke()))
             && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some()

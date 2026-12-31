@@ -2183,7 +2183,7 @@ impl<'a> Printed<'a> {
         // A file is read, and art made, only where it shows.
         let brushed = || vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n);
         let shape = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_));
-        if (shape && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || !brushed() {
+        if (shape && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || (!shape && !brushed()) {
             return;
         }
         if let Some(p) = file {

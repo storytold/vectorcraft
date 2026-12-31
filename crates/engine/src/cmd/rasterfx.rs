@@ -4112,6 +4112,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _written = WrittenHidden::enter(pdf_hidden_artwork(doc, opts)?);

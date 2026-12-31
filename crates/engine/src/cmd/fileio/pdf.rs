@@ -1173,9 +1173,9 @@ fn type_lies_in(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, artboards: &[c
     let mut type_found = false;
     plain_art(n, &mut type_found)
         && type_found
+        && current_type_fits_cached_bounds(n)
         && vectorcraft_render::painted_bounds_within_limit(symbols, n).is_some_and(lies)
         && n.geometric_bounds_with(symbols).is_none_or(lies)
-        && current_type_fits_cached_bounds(n)
 }
 
 /// Whether `n` is type, a path, or a group or layer of such art, without effects, inline graphics or an
@@ -1200,6 +1200,7 @@ fn plain_art(n: &Node, type_found: &mut bool) -> bool {
         && children.iter().all(|c| plain_art(c, type_found))
 }
 
+/// Whether every text layout in the object fits within its cached bounds.
 fn current_type_fits_cached_bounds(n: &Node) -> bool {
     if let NodeKind::Text(t) = &n.kind {
         return t.cached_bounds.is_some_and(|cached| cached.contains_rect(vectorcraft_text::laid_out(t).bounds));

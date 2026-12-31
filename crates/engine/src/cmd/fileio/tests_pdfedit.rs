@@ -33,6 +33,23 @@ fn only_type_whose_box_crosses_an_edge_is_measured_by_its_outlines() {
 }
 
 #[test]
+fn a_text_effect_can_paint_on_the_pasteboard() {
+    use super::pdf::has_pasteboard_art;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 40, "y": 60, "text": "xxx", "size": 24})).unwrap()["id"].clone();
+    assert!(!has_pasteboard_art(&s.doc().unwrap().doc));
+
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("effect.apply", &json!({"item": null, "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "ungrouped type");
+
+    s.execute("object.group", &json!({})).unwrap();
+    assert!(has_pasteboard_art(&s.doc().unwrap().doc), "grouped type");
+}
+
+#[test]
 fn type_with_a_smaller_cached_box_is_measured_by_its_outlines() {
     use super::pdf::{DRAWN_BOXES, has_pasteboard_art};
 

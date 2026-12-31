@@ -27,7 +27,7 @@ use vectorcraft_eps::Level;
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::effects::MarkedFrames;
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
-use vectorcraft_text::{FontDb, decorations, layout};
+use vectorcraft_text::{FontDb, decorations, laid_out};
 
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
@@ -713,7 +713,7 @@ impl<'a> CharacterOutlines<'a> {
         }
         let text = self.inline_bounds.resolve(text);
         let db = FontDb::global();
-        let drawn = layout(db, &text);
+        let drawn = laid_out(&text);
         if own_ink {
             let inks = |run: usize| text.runs.get(run).is_some_and(|run| has_simulated_ink(&run.style, &self.white));
             if drawn.glyphs.iter().chain(&drawn.ruby).any(|g| !g.outline.elements().is_empty() && inks(g.run))

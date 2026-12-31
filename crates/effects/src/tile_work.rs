@@ -594,7 +594,7 @@ impl Measure<'_> {
         }
         let doc = self.doc;
         let t = doc.inline_resolved(t);
-        let layout = vectorcraft_text::layout(FontDb::global(), &t);
+        let layout = vectorcraft_text::laid_out(&t);
         self.inlines += 1;
         let fits = layout.inlines.iter().all(|graphic| {
             let Some(inline) = t.runs.get(graphic.run).and_then(|r| r.inline.as_ref()) else { return true };

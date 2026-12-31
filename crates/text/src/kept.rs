@@ -213,7 +213,7 @@ fn counts_its_memory(t: &TextObject, layout: &TextLayout) -> bool {
         && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.image.is_some() || g.colour.is_some())
 }
 
-fn paint_bytes(p: &Paint) -> usize {
+pub(crate) fn paint_bytes(p: &Paint) -> usize {
     match p {
         Paint::Solid { swatch: Some(name), .. } | Paint::Pattern { pattern: name, .. } => name.len(),
         _ => 0,

@@ -3730,8 +3730,8 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
 /// a graphic of a symbol in its own art is. One in the text that does not fit its frame is not drawn.
 pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl Iterator<Item = &'t str> + use<'t> {
     let holds_any = t.runs.iter().any(|run| run.inline.is_some());
-    let layout = holds_any.then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t)));
-    let in_lines: HashSet<usize> = layout.into_iter().flat_map(|layout| layout.glyphs).map(|glyph| glyph.run).collect();
+    let layout = holds_any.then(|| vectorcraft_text::laid_out(&doc.inline_resolved(t)));
+    let in_lines: HashSet<usize> = layout.iter().flat_map(|layout| &layout.glyphs).map(|glyph| glyph.run).collect();
     let runs = t.runs.iter().enumerate().filter(move |(i, _)| in_lines.contains(i));
     runs.filter_map(|(_, run)| run.inline.as_ref()).map(|art| art.symbol.as_str())
 }
@@ -3739,7 +3739,7 @@ pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl It
 /// At the depth limit, only graphics that would have been placed count as dropped.
 fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
     let t = doc.inline_resolved(t);
-    if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+    if !vectorcraft_text::laid_out(&t).inlines.is_empty() {
         INLINES_DROPPED.set(true);
     }
 }
