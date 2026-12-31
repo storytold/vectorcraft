@@ -178,3 +178,23 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
         app.status(e);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    use super::*;
+
+    /// The bar shows the distance that the effect draws with, also when a file stores it as text or not at
+    /// all.
+    #[test]
+    fn the_bar_shows_the_distance_its_effect_draws() {
+        let mut n = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        assert!(standing(&n).is_none());
+        for (params, offset) in [(json!({"offset": -3}), -3.0), (json!({"offset": "12 pt"}), 12.0), (json!({}), 10.0)] {
+            n.appearance.effects = vec![Effect { id: EFFECT.into(), params, visible: true }];
+            assert_eq!(standing(&n).map(|s| (s.offset, s.corners)), Some((offset, SHARP)));
+        }
+    }
+}

@@ -505,6 +505,11 @@ mod tests {
         assert_eq!(type_gradient_places(whole(&stroked), &[], &rows), GradientPlaces::AsDrawn);
         let copied = fx("distort.transform", serde_json::json!({"moveH": 30.0, "copies": 1}));
         assert_eq!(type_gradient_places(whole(&stroked), std::slice::from_ref(&copied), &rows), GradientPlaces::Unknown);
+        let copied_as_text = fx("distort.transform", serde_json::json!({"moveH": 30.0, "copies": "1"}));
+        assert_eq!(type_gradient_places(whole(&stroked), &[copied_as_text], &rows), GradientPlaces::Unknown);
+        // With Transform Objects off, stored as a number, nothing moves.
+        let stays = fx("distort.transform", serde_json::json!({"moveH": 30.0, "objects": 0}));
+        assert_eq!(type_gradient_places(whole(&stroked), &[stays], &rows), GradientPlaces::AsDrawn);
         assert_eq!(
             type_gradient_places(whole(&filled), &[copied], &[GradientRow { fill: true, shown: true, effects: &[] }]),
             GradientPlaces::AsDrawn

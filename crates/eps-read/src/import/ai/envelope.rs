@@ -4141,6 +4141,16 @@ mod tests {
         assert_eq!(copies(&Appearance { effects: vec![twice.clone(), twice], ..Appearance::default() }) + 1, 3 * 3);
     }
 
+    /// The last copy is taken off a Transform that stores its copies as text too.
+    #[test]
+    fn a_copy_is_taken_off_a_number_stored_as_text() {
+        for (stored, left) in [(serde_json::json!(3), Some(2)), (serde_json::json!("3"), Some(2)), (serde_json::json!("0"), None)] {
+            let mut n = square_node(1, None);
+            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({ "copies": stored }), visible: true }];
+            assert_eq!(with_one_copy_fewer(&n).map(|fewer| copies(&fewer.appearance)), left, "{:?}", n.appearance.effects);
+        }
+    }
+
     /// Copies that shrink or lie almost over each other add little ink, and one of them that the look
     /// doesn't draw still keeps the object from drawing as the look.
     #[test]

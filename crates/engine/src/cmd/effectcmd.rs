@@ -1359,7 +1359,7 @@ fn halftone_hides_every_cmyk_ink(params: &Value) -> bool {
     use vectorcraft_render::effects::addons::halftone::{HALFTONE, INKS, ink_keys};
     let merged = effects::merged_params(HALFTONE, params);
     merged.get("mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("cmyk"))
-        && INKS.iter().all(|(ink, ..)| merged.get(ink_keys(ink).1).and_then(Value::as_bool) == Some(false))
+        && INKS.iter().all(|(ink, ..)| !effects::flag(&merged, &ink_keys(ink).1, true))
 }
 
 /// Whether validated parameters leave a Vector Halftone unchanged, including values supplied by its

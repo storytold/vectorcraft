@@ -13,7 +13,8 @@
 //!   `params.get(key) == Some(&Value::Bool(true))`.
 //!
 //! `params` is the field of any value but a command ([`COMMANDS`]). In [`EFFECT_CRATES`] it is a local or a
-//! parameter of that name too. The functions in [`KEEPS`] keep such a read.
+//! parameter of that name too, and one with the name `p` counts as well. The functions in [`KEEPS`] keep such a
+//! read.
 //!
 //! The rule does not follow a local of another name that holds the params, and it does not look into a list or an
 //! object that a parameter holds.
@@ -28,8 +29,8 @@ const READS: &[&str] = &["as_f64", "as_i64", "as_u64", "as_bool"];
 /// The methods that hand the value to a function, their last argument.
 const HANDS_ON: &[&str] = &["and_then", "map", "is_some_and", "is_none_or", "map_or", "map_or_else"];
 
-/// The crates where a local or a parameter with the name `params` holds those of an effect. In the others it holds
-/// those of a command.
+/// The crates where a local or a parameter with the name `params` or `p` holds those of an effect. In the others it
+/// holds those of a command.
 const EFFECT_CRATES: &[&str] = &["crates/doc/", "crates/effects/", "crates/eps/", "crates/eps-read/", "crates/svg/"];
 
 /// What a command or a step of an action is called where its field `params` is read.
@@ -45,8 +46,11 @@ const READ_FILTER: &str = "the effects are those that the reader makes from a fi
 const KEEPS: &[(&str, &str, &str)] = &[
     ("crates/doc/src/flare.rs", "point", "the parameters are those of a flare object, which is no effect"),
     ("crates/doc/src/scribble.rs", "turn_params", "it keeps a whole number whole, and reads any other value with `num`"),
+    ("crates/effects/src/group.rs", "stored_precision", "a Pathfinder effect takes its precision from a number only"),
     ("crates/effects/src/member_images.rs", "images_named", "`name_own_images` makes the effect for one drawing"),
     ("crates/effects/src/member_images.rs", "place_of", "the same file makes the effect for one drawing"),
+    ("crates/effects/src/revolve.rs", "validate_revolve_params", "it refuses a value of another type"),
+    ("crates/effects/src/solids/environment.rs", "read", "a value that `validate` refuses, text too, draws as the default"),
     ("crates/eps-read/src/import/ai/brush.rs", "checks_effects", READ_STYLE),
     ("crates/eps-read/src/import/ai/brush.rs", "reshaping_work", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/containers.rs", "reshapes_around_bounds", READ_STYLE),
@@ -56,9 +60,12 @@ const KEEPS: &[(&str, &str, &str)] = &[
     ("crates/eps-read/src/import/ai/read/ops.rs", "hide_copies", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "is_box_of", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "moves_as_style", READ_STYLE),
+    ("crates/eps-read/src/import/ai/read/ops.rs", "moves_of", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "scales_strokes_apart", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "styled", READ_STYLE),
+    ("crates/eps-read/src/import/ai/read/ops.rs", "transform_measures", READ_STYLE),
     ("crates/eps-read/src/import/ai/read/ops.rs", "with_last_ridges", READ_STYLE),
+    ("crates/eps-read/src/import/ai/style.rs", "still", READ_STYLE),
     ("crates/svg/src/import/fx.rs", "effects", READ_FILTER),
     ("crates/svg/src/import/fx.rs", "nearest_in_alpha_mask", READ_FILTER),
 ];
@@ -77,7 +84,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 
 /// A direct read of a parameter.
 struct Read {
-    /// Where `params` is.
+    /// Where `params` or `p` is.
     at: usize,
     /// The function it is in, or no text outside of one.
     function: String,
@@ -86,16 +93,18 @@ struct Read {
 
 /// The direct reads in the code of `file` that ships, those in [`KEEPS`] too.
 fn reads(file: &File, module_cfgs: &[String]) -> Vec<Read> {
-    if !contains(&file.m, b"params") {
+    let in_effect_crate = EFFECT_CRATES.iter().any(|dir| file.path.starts_with(dir));
+    let names: &[&str] = if in_effect_crate { &["params", "p"] } else { &["params"] };
+    if !names.iter().any(|name| contains(&file.m, name.as_bytes())) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let in_effect_crate = EFFECT_CRATES.iter().any(|dir| file.path.starts_with(dir));
-    let found: Vec<(usize, String)> = words(m, b"params", 0, m.len())
-        .into_iter()
-        .filter(|&at| is_of_effect(m, at, in_effect_crate))
-        .filter_map(|at| Some((at, how_read(m, value_end(m, at + "params".len())?)?)))
+    let found: Vec<(usize, String)> = names
+        .iter()
+        .flat_map(|name| words(m, name.as_bytes(), 0, m.len()).into_iter().map(move |at| (at, *name)))
+        .filter(|&(at, name)| is_of_effect(m, at, name, in_effect_crate))
+        .filter_map(|(at, name)| Some((at, how_read(m, value_end(m, at + name.len())?)?)))
         .collect();
     if found.is_empty() {
         return vec![];
@@ -105,12 +114,12 @@ fn reads(file: &File, module_cfgs: &[String]) -> Vec<Read> {
     found.into_iter().map(|(at, how)| Read { at, function: around(at).map(|c| c.name.clone()).unwrap_or_default(), how }).collect()
 }
 
-/// Whether the `params` at `at` can hold the parameters of an effect.
-fn is_of_effect(m: &[u8], at: usize, in_effect_crate: bool) -> bool {
+/// Whether `word`, `params` or `p`, at `at` can hold the parameters of an effect. A field `p` holds a point.
+fn is_of_effect(m: &[u8], at: usize, word: &str, in_effect_crate: bool) -> bool {
     let Some(owner) = m[..at].trim_ascii_end().strip_suffix(b".") else { return in_effect_crate };
     let owner = owner.trim_ascii_end();
     let name = &owner[owner.len() - owner.iter().rev().take_while(|&&c| is_ident(c)).count()..];
-    !COMMANDS.iter().any(|command| command.as_bytes() == name)
+    word == "params" && !COMMANDS.iter().any(|command| command.as_bytes() == name)
 }
 
 /// The end of the `[key]` or `.get(key)` after `end`.
@@ -241,6 +250,22 @@ mod tests {
             "// e.params[\"copies\"].as_f64()",
         ] {
             assert_eq!(count_in("crates/engine", body), 0, "{body}");
+        }
+    }
+
+    /// A helper that takes the parameters as `p` is reported in the crates of the effects.
+    #[test]
+    fn a_read_of_p_is_reported_where_it_holds_an_effects_params() {
+        for (read, hits) in [
+            ("p.get(key)?.as_f64()", 1),
+            ("p[\"strokes\"].as_bool()", 1),
+            ("p.get(key).and_then(Value::as_bool)", 1),
+            ("anchor.p.get(key)?.as_f64()", 0),
+            ("p.get(\"mode\")?.as_str()", 0),
+            ("up.get(key)?.as_f64()", 0),
+        ] {
+            assert_eq!(count_in("crates/eps", &format!("let v = {read};")), hits, "{read}");
+            assert_eq!(count_in("crates/engine", &format!("let v = {read};")), 0, "{read}: the parameters of a command");
         }
     }
 

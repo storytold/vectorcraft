@@ -979,6 +979,22 @@ mod tests {
         assert_eq!(missed, Vec::<&str>::new());
     }
 
+    /// Stroke Bounds stored as a number and a length stored as text count as they are drawn: a Warp has a
+    /// length only with its stroke in its bounds.
+    #[test]
+    fn a_length_and_stroke_bounds_are_known_however_they_are_stored() {
+        use serde_json::json;
+        for (id, params, length) in [
+            ("warp.arc", json!({"strokeBounds": 1}), true),
+            ("warp.arc", json!({"strokeBounds": 0}), false),
+            ("path.offsetPath", json!({"offset": "6 pt"}), true),
+            ("path.offsetPath", json!({"offset": "0 pt"}), false),
+        ] {
+            let effect = Effect { id: id.into(), params, visible: true };
+            assert_eq!(has_length(&effect), length, "{effect:?}");
+        }
+    }
+
     /// When a Pathfinder effect joins placed objects, the instance fits with room for exactly the
     /// objects it placed.
     #[test]

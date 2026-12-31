@@ -7384,6 +7384,19 @@ mod tests {
         assert_eq!((makes.times, known), (2, false));
     }
 
+    /// Numbers that a document stores as text count as the effect draws them.
+    #[test]
+    fn numbers_stored_as_text_count_in_what_effects_make() {
+        let ridges = |ridges: serde_json::Value| Makes::of(&[effect("distort.zigZag", serde_json::json!({ "ridges": ridges }))]).0.times;
+        assert_eq!([ridges(serde_json::json!(7)), ridges(serde_json::json!("7"))], [8, 8]);
+        let split = |angle: &str| Makes::of(&[effect("distort.twist", serde_json::json!({ "angle": angle }))]).0.split.unwrap();
+        assert_eq!(split("10"), 16.0);
+        assert!((split("360 deg") - (2.0 + 4.0 * std::f64::consts::TAU)).abs() < 1e-9);
+        for (amount, moves) in [("0 %", false), ("20 %", true)] {
+            assert_eq!(puckers_outline(&[effect("distort.puckerBloat", serde_json::json!({ "amount": amount }))]), moves, "{amount}");
+        }
+    }
+
     /// A group is checked with what the checks inside it worked out: each level of three nested Zig
     /// Zags costs the segments its own effect makes, and a look that isn't the outer effect's isn't
     /// taken.

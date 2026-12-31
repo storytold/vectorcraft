@@ -66,6 +66,10 @@ fn the_on_art_row_is_left_out_for_an_unmarked_compound_clipping_path() {
     };
     assert_eq!(option(&app), Some(json!(true)));
     let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    // A file can store the option as a number.
+    doc.node_mut(NodeId(compound)).unwrap().appearance.effects[0].params["onArt"] = json!(1);
+    assert_eq!(option(&app), Some(json!(true)));
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
     let vectorcraft_doc::NodeKind::Group { clip, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("a group") };
     *clip = true;
     assert_eq!(option(&app), None);
