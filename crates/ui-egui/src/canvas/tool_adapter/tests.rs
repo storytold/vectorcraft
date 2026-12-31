@@ -8,6 +8,8 @@ use crate::VectorcraftApp;
 
 include!("../../tests/support/canvas/tool_adapter/tests.rs");
 
+mod rotate_ctrl;
+
 fn context(view: CanvasView) -> ToolContext<'static> {
     ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0)))
 }
@@ -21,10 +23,11 @@ fn view() -> CanvasView {
 fn a_pointer_event_carries_the_document_point_and_pressure() {
     let view = view();
     let cx = context(view);
+    let ctx = crate::testing::ui_context();
     let at = egui::pos2(250.0, 175.0);
     let pointer = ToolPointer::new(at, craft::behavior::PointerButton::Primary, 0.0).sample(PointerSample::new(0.5));
     for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up, PointerKind::Move, PointerKind::DoubleClick, PointerKind::TripleClick] {
-        let ev = pointer_event(kind, &pointer, &cx);
+        let ev = pointer_event(&ctx, kind, &pointer, &cx, false);
         assert_eq!(ev.kind, kind);
         assert_eq!(ev.pos, view.to_doc(at));
         assert_eq!(ev.pressure, 0.5);

@@ -14,14 +14,17 @@ const INPUT: &str = r#"{"objects":[]}"#;
 
 /// The command imports, as `$vc_call` and `$vc_call_result`, and the strings the tests pass: the id
 /// "select.all" at 0x2000, "object.delete" at 0x2010, the arguments `{"a":1}` at 0x2100, the byte
-/// 0xff at 0x2200 and `[1]` at 0x2300. 0x3000 is free for a result.
+/// 0xff at 0x2200, `[1]` at 0x2300, `{"a":1e999}` at 0x2400 and `{"a":NaN}` at 0x2500. 0x3000 is free
+/// for a result.
 const CALLS: &str = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
   (import "env" "vc_call_result" (func $vc_call_result (param i32 i32) (result i32)))
   (data (i32.const 0x2000) "select.all")
   (data (i32.const 0x2010) "object.delete")
   (data (i32.const 0x2100) "{\22a\22:1}")
   (data (i32.const 0x2200) "\ff")
-  (data (i32.const 0x2300) "[1]")"#;
+  (data (i32.const 0x2300) "[1]")
+  (data (i32.const 0x2400) "{\22a\22:1e999}")
+  (data (i32.const 0x2500) "{\22a\22:NaN}")"#;
 
 /// A filter `id` that may call `select.all`.
 fn manifest(id: &str) -> String {
@@ -102,6 +105,9 @@ fn a_call_the_host_refuses_fails_the_run_even_when_the_plugin_goes_on() {
         (call("0x2000", "10", "0x2200", "1"), CALL_BAD_UTF8, "vc_call `select.all`: the id or the arguments are not UTF-8"),
         (call("0x2000", "10", "0x2300", "3"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
         (call("0x2000", "10", "0x2100", "3"), CALL_BAD_JSON, "the arguments are not a JSON object"),
+        // A number too large for a double, and one that JSON does not have.
+        (call("0x2000", "10", "0x2400", "11"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
+        (call("0x2000", "10", "0x2500", "9"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
         (call("0x2000", "10", "-16", "7"), CALL_OUTSIDE_MEMORY, "vc_call `select.all`: the id or the arguments lie outside the module's memory"),
         (call("-4", "10", "0", "0"), CALL_OUTSIDE_MEMORY, "vc_call `?`: the id or the arguments lie outside the module's memory"),
         (call("0x2000", "200", "0", "0"), CALL_NOT_ALLOWED, "doesn't list it"),

@@ -150,6 +150,10 @@ fn gradient_tool_hides_handles_on_generated_graph_design_art() {
     let cx = cx(&d, &s, &p);
     let mut tool = GradientTool::default();
     assert!(tool.overlays(&cx).is_empty(), "generated art does not offer editable gradient handles");
+    let corner = Point::new(100.0, 100.0);
+    tool.pointer(&cx, &ev(PointerKind::Move, corner));
+    assert!(tool.snap.hover_object(&cx, corner).is_some());
+    assert!(tool.hover_object(&cx, corner, Mods::default()).is_none());
     tool.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
     assert!(tool.pointer(&cx, &ev(PointerKind::Drag, Point::new(140.0, 150.0))).is_empty(), "generated art does not start a gradient edit");
     s.set([mark_id]);

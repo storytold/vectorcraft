@@ -413,6 +413,9 @@ pub struct Prefs {
     /// use the displayed unit's step with this preference on or off. They step by 0.1 in Inches,
     /// Centimeters, Feet, Feet & Inches, Yards and Meters, and by 1 in other units.
     pub transform_unit_steps: bool,
+    /// Right-Click W or H to Choose a Unit (VectorCraft's own, off by default): the context menu of W and H lists the
+    /// units in place of the text editing commands, and both fields show in the one picked. The document keeps its units.
+    pub size_unit_menu: bool,
     pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
@@ -458,6 +461,10 @@ pub struct Prefs {
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    /// Smart Guides › Ctrl Locks the Rotation Line to an Axis: with Smart Guides on and this on,
+    /// holding Ctrl with the Rotate tool locks the line from the reference point to the pointer to
+    /// the nearest horizontal or vertical direction. Off by default.
+    pub rotation_ctrl_axis_lock: bool,
     /// Angle Tick Step: the degrees from one tick of `rotation_angle_ticks` to the next
     /// ([`rotation_step`]).
     pub rotation_tick_step: f64,
@@ -1370,6 +1377,7 @@ impl Default for Prefs {
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
             transform_unit_steps: false,
+            size_unit_menu: false,
             dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
@@ -1397,6 +1405,7 @@ impl Default for Prefs {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_tick_step: rotation_step::DEFAULT_TICK,
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,

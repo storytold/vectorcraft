@@ -2360,12 +2360,129 @@ fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
         group.set_clips(true);
 
         let mut image = (*wrap_squares(8, 1, None)[0]).clone();
-        image.take_shared_text_wrap(&[&group]);
+        assert!(!image.take_shared_text_wrap(&[&group]), "marked {marked}");
         assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
 
         assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
         assert_eq!(text_wraps(&group), [(2, own), (3, new), (4, new)], "marked {marked}");
     }
+}
+
+/// `n` as a guide when it is a path.
+fn as_guide(mut n: Arc<Node>) -> Arc<Node> {
+    if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
+        *guide = true;
+    }
+    n
+}
+
+/// A group, a compound path or a live object of guides counts as a guide does for the options that an object
+/// made of others takes. A compound path made of guides takes theirs, and gives them back when it is taken
+/// apart. One that holds artwork too takes those of the artwork.
+#[test]
+fn objects_that_hold_only_guides_count_as_guides_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    let guides = |options| wrap_squares(3, 2, options).into_iter().map(as_guide).collect::<Vec<_>>();
+    let compound = |children| Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let taken = |sources: &[&Node]| {
+        let mut made = Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert!(!made.take_shared_text_wrap(sources));
+        made.extras().wrap
+    };
+    let intertwine = Node::new(NodeId(1), NodeKind::Intertwine { children: guides(None) });
+    for mut holder in [compound(guides(None)), Node::group(NodeId(1), guides(None)), intertwine] {
+        assert!(holder.holds_only_guides());
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "without options: {:?}", holder.kind);
+        holder.extras_mut().wrap = Some(own);
+        assert_eq!(taken(&[&square, &holder]), Some(wrap), "with options: {:?}", holder.kind);
+        assert_eq!(taken(&[&holder]), None, "alone: {:?}", holder.kind);
+    }
+    assert_eq!(Node::group(NodeId(1), guides(Some(own))).found_text_wrap(), Some(own));
+
+    let mut made = compound(guides(Some(own)));
+    made.gather_text_wrap();
+    assert_eq!(text_wraps(&made), [(1, own)]);
+    assert_eq!(made.members_with_text_wrap().iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+
+    let mut mixed = compound([vec![square.clone()], guides(Some(own))].concat());
+    assert!(!mixed.holds_only_guides());
+    mixed.gather_text_wrap();
+    assert_eq!(text_wraps(&mixed), [(1, wrap), (3, own), (4, own)]);
+
+    // Artwork made of guides, as a Live Paint group is, keeps the options of the guides on them.
+    let mut sources = guides(Some(own));
+    assert_eq!(Node::move_text_wrap(5, &mut sources), None);
+    assert_eq!(sources.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(own); 2]);
+    assert_eq!([Node::group(NodeId(1), vec![]), Node::clone(&square)].map(|n| n.holds_only_guides()), [false; 2]);
+}
+
+/// Guides do not count for the options that an object made of others takes, or that a live object gathers:
+/// neither one with options nor one without. A guide made of guides takes theirs.
+#[test]
+fn guides_do_not_count_for_shared_text_wrap() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let square = wrap_squares(2, 1, Some(wrap)).remove(0);
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let taken = |mut made: Node, sources: &[&Node]| {
+            assert!(!made.take_shared_text_wrap(sources), "the guide has {options:?}");
+            made.extras().wrap
+        };
+        let art = || Node::clone(&wrap_squares(8, 1, None)[0]);
+        assert_eq!(taken(art(), &[&square, &guide]), Some(wrap), "the guide has {options:?}");
+        assert_eq!(taken(art(), &[&guide]), None, "the guide has {options:?}");
+        assert_eq!(taken(Arc::unwrap_or_clone(as_guide(Arc::new(art()))), &[&guide]), options);
+
+        let group = Node::group(NodeId(1), vec![square.clone(), guide.clone()]);
+        assert_eq!(taken(art(), &[&group]), Some(wrap), "in a group, the guide has {options:?}");
+
+        let mut live = Node::new(NodeId(1), NodeKind::Intertwine { children: vec![square.clone(), guide] });
+        live.gather_text_wrap();
+        assert_eq!(live.extras().wrap, Some(wrap), "the guide has {options:?}");
+        assert_eq!(live.children().unwrap()[1].extras().wrap, options);
+    }
+}
+
+/// A guide among artwork keeps its own text wrap options, or none, when the object that holds both gives its
+/// options to what it is made of. A guide in an object that holds only guides takes them.
+#[test]
+fn an_object_gives_its_text_wrap_to_a_guide_only_when_it_holds_only_guides() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    for options in [None, Some(own)] {
+        let guide = as_guide(wrap_squares(3, 1, options).remove(0));
+        let square = wrap_squares(2, 1, None).remove(0);
+        for (children, want) in [(vec![square, guide.clone()], vec![Some(wrap), options]), (vec![guide], vec![Some(wrap)])] {
+            let live = Node::new(NodeId(1), NodeKind::Intertwine { children: children.clone() });
+            for mut holder in [live, Node::group(NodeId(1), children.clone())] {
+                holder.extras_mut().wrap = Some(wrap);
+                let name = format!("the guide has {options:?} in {:?}", holder.kind);
+                let wraps = |parts: &[Arc<Node>]| parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>();
+                assert_eq!(wraps(&holder.members_with_text_wrap()), want, "{name}");
+                assert_eq!(wraps(&holder.parts_with_text_wrap(children.clone())), want, "{name}");
+                let mut released: Vec<Node> = children.iter().map(|c| Node::clone(c)).collect();
+                holder.give_text_wrap(&mut released);
+                assert_eq!(released.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), want, "{name}");
+                let gives: Vec<bool> = children.iter().map(|c| holder.gives_text_wrap_to(c)).collect();
+                assert_eq!(gives, want.iter().map(|w| *w == Some(wrap)).collect::<Vec<_>>(), "{name}");
+            }
+        }
+    }
+}
+
+/// A guide in a group whose artwork is hidden, as the paths of a Live Paint group are, keeps its own text
+/// wrap options when it leaves with that artwork.
+#[test]
+fn a_guide_keeps_its_text_wrap_beside_artwork_that_was_hidden() {
+    let (own, wrap) = (crate::TextWrap::default(), crate::TextWrap { offset: 9.0, invert: true });
+    let guide = as_guide(wrap_squares(3, 1, Some(own)).remove(0));
+    let square = wrap_squares(2, 1, None).remove(0);
+    let mut sources = Node::group(NodeId(4), vec![square.clone()]);
+    sources.visible = false;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(sources), guide.clone()]);
+    group.extras_mut().wrap = Some(wrap);
+    let parts = group.parts_with_text_wrap(vec![square, guide]);
+    assert_eq!(parts.iter().map(|n| n.extras().wrap).collect::<Vec<_>>(), [Some(wrap), Some(own)]);
 }
 
 /// Objects with outlines past the limit together, larger than the live object's, keep their text wrap
@@ -2392,7 +2509,7 @@ fn text_wrap_stays_where_it_is_past_the_outline_limit() {
         large.extras_mut().wrap = Some(wrap);
         for (from, taken) in [(source.as_ref(), moved), (&large, true)] {
             let mut combined = Node::group(NodeId(7), wrap_squares(10, count, None));
-            combined.take_shared_text_wrap(&[from]);
+            assert_eq!(combined.take_shared_text_wrap(&[from]), !taken, "{count} squares from object {}", from.id.0);
             assert_eq!(combined.extras().wrap.is_some(), taken, "{count} squares from object {}", from.id.0);
         }
     }
