@@ -938,6 +938,32 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
     }
 }
 
+/// The live effects in a brush's art are written as what they draw in each copy the brush makes: as in
+/// the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art};
+    // The elements that draw, without their ids.
+    let shapes = |d: &Document, o: &ExportOptions| -> Vec<String> {
+        let svg = export(d, o);
+        let draws =
+            |line: &&str| ["<path ", "<polygon ", "<polyline ", "<rect ", "<line ", "<ellipse ", "<circle "].iter().any(|tag| line.starts_with(tag));
+        let without_id =
+            |line: &str| line.split_once(" id=\"").and_then(|(a, rest)| Some(format!("{a}{}", rest.split_once('"')?.1))).unwrap_or(line.into());
+        let found: Vec<String> = svg.lines().map(str::trim_start).filter(draws).map(without_id).collect();
+        assert!(!found.is_empty(), "{svg}");
+        found
+    };
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            for o in [&ExportOptions::default(), &tiny] {
+                assert_eq!(shapes(&live, o), shapes(&pieces, o), "{what} in a {kind} brush, {:?}", o.profile);
+            }
+        }
+    }
+}
+
 /// Clipping type with a geometry effect, filled and stroked: its fill and its stroke link to the
 /// URL, and only the fill has the other attributes, whether the effect is the type's or its
 /// group's.

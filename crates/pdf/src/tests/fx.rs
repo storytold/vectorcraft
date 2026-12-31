@@ -78,6 +78,25 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
     }
 }
 
+/// The live effects in a brush's art are written, in a PDF file and in a print job, as what they draw in
+/// each copy the brush makes: as in the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art, path_lines};
+    let printed = |d: &Document| {
+        let opts = PrintOptions { created: Some(0), uncompressed: true, ..Default::default() };
+        String::from_utf8_lossy(&print(d, &opts).unwrap().bytes).into_owned()
+    };
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            let (file, want) = (super::uncompressed(&live), super::uncompressed(&pieces));
+            assert!(!path_lines(&want).is_empty(), "{what} in a {kind} brush");
+            assert_eq!(path_lines(&file), path_lines(&want), "{what} in a {kind} brush: the PDF file");
+            assert_eq!(path_lines(&printed(&live)), path_lines(&printed(&pieces)), "{what} in a {kind} brush: the print job");
+        }
+    }
+}
+
 /// Crop Marks on a type frame that nothing paints are written around the frame, behind type that clips
 /// and behind type that does not. A hidden effect writes none.
 #[test]

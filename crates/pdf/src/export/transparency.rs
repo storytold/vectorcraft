@@ -841,6 +841,8 @@ impl<'s, 'a> Search<'s, 'a> {
             let Some(brush) = ex.brushes.stroke(ex.doc, st) else { return false };
             let mut used = 0;
             let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, ex.symbol_limit);
+            let effects = |pieces| ex.brush_effects.measure(ex.doc, pieces);
+            budget.effects = Some(&effects);
             let geometry = (self.mounted_origin, None);
             let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget);
             budget.left_out || pieces.iter().any(|piece| meets(ex.painted_box(piece)))
@@ -1352,6 +1354,8 @@ impl<'s, 'a> Search<'s, 'a> {
         });
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, self.ex.symbol_limit);
+        let effects = |pieces| self.ex.brush_effects.measure(self.ex.doc, pieces);
+        budget.effects = Some(&effects);
         let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(
             self.ex.doc,
             &brush,

@@ -10039,6 +10039,7 @@ dependencies = [
  "craft-testkit",
  "fax",
  "serde_json",
+ "vectorcraft-brush",
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-format",

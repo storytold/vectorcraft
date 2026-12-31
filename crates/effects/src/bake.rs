@@ -19,10 +19,12 @@
 //! object of its own, a stroke a path stroked by it alone (brushed strokes their brush art, made by
 //! the caller).
 
+mod brush_art;
 mod copies;
 mod graphics;
 mod left_clips;
 mod made;
+pub use brush_art::BrushArtBaker;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};

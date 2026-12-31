@@ -3562,10 +3562,12 @@ impl Exporter<'_> {
             ..TileWriter::default()
         }
         .drawn_under(self.tile_placement * at);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = self.tile_placement * at;
         let mut work = std::mem::take(&mut self.tile_work);
@@ -4442,7 +4444,9 @@ impl Exporter<'_> {
     ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let effects = |pieces| self.brush_effects.bake(doc, pieces);
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
+        budget.effects = Some(&effects);
         // Brush colors converted here convert once, from the paint the stroke was given.
         let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let drawn = given.as_ref().unwrap_or(st);
@@ -5717,6 +5721,41 @@ mod tests {
             // Between the stripes, only the one color paints.
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
         }
+    }
+
+    /// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+    #[test]
+    fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let warned = |copies: usize| {
+            let mut art = square(Rect::new(0.0, 0.0, 10.0, 10.0), red.clone());
+            let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            let mut doc = Document::new(100.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line =
+                Node::path(NodeId(0), shapes::line((30.0, 40.0).into(), (45.0, 40.0).into()), Appearance::basic(Paint::None, red.clone(), 1.0));
+            line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(line)]) });
+            let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            // Room for a few squares of one object and four points, not for fifty.
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(60);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            exporter.warnings.iter().any(|w| w == TILES_TOO_DETAILED)
+        };
+        assert_eq!([0, 50].map(warned), [false, true]);
     }
 
     /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of

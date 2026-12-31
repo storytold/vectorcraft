@@ -97,9 +97,9 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources, REPEATER_UNDISTORTED,
-    RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art, bake_art_within,
-    bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
+    ART_LEFT_OUT, ArtAllowance, BLEND_STEPS_LEFT_OUT, BakedCopies, BrushArtBaker, ClipLimit, GROUP_EFFECTS_LEFT_OUT, IncompleteResources,
+    REPEATER_UNDISTORTED, RasterStagingWork, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, art_left_out, bake_appearance, bake_art,
+    bake_art_within, bake_container_appearance, bake_copies_again, bake_document, bake_document_leaving_files, bake_document_leaving_files_within,
     bake_document_placing_symbols, bake_document_placing_symbols_by_layer, bake_document_without_masks, bake_isolated_document, bake_type_appearance,
     blend_steps_left_out, blends_left_out_since, builds_faces, copied_size, count_effects_left_incomplete, drawn_container_before_raster,
     drawn_definitions, drawn_files, drawn_patterns, draws_members, draws_without_knockout, evaluating_before_raster, expand_art,

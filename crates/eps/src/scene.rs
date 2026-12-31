@@ -669,6 +669,8 @@ pub(crate) struct Scene<'a> {
     device_n_inks: HashMap<String, (Vec<usize>, Vec<usize>)>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
     /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
@@ -781,6 +783,7 @@ impl<'a> Scene<'a> {
             device_n_inks: HashMap::new(),
             warnings: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
@@ -1669,10 +1672,12 @@ impl<'a> Scene<'a> {
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let fonts = self.fonts;
         let mut type_art = |n: &Node, t: &TextObject| {
@@ -1966,6 +1971,8 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
+        let effects = |pieces| self.brush_effects.bake(doc, pieces);
+        budget.effects = Some(&effects);
         // On a page that the output device separates, brush colors separate as the art's do, once,
         // from the paint the stroke was given.
         let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);

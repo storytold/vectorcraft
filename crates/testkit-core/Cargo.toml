@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-geom = { workspace = true }
 craft-testkit = { workspace = true }
+vectorcraft-brush = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-format = { workspace = true }

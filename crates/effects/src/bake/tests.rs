@@ -12385,3 +12385,130 @@ fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     t.type_path_paint = None;
     assert!(!paints_type_in_more_than_one_look(&framed), "letters in the type's own fill alone");
 }
+
+/// The strokes that a writer draws share the limit on what the effects in brush art make: art that no
+/// longer fits stays as it is and counts for the warning. A stroke drawn again counts once. Art without
+/// effects isn't touched.
+#[test]
+fn brush_art_of_all_strokes_shares_one_limit() {
+    let d = doc_with(copied_square(900, 1));
+    let baker = BrushArtBaker::default();
+    let square = |x: f64| {
+        let mut n = copied_square(0, 50);
+        n.transform(Affine::translate((x, 0.0)), false);
+        vec![n]
+    };
+    let plain = || {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        vec![Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)]
+    };
+    let (before, lost) = (made::LIMIT.replace(80), art_left_out());
+    let measured = [0.0, 20.0].map(|x| baker.measure(&d, square(x)).iter().map(Node::count).sum::<usize>());
+    let counts = [0.0, 0.0, 20.0, 0.0].map(|x| baker.bake(&d, square(x)).iter().map(Node::count).sum::<usize>());
+    baker.measure(&d, square(40.0));
+    // The same square with other effects is another stroke.
+    let other = baker.bake(&d, vec![copied_square(0, 60)]).iter().map(Node::count).sum::<usize>();
+    let untouched = baker.bake(&d, plain());
+    let lost_here = art_left_out();
+    let mut e = d.clone();
+    e.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(copied_square(910, 1)) });
+    let elsewhere = baker.bake(&e, square(60.0)).iter().map(Node::count).sum::<usize>();
+    assert_eq!(art_left_out() - lost_here, 1);
+    let placed = baker.bake(&e, vec![Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })]);
+    made::LIMIT.set(before);
+    assert!(!matches!(placed[0].kind, NodeKind::SymbolInstance { .. }), "the symbols of the other document count: {placed:?}");
+    assert!(counts[0] > 50, "{counts:?}");
+    assert_eq!(counts, [counts[0], counts[0], 1, counts[0]], "only the copies of the second stroke don't fit");
+    assert_eq!(measured, [counts[0]; 2], "measuring takes nothing");
+    assert_eq!(other, 1, "the copies of the other effect don't fit");
+    assert_eq!(art_left_out() - lost, 3, "the strokes that didn't fit");
+    assert_eq!(elsewhere, 1, "another document shares the limit");
+    assert_eq!(untouched, plain());
+}
+
+/// Measuring brush art leaves the count of the blends whose steps were left out as it was, and baking it
+/// adds to it.
+#[test]
+fn measuring_brush_art_counts_no_lost_blend_steps() {
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let shape = |id: u64, x: f64| ring(id, x, vectorcraft_doc::ShapeMode::Subtract, blue);
+    let pieces = || vec![three_steps(&shape(820, 0.0), &shape(830, 200.0))];
+    let (d, baker) = (doc_with(copied_square(900, 1)), BrushArtBaker::default());
+    let before = blend_steps_left_out();
+    with_repeater_allowance(0, || baker.measure(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before);
+    with_repeater_allowance(0, || baker.bake(&d, pieces()));
+    assert_eq!(blend_steps_left_out(), before + 1);
+}
+
+/// Strokes whose art lies elsewhere count apart toward the limits, whatever the art is made of.
+#[test]
+fn the_brush_art_of_two_strokes_counts_apart() {
+    let image = |x: f64| {
+        let kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((x, 0.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        }));
+        Node::new(NodeId(0), kind)
+    };
+    let instance = |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((x, 0.0)) });
+    let text = |x: f64| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 0.0), "Ab", CharStyle::default()))));
+    let path = |x: f64| Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default());
+    let kinds: [(&str, &dyn Fn(f64) -> Node); _] = [("an image", &image), ("a symbol instance", &instance), ("type", &text), ("a path", &path)];
+    for (what, make) in kinds {
+        let key = |xs: &[f64]| brush_art::key(&xs.iter().map(|x| make(*x)).collect::<Vec<_>>());
+        assert_eq!(key(&[0.0, 20.0]), key(&[0.0, 20.0]), "{what}, drawn again");
+        assert_ne!(key(&[0.0, 20.0]), key(&[5.0, 25.0]), "{what} in another place");
+        assert_ne!(key(&[0.0, 20.0]), key(&[0.0]), "{what} once less");
+        let with = |params: serde_json::Value| {
+            let mut n = make(0.0);
+            n.appearance.effects = vec![fx("distort.transform", params)];
+            brush_art::key(&[n])
+        };
+        assert_ne!(with(json!({"copies": 1})), with(json!({"copies": 2})), "{what} with other effects");
+    }
+}
+
+/// Baking an image with a color adjustment makes a new image, which the document of the writer doesn't
+/// have: the piece holds its pixels.
+#[test]
+fn a_recolored_image_in_brush_art_holds_its_pixels() {
+    let mut d = Document::new(100.0, 100.0);
+    let png = craft_image_codecs::Image::from_raw(
+        1,
+        1,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        vec![200, 40, 40, 255],
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&png, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
+    let mut n = Node::new(
+        NodeId(0),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::scale(20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    n.appearance.effects.push(fx("adjust.hueSaturation", json!({"hue": 120})));
+    let baked = BrushArtBaker::default().bake(&d, vec![Node::group(NodeId(0), vec![Arc::new(n)])]);
+    let mut keys = vec![];
+    baked[0].walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            assert!(d.image_blob(im).is_some(), "{}", im.key);
+            keys.push(im.key.clone());
+        }
+    });
+    assert!(keys.len() == 1 && keys[0] != "k", "{keys:?}");
+}

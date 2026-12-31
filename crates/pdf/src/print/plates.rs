@@ -1493,7 +1493,11 @@ impl<'a> Separator<'a> {
         let mut masks = MaskArt::new(source, mask_brushes, placed.iter().map(|(_, art)| art));
         let brushes = BrushLookup::default();
         let defer_stroke = |st: &StrokeLayer| brushes.stroke(source, st).is_some();
-        let keep_stamp_symbols = (self.postscript || source.setup.discard_white_overprint) && mask_brushes.uses_symbols();
+        // The effects in the symbols that brushes stamp, and those on a stamp or around it, apply to the
+        // source colors too.
+        let needs_bake = vectorcraft_effects::needs_bake;
+        let effects = || source.symbols.iter().any(|s| needs_bake(&s.art)) || mask_brushes.art().any(needs_bake);
+        let keep_stamp_symbols = mask_brushes.uses_symbols() && (self.postscript || source.setup.discard_white_overprint || effects());
         let mut brush_symbols = BTreeMap::new();
         let spot_ink = spot_plate(plate);
         if spot_ink {
@@ -4944,6 +4948,69 @@ mod mask_tests {
         appearance.stroke_mut().unwrap().brush = Some(brush.into());
         let path = craft_geom::PathData::new(vec![craft_geom::SubPath::polyline(&[(10.0, 30.0).into(), (90.0, 30.0).into()], false)]);
         Node::path(id, path, appearance)
+    }
+
+    /// The effects in a brush's art apply in its own colors, before the pieces take the ink of a plate: a red
+    /// stamp that Hue/Saturation turns green prints the inks that the same pieces print as objects, also when
+    /// the stamp is a symbol, with the effect in its art, on the instance that the brush holds or on a group
+    /// around it. So does a stamp that Transform makes larger.
+    #[test]
+    fn effects_in_brush_art_apply_before_the_plate() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+        use vectorcraft_doc::NodeId;
+
+        let green = ("adjust.hueSaturation", serde_json::json!({"hue": 120.0}));
+        let larger = ("distort.transform", serde_json::json!({"scaleH": 150.0, "scaleV": 150.0}));
+        let stamp = |effect: Option<&(&str, serde_json::Value)>| {
+            let red = vectorcraft_doc::Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
+            n.appearance.effects =
+                effect.map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).into_iter().collect();
+            n
+        };
+        let places = ["a path", "a symbol", "an instance", "a group"];
+        let cases = [&green, &larger].into_iter().flat_map(|fx| places.into_iter().flat_map(move |on| [false, true].map(|white| (fx, on, white))));
+        for (effect, effect_on, discard_white) in cases {
+            let made = |effect: Option<&(&str, serde_json::Value)>| {
+                let mut brushed = Document::new(100.0, 60.0);
+                brushed.setup.discard_white_overprint = discard_white;
+                let mut art = stamp(effect);
+                if effect_on != "a path" {
+                    let effects = if effect_on == "a symbol" { vec![] } else { std::mem::take(&mut art.appearance.effects) };
+                    brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+                    art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+                    if effect_on == "a group" {
+                        art = Node::group(NodeId(0), vec![Arc::new(art)]);
+                    }
+                    art.appearance.effects = effects;
+                }
+                let kind = BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() });
+                let brush = Brush { name: "Stamps".into(), kind };
+                let line = brush_line(brushed.alloc_id(), Paint::solid(Color::BLACK), &brush.name);
+                let path = line.path_data().unwrap().to_bezpath();
+                let pieces = vectorcraft_brush::stroke_pieces(&brushed, &brush, &path, line.appearance.stroke().unwrap());
+                let mut objects = brushed.clone();
+                for mut piece in pieces {
+                    piece.id = objects.alloc_id();
+                    objects.insert(objects.default_layer(), usize::MAX, piece).unwrap();
+                }
+                brushed.insert(brushed.default_layer(), 0, line).unwrap();
+                vectorcraft_brush::store(&mut brushed, &[brush]);
+                (brushed, objects)
+            };
+            // The gray that each plate prints in the middle of a stamp and where only a larger one reaches.
+            let inks = |d: &Document| {
+                ["Cyan", "Magenta", "Yellow"].map(|ink| {
+                    let plate = vectorcraft_testkit::raster::render_artboard(&printed_plate(d, process_plate(ink)));
+                    [30, 43].map(|y| plate.over_white(50, y))
+                })
+            };
+            let (brushed, objects) = made(Some(effect));
+            let what = format!("{} on {effect_on}, Discard White Overprint {discard_white}", effect.0);
+            assert_eq!(inks(&brushed), inks(&objects), "{what}");
+            assert_ne!(inks(&brushed), inks(&made(None).0), "the stamp prints other inks without the effect: {what}");
+        }
     }
 
     /// Brush art, made for the plate when its stroke is drawn, takes the modes of spot inks there.
