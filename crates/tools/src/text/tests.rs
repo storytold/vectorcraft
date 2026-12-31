@@ -886,6 +886,10 @@ fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
     let (sel, p) = (Selection::default(), paint());
     let c = cx(&d, &sel, &p);
     tool.start_editing(id, before - 1);
+    tool.key(&c, ToolKey::Down, Mods::default());
+    assert_eq!(tool.sel(), (before, before), "Down stays before the soft return when no line follows");
+    assert!(shows_text_caret(&tool, &c), "Down keeps the visible caret");
+    tool.start_editing(id, before - 1);
     tool.key(&c, ToolKey::End, Mods::default());
     assert_eq!(tool.sel(), (before, before), "End stops before the soft return on the visible line");
     assert!(shows_text_caret(&tool, &c), "the caret before the soft return is visible");
@@ -970,6 +974,9 @@ fn a_placed_empty_soft_return_continuation_keeps_its_caret() {
     tool.key(&c, ToolKey::End, Mods::default());
     assert_eq!(tool.sel(), (at, at), "End stays on the placed empty continuation");
     assert!(shows_text_caret(&tool, &c), "the empty line is still visible");
+    tool.key(&c, ToolKey::Down, Mods::default());
+    assert_eq!(tool.sel(), (at, at), "Down stays on the placed empty continuation");
+    assert!(shows_text_caret(&tool, &c));
     tool.key(&c, ToolKey::Right, Mods::default());
     assert_eq!(tool.sel(), (at + 1, at + 1));
     assert!(!shows_text_caret(&tool, &c), "the next paragraph is overset");

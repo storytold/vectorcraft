@@ -63,6 +63,15 @@ fn visible_line_end(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &
     to
 }
 
+/// Down past the last laid-out line stays at its visible end, like End.
+fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &str, caret: usize, delta: i32, goal_x: f64) -> usize {
+    if delta > 0 && lay.line_of(caret) + 1 == lay.lines.len() {
+        visible_line_end(lay, kind, text, caret)
+    } else {
+        vectorcraft_text::caret_vertical(lay, caret, delta, goal_x)
+    }
+}
+
 impl Tool for TypeTool {
     fn id(&self) -> &'static str {
         match (self.mode, self.vertical) {
@@ -415,7 +424,7 @@ impl Tool for TypeTool {
                         p.end
                     }
                 } else {
-                    vectorcraft_text::caret_vertical(&lay, from, d, x)
+                    visible_vertical_caret(&lay, &t.kind, &text, from, d, x)
                 };
                 let out = self.move_to(to, mods.shift);
                 self.goal_x = Some(x);
