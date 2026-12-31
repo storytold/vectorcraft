@@ -1,7 +1,8 @@
 //! The platform features, menu commands and later syntax the analysis recognises.
 
 use super::{
-    Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, exact_unquote, is, member_mark, newer_number, report, unquote, word,
+    Analyzer, COMPOUND, FeatureId, NEWER, OutsideId, Pending, Sig, T, catalog, exact_unquote, is, member_mark, names_document, newer_number, report,
+    unquote, word,
 };
 
 /// Words that start or continue a statement or an expression, never a variable's name.
@@ -388,9 +389,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     /// Whether this `(` calls a document's `print`: the document-model member chain the `(` has just
     /// set aside until its `)` is one of [`catalog::DOM_DOCUMENTS`] followed by `called`, the method
-    /// as the chain writes it (`.print()`, or `[]()` when brackets name it).
+    /// as the chain writes it (`.print()`, or `[]()` when brackets name it), or names an open document
+    /// as a member of the collection (`app.documents.Draft`), which looks it up as `[]` does.
     fn document_print(&self, called: &str) -> bool {
-        self.called_on(called).is_some_and(|receiver| catalog::DOM_DOCUMENTS.contains(&receiver))
+        self.called_on(called).is_some_and(|receiver| catalog::DOM_DOCUMENTS.contains(&receiver) || names_document(receiver))
     }
 
     /// Whether this `(` calls a method of the application object: `receiver`, which `before` comes

@@ -141,6 +141,12 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     detect_with(name, bytes, vectorcraft_freehand::has_drawing_structure)
 }
 
+/// Whether the start `head` of the file `name` shows a format ([`detect`]) that this build reads itself.
+/// A DWG drawing in a build without its decoder is left to an importer plug-in.
+pub fn detects_readable(name: &str, head: &[u8]) -> bool {
+    detect(name, head).is_some_and(super::formats::reads)
+}
+
 /// While reading a prefix, a PICT frame cannot rule out a FreeHand drawing
 /// whose dictionary or record list is still arriving.
 pub(super) fn detect_prefix(name: &str, bytes: &[u8]) -> Option<&'static Format> {

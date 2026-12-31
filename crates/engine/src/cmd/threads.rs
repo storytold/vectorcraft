@@ -488,27 +488,29 @@ pub(super) fn fitted_frame(
     Some(next)
 }
 
-/// Whether type `t` takes a paragraph ([`TextObject::first_para_continues`]), list numbers or a polytonic
-/// mark ([`holds_thread_state`]) from other frames of its thread. A copy in no thread has none of them.
+/// Whether type `t` holds what only a frame of a thread has: a first paragraph that goes on from the frame
+/// before ([`TextObject::first_para_continues`]) or the character a repeat mark there would stand for
+/// ([`TextObject::first_para_lead`]), numbered list paragraphs counted before it, or a first or last
+/// paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]). A copy in no thread has none of
+/// them.
 pub(super) fn holds_frame_state(t: &TextObject) -> bool {
-    t.first_para_continues || holds_thread_state(t)
+    t.first_para_continues
+        || t.first_para_lead.is_some()
+        || t.list_count != 0
+        || !t.list_level_counts.is_empty()
+        || t.polytonic_ends != PolytonicEnds::default()
 }
 
-/// Whether `t` holds what only a frame of a thread has: numbered list paragraphs counted before it,
-/// or a first or last paragraph marked as polytonic Greek ([`TextObject::polytonic_ends`]).
-fn holds_thread_state(t: &TextObject) -> bool {
-    t.list_count != 0 || !t.list_level_counts.is_empty() || t.polytonic_ends != PolytonicEnds::default()
-}
-
-/// Type that is not a frame of a thread is a story of its own: its numbered list paragraphs count
-/// from 1, and only its own text can make a paragraph polytonic Greek. Each such type object with
-/// another [`TextObject::list_count`], [`TextObject::list_level_counts`] or
-/// [`TextObject::polytonic_ends`] (a copy of a frame, a frame taken out of its thread, a frame
-/// converted to point type, which [`reflow`] takes out of its thread) gets 0 at every level and no
-/// mark, and is laid out again.
+/// Type that is not a frame of a thread is a story of its own: its first paragraph starts in it, its
+/// numbered list paragraphs count from 1, and only its own text can make a paragraph polytonic Greek.
+/// Each such type object that holds the state of a frame ([`holds_frame_state`]: a copy of a frame, a
+/// frame taken out of its thread or moved off an editing layer, a frame converted to point type, which
+/// [`reflow`] takes out of its thread) loses it and is laid out again. The art of a symbol, pattern tile
+/// or opacity mask made of a thread keeps it, also on the layer where it is edited
+/// ([`frames_of_edited_art`]).
 ///
 /// Runs after [`reflow`]. When the edit left the thread lists as they were in `before`, only the
-/// nodes that changed between `before` and `doc` can hold such counts, and only they are looked at;
+/// nodes that changed between `before` and `doc` can hold such state, and only they are looked at;
 /// otherwise every node is.
 pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::Arc<Document>) {
     let mut stale = vec![];
@@ -516,7 +518,7 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
         #[cfg(test)]
         COUNT_VISITS.with(|c| c.set(c.get() + 1));
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -526,21 +528,67 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
     } else {
         doc.walk(visit);
     }
-    let stale = unthreaded(stale, doc);
+    let mut stale = unthreaded(stale, doc);
+    if !stale.is_empty() {
+        let kept = frames_of_edited_art(before, doc);
+        stale.retain(|id| !kept.contains(id));
+    }
     if !stale.is_empty() {
         restart_counts(&stale, std::sync::Arc::make_mut(doc));
     }
 }
 
+/// The layers of `d` that hold the art of a symbol, a pattern tile or an opacity mask while it is edited.
+fn editing_layers(d: &Document) -> impl Iterator<Item = NodeId> {
+    let symbol = d.symbol_edit.as_ref().map(|e| e.layer);
+    let pattern = d.pattern_edit.as_ref().map(|e| e.layer);
+    let mask = d.mask_edit.as_ref().map(|e| e.layer);
+    [symbol, pattern, mask].into_iter().flatten()
+}
+
+/// The area type and type on a path in layer `layer` of `d` that holds what only a frame of a thread has
+/// ([`holds_frame_state`]).
+fn frames_on(d: &Document, layer: NodeId) -> std::collections::HashSet<NodeId> {
+    let mut ids = std::collections::HashSet::new();
+    if let Some(layer) = d.node(layer) {
+        layer.walk(&mut |n| {
+            if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) && holds_frame_state(t)) {
+                ids.insert(n.id);
+            }
+        });
+    }
+    ids
+}
+
+/// The type on the editing layers of `doc` ([`editing_layers`]) that keeps the state the art has from the
+/// thread it was made of: all of it in the edit that adds the layer, and then the type that had such state
+/// there in `before` without being in a thread. Type converted to point type is left out.
+fn frames_of_edited_art(before: &Document, doc: &Document) -> std::collections::HashSet<NodeId> {
+    let mut all = std::collections::HashSet::new();
+    for layer in editing_layers(doc) {
+        let mut kept = frames_on(doc, layer);
+        if editing_layers(before).any(|was| was == layer) {
+            let mut had = frames_on(before, layer);
+            for id in before.text_threads.iter().flatten() {
+                had.remove(id);
+            }
+            kept.retain(|id| had.contains(id));
+        }
+        all.extend(kept);
+    }
+    all
+}
+
 /// [`restart_unthreaded_counts`] over every node of `doc`, for a document that no edit has
 /// checked yet (one that was just opened). Each type object it restarts is left unmeasured (no
 /// cached bounds), for the measuring that follows opening to lay it out and refresh the wrap
-/// shapes it gives.
+/// shapes it gives. The type on the editing layers of `doc` ([`frames_on`]) that no thread lists stays as it
+/// is: a file saved during pattern editing holds that layer.
 pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
     let mut stale = vec![];
     doc.walk(|n| {
         if let NodeKind::Text(t) = &n.kind
-            && holds_thread_state(t)
+            && holds_frame_state(t)
         {
             stale.push(n.id);
         }
@@ -549,7 +597,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
         return;
     }
     // As in [`reflow`]: a frame counts in its thread's first place only, and a thread with fewer
-    // than two area or path frames left is no thread.
+    // than two area or path frames left is no thread. `seen` gets every frame that a thread lists.
     let mut seen = std::collections::HashSet::new();
     let mut threaded = std::collections::HashSet::new();
     for thread in &doc.text_threads {
@@ -558,7 +606,8 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
             threaded.extend(live);
         }
     }
-    stale.retain(|id| !threaded.contains(id));
+    let edited: std::collections::HashSet<NodeId> = editing_layers(doc).flat_map(|layer| frames_on(doc, layer)).collect();
+    stale.retain(|id| !threaded.contains(id) && (seen.contains(id) || !edited.contains(id)));
     for id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
             start_story(t);
@@ -570,8 +619,7 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
 fn start_story(t: &mut TextObject) {
     t.list_count = 0;
     t.list_level_counts.clear();
-    t.first_para_continues = false;
-    t.first_para_lead = None;
+    t.set_first_para_continues(false);
     t.polytonic_ends = PolytonicEnds::default();
     t.cached_bounds = None;
     t.cached_baselines.clear();
@@ -686,14 +734,11 @@ fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
     stale
 }
 
-/// Give each type object of `stale` 0 at every list level and no mark of polytonic Greek from a
-/// thread, and lay it out again.
+/// Make each type object of `stale` the start of a story ([`start_story`]), and lay it out again.
 fn restart_counts(stale: &[NodeId], doc: &mut Document) {
     for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.list_count = 0;
-            t.list_level_counts.clear();
-            t.polytonic_ends = PolytonicEnds::default();
+            start_story(t);
             refresh_bounds(t);
         }
     }
@@ -1029,7 +1074,7 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         if text_of(d, id).is_some_and(|t| t.first_para_continues != on || t.polytonic_ends != ends)
             && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = on;
+            t.set_first_para_continues(on);
             t.polytonic_ends = ends;
             refresh_bounds(t);
         }
@@ -1134,7 +1179,7 @@ fn hold_story(d: &mut Document, id: NodeId, parts: &[&TextObject], continues: bo
     next.runs = vectorcraft_text::thread::story_placed(parts, was.xf);
     next.ruby = vectorcraft_text::thread::story_ruby(parts);
     next.set_paragraph_styles(vectorcraft_text::thread::story_paras(parts, &[]));
-    next.first_para_continues = continues;
+    next.set_first_para_continues(continues);
     let mut next = super::fileio::in_story_fonts(d, parts, was, next);
     refresh_bounds(&mut next);
     if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
@@ -1158,7 +1203,7 @@ fn empty_of_story<'a>(d: &mut Document, ids: impl IntoIterator<Item = &'a NodeId
         t.runs = vec![TextRun { text: String::new(), style, inline: None }];
         t.ruby.clear();
         t.set_all_paras(para.clone());
-        t.first_para_continues = false;
+        t.set_first_para_continues(false);
         refresh_bounds(t);
     }
 }
@@ -1402,7 +1447,7 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
         if !d.text_threads.iter().any(|t| t.contains(id))
             && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
         {
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
         }
         touch(d, *id);
     }
@@ -1456,7 +1501,7 @@ fn remove(s: &mut Session, _: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
         }
@@ -1571,7 +1616,7 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(NodeKind::Text(t)) = tail.first().and_then(|f| d.node_mut(*f)).map(|n| &mut n.kind)
                 && t.first_para_continues
             {
-                t.first_para_continues = false;
+                t.set_first_para_continues(false);
                 refresh_bounds(t);
             }
             Ok(())

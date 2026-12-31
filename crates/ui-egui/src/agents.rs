@@ -260,11 +260,15 @@ const KEYS: [&str; 6] = [CONNECT_AGENTS, "allowAgentControl", "controlPort", "re
 /// widening those is the person's choice. A control client started without automation roots can't
 /// change them either.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let given = match p {
+        Value::Null => None,
+        Value::Object(given) => Some(given).filter(|o| !o.is_empty()),
+        got => return Err(format!("the params must be an object, not {got}")),
+    };
     let automated = app.automation_is_acting() || file_access::current().is_some();
     let Some(agents) = app.agents.as_mut() else {
         return Err("agents can't use this window: it keeps no preferences (VECTORCRAFT_NO_PREFS), or it is a nightly".into());
     };
-    let given = p.as_object().filter(|o| !o.is_empty());
     if let Some(given) = given {
         if let Some(unknown) = given.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("unknown agent setting `{unknown}` ({})", KEYS.join(", ")));

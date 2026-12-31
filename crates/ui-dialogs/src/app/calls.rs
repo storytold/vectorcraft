@@ -84,9 +84,6 @@ pub trait HostCalls {
     /// shows and the session goes on.
     fn panels_character_end_typing(&mut self);
 
-    /// `selected_template` of the app.
-    fn panels_repeater_selected_template(&self) -> Option<u64>;
-
     /// `params` of a transform of the selection by the box the canvas and the panels show, with `drawn` set when a blend
     /// draws a selected object away from where it is stored. A preview runs on the document and the selection its
     /// interaction began with, so those decide.

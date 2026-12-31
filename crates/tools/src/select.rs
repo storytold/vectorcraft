@@ -3697,7 +3697,7 @@ impl SelectionTool {
                 |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
             ) && m == Mods::default()
             {
-                return vec![Action::Dialog("repeaterStyle".into(), json!({ "id": top.0 }))];
+                return vec![Action::Dialog("repeaterOptions".into(), json!({ "id": top.0 }))];
             }
             // A symbol instance: its symbol is edited in symbol editing mode, except one inside
             // the art of a symbol already being edited.

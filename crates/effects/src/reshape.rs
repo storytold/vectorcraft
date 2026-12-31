@@ -671,7 +671,7 @@ pub fn has_painted_stroke_effect(n: &Node) -> bool {
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints, or an effect of its own that [`works_on_art`]? One on a hidden
 /// fill or stroke draws nothing.
-fn painting_plugin_draws(n: &Node) -> bool {
+pub fn painting_plugin_draws(n: &Node) -> bool {
     n.appearance.effects.iter().any(works_on_art)
         || paints_pieces(&n.appearance.effects)
         || n.appearance.items.iter().any(|i| crate::draws(i) && paints_pieces(i.effects()))
@@ -5043,7 +5043,13 @@ pub(crate) struct SymbolNodes {
     copied: Cell<u64>,
     /// Is the art evaluated now for the paths in it alone ([`Self::for_leaves`])?
     for_leaves: Cell<bool>,
+    /// How many refused operations have given back their room ([`Self::restore_refused`]).
+    given_back: Cell<u32>,
 }
+
+/// Most operations past [`SYMBOL_ART_MAX_NODES`] that give back their room in one count of
+/// [`SymbolNodes`], which bounds the work of gathering their members again.
+pub(crate) const MAX_GIVEN_BACK: u32 = 16;
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
 /// ([`has_instance_geometry`]) in the art it evaluates.
@@ -5084,9 +5090,11 @@ impl SymbolNodes {
             measured: self.measured.clone(),
             compared: self.compared.clone(),
             copied: self.copied.clone(),
+            given_back: self.given_back.clone(),
             ..Self::default()
         };
         let out = f(&inner);
+        self.given_back.set(inner.given_back.get());
         self.count.set(inner.count.get());
         self.measured.set(inner.measured.get());
         self.compared.set(inner.compared.get());
@@ -5147,6 +5155,28 @@ impl SymbolNodes {
         if count <= SYMBOL_ART_MAX_NODES {
             self.count.set(count);
         }
+    }
+
+    /// [`Self::restore`] after an operation was refused, for the operation around it to gather the same
+    /// members. The count stays spent once [`MAX_GIVEN_BACK`] operations that passed it had their room back.
+    /// An operation that started with the count spent gets nothing back and is not one of those.
+    pub(crate) fn restore_refused(&self, count: u64) {
+        if count > SYMBOL_ART_MAX_NODES {
+            return;
+        }
+        if self.spent() {
+            let given_back = self.given_back.get();
+            if given_back >= MAX_GIVEN_BACK {
+                return;
+            }
+            self.given_back.set(given_back + 1);
+        }
+        self.restore(count);
+    }
+
+    /// How many refused operations have had their room back ([`Self::restore_refused`]).
+    pub(crate) fn given_back(&self) -> u32 {
+        self.given_back.get()
     }
 
     /// `make` run to count the anchors of the art it gives, which is not drawn. Its objects are
@@ -18149,18 +18179,26 @@ mod inline_member_tests {
 mod copy_measure_tests {
     use super::*;
 
-    /// Art evaluated apart goes on with the steps taken to compare raised copies and with the size of the
-    /// art given to them, and what it adds or refuses holds after it.
+    /// Art evaluated apart goes on with the steps taken to compare raised copies, with the size of the
+    /// art given to them and with the number of refused operations that had their room back. What it adds or
+    /// refuses holds after it.
     #[test]
-    fn art_evaluated_apart_shares_the_limits_on_raised_copies() {
+    fn art_evaluated_apart_shares_the_limits_on_raised_copies_and_refused_operations() {
         let nodes = SymbolNodes::default();
         nodes.compared.set(5);
+        nodes.given_back.set(MAX_GIVEN_BACK - 1);
         assert!(nodes.charge_copies(SYMBOL_ART_MAX_NODES - 1));
         nodes.apart(|inner| {
             assert_eq!(inner.compared.replace(7), 5);
             assert!(inner.charge_copies(1));
+            inner.spend();
+            inner.restore_refused(0);
+            assert!(!inner.spent(), "the last operation to get its room back");
         });
         assert_eq!((nodes.compared.get(), nodes.copied.get(), nodes.refused_copies()), (7, SYMBOL_ART_MAX_NODES, false));
+        nodes.spend();
+        nodes.restore_refused(0);
+        assert_eq!((nodes.given_back(), nodes.spent()), (MAX_GIVEN_BACK, true));
         assert!(!nodes.apart(|inner| inner.charge_copies(1)));
         assert!(nodes.refused_copies());
     }

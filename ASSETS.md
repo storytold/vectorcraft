@@ -1248,6 +1248,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-rotate-view-to-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | View › Rotate View to Selection, on a custom toolbar |
 | `assets/icons/dc-rotate-view.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-rotation-angle-ticks.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft: a turned square beside an arc with ticks | MIT OR Apache-2.0 | View › Smart Guides › Angle Ticks While Rotating, in the Smart Guides menu, the Rotate tool's Control bar and on a custom toolbar |
+| `assets/icons/dc-rotation-ctrl-axis-lock.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a pivot with ticks on the four cardinal axes | MIT OR Apache-2.0 | View › Smart Guides › Ctrl Locks the Rotation Line to an Axis, in the Smart Guides menu and on a custom toolbar |
 | `assets/icons/dc-rotation-level-guides.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a turned square whose side anchors are level on a dashed guide | MIT OR Apache-2.0 | View › Smart Guides › Level Guides While Rotating, in the Smart Guides menu, the Rotate tool's Control bar and on a custom toolbar |
 | `assets/icons/dc-rounded-rect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-rubber-band.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft (a dashed curve from an anchor point to a circle) | MIT OR Apache-2.0 | Rubber Band, in the Control bar with the Curvature tool |
@@ -1732,6 +1733,15 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `crates/engine/tests/fixtures/avif/tones-p3-nclx.avif` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | the tones labeled Display P3 (12/13/0) in an `nclx` color box, encoded with `avifenc` 1.4.2; SHA-256 `04f34bf6131735f7ba46f1a1780cc7d05802610043774e12f50e201a0bcf0134` |
 | `crates/engine/tests/fixtures/avif/tones-bt2020-nclx.avif` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | the tones labeled BT.2020 primaries with the sRGB curve (9/13/0) in an `nclx` color box, encoded with `avifenc` 1.4.2; SHA-256 `7feb67de06a17787a3dbbad310be7adb1d43ba4a7752750fb5aa837f9b880e40` |
 | `crates/engine/tests/fixtures/avif/sequence.avif` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | a two-frame 16 × 16 red then blue image sequence (`avis`), encoded with `avifenc` 1.4.2; SHA-256 `9c9199f4d54d463b34fa3db9126a756d506f0c95fa11501b05c929031ae2b4d7` |
+
+## Glyph name lists
+
+EPS and legacy `.ai` import reads glyph names with the Adobe Glyph List of the `read-fonts` crate, whose `agl` feature compiles these two lists in. The files stay in the dependency's source.
+
+| Asset | Author | Source | License | SHA-256 | Notes |
+|---|---|---|---|---|---|
+| `read-fonts 0.46.0 / data/glyphlist.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `7bca3e2431753d85e6c6617707bec21396af7110199e746a3b75e01f0ace2346` | Adobe Glyph List 2.0; license text in `NOTICE` |
+| `read-fonts 0.46.0 / data/zapfdingbats.txt` | Adobe | https://github.com/adobe-type-tools/agl-aglfn | BSD-3-Clause | `f6394e3cb8a447e84a1dad75d4baaf2aa7f45dc104faf369f4720e1a774ef2dc` | ITC Zapf Dingbats Glyph List 2.0, compiled in with it; license text in `NOTICE` |
 
 ## Assets embedded by the PDF backend
 

@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
+use vectorcraft_color::GradientPaint;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::overprint::mode_overprints;
-use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
+use vectorcraft_doc::{FillLayer, MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{
     ElementSeams, PeriodCopies, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams,
 };
@@ -16,9 +17,10 @@ use crate::tags::{Around, Tag, Tagging};
 
 use super::clip::ArtClip;
 use super::exporter::{
-    UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
+    UNDECODED, address, alpha_mask, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path,
+    writable, xf,
 };
-use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, NO_INK, opacities, process_ink};
 use super::parts::{Whole, in_quadrants};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
@@ -3120,24 +3122,32 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
-                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
-                            ex.warn_mesh_ink_loss(n);
-                            return;
-                        }
-                        let Some(paint) = ex.fill_paint(s, fl, bounds) else {
-                            ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
-                            return;
-                        };
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
-                        }
-                        let fill = Fill { paint, opacity: norm(fl.opacity), rule: rule(r) };
-                        ex.fill_path(s, (bp, &path), fill, opaque_paint(&fl.paint), page);
-                        ex.warn_mesh_ink_loss(n);
-                        if bl {
-                            s.pop();
-                        }
+                        ex.without_ink(
+                            s,
+                            &fl.paint,
+                            |ex, ms, g| ex.fade(ms, g, bounds, bounds, true, page),
+                            |ex, s, paint| {
+                                let fl = filled_as(fl, paint);
+                                if ex.area(s, (&path, bp), rule(r), paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
+                                    ex.warn_mesh_ink_loss(n);
+                                    return;
+                                }
+                                let Some(paint) = ex.fill_paint(s, &fl, bounds) else {
+                                    ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
+                                    return;
+                                };
+                                let bl = fl.blend != BlendMode::Normal;
+                                if bl {
+                                    s.push_blend_mode(blend(fl.blend));
+                                }
+                                let fill = Fill { paint, opacity: norm(fl.opacity), rule: rule(r) };
+                                ex.fill_path(s, (bp, &path), fill, opaque_paint(&fl.paint), page);
+                                ex.warn_mesh_ink_loss(n);
+                                if bl {
+                                    s.pop();
+                                }
+                            },
+                        );
                     });
                 }
                 AppearanceItem::Stroke(st) => {
@@ -3320,24 +3330,108 @@ impl Exporter<'_> {
         outer
     }
 
-    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
-    #[inline(never)]
-    fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
-        if let Some(color) = self.inkless_blend(g)
-            && let Some(path) = to_path(s, &area.to_path(0.1))
-        {
-            s.set_stroke(None);
-            s.set_fill(Some(Fill { paint: color.into(), opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
-            s.draw_path(&path);
-            s.set_fill(None);
-            return;
+    /// Draw a fill or stroke with `draw`, which is given its paint `p`, or in place of a gradient without ink
+    /// in an object with a blend mode ([`Self::inkless_blend`]) a solid color without ink. That keeps the inks
+    /// below, so that the object blends them with themselves (ISO 32000-1, 11.7.4.3). See-through stops are a
+    /// soft mask around it, which `mask` paints with a gradient of their opacities. Where `mask` gives false,
+    /// having painted nothing, or the file holds no masks, `draw` is given `p`.
+    pub(super) fn without_ink(
+        &mut self,
+        s: &mut Surface,
+        p: &Paint,
+        mask: impl FnOnce(&mut Self, &mut Surface, &GradientPaint) -> bool,
+        draw: impl FnOnce(&mut Self, &mut Surface, &Paint),
+    ) {
+        let Paint::Gradient(g) = p else { return draw(self, s, p) };
+        let Some(fades) = self.inkless_blend(g) else { return draw(self, s, p) };
+        if fades && !self.push_fade(s, |ex, ms| mask(ex, ms, &opacities(g))) {
+            return draw(self, s, p);
         }
+        // A gradient is no white that Discard White Overprint lets knock out in brush art.
+        let brush = std::mem::take(&mut self.brush_overprints);
+        draw(self, s, &Paint::solid(NO_INK));
+        self.brush_overprints = brush;
+        if fades {
+            s.pop();
+        }
+    }
+
+    /// Open a soft mask that shows what is drawn next as opaque as what `draw` paints. Its art is a picture of
+    /// its own, without inks to overprint. False, with nothing opened, when `draw` gives false or the file
+    /// can't hold the mask.
+    fn push_fade(&mut self, s: &mut Surface, draw: impl FnOnce(&mut Self, &mut Surface) -> bool) -> bool {
+        if !self.holds_groups() {
+            return false;
+        }
+        let tagging = std::mem::take(&mut self.tagging);
+        let outer = (std::mem::take(&mut self.overprint), std::mem::take(&mut self.knockout));
+        let inkless = (std::mem::take(&mut self.inkless_covers), std::mem::take(&mut self.inkless_blends));
+        let mut drawn = false;
+        let mask = alpha_mask(s, |ms| drawn = draw(self, ms));
+        (self.inkless_covers, self.inkless_blends) = inkless;
+        (self.overprint, self.knockout) = outer;
+        self.tagging = tagging;
+        if drawn {
+            s.push_mask(mask);
+            self.masked = true;
+        }
+        drawn
+    }
+
+    /// Fill `area` and a margin around it with gradient `g`, placed on `bounds`, of a fill (`fill`) or a stroke,
+    /// for a mask of its opacities. False, with nothing drawn, for an area or a gradient PDF can't hold, and for
+    /// an image of the gradient of which the page shows nothing.
+    pub(super) fn fade(&mut self, ms: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
+        let area = area.inflate(1.0, 1.0);
+        let Some(path) = to_path(ms, &area.to_path(0.1)) else { return false };
+        let paint = Paint::Gradient(Box::new(g.clone()));
+        if self.area_paint(&paint, fill) {
+            return self.gradient_area(ms, g, bounds, area, fill, page);
+        }
+        let Some(paint) = self.paint(ms, &paint, bounds) else { return false };
+        ms.set_stroke(None);
+        ms.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+        ms.draw_path(&path);
+        ms.set_fill(None);
+        true
+    }
+
+    /// [`Self::fade`] for stroke `st` of the shape `bp` (`path`), whose geometric bounds are `bounds`. A gradient
+    /// along or across the stroke is painted as the stroke is, at full opacity.
+    fn stroke_fade(
+        &mut self,
+        ms: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        r: FillRule,
+        (st, g): (&StrokeLayer, &GradientPaint),
+        bounds: Rect,
+        page: Rect,
+    ) -> bool {
+        let paint = Paint::Gradient(Box::new(g.clone()));
+        if st.path_gradient().is_none() {
+            // An image or repeated stops cover no more than the stroke paints, where that can be outlined.
+            let outlined = self.area_paint(&paint, false).then(|| craft_geom::PathData::from_bezpath(bp));
+            let region = outlined.and_then(|path| stroke::try_outline_region_placed(&path, r, st, self.tile_placement).ok());
+            let area = match region {
+                Some(region) if region.is_empty() => return false,
+                Some(region) => region.to_bezpath().bounding_box(),
+                None => bp.control_box().inflate(st.reach(), st.reach()),
+            };
+            return self.fade(ms, g, st.paint_bounds(bounds), area, false, page);
+        }
+        let st = StrokeLayer { paint, opacity: 1.0, ..st.clone() };
+        self.stroke_path(ms, (bp, path), r, (&st, PaintOverprint::Object(false)), bounds, page);
+        true
+    }
+
+    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller. False when nothing was drawn.
+    #[inline(never)]
+    fn gradient_area(&mut self, s: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
-        let drawn = !pixels && self.padded(s, g, bounds, area, page);
-        if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area, page)) {
-            self.field_image(s, g, bounds, area, fill, page);
-        }
+        (!pixels && self.padded(s, g, bounds, area, page))
+            || (!pixels && g.gradient.kind == GradientKind::Diamond && self.diamond(s, g, bounds, area, page))
+            || self.field_image(s, g, bounds, area, fill, page)
     }
 
     /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
@@ -3516,8 +3610,8 @@ impl Exporter<'_> {
     /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
     /// needs more tiles than a fill places, or has too much art in its tiles. The first warning is
     /// for the paint, and the second for a fill left out of a plate. Neither is given for
-    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint and takes
-    /// its blend mode for an opaque Normal fill.
+    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint
+    /// ([`Self::stand_in_overprints`]) and takes its blend mode for an opaque Normal fill.
     #[inline(never)]
     fn one_paint_pattern(
         &mut self,
@@ -3546,7 +3640,7 @@ impl Exporter<'_> {
         if !self.unseen_art {
             self.warn(written);
         }
-        let overprint = found.overprint && keeps_mixing;
+        let overprint = keeps_mixing && self.stand_in_overprints(&found);
         // Only the modes of the two fills or strokes themselves take the overprint away
         // ([`PaintOverprint::draw`]).
         let marked = overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
@@ -3783,7 +3877,15 @@ impl Exporter<'_> {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
-            ex.stroke_path(s, (bp, path), r, (st, overprint), bounds, page);
+            ex.without_ink(
+                s,
+                &st.paint,
+                |ex, ms, g| ex.stroke_fade(ms, (bp, path), r, (st, g), bounds, page),
+                |ex, s, paint| {
+                    let st = stroked_as(st, paint);
+                    ex.stroke_path(s, (bp, path), r, (&*st, overprint), bounds, page);
+                },
+            );
             if transform.is_some() {
                 s.pop();
             }
@@ -3944,17 +4046,21 @@ impl Exporter<'_> {
         }
         let region = region.to_bezpath();
         if let Some(clip) = to_path(s, &region) {
-            let area = region.bounding_box();
-            self.area(
+            let (area, bounds) = (region.bounding_box(), st.paint_bounds(bounds));
+            let rule = krilla::paint::FillRule::NonZero;
+            self.without_ink(
                 s,
-                (&clip, &region),
-                krilla::paint::FillRule::NonZero,
                 &st.paint,
-                (st.opacity, st.blend, overprint),
-                st.paint_bounds(bounds),
-                area,
-                false,
-                page,
+                |ex, ms, g| ex.fade(ms, g, bounds, area, false, page),
+                |ex, s, paint| {
+                    let style = (st.opacity, st.blend, overprint);
+                    if !ex.area(s, (&clip, &region), rule, paint, style, bounds, area, false, page)
+                        && let Some(paint) = ex.paint(s, paint, bounds)
+                    {
+                        ex.fill_path(s, (&region, &clip), Fill { paint, opacity: norm(st.opacity), rule }, true, page);
+                        s.set_fill(None);
+                    }
+                },
             );
         } else if contour {
             self.contour_stroke_left_out(s, bp, st);
@@ -4361,11 +4467,13 @@ impl Exporter<'_> {
             let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
-                if plate {
+                if plate && covers(s, page) {
                     // The individual brush paints blend against the plate below the stroke.
-                    let alpha = constant_mask(s, page, st.opacity);
-                    s.push_mask(alpha);
+                    ex.push_constant_mask(s, page, st.opacity);
                 } else {
+                    if plate {
+                        ex.warn(OPACITY_KNOCKS_OUT);
+                    }
                     s.push_opacity(norm(st.opacity));
                     ex.gradients_in_group = true;
                 }
@@ -4502,6 +4610,22 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, wh
         }
     }
     (pushes, isolation)
+}
+
+/// Fill `fl` with `paint`, which is its own or a solid color in its place ([`Exporter::without_ink`]).
+fn filled_as<'f>(fl: &'f FillLayer, paint: &Paint) -> Cow<'f, FillLayer> {
+    if std::ptr::eq(paint, &fl.paint) {
+        return Cow::Borrowed(fl);
+    }
+    Cow::Owned(FillLayer { paint: paint.clone(), mesh_source: None, ..fl.clone() })
+}
+
+/// [`filled_as`] for stroke `st`.
+fn stroked_as<'s>(st: &'s StrokeLayer, paint: &Paint) -> Cow<'s, StrokeLayer> {
+    if std::ptr::eq(paint, &st.paint) {
+        return Cow::Borrowed(st);
+    }
+    Cow::Owned(StrokeLayer { paint: paint.clone(), ..st.clone() })
 }
 
 /// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
@@ -5131,7 +5255,10 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         {
             let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
             self.blends |= blends;
-            let overprinting = found.overprint && self.overprinted(&found.paint);
+            // The overprint of art that isolates blending stays inside it where the file has a group for it
+            // ([`Exporter::stand_in_overprints`]).
+            let kept_inside = found.isolated && !self.ungrouped;
+            let overprinting = found.overprint && !kept_inside && self.overprinted(&found.paint);
             self.overprinting |= overprinting;
             self.mixes |= blends || overprinting;
         }
@@ -6214,6 +6341,78 @@ mod tests {
         }
     }
 
+    /// An overprinting gradient without ink that fades, in an object with a blend mode, is a color without ink
+    /// where its mask is painted. Where the mask holds nothing, the gradient is drawn itself, with a warning.
+    #[test]
+    fn a_fading_inkless_gradient_without_a_mask_is_drawn_itself_and_knocks_out() {
+        use vectorcraft_color::{Gradient, GradientStop};
+
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let stops = [1.0, 0.0].map(|opacity| GradientStop { opacity, ..GradientStop::new(1.0 - opacity, NO_INK) });
+        let own = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let settings = crate::PdfSettings::default();
+        for (paints, expected) in [(true, (Some(Paint::solid(NO_INK)), true, false)), (false, (Some(own.clone()), false, true))] {
+            let mut exporter = Exporter::new(&d, &settings);
+            exporter.overprint = true;
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 20.0);
+            surface.push_blend_mode(blend(BlendMode::Screen));
+            let mut drawn = None;
+            PaintOverprint::Object(true).draw(&mut exporter, &mut surface, &own, BlendMode::Normal, |ex, s| {
+                ex.without_ink(
+                    s,
+                    &own,
+                    |ex, ms, g| paints && ex.fade(ms, g, page, page, true, page),
+                    |ex, s, paint| drawn = ex.paint(s, paint, page).map(|_| paint.clone()),
+                );
+            });
+            surface.pop();
+            surface.finish();
+            written.finish();
+            let warned = exporter.warnings.iter().any(|w| w == GRADIENTS_KNOCK_OUT);
+            assert_eq!((drawn, exporter.masked, warned), expected, "{:?}", exporter.warnings);
+        }
+    }
+
+    /// On a plate, the paints of a see-through overprinting brush stroke whose art has a white that knocks out
+    /// darken one by one through a mask of the stroke's opacity. In a space sheared so far that no mask can cover
+    /// the page, they are in a group of that opacity, with a warning, because the mask would hide them.
+    #[test]
+    fn a_see_through_brush_stroke_on_a_plate_is_drawn_where_a_mask_cannot_cover_the_page() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.discard_white_overprint = true;
+        let [black, white] = [1.0, 0.0].map(|k| Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, k)));
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-8.0, -8.0, 8.0, 8.0)), Appearance::basic(black.clone(), white, 2.0));
+        store(&mut doc, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, black, 4.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint, stroke.opacity) = (Some("Stamp".into()), true, 0.5);
+        let line = Node::path(doc.alloc_id(), shapes::line((10.0, 40.0).into(), (90.0, 40.0).into()), look);
+        let id = line.id;
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        let plate = crate::print::plate_document(&doc, &Default::default(), "Black");
+        let line = plate.node(id).unwrap();
+        let (path, stroke) = (line.path_data().unwrap().to_bezpath(), line.appearance.stroke().unwrap());
+        let settings = crate::PdfSettings::default();
+        for (shear, warned) in [(1.0, false), (1e8, true)] {
+            let mut exporter = Exporter::new(&plate, &settings);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+            let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+            assert!(exporter.brush_art(&mut surface, (&path, None), stroke, page, PaintOverprint::Object(true), None));
+            surface.pop();
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), warned, "shear {shear}: {:?}", exporter.warnings);
+        }
+    }
+
     /// The pieces of an overprinting paint with a blend mode are in one group, with a warning where a mask
     /// can't cover the page. A file without groups, a paint that does not blend and one that is in a group in
     /// its blend mode have none.
@@ -6772,18 +6971,22 @@ mod tests {
         }
     }
 
-    /// The brush search counts stand-in mixing and still finds brushes in the tiles.
+    /// The brush search counts how the one paint that a tiling pattern may be written as mixes with the art
+    /// below it: not at all where the art of the tile isolates its blending. It still finds brushes in the
+    /// tiles.
     #[test]
-    fn a_tiling_patterns_stand_in_can_mix_when_its_cell_cannot() {
+    fn the_one_paint_of_isolated_tile_art_mixes_with_nothing_below() {
         let mut doc = Document::new(100.0, 100.0);
         let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-        for (name, width, height) in [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)] {
+        for (name, width, height) in
+            [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Open", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)]
+        {
             let mut art = Node::path(
                 doc.alloc_id(),
                 shapes::rectangle(Rect::new(0.0, 0.0, width, height)),
                 Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
             );
-            art.isolate = true;
+            art.isolate = name != "Open";
             let fill = art.appearance.fill_mut().unwrap();
             (fill.blend, fill.overprint) = (BlendMode::Screen, true);
             let mut art = vec![Arc::new(art)];
@@ -6795,14 +6998,17 @@ mod tests {
         let settings = crate::PdfSettings::default();
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
-        for (name, mixes) in [("Near", false), ("Wide", true), ("Refused", true), ("Brushed", true)] {
+        for name in ["Near", "Wide", "Refused", "Brushed"] {
             let pattern = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
             for opacity in [0.5, 1.0] {
                 let mut search = ex.brush_search();
                 assert_eq!(search.paint(&pattern, opacity, 0), name == "Brushed", "{name} at {opacity}");
-                assert_eq!((search.mixes, search.blends), (mixes, mixes && opacity == 1.0), "{name} at {opacity}");
+                assert_eq!((search.mixes, search.blends), (false, false), "{name} at {opacity}");
             }
         }
+        let mut search = ex.brush_search();
+        assert!(!search.paint(&Paint::Pattern { pattern: "Open".into(), xf: Affine::IDENTITY }, 1.0, 0));
+        assert_eq!((search.mixes, search.blends), (true, true), "without Isolate Blending");
     }
 
     /// A symbol whose art draws no patterns is looked through once, however deep under tiling

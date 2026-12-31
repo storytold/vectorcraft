@@ -347,7 +347,7 @@ pub(super) fn symbol_list(s: &mut Session, _: &Value) -> Result<Value> {
 /// Store `art` ([`normalize`]d, of natural size `size`) as symbol `name`, which becomes the
 /// current symbol.
 pub(crate) fn store_symbol(d: &mut Document, art: &Node, name: &str, size: (f64, f64)) {
-    let art = d.reid_with_connectors(art);
+    let art = d.reid_stored(art);
     d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     set_natural_size(d, name, Some(size));
     d.unknown.insert(CURRENT_SYMBOL.into(), json!(name));
@@ -371,7 +371,7 @@ pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::resul
     if d.symbol_edit.as_ref().is_some_and(|e| e.symbol == name) {
         return Err(format!("symbol `{name}` is being edited"));
     }
-    let mut art = Arc::new(d.reid_with_connectors(art));
+    let mut art = Arc::new(d.reid_stored(art));
     Document::drop_ruler_guides(&mut art);
     crate::cmd::mockup::lay_stored(&mut art)?;
     // Art from a client holds type without its layout.
@@ -396,7 +396,7 @@ fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affin
     }
     let id = d.alloc_id();
     let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
-    crate::cmd::textwrap::share_wrap(d, &mut instance, ids);
+    note_dropped(crate::cmd::textwrap::share_wrap(d, &mut instance, ids));
     if separate(d, ids) {
         return Ok(d.wrap(ids, |_| instance)?);
     }
@@ -905,7 +905,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
-        let art = d.reid_with_connectors(&art);
+        let art = d.reid_stored(&art);
         if let Some(sym) = d.symbols.iter_mut().find(|x| x.name == name) {
             sym.art = Arc::new(art);
         }
@@ -1646,7 +1646,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let nine = d.symbol_nine_slice(&name);
     let pixel = d.symbol_pixel_aligned(&name);
     s.edit("Duplicate Symbol", |d, _| {
-        let art = d.reid_with_connectors(&sym.art);
+        let art = d.reid_stored(&sym.art);
         d.symbols.push(Symbol { dynamic: sym.dynamic, name: new.clone(), art: Arc::new(art) });
         set_natural_size(d, &new, Some(size));
         d.set_symbol_registration(&new, reg);

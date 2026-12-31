@@ -63,6 +63,9 @@ fn psd_info_reports_a_malformed_layer_comps_list() {
         vec![("list", D::List(vec![D::Long(1)]))],
         vec![("list", D::List(vec![D::Obj(vec![("Nm  ", D::Text("One"))])]))],
         vec![("list", D::List(vec![D::Obj(vec![("compID", D::Text("1"))])]))],
+        // A comp that doesn't say what it records, or says it in another way than with a number.
+        vec![("list", D::List(vec![D::Obj(vec![("compID", D::Long(1))])]))],
+        vec![("list", D::List(vec![D::Obj(vec![("compID", D::Long(1)), ("capturedInfo", D::Text("7"))])]))],
     ] {
         let f = file_in(4, 4, &layers, 8, (false, false), 3, &comp_descriptor_resource(&items));
         let r = Session::new().execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
