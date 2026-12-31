@@ -2351,6 +2351,164 @@ fn close_paths_within_0_leaves_a_stroke_that_ends_at_its_start_open() {
     }
 }
 
+/// A stroke that hasn't yet gone farther than Close Paths When Ends Are Within from its start
+/// shows no closing ring and stays open at the release; once it has, coming back shows the ring
+/// and the release closes it.
+#[test]
+fn a_stroke_still_leaving_its_start_does_not_close() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let none = Mods::default();
+    let tools = [("pencil", Cursor::Pencil, Cursor::PencilClose), ("paintbrush", Cursor::Paintbrush, Cursor::PaintbrushClose)];
+    for (tool, own, closing) in tools {
+        let mut t = GestureTool::new(tool);
+        t.set_option("closeWithin", &json!(15.0));
+        let mut at = |k, x, y| {
+            let acts = t.pointer(&cx, &PointerEvent::new(k, x, y));
+            (acts, t.cursor(&cx, Point::new(x, y), none))
+        };
+        at(PointerKind::Down, 310.0, 330.0);
+        // 325 is exactly the distance away.
+        for (x, y) in [(316.0, 334.0), (325.0, 330.0), (316.0, 324.0), (313.0, 333.0)] {
+            assert_eq!(at(PointerKind::Drag, x, y).1, own, "{tool}: still within the distance of the start");
+        }
+        let (acts, _) = at(PointerKind::Up, 313.0, 333.0);
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{tool}: {acts:?}") };
+        assert_eq!(v["closed"], json!(false), "{tool}: a stroke that never left its start stays open");
+        at(PointerKind::Down, 310.0, 330.0);
+        at(PointerKind::Drag, 316.0, 334.0);
+        at(PointerKind::Drag, 360.0, 350.0);
+        assert_eq!(at(PointerKind::Drag, 318.0, 335.0).1, closing, "{tool}: back near the start after leaving it");
+        let (acts, _) = at(PointerKind::Up, 318.0, 335.0);
+        let Some(Action::Preview(_, v)) = acts.first() else { panic!("{tool}: {acts:?}") };
+        assert_eq!(v["closed"], json!(true), "{tool}: the release closes it");
+    }
+}
+
+/// How far a stroke must have gone is compared with the distance set at the release, also when that
+/// changes during the stroke.
+#[test]
+fn a_closing_distance_changed_during_a_stroke_applies_to_all_of_it() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    // The stroke goes 20 px from its start and returns.
+    for (within, closed) in [(25.0, false), (15.0, true)] {
+        let mut t = GestureTool::new("pencil");
+        t.set_option("closeWithin", &json!(0.0));
+        for (kind, x) in [(PointerKind::Down, 310.0), (PointerKind::Drag, 330.0), (PointerKind::Drag, 316.0)] {
+            t.pointer(&cx, &PointerEvent::new(kind, x, 330.0));
+        }
+        t.set_option("closeWithin", &json!(within));
+        let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 316.0, 330.0));
+        let [Action::Preview(_, params), Action::Commit] = actions.as_slice() else { panic!("{actions:?}") };
+        assert_eq!(params["closed"], json!(closed), "{within} px");
+    }
+}
+
+/// A release outside the threshold stays open even when it keeps a sample inside the threshold.
+#[test]
+fn an_unsnapped_release_uses_its_own_position_for_proximity_closing() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    for (tool, own) in [("pencil", Cursor::Pencil), ("paintbrush", Cursor::Paintbrush)] {
+        let mut t = GestureTool::new(tool);
+        t.set_option("closeWithin", &json!(15.0));
+        for last_drag in [false, true] {
+            for (kind, x) in [(PointerKind::Down, 310.0), (PointerKind::Drag, 317.0), (PointerKind::Drag, 324.4)] {
+                t.pointer(&cx, &PointerEvent::new(kind, x, 330.0));
+            }
+            if last_drag {
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 325.1, 330.0));
+                assert_eq!(t.cursor(&cx, Point::new(325.1, 330.0), Mods::default()), own, "{tool}");
+            }
+            let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 325.1, 330.0));
+            let [Action::Preview(_, params), Action::Commit] = actions.as_slice() else { panic!("{tool}: {actions:?}") };
+            assert_eq!(params["points"], json!([[310.0, 330.0], [317.0, 330.0], [324.4, 330.0]]), "{tool}");
+            assert_eq!(params["closed"], json!(false), "{tool}");
+        }
+    }
+}
+
+/// A raw excursion at release counts even when snapping brings the endpoint inside the threshold.
+#[test]
+fn a_release_that_leaves_the_threshold_and_snaps_back_closes() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
+    // The release snaps to 335, 15 from the start. Only the first pointer position is outside 15.2.
+    for (up, closed) in [(335.3, true), (335.1, false)] {
+        let mut t = GestureTool::new("pencil");
+        t.set_option("closeWithin", &json!(15.2));
+        for (kind, x) in [(PointerKind::Down, 320.0), (PointerKind::Drag, 327.0), (PointerKind::Drag, 334.4)] {
+            t.pointer(&cx, &PointerEvent::new(kind, x, 320.0));
+        }
+        let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, up, 320.0));
+        let [Action::Preview(_, params), Action::Commit] = actions.as_slice() else { panic!("{actions:?}") };
+        assert_eq!(params["points"], json!([[320.0, 320.0], [327.0, 320.0], [335.0, 320.0]]), "released at {up}");
+        assert_eq!(params["closed"], json!(closed), "released at {up}");
+    }
+}
+
+/// A stroke that continues a path whose ends are close together closes it only after it has gone
+/// farther than Close Paths When Ends Are Within from the path's other end. A drag step too short
+/// to add a point counts as going there.
+#[test]
+fn a_continued_stroke_closes_only_after_leaving_the_other_end() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut path = craft_geom::BezPath::new();
+    path.move_to((310.0, 300.0));
+    path.line_to((360.0, 400.0));
+    path.line_to((300.0, 300.0));
+    let node = vectorcraft_doc::Node::path(id, craft_geom::PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default_art());
+    d.insert(Some(l), 1, node).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    cx.snap_to_point = false;
+    let none = Mods::default();
+    let tools = [("pencil", Cursor::Pencil, Cursor::PencilClose), ("paintbrush", Cursor::Paintbrush, Cursor::PaintbrushClose)];
+    for (tool, own, closing) in tools {
+        // The other end is at 310: 295.5 is 14.5 away from it and 294.8 is 15.2 away.
+        for (turn, closes) in [(295.5, false), (294.8, true)] {
+            let mut t = GestureTool::new(tool);
+            t.set_option("closeWithin", &json!(15.0));
+            for (kind, x) in [(PointerKind::Down, 300.0), (PointerKind::Drag, 295.5), (PointerKind::Drag, turn), (PointerKind::Drag, 302.0)] {
+                t.pointer(&cx, &PointerEvent::new(kind, x, 300.0));
+            }
+            assert_eq!(t.cursor(&cx, Point::new(302.0, 300.0), none), if closes { closing } else { own }, "{tool} turning at {turn}");
+            let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 302.0, 300.0));
+            let [Action::Preview(_, params), Action::Commit] = actions.as_slice() else { panic!("{tool}: {actions:?}") };
+            assert_eq!(params["extend"], json!({"id": id.0, "end": "end"}), "{tool} turning at {turn}");
+            assert_eq!(params["closed"], json!(closes), "{tool} turning at {turn}");
+        }
+    }
+    // A straight line starts on the path's end at 300, but the press beside it counts as well.
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (press, closes) in [(295.5, false), (294.8, true)] {
+        let mut t = GestureTool::new("pencil");
+        t.set_option("closeWithin", &json!(15.0));
+        for (kind, x) in [(PointerKind::Down, press), (PointerKind::Drag, 304.0)] {
+            t.pointer(&cx, &PointerEvent::new(kind, x, 300.0).with_mods(shift));
+        }
+        let shown = if closes { Cursor::PencilClose } else { Cursor::Pencil };
+        assert_eq!(t.cursor(&cx, Point::new(304.0, 300.0), shift), shown, "pressed at {press}");
+        let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 304.0, 300.0).with_mods(shift));
+        let [Action::Preview(_, params), Action::Commit] = actions.as_slice() else { panic!("{actions:?}") };
+        assert_eq!(params["closed"], json!(closes), "pressed at {press}");
+    }
+}
+
 /// While a stroke is drawn back near its start, the cursor shows the closing ring when a
 /// release there closes the path (Close Paths When Ends Are Within), and the tool's own cursor
 /// away from the start, at 0 pixels and after the release.

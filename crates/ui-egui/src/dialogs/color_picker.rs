@@ -779,7 +779,7 @@ fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: Pick
                 && w.paint.color().is_some_and(|c| ColorKey::of(&c) == ColorKey::of(&color))
         })
     {
-        app.status(tl!("The swatch could not be kept because another swatch has its name and color."));
+        app.status("The swatch could not be kept because another swatch has its name and color.");
         return Some(None);
     }
     Some(keeps.then(|| (json!({"name": s.name, "library": key}), color)))

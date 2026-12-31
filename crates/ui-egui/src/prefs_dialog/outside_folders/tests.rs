@@ -66,10 +66,10 @@ impl Page {
         }
     }
 
-    /// The middle of the control `name`, when the window shows it.
+    /// The middle of the control `name`, when the window shows it. The controls behind a question are hidden.
     fn find(&mut self, name: &str, role: Role) -> Option<Pos2> {
         let tree = self.pass(vec![]);
-        let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(name) && n.role() == role && n.bounds().is_some())?;
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(name) && n.role() == role && !n.is_hidden() && n.bounds().is_some())?;
         let b = node.bounds()?;
         Some(Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5))
     }

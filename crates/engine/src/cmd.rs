@@ -288,8 +288,21 @@ pub(crate) fn input_schema(schema: &Value) -> Value {
 }
 
 impl CommandSpec {
+    /// Whether menus, controls and the command catalog offer the command, else why not: its [`Self::enabled`] check,
+    /// and for Ungroup and Release Clipping Mask also an object in the selection that they act on with default
+    /// parameters. [`Session::execute`] asks `enabled` alone, since its caller can pass `ids` or `includeClipGroups`.
+    pub fn offered(&self, s: &Session) -> std::result::Result<(), String> {
+        (self.enabled)(s)?;
+        match self.id {
+            "object.ungroup" => object::can_ungroup_selection(s),
+            "object.clippingMask.release" => object::can_release_clipping_selection(s),
+            _ => Ok(()),
+        }
+    }
+
+    /// The command's metadata, enabled while it is [`Self::offered`].
     pub fn info(&self, s: &Session) -> CommandInfo {
-        let e = (self.enabled)(s);
+        let e = self.offered(s);
         let schema = self.schema.map(vectorcraft_apischema::ParamSchema::to_json);
         CommandInfo {
             id: self.id,
@@ -1016,7 +1029,9 @@ pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip
 pub use layerpanel::{RowsTaken, can_build_layers, can_release_to_layers, rows_taken};
 /// How far `object.nudge` moves with its params.
 pub use object::nudge_distance;
-pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{
+    KEY_OBJECT_EACH, add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning,
+};
 pub(crate) use object::{
     aligned_symbols, fit_released_clips, keep_aligned_in, refresh_clips, refresh_pixel_aligned, released_clips, snaps_after_edit,
 };
@@ -1179,8 +1194,9 @@ pub use brushsym::symbol_in_use;
 /// and the Control bar read them).
 pub use brushsym::{instance_changed, picked_nested_symbol};
 
-/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
-pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
+/// The variants of dynamic symbols worked out again after an edit, those nothing draws deleted, and whether
+/// two documents have the same symbols.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants, same_symbols};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).

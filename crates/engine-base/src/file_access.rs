@@ -41,6 +41,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use vectorcraft_doc::placed_document::ReadAccess;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_doc::source;
 
 /// Read access or write access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,7 +991,7 @@ fn forget_noted(path: &Path, follow: bool, every_name: bool) {
         let follow = follow || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
         let given = crate::paths::plain(path.to_path_buf());
         let real = if follow { contents_key(path) } else { given.clone() };
-        let file = if follow && every_name { file_identity(path) } else { None };
+        let file = if follow && every_name { source::file_id(path) } else { None };
         contents.retain(|noted, write| {
             let named = noted.starts_with(&given) || noted.starts_with(&real);
             !named && (file.is_none() || write.file != file)
@@ -997,36 +999,13 @@ fn forget_noted(path: &Path, follow: bool, every_name: bool) {
     });
 }
 
-/// What tells the file at `path` from every other file, with links followed: its device and inode.
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
-}
-
-/// What tells the file at `path` from every other file, with links followed: its volume serial number
-/// and file index. The file is opened with no read or write access, so one that may not be read has
-/// an identity too. A folder has none, and neither has a file whose index the volume gives as 0 or as
-/// the invalid index (all ones).
-#[cfg(windows)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    let info = winapi_util::file::information(std::fs::OpenOptions::new().access_mode(0).open(path).ok()?).ok()?;
-    (!matches!(info.file_index(), 0 | u64::MAX)).then(|| (info.volume_serial_number(), info.file_index()))
-}
-
-#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
-fn file_identity(_: &Path) -> Option<(u64, u64)> {
-    None
-}
-
 /// The last noted write to a path.
 #[cfg(not(target_arch = "wasm32"))]
 struct NotedWrite {
     /// The SHA-256 digest of the bytes written.
     digest: [u8; 32],
-    /// The file written ([`file_identity`]).
-    file: Option<(u64, u64)>,
+    /// The file written ([`source::file_id`]).
+    file: Option<source::FileId>,
 }
 
 /// The last noted write to each path ([`contents_key`]).
@@ -1078,14 +1057,14 @@ pub fn note_contents(path: &str, bytes: &[u8]) {
     WRITTEN_CONTENTS.with(|w| {
         if let Some(contents) = w.borrow_mut().as_mut() {
             let path = Path::new(path);
-            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: file_identity(path) };
+            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: source::file_id(path) };
             contents.insert(contents_key(path), write);
         }
     });
 }
 
 /// Whether the last noted write to `path` is of `bytes`, with no later change to that file by the
-/// engine or a script, and the file there has the identity of the one written ([`file_identity`]). A
+/// engine or a script, and the file there has the identity of the one written ([`source::file_id`]). A
 /// file that another program put in its place is noticed only when that differs. This says nothing
 /// about the file's current contents.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1097,7 +1076,7 @@ pub fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
         let path = Path::new(path);
         let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(path))) else { return false };
         let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        write.digest == digest && write.file == file_identity(path)
+        write.digest == digest && write.file == source::file_id(path)
     })
 }
 

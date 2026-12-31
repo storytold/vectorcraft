@@ -1027,7 +1027,8 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
     }
 
     /// The stack size of the thread the window runs on in the test below. This limit is well under the 1 MB that a
-    /// Windows program reserves for its first thread by default and far under the 8 MB the app reserves.
+    /// Windows program reserves for its first thread by default and far under the 8 MB the app reserves. It holds with the
+    /// interface crate optimized, as in the dev and release profiles. Without optimization the Layers panel needs more.
     const WINDOW_STACK: usize = 640 << 10;
 
     /// The window starts, draws a document with its usual panels, saves the preferences and reads them again on a small

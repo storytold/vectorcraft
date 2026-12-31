@@ -19,7 +19,8 @@ pub fn reads(bytes: &[u8]) -> bool {
 /// The resolution a PNG, JPEG, TIFF, WebP or BMP file declares as (horizontal, vertical) ppi, each
 /// from 1 to 100,000; `None` when it declares none (or only an aspect ratio), and for other files. A
 /// TIFF's is that of the image it is shown as: the first with a size that is not a reduced copy or
-/// a mask, or the first directory's when there is none.
+/// a mask, or the first directory's when there is none. A JPEG's is its JFIF density, or that of its
+/// EXIF block when the JFIF density is missing or out of that range.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     let r = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(bytes)
@@ -125,7 +126,7 @@ fn jpeg(b: &[u8]) -> Option<(f64, f64)> {
         }
         at += 2 + len;
     }
-    jfif.or(exif)
+    jfif.filter(in_range).or(exif)
 }
 
 /// TIFF (or EXIF) IFD0 XResolution / YResolution / ResolutionUnit, as (horizontal, vertical) ppi
@@ -277,6 +278,46 @@ mod tests {
         assert_eq!((img.width(), img.height()), (4, 3));
         // Every PNG ends with this IEND chunk CRC.
         assert_eq!(crc32(&[b"IEND"]), 0xAE42_6082);
+    }
+
+    #[test]
+    fn jpeg_resolution_uses_exif_when_jfif_density_is_unusable() {
+        // Synthetic JPEG metadata: JFIF APP0 and an EXIF APP1 with two IFD0 rational densities.
+        // No compressed image data is needed by the header-only resolution reader.
+        let jpeg = |unit: u8, x: u16, y: u16, exif_x: u32| {
+            let mut file = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
+            file.extend_from_slice(b"JFIF\0");
+            file.extend_from_slice(&[1, 2, unit]);
+            file.extend_from_slice(&x.to_be_bytes());
+            file.extend_from_slice(&y.to_be_bytes());
+            file.extend_from_slice(&[0, 0]);
+            let mut tiff = b"II*\0".to_vec();
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff.extend_from_slice(&3u16.to_le_bytes());
+            for (tag, ty, value) in [(282u16, 5u16, 50u32), (283, 5, 58), (296, 3, 2)] {
+                tiff.extend_from_slice(&tag.to_le_bytes());
+                tiff.extend_from_slice(&ty.to_le_bytes());
+                tiff.extend_from_slice(&1u32.to_le_bytes());
+                tiff.extend_from_slice(&value.to_le_bytes());
+            }
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            for value in [exif_x, 1, 150, 1] {
+                tiff.extend_from_slice(&value.to_le_bytes());
+            }
+            file.extend_from_slice(&[0xff, 0xe1]);
+            file.extend_from_slice(&(u16::try_from(tiff.len() + 8).unwrap()).to_be_bytes());
+            file.extend_from_slice(b"Exif\0\0");
+            file.extend(tiff);
+            file.extend_from_slice(&[0xff, 0xd9]);
+            file
+        };
+        // Both density axes must be usable. 65535 per centimetre is above the ppi limit.
+        for (unit, x, y) in [(1, 0, 72), (1, 72, 0), (2, 65535, 100), (0, 1, 1)] {
+            assert_eq!(resolution(&jpeg(unit, x, y, 300)), Some((300.0, 150.0)), "JFIF {unit}: {x} x {y}");
+        }
+        // A usable absolute JFIF density retains priority, even when EXIF is present.
+        assert_eq!(resolution(&jpeg(1, 96, 72, 300)), Some((96.0, 72.0)));
+        assert_eq!(resolution(&jpeg(1, 0, 72, 0)), None);
     }
 
     #[test]

@@ -715,6 +715,11 @@ pub(crate) fn hash_file_from_metadata(path: &str, before: &std::fs::Metadata) ->
     if read != size || !same_hash_source(before, &file.metadata().ok()?) || !same_hash_source(before, &file_metadata(path)?) {
         return None;
     }
+    // The metadata names the file itself on Unix alone.
+    #[cfg(windows)]
+    if vectorcraft_doc::source::open_file_id(&file) != vectorcraft_doc::source::file_id(std::path::Path::new(path)) {
+        return None;
+    }
     Some(hash)
 }
 
