@@ -17130,7 +17130,11 @@ Gradient To applies to, that it turns into art: it is false when every such fill
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
 `stroke` and `fill` count the type object's own strokes and pattern fills as well as its characters' (its own
-only when the type has an outline, which type of only spaces does not); `appearance` whether the selection has appearance attributes Expand Appearance expands first,
+only when the type has an outline, which type of only spaces does not); for a path with an effect that paints its pieces
+(a live-effect plug-in with `paintOutput`, or Outline Stroke, Scribble or Convert to Shape with `onArt`), `fill` and
+`gradient` go by the fills of the pieces and not by the path's own, and are false when the effect can't be applied in full;
+the same holds for a compound shape, whose own fills count as well when the effect is on the shape and not on the fill;
+`appearance` whether the selection has appearance attributes Expand Appearance expands first,
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
