@@ -340,8 +340,13 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
 }
 
 pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
-    if !matches!(g.grab, Grab::Point(_) | Grab::Spread { .. }) {
-        return vec![];
+    let (Grab::Point(index) | Grab::Spread { index, .. }) = g.grab else { return vec![] };
+    if g.added {
+        // A previewed removal clears the selection. A different selection leaves the last preview in place.
+        let still_selected = if cx.freeform_point.is_none() { g.out } else { cx.freeform_point_added && cx.freeform_point == Some(index) };
+        if !still_selected {
+            return vec![];
+        }
     }
     let mut out = vec![];
     if !g.began {
@@ -350,10 +355,6 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
         }
         g.began = true;
         out.push(Action::Begin("Gradient".into()));
-    }
-    if let Grab::Point(index) | Grab::Spread { index, .. } = g.grab {
-        // The previewed removal deselects the point. Once another point is selected, the drag keeps to its own by index.
-        g.added &= if cx.freeform_point.is_none() { g.out } else { cx.freeform_point_added && cx.freeform_point == Some(index) };
     }
     let (cmd, index, params) = match g.grab {
         Grab::Point(index) => {
@@ -640,14 +641,14 @@ mod tests {
         let a = t.pointer(&cx, &ev(PointerKind::Drag, 130.0, 140.0));
         assert_eq!(a[1], Action::Preview("paint.freeform.setPoint".into(), json!({"index": 0, "at": [130.0, 140.0], "stroke": false})));
 
-        // Another point selected during a drag leaves the drag on its own point.
+        // Another point selected during a drag leaves the last preview in place for release.
         let mut t = GradientTool::default();
         (cx.freeform_point, cx.freeform_point_added) = (Some(2), true);
         t.pointer(&cx, &ev(PointerKind::Down, 150.0, 180.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0));
         (cx.freeform_point, cx.freeform_point_added) = (Some(0), false);
-        let own = Action::Preview("paint.freeform.setPoint".into(), json!({"index": 2, "at": [140.0, 150.0], "stroke": false}));
-        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)), [own]);
+        assert!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 150.0)).is_empty());
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 150.0)), [Action::Commit]);
 
         let (mut d, mut s) = doc(FreeformMode::Points);
         let id = s.objects[0];
