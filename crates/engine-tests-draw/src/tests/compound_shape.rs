@@ -293,6 +293,7 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
         ("with the other", false),
         ("with its own", true),
         ("both edited", true),
+        ("in an Intertwine", true),
     ];
     for (case, marked) in cases {
         let mut s = Session::new();
@@ -325,6 +326,12 @@ fn a_raised_copy_keeps_its_mark_only_with_the_member_it_draws_like() {
                 grouped(&mut s, &[other.0, copy.0]);
                 run(&mut s, "select.set", json!({"ids": [member.0, copy.0]}));
                 run(&mut s, "object.move", json!({"dx": 0, "dy": 30}));
+            }
+            "in an Intertwine" => {
+                let group = grouped(&mut s, &[copy.0]);
+                run(&mut s, "select.set", json!({"ids": [member.0, other.0, group]}));
+                run(&mut s, "object.intertwine.make", json!({}));
+                run(&mut s, "object.move", json!({"dx": 0, "dy": 100}));
             }
             _ => {
                 let beside = if marked { member } else { other };

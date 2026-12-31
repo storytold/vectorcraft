@@ -1105,7 +1105,6 @@ fn copies_apart<'a>(old: Option<&'a Node>, n: &'a Node, all: bool, compared: &Ce
     }
     if old.is_some_and(is_intertwine) {
         held.retain(|h| h.holder.is_some());
-        return held;
     }
     // Without an object that is gone, a copy that the edit left as it was still has its member.
     let kept = |h: &HeldCopy| !h.reshaped && h.was.is_some_and(|was| Arc::ptr_eq(was, h.copy));
