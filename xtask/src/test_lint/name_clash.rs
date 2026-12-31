@@ -33,8 +33,8 @@ struct Name {
     spaces: u8,
     /// The path of an import, without its `as` and without a `::self` at its end.
     import: Option<String>,
-    /// The first and last place of each piece of code that gives the name: the start of the declaration, or the
-    /// pieces of the import's path.
+    /// The first and last place of each piece of code that gives the name: the declaration without its body, or
+    /// the pieces of the import's path.
     spans: Vec<(usize, usize)>,
     cfgs: Cfgs,
 }
@@ -105,13 +105,17 @@ fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut
         let next = skip_ws(m, item.end + 1);
         if item.kind == "use" {
             // An `extern crate` has no `use` and gives no name.
-            if let Some(&keyword) = words(m, b"use", at, item.end).first() {
+            // The `r#use` of a visibility such as `pub(in crate::r#use)` is a name.
+            let keyword = words(m, b"use", at, item.end).into_iter().find(|&word| word == 0 || m[word - 1] != b'#');
+            if let Some(keyword) = keyword {
                 imported(m, (keyword + "use".len(), item.end), "", &[(at, keyword)], &cfgs, &mut found);
             }
         } else if let ("extern", Some((open, close))) = (item.kind, item.body) {
             found.extend(names(file, (open + 1, close), cfgs, pending));
         } else if let Some(spaces) = spaces_of(&item) {
-            found.push(Name { text: item.name, at, spaces, import: None, spans: vec![(at, at)], cfgs });
+            // Its lines up to the body say what the name stands for.
+            let head = (at, item.body.map_or(item.end, |(open, _)| open));
+            found.push(Name { text: item.name, at, spaces, import: None, spans: vec![head], cfgs });
         }
         at = next;
     }
@@ -242,6 +246,8 @@ mod tests {
         assert_eq!(found("use a::{\n    b::Node,\n    b::{Node, Rest},\n};\n"), one(3, "Node", "imported twice", 2));
         assert_eq!(found("use a::Side as Next;\nuse a::Side as Next;\n"), one(2, "Next", "imported twice", 1));
         assert_eq!(found("use a::fmt;\nuse a::fmt::{self};\n"), one(2, "fmt", "imported twice", 1));
+        let named_use = "mod r#use {\n    pub(in crate::r#use) use std::fmt;\n    use std::fmt;\n}\n";
+        assert_eq!(found(named_use), one(3, "fmt", "imported twice", 2));
         // Two modules of one name.
         assert_eq!(found("use a::fmt::{self};\nuse b::fmt::{self};\n"), one(2, "fmt", "imported twice", 1));
     }
@@ -322,6 +328,8 @@ mod tests {
     fn each_line_of_a_cfg_and_of_the_path_of_a_group_counts() {
         let gated = "#[cfg(any(\n    unix,\n    windows,\n))]\nfn sized() {}\n\nfn sized() {}\n";
         assert_eq!(counting(gated), [1, 2, 3, 4, 5, 7]);
+        // A struct without a body is a value too, which its last line tells.
+        assert_eq!(counting("pub struct Size\nwhere\n    [(); N]: Sized;\nfn Size() {\n    f();\n}\n"), [1, 2, 3, 4]);
         let grouped = "pub use b::{\n    First,\n    c::{\n        Rest,\n        Node,\n    },\n    Last,\n};\n\nuse b::c::Node;\n";
         assert_eq!(counting(grouped), [1, 3, 5, 10]);
         assert_eq!(counting("use a::\n    b::\n    Node as\n    Next;\nuse a::b::Node as Next;\n"), [1, 2, 3, 4, 5]);
