@@ -40,8 +40,8 @@ def commit_version(repository, version):
 
 
 def main(environment):
-    """Runs the script with the variables in `environment` and returns the exit code: 1 when there is no commit for the
-    version, and 0 otherwise, also when GitHub refused the branch."""
+    """Runs the script with the variables in `environment` and returns the exit code: 1 when the commit could not be
+    made, and 0 otherwise, also when none is needed or GitHub refused the branch."""
     repository = environment["REPOSITORY"]
     try:
         changed = run("git", "diff", "--name-only", "HEAD").splitlines()

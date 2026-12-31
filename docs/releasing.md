@@ -61,7 +61,8 @@ release that is not a pre-release: 0.4.0 after 0.3.0 or 0.3.2. The examples are 
 
    It fails when the list is for another release or has no entries, and when an entry is left from an
    earlier release or has no picture. The Release workflow runs it before it builds anything, with the
-   version it builds, and stops there when it fails; the nightly dry run on `main` only warns. The job's
+   version it builds, and stops there when it fails. The command here goes by the version of `main`, so
+   merge the pull request that raises it after a release first. The nightly dry run on `main` only warns. The job's
    summary lists the merged pull requests with the `enhancement` label since the last published release
    that no entry names in its `// Pull requests:` comment. Until the
    list is updated, the one on `main` can be for a release before the `-dev` version;
