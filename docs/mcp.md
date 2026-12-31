@@ -23261,7 +23261,7 @@ where the object is drawn through other art (for example, with a 3D effect or Ve
 image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
 listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
 that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
-type, images, symbol instances, groups, layers and live objects in perspective, for a template layer, for a Shaper
+type, images and symbol instances in perspective, for a template layer, for a Shaper
 group, for a group, layer or live object inside a group or layer whose own geometry effects reshape it, and for type
 whose frame has effects, a brush, transparency, more than one fill or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
 frame, without its inline graphics, and a group or layer about the box of its members after their own geometry
