@@ -4458,9 +4458,9 @@ fn an_rgb_image_without_a_profile_takes_the_documents() {
     check(&s, "read ahead");
 }
 
-/// The files that the SVG in the reply `r` shows, in order.
+/// The files that the SVG in the reply `r` shows, in order; none for a reply without text.
 fn hrefs(r: &serde_json::Value) -> Vec<&str> {
-    r["text"].as_str().unwrap().split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
+    r["text"].as_str().unwrap_or_default().split("href=\"").skip(1).filter_map(|rest| rest.split('"').next()).collect()
 }
 
 /// An SVG with linked images holds the pixels of an image whose colors the document makes otherwise
