@@ -872,6 +872,7 @@ impl Node {
     /// Nothing changes when the options differ, when a shown source has none, or when the outline
     /// of this object is over [`crate::text::MAX_TAKEN_WRAP`] and larger than those of the sources
     /// together. Returns whether that limit drops the options.
+    #[must_use = "a command warns when the outline limit drops the options"]
     pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) -> bool {
         let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
         if shared.is_none() {

@@ -2360,7 +2360,7 @@ fn the_clipping_path_of_a_group_does_not_count_for_shared_text_wrap() {
         group.set_clips(true);
 
         let mut image = (*wrap_squares(8, 1, None)[0]).clone();
-        image.take_shared_text_wrap(&[&group]);
+        assert!(!image.take_shared_text_wrap(&[&group]), "marked {marked}");
         assert_eq!(image.extras().wrap, Some(wrap), "marked {marked}");
 
         assert!(group.replace_shared_text_wrap(&wrap_squares(9, 1, Some(new))[0]), "marked {marked}");
@@ -2392,7 +2392,7 @@ fn text_wrap_stays_where_it_is_past_the_outline_limit() {
         large.extras_mut().wrap = Some(wrap);
         for (from, taken) in [(source.as_ref(), moved), (&large, true)] {
             let mut combined = Node::group(NodeId(7), wrap_squares(10, count, None));
-            combined.take_shared_text_wrap(&[from]);
+            assert_eq!(combined.take_shared_text_wrap(&[from]), !taken, "{count} squares from object {}", from.id.0);
             assert_eq!(combined.extras().wrap.is_some(), taken, "{count} squares from object {}", from.id.0);
         }
     }

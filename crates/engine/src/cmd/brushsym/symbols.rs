@@ -396,7 +396,7 @@ fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affin
     }
     let id = d.alloc_id();
     let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
-    crate::cmd::textwrap::share_wrap(d, &mut instance, ids);
+    note_dropped(crate::cmd::textwrap::share_wrap(d, &mut instance, ids));
     if separate(d, ids) {
         return Ok(d.wrap(ids, |_| instance)?);
     }

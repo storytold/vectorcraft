@@ -434,6 +434,7 @@ pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<C
 /// Give `made`, the one object that takes the place of objects `ids` where the last of them is, the
 /// text wrap options they share ([`Node::take_shared_text_wrap`]), each with those it takes along
 /// ([`taken_to`]). Returns whether the outline limit drops the options.
+#[must_use = "a command warns when the outline limit drops the options"]
 pub(crate) fn share_wrap(d: &Document, made: &mut Node, ids: &[NodeId]) -> bool {
     let to = ids.last().and_then(|id| d.parent_of(*id));
     let taken: Vec<Cow<'_, Node>> = ids.iter().filter_map(|id| taken_to(d, *id, to)).collect();
