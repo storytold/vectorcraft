@@ -1,9 +1,10 @@
 //! Filled areas written as their outlines and then a solid hatch, as the DXF export writes them
 //! (`Writer::area` in `scene`): read as one filled path with the curves of the outlines.
 
-use craft_geom::Point;
-use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Shape};
+use craft_geom::{Affine, Point};
+use kurbo::{BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Shape, Vec2};
 
+use super::curve::FULL_TURN_PIECES;
 use super::entity::{Geom, Item, Lw};
 
 /// How far (drawing units) rounding to the six decimals of a DXF number moves a point.
@@ -14,6 +15,10 @@ const ARC_FIT: f64 = 2e-3;
 /// How far an outline may leave the straight edges of its hatch, as a fraction of the outline's
 /// size, when the drawing has no unit code.
 const FLATTENED: f64 = 0.02;
+/// How far the corners of a regular polygon may be from even places, as a fraction of its radius. The
+/// export leaves those of a circle of four curves at least twice as far off while its edges can be told
+/// from the circle.
+const UNEVEN: f64 = 1e-3;
 
 /// Joins each hatch of `items` that repeats the outlines right before it with them: they become one
 /// area with the hatch's color. `plain` tells whether lines on a layer are drawn at the default
@@ -132,12 +137,13 @@ struct Piece {
 
 /// Whether `corners` is the closed outline `path` flattened: its corners are on the outline, one after
 /// the other once around, and the outline runs along the edges between them, its curves close to them.
-/// A circle or an ellipse can start elsewhere and run the other way.
+/// A circle or an ellipse can start elsewhere and run the other way. In a unitless drawing, which can be
+/// at any scale, a regular polygon in one is no flattened curve unless it is within `slack` of it.
 fn follows(path: &BezPath, corners: &[Point], slack: f64, unitless: bool) -> bool {
     if !matches!(path.elements().last(), Some(PathEl::ClosePath)) {
         return false;
     }
-    let flattened = if unitless {
+    let flattened = if unitless && !is_regular_polygon_in(path, corners) {
         let b = path.control_box();
         slack.max(b.width().max(b.height()) * FLATTENED)
     } else {
@@ -156,6 +162,39 @@ fn follows(path: &BezPath, corners: &[Point], slack: f64, unitless: bool) -> boo
         .collect();
     let around = |pieces: &[Piece]| starting_at(pieces, corners).is_some_and(|pieces| runs_along(&pieces, corners));
     around(&pieces) || around(&pieces.iter().rev().map(|piece| Piece { seg: piece.seg.reverse(), ..*piece }).collect::<Vec<_>>())
+}
+
+/// Whether `path` is a circle or an ellipse and `corners` are evenly around it, as in a polygon drawn on
+/// purpose. The export leaves the corners of a circle of four curves uneven. Those of a circle that was
+/// imported before can be even, with the same number on each of the pieces it was read as: a polygon of
+/// so many corners is the same in the file, so it counts as flattened.
+fn is_regular_polygon_in(path: &BezPath, corners: &[Point]) -> bool {
+    let curves = path.segments().filter(|seg| !matches!(seg, PathSeg::Line(_))).count();
+    if curves == FULL_TURN_PIECES && corners.len().is_multiple_of(curves) {
+        return false;
+    }
+    let Some(to_unit) = to_unit_circle(corners) else { return false };
+    let turn = std::f64::consts::TAU / corners.len() as f64;
+    // Half of what an edge is from the circle, when that is less.
+    let uneven = UNEVEN.min(0.5 * (1.0 - (turn / 2.0).cos()));
+    let is_even = |(i, p): (usize, &Point)| (to_unit * *p).distance(Vec2::from_angle(turn * i as f64).to_point()) <= uneven;
+    let is_round = |seg: PathSeg| [0.25, 0.5, 0.75, 1.0].iter().all(|t| ((to_unit * seg.eval(*t)).to_vec2().hypot() - 1.0).abs() <= ARC_FIT);
+    corners.iter().enumerate().all(is_even) && path.segments().all(is_round)
+}
+
+/// The map from the ellipse that fits `corners` best, taken as evenly around it, to the unit circle, the
+/// first of them at angle 0. `None` when they have no area.
+fn to_unit_circle(corners: &[Point]) -> Option<Affine> {
+    let n = corners.len() as f64;
+    let turn = std::f64::consts::TAU / n;
+    let centre = corners.iter().map(|p| p.to_vec2()).sum::<Vec2>() / n;
+    let (mut a, mut b) = (Vec2::ZERO, Vec2::ZERO);
+    for (i, p) in corners.iter().enumerate() {
+        let (from_centre, at) = (p.to_vec2() - centre, Vec2::from_angle(turn * i as f64));
+        a += from_centre * at.x * 2.0 / n;
+        b += from_centre * at.y * 2.0 / n;
+    }
+    (a.cross(b).abs() > 1e-9 * a.hypot() * b.hypot()).then(|| Affine::new([a.x, a.y, b.x, b.y, centre.x, centre.y]).inverse())
 }
 
 /// The closed outline `pieces` from the first of `corners` on.

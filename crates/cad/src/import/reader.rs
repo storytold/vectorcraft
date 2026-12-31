@@ -243,8 +243,8 @@ impl<'a> Drawing<'a> {
     /// of the drawing that owns the layer, without dashes.
     pub fn has_plain_lines(&self, name: &str) -> bool {
         self.layer(name).is_none_or(|l| {
-            let default = l.lineweight < 0 || self.layer_lwdefault.get(&name.to_uppercase()) == Some(&l.lineweight);
-            default && l.linetype == "CONTINUOUS"
+            let default = self.layer_lwdefault.get(&name.to_uppercase()).copied().unwrap_or(self.header.lwdefault);
+            (l.lineweight < 0 || l.lineweight == default) && l.linetype == "CONTINUOUS"
         })
     }
 

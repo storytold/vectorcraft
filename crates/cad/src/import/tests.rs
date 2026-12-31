@@ -3417,6 +3417,88 @@ fn a_circle_around_an_inscribed_octagonal_hatch_stays() {
     }
 }
 
+/// The hatch of a regular polygon in a circle or an ellipse stays apart from it in a unitless drawing,
+/// wherever its first corner is.
+#[test]
+fn a_regular_polygon_hatch_in_a_circle_or_an_ellipse_stays() {
+    let tau = std::f64::consts::TAU;
+    let circle = [(0, "CIRCLE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (40, "50")];
+    let mut ellipse = vec![(0, "ELLIPSE"), (8, "0"), (62, "1"), (370, "-1"), (10, "50"), (20, "50"), (11, "50"), (21, "0")];
+    ellipse.extend([(40, "0.5"), (41, "0"), (42, "6.283185307179586")]);
+    for (what, outline, ratio) in [("a circle", &circle[..], 1.0), ("an ellipse", &ellipse[..], 0.5)] {
+        for (sides, first) in [(16, 0.0), (16, 0.1), (20, 0.0), (24, 0.05), (32, 0.0)] {
+            let corners: Vec<[String; 2]> = (0..sides)
+                .map(|i| tau * f64::from(i) / f64::from(sides) + first)
+                .map(|at| [format!("{:.6}", 50.0 + 50.0 * at.cos()), format!("{:.6}", 50.0 + 50.0 * ratio * at.sin())])
+                .collect();
+            let count = sides.to_string();
+            let mut art = outline.to_vec();
+            art.extend([(0, "HATCH"), (8, "0"), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0")]);
+            art.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, count.as_str())]);
+            art.extend(corners.iter().flat_map(|[x, y]| [(10, x.as_str()), (20, y.as_str())]));
+            art.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+            let doc = open(&entities(&art), &ImportOptions::default()).document;
+            assert_eq!(leaves(&doc).len(), 2, "{sides} sides from {first} in {what}");
+        }
+    }
+}
+
+/// Circles and ellipses of a unitless drawing at another scale than the import's read back as one path
+/// each, those of the app's own shapes and those that were imported before.
+#[test]
+fn circles_in_a_unitless_drawing_at_another_scale_read_back_without_outlines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let sizes = [(2.0, 2.0), (4.0, 4.0), (6.0, 6.0), (10.0, 10.0), (20.0, 20.0), (4.0, 3.0), (20.0, 8.0)];
+    for (i, (rx, ry)) in sizes.into_iter().enumerate() {
+        let (x, y) = (25.0 + 45.0 * (i % 4) as f64, if i < 4 { 25.0 } else { 70.0 });
+        let shape = shapes::ellipse(Rect::new(x - rx, y - ry, x + rx, y + ry));
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), i, Node::path(id, shape, Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::None, 0.0))).unwrap();
+    }
+    let at_scale = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(50.0), ..ImportOptions::default() };
+    for save in 1..=3 {
+        let opts = crate::DxfOptions { unit: Unit::Millimeters, scale: 50.0, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
+        let out = crate::export(&doc, &opts).unwrap().bytes;
+        assert_eq!(paths_strokes_and_curves(&open(&out, &points()).document), [7, 0, 7], "save {save}");
+        // The next save is of the circles as they were read, at the size they had.
+        doc = open(&out, &at_scale).document;
+        assert_eq!(paths_strokes_and_curves(&doc), [7, 0, 7], "save {save} at its scale");
+    }
+}
+
+/// A layer with the weight of the drawing's `$LWDEFAULT` has the default lineweight, and art on layer 0
+/// in a block joins only when every layer does.
+#[test]
+fn a_layer_at_the_drawings_own_default_lineweight_has_plain_lines() {
+    let art = |layer: &'static str| {
+        let square = [(10, "0"), (20, "0"), (10, "100"), (20, "0"), (10, "100"), (20, "100"), (10, "0"), (20, "100")];
+        let mut e = vec![(0, "LWPOLYLINE"), (8, layer), (62, "1"), (370, "-1"), (90, "4"), (70, "1")];
+        e.extend(square);
+        e.extend([(0, "HATCH"), (8, layer), (62, "1"), (370, "-1"), (10, "0"), (20, "0"), (30, "0"), (2, "SOLID"), (70, "1"), (71, "0")]);
+        e.extend([(91, "1"), (92, "3"), (72, "0"), (73, "1"), (93, "4")]);
+        e.extend(square);
+        e.extend([(97, "0"), (75, "0"), (76, "1"), (98, "0")]);
+        e
+    };
+    let table = [(0, "TABLE"), (2, "LAYER"), (0, "LAYER"), (2, "Walls"), (62, "7"), (6, "CONTINUOUS"), (370, "50"), (0, "ENDTAB")];
+    let mut block = vec![(0, "BLOCK"), (2, "B"), (10, "0"), (20, "0")];
+    block.extend(art("0"));
+    block.push((0, "ENDBLK"));
+    let insert = [(0, "INSERT"), (8, "0"), (2, "B"), (10, "0"), (20, "0")];
+    for (default, paths) in [("50", 1), ("25", 2)] {
+        let header = [(9, "$LWDEFAULT"), (370, default)];
+        let doc = open(&drawing(&header, &table, &[], &art("Walls")), &points()).document;
+        assert_eq!(leaves(&doc).len(), paths, "a layer of 50 with a default of {default}");
+        // The insert is on layer 0, which has plain lines, and `Walls` still counts.
+        let doc = open(&drawing(&header, &table, &block, &insert), &points()).document;
+        let [symbol] = &doc.symbols[..] else { panic!("one block") };
+        let mut found = 0;
+        symbol.art.walk(&mut |n| found += usize::from(n.children().is_none()));
+        assert_eq!(found, paths, "a block with a default of {default}");
+    }
+}
+
 /// A binary DXF holds the groups of the ASCII one, with 1-byte (R12, R13) and 2-byte group codes and
 /// with escaped (before 2007) and UTF-8 text, and opens as the same drawing.
 #[test]

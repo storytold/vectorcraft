@@ -24380,7 +24380,11 @@ bulges), circles, arcs, ellipses, splines (NURBS, within a millionth of their si
 hatches filled. A non-associative solid hatch in the normal island style with straight polyline loops and no source
 entities becomes one filled path with the closed outlines immediately before it if they match its loops in order and
 share its layer, color and transparency. The outlines must take their lineweight and linetype by layer, and the layer
-must have the default lineweight and a continuous linetype. Hatches follow their island style (normal, outer, ignore),
+must have the default lineweight (or the same weight as `$LWDEFAULT`) and a continuous linetype. Art on layer `0` in a
+block takes the looks of the layer each insert is on, so there every layer of the drawing must have them, also when all
+inserts are on such a layer. In a unitless drawing, a hatch that is a regular polygon in a circle or an ellipse
+stays apart from it unless it is as close to it as a flattened curve at the import's scale, or its number of corners is
+a multiple of 11, as in a circle that was imported and then exported. Hatches follow their island style (normal, outer, ignore),
 except that a hatch with too many boundary points to sort into islands is filled as if every loop were a boundary,
 with a warning, so an ignore-style hatch can keep its holes; gradient hatches filled with a linear or
 radial gradient at their angle, in their two colors or one color shaded or tinted; pattern hatches as their pattern's lines clipped to the boundary, each cut into its dashes
