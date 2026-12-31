@@ -59,10 +59,24 @@ fn is_right<'a>(file: &File, all: &impl Fn() -> &'a [Callable], at: usize) -> bo
         let block = head.strip_suffix(b"else").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"}"));
         let head = block.and_then(|block| enclosing_open(m, block.len() - 1)).map_or(head, |first| &m[..first]);
         // The expression up to the bracket, as in `std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(`.
-        let start = head.iter().rposition(|c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1);
+        let start = expression_start(head);
         let in_first_arg = || matching(m, open).is_some_and(|close| split_args(m, open + 1, close).first().is_some_and(|&(_, end)| at < end));
         is_fallback(&file.src_norm((start, head.len())), block.is_some(), in_first_arg) || local_fallback(file, all, open, in_first_arg)
     })
+}
+
+/// Where the expression at the end of `head` starts: after the last `;`, `{` or `}` that is not in an argument, as the
+/// block of a closure is in `.map(|dir| { PathBuf::from(dir) })`.
+fn expression_start(head: &[u8]) -> usize {
+    let mut at = head.len();
+    while let Some(&c) = head[..at].last() {
+        match c {
+            b';' | b'{' | b'}' => break,
+            b')' | b']' => at = enclosing_open(head, at - 1).unwrap_or(0),
+            _ => at -= 1,
+        }
+    }
+    at
 }
 
 /// Whether the receiver of the fallback call starts with a local that reads the variable.
@@ -135,6 +149,8 @@ mod tests {
             "let own = std::env::var_os(\"CARGO_MANIFEST_DIR\"); let dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"));",
             "let (own, dir) = (std::env::var_os(\"CARGO_MANIFEST_DIR\"), PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
             "let dir = std::env::var_os(\"FIXTURES\").unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
+            // The block runs when the variable is set, and the `match` is another statement.
+            "match kind { A => a(), B => b() } if let Some(_) = std::env::var_os(\"CARGO_MANIFEST_DIR\") { read(env!(\"CARGO_MANIFEST_DIR\")) }",
             // The call after the fallback also runs when the variable is set.
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\").or_else(other).map(|_| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
         ] {
@@ -165,6 +181,8 @@ mod tests {
             "let dir = env::var(\"CARGO_MANIFEST_DIR\").unwrap_or_else(|_| { env!(\"CARGO_MANIFEST_DIR\").to_owned() });",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\")\n    .map_or_else(|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")), PathBuf::from);",
             "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\").map(PathBuf::from).unwrap_or(PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
+            "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\")\n    .map(|d| { PathBuf::from(d) })\n    .unwrap_or_else(|| PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")));",
+            "let dir = env::var(\"CARGO_MANIFEST_DIR\").map(|d| { let d = PathBuf::from(d); d.join(\"..\") }).unwrap_or_else(|_| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = env::var_os(\"CARGO_MANIFEST_DIR\").or_else(|| env::var_os(\"FIXTURES\")).unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",
             "let dir = match std::env::var_os(\"CARGO_MANIFEST_DIR\") { Some(dir) => dir, None => env!(\"CARGO_MANIFEST_DIR\").into() };",
             "let dir = env::var(\"CARGO_MANIFEST_DIR\").ok().map(PathBuf::from).unwrap_or_else(|| env!(\"CARGO_MANIFEST_DIR\").into());",

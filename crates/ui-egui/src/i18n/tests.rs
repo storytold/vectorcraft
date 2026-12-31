@@ -3325,6 +3325,31 @@ fn quoted(app: &mut App, quote: char) {
     }
 }
 
+/// The scan reads the template of a message that [`fmt`] fills in, in the call that shows it, through a local, in an
+/// error and through a constant. A template in `tl!` is a label, which [`tl_literals`] lists.
+#[test]
+fn message_scan_reads_the_templates_that_fmt_fills_in() {
+    let code = r#"
+fn show(app: &mut VectorcraftApp, name: &str) -> Result<(), String> {
+    app.status(crate::i18n::fmt("“{name}” is being opened.", &[("name", name)]));
+    app.status(i18n::fmt("Copied {code}", &[("code", name)]));
+    let line = fmt("Couldn't save {title}: {error}", &[("title", name), ("error", name)]);
+    app.status(line);
+    app.status(crate::i18n::fmt(tl!("Shown {n} times"), &[("n", name)]));
+    app.status(crate::i18n::fmt(MOVED, &[("folder", name)]));
+    Err(crate::i18n::fmt("{family} can't be downloaded", &[("family", name)]))
+}
+"#;
+    let consts = [("MOVED".to_string(), vec!["Moved to {folder}".to_string()])].into();
+    let found: std::collections::BTreeSet<String> = source_messages(code, &[], &consts).into_iter().collect();
+    let want = ["Copied {code}", "Couldn't save {title}: {error}", "Moved to {folder}", "{family} can't be downloaded", "“{name}” is being opened."];
+    assert_eq!(found.iter().collect::<Vec<_>>(), want);
+    let ui = message_literals_in(&["ui-egui"]);
+    for m in ["“{name}” is being opened.", "Copied {code}", "Couldn't save {title} automatically: {error}"] {
+        assert!(ui.contains(m), "the scan skips {m:?}");
+    }
+}
+
 /// The scan leaves out each test module whose `cfg` is `test` or `all(test, …)`, also when more attributes or a `pub`
 /// stand before its `mod`, and reads the code after it. It reads a declaration of a test file and a module that is not
 /// only for tests.
@@ -3547,6 +3572,9 @@ const MESSAGE_MARKERS: &[&str] = &[
     "#[error(",
     "Toast::own(",
 ];
+
+/// The calls whose first argument is a message with `{name}` places: `format!` and [`fmt`], by each path to it.
+const TEMPLATE_CALLS: [&str; 4] = ["format!(", "crate::i18n::fmt(", "i18n::fmt(", "fmt("];
 
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)
@@ -3771,9 +3799,9 @@ fn named_const<'a>(rest: &str, consts: &'a std::collections::BTreeMap<String, Ve
 /// [`closure_returns`]) or the handler a `.map_err(name)` names returns (see [`handler_returns`]),
 /// the values of a local that a `.status(name)` shows (see [`status_locals`]),
 /// and the message argument of each call in `helpers` (a call and the number of arguments before
-/// its message), a literal (raw ones included), a `format!` string or the name of one of `consts` (see
-/// [`str_consts`]), each one with or without a `&` before it. A key's name alone (`` `tint` ``)
-/// is not a message. A `format!` string and an `#[error(…)]` string are format strings (see
+/// its message), a literal (raw ones included), the text of one of [`TEMPLATE_CALLS`] or the name of one of
+/// `consts` (see [`str_consts`]), each one with or without a `&` before it. A key's name alone (`` `tint` ``)
+/// is not a message. The text of a template call and an `#[error(…)]` string are format strings (see
 /// [`as_template`]); in any other literal or constant every brace is literal (see
 /// [`as_literal_key`]). A marker, variant, `.map_err` or helper call inside a string or character
 /// literal is text and gives no message (see [`literal_spans`]).
@@ -3840,7 +3868,7 @@ fn marked_source_messages(
     for (rest, takes_format) in after_markers.chain(in_errors).chain(in_status_locals).chain(in_helpers) {
         let rest = rest.trim_start();
         let rest = rest.strip_prefix('&').map_or(rest, str::trim_start);
-        let formatted = rest.strip_prefix("format!(").map(str::trim_start);
+        let formatted = TEMPLATE_CALLS.iter().find_map(|call| rest.strip_prefix(call)).map(str::trim_start);
         let format = takes_format || formatted.is_some();
         let rest = formatted.unwrap_or(rest);
         let lits = match leading_text(rest) {
