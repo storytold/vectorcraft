@@ -610,11 +610,12 @@ fn split_symbols(doc: &Document, prepared: &mut Document) -> (HashSet<String>, H
 }
 
 /// The names of the symbols that `roots` show, including through other symbols. With `Some(omit)`,
-/// count only written objects outside clipping paths.
+/// count only written objects outside clipping paths, and all of those in the keys of a blend, whose
+/// steps can show a key that is not drawn itself.
 fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<bool>) -> HashSet<String> {
     /// Collect instance names, treating a symbol's root as visible.
-    fn instances<'a>(n: &'a Node, omit: Option<bool>, root_shown: bool, found: &mut Vec<&'a str>) {
-        if omit.is_some_and(|omit| n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
+    fn instances<'a>(n: &'a Node, omit: Option<bool>, (root_shown, in_blend): (bool, bool), found: &mut Vec<&'a str>) {
+        if !in_blend && omit.is_some_and(|omit| n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
             return;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -629,7 +630,8 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
             _ => None,
         };
         let drawn = n.children().into_iter().flatten().enumerate().filter(|(i, c)| Some(*i) != source && unused != Some(c.id));
-        drawn.for_each(|(_, c)| instances(c, omit, false, found));
+        let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+        drawn.for_each(|(_, c)| instances(c, omit, (false, in_blend), found));
     }
     let mut shown = HashSet::new();
     if roots.is_empty() {
@@ -642,7 +644,7 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
     let mut left: Vec<_> = roots.into_iter().map(|art| (art, false)).collect();
     while let Some((art, root_shown)) = left.pop() {
         let mut found = vec![];
-        instances(art, omit, root_shown, &mut found);
+        instances(art, omit, (root_shown, false), &mut found);
         for name in found {
             if !shown.contains(name) {
                 shown.insert(name.to_owned());
@@ -655,6 +657,62 @@ fn symbols_shown<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: Option<
     shown
 }
 
+/// Add the names of the symbols that `roots` show in `doc` to `symbols`: those of the inline graphics in
+/// type too, and those in the art of all of these. The patterns that paint `roots` and the art of the
+/// symbols that `symbols` did not have go to `painted`, and the brushes on the strokes there to `brushes`.
+/// `omit` as in [`Shown::by`].
+fn add_shown(
+    doc: &Document,
+    roots: Vec<Arc<Node>>,
+    omit: bool,
+    symbols: &mut HashSet<String>,
+    painted: &mut HashSet<String>,
+    brushes: &mut HashSet<String>,
+) {
+    let mut left = roots;
+    while !left.is_empty() {
+        let mut found = symbols_shown(doc, left.iter().collect(), Some(omit));
+        found.retain(|name| !symbols.contains(name));
+        let mut graphics = HashSet::new();
+        let placed = doc.symbols.iter().filter(|s| found.contains(&s.name)).map(|s| (&*s.art, true));
+        for (art, root_shown) in left.iter().map(|art| (&**art, false)).chain(placed) {
+            let mut names = HashSet::new();
+            add_patterns(art, omit, root_shown, false, &mut names);
+            painted.extend(names.into_iter().map(str::to_owned));
+            add_placed(art, omit, (root_shown, false), &mut graphics, brushes);
+        }
+        symbols.extend(found);
+        graphics.retain(|name| !symbols.contains(name));
+        // Type draws a symbol's art also when the root of that art is hidden.
+        let shown = doc.symbols.iter().filter(|s| graphics.contains(&s.name));
+        left = shown.map(|s| vectorcraft_doc::symbol_overrides::root_shown(&s.art)).collect();
+        symbols.extend(graphics);
+    }
+}
+
+/// Add the names of the symbols that the type in `n` shows as inline graphics to `graphics`, and those of
+/// the brushes that the strokes in it draw with to `brushes`. `omit`, `root_shown` and `in_blend` as in
+/// [`add_patterns`].
+fn add_placed(n: &Node, omit: bool, (root_shown, in_blend): (bool, bool), graphics: &mut HashSet<String>, brushes: &mut HashSet<String>) {
+    if !in_blend && (n.opacity <= 0.0 || (omit && !root_shown && !n.visible)) {
+        return;
+    }
+    graphics.extend(vectorcraft_effects::inline_symbols(n).map(str::to_owned));
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
+        _ => &[][..],
+    };
+    for item in n.appearance.items.iter().chain(type_path) {
+        if let AppearanceItem::Stroke(StrokeLayer { brush: Some(brush), .. }) = item
+            && (in_blend || (vectorcraft_effects::paints(item) && item.opacity() > 0.0))
+        {
+            brushes.insert(brush.clone());
+        }
+    }
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    n.children().into_iter().flatten().for_each(|c| add_placed(c, omit, (false, in_blend), graphics, brushes));
+}
+
 /// The names of the symbols and patterns that written art shows, those in pattern tiles included.
 struct Shown {
     symbols: HashSet<String>,
@@ -662,29 +720,39 @@ struct Shown {
 }
 
 impl Shown {
-    /// Those that `roots` show in `doc`. `omit`: hidden objects are left out there.
-    fn by<'a>(doc: &'a Document, roots: Vec<&'a Arc<Node>>, omit: bool) -> Self {
+    /// Those that `roots` show in `doc`, in its type as inline graphics too. `omit`: hidden objects are left
+    /// out there. The patterns in the art of the brushes that strokes there draw with count, as their tiles
+    /// are baked. The symbols in that art do not: they are drawn as the document has them.
+    fn by(doc: &Document, roots: Vec<&Arc<Node>>, omit: bool) -> Self {
         use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
         let (mut symbols, mut patterns) = (HashSet::<String>::new(), HashSet::<String>::new());
-        let mut left = roots;
+        let (mut drawn_with, mut in_brushes) = (HashSet::<String>::new(), HashSet::<String>::new());
+        let mut library = None;
+        let mut left: Vec<Arc<Node>> = roots.into_iter().cloned().collect();
         for depth in 0..=MAX_TILE_DEPTH {
             if left.is_empty() {
                 break;
             }
-            let mut found = symbols_shown(doc, left.clone(), Some(omit));
-            found.retain(|name| !symbols.contains(name));
-            let mut painted = HashSet::new();
+            let (mut painted, mut brushes) = (HashSet::new(), HashSet::new());
+            add_shown(doc, left, omit, &mut symbols, &mut painted, &mut brushes);
             // Tiles nested deeper are written as one color.
-            if depth < MAX_TILE_DEPTH {
-                left.iter().copied().for_each(|art| add_patterns(art, omit, false, false, &mut painted));
-                for symbol in doc.symbols.iter().filter(|s| found.contains(&s.name)) {
-                    add_patterns(&symbol.art, omit, true, false, &mut painted);
-                }
+            if depth == MAX_TILE_DEPTH {
+                break;
             }
-            symbols.extend(found);
-            painted.retain(|name| !patterns.contains(*name));
-            left = doc.patterns.iter().filter(|p| painted.contains(p.name.as_str())).flat_map(|p| &p.art).collect();
-            patterns.extend(painted.into_iter().map(str::to_owned));
+            loop {
+                brushes.retain(|name: &String| drawn_with.insert(name.clone()));
+                if brushes.is_empty() {
+                    break;
+                }
+                let library = library.get_or_insert_with(|| vectorcraft_brush::library(doc));
+                let named = library.iter().filter(|b| brushes.contains(&b.name));
+                let art = named.flat_map(vectorcraft_brush::Brush::art).map(|n| Arc::new(n.clone())).collect();
+                brushes.clear();
+                add_shown(doc, art, omit, &mut in_brushes, &mut painted, &mut brushes);
+            }
+            painted.retain(|name| !patterns.contains(name));
+            left = tiles_of(doc, &painted).cloned().collect();
+            patterns.extend(painted);
         }
         Self { symbols, patterns }
     }
@@ -1967,7 +2035,13 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
             // A clipping path is written as its outline. One without an outline hides the clipped art.
             let clip = n.clipping_path();
             let omit = hidden == HiddenObjects::Omit && !in_hidden;
-            let painted_clip = || clip.is_some_and(|clip| is_written(clip, omit) && written_paints(clip).any(live_paint));
+            let painted_clip = || {
+                clip.filter(|clip| is_written(clip, omit)).is_some_and(|clip| {
+                    // The parts of a group of the path's pieces are groups with paints on their members.
+                    let vectorcraft_doc::node::ClipPaint { background, fill, stroke } = clip.clip_paint();
+                    [background, fill, stroke].iter().flatten().any(|part| writes_live_object(part, hidden, in_hidden, live_tiles))
+                })
+            };
             (unclipping_children(n).any(|c| writes_live_object(c, hidden, in_hidden, live_tiles)) || painted_clip())
                 && clip.is_none_or(|clip| vectorcraft_effects::clip_outline(clip).is_some())
         }
@@ -1979,7 +2053,9 @@ fn writes_live_object(n: &Node, hidden: HiddenObjects, in_hidden: bool, live_til
         | NodeKind::Repeat(_)
         | NodeKind::PlacedDocument(_)
         | NodeKind::Intertwine { .. } => true,
-        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::RulerGuide { .. } => false,
+        // Type with inline graphics shows symbols too.
+        NodeKind::Text(_) => vectorcraft_effects::inline_symbols(n).next().is_some(),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. } => false,
     }
 }
 

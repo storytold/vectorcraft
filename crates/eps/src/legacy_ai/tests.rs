@@ -6829,6 +6829,116 @@ fn the_tiles_of_brushes_and_inline_graphics_are_found() {
     assert_eq!(shown.symbols, HashSet::from(["Dot".to_owned(), "Mark".to_owned()]));
 }
 
+/// A type object that is one inline graphic showing `symbol`, on a baseline at 70 points.
+fn marked(doc: &mut Document, symbol: &str) -> Node {
+    let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0, 70.0), "", vectorcraft_doc::CharStyle::default());
+    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new(symbol), vectorcraft_doc::CharStyle::default())];
+    Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+}
+
+/// The symbols shown in type are in the file as their art, where the type places them and with a warning,
+/// on a layer and in the tile of a pattern.
+#[test]
+fn the_symbols_in_type_are_written_as_their_art() {
+    for in_tile in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), red(), Paint::None);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(square) });
+        let mut text = marked(&mut doc, "Mark");
+        if in_tile {
+            text = tiled(&mut doc, "Tile", text);
+        }
+        doc.insert(doc.default_layer(), 0, text).unwrap();
+        let drawn = red_columns(&doc);
+        assert!(drawn.is_some(), "in a tile: {in_tile}");
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(red_columns(&crate::import(&out.bytes).unwrap().document), drawn, "in a tile: {in_tile}");
+        assert!(out.warnings.iter().any(|w| w == LIVE), "in a tile: {in_tile}: {:?}", out.warnings);
+    }
+}
+
+/// The patterns that only the art of a brush or of an inline graphic paints with count as shown, those in
+/// the art of a brush that another brush's art draws with too. A graphic's symbols count also when the root
+/// of its art is hidden. Nothing counts through type or a stroke that is hidden or at 0% opacity.
+#[test]
+fn art_in_brushes_and_inline_graphics_counts_as_shown() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for case in ["shown", "hidden", "at 0% opacity"] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let [first, second] = [(); 2].map(|()| shape(&mut doc, square.clone(), red(), Paint::None));
+        let inked = tiled(&mut doc, "Inked", first);
+        let mut set = tiled(&mut doc, "Set", second);
+        set.visible = false;
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(set) });
+        let stamp = |name: &str, art: Node| Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let mut drawn = |brush: &str| {
+            let mut line = shape(&mut doc, square.clone(), Paint::None, red());
+            line.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            line
+        };
+        let (within, mut stroked) = (drawn("Inner"), drawn("Outer"));
+        vectorcraft_brush::store(&mut doc, &[stamp("Inner", inked), stamp("Outer", within)]);
+        let mut text = marked(&mut doc, "Mark");
+        for n in [&mut stroked, &mut text] {
+            n.visible = case != "hidden";
+            n.opacity = if case == "at 0% opacity" { 0.0 } else { 1.0 };
+        }
+        let root = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(stroked), Arc::new(text)]));
+        let shown = Shown::by(&doc, vec![&root], true);
+        for tile in ["Inked", "Set"] {
+            assert_eq!(shown.patterns.contains(tile), case == "shown", "{tile}, {case}");
+        }
+        assert_eq!(shown.symbols.contains("Mark"), case == "shown", "{case}");
+    }
+}
+
+/// The symbol that a hidden or transparent key of a blend shows counts as shown, as the blend's steps can
+/// show it. In a group that of such an object does not.
+#[test]
+fn the_symbol_of_an_unseen_blend_key_counts_as_shown() {
+    for (in_blend, hidden) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        let mut key = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        if hidden {
+            key.visible = false;
+        } else {
+            key.opacity = 0.0;
+        }
+        let last = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 10.0, 170.0, 30.0)), red(), Paint::None);
+        let children = vec![Arc::new(key), Arc::new(last)];
+        let kind = if in_blend { NodeKind::Blend { children, spec: Box::default() } } else { NodeKind::Group { children, clip: false } };
+        let root = Arc::new(Node::new(doc.alloc_id(), kind));
+        let shown = Shown::by(&doc, vec![&root], true);
+        assert_eq!(shown.symbols.contains("Dot"), in_blend, "in a blend: {in_blend}, hidden: {hidden}");
+    }
+}
+
+/// A symbol in the tile of a pattern that fills the pieces of a clipping path counts as written. A clipping
+/// path of pieces with solid fills has none.
+#[test]
+fn a_symbol_in_the_tile_of_clipping_pieces_counts_as_written() {
+    for painted in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+        let [mark, member] = [(); 2].map(|()| Arc::new(shape(&mut doc, square.clone(), red(), Paint::None)));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: mark });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let mut piece = tiled(&mut doc, "Tile", instance);
+        if !painted {
+            piece.appearance.set_fill(red());
+        }
+        let other = shape(&mut doc, square, red(), Paint::None);
+        let mut clip = Node::group(doc.alloc_id(), vec![Arc::new(piece), Arc::new(other)]);
+        clip.extras_mut().clip_pieces = true;
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), member], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        assert_eq!(writes_live_objects(&doc, HiddenObjects::Layer), painted, "painted: {painted}");
+    }
+}
+
 /// The template layers in a tile's art and in its symbols stay in place under an effect, as a layer's do,
 /// and the art beside them moves.
 #[test]
