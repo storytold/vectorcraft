@@ -111,11 +111,18 @@ fn woff(ttf: &[u8], (major, minor): (u16, u16)) -> Result<Vec<u8>, String> {
     for (i, row) in tables {
         let data = face.table(row.tag).ok_or("Missing font table.")?;
         let offset = u32::try_from(out.len()).map_err(|_| "The font exceeds the WOFF size limit.")?;
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let compressed = std::io::Write::write_all(&mut encoder, data).and_then(|()| encoder.finish()).map_err(|error| error.to_string())?;
+        // A table with two equal lengths is not compressed (<https://www.w3.org/TR/WOFF/#TableDirectory>).
+        let (stored, length) = match u32::try_from(compressed.len()) {
+            Ok(length) if length < row.length => (compressed.as_slice(), length),
+            _ => (data, row.length),
+        };
         let pos = 44 + 20 * i;
-        for (dst, value) in out[pos..pos + 20].as_chunks_mut::<4>().0.iter_mut().zip([row.tag.0, offset, row.length, row.length, row.check_sum]) {
+        for (dst, value) in out[pos..pos + 20].as_chunks_mut::<4>().0.iter_mut().zip([row.tag.0, offset, length, row.length, row.check_sum]) {
             *dst = value.to_be_bytes();
         }
-        out.extend_from_slice(data);
+        out.extend_from_slice(stored);
         out.resize(out.len().next_multiple_of(4), 0);
     }
     let size = u32::try_from(out.len()).map_err(|_| "The font exceeds the WOFF size limit.")?;
@@ -645,6 +652,10 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: 
         let value = vectorcraft_svg::xml_escape(value).replace('\r', "&#13;");
         let _ = write!(properties, "<key>{key}</key><string>{value}</string>");
     }
+    if metadata.fs_type != 0 {
+        let bits = (0..16).filter(|bit| metadata.fs_type & (1 << bit) != 0).map(|bit| format!("<integer>{bit}</integer>")).collect::<String>();
+        let _ = write!(properties, "<key>openTypeOS2Type</key><array>{bits}</array>");
+    }
     properties.push_str(&ufo_name_records(metadata, warnings));
     put(
         "fontinfo.plist",
@@ -1070,6 +1081,226 @@ mod tests {
                 assert_eq!(kerned(&bytes, text)?, amount, "{format} {text} with pairs");
             }
         }
+        Ok(())
+    }
+
+    /// How far shaping moves the glyphs of `text`, each 600 wide, in reading order: the space it adds before the first
+    /// glyph, between each two neighbors, and after the last one.
+    fn added_space(bytes: &[u8], text: &str, script: harfrust::Script, direction: harfrust::Direction) -> Result<Vec<i32>, String> {
+        let font = harfrust::FontRef::from_index(bytes, 0).map_err(|error| error.to_string())?;
+        let data = harfrust::ShaperData::new(&font);
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.set_script(script);
+        buffer.set_direction(direction);
+        let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+        let (mut pen, mut end, mut spaces) = (0, 0, Vec::new());
+        for glyph in shaped.glyph_positions() {
+            let origin = pen + glyph.x_offset;
+            spaces.push(origin - end);
+            end = origin + 600;
+            pen += glyph.x_advance;
+        }
+        spaces.push(pen - end);
+        if direction == harfrust::Direction::RightToLeft {
+            spaces.reverse();
+        }
+        Ok(spaces)
+    }
+
+    fn bidirectional(features: &crate::opentype::Features) -> Result<Letters, String> {
+        let mut letters = sample();
+        let glyph = letters[&'A'].clone();
+        letters.glyphs.extend("Vאבجد.,1".chars().map(|ch| (ch, glyph.clone())));
+        features.apply(&mut letters)?;
+        Ok(letters)
+    }
+
+    /// The space of a pair changes between its two glyphs, also where the second one stands to the left of the first.
+    #[test]
+    fn kerning_lies_between_the_glyphs_of_a_pair_in_both_directions() -> Result<(), String> {
+        use harfrust::{
+            Direction::{LeftToRight, RightToLeft},
+            script::{ARABIC, HEBREW, LATIN},
+        };
+        let letters = bidirectional(&Default::default())?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "אב -80, جد -70, א. 25, AV -60, ., -50, 11 -30", format)?;
+            for (text, script, direction, expected) in [
+                ("אב", HEBREW, RightToLeft, vec![0, -80, 0]),
+                ("בא", HEBREW, RightToLeft, vec![0, 0, 0]),
+                ("א.,ב", HEBREW, RightToLeft, vec![0, 25, -50, 0, 0]),
+                ("11", HEBREW, LeftToRight, vec![0, -30, 0]),
+                ("جد", ARABIC, RightToLeft, vec![0, -70, 0]),
+                ("ج.,د", ARABIC, RightToLeft, vec![0, 0, -50, 0, 0]),
+                ("AV", LATIN, LeftToRight, vec![0, -60, 0]),
+                ("A.,V", LATIN, LeftToRight, vec![0, 0, -50, 0, 0]),
+                ("11", LATIN, LeftToRight, vec![0, -30, 0]),
+            ] {
+                assert_eq!(added_space(&bytes, text, script, direction)?, expected, "{format} {text}");
+            }
+            // The older table names the left glyph of a pair first.
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            let table = face.tables().kern.and_then(|kern| kern.subtables.into_iter().next()).ok_or("Missing kern table.")?;
+            let amount = |left, right| table.glyphs_kerning(face.glyph_index(left)?, face.glyph_index(right)?);
+            assert_eq!((amount('ב', 'א'), amount('א', 'ב')), (Some(-80), None), "{format}");
+            assert_eq!((amount('.', 'א'), amount('.', ','), amount('A', 'V')), (Some(25), Some(-50), Some(-60)), "{format}");
+        }
+        Ok(())
+    }
+
+    /// The classes hold letters of both directions and marks of neither.
+    #[test]
+    fn kerning_classes_with_letters_of_both_directions_kern_each_in_its_own() -> Result<(), String> {
+        use crate::{kerning::PairAdjustment, opentype::Features};
+        use harfrust::{
+            Direction::{LeftToRight, RightToLeft},
+            script::{HEBREW, LATIN},
+        };
+        let mut features = Features::default();
+        features.kerning_classes.add_class(true, "First", "אA.")?;
+        features.kerning_classes.add_class(false, "Second", "בV,")?;
+        features.kerning_classes.pairs.push(PairAdjustment { left: "First".into(), right: "Second".into(), amount: -40 });
+        let letters = bidirectional(&features)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "", format)?;
+            for (text, script, direction, expected) in [
+                ("אב", HEBREW, RightToLeft, vec![0, -40, 0]),
+                ("בא", HEBREW, RightToLeft, vec![0, 0, 0]),
+                ("ב.,א", HEBREW, RightToLeft, vec![0, 0, -40, 0, 0]),
+                ("AV", LATIN, LeftToRight, vec![0, -40, 0]),
+                ("V.,A", LATIN, LeftToRight, vec![0, 0, -40, 0, 0]),
+            ] {
+                assert_eq!(added_space(&bytes, text, script, direction)?, expected, "{format} {text}");
+            }
+            let bytes = export(&letters, "Proof", "אב 0", format)?;
+            assert_eq!(added_space(&bytes, "אב", HEBREW, RightToLeft)?, [0, 0, 0], "{format}: the pair replaces its classes");
+            assert_eq!(added_space(&bytes, "א,", HEBREW, RightToLeft)?, [0, -40, 0], "{format}");
+        }
+        Ok(())
+    }
+
+    /// A bracket takes the glyph of its mirror image in text from right to left, and its kerning goes with the character.
+    #[test]
+    fn kerning_of_brackets_follows_the_characters_in_both_directions() -> Result<(), String> {
+        use crate::{kerning::PairAdjustment, opentype::Features};
+        use harfrust::{
+            Direction::{LeftToRight, RightToLeft},
+            script::{HEBREW, LATIN},
+        };
+        let mut classed = Features::default();
+        classed.kerning_classes.add_class(true, "First", "אA1")?;
+        classed.kerning_classes.add_class(false, "Second", "(")?;
+        classed.kerning_classes.pairs.push(PairAdjustment { left: "First".into(), right: "Second".into(), amount: -60 });
+        // A pair of two punctuation marks gives the scripts of each direction their own kerning.
+        for (features, pairs) in [(Features::default(), "א( -60, A( -60, 1( -60"), (classed.clone(), ""), (classed, "., -50")] {
+            let mut letters = bidirectional(&Default::default())?;
+            let glyph = letters[&'A'].clone();
+            letters.glyphs.extend("()".chars().map(|ch| (ch, glyph.clone())));
+            features.apply(&mut letters)?;
+            for format in ["ttf", "otf"] {
+                let bytes = export(&letters, "Proof", pairs, format)?;
+                for (text, script, direction, amount) in [
+                    ("א(", HEBREW, RightToLeft, -60),
+                    ("א)", HEBREW, RightToLeft, 0),
+                    ("1(", HEBREW, LeftToRight, -60),
+                    ("1)", HEBREW, LeftToRight, 0),
+                    ("A(", LATIN, LeftToRight, -60),
+                    ("A)", LATIN, LeftToRight, 0),
+                ] {
+                    assert_eq!(added_space(&bytes, text, script, direction)?, [0, amount, 0], "{format} {pairs} {text}");
+                }
+            }
+            // Text keeps the glyph of the opening bracket when its mirror is missing.
+            letters.glyphs.remove(&')');
+            for format in ["ttf", "otf"] {
+                let bytes = export(&letters, "Proof", pairs, format)?;
+                assert_eq!(added_space(&bytes, "א(", HEBREW, RightToLeft)?, [0, -60, 0], "{format} {pairs}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Classes that each have letters of both directions make the largest class table of a font.
+    #[test]
+    fn a_font_holds_the_most_kerning_classes_with_letters_of_both_directions() -> Result<(), String> {
+        use crate::kerning::{Direction, MAX_CLASSES, PairAdjustment, direction};
+        use harfrust::script::{ARABIC, HAN};
+        let glyph = sample().glyphs[&'A'].clone();
+        let arabic: Vec<char> =
+            ('\u{620}'..'\u{8c8}').filter(|&ch| ch.is_alphabetic() && direction(ch) == Some(Direction::RightToLeft)).take(MAX_CLASSES).collect();
+        let han: Vec<char> = ('\u{4e00}'..).take(MAX_CLASSES).collect();
+        assert_eq!(arabic.len(), MAX_CLASSES);
+        let mut features = crate::opentype::Features::default();
+        for (index, (a, b)) in arabic.iter().zip(&han).enumerate() {
+            let (name, members) = (index.to_string(), format!("{a}{b}"));
+            features.kerning_classes.add_class(true, &name, &members)?;
+            features.kerning_classes.add_class(false, &name, &members)?;
+            features.kerning_classes.pairs.push(PairAdjustment { left: name.clone(), right: name, amount: -1 - index as i16 });
+        }
+        let mut letters = Letters::from([]);
+        letters.glyphs.extend(arabic.iter().chain(&han).map(|&ch| (ch, glyph.clone())));
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        for index in [0, 64, 127] {
+            let amount = -1 - index as i32;
+            let twice = |ch: char| [ch, ch].iter().collect::<String>();
+            let text = twice(arabic[index]);
+            assert_eq!(added_space(&bytes, &text, ARABIC, harfrust::Direction::RightToLeft)?, [0, amount, 0], "{text}");
+            let text = twice(han[index]);
+            assert_eq!(added_space(&bytes, &text, HAN, harfrust::Direction::LeftToRight)?, [0, amount, 0], "{text}");
+        }
+        Ok(())
+    }
+
+    /// The scripts that kerning adds to the font position marks as the other scripts do.
+    #[test]
+    fn marks_stay_on_their_letters_in_a_font_with_right_to_left_kerning() -> Result<(), String> {
+        let mut letters = bidirectional(&Default::default())?;
+        let mark = letters[&'A'].clone();
+        letters.glyphs.insert('\u{5b7}', mark);
+        crate::opentype::Features { base_anchors: "ב=bottom:300:0".into(), mark_anchors: "\u{5b7}=bottom:10:0".into(), ..Default::default() }
+            .apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "אב -80, ., -50", format)?;
+            let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|error| error.to_string())?;
+            let data = harfrust::ShaperData::new(&font);
+            let mut buffer = harfrust::UnicodeBuffer::new();
+            buffer.push_str("אב\u{5b7}");
+            buffer.guess_segment_properties();
+            let shaped = data.shaper(&font).build().shape(buffer, harfrust::ShapeOptions::new());
+            let placed: Vec<_> = shaped.glyph_positions().iter().map(|glyph| (glyph.x_advance, glyph.x_offset)).collect();
+            assert_eq!(placed, [(0, 290), (600, 0), (520, -80)], "{format}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_woff_file_compresses_its_tables() -> Result<(), String> {
+        let ttf = export(&classed()?, "Proof", "", "ttf")?;
+        let woff = woff(&ttf, (1, 0))?;
+        assert!(woff.len() < ttf.len(), "{} of {}", woff.len(), ttf.len());
+        let face = ttf_parser::RawFace::parse(&ttf, 0).map_err(|error| error.to_string())?;
+        let word = |at: usize| u32::from_be_bytes([woff[at], woff[at + 1], woff[at + 2], woff[at + 3]]) as usize;
+        let (mut compressed, mut stored) = (0, 0);
+        for (index, row) in face.table_records.into_iter().enumerate() {
+            let (offset, packed, length) = (word(48 + 20 * index), word(52 + 20 * index), word(56 + 20 * index));
+            let table = face.table(row.tag).ok_or("Missing table.")?;
+            assert_eq!(length, table.len(), "{}", row.tag);
+            let data = &woff[offset..offset + packed];
+            // A table that compression does not make smaller is stored as it is.
+            if packed == length {
+                stored += 1;
+                assert_eq!(data, table, "{}", row.tag);
+                continue;
+            }
+            compressed += 1;
+            assert!(packed < length, "{}", row.tag);
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(data), &mut read).map_err(|error| error.to_string())?;
+            assert_eq!(read, table, "{}", row.tag);
+        }
+        assert!(compressed > 0 && stored > 0, "{compressed} compressed and {stored} stored");
         Ok(())
     }
 

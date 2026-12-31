@@ -4,7 +4,7 @@
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, Keep Bounding Box Square to the Page, and the items that show
 /// or hide, turn snapping on or off or set the guide angles and rotation steps. The saved-view slots are not among them.
-pub const UI_STEP_COMMANDS: [&str; 37] = [
+pub const UI_STEP_COMMANDS: [&str; 38] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -31,6 +31,7 @@ pub const UI_STEP_COMMANDS: [&str; 37] = [
     "view.livePaintGaps",
     "view.curvatureComb",
     "view.fontMetricGuides",
+    "view.objectCenters",
     "view.guides",
     "view.smartGuides",
     "view.grid",

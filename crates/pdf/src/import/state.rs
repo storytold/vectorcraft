@@ -433,6 +433,18 @@ impl GlyphRun {
         kurbo::Shape::bounding_box(&self.path).inflate(stroke, stroke)
     }
 
+    /// The box of what the glyphs and the stroke over them paint. The stroke is measured with its joins,
+    /// caps and miter limit, as the document measures a path's ([`StrokeLayer::bounds_on`]), at the one
+    /// weight type has ([`type_stroke`]). Where the file's pen isn't a circle in the document, the box
+    /// holds what the file's stroke paints too ([`Self::ink`]). A dashed stroke counts as a solid one.
+    pub(super) fn painted_box(&self) -> Rect {
+        let glyphs = kurbo::Shape::bounding_box(&self.path);
+        let Some(p) = &self.stroke else { return glyphs };
+        let scale = mean_scale(self.ctm);
+        let painted = glyphs.union(stroke_layer(Paint::None, 1.0, p, (scale, scale), true).bounds_on(&self.path, glyphs));
+        if keeps_circles(self.ctm) { painted } else { painted.union(self.ink().bounds()) }
+    }
+
     /// The most elements of the outline of a glyph whose stroke is outlined ([`Self::ink`]).
     const MAX_INK_ELEMENTS: usize = 256;
 
@@ -864,6 +876,8 @@ pub(super) struct Builder<'p> {
     pub(super) view: Rect,
     /// The area where the art read now can show: that of the page, or the cell of a pattern.
     pub(super) seen: Rect,
+    /// The crop box of the page, which viewers show ([`Builder::place_page`]).
+    pub(super) crop_box: Rect,
     /// For each clip open now, the area it and those around it leave of `view`, and whether it is a
     /// clip to one of `page_boxes`, which has no frame.
     pub(super) clips: Vec<(Rect, bool)>,
@@ -1382,6 +1396,24 @@ mod glyph_run_tests {
         let pair = |ctm: Affine| [0.0, 16.0].map(|x| GlyphRun { ctm, ..glyph(x, Some(line.clone())) });
         assert!(!may_overlap(&pair(Affine::IDENTITY)), "1.4 pt round each, 6 pt apart");
         assert!(may_overlap(&pair(Affine::scale_non_uniform(4.0, 0.25))), "4 pt wide on each side, of mean weight 2");
+    }
+
+    /// A stroke is measured by the corners it paints: as far as half its width, though its miter limit
+    /// would let sharper ones reach farther. One that its matrix makes 8 pt wide across and 1 pt down has
+    /// the mean weight as type, 2.83 pt, which reaches farther down than the file's.
+    #[test]
+    fn a_stroked_glyph_is_measured_by_what_its_stroke_paints() {
+        let line = StrokeProps { line_width: 2.0, line_join: kurbo::Join::Miter, miter_limit: 10.0, ..StrokeProps::default() };
+        let painted = |ctm: Affine| GlyphRun { ctm, ..glyph(0.0, Some(line.clone())) }.painted_box();
+        let mean = std::f64::consts::SQRT_2;
+        for (ctm, want) in
+            [(Affine::IDENTITY, Rect::new(-1.0, -1.0, 11.0, 11.0)), (Affine::scale_non_uniform(4.0, 0.5), Rect::new(-4.0, -mean, 14.0, 10.0 + mean))]
+        {
+            let b = painted(ctm);
+            let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().fold(0.0f64, |most, v| most.max(v.abs()));
+            assert!(off < 0.02, "{ctm:?}: {b:?}");
+        }
+        assert_eq!(glyph(0.0, None).painted_box(), Rect::new(0.0, 0.0, 10.0, 10.0));
     }
 
     /// Two glyphs drawn alike whose contours turn opposite ways would cancel out where they overlap

@@ -519,6 +519,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
     #[serde(default)]
     pub font_metric_guides: bool,
+    /// View → Show/Hide Object Centers: mark the centers of the objects that show one, selected or not.
+    #[serde(default)]
+    pub object_centers: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -554,6 +557,7 @@ impl Default for ViewFlags {
             live_paint_gaps: false,
             curvature_comb: false,
             font_metric_guides: false,
+            object_centers: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -701,6 +705,9 @@ pub struct UiState {
     /// The Libraries panel lists its items (on) instead of showing icons (off).
     #[serde(skip)]
     pub libraries_list_view: bool,
+    /// The size of the Libraries panel's icons, picked in its panel menu (`ui.libraries.thumbnails`).
+    #[serde(default)]
+    pub libraries_thumbnails: crate::panels::libraries::ThumbnailSize,
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
@@ -1917,6 +1924,7 @@ impl Default for UiState {
             brush_options: None,
             library_selection: HashMap::new(),
             libraries_list_view: false,
+            libraries_thumbnails: Default::default(),
             library_groups_closed: HashSet::new(),
             library_picks: Default::default(),
             library_search: String::new(),
@@ -2172,6 +2180,17 @@ pub(crate) const FONT_INSTALL_POLL: std::time::Duration = std::time::Duration::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_view_flags_without_object_centers_load_with_it_off() -> serde_json::Result<()> {
+        let mut view = ViewFlags { grid: true, edges: false, trim_view: true, object_centers: true, ..Default::default() };
+        let mut saved = serde_json::to_value(&view)?;
+        assert_eq!(saved.as_object_mut().and_then(|flags| flags.remove("object_centers")), Some(serde_json::Value::Bool(true)));
+        let restored: ViewFlags = serde_json::from_value(saved)?;
+        view.object_centers = false;
+        assert_eq!(restored, view);
+        Ok(())
+    }
 
     #[test]
     fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {

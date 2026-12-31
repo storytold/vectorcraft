@@ -898,6 +898,12 @@ pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> b
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
+    /// The box of what its glyphs and the strokes over them paint, including strokes taken off the line
+    /// ([`TextLine::split_strokes`]) and the ink of invisible glyphs (text rendering mode 3).
+    /// Of a glyph within the page's crop box it may tell more.
+    /// `None` for a line whose text isn't all [drawn by outlines](TextLine::outlines_draw_text), for
+    /// slanted type whose strokes stay on its characters, and for a line without ink.
+    pub painted: Option<Rect>,
     /// [`TextLine::turned_ink`].
     pub ink_turned: Vec<OrientedBox>,
     /// [`TextLine::undrawn_ink`].
@@ -1999,6 +2005,12 @@ impl TextLine {
         let laid = self.laid_inks();
         let ink = |i: usize| laid.get(i).copied().filter(|ink| *ink != EVERYWHERE).unwrap_or(PAST_ANY_PAGE);
         undrawn.into_iter().enumerate().filter_map(|(i, chars)| Some((chars?, ink(i)))).collect()
+    }
+
+    /// Whether glyphs with outlines draw all of the line's text, so that their ink is where the type
+    /// paints: none is of a Type 3 font, and no run holds replacement text that they don't draw.
+    pub fn outlines_draw_text(&self) -> bool {
+        !self.has_type3 && !self.undrawn_runs().contains(&true)
     }
 
     /// Which runs hold replacement text that the file's glyphs don't draw.
@@ -4406,6 +4418,18 @@ mod tests {
         };
         let (cap, join) = (LineCap::Butt, LineJoin::Miter);
         (look, TypeStroke { paint: black, width: 1.0, cap, join, miter_limit: 10.0, dash: None, round_pen: true, opacity: None })
+    }
+
+    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none.
+    #[test]
+    fn a_type3_glyph_leaves_the_ink_of_a_line_unknown() {
+        let at = Placement { origin: Point::new(100.0, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let (look, _) = filled_and_stroke();
+        let mut line = TextLine::new(at, 1.0);
+        assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
+        assert!(line.outlines_draw_text());
+        line.has_type3 = true;
+        assert!(!line.outlines_draw_text());
     }
 
     /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a
