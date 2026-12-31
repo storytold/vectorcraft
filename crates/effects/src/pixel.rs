@@ -1896,6 +1896,8 @@ mod tests_distort;
 #[cfg(test)]
 mod tests_drawn;
 #[cfg(test)]
+mod tests_flat;
+#[cfg(test)]
 mod tests_ink;
 #[cfg(test)]
 mod tests_paint;
