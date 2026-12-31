@@ -10522,6 +10522,52 @@ fn expanding_a_moved_placed_document_keeps_the_patterns_of_its_file() {
     }
 }
 
+/// Expand Appearance and Expand of a Transform effect on a placed document warn when a blend in the pattern
+/// that joins the document stays live because of its color adjustment, so that the random Transform effects
+/// of its keys take new values. A blend without an adjustment becomes a group with the values it has.
+#[test]
+fn expanding_a_placed_document_tells_that_a_blend_in_its_pattern_takes_new_random_values() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
+
+    let dir = Folder::new("placed-random-blend-tile");
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for adjusted in [true, false] {
+        let src = dir.file(&format!("card-{adjusted}.vectorcraft"));
+        let key = |id: u64, x: f64| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 2.0, x + 2.0, 4.0)), look(RED));
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 3, "random": true})));
+            Arc::new(n)
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut blend = Node::new(NodeId(922), NodeKind::Blend { children: vec![key(920, 1.0), key(921, 9.0)], spec: Box::new(spec) });
+        if adjusted {
+            blend.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        }
+        let mut d = Document::new(100.0, 50.0);
+        brushed_tile(&mut d, "Tile", 20.0, None);
+        d.patterns[0].art.push(Arc::new(blend));
+        d.raise_next_id(923);
+        tiled_card(&mut d, "Tile");
+        write(&src, &vectorcraft_format::save_file(&d));
+
+        for command in ["effect.expandAppearance", "object.expand"] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let params = json!({"moveV": 60, "copies": 1});
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params, "item": null})).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            let params = if command == "object.expand" { json!({"object": true, "fill": false, "stroke": false}) } else { json!({"ids": [id.0]}) };
+            let reply = s.execute(command, &params).unwrap();
+            let given = reply["warningDetails"].as_array().into_iter().flatten();
+            let given = given.filter(|w| *w == vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED).count();
+            assert_eq!(given, usize::from(adjusted), "{command}, adjusted {adjusted}: {reply}");
+            let blends = s.doc().unwrap().doc.pattern("Tile").unwrap().art.iter().filter(|n| matches!(n.kind, NodeKind::Blend { .. })).count();
+            assert_eq!(blends, usize::from(adjusted), "{command}, adjusted {adjusted}: the blend in the tile");
+        }
+    }
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");

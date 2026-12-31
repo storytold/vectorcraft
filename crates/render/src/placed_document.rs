@@ -3193,6 +3193,46 @@ mod tests {
         assert_eq!([&itself, &often].map(few_objects), [true, false], "files that place themselves");
     }
 
+    /// The files placed in the art of a stored brush or graph design of a file count, and so do the objects
+    /// beside them there.
+    #[test]
+    fn the_files_placed_in_the_brushes_and_graph_designs_of_a_file_count() {
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_doc::placed_document::{prime, read_cached_file};
+
+        let blob = |key: &str| ImageBlob::new("application/json", key.as_bytes().to_vec());
+        let read_as = |key: &str, art: Vec<Arc<Node>>, file: Document| {
+            let p = linked_placement(key, "/art/resources.vectorcraft");
+            let bytes = blob(key).bytes;
+            prime(&p, bytes.clone(), (file, Node::group(NodeId(1), art), Rect::new(0.0, 0.0, 40.0, 20.0)));
+            read_cached_file(&p, &bytes).expect("the read")
+        };
+        let object = || Arc::new(Node::group(NodeId(3), vec![]));
+        let _half = read_as("resource-half", vec![object(); MOST_EXACT_OBJECTS / 2], Document::new(40.0, 20.0));
+        let place = || {
+            let p = linked_placement("resource-half", "/art/resources.vectorcraft");
+            Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(p))))
+        };
+        for in_brush in [true, false] {
+            let holder = |places: usize| {
+                let mut file = Document::new(40.0, 20.0);
+                file.images.insert("resource-half".into(), blob("resource-half"));
+                let art = Arc::new(Node::group(NodeId(4), vec![place(); places]));
+                if in_brush {
+                    file.mounted_art.push((art, serde_json::Value::Null));
+                } else {
+                    file.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Design".into(), art });
+                }
+                read_as(&format!("resource-{in_brush}-{places}"), vec![object()], file)
+            };
+            let [once, twice] = [1, 2].map(holder);
+            assert!(once.places_files(), "in a brush {in_brush}");
+            // The file's group and the object in it, the group in the resource and the placed file.
+            assert_eq!(once.object_count(), 4, "in a brush {in_brush}");
+            assert_eq!([&once, &twice].map(few_objects), [true, false], "in a brush {in_brush}");
+        }
+    }
+
     /// A preview whose color settings were dropped for those of others is not taken for a new one, which would
     /// show it as right in any settings, until its colors are noted again.
     #[test]

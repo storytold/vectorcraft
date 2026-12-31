@@ -94,6 +94,56 @@ fn in_tile(d: &mut Document, page: Node, tiled: bool) -> Node {
     Node::path(NodeId(2), shapes::rectangle(tile), look)
 }
 
+/// The page of a [`blue_page`] file that places the file `key`: `bytes` start with `places `,
+/// `places-moved ` or `places-bent `.
+fn placing_page(bytes: &[u8], key: &str) -> Option<(Document, Node, Rect)> {
+    let mut d = Document::new(40.0, 20.0);
+    d.images.insert(key.into(), white_preview());
+    let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if !bytes.starts_with(b"places ") {
+        art = reshaped(Arc::new(art), if bytes.starts_with(b"places-bent") { "envelope" } else { "effect" });
+    }
+    Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)))
+}
+
+/// The rectangle that covers the artboard of a [`blue_page`] file, blue or with the paint, effect or
+/// blend mode that the start of `bytes` asks for. `d` gets the color mode and the pattern it needs.
+fn painted_page(d: &mut Document, bytes: &[u8]) -> Node {
+    let ink = if bytes.starts_with(b"black-plate") { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::rgb(0.0, 0.0, 1.0) };
+    let blue = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
+    let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
+    if bytes.starts_with(b"contour") {
+        use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let contour = Some(ContourGradient { distance: 10.0, ..Default::default() });
+        let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+        page.appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+        page = in_tile(d, page, bytes.starts_with(b"contour-tile"));
+    }
+    for quality in ["low", "high"] {
+        if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
+            let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
+            page.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
+        }
+    }
+    if bytes.starts_with(b"cmyk-gray") {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        page.appearance = Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0).into();
+        if bytes.starts_with(b"cmyk-gray-half") {
+            page.opacity = 0.5;
+        }
+    }
+    if bytes.starts_with(b"cmyk-inks") {
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        page.appearance = Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.7, 0.1, 0.1)), Paint::None, 0.0).into();
+    }
+    if bytes.starts_with(b"multiply") {
+        page.blend = vectorcraft_color::BlendMode::Multiply;
+    }
+    page
+}
+
 /// Every file reads as a 40×20 artboard filled blue; a file whose bytes start with `loop` also
 /// places itself (the same key) in its middle, one whose bytes start with `cut` also shows an
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
@@ -153,14 +203,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         return Some(nested_extent_page(bytes));
     }
     if let Some(key) = [b"places ".as_slice(), b"places-moved ", b"places-bent "].into_iter().find_map(|start| bytes.strip_prefix(start)) {
-        let key = std::str::from_utf8(key).ok()?;
-        let mut d = Document::new(40.0, 20.0);
-        d.images.insert(key.into(), white_preview());
-        let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
-        if !bytes.starts_with(b"places ") {
-            art = reshaped(Arc::new(art), if bytes.starts_with(b"places-bent") { "envelope" } else { "effect" });
-        }
-        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        return placing_page(bytes, std::str::from_utf8(key).ok()?);
     }
     if bytes.starts_with(b"later-ink") {
         return Some(spot_page("Later Ink"));
@@ -177,38 +220,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
-    let ink = if bytes.starts_with(b"black-plate") { Color::cmyk(0.0, 0.0, 0.0, 1.0) } else { Color::rgb(0.0, 0.0, 1.0) };
-    let blue = Appearance::basic(Paint::solid(ink), Paint::None, 0.0);
-    let mut page = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), blue);
-    if bytes.starts_with(b"contour") {
-        use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
-
-        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
-        let contour = Some(ContourGradient { distance: 10.0, ..Default::default() });
-        let paint = GradientPaint { contour, ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
-        page.appearance = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
-        page = in_tile(&mut d, page, bytes.starts_with(b"contour-tile"));
-    }
-    for quality in ["low", "high"] {
-        if bytes.starts_with(format!("extrude-{quality}").as_bytes()) {
-            let params = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
-            page.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params, visible: true });
-        }
-    }
-    if bytes.starts_with(b"cmyk-gray") {
-        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        page.appearance = Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0).into();
-        if bytes.starts_with(b"cmyk-gray-half") {
-            page.opacity = 0.5;
-        }
-    }
-    if bytes.starts_with(b"cmyk-inks") {
-        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-        page.appearance = Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.7, 0.1, 0.1)), Paint::None, 0.0).into();
-    }
-    if bytes.starts_with(b"multiply") {
-        page.blend = vectorcraft_color::BlendMode::Multiply;
-    }
+    let page = painted_page(&mut d, bytes);
     let mut children = vec![Arc::new(page)];
     if bytes.starts_with(b"multiply many") || bytes.starts_with(b"shadowed many") {
         // Hidden: they count, and the art shows the same.
@@ -2566,6 +2578,41 @@ fn art_past_the_crop_counts_in_symbols_and_nested_files() {
         let bounds = painted_bounds(&d, shown).unwrap();
         assert!(bounds.contains_rect(Rect::new(10.0, 10.0, 118.0, 70.0)), "{key}: {bounds:?}");
     }
+}
+
+/// What a placed document in a symbol paints past the bounds of its file's art counts at the size that the
+/// 9-slice guides of the symbol give it, and when an effect of the instance moves it.
+#[test]
+fn art_past_the_crop_counts_as_guides_and_effects_place_it() {
+    let _serial = serial();
+    let instance_bounds = |key: &str, guides: bool, instance: Node| {
+        let d = remade(doc_with(key, b"shadowed"), |d, placed| {
+            let mut n = Arc::unwrap_or_clone(placed);
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("expected a placed document") };
+            p.bounding = true;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(n) });
+            if guides {
+                d.set_symbol_nine_slice("Card", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            }
+            instance
+        });
+        // Output reads the file.
+        render(&d, false);
+        painted_bounds(&d, d.node(NodeId(60)).unwrap()).unwrap()
+    };
+    let instance = |xf| Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf });
+
+    // The file is 80 by 40 pt at (10, 10), and its center is in the middle cell. The instance is three times
+    // as large and the outer cells keep their sizes, so the middle one is five times as large. The file covers
+    // -50 to 350 and -10 to 190, and its shadow is 14 pt right and 10 pt down at ten times the file's size.
+    let bounds = instance_bounds("past-crop-guides", true, instance(Affine::scale(3.0)));
+    assert!(bounds.contains_rect(Rect::new(-50.0, -10.0, 490.0, 290.0)), "{bounds:?}");
+
+    let mut moved = instance(Affine::IDENTITY);
+    let params = serde_json::json!({"moveH": 5});
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let bounds = instance_bounds("past-crop-moved", false, moved);
+    assert!(bounds.contains_rect(Rect::new(15.0, 10.0, 123.0, 70.0)), "moved: {bounds:?}");
 }
 
 /// A file that places itself and draws past its bounds is measured to an end.

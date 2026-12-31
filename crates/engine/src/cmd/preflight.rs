@@ -71,7 +71,8 @@ impl Session {
 
 /// Adds the statuses of the links of `art`, prepared from the document `doc`, to `statuses`, those of `doc`.
 /// An object whose file was not compared for the art keeps its status in the document, unless its file was
-/// read only for the art: the art then shows that file.
+/// read only for the art: the art then shows that file. `uncompared`, the objects of `doc` whose files were
+/// not compared, gets those that only the art has and loses those whose status the art gives.
 fn add_art_statuses(
     statuses: &mut LinkStatuses,
     doc: &Document,
@@ -86,6 +87,7 @@ fn add_art_statuses(
     for (id, status) in found {
         if !unknown.contains(&id) || read_for_art.contains(&id) {
             statuses.insert(id, status);
+            uncompared.remove(&id);
         } else if let Entry::Vacant(new) = statuses.entry(id) {
             new.insert(status);
             uncompared.insert(id);
@@ -130,7 +132,8 @@ fn check_with_plates(
     let st = s.doc()?;
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
     let scanned = Scanned { plates: &checks.changed, contents };
-    let mut uncompared = checks.pending.clone();
+    // The links whose plate files wait for their check are in `checks.pending`, whatever the art shows.
+    let mut uncompared = BTreeSet::new();
     let mut statuses = document_statuses(&st.doc, LinkBase::of(st), Some(scanned), &mut uncompared);
     let context = if output == "print" {
         let context = super::print::preflight_context(s, (!saved_scope).then_some(indices.as_slice()), cache, &checks.changed)?;
@@ -189,7 +192,7 @@ fn check_with_plates(
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
                 findings.push(f);
-            } else if uncompared.contains(&source) {
+            } else if uncompared.contains(&source) || checks.pending.contains(&source) {
                 links_unchecked += 1;
             }
         }

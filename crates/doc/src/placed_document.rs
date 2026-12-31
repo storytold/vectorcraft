@@ -1751,19 +1751,25 @@ impl ReadDocument {
         }
     }
 
-    /// How many objects the art and the symbols and patterns of the file hold, opacity-mask art included.
+    /// How many objects the art and the symbols, patterns, graph designs and stored brushes of the file
+    /// hold, opacity-mask art included.
     pub fn object_count(&self) -> usize {
         *self.caches.objects.get_or_init(|| self.art_and_resources().map(|art| art.count_with_masks()).sum())
     }
 
-    /// The art, then that of the symbols and patterns of the file.
+    /// The art, then that of the symbols, graph designs, patterns and stored brushes of the file. The read
+    /// has the art of the brushes mounted ([`Document::mounted_art`]).
     fn art_and_resources(&self) -> impl Iterator<Item = &Arc<Node>> {
         let doc = &self.doc;
-        std::iter::once(&self.art).chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art))
+        std::iter::once(&self.art)
+            .chain(doc.symbols.iter().map(|s| &s.art))
+            .chain(doc.graph_designs.iter().map(|g| &g.art))
+            .chain(doc.patterns.iter().flat_map(|p| &p.art))
+            .chain(doc.mounted_art.iter().map(|(art, _)| art))
     }
 
-    /// Visit the placed documents in the art and in the symbols and patterns of the file, opacity-mask art
-    /// included.
+    /// Visit the placed documents in the art and in the symbols, graph designs, patterns and stored brushes
+    /// of the file, opacity-mask art included.
     pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a PlacedDocument)) {
         for art in self.art_and_resources() {
             walk_all(art, &mut |n| {

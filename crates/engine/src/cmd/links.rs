@@ -915,7 +915,7 @@ pub(crate) mod test_clock {
 
 /// The web build has no file times.
 #[cfg(target_arch = "wasm32")]
-fn settled(modified: Option<u64>) -> Option<u64> {
+pub(crate) fn settled(modified: Option<u64>) -> Option<u64> {
     modified
 }
 

@@ -23595,7 +23595,9 @@ and those on a fill or stroke of a symbol instance keep `random` on, and can giv
 Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
 limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
-the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
+the row of a file that it places. `effect.expandAppearance` and legacy `.ai` export give the warning when such a blend is
+in a pattern, symbol or graph design of a file that joins the document with the expanded art. Expanding an envelope
+around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with

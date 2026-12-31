@@ -5251,7 +5251,10 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
 /// ([`reach_past_scaled_art`]). The art made of the symbol instances in it counts toward the limit of the
 /// measure around it ([`object_cull_bounds`]). An instance past that limit is measured where it is
 /// placed, with its own effects and the reach kept for its symbol, so a reach kept after the limit was
-/// passed still leaves room for what the art paints.
+/// passed still leaves room for what the art paints. When `culls`, art with a file that draws past its box
+/// is also measured as the symbol's 9-slice guides place it ([`SymbolBoxes::place_for_reach`]), where the
+/// file can be larger than the instance's transform makes it. Past the limit on placed objects that reach is
+/// estimated from the art as it is stored.
 fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverride], strokes: f64, [m0, m1, m2, m3]: [f64; 4], culls: bool) -> f64 {
     let _shared = effects::SharedSymbolArt::enter();
     let xf = Affine::new([m0, m1, m2, m3, 0.0, 0.0]);
@@ -5259,7 +5262,29 @@ fn art_reach_past(symbols: &SymbolBoxes, symbol: &str, overrides: &[SymbolOverri
         let drawn = if culls { cull_bounds(symbols, shown) } else { unspiked_bounds(symbols, shown) };
         boxes.iter().map(|n| past_box(drawn, n.visual_bounds_with(symbols))).fold(0.0, f64::max)
     };
-    measuring_kept_art(|| symbols.measure_art(symbol, |art| reach_past_scaled_art(art, overrides, strokes, xf, past))).unwrap_or(0.0)
+    let map = if culls && draws_past_crop(symbols, symbol) { symbols.slice_map(symbol, xf) } else { None };
+    let reach = |art: &Arc<Node>| {
+        let whole = reach_past_scaled_art(art, overrides, strokes, xf, past);
+        let Some(map) = &map else { return whole };
+        let past_limit = std::cell::Cell::new(false);
+        let sliced = |shown: &Node, boxes: &[&Node]| {
+            let place = |n: &Node| if past_limit.get() { None } else { symbols.place_for_reach(map, n) };
+            match (place(shown), boxes.iter().map(|n| place(n)).collect::<Option<Vec<Node>>>()) {
+                (Some(shown), Some(boxes)) => past(&shown, &boxes.iter().collect::<Vec<_>>()),
+                _ => {
+                    past_limit.set(true);
+                    0.0
+                }
+            }
+        };
+        let placed = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, sliced);
+        if past_limit.get() {
+            let stored = reach_past_scaled_art(art, overrides, strokes, Affine::IDENTITY, past);
+            return whole.max(stored * std::f64::consts::SQRT_2 * symbols.placed_stretch(symbol, xf).max(1.0));
+        }
+        placed.max(whole)
+    };
+    measuring_kept_art(|| symbols.measure_art(symbol, reach)).unwrap_or(0.0)
 }
 
 /// Whether the art of the symbol named `name`, or the art of a symbol an instance in it shows, at
@@ -5295,7 +5320,8 @@ fn paints_past_measure(n: &Node) -> bool {
 /// effects of `n` that `r` carries, by [`cull_bounds_in`] with `after_reshape` false: the effects in
 /// the art of an instance in it are measured before that instance's own geometry effects run. With
 /// `culls`, the art is measured with the room culling leaves, and art that holds type that paints
-/// past its box ([`placed_type_reach`]) is measured too.
+/// past its box ([`placed_type_reach`]) or a file that draws past its box ([`draws_past_crop`]) is measured
+/// too.
 fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: bool) -> f64 {
     fn holds_effected_instance(n: &Node) -> bool {
         let shown = n.children().into_iter().flatten().filter(|c| c.visible);
@@ -5305,7 +5331,9 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node, culls: 
     }
     let measured = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
-            symbols.has_effects(symbol) || draws_clips_whole(symbols, n) || (culls && placed_type_reach(symbols, n) > 0.0)
+            symbols.has_effects(symbol)
+                || draws_clips_whole(symbols, n)
+                || (culls && (draws_past_crop(symbols, symbol) || placed_type_reach(symbols, n) > 0.0))
         }
         _ => vectorcraft_doc::live::is_live(n) && holds_effected_instance(r),
     };

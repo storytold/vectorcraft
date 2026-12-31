@@ -121,6 +121,48 @@ fn the_preflight_panel_leaves_a_changed_file_unchecked_until_the_look_read_it() 
     assert_eq!(preflight_links(&mut s), ["notChecked 1", "notChecked 1"]);
 }
 
+/// The Preflight panel passes a placed file in the print scope when preparing the print read and compared it,
+/// also before the look has. Screen output, which reads no file, counts it as not checked.
+#[test]
+fn the_preflight_panel_checks_a_placed_file_that_the_print_read_before_the_look() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = Folder::new("watch-preflight-print-read");
+    let (card, poster) = (dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    let [original, other] = [1_i32, 2].map(|squares| {
+        let mut d = vectorcraft_doc::Document::new(100.0, 50.0);
+        for i in 0..squares {
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0 + 10.0 * f64::from(i), 20.0));
+            let look = vectorcraft_doc::Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(RED[0], RED[1], RED[2])),
+                vectorcraft_color::Paint::None,
+                0.0,
+            );
+            let (id, layer) = (d.alloc_id(), d.layers[0].id);
+            d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, square, look)).unwrap();
+        }
+        vectorcraft_format::save_file(&d)
+    });
+    assert_ne!(original.len(), other.len(), "the sizes tell the two files apart");
+    write(&card, &original);
+    settle(&card);
+    let mut s = session();
+    place(&mut s, &card);
+    s.execute("document.save", &json!({"path": poster})).unwrap();
+
+    write(&card, &other);
+    let mut s = Session::new();
+    s.prefs.update_links = "askWhenModified".into();
+    s.execute("document.open", &json!({"path": poster})).unwrap();
+    assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"], "the document shows the preview of another file");
+
+    // The file that was placed is there again with a later time, which is no longer recent.
+    write(&card, &original);
+    let later = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+    std::fs::File::options().write(true).open(&card).unwrap().set_modified(later).unwrap();
+    assert_eq!(preflight_links(&mut s), ["notChecked 1", "passed 0"]);
+}
+
 /// A link that keeps no hash of its file is compared by the image that the file decodes to, also by the look.
 /// Another document in front meanwhile does not lose the answer.
 #[test]

@@ -447,6 +447,8 @@ std::thread_local! {
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
     pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Runs once while this thread reads the next linked file ([`read_linked_file`]).
+    static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -460,8 +462,10 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
     if p.link.hash.as_ref().is_some_and(|expected| other_file_for_output(&path, |_, read| read == expected)) {
         return None;
     }
-    // Taken before the file is read, so that a change during the read makes it out of date.
+    // Taken before the file is read, so that a change during the read makes it out of date. Its age is too:
+    // a write during a long read can give the file the same time.
     let stamp = p.link.hash.as_ref().and_then(|_| fileio::file_stamp(&path));
+    let settled = stamp.is_some_and(|(_, written)| super::super::links::settled(written).is_some());
     if let (Some(expected), Some(stamp)) = (&p.link.hash, stamp)
         && vectorcraft_doc::placed_document::skips_known_files()
         && is_other_file(&path, stamp, expected)
@@ -478,7 +482,7 @@ pub(crate) fn read_file_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         expected == fingerprint()
     });
     if let Some(stamp) = stamp.filter(|_| !same) {
-        note_other_file(&path, stamp, fingerprint());
+        note_other_file(&path, (stamp, settled), fingerprint());
     }
     same.then_some(bytes)
 }
@@ -493,10 +497,6 @@ static OTHER_FILES: Mutex<BTreeMap<String, (FileStamp, String)>> = Mutex::new(BT
 /// The most files in [`OTHER_FILES`].
 const MAX_OTHER_FILES: usize = 1024;
 
-/// How long before it is read a file has to be written, in milliseconds, for its stamp to tell a later
-/// change: file systems give two writes close together the same time.
-const SETTLED_AFTER: u64 = 2_000;
-
 /// Whether the file at `path`, which has the stamp `stamp` now, was read before with that stamp and has
 /// another fingerprint than `expected`.
 fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
@@ -504,10 +504,10 @@ fn is_other_file(path: &str, stamp: FileStamp, expected: &str) -> bool {
     files.get(path).is_some_and(|(at, hash)| *at == stamp && hash != expected)
 }
 
-/// Note that the file read at `path`, which had the stamp `stamp`, has the fingerprint `hash`.
-fn note_other_file(path: &str, stamp: FileStamp, hash: &str) {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-    let settled = stamp.1.is_some_and(|written| written.saturating_add(SETTLED_AFTER) <= now);
+/// Note that the file read at `path`, which had the stamp `stamp` before the read, has the fingerprint
+/// `hash`. `settled`: whether the stamp tells a later change, since the file was then written long enough
+/// ago ([`super::super::links::settled`]). The file is not noted without that.
+fn note_other_file(path: &str, (stamp, settled): (FileStamp, bool), hash: &str) {
     let mut files = OTHER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
     if !settled {
         files.remove(path);
@@ -542,7 +542,12 @@ fn read_linked_file(path: &str) -> Option<Vec<u8>> {
         return None;
     }
     #[cfg(test)]
-    LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
+    {
+        LINKED_TRIES.with_borrow_mut(|tried| tried.push(path.to_owned()));
+        if let Some(run) = DURING_LINKED_READ.take() {
+            run();
+        }
+    }
     let len = fileio::file_stamp(path).map_or(0, |(len, _)| len);
     let max = file_room(len);
     let failed = || {
@@ -2731,6 +2736,45 @@ mod tests {
         drop(known);
         replace(b"other", 1_000_000_020);
         assert_eq!([read_again(&shown), read_again(&shown)], [(None, 1), (None, 1)], "outside the settings");
+    }
+
+    /// A linked file that was written less than two seconds before its read began is read again for a 3D
+    /// effect's settings, also when the read ends later than that: a write during the read can give the file
+    /// the same size and time.
+    #[test]
+    fn a_file_written_just_before_a_long_read_is_read_again() {
+        use crate::cmd::links::test_clock;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const WRITTEN: u64 = 1_000_000_000_000;
+        let dir = Folder::new("replaced-long-read");
+        let path = dir.file("card.pdf");
+        let write = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_millis(WRITTEN)).unwrap();
+        };
+        let shown = PlacedDocument {
+            link: LinkInfo { hash: Some(super::hash_bytes(b"shown")), ..LinkInfo::new(path.as_str()) },
+            key: "replaced-long-read".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let _known = KnownFiles::skip();
+        for (before, kept) in [(1_999, false), (2_000, true)] {
+            write(b"other");
+            let clock = test_clock::at(WRITTEN + before);
+            super::DURING_LINKED_READ.set(Some(Box::new(|| test_clock::NOW.set(Some(WRITTEN + 10_000)))));
+            assert_eq!(super::read_file_again(&shown), None, "{before} ms: another file");
+            assert!(super::DURING_LINKED_READ.take().is_none(), "{before} ms: the clock moved during the read");
+            write(b"shown");
+            assert_eq!(super::read_file_again(&shown).is_none(), kept, "{before} ms: the same size and time");
+            drop(clock);
+        }
     }
 
     /// An image in the art of a stored brush counts as a link of the file, also when nothing is stored
