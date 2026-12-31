@@ -294,7 +294,7 @@ fn a_click_on_the_replayed_rail_runs_its_command_once() {
         let mut centers = rects.map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32));
         centers.find(|at| column.contains(*at)).unwrap_or_else(|| panic!("{label} is in the rail"))
     };
-    let mode = control(&h, "Draw Normal (Shift+D)");
+    let mode = control(&h, "Draw Normal");
     h.click(mode);
     assert_eq!(h.app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
     let (fill, stroke) = crate::panels::current_paints(&h.app);
