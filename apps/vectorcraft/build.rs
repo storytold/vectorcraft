@@ -1,5 +1,5 @@
-//! Windows only: embed the app icon and version info (VERSIONINFO) into `vectorcraft.exe`. Everywhere,
-//! fix the build's channel and the version it reports.
+//! Windows only: embed the app icon and version info (VERSIONINFO) into `vectorcraft.exe` and set the
+//! stack of its first thread. Everywhere, fix the build's channel and the version it reports.
 //!
 //! `VECTORCRAFT_BUILD_CHANNEL=nightly-v1` makes a Nightly build and needs an exact feed identity in
 //! `VECTORCRAFT_VERSION` (the shared nightly workflow's name) or `VECTORCRAFT_OVERRIDE_VERSION` (what
@@ -12,9 +12,11 @@
 
 #[path = "src/build_channel.rs"]
 mod build_channel;
+mod windows_stack;
 
 fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=windows_stack.rs");
     println!("cargo:rustc-check-cfg=cfg(vectorcraft_nightly_v1)");
     println!("cargo:rerun-if-env-changed=VECTORCRAFT_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=VECTORCRAFT_VERSION");
@@ -47,6 +49,7 @@ fn main() -> Result<(), String> {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
+    windows_stack::reserve();
     println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/vectorcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=VECTORCRAFT_REQUIRE_WINRES");
