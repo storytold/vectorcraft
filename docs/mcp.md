@@ -22327,8 +22327,9 @@ that come in. With either, a clipping layer whose bounds reach the artboard come
 artboard; other clipping layers are left out. When the copy that `links.embed` or Object › Expand makes nests too deep,
 its deepest objects are merged into the group around them, and symbol instances and pattern paints drawn too deep are
 left out, so the copy can lose art. Each gives a warning; a copy that would hold no visible object is refused. The art's
-bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add: the canvas
-draws a linked file only inside that box, and output draws what lies past it too. An SVG, DXF, DWG or HP-GL file is not
+bounds of a placed file hold its type by its layout box. For a file placed at them with `crop: "bounding"`, they leave out what the own fills, strokes and effects of a layer that does not clip add. Output
+draws what lies past that box too, and so does the canvas once the file is read; of a file of more than 5,000 objects the
+canvas draws only what is inside the box. An SVG, DXF, DWG or HP-GL file is not
 filtered by its artboard: art beside it comes in too, and its art's bounds include what a layer's own fills, strokes and
 effects add. Blend modes in a placed file reach the art below the placed document, unless it isolates blending, on the
 canvas too once the file is read; the canvas draws a file of more than 5,000 objects by itself, without that art.

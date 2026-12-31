@@ -21,7 +21,8 @@
 //! ([`crate::placed_area`]). Bitmaps drawn since a frame began are not dropped to make room for
 //! the ones it asks for, up to [`MAX_BYTES`], and a bitmap that can't be made is not asked for
 //! again. Past [`MAX_SIDE`] pixels, past [`MAX_BYTES`], and in outline, proofing and ink frames,
-//! it is drawn exactly. So is a file that was read and whose blend modes reach the art below it, up to
+//! it is drawn exactly. So is a file that was read and whose blend modes reach the art below it, or
+//! whose art draws past the bounds the placed document is cropped to ([`painted_past_crop`]), up to
 //! [`MOST_EXACT_OBJECTS`] objects ([`draws_past_bitmap`]): its bitmap shows until it is read. An
 //! outline frame draws only its box, crossed from corner to corner, unless Document Setup → Show
 //! Images in Outline Mode is on.
@@ -2276,17 +2277,84 @@ struct PastBitmap {
     inputs: PastInputs,
     /// Blend modes that reach the art below the placed document.
     blends: bool,
+    /// The frame of the file, and what its art paints when that reaches past the frame and the placed
+    /// document is cropped to it ([`painted_past_crop`]).
+    frame: Rect,
+    painted: Option<Rect>,
 }
 
-/// The plug-in revision, the layout inputs, and for a file that places others the revision of the files
-/// read.
-type PastInputs = (u64, u64, Option<u64>);
+/// The plug-in revision, the layout inputs, for a file that places others the revision of the files
+/// read, and whether the placed document is cropped to the bounds of the art.
+type PastInputs = (u64, u64, Option<u64>, bool);
 
 impl PastBitmap {
     /// Does it change how `n`, which shows the file, draws?
     fn shows_in(&self, n: &Node) -> bool {
-        self.blends && !n.isolate
+        (self.blends && !n.isolate) || self.painted.is_some()
     }
+}
+
+thread_local! {
+    /// The files whose art this thread is measuring ([`measured_past_crop`]): a file can place itself.
+    static MEASURED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
+}
+
+/// The key of a file in [`MEASURED`] while its art is measured.
+struct Measuring;
+
+impl Measuring {
+    /// `None` while the art of the file under `key` is being measured.
+    fn begin(key: &str) -> Option<Self> {
+        MEASURED.with_borrow_mut(|files| {
+            let new = !files.iter().any(|k| k == key);
+            new.then(|| {
+                files.push(key.to_owned());
+                Self
+            })
+        })
+    }
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        MEASURED.with_borrow_mut(Vec::pop);
+    }
+}
+
+/// What the art of `p`'s file, which `doc` shows, paints when `p` is cropped to the bounds of its art
+/// and the art reaches past them, in the coordinates that `p` is placed in: those bounds leave out what
+/// the own fills, strokes and effects of a layer that does not clip add. `None` when nothing does, in
+/// Outline view, before the file is read, and for one of more than [`MOST_EXACT_OBJECTS`] objects, which
+/// stays drawn from its bitmap.
+pub(crate) fn painted_past_crop(doc: &Document, p: &PlacedDocument) -> Option<Rect> {
+    if !p.bounding || doc.images.is_empty() || LayerMode::now().is_some_and(|m| m.outline) {
+        return None;
+    }
+    let past = match read_in(doc, p) {
+        Some(read) => past_bitmap(p, &read),
+        None => lock(&PAST_BITMAPS).get(&p.key).cloned()?,
+    };
+    Some(p.art_xf(past.frame)?.transform_rect_bbox(past.painted?))
+}
+
+/// What the art of `read`, `p`'s file, paints when that reaches past the frame. Only the own fills,
+/// strokes and effects of a layer and the files placed in the file do. `None` while the art is being
+/// measured.
+fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<Rect>> {
+    let paints = |n: &Node| !n.clips() && crate::effects::has_container_appearance(n);
+    let own = paints(&read.art) || read.art.children().is_some_and(|c| c.iter().any(|c| paints(c)));
+    if !own && !read.places_files() {
+        return Some(None);
+    }
+    let _measuring = Measuring::begin(&p.key)?;
+    // What is found is kept for Preview.
+    let _preview = LayerMode::now().filter(|m| m.outline).map(|m| LayerMode { outline: false, ..m }.enter());
+    let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
+    let symbols = read.doc.symbol_boxes();
+    let measure = || crate::effects::measuring_effects(|| crate::brush_fx::cull_bounds(&symbols, &read.art));
+    let painted = crate::brush_fx::with_brush_art(measure);
+    // A hundredth of a point is far below what a screen shows.
+    Some(painted.filter(|b| b.is_finite() && !read.frame.inflate(0.01, 0.01).contains_rect(*b)))
 }
 
 /// The [`PastBitmap`] of the files looked at last, by key, up to [`PAST_BITMAPS_KEPT`]: it also tells of a
@@ -2304,7 +2372,7 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
 /// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
-    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision);
+    let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
     let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
     if let Some(known) = lock(&PAST_BITMAPS).get(&p.key).filter(current) {
@@ -2312,7 +2380,11 @@ fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     }
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
-    let found = PastBitmap { read: source.clone(), inputs, blends };
+    let measured = if few && p.bounding { measured_past_crop(p, read) } else { Some(None) };
+    let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten() };
+    if measured.is_none() || crate::effects::render_allowance::refused() {
+        return found;
+    }
     let mut known = lock(&PAST_BITMAPS);
     if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&p.key) {
         known.clear();

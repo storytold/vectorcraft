@@ -2554,7 +2554,8 @@ fn measured_cull_bounds_in(
     if work.letters.get() && (outline_view() || sizes_image(n)) {
         return work.without_letters(|| cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work));
     }
-    if let Some(b) = live_brush_bounds(symbols, n, after_reshape, painted_results, work) {
+    let special = live_brush_bounds(symbols, n, after_reshape, painted_results, work);
+    if let Some(b) = special.or_else(|| past_crop_bounds(symbols, n, after_reshape, painted_results, work)) {
         return b;
     }
     let inner = |c: &Node| cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
@@ -3097,6 +3098,37 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
         });
     let bounds = craft_geom::union_opt(frame, extent)?;
     placement_extent_bounds(symbols, n, bounds, after_reshape, work)
+}
+
+/// Does the art of the symbol named `name`, or of a symbol it shows, hold a placed document whose file's
+/// art draws past its box ([`crate::placed_document::painted_past_crop`])? None does in Outline view.
+fn draws_past_crop(symbols: &SymbolBoxes, name: &str) -> bool {
+    let doc = symbols.document();
+    // The answer for Preview is kept for `symbols`, which an outline frame can use too.
+    if crate::placed_document::LayerMode::now().is_some_and(|m| m.outline) {
+        return false;
+    }
+    let past = |c: &Node| matches!(&c.kind, NodeKind::PlacedDocument(p) if crate::placed_document::painted_past_crop(doc, p).is_some());
+    !doc.images.is_empty() && symbol_art_holds(symbols, name, "past crop", &past)
+}
+
+/// What culling leaves for placed document `n` whose file's art draws past its box
+/// ([`crate::placed_document::painted_past_crop`]), with the reach of its own effects. `None` for other
+/// objects, for one whose effect draws other art, which is measured by that art, and in the measures of
+/// output, which look at the art itself.
+fn past_crop_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, painted_results: bool, work: &OutputWork) -> Option<Option<Rect>> {
+    let NodeKind::PlacedDocument(p) = &n.kind else { return None };
+    let other_art = effects::has_outer_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_revolve(n)
+        || effects::has_solid(n);
+    if painted_results || work.drawn || work.letters.get() || other_art {
+        return None;
+    }
+    let past = crate::placed_document::painted_past_crop(symbols.document(), p)?;
+    let bounds = plain_cull_bounds(symbols, n).map_or(past, |b| b.union(past));
+    Some(placement_extent_bounds(symbols, n, bounds, after_reshape, work))
 }
 
 fn placement_extent_bounds(symbols: &SymbolBoxes, n: &Node, bounds: Rect, after_reshape: bool, work: &OutputWork) -> Option<Rect> {
@@ -5193,7 +5225,8 @@ fn art_effects_reach_in(symbols: &SymbolBoxes, n: &Node, culls: bool, baked: boo
         };
     }
     // In Preview too, a layer in the art whose own Preview is off draws the members of its clips whole.
-    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) {
+    // A file placed in the art can draw past its box ([`past_crop_bounds`]).
+    if !symbols.has_effects(symbol) && !draws_clips_whole(symbols, n) && !(culls && draws_past_crop(symbols, symbol)) {
         return 0.0;
     }
     let measure = |strokes: f64, linear: [f64; 4]| {

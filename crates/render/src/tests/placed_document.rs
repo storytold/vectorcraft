@@ -28,11 +28,16 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
         ("inner-extent", b"bad".as_slice())
     } else if bytes.ends_with(b"moved") {
         ("inner-moved", b"moved inner page".as_slice())
+    } else if bytes.ends_with(b"shadowed") {
+        ("inner-shadowed", b"shadowed".as_slice())
     } else {
         ("inner-extent", b"tall".as_slice())
     };
     d.images.insert(key.into(), ImageBlob::new("application/json", inner.to_vec()));
     let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
+    if let NodeKind::PlacedDocument(p) = &mut art.kind {
+        p.bounding = bytes.ends_with(b"shadowed");
+    }
     if bytes.ends_with(b"moved") {
         art = reshaped(Arc::new(art), "effect");
     }
@@ -205,7 +210,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         page.blend = vectorcraft_color::BlendMode::Multiply;
     }
     let mut children = vec![Arc::new(page)];
-    if bytes.starts_with(b"multiply many") {
+    if bytes.starts_with(b"multiply many") || bytes.starts_with(b"shadowed many") {
         // Hidden: they count, and the art shows the same.
         let mut hidden = Node::group(NodeId(20), vec![]);
         hidden.visible = false;
@@ -330,6 +335,13 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
         children.push(Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(me)))));
+    }
+    if bytes.starts_with(b"shadowed") || bytes.starts_with(b"loop shadowed") {
+        // A layer with a drop shadow of its own.
+        let mut layer = Node::group(NodeId(19), children);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        children = vec![Arc::new(layer)];
     }
     if bytes.ends_with(b"clipped") {
         let mut c = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
@@ -2489,6 +2501,88 @@ fn on_screen_art_in_a_placed_file_blends_with_the_art_below() {
         vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
         assert_eq!(shown().pixel(50, 30), on_screen, "{bytes}: after the read was let go");
     }
+}
+
+/// On screen, the drop shadow of a layer of a file placed at its art's bounds draws past the box of the
+/// placed document, as in output, and the area to draw again once the file is read holds it, also after
+/// the read is let go. A file with more objects than a frame draws exactly is cut to its box.
+#[test]
+fn on_screen_the_shadow_of_a_layer_draws_past_a_file_cropped_to_its_art() {
+    let _serial = serial();
+    // Below the box, which ends at y 50, and beside the objects, whose shadow is 20 pt lower.
+    let (x, y) = (60, 60);
+    let dark = |r: &Rendered| r.pixel(x, y)[0] < 64;
+    for (bytes, on_screen) in [("shadowed", true), ("shadowed many", false)] {
+        let key = format!("past-crop {bytes}");
+        let d = remade(doc_with(&key, bytes.as_bytes()), |_, placed| {
+            let mut n = Arc::unwrap_or_clone(placed);
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("expected a placed document") };
+            p.bounding = true;
+            n
+        });
+        let shown = || {
+            render(&d, true);
+            settle();
+            render(&d, true)
+        };
+        let area = || {
+            let Changed::Area(area) = placed_area(&d, &std::iter::once(key.clone()).collect()) else { panic!("an area") };
+            area.contains(craft_geom::Point::new(f64::from(x), f64::from(y)))
+        };
+        let output = render(&d, false);
+        assert!(dark(&output), "{bytes}: output draws the shadow");
+        let canvas = shown();
+        assert_eq!((dark(&canvas), area()), (on_screen, on_screen), "{bytes}: the canvas");
+        assert_eq!(canvas.pixels == output.pixels, on_screen, "{bytes}: the whole canvas");
+        vectorcraft_doc::placed_document::with_previews(|| drop(d.with_placed_art()));
+        assert_eq!(area(), on_screen, "{bytes}: the area after the read was let go");
+        assert_eq!(dark(&shown()), on_screen, "{bytes}: the canvas after the read was let go");
+    }
+}
+
+/// What a placed document paints past the bounds of its file's art counts in a symbol instance that shows
+/// it, and when a file placed in the file paints it.
+#[test]
+fn art_past_the_crop_counts_in_symbols_and_nested_files() {
+    let _serial = serial();
+    for (key, bytes, in_symbol) in [
+        ("past-crop-symbol", "shadowed", true),
+        ("past-crop-nested", "nested-extent shadowed", false),
+        ("past-crop-nested-symbol", "nested-extent shadowed", true),
+    ] {
+        let d = remade(doc_with(key, bytes.as_bytes()), |d, placed| {
+            let mut n = Arc::unwrap_or_clone(placed);
+            let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("expected a placed document") };
+            p.bounding = true;
+            if !in_symbol {
+                return n;
+            }
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(n) });
+            Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY })
+        });
+        // Output reads the files.
+        assert!(render(&d, false).pixel(60, 60)[0] < 64, "{key}: output draws the shadow");
+        let shown = d.node(NodeId(if in_symbol { 60 } else { 50 })).unwrap();
+        let bounds = painted_bounds(&d, shown).unwrap();
+        assert!(bounds.contains_rect(Rect::new(10.0, 10.0, 118.0, 70.0)), "{key}: {bounds:?}");
+    }
+}
+
+/// A file that places itself and draws past its bounds is measured to an end.
+#[test]
+fn a_file_that_places_itself_is_measured_past_its_crop() {
+    let _serial = serial();
+    let key = "past-crop-loop";
+    let d = remade(doc_with(key, b"loop shadowed"), |_, placed| {
+        let mut n = Arc::unwrap_or_clone(placed);
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("expected a placed document") };
+        p.bounding = true;
+        n
+    });
+    parse_file(&d, d.node(NodeId(50)).unwrap());
+    let bounds = painted_bounds(&d, d.node(NodeId(50)).unwrap()).unwrap();
+    // The shadow is 14 pt to the right and 10 pt down in the file, which shows at twice its size.
+    assert!(bounds.contains_rect(Rect::new(10.0, 10.0, 118.0, 70.0)), "{bounds:?}");
 }
 
 /// A file placed in a file that an effect shows is read in the background as well, also when the
