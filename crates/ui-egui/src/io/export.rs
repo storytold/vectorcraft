@@ -401,7 +401,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                     }
                     // Staged for the question's OK, which writes the document as this export has it.
                     let mut batch = OutputBatch::streaming(stream);
-                    batch.own_file = own_file.clone().answered();
+                    batch.own_files = vec![own_file.clone().answered()];
                     let enc = checking_type_edges(type_edges, || {
                         with_trim_inner_lobes(trim_inner_lobes, || {
                             batch.push_with(&path, |w| {
@@ -470,7 +470,8 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
                 out["files"] = json!(files);
             }
             if let Some((at, p)) = late {
-                let mut batch = OutputBatch { written: at, own_file: own_file.answered(), ..OutputBatch::default() };
+                // The answer is about the file at `p` alone.
+                let mut batch = OutputBatch { written: at, own_files, ..OutputBatch::default() };
                 for (p, bytes) in &named {
                     batch.push(p, bytes)?;
                 }
@@ -578,7 +579,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             }
             Ok(r)
         };
-        let Some(batch) = staged else { return finish(app, r) };
+        let Some(mut batch) = staged else { return finish(app, r) };
         let then = move |app: &mut VectorcraftApp, written: Option<u64>| {
             let mut r = r;
             if let Some(out) = r.as_object_mut() {
@@ -588,7 +589,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             finish(app, r)
         };
         let note = committed_note(batch.written());
+        let agreed = replaces.clone();
         let resume = move |app: &mut VectorcraftApp| {
+            batch.approve(&agreed);
             let asking = ReplaceAsk::new(app, "");
             batch.write_numbered(app, asking, export_as_scope, then).inspect_err(|e| report_write_error(app, true, &failed, e))
         };
@@ -2111,7 +2114,9 @@ pub(crate) struct OutputBatch {
     reply: Value,
     written: usize,
     engine_fallback: bool,
-    own_file: OwnTarget,
+    /// The document's own file as each of `files` is compared with it, in their order. Empty for a batch that
+    /// compares nothing.
+    own_files: Vec<OwnTarget>,
     /// The host's streaming writer, for files that are replaced without being read back whole.
     stream: Option<SharedStreamFn>,
 }
@@ -2140,6 +2145,16 @@ impl OutputBatch {
         self.reply = reply;
     }
 
+    /// Notes that a person just agreed to replace the files at `agreed` ([`OwnTarget::approve`]).
+    fn approve(&mut self, agreed: &[String]) {
+        let agreed: std::collections::HashSet<&String> = agreed.iter().collect();
+        for ((path, _, _), own_file) in self.files.entries.iter().zip(&mut self.own_files) {
+            if agreed.contains(path) {
+                own_file.approve(path);
+            }
+        }
+    }
+
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
         validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
@@ -2151,8 +2166,9 @@ impl OutputBatch {
             cancel::check().map_err(|e| e.to_string())?;
             let path = &paths[self.written];
             vectorcraft_engine::file_access::check_write(path)?;
+            let own_file = self.own_files.get(self.written).cloned().unwrap_or_default();
             if let Some(stream) = self.stream.as_ref().filter(|_| !rules.creates(path)) {
-                if !self.files.stream_over(self.written, stream, rules, &self.own_file)? {
+                if !self.files.stream_over(self.written, stream, rules, &own_file)? {
                     return Ok(json!({"replaces": [path]}));
                 }
                 self.written += 1;
@@ -2168,9 +2184,10 @@ impl OutputBatch {
             } else if rules.asks(path) {
                 return Ok(json!({"replaces": [path]}));
             } else {
-                write(path, &bytes)
+                own_file.check(path).map_err(|e| e.to_string())?;
+                own_file.replacing(path, || write(path, &bytes))
             };
-            self.own_file.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
+            own_file.written_after(path, written.is_ok(), || Some(content_digest(&bytes)));
             written.map_err(|e| export_write_error(path, e))?;
             self.written += 1;
         }
@@ -2205,11 +2222,13 @@ impl OutputBatch {
         if replaces.is_empty() {
             return then(app, written);
         }
+        let agreed = replaces.clone();
         asking.ask_noting(
             app,
             &replaces,
             committed_note(self.written),
             Box::new(move |app| {
+                self.approve(&agreed);
                 let asking = ReplaceAsk::new(app, "");
                 self.write_numbered(app, asking, scope, then)
             }),

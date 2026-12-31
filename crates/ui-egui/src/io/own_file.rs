@@ -120,6 +120,17 @@ impl OwnTarget {
         Self { unasked: false, ..self }
     }
 
+    /// Notes that a person just agreed to replace the file at `path`: the version there now may be replaced, a
+    /// later one not.
+    pub(super) fn approve(&mut self, path: &str) {
+        if let Some(file) = self.file_at(path) {
+            self.approved = OwnFile::now(file.path());
+        }
+        if self.reached.as_ref().is_some_and(|(reached, _)| reached == path) {
+            self.reached = OwnFile::now(path).map(|now| (path.to_string(), now));
+        }
+    }
+
     /// Notes that bytes with the SHA-256 `digest` were written to the file at `path`.
     fn written(&self, path: &str, digest: impl FnOnce() -> Option<[u8; 32]>) {
         if let Some(file) = self.file_at(path)

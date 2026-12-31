@@ -1937,6 +1937,46 @@ fn an_export_of_several_artboards_keeps_a_file_put_in_the_place_of_a_hard_link()
     std::fs::remove_dir_all(base).unwrap();
 }
 
+/// An automated export stops at a file that another program just created, and asks. The answer is about that file: a
+/// version of the document's file that another program wrote before the answer stays, although an earlier answer
+/// allowed the export to replace that file.
+#[test]
+fn an_answer_about_another_file_does_not_replace_a_later_version() {
+    const CREATED: &str = "another program's new file";
+    const LATER: &str = "a later version of the other program";
+
+    for changed in [false, true] {
+        let (mut app, tx, base) = confined("own-approved-late");
+        let [first, own] = two_artboards(&mut app, &base);
+        app.run("file.saveAs", json!({"path": own, "options": {}})).unwrap();
+        later_frames(&mut app);
+        let saved = std::fs::read(&own).unwrap();
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| Path::new(p).exists()));
+        let created = first.clone();
+        app.services.write = Some(Box::new(move |p, b| {
+            if Path::new(p) == created && !created.exists() {
+                std::fs::write(&created, CREATED).map_err(|e| e.to_string())?;
+            }
+            fileio::write_file(p, b).map_err(|e| e.to_string())
+        }));
+        let params = json!({"path": base.join("out/doc.svg"), "artboards": [0, 1]});
+        let reply = request(&mut app, &tx, "engine.execute", json!({"command": "file.exportAs", "params": params}));
+        assert_eq!(reply["result"]["pending"], crate::dialogs::confirm::REPLACE_FILES, "{reply}");
+        assert!(!first.exists(), "the first question is about the document's file");
+        person_confirms(&mut app, &[]);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), CREATED, "the export stops at the new file");
+        assert_eq!(std::fs::read(&own).unwrap(), saved, "the document's file is not written yet");
+        if changed {
+            std::fs::write(&own, LATER).unwrap();
+        }
+        person_confirms(&mut app, &[]);
+        assert_ne!(std::fs::read_to_string(&first).unwrap(), CREATED, "the answer replaces the new file");
+        let there = std::fs::read(&own).unwrap();
+        assert_eq!((there == LATER.as_bytes(), there == saved), (changed, false), "{}", app.ui.status);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
 /// Queued work of another document that asks something comes to the front while a command waits for the files of its own
 /// document. The command still runs for the document that was in front.
 #[test]
