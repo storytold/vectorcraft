@@ -930,7 +930,7 @@ pub const THAI_VARIABLE_FAMILY: &str = "Thaivaritest Sans";
 pub fn thai_variable_font(varies: bool) -> Option<Vec<u8>> {
     // The same glyph ids: both are Source Sans 3 Regular.
     let thai = thai_mark_font()?;
-    let cmap = skrifa::FontRef::new(&thai).ok()?.table_data(Tag::new(b"cmap"))?.as_bytes().to_vec();
+    let cmap = skrifa::FontRef::new(&thai).ok()?.table_data(skrifa::Tag::new(b"cmap"))?.as_bytes().to_vec();
     let mut changes: Vec<(&[u8; 4], Option<Vec<u8>>)> = vec![(b"cmap", Some(cmap))];
     if varies {
         let mut gdef = vec![0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18];
