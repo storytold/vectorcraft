@@ -5638,6 +5638,30 @@ fn a_turned_objects_centre_point_stays_put() {
     assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
 }
 
+/// The center point of a selected symbol instance is found again without measuring the symbol's art
+/// again.
+#[test]
+fn a_symbol_instances_center_point_keeps_the_measurements_of_its_art() {
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+    let (mut d, rect) = doc_with_live_rect();
+    let art = d.remove(rect).unwrap();
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+    let id = d.alloc_id();
+    let mut n = vectorcraft_doc::Node::new(id, NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    n.edit_attrs(|a| a.show_center = Some(true));
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let before = vectorcraft_doc::art_boxes_measured();
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    let first = vectorcraft_doc::art_boxes_measured();
+    assert!(first > before, "the first time measures the art");
+    assert_eq!(shown_centers(&c), [(id, Point::new(150.0, 150.0))]);
+    assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the second time uses the kept measurements");
+}
+
 /// The center point of an object inside a turned blend key takes a press where the key is drawn.
 #[test]
 fn the_center_point_of_an_object_in_a_turned_blend_key_is_where_it_is_drawn() {

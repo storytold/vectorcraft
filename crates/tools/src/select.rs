@@ -1506,8 +1506,11 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
 }
 
 fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
-    let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
-    cx.selection.objects.iter().copied().filter_map(move |id| shown_center_of(cx, id, &symbols, &editable).map(|c| (id, c)))
+    let (boxes, editable) = (cx.doc.node_boxes(), cx.doc.editable());
+    cx.selection.objects.iter().copied().filter_map(move |id| {
+        let node = cx.doc.node(id).filter(|n| n.shows_center())?;
+        shown_center_of(cx, id, boxes.of(node), &editable).map(|c| (id, c))
+    })
 }
 
 /// Where object `id`'s center point is drawn, when it shows one (Attributes panel › Show Center)

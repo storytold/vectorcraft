@@ -306,7 +306,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     if hidden(app, st) {
         return out;
     }
-    let (sel, symbols, hides) = (&st.selection, st.doc.symbol_boxes(), view_hides(app));
+    let (sel, boxes, hides) = (&st.selection, st.doc.node_boxes(), view_hides(app));
     let color_of = |id: NodeId| c32(st.doc.layer_color(id));
     if too_big(app, st) {
         // The cache is warmed by `show`; a test or a miss measures again.
@@ -321,7 +321,7 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
         for id in &sel.objects {
             let Some(node) = drawn_object(&st.doc, *id) else { continue };
             // Linked images and placed documents are also crossed from corner to corner.
-            for path in [node_outline(&node, &symbols, hides), linked_crosses(&node, hides)] {
+            for path in [node_outline(&node, boxes.of(&node), hides), linked_crosses(&node, hides)] {
                 if !path.elements().is_empty() {
                     group(&mut out, color_of(*id)).paths.push(path);
                 }
@@ -333,9 +333,9 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
     }
     if let Some((key, node)) = sel.key.and_then(|key| Some((key, drawn_object(&st.doc, key)?))) {
         let path = if too_many_anchors([&*node], hides) {
-            node.geometric_bounds_with(&symbols).map(bounds_path)
+            node.geometric_bounds_with(boxes.of(&node)).map(bounds_path)
         } else {
-            Some(node_outline(&node, &symbols, hides))
+            Some(node_outline(&node, boxes.of(&node), hides))
         };
         if let Some(path) = path {
             group(&mut out, color_of(key)).key = Some(path);
@@ -838,12 +838,12 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     if hidden(app, st) || too_big(app, st) {
         return out;
     }
-    let symbols = st.doc.symbol_boxes();
+    let boxes = st.doc.node_boxes();
     for id in &st.selection.objects {
         let Some(node) = drawn_object(&st.doc, *id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
-            && let Some(c) = node.center_point_with(&symbols)
+            && let Some(c) = node.center_point_with(boxes.of(&node))
         {
             out.centers.push((c, color));
         }
@@ -853,8 +853,9 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
             out.origins.push((tx.xf * Point::ZERO, color));
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &node.kind
+            && let symbols = boxes.of(&node)
             && symbols.symbol(symbol).is_some()
-            && let Some(at) = st.doc.instance_registration_point(&node, &symbols)
+            && let Some(at) = st.doc.instance_registration_point(&node, symbols)
         {
             out.registrations.push((at, Color32::BLACK));
         }
@@ -1669,7 +1670,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         && !app.ui.find_replace_art_panel.highlighted_ids.is_empty()
     {
         let hides = view_hides(app);
-        let symbols = st.doc.symbol_boxes();
+        let boxes = st.doc.node_boxes();
         let resolved: Vec<_> = app
             .ui
             .find_replace_art_panel
@@ -1681,13 +1682,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         let mut combined = craft_geom::BezPath::new();
         if too_many_anchors(resolved.iter().map(|n| &**n), hides) {
             for node in &resolved {
-                if let Some(b) = node.geometric_bounds_with(&symbols) {
+                if let Some(b) = node.geometric_bounds_with(boxes.of(node)) {
                     combined.extend(bounds_path(b));
                 }
             }
         } else {
             for node in &resolved {
-                combined.extend(node_outline(node, &symbols, hides));
+                combined.extend(node_outline(node, boxes.of(node), hides));
             }
         }
         if !combined.elements().is_empty() {
