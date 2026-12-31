@@ -926,6 +926,23 @@ fn reid_gives_fresh_ids() {
     assert!(!ids.contains(&a) && !ids.contains(&b));
 }
 
+/// A copy of a frame whose first paragraph goes on from another frame starts its own, without the character
+/// a repeat mark there stands for. A copy stored as art keeps both.
+#[test]
+fn a_copied_frame_has_a_repeat_mark_character_only_with_its_continued_paragraph() {
+    let (mut d, ..) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "\u{3005}", CharStyle::default());
+    (frame.first_para_continues, frame.first_para_lead) = (true, Some('\u{6642}'));
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(frame)]);
+    let state = |n: &Node| match &n.children().unwrap()[0].kind {
+        NodeKind::Text(t) => (t.first_para_continues, t.first_para_lead),
+        _ => panic!("type"),
+    };
+    assert_eq!(state(&d.reid(&group)), (false, None));
+    assert_eq!(state(&d.reid_stored(&group)), (true, Some('\u{6642}')));
+}
+
 /// A copy of an Image Trace object records the copies of the objects its trace made, nested ones
 /// included, and not the copy of an object added to it later.
 #[test]

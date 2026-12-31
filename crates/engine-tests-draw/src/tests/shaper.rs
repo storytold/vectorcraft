@@ -144,12 +144,14 @@ fn a_shaper_groups_sources_group_stays_at_the_bottom_of_the_group() {
     }
     assert_eq!(s.doc().unwrap().doc, doc);
 
+    let steps = s.doc().unwrap().history.undo.len();
     for (command, params) in [
         ("layer.move", json!({"ids": [first.0], "target": held.0, "place": "below"})),
         ("node.move", json!({"id": first.0, "parent": g.0, "index": 0})),
     ] {
         s.execute(command, &params).unwrap();
         assert_eq!(rows(&s), before, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
     }
 }
 

@@ -792,11 +792,16 @@ fn select_midpoint(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectMidpoint", json!({ "index": i })).ok();
 }
 
-/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked, unless the proxy in
-/// front shows the default paint of the active painting tool. The ramp shows no diamonds while it cannot.
+/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked or for a freeform gradient,
+/// unless the proxy in front shows the default paint of the active painting tool. The ramp shows no diamonds while it
+/// cannot.
 fn midpoint_selectable(app: &VectorcraftApp) -> bool {
     let s = &app.session;
-    s.tool_paints(!s.fill_active) || !s.active().is_some_and(|st| st.selection.symbol_part.is_some())
+    if s.tool_paints(!s.fill_active) {
+        return true;
+    }
+    let symbol_part = s.active().is_some_and(|st| st.selection.symbol_part.is_some());
+    !symbol_part && current(app).is_none_or(|g| g.gradient.kind != GradientKind::Freeform)
 }
 
 /// A colour dropped on the ramp: recolours stop `on` (fully opaque), or adds an opaque stop of

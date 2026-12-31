@@ -603,6 +603,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
     refuse_on_locked_artboard(d, &hidden, C)?;
     let ((), wrap_dropped) = with_dropped(|| {
+        // test-lint: allow kept-box no envelope holds a layer
         s.edit("Flatten Artwork", |d, sel| {
             // Hidden layers are discarded with their guides.
             d.remove_many(&hidden)?;
@@ -683,6 +684,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (releasable_objects(n).cloned().collect(), false)
     };
+    // Whether a guide in the group has the group's text wrap options too, as its clipping path does.
+    let guides_too = n.holds_only_guides() || n.clipping_path_index().is_some();
     let ids: Vec<NodeId> = objects.iter().map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
@@ -725,7 +728,10 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                     // Copies of the objects below and itself; the top layer keeps the originals.
                     let all = originals.get(..=k).unwrap_or_default();
                     let all = if k == last { all.to_vec() } else { d.reid_connector_parts(all).into_iter().map(Arc::new).collect() };
-                    all.into_iter().enumerate().map(|(i, o)| built(o, wraps && i < k)).collect()
+                    // A guide among artwork has its own options, which the group did not give it.
+                    let given = |o: &Node| wraps && (guides_too || !o.holds_only_guides());
+                    let again = all.iter().enumerate().map(|(i, o)| i < k && given(o)).collect::<Vec<_>>();
+                    all.into_iter().zip(again).map(|(o, again)| built(o, again)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };
