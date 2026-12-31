@@ -2497,6 +2497,68 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
     }
 }
 
+/// An envelope maps from the square that stands for a symbol instance, here past the top left corner of the
+/// other object in it. Print gives the instance its art, and the envelope still maps from the box that it has
+/// on the canvas, on the page and in a symbol, also for instances in perspective and with a 3D effect.
+#[test]
+fn simulated_character_outlines_keep_the_box_an_envelope_maps_from() {
+    use vectorcraft_doc::live::envelope_source;
+    use vectorcraft_render::effects::{EXTRUDE, expanded_live_group, new_effect};
+
+    fn envelope_in(doc: &Document) -> Node {
+        let mut found = None;
+        doc.layers[0].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Envelope { .. }) {
+                found = Some(n.clone());
+            }
+        });
+        found.expect("the envelope stays live")
+    }
+    let cases = [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true)];
+    for (projected, solid, in_symbol) in cases {
+        let case = format!("projected: {projected}, solid: {solid}, in a symbol: {in_symbol}");
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Envelope chip", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(chip)]);
+        define(&mut doc, "Chip", art);
+        let mut placed = instance(&mut doc, "Chip instance", "Chip", Affine::IDENTITY);
+        if projected {
+            attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        }
+        if solid {
+            placed.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+        }
+        let anchor = patch(&mut doc, "Warp bounds", Color::BLACK, Rect::new(0.0, 0.0, 200.0, 80.0));
+        let envelope = print_envelope(&mut doc, vec![Arc::new(anchor), Arc::new(placed)], 55.0);
+        let drawn = |doc: &Document, envelope: &Node| {
+            let art = expanded_live_group(Some(doc), envelope);
+            named(&art, "Envelope chip").expect("the symbol art").geometric_bounds().unwrap()
+        };
+        let source = envelope_source(&envelope).unwrap().bounds;
+        assert!(source.x0 < -5.0 && source.y0 < -5.0, "{case}: the square is past the other object: {source:?}");
+        let shown = (!solid).then(|| drawn(&doc, &envelope));
+        if in_symbol {
+            define(&mut doc, "Artwork", envelope);
+            let outer = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            insert(&mut doc, outer);
+        } else {
+            insert(&mut doc, envelope);
+        }
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Envelope chip").is_some(), "{case}: print replaces the instance with its art");
+        let envelope = envelope_in(&doc);
+        let kept = envelope_source(&envelope).unwrap().bounds;
+        let same = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().map(|d| d.abs()).fold(0.0, f64::max) < 0.05;
+        assert!(same(kept, source), "{case}: {kept:?} in print, {source:?} on the canvas");
+        if let Some(shown) = shown {
+            let printed = drawn(&doc, &envelope);
+            assert!(same(printed, shown), "{case}: {printed:?} in print, {shown:?} on the canvas");
+        }
+    }
+}
+
 /// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
 /// their solids from the art on the plane, as groups with that effect do.
 #[test]

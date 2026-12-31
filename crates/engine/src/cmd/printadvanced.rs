@@ -840,13 +840,17 @@ impl<'a> CharacterOutlines<'a> {
         if painted { Ok(()) } else { Err(self.row_effect_error()) }
     }
 
+    /// [`Self::replace`] the members of `node`. An envelope keeps mapping from the box of the objects it holds,
+    /// as their outlines and symbol art can have another one.
     fn replace_children(&self, node: &mut Node, placed: &mut Document, depth: usize, around: Surroundings) -> Result<()> {
+        let source = live::envelope_source(node);
         let clip = node.clipping_path_index();
         let _shapes = effects::TypeOnOnePath::in_members_of(node);
         let (members, _left_out) = around.in_members_of(node);
         for (_, child) in node.children_mut().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
             self.replace(child, placed, depth, members)?;
         }
+        live::keep_envelope_source(node, source);
         Ok(())
     }
 
@@ -1207,7 +1211,10 @@ impl<'a> CharacterOutlines<'a> {
         }
     }
 
+    /// [`Self::outline`] the members of `node`. An envelope keeps its source box, as in
+    /// [`Self::replace_children`].
     fn outline_children(&self, node: &mut Arc<Node>, depth: OutlineDepth, inline_depth: u32, rows: &effects::InstanceRowEffects) -> Result<()> {
+        let source = live::envelope_source(node);
         effects::unmark_empty_type_clip(node, depth.frames);
         let (frames, _left_out) = depth.frames.in_members_of(node, false);
         let depth = OutlineDepth { frames, ..depth };
@@ -1245,6 +1252,9 @@ impl<'a> CharacterOutlines<'a> {
             for (_, child) in children.iter_mut().enumerate().filter(|(i, _)| clip != Some(*i)) {
                 outline(child)?;
             }
+        }
+        if source.is_some() {
+            live::keep_envelope_source(Arc::make_mut(node), source);
         }
         Ok(())
     }
