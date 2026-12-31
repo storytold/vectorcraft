@@ -24,7 +24,7 @@ use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
-use vectorcraft_doc::live::{GradientMesh, MeshPoint, is_live};
+use vectorcraft_doc::live::{EnvelopeSource, GradientMesh, MeshPoint, envelope_source, is_live, keep_envelope_source};
 use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, joins_members, keeps_open, parts};
 use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -860,6 +860,7 @@ fn expand_selected_placed(
     }
     passes.kept.clone_from(&kept.now);
     let roots = selected_roots(s)?;
+    // test-lint: allow kept-box `expand_blends` and `expand_all`, which `expand_placed_under` calls, keep the boxes
     let in_blends = s.edit("Expand", |d, _| {
         let before = d.clone();
         let in_blends = expand_placed_under(d, &roots, left, expanded_blends, passes)?;
@@ -925,6 +926,7 @@ fn expand_selected_repeats(
             return Ok(vec![]);
         }
     }
+    // test-lint: allow kept-box `expand_repeats` keeps the boxes
     let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
         let before = d.clone();
         let linked = super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies), &mut enveloped)?;
@@ -1265,6 +1267,32 @@ fn expand_with(s: &mut Session, p: &Value, paint: Option<&mut PaintGroups<'_>>) 
     Ok(reply)
 }
 
+/// The envelopes around the objects `ids` with the boxes that they map from, inner envelopes first.
+fn envelope_boxes(d: &Document, ids: &[NodeId]) -> Vec<(NodeId, EnvelopeSource)> {
+    let mut seen = HashSet::new();
+    let mut found = vec![];
+    for id in ids {
+        for (depth, up) in d.ancestry(*id).unwrap_or_default().into_iter().enumerate() {
+            if seen.insert(up)
+                && let Some(source) = d.node(up).and_then(envelope_source)
+            {
+                found.push((depth, up, source));
+            }
+        }
+    }
+    found.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
+    found.into_iter().map(|(_, id, source)| (id, source)).collect()
+}
+
+/// Make the envelopes in `boxes` ([`envelope_boxes`]) map their contents from those boxes.
+fn keep_boxes(d: &mut Document, boxes: Vec<(NodeId, EnvelopeSource)>) {
+    for (id, source) in boxes {
+        if let Some(n) = d.node_mut(id) {
+            keep_envelope_source(n, Some(source));
+        }
+    }
+}
+
 fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'_>>) -> Result<Value> {
     let object = switch_or(p, "object", true, C)?;
     let fill = switch_or(p, "fill", true, C)?;
@@ -1279,7 +1307,11 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     let roots = selected_roots(s)?;
     discard_unused_paint(s, &roots, paint.is_some())?;
     let mut lifted = vec![];
-    if !super::dimension::with_their_art(&before, &roots).is_empty() {
+    let with_art = super::dimension::with_their_art(&before, &roots);
+    // The steps keep the boxes that the envelopes around a dimension have without it.
+    let boxes = envelope_boxes(&s.doc()?.doc, &with_art);
+    if !with_art.is_empty() {
+        // test-lint: allow kept-box the envelopes get their boxes back with the dimensions
         lifted = s.edit("Expand", |d, _| Ok(super::dimension::lift(d, &roots)))?;
     }
     let kept: Vec<NodeId> = lifted.iter().map(super::dimension::Lifted::id).collect();
@@ -1315,6 +1347,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         // An edit that expands no instance (too many objects to make, or all of them stay) is undone,
         // and the instances stay as they are.
         let mut expanded = None;
+        // test-lint: allow kept-box `expand_instances_under` keeps the boxes
         let r = s.edit("Expand", |d, _| {
             let any = super::brushsym::expand_instances_under(d, &roots, &in_blends)?;
             expanded = Some(any);
@@ -1340,6 +1373,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     if object && e.intertwines {
         let roots = selected_roots(s)?;
         refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
+        // test-lint: allow kept-box `expand_intertwines` keeps the boxes
         s.edit("Expand", |d, _| {
             let before = d.clone();
             super::intertwine::expand_intertwines(d, &roots, &stays.now, &expanded_blends, &mut left)?;
@@ -1350,6 +1384,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // The other blends, including blends in generated steps. Other art in their steps expands below.
     if object && e.blends {
         let roots = selected_roots(s)?;
+        // test-lint: allow kept-box `expand_blends` keeps the boxes
         s.edit("Expand", |d, _| {
             let before = d.clone();
             super::live::expand_blends(d, &roots, &mut left, stays.listed(), |_| true)?;
@@ -1438,6 +1473,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
                 // The dimensions put back follow what Expand made of the art they measure: a
                 // dimension whose art no longer fits its link stays where it was, no longer linked.
                 super::dimension::refresh(&before, d)?;
+                keep_boxes(d, boxes);
                 let mut ids = sel.objects.clone();
                 let again: Vec<NodeId> = kept.iter().copied().filter(|id| selected.contains(id) && !ids.contains(id)).collect();
                 ids.extend(again);
@@ -1496,6 +1532,7 @@ fn expand_selected_envelopes(
         return Ok(true);
     }
     let mut stay = vec![];
+    // test-lint: allow kept-box `expand_envelopes` keeps the boxes
     let result = s.edit("Expand", |d, _| {
         let before = d.clone();
         super::live::expand_envelopes(d, envs, &mut stay)?;
