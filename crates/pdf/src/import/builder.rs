@@ -1859,8 +1859,11 @@ impl<'p> Builder<'p> {
     }
 
     /// Does `n` show on `artboard`, or touch it? Type is measured by what it paints where that is known
-    /// ([`LineFacts::painted`]), and art without bounds counts as shown.
+    /// ([`LineFacts::painted`]), also in groups, and art without bounds counts as shown.
     pub(super) fn shows_on(&self, artboard: Rect, n: &Node) -> bool {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.is_empty() || children.iter().any(|c| self.shows_on(artboard, c));
+        }
         let on = |r| touches(r, artboard);
         crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_none_or(on)
             && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(on)

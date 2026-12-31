@@ -1274,9 +1274,9 @@ fn shown_bounds(nodes: &[Arc<Node>], outlined: &OutlinedLines) -> Option<Rect> {
     bounds.reduce(|a, b| a.union(b))
 }
 
-/// The box of the art that shows on the page after clipping ([`clip_past_page`]). Art within the
-/// page edge tolerance keeps its box. Otherwise use the area shared by `art` and `shown`, or the
-/// page's box (`shown`) if they share no area.
+/// `art`, the box of a page's art, limited to the page's box, `shown`. Type may reach past the page
+/// with its own box and not be clipped ([`clip_past_page`]). A box within the page edge tolerance is
+/// kept, and one that shares no area with the page gives `shown`.
 fn on_page(art: Rect, shown: Rect) -> Rect {
     if contains(shown.inflate(PAGE_EDGE_TOLERANCE, PAGE_EDGE_TOLERANCE), art) {
         return art;
