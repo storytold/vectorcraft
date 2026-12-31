@@ -2583,7 +2583,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     let around = crate::application_frame::reserve_around(app, ui);
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
-        let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
+        let mut area = DockArea::new(tl!("Dock"), Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
         if let Some((panel, grab)) = hand_over {
             area = area.continue_move((panel, grab));
         }

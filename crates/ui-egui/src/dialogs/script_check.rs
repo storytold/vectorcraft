@@ -22,7 +22,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     if ["path", "data", "dataBase64"].iter().any(|k| p.get(k).is_some()) {
         return check(app, p.clone());
     }
-    let request = PickRequest::open("script").filter("Scripts", scripts::EXTS);
+    let request = PickRequest::open("script").filter(file_asks::filter_name(crate::i18n::current(), "Scripts"), scripts::EXTS);
     Ok(file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Contents(files) => files.first().map(|(name, bytes)| scripts::check_bytes_params(name, bytes)),

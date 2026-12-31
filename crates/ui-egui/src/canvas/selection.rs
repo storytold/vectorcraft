@@ -1670,9 +1670,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     };
     let Some(st) = app.session.documents().get(win.0) else { return };
     if let Some((h, arrow)) = hovered {
-        HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
+        HoverOutline::new(tl!("Object highlight"), Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
         if let Some(arrow) = arrow {
-            HoverOutline::new("Type side", Some(HoverShape::Path(arrow))).color(DataColor::new(h.color)).show_at(ui, rect);
+            HoverOutline::new(tl!("Type side"), Some(HoverShape::Path(arrow))).color(DataColor::new(h.color)).show_at(ui, rect);
         }
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
@@ -1707,7 +1707,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
             }
         }
         if !combined.elements().is_empty() {
-            HoverOutline::new("Find match highlight", Some(HoverShape::Path(combined)))
+            HoverOutline::new(tl!("Find match highlight"), Some(HoverShape::Path(combined)))
                 .color(DataColor::new(Color32::from_rgb(255, 140, 0)))
                 .show_at(ui, rect);
         }
@@ -1741,7 +1741,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let registrations_visible = app.ui.screen_mode != 3;
     if !(dots.centers.is_empty() && dots.origins.is_empty() && (!registrations_visible || dots.registrations.is_empty()) && dots.key_anchor.is_none())
     {
-        SelectionDots { common: Common::new(), dots, registrations_visible }.label("Selection dots").show_at(ui, rect);
+        SelectionDots { common: Common::new(), dots, registrations_visible }.label(tl!("Selection dots")).show_at(ui, rect);
     }
     app.canvas.selection_marks = Some(marks);
 }
