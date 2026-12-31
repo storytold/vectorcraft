@@ -14,6 +14,7 @@
 //! memory budget, not an exact figure.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use craft_geom::{Affine, Anchor, PathData, SubPath};
 use serde_json::Value;
 use vectorcraft_color::{Paint, Swatch, SwatchGroup};
 
+use crate::id_index::IdHasher;
 use crate::live::{BlendSpec, EnvelopeKind};
 use crate::repeater::BackdropSample;
 use crate::repeater_template::RepeaterTemplate;
@@ -52,7 +54,7 @@ impl Document {
             return (0, 0);
         }
         let own = size_of::<Document>() + ALLOC + ARC;
-        let mut w = Walk { docs: [self, other], seen: [None, None], bytes: [own, own], counted: Default::default() };
+        let mut w = Walk { docs: [self, other], seen: [None, None], bytes: [own, own], counted: Default::default(), unentered: Default::default() };
         w.list(&self.layers, &other.layers);
         for i in 0..self.symbols.len().max(other.symbols.len()) {
             match (self.symbols.get(i), other.symbols.get(i)) {
@@ -90,9 +92,9 @@ impl Document {
                 }
             }
         }
-        let ([mut a, mut b], [in_a, in_b]) = (w.bytes, w.counted);
-        a += in_a.bytes_besides(&in_b, other);
-        b += in_b.bytes_besides(&in_a, self);
+        let ([mut a, mut b], [in_a, in_b], [rest_a, rest_b]) = (w.bytes, w.counted, w.unentered);
+        a += in_a.bytes_besides(&in_b, rest_b.into_iter().flatten().map(Arc::as_ref));
+        b += in_b.bytes_besides(&in_a, rest_a.into_iter().flatten().map(Arc::as_ref));
         a += self.lists_bytes() + self.resources_bytes(other);
         b += other.lists_bytes() + other.resources_bytes(self);
         (a, b)
@@ -188,19 +190,33 @@ struct Walk<'a> {
     /// For each side, every node the other document holds (by address), built the first time a
     /// node of that side that the other may share has no counterpart in place: then a node moved
     /// elsewhere (grouped, say) is still found shared.
-    seen: [Option<HashSet<usize>>; 2],
+    seen: [Option<HashSet<usize, AddressHasher>>; 2],
     /// For each side, what it keeps that the other doesn't, without what is in `counted`.
     bytes: [usize; 2],
     /// For each side, what the nodes entered on it can share.
     counted: [Counted; 2],
+    /// For each side, the nodes that the walk didn't enter on it, since the other side holds them too, in runs of
+    /// siblings and in the order of its document. With the nodes entered, they are all the art of that side.
+    unentered: [Vec<&'a [Arc<Node>]>; 2],
 }
+
+/// Hashes addresses.
+type AddressHasher = BuildHasherDefault<IdHasher>;
 
 /// The allocations that several nodes can share, by address, with the bytes of each: each counts
 /// once. Objects share an appearance when a graphic style is applied to them all. A path changed in
 /// one anchor shares every chunk of anchors but the one it changed, and so do paths copied from each
 /// other or to and from the outline of an envelope, whatever their ids.
 #[derive(Default)]
-struct Counted(HashMap<usize, usize>);
+struct Counted {
+    bytes: HashMap<usize, usize, AddressHasher>,
+    /// Those that both versions of an object hold in the same place, which count on neither side.
+    on_both: HashSet<usize, AddressHasher>,
+    /// The last shared appearance, so a run using it needs only one set insertion.
+    last_shared_appearance: Option<usize>,
+    /// The last shared anchor chunk, so repeated copies of a small path skip the set.
+    last_shared_chunk: Option<usize>,
+}
 
 impl Counted {
     /// From this many bytes on, what one side noted and the other didn't is looked for in the
@@ -212,17 +228,22 @@ impl Counted {
     const BYTES_PER_LOOK: usize = 16;
 
     /// The bytes that the other side doesn't hold: neither the nodes entered on it, which noted
-    /// `other`, nor its unchanged nodes, which weren't entered and are searched for in `doc`, its
-    /// document.
-    fn bytes_besides(&self, other: &Counted, doc: &Document) -> usize {
-        let mut left: HashMap<usize, usize> = self.0.iter().filter(|(at, _)| !other.0.contains_key(*at)).map(|(at, bytes)| (*at, *bytes)).collect();
+    /// `other`, nor its nodes that weren't entered, `unchanged`, which are searched.
+    fn bytes_besides<'a>(&self, other: &Counted, unchanged: impl IntoIterator<Item = &'a Node>) -> usize {
+        let mut left: HashMap<usize, usize, AddressHasher> =
+            self.bytes.iter().filter(|(at, _)| !other.bytes.contains_key(*at)).map(|(at, bytes)| (*at, *bytes)).collect();
+        if !left.is_empty() {
+            for at in &self.on_both {
+                left.remove(at);
+            }
+        }
         let bytes = left.values().sum::<usize>();
         if bytes < Self::SEARCH_FROM {
             return bytes;
         }
         let mut looks = bytes / Self::BYTES_PER_LOOK;
-        for root in crate::placed_document::roots(doc) {
-            if !remove_held(root, &mut left, &mut looks) {
+        for n in unchanged {
+            if !remove_held(n, &mut left, &mut looks) {
                 break;
             }
         }
@@ -230,12 +251,20 @@ impl Counted {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many nodes [`remove_held`] looked at on this thread.
+    static NODES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Remove from `left` the allocations that `n` or what is under it holds, until `looks` nodes, paths,
 /// subpaths and chunks were looked at. Whether there is still something to look for, and a look left.
-fn remove_held(n: &Node, left: &mut HashMap<usize, usize>, looks: &mut usize) -> bool {
+fn remove_held(n: &Node, left: &mut HashMap<usize, usize, AddressHasher>, looks: &mut usize) -> bool {
     if left.is_empty() || *looks == 0 {
         return false;
     }
+    #[cfg(test)]
+    NODES_SEARCHED.with(|c| c.set(c.get() + 1));
     *looks -= 1;
     left.remove(&appearance_address(n));
     // A path without subpaths and a subpath without anchors hold no chunk, and are a look each too.
@@ -273,22 +302,25 @@ fn anchor_paths(n: &Node) -> impl Iterator<Item = &PathData> {
     own.into_iter().chain(areas)
 }
 
-impl Walk<'_> {
+/// The address and capacity of each chunk of the anchors in the [`anchor_paths`] of `n`.
+fn anchor_chunks(n: &Node) -> impl Iterator<Item = (usize, usize)> {
+    anchor_paths(n).flat_map(|p| &p.subpaths).flat_map(|s| s.anchors.chunk_allocations())
+}
+
+impl<'a> Walk<'a> {
     /// Two versions of a child list: the nodes in the same place on both sides (the same `Arc`, or
     /// versions of the same object) are compared in place; the others (inserted, deleted, moved)
     /// may still be shared from elsewhere.
-    fn list(&mut self, a: &[Arc<Node>], b: &[Arc<Node>]) {
+    fn list(&mut self, a: &'a [Arc<Node>], b: &'a [Arc<Node>]) {
         let same = |x: &Arc<Node>, y: &Arc<Node>| Arc::ptr_eq(x, y) || x.id == y.id;
         // In place from the start and from the end: an insertion or deletion shifts only what is
         // between.
         let head = a.iter().zip(b).take_while(|(x, y)| same(x, y)).count();
         let (a_rest, b_rest) = (a.get(head..).unwrap_or_default(), b.get(head..).unwrap_or_default());
         let tail = a_rest.iter().rev().zip(b_rest.iter().rev()).take_while(|(x, y)| same(x, y)).count();
-        for (x, y) in a.iter().zip(b).take(head).chain(a_rest.iter().rev().zip(b_rest.iter().rev()).take(tail)) {
-            self.pair(x, y);
-        }
-        let a_mid = a_rest.get(..a_rest.len().saturating_sub(tail)).unwrap_or_default();
-        let b_mid = b_rest.get(..b_rest.len().saturating_sub(tail)).unwrap_or_default();
+        let (a_mid, a_tail) = a_rest.split_at(a_rest.len().saturating_sub(tail));
+        let (b_mid, b_tail) = b_rest.split_at(b_rest.len().saturating_sub(tail));
+        self.pairs(a.get(..head).unwrap_or_default(), b.get(..head).unwrap_or_default());
         for i in 0..a_mid.len().max(b_mid.len()) {
             match (a_mid.get(i), b_mid.get(i)) {
                 (Some(x), Some(y)) if same(x, y) => self.pair(x, y),
@@ -298,12 +330,29 @@ impl Walk<'_> {
                 }
             }
         }
+        self.pairs(a_tail, b_tail);
+    }
+
+    /// [`Self::pair`] for each place of `a` and `b`. A run of unchanged nodes is noted as one.
+    fn pairs(&mut self, mut a: &'a [Arc<Node>], mut b: &'a [Arc<Node>]) {
+        while let (Some((x, a_next)), Some((y, b_next))) = (a.split_first(), b.split_first()) {
+            let unchanged = a.iter().zip(b).take_while(|(x, y)| Arc::ptr_eq(x, y)).count();
+            if unchanged == 0 {
+                self.pair(x, y);
+                (a, b) = (a_next, b_next);
+                continue;
+            }
+            let (run, rest) = a.split_at(unchanged);
+            self.unentered.iter_mut().for_each(|runs| runs.push(run));
+            (a, b) = (rest, b.get(unchanged..).unwrap_or_default());
+        }
     }
 
     /// Node `a` and `b` in the same place on the two sides: nothing when they are the same `Arc`,
     /// both nodes and what under them isn't shared when they are versions of the same object.
-    fn pair(&mut self, a: &Arc<Node>, b: &Arc<Node>) {
+    fn pair(&mut self, a: &'a Arc<Node>, b: &'a Arc<Node>) {
         if Arc::ptr_eq(a, b) {
+            self.unentered.iter_mut().for_each(|runs| runs.push(std::slice::from_ref(a)));
             return;
         }
         if a.id != b.id {
@@ -332,8 +381,11 @@ impl Walk<'_> {
 
     /// Node `n` of side `side` without a counterpart in place, and what under it the other side
     /// doesn't hold.
-    fn alone(&mut self, side: usize, n: &Arc<Node>) {
+    fn alone(&mut self, side: usize, n: &'a Arc<Node>) {
         if self.other_holds(side, n) {
+            if let Some(runs) = self.unentered.get_mut(side) {
+                runs.push(std::slice::from_ref(n));
+            }
             return;
         }
         if let (Some(b), Some(counted)) = (self.bytes.get_mut(side), self.counted.get_mut(side)) {
@@ -356,7 +408,7 @@ impl Walk<'_> {
         }
         let (Some(other), Some(seen)) = (self.docs.get(1 - side.min(1)), self.seen.get_mut(side)) else { return false };
         let seen = seen.get_or_insert_with(|| {
-            fn add(n: &Arc<Node>, out: &mut HashSet<usize>) {
+            fn add(n: &Arc<Node>, out: &mut HashSet<usize, AddressHasher>) {
                 // A node already seen was entered already (a node shared within the document).
                 if !out.insert(Arc::as_ptr(n) as usize) {
                     return;
@@ -368,7 +420,7 @@ impl Walk<'_> {
                     add(&m.art, out);
                 }
             }
-            let mut out = HashSet::new();
+            let mut out = HashSet::default();
             for n in crate::placed_document::roots(other) {
                 add(n, &mut out);
             }
@@ -386,25 +438,40 @@ impl Node {
         let mut counted = Counted::default();
         let mut bytes = 0usize;
         self.walk(&mut |n| bytes = bytes.saturating_add(node_bytes(n, None, &mut counted)));
-        counted.0.values().fold(bytes, |sum, shared| sum.saturating_add(*shared))
+        counted.bytes.values().fold(bytes, |sum, shared| sum.saturating_add(*shared))
     }
 }
 
 /// One node's own heap: the node, and what it owns besides its children and mask art (counted
 /// as nodes of their own). Its appearance and the chunks of its anchors, which other nodes can share,
-/// are only noted in `counted`, not in the bytes returned. An appearance that `other`, its other
-/// version, has too is noted without measuring it, since neither side counts it.
+/// are only noted in `counted`, not in the bytes returned. Those that `other`, its other version, has in
+/// the same place are noted without measuring them, since neither side counts them.
 fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut Counted) -> usize {
     fn boxed<T>(b: &Option<Box<T>>) -> usize {
         b.as_ref().map_or(0, |_| ALLOC + size_of::<T>())
     }
     let mut b = ALLOC + ARC + size_of::<Node>();
     b += n.name.as_ref().map_or(0, String::capacity);
-    let on_both = other.is_some_and(|m| Shared::ptr_eq(&m.appearance, &n.appearance));
-    counted.0.entry(appearance_address(n)).or_insert_with(|| if on_both { 0 } else { ALLOC + ARC + appearance_heap_bytes(&n.appearance) });
+    if other.is_some_and(|m| Shared::ptr_eq(&m.appearance, &n.appearance)) {
+        let at = appearance_address(n);
+        if counted.last_shared_appearance != Some(at) {
+            counted.on_both.insert(at);
+            counted.last_shared_appearance = Some(at);
+        }
+    } else {
+        counted.bytes.entry(appearance_address(n)).or_insert_with(|| ALLOC + ARC + appearance_heap_bytes(&n.appearance));
+    }
     let chunk = ALLOC + ARC + size_of::<Vec<Anchor>>() + ALLOC;
-    for s in anchor_paths(n).flat_map(|p| &p.subpaths) {
-        counted.0.extend(s.anchors.chunk_allocations().map(|(at, capacity)| (at, chunk + capacity * size_of::<Anchor>())));
+    let mut there = other.into_iter().flat_map(anchor_chunks);
+    for (at, capacity) in anchor_chunks(n) {
+        if there.next().is_some_and(|(other_at, _)| other_at == at) {
+            if counted.last_shared_chunk != Some(at) {
+                counted.on_both.insert(at);
+                counted.last_shared_chunk = Some(at);
+            }
+        } else {
+            counted.bytes.insert(at, chunk + capacity * size_of::<Anchor>());
+        }
     }
     if let Some(e) = n.extras_box() {
         b += ALLOC + size_of::<NodeExtras>();
@@ -898,6 +965,26 @@ mod tests {
         assert!(per < most, "{per} bytes per moved rectangle, at most {most}");
     }
 
+    /// The search for what an unchanged object may hold looks at no object that the edit changed: at none when
+    /// every rectangle moved, and once for each side at the one that stayed.
+    #[test]
+    fn the_search_leaves_out_the_objects_the_edit_changed() {
+        let before = doc_with_rects(1000);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let searched = |moved: &[crate::NodeId]| {
+            let mut after = before.clone();
+            for id in moved {
+                after.node_mut(*id).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+            }
+            NODES_SEARCHED.set(0);
+            let (old, new) = before.retained_bytes_each(&after);
+            assert!(old.min(new) > Counted::SEARCH_FROM, "the edit keeps enough bytes to search for");
+            NODES_SEARCHED.get()
+        };
+        assert_eq!(searched(&ids), 0);
+        assert_eq!(searched(&ids[1..]), 2);
+    }
+
     /// An object's attributes count with their text: a version of a rectangle with a long tag and
     /// a long note keeps both.
     #[test]
@@ -1032,6 +1119,33 @@ mod tests {
         };
         assert!(added_past(1) < anchors, "the path is reached");
         assert!(added_past(2 * anchors / Counted::BYTES_PER_LOOK) >= anchors, "the looks end before the path");
+    }
+
+    /// The search goes through the unchanged objects in the order of the document: a copy of the changed path that
+    /// the edit brought to the front of the tree is found before the looks end in the layer after it.
+    #[test]
+    fn the_search_reads_a_moved_copy_in_its_new_place() {
+        const POINTS: usize = 4000;
+        let anchors = POINTS * size_of::<Anchor>();
+        let path = PathData::single(SubPath::new(vec![Anchor::corner(kurbo::Point::ZERO); POINTS], true));
+        let mut before = doc_with_rects(0);
+        let front = before.layers[0].id;
+        let back = before.alloc_id();
+        before.layers.push(Arc::new(Node::layer(back, "Back", crate::LayerColor::Preset(1))));
+        let mut woven = Node::group(before.alloc_id(), vec![]);
+        woven.extras_mut().intertwine_tiers = vec![PathData::default(); 2 * anchors / Counted::BYTES_PER_LOOK];
+        before.insert(Some(back), usize::MAX, woven).unwrap();
+        let ids = [before.alloc_id(), before.alloc_id()];
+        for id in ids {
+            before.insert(Some(back), usize::MAX, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+        }
+        let mut after = before.clone();
+        after.node_mut(ids[0]).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+        let copy = after.remove(ids[1]).unwrap();
+        Arc::make_mut(&mut after.layers[0]).children_mut().unwrap().push(copy);
+        assert_eq!(after.parent_of(ids[1]), Some(front));
+        let own = before.retained_bytes_each(&after).0;
+        assert!(own < anchors, "{own} bytes: the moved copy holds the anchors of the path as it was");
     }
 
     /// An object given the appearance of one that didn't change shares it, whatever its size.
