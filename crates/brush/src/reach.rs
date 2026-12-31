@@ -290,7 +290,8 @@ struct Measured {
 }
 
 impl Measured {
-    fn of(symbols: &SymbolBoxes, mut brush: Brush) -> Measured {
+    fn of(symbols: &SymbolBoxes, brush: Brush) -> Measured {
+        let mut brush = crate::with_laid_out_type(symbols.document(), std::borrow::Cow::Owned(brush)).into_owned();
         let tile = |art: &Node, frame| Tile::of(symbols, art, frame);
         let other = |art: &Option<Node>, frame| art.as_ref().and_then(|art| Tile::of(symbols, art, frame));
         let (main, [outer_corner, inner_corner, start, end]) = match &brush.kind {

@@ -4169,6 +4169,9 @@ fn outline_text_pieces<E>(
         children.extend(colours.remove(&i).into_iter().flatten().map(|mut piece| {
             set_outline_id(&mut piece, n.id);
             rows.apply_to_art(doc, &mut piece);
+            if darkens_as_picture(run, &piece) {
+                piece.blend = vectorcraft_doc::color::BlendMode::Darken;
+            }
             Arc::new(piece)
         }));
         let Some(paths) = letters.run(i) else {
@@ -4223,6 +4226,13 @@ fn outline_text_pieces<E>(
     Ok(Some(g))
 }
 
+/// Whether `picture`, a color glyph or an inline graphic of `run`, darkens what is below it: it has paints
+/// of its own, so it does as one picture where the outlines of the characters darken
+/// ([`vectorcraft_doc::CharStyle::outlines_darken`]). One with a blend mode of its own keeps that mode.
+fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> bool {
+    run.style.outlines_darken && picture.blend == vectorcraft_doc::color::BlendMode::Normal
+}
+
 /// The art that `place_inline` makes of the inline graphics of type laid out as `t` in `layout`, whose
 /// symbols are looked up in `symbols`.
 fn inline_pieces<E>(
@@ -4234,9 +4244,14 @@ fn inline_pieces<E>(
     let doc = symbols.document();
     let mut pieces = vec![];
     for inline in &layout.inlines {
-        let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+        let Some(run) = t.runs.get(inline.run) else { continue };
+        let Some(art) = run.inline.as_ref() else { continue };
         let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
-        pieces.extend(place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))?);
+        let Some(mut picture) = place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))? else { continue };
+        if darkens_as_picture(run, &picture) {
+            Arc::make_mut(&mut picture).blend = vectorcraft_doc::color::BlendMode::Darken;
+        }
+        pieces.push(picture);
     }
     Ok(pieces)
 }

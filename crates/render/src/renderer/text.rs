@@ -91,9 +91,25 @@ impl Renderer {
             };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
-            self.draw_placed_art(ctx, &frame, &node, kept);
+            // One with a blend mode of its own keeps that mode.
+            if node.blend == vectorcraft_color::BlendMode::Normal {
+                self.draw_type_picture(ctx, &frame, &mut |r, ctx, f| r.draw_placed_art(ctx, f, &node, kept));
+            } else {
+                self.draw_placed_art(ctx, &frame, &node, kept);
+            }
         }
         self.inline_depth -= 1;
+    }
+
+    /// `draw` an inline graphic or a color glyph of type, which has paints of its own. In the art of a brush on an
+    /// overprinting stroke it darkens what is below it as one picture, as a symbol instance in that art does.
+    fn draw_type_picture(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut crate::group::Content) {
+        if self.brush_overprints && proof::overprints(f.opts) {
+            let darken = crate::group::Composite { blend: vectorcraft_color::BlendMode::Darken, ..Default::default() };
+            self.group(ctx, f, darken, draw);
+        } else {
+            draw(self, ctx, f);
+        }
     }
 
     /// Symbol art `art` as an instance or an inline graphic draws it ([`place`]), and whether it is
@@ -326,7 +342,10 @@ impl Renderer {
         let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
         let source_doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
         let white = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(source_doc));
-        let overprints_for_run = character_overprints(f, n.id, white, overprints);
+        // The type of a brush can have the id of the object it was made from, whose characters overprint or not on
+        // their own.
+        let id = if self.brush_overprints { crate::NodeId(0) } else { n.id };
+        let overprints_for_run = character_overprints(f, id, white, overprints);
         if t.anti_alias != TypeAntiAlias::Sharp
             && !(overprints && t.runs.iter().enumerate().map(&overprints_for_run).any(|(fill, stroke)| fill || stroke))
             && self.draw_type_edges(ctx, f, n, t, g, kept)
@@ -367,11 +386,11 @@ impl Renderer {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (image, to_text) in images.of(i) {
                 overprint(ctx, false);
-                self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_glyph_image(ctx, f, image, t.xf * *to_text));
             }
             for art in colours.of(i) {
                 overprint(ctx, false);
-                self.draw_colour_glyph(ctx, f, art, t.xf);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_colour_glyph(ctx, f, art, t.xf));
             }
             let path = g.run(i);
             let path = path.as_ref();

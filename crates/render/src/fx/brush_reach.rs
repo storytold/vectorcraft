@@ -1577,7 +1577,7 @@ impl Measure<'_, '_> {
             let most = Some(room.past()).filter(|p| *p > 0.0).map(|p| spread(self.symbols, &raster, frame.inflate(p + effects, p + effects)));
             // The same stroke placed elsewhere takes other random values, which can paint farther than
             // these do, or paint where these draw nothing.
-            let random = vectorcraft_brush::random_reach(&brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
+            let random = vectorcraft_brush::random_reach_in(doc, &brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
             let random = random.map(|r| spread(self.symbols, &raster, frame.inflate(r, r)));
             let past = [most, random, art].into_iter().flatten().map(past).fold(0.0, f64::max);
             // An instance that lengthens the path can enlarge the art along it, and its effects with it.

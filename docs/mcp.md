@@ -13076,7 +13076,13 @@ for a symbol that is also drawn in type, in an isolated group or by an instance 
 symbol whose blend mode comes from the overrides of an instance. Several plates together and Overprint Preview show it
 for Multiply and Color Burn on paths, type and groups of them without effects or brushes, but with several plates not in a symbol that is also drawn in an isolated group. In a
 see-through group, or in type or a symbol instance with an opacity below 100%, overprinting fills, strokes and
-characters leave the ink below the group as solid as it is, unless the group isolates its blending. The faces
+characters leave the ink below the group as solid as it is, unless the group isolates its blending. On an
+overprinting stroke with a brush, each fill and stroke of the brush's art overprints by itself, over the brush's own art
+too, and a paper white in it knocks out while `discardWhiteOverprint` is on. With it on, all the art of a stroke that is
+itself paper white knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
+one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
+a white also any other type with its inline graphics, isolated or knockout group, and object with a 3D effect or an effect
+that makes pixels, such as Gaussian Blur or Rasterize. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized
 image overprints as a whole: when one of its fills or strokes with an opacity above 0 draws a shape (Convert to Shape
