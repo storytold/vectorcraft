@@ -129,6 +129,108 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+/// A `.ai` of point type objects, each as its text, size, Horizontal Scale, Vertical Scale and leading,
+/// one under another.
+fn sized_type_ai(s: &mut Session, objects: &[(&str, f64, f64, f64, Value)]) -> Vec<u8> {
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    for (i, (text, size, h_scale, v_scale, leading)) in objects.iter().enumerate() {
+        // Side by side, so that no two of them read as lines of one object.
+        let made = s.execute("text.create", &json!({"text": text, "x": 30 + i % 2 * 250, "y": 70 + i * 85, "size": size})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [made["id"]], "hScale": h_scale, "vScale": v_scale})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [made["id"]], "leading": leading})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// The size, Horizontal Scale and Vertical Scale of the type objects of `doc` by their text, as the
+/// Character panel shows them, rounded to hundredths.
+fn shown_sizes(doc: &Document) -> Vec<(String, [f64; 3])> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let style = t.effective_char_style(&t.first_style()).unwrap();
+            out.push((t.plain_text(), [style.size, style.h_scale, style.v_scale].map(|v| (v * 100.0).round() / 100.0)));
+        }
+    });
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+/// A page picked from a `.ai` comes in as its PDF art, where 40 pt type at 125% Vertical Scale and 50 pt
+/// type are as high. Each keeps its own size and scales, opened and placed, also where two labels have
+/// the same text. Two sizes that draw the same can't be told apart.
+#[test]
+fn a_picked_ai_page_keeps_the_font_size_and_the_character_scales() {
+    let auto = || json!("auto");
+    let mut s = Session::new();
+    let objects = [
+        ("Actual", 50.0, 100.0, 100.0, auto()),
+        ("Both", 40.0, 125.0, 125.0, auto()),
+        ("Repeated", 40.0, 100.0, 125.0, auto()),
+        ("Repeated", 50.0, 100.0, 100.0, auto()),
+        ("Same", 40.0, 125.0, 125.0, auto()),
+        ("Same", 50.0, 100.0, 100.0, auto()),
+        ("Smaller", 40.0, 90.0, 80.0, auto()),
+        ("Wide", 40.0, 125.0, 100.0, auto()),
+    ];
+    let bytes = sized_type_ai(&mut s, &objects);
+    let sizes = |text: &str, sizes: [f64; 3]| (text.to_string(), sizes);
+    let expected = [
+        sizes("Actual", [50.0, 100.0, 100.0]),
+        sizes("Both", [40.0, 125.0, 125.0]),
+        sizes("Repeated", [40.0, 100.0, 125.0]),
+        sizes("Repeated", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Smaller", [40.0, 90.0, 80.0]),
+        sizes("Wide", [40.0, 125.0, 100.0]),
+    ];
+    let r = open(&mut s, "type.ai", &bytes, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"name": "type.ai", "dataBase64": vectorcraft_format::base64_encode(&bytes), "link": false})).unwrap();
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    // Without the editing data, the page's sizes are all there is.
+    open(&mut s, "type.ai", &bytes, json!({"pages": "1", "editingData": false})).unwrap();
+    assert!(shown_sizes(&s.doc().unwrap().doc).contains(&sizes("Both", [50.0, 100.0, 100.0])));
+}
+
+/// The lines of type at 125% Vertical Scale are where the whole file has them when one page of it is
+/// opened, with Auto leading and with a fixed one that is the Auto leading of the drawn size.
+#[test]
+fn a_picked_ai_page_keeps_its_lines_apart_as_the_whole_file_has_them() {
+    let baselines = |doc: &Document| {
+        let mut out: Vec<f64> = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+                out.extend(laid.lines.iter().map(|l| (t.xf * kurbo::Point::new(l.x0, l.baseline)).y));
+            }
+        });
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    for leading in [json!("auto"), json!(60)] {
+        let mut s = Session::new();
+        let bytes = sized_type_ai(&mut s, &[("One\nTwo\nThree", 40.0, 100.0, 125.0, leading.clone())]);
+        open(&mut s, "lines.ai", &bytes, json!({"pages": "1"})).unwrap();
+        let page = Document::clone(&s.doc().unwrap().doc);
+        let whole = load_with("lines.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap().doc;
+        for doc in [&page, &whole] {
+            let sizes = shown_sizes(doc);
+            assert!(!sizes.is_empty());
+            assert!(sizes.iter().all(|(_, sizes)| *sizes == [40.0, 100.0, 125.0]), "{leading}: {sizes:?}");
+        }
+        let (page, whole) = (baselines(&page), baselines(&whole));
+        assert_eq!((page.len(), whole.len()), (3, 3), "{leading}");
+        assert!(page.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 0.05), "{leading}: {page:?}, not {whole:?}");
+    }
+}
+
 #[test]
 fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
     // Opening it registers a profile, which changes the generation other tests read.

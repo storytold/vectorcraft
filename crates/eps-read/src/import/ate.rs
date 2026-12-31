@@ -44,8 +44,10 @@ use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
 pub mod mojikumi;
 mod names;
 mod open_type;
+mod page_size;
 
 pub use open_type::{OpenType, held_features};
+pub use page_size::{holds_sized_type, recover_ai_page_sizes};
 
 /// Unique sheet names. The first sheet is the built-in Normal.
 fn style_names(sheets: &[Val], normal: &str) -> Vec<Option<String>> {

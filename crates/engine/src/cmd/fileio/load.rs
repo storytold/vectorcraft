@@ -472,6 +472,22 @@ fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<
     reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
+/// Gives the type of `doc`, read from pages of `opened`, the font sizes and character scales that the
+/// editor's own copy of its art sets it in ([`vectorcraft_eps::recover_ai_page_sizes`]), when `opts` read
+/// layers and the editing data. → the copy, decoded, when `doc` holds type and the copy can be read.
+pub(crate) fn recover_type_sizes(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions, doc: &mut Document) -> Result<Option<Vec<u8>>> {
+    if !opts.layers || !opts.editing_data || !vectorcraft_eps::holds_sized_type(doc) {
+        return Ok(None);
+    }
+    let data = vectorcraft_eps::AiLayers::read_data(opened).and_then(std::result::Result::ok);
+    if let Some(data) = &data {
+        let pages = opts.pages.as_deref().and_then(|range| parse_range(range, opened.page_count()).ok());
+        vectorcraft_eps::recover_ai_page_sizes(doc, data, &opened.user_units(pages.as_deref()));
+    }
+    vectorcraft_doc::cancel::check()?;
+    Ok(data)
+}
+
 /// The artboard that `doc`, restored from the document that `opened` carries, opens on: the one
 /// `named` by the carried document's description ([`vectorcraft_pdf::Editing::active_artboard`]). The
 /// editing copy beside it is unpacked only for a file without that note, written before there was
@@ -2246,7 +2262,7 @@ fn loaded(
                     return Ok((doc, warnings));
                 }
                 match page {
-                    Ok(r) => {
+                    Ok(mut r) => {
                         vectorcraft_doc::cancel::check()?;
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         // Layers that only waited on a page that has nothing for them (below) open as
@@ -2307,6 +2323,13 @@ fn loaded(
                                 (doc, warnings, true, false)
                             }
                             None => {
+                                // Picked pages don't take the layers of the editor's copy, which
+                                // still says what size their type is.
+                                if opts.pages.is_some()
+                                    && let Ok(o) = &opened
+                                {
+                                    recover_type_sizes(o, opts, &mut r.document)?;
+                                }
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
@@ -2372,7 +2395,8 @@ fn loaded(
                         read.1.push(warning);
                     }
                 }
-                let copy = || editing_copy(o, &fallback).and_then(std::result::Result::ok);
+                let sized_by = recover_type_sizes(o, &fallback, &mut read.0)?;
+                let copy = || sized_by.filter(|_| reads_editing_copy(&fallback)).or_else(|| editing_copy(o, &fallback)?.ok());
                 vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &mut read.1, imported.user_unit, fallback.legacy_names);
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;

@@ -391,6 +391,7 @@ pub fn layered_ai_with_mismatch(
     let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
     if !has_layers(&data) {
         let (mut visible, mut warnings) = (visible, warnings);
+        recover_type_sizes(&mut visible, &mut text, &data, &page_widths, unit);
         let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
         if board_scale(&boards, &visible, unit).is_some() {
             visible.opened_artboard = active_page(active, &visible);
@@ -412,6 +413,7 @@ pub fn layered_ai_with_mismatch(
     let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
         #[cfg(test)]
         PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
+        recover_type_sizes(&mut visible, text, &data, &page_widths, unit);
         // The editing data's layers and locks, read again only here (and only when its layers could be
         // read): the layers read below are spent on the editable document, which most files open as. The
         // pages are still in a row, where none lies over another: the artboards may overlap.
@@ -584,6 +586,17 @@ pub fn layered_ai_with_mismatch(
             let (doc, notes, read) = from_pdf_part(visible, warnings, &mut text, &why, layers_read)?;
             Ok((doc, notes, read, visual_mismatch))
         }
+    }
+}
+
+/// Gives the type of `visible`, the PDF part, the font sizes and character scales of the text document of
+/// its editing data `data`, read as `text` with `page_widths` ([`Texts::recover_page_sizes`]). `unit` as in
+/// [`layered_ai`].
+fn recover_type_sizes(visible: &mut Document, text: &mut ReadText, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths, unit: f64) {
+    if crate::holds_sized_type(visible)
+        && let Some(texts) = text.texts(data, page_widths)
+    {
+        texts.recover_page_sizes(visible, &[unit]);
     }
 }
 

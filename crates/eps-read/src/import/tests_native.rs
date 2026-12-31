@@ -9432,11 +9432,18 @@ fn canvas_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 
 /// A story of `text` in `frames`, one paragraph (`para`: its keys) and one style (`style`).
 fn story(text: &str, frames: &[usize], para: &str, style: &str) -> String {
+    story_with_runs(text, frames, para, &[(text.chars().count(), style)])
+}
+
+/// Writes a story with a character count and style for each run.
+fn story_with_runs(text: &str, frames: &[usize], para: &str, runs: &[(usize, &str)]) -> String {
     let n = text.chars().count();
     let frames: String = frames.iter().map(|f| format!("<< /0 {f} >> ")).collect();
+    let runs =
+        runs.iter().map(|(count, style)| format!("<< /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {count} >>")).collect::<Vec<_>>().join(" ");
     format!(
         "<< /0 << /0 ({text}) /5 << /0 [ << /0 << /0 << /0 () /5 << {para} >> /6 0 >> >> /1 {n} >> ] >> \
-         /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << {style} >> >> >> /1 {n} >> ] >> >> /1 << /0 [ {frames}] >> >>"
+         /6 << /0 [ {runs} ] >> >> /1 << /0 [ {frames}] >> >>"
     )
 }
 
@@ -18286,4 +18293,201 @@ fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
 fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
     let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
     assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
+}
+
+/// Adds point type of `runs` (text, size, Horizontal Scale, leading) in the font of the tests' text
+/// documents to the first layer of `page`, as a PDF part is read: the size is the drawn height.
+fn draw_type(page: &mut Document, runs: &[(&str, f64, f64, Option<f64>)]) {
+    let (font_family, font_style, _) = super::text::document_font("Helvetica", None, None);
+    let mut runs = runs.iter().map(|(text, size, h_scale, leading)| vectorcraft_doc::TextRun {
+        text: (*text).into(),
+        style: vectorcraft_doc::CharStyle {
+            font_family: font_family.clone(),
+            font_style: font_style.clone(),
+            size: *size,
+            h_scale: *h_scale,
+            leading: *leading,
+            ..Default::default()
+        },
+        inline: None,
+    });
+    let first = runs.next().unwrap();
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 50.0), &first.text, first.style);
+    text.runs.extend(runs);
+    let node = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
+    let layer = page.layers[0].id;
+    page.insert(Some(layer), 0, node).unwrap();
+}
+
+/// The text, size, scales and leading of each run of type in `doc`.
+fn set_in(doc: &Document) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            out.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.size, r.style.h_scale, r.style.v_scale, r.style.leading)));
+        }
+    });
+    out
+}
+
+/// The text document of point type `stories`: the text and the character attributes of each.
+fn type_document(stories: &[(&str, &str)]) -> String {
+    let stories: Vec<String> = stories.iter().map(|(text, style)| story(text, &[0], "/0 0", style)).collect();
+    document_of(&[point_frame(20.0, 50.0)], &stories)
+}
+
+/// Type at 40 pt and 125% Vertical Scale draws as 50 pt type at 80% Horizontal Scale does. The PDF part
+/// takes the size of the text document when the editing data has no layers, and when its layers can't
+/// be used.
+#[test]
+fn type_of_the_pdf_part_takes_the_size_of_the_text_document() {
+    let doc = type_document(&[("Tall\\r", "/0 0 /1 40.0 /7 1.25")]);
+    // The page doesn't draw the layers' large black square.
+    let differing = "0 0 0 1 k\n5 5 m\n95 5 L\n95 95 L\n5 95 L\nf\n".to_string() + &text_object(0);
+    for layers in [String::new(), layer("Art", true, &differing)] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        let (d, notes, read) = crate::layered_ai(&private(&native_with_text(&layers, &doc)), page, vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD)), !layers.is_empty(), "{notes:?}");
+        assert_eq!(set_in(&d), [("Tall".to_string(), 40.0, 100.0, 125.0, None)], "{notes:?}");
+    }
+}
+
+/// `page` with the sizes that the text document `doc` gives its type, its units `unit` points large.
+fn resized(mut page: Document, doc: &str, unit: f64) -> Vec<(String, f64, f64, f64, Option<f64>)> {
+    crate::recover_ai_page_sizes(&mut page, native_with_text("", doc).as_bytes(), &[1.0, unit]);
+    set_in(&page)
+}
+
+/// Lines keep the distance the page draws them at: an Auto leading of the drawn size becomes that many
+/// points, and a leading that is the Auto leading of the size the type has becomes Auto.
+#[test]
+fn lines_stay_where_they_are_when_their_type_takes_another_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    for (drawn, leading) in [(None, Some(60.0)), (Some(48.0), None), (Some(55.0), Some(55.0))] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("One\nTwo", 50.0, 80.0, drawn)]);
+        assert_eq!(resized(page, &doc, 1.0), [("One\nTwo".to_string(), 40.0, 100.0, 125.0, leading)], "{drawn:?}");
+    }
+}
+
+/// A line that the page keeps apart from the rest of its story takes the story's size, runs that differ
+/// in their paint or spacing take theirs one by one, and so does a page in units larger than points.
+#[test]
+fn lines_and_runs_of_a_story_take_its_size() {
+    let doc = type_document(&[("One\\rTwo\\r", "/0 0 /1 40.0 /7 1.25")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("T", 50.0, 80.0, None), (" ", 50.0, 80.0, None), ("wo", 50.0, 80.0, None)]);
+    let run = |text: &str| (text.to_string(), 40.0, 100.0, 125.0, None);
+    assert_eq!(resized(page, &doc, 1.0), [run("T"), run(" "), run("wo")]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[("One", 100.0, 80.0, None)]);
+    assert_eq!(resized(page, &doc, 2.0), [("One".to_string(), 80.0, 100.0, 125.0, None)]);
+}
+
+/// A line the file breaks inside a word is drawn with a hyphen the story doesn't hold.
+#[test]
+fn a_line_that_ends_in_a_hyphen_takes_the_size_of_its_story() {
+    let line = |count: usize, hyphens: usize| format!("<< /99 /L /6 [ << /99 /S /15 << /0 {count} /2 {hyphens} >> >> ] >>");
+    let story = story("Wording so\\r", &[0], "/0 0", "/0 0 /1 40.0 /7 1.25");
+    let view = format!(" /2 [ << /99 /F /6 [ {} {} ] >> ] >> >>", line(4, 1), line(7, 0));
+    let story = story.strip_suffix(" >> >>").unwrap().to_string() + &view;
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[story]);
+    for text in ["Word-", "Word\u{ad}", "ing so"] {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), [(text.to_string(), 40.0, 100.0, 125.0, None)]);
+    }
+}
+
+/// The page's import can join the lines of several stories in one object. Each line takes the size of its
+/// own story, and a run keeps the page's when one of its lines has none or they differ.
+#[test]
+fn joined_lines_take_the_sizes_of_their_own_stories() {
+    let (tall, wide) = ("/0 0 /1 40.0 /7 1.25", "/0 0 /1 25.0 /6 1.6 /7 2.0");
+    let doc = type_document(&[("Top\\r", tall), ("Low\\r", tall), ("Else\\r", wide)]);
+    let joined = |runs: &[(&str, f64, f64, Option<f64>)]| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, runs);
+        resized(page, &doc, 1.0)
+    };
+    let sized = |text: &str, size: f64, h_scale: f64, v_scale: f64| (text.to_string(), size, h_scale, v_scale, Some(60.0));
+    assert_eq!(joined(&[("Top\nLow", 50.0, 80.0, Some(60.0))]), [sized("Top\nLow", 40.0, 100.0, 125.0)]);
+    let two = [("Top\n", 50.0, 80.0, Some(60.0)), ("Else", 50.0, 80.0, Some(60.0))];
+    assert_eq!(joined(&two), [sized("Top\n", 40.0, 100.0, 125.0), sized("Else", 25.0, 160.0, 200.0)]);
+    for kept in ["Top\nElse", "Top\nNone", "None\nTop"] {
+        assert_eq!(joined(&[(kept, 50.0, 80.0, Some(60.0))]), [sized(kept, 50.0, 80.0, 100.0)]);
+    }
+}
+
+/// Type keeps the size the page gives it when two stories of its letters are drawn as it is at different
+/// sizes, when its story is drawn in another size or font, and when its letters are another story's.
+#[test]
+fn type_that_no_one_story_sets_keeps_the_size_of_the_page() {
+    let (tall, plain) = ("/0 0 /1 40.0 /6 1.25 /7 1.25", "/0 0 /1 50.0");
+    let drawn = |text: &str, size: f64, font: Option<&str>| {
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[(text, size, 100.0, None)]);
+        let id = page.layers[0].children().unwrap()[0].id;
+        let Some(NodeKind::Text(t)) = page.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        if let Some(font) = font {
+            t.runs[0].style.font_family = font.into();
+        }
+        page
+    };
+    let kept = |text: &str, size: f64| [(text.to_string(), size, 100.0, 100.0, None)];
+    let one = type_document(&[("Tall\\r", tall)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &one, 1.0), [("Tall".to_string(), 40.0, 125.0, 125.0, None)]);
+    assert_eq!(resized(drawn("Tall", 50.0, None), &type_document(&[("Tall\\r", tall), ("Tall\\r", plain)]), 1.0), kept("Tall", 50.0));
+    // A story in two frames can be what the page draws, but isn't compared.
+    let threaded = [story("Tall\\r", &[0], "/0 0", tall), story("Tall\\r", &[1, 2], "/0 0", plain)];
+    let frames = [point_frame(20.0, 50.0), area_frame(5.0, 5.0, 45.0, 45.0), area_frame(55.0, 5.0, 95.0, 45.0)];
+    assert_eq!(resized(drawn("Tall", 50.0, None), &document_of(&frames, &threaded), 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Tall", 45.0, None), &one, 1.0), kept("Tall", 45.0));
+    assert_eq!(resized(drawn("Tall", 50.0, Some("Another Family")), &one, 1.0), kept("Tall", 50.0));
+    assert_eq!(resized(drawn("Taller", 50.0, None), &one, 1.0), kept("Taller", 50.0));
+}
+
+#[test]
+fn mixed_sizes_in_one_pdf_run_make_a_matching_story_ambiguous() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let one = story("Tall", &[0], "/0 0", tall);
+    let kept = [("Tall".to_string(), 50.0, 80.0, 100.0, None)];
+    let recovered = [("Tall".to_string(), 40.0, 100.0, 125.0, None)];
+    for (last, expected) in [(wide, kept), ("/0 0 /1 45.0", recovered)] {
+        let mixed = story_with_runs("Tall", &[0], "/0 0", &[(1, tall), (1, wide), (2, last)]);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[one.clone(), mixed]);
+        let mut page = pdf_part(60.0, 60.0);
+        draw_type(&mut page, &[("Tall", 50.0, 80.0, None)]);
+        assert_eq!(resized(page, &doc, 1.0), expected);
+    }
+}
+
+#[test]
+fn recovery_keeps_the_page_sizes_when_it_would_split_same_line_runs() {
+    let tall = "/0 0 /1 40.0 /7 1.25";
+    let wide = "/0 0 /1 25.0 /6 1.6 /7 2.0";
+    let plain = "/0 0 /1 50.0 /6 0.8";
+    let drawn = |text| (text, 50.0, 80.0, None);
+    for right in [wide, plain] {
+        let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, right)]);
+        let other = story("Else", &[0], "/0 0", tall);
+        let doc = document_of(&[point_frame(20.0, 50.0)], &[pair, other]);
+        for between in [None, Some(""), Some(" ")] {
+            let mut page = pdf_part(60.0, 60.0);
+            let runs: Vec<_> = ["A"].into_iter().chain(between).chain(["V\n", "Else"]).map(drawn).collect();
+            draw_type(&mut page, &runs);
+            let kept = set_in(&page);
+            assert_eq!(resized(page, &doc, 1.0), kept, "right: {right}, between: {between:?}");
+        }
+    }
+
+    let pair = story_with_runs("AV", &[0], "/0 0", &[(1, tall), (1, wide)]);
+    let doc = document_of(&[point_frame(20.0, 50.0)], &[pair]);
+    let mut page = pdf_part(60.0, 60.0);
+    draw_type(&mut page, &[drawn("Other\nA"), drawn("V")]);
+    let kept = set_in(&page);
+    assert_eq!(resized(page, &doc, 1.0), kept);
 }

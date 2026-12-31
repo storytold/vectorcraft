@@ -239,7 +239,7 @@ fn to_pages(visible: &Document, data: &Document, unit: f64) -> Option<Vec<Affine
 
 /// The characters of `text` that a page draws, in lower case: small capitals and capitals can come out of
 /// a page as either. Spaces and line ends are left out.
-fn letters(text: &str) -> Arc<str> {
+pub(in super::super) fn letters(text: &str) -> Arc<str> {
     text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).flat_map(char::to_lowercase).collect::<String>().into()
 }
 

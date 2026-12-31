@@ -1005,16 +1005,32 @@ fn pdf_page(name: String, format: &'static Format, src: PlacedFile<'_>, page: us
     // Without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that carries neither
     // an editor's copy of its art nor a VectorCraft document ([`LoadOptions::text_as_for`]); the file
     // read for that check is the one the page is read from.
-    let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as)
-        && (format.id == "pdf" || (format.id == "ai" && opts.text_as_default_for_ai)))
-        .then(|| file.open_pdf(opts.password.as_deref()).ok())
-        .flatten();
-    if let Some(o) = &opened {
+    vectorcraft_doc::cancel::check()?;
+    let opened = file.open_pdf(opts.password.as_deref()).ok();
+    if let Some(o) = &opened
+        && opts.text_as_default.is_some_and(|t| t != opts.text_as)
+    {
         opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
     }
     let bounding = opts.crop == CropTo::Bounding;
-    let a = pdf_art(src.name, (file, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, bounding, cmd)?;
+    let options = LoadOptions { pages: Some(page.to_string()), ..opts.clone() };
+    let mut a = pdf_art(src.name, (file, opened.as_ref(), true), Some(super::links::LinkBase::file(src.path)), page, opts, bounding, cmd)?;
+    if !a.editing_data
+        && let Some(opened) = &opened
+    {
+        recover_type_sizes(&mut a, opened, &options)?;
+    }
     Ok(editable_copy(name, format, a))
+}
+
+/// Gives the type of `art`, a page of the PDF or `.ai` file `opened`, the font sizes and character scales
+/// that the editor's own copy of its art sets it in ([`fileio::recover_type_sizes`]).
+fn recover_type_sizes(art: &mut document::DocumentArt, opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Result<()> {
+    // The art's document has no layers of its own ([`document::DocumentArt::doc`]).
+    art.doc.layers = std::mem::take(&mut art.nodes).into_iter().map(Arc::new).collect();
+    let recovered = fileio::recover_type_sizes(opened, opts, &mut art.doc);
+    art.nodes = std::mem::take(&mut art.doc.layers).into_iter().map(Arc::unwrap_or_clone).collect();
+    recovered.map(|_| ())
 }
 
 /// A file placed as vector art.

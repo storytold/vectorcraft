@@ -135,6 +135,7 @@ pub(crate) use load::load_source;
 pub(crate) use load::load_source_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
+pub(crate) use load::recover_type_sizes;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
