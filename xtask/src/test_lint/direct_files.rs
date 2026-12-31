@@ -19,14 +19,16 @@
 //!
 //! The rule reads the names in the code. It does not compare the path that a function checks with the
 //! one it opens, or see whether a refusal stops the function. A file opened with `OpenOptions` may be
-//! written after a check for reading. The rule does not follow `use std::fs::read;`. It leaves out `metadata()`, `is_file()` and `is_dir()`, which open files and directory entries have too.
+//! written after a check for reading. The rule does not follow `use std::fs::read;` or
+//! `use std::fs::write;`. It leaves out `metadata()`, `is_file()` and `is_dir()`, which open files and
+//! directory entries have too.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{
     File, MAX_FILE, Target, build_targets, cfg_requires_test, cfg_value_in_build, cfgs_at, in_regions, is_scanned, item_at, matching, name_at,
-    parallel, read_small, skip_turbofish, skip_ws, words,
+    parallel, read_small, skip_turbofish, skip_ws, statement_end, words,
 };
 
 /// What a problem asks for.
@@ -90,11 +92,6 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 /// enough for a row: a script that may not write there could still run the command. Lower a number when a
 /// call goes, and take a function off when its last call does.
 const DIRECT_WRITES: &[Direct<'_>] = &[
-    (
-        "crates/engine/src/cmd/fontfiles.rs",
-        &[("create_copy", 2)],
-        "a copy in the app's own Fonts folder, which only commands that scripts cannot run make",
-    ),
     ("crates/engine/src/cmd/links.rs", &[("copy_or_remove", 1), ("unembed_to_folder", 1)], "removes files that the same call wrote"),
     ("crates/engine/src/cmd/swatchlib.rs", &[("copy_to_user", 1)], "removes the file that the same call wrote"),
     ("crates/ui-egui/src/dialogs/proof_setup.rs", &[("list_saved", 1)], "removes an empty folder that the dialog made"),
@@ -377,7 +374,11 @@ fn calls(m: &[u8]) -> Vec<usize> {
         let owners = words(m, owner.as_bytes(), 0, m.len()).into_iter().filter_map(move |at| member(m, at + owner.len()));
         owners.filter(move |&(from, to)| names.iter().any(|name| name.as_bytes() == &m[from..to]))
     });
-    let named = functions.chain(openers).filter(|&(from, to)| opens_call(m, to).is_some() || is_write(m, (from, to))).map(|(at, _)| at);
+    // The `use<'a>` of a return type is no import.
+    let imports = words(m, b"use", 0, m.len()).into_iter().filter(|&at| m.get(skip_ws(m, at + "use".len())) != Some(&b'<'));
+    let imports: Vec<_> = imports.map(|at| (at, statement_end(m, at))).collect();
+    let is_value = |name: (usize, usize)| is_write(m, name) && !in_regions(&imports, name.0);
+    let named = functions.chain(openers).filter(|&(from, to)| opens_call(m, to).is_some() || is_value((from, to))).map(|(at, _)| at);
     let methods = METHODS.iter().flat_map(|name| called(m, name)).map(|(at, _)| at).filter(|&at| m[..at].trim_ascii_end().ends_with(b"."));
     let mut places: Vec<usize> = named.chain(methods).collect();
     places.sort_unstable();
@@ -467,6 +468,8 @@ mod tests {
             "p.join(name)\n    .canonicalize();",
             "p.parent().map(std::fs::create_dir_all);",
             "paths.iter().try_for_each(fs::remove_file);",
+            "use std::fs;\np.parent().map(fs::create_dir_all);",
+            "fn g(p: &Path) -> impl Sized + use<'_> {\n    p.parent().map(fs::create_dir_all)\n}",
         ] {
             assert_eq!(in_function(body), 1, "{body}");
         }
@@ -475,6 +478,8 @@ mod tests {
             "my_std::fs::read(p);",
             "let m: std::fs::Metadata = file.metadata();",
             "read.map(fs::read);",
+            "use std::fs::write;",
+            "use std::{fs::remove_file, path::Path};",
             "exists(p);",
             "// std::fs::read(p)",
             "let text = \"fs::read(p)\";",
