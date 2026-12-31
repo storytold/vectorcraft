@@ -164,6 +164,7 @@ pub fn is_dev(v: &str) -> bool {
 
 /// The release that the `-dev` version `v` comes before.
 fn without_dev(v: &str) -> Result<String, String> {
+    validate(v)?;
     match v.split_once('-') {
         Some((release, _)) if is_dev(v) => Ok(release.into()),
         _ => Err(format!("the version is {v}, which has no -dev to take off")),
@@ -312,6 +313,7 @@ mod tests {
         for version in ["0.28.0", "0.28.0-rc.1", "0.28.0-device"] {
             assert!(without_dev(version).unwrap_err().contains(&format!("the version is {version},")), "{version}");
         }
+        assert!(without_dev("0.28.0-dev.01").unwrap_err().contains("`0.28.0-dev.01` is not a version"));
     }
 
     #[test]
@@ -332,6 +334,9 @@ mod tests {
             assert!(lock.contains(&format!("name = \"a\"\nversion = \"{version}\"\n")), "{lock}");
         };
 
+        assert_eq!(run(dir.path(), &next[1..]), Ok(()));
+        assert_eq!(std::fs::read_to_string(path("Cargo.toml")).unwrap(), manifest, "`next` only prints");
+        assert!(run(dir.path(), &["next", "no-such-file"]).unwrap_err().contains("read no-such-file: "));
         assert!(run(dir.path(), &["set", "release"]).unwrap_err().contains("has no -dev"));
         assert_eq!(run(dir.path(), &next), Ok(()));
         has("0.28.0-dev");

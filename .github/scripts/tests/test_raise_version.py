@@ -39,7 +39,8 @@ class RaiseVersionTests(unittest.TestCase):
         self.git(*raise_version.AUTHOR, "commit", "--quiet", "-m", "Start")
         self.git("push", "--quiet", "origin", "main")
         self.start = self.git("rev-parse", "HEAD")
-        self.pulls, self.calls, self.refuses = [], [], False
+        # `answer` replaces the list of pull requests.
+        self.pulls, self.calls, self.refuses, self.answer = [], [], False, None
         self.start_patch(patch.object(raise_version, "run", self.stand_in(raise_version.run)))
 
     def start_patch(self, patcher):
@@ -60,7 +61,7 @@ class RaiseVersionTests(unittest.TestCase):
                 return real(*command)
             self.calls.append(command)
             if command[1:3] == ("pr", "list"):
-                return json.dumps(self.pulls)
+                return self.answer or json.dumps(self.pulls)
             if self.refuses:
                 raise raise_version.CommandError("GitHub Actions is not permitted to create\nor approve pull requests")
             title = next(value.removeprefix("title=") for value in command if value.startswith("title="))
@@ -192,6 +193,19 @@ class RaiseVersionTests(unittest.TestCase):
         code, _, summary = self.raise_to("0.28.0-dev")
         self.assertEqual((code, self.writes(), self.branch()), (0, [], ""))
         self.assertIn("`cargo xtask version set 0.28.0-dev`", summary)
+
+    def test_an_unreadable_list_of_pull_requests_changes_nothing(self):
+        for self.answer in ("<html>", '[{"number": 7}]'):
+            code, printed, summary = self.raise_to("0.28.0-dev")
+            self.assertEqual((code, self.writes(), self.branch()), (0, [], ""))
+            self.assertIn("the list of pull requests cannot be read", printed)
+            self.assertIn("`cargo xtask version set 0.28.0-dev`", summary)
+
+    def test_a_manifest_without_a_version_is_an_error(self):
+        with patch.object(self, "write", lambda _: Path("Cargo.toml").write_text("[workspace]\n", encoding="utf-8")):
+            code, printed, summary = self.raise_to("")
+        self.assertEqual((code, summary, self.calls, self.branch()), (1, "", [], ""))
+        self.assertTrue(printed.startswith("::error title=Version of main::"), printed)
 
     def test_only_the_workspace_version_is_read(self):
         self.assertEqual(raise_version.workspace_version('[package]\nversion = "1.0.0"\n' + manifest("0.28.0-dev")), "0.28.0-dev")

@@ -22,11 +22,11 @@ AUTHOR = ["-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+gith
 LOGIN = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
 BODY = """## What and why
 
-`main` has the version of the next release, with `-dev`. The newest release has a version that is not lower than the one on `main`, so this raises `main` to {version} with `cargo xtask version set next`. Only the version of the workspace's own crates changes.
+`main` has the version of the next release, with `-dev`. The newest release has a version that is not lower than the one on `main`, so this raises `main` to the version in the title with `cargo xtask version set next`. Only the version of the workspace's own crates changes.
 
 ## How it was tested
 
-No checks have run: a pull request that a workflow opens does not start them. Close and reopen it to start them. The workflow writes the branch `{branch}` again when a newer version is due, when `Cargo.lock` changes on `main`, or when it conflicts with `main`.
+No checks have run: a pull request that a workflow opens does not start them. Close and reopen it to start them. The workflow writes the branch `version/next` again when a newer version is due, when `Cargo.lock` changes on `main`, or when it conflicts with `main`.
 """
 
 
@@ -85,7 +85,6 @@ def publish(repository, version):
     """Brings the pull request for `version` up to date. The result is what was done, and the reason and the command to
     run by hand when GitHub refused it, or None."""
     title = f"Version: main is {version}"
-    body = BODY.format(version=version, branch=BRANCH)
     by_hand = f"cargo xtask version set {version}"
     try:
         pull = open_pull(repository)
@@ -96,17 +95,19 @@ def publish(repository, version):
             push(title)
         if pull:
             by_hand = shlex.join(["gh", "pr", "edit", str(pull["number"]), "--repo", repository, "--title", title])
-            run("gh", "api", "--silent", "-X", "PATCH", f"repos/{repository}/pulls/{pull['number']}", "-f", f"title={title}", "-f", f"body={body}")
+            run("gh", "api", "--silent", "-X", "PATCH", f"repos/{repository}/pulls/{pull['number']}", "-f", f"title={title}")
             return f"Pull request #{pull['number']} now raises main to {version}.", None
         by_hand = shlex.join(["gh", "pr", "create", "--repo", repository, "--base", "main", "--head", BRANCH, "--title", title, "--body", ""])
         link = run("gh", "api", "-X", "POST", f"repos/{repository}/pulls", "--jq", ".html_url",
-                   "-f", f"title={title}", "-f", f"body={body}", "-f", "base=main", "-f", f"head={BRANCH}")
+                   "-f", f"title={title}", "-f", f"body={BODY}", "-f", "base=main", "-f", f"head={BRANCH}")
         return f"{link.strip()} raises main to {version}.", None
     except CommandError as error:
         return None, (str(error), by_hand)
 
 
 def main(environment):
+    """Runs the script with the variables in `environment` and returns the exit code: 1 when the checkout cannot be read,
+    and 0 otherwise, also when GitHub refused the pull request."""
     try:
         if not run("git", "diff", "--name-only", "HEAD", "--", "Cargo.toml"):
             print("The version of main stays.")

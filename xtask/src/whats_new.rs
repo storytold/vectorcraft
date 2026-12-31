@@ -61,7 +61,7 @@ fn releasable(version: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "{version} is the version of main between releases: run `cargo xtask version set release` on the release branch, which takes the -dev off (docs/releasing.md)"
+        "{version} is the version of main between releases: run `cargo xtask version set release` on the release branch, which takes the -dev off, or give a version without -dev to --version (docs/releasing.md)"
     ))
 }
 
