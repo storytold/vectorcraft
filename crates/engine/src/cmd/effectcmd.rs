@@ -3119,6 +3119,8 @@ enum CopiedArt {
 /// ([`join_file_resources`]).
 /// If the copies of a live object need resources held only by a placed file, return `FromPlacement`.
 /// The object, its copies, and their raster effects become one image when there are raster effects to draw.
+/// When only what a graph or Shaper group in the copies keeps needs such resources ([`keeps_placed_looks`]),
+/// the art is made again in the document that [`solids_document`] gives, and the resources join `d`.
 /// Returns `Err` without changing `n` if the resources can't join, or if a copy keeps a random Transform
 /// effect after partial expansion. Changing that copy's IDs would change its seed.
 fn copies_carrying_raster(
@@ -3135,18 +3137,16 @@ fn copies_carrying_raster(
     let live = copies && !container;
     let mut within = if !live && holds_solids(d, n) { solids_document(d, n) } else { None };
     let joins = raster.files_joined;
+    let objects = raster.room().objects;
     let art = if copies && container {
         let evaluate = |d: &Document| effects::drawing_three_d_members(false, || effects::evaluate_to_adjust(Some(d), n));
         art_with_file_resources(d, n, within.take(), raster, &evaluate)?
+    } else if live {
+        live_copies_art(d, n)
     } else {
         effects::drawing_three_d_members(false, || {
             let d = within.as_mut().unwrap_or(d);
-            if !copies {
-                return effects::expand_carrying_solids(d, n);
-            }
-            // The brushed strokes of a placed file name it, so that `needs_placed_resources` finds them.
-            let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
-            effects::expand_outlined(Some(&*d), n, None)
+            effects::expand_carrying_solids(d, n)
         })
     };
     let Some(mut m) = art else { return Ok(CopiedArt::Unchanged) };
@@ -3154,7 +3154,13 @@ fn copies_carrying_raster(
         if needs_placed_resources(d, &m) {
             return Ok(CopiedArt::FromPlacement);
         }
-        if let Some(plain) = without_placed_brushes(d, &m) {
+        let file = if keeps_placed_looks(d, &m) { solids_document(d, n) } else { None };
+        if let Some(file) = file {
+            // The art made again takes the place of the first, which takes nothing from the object limit.
+            raster.set_objects_left(objects);
+            let Some(art) = live_copies_art(&file, n) else { return Ok(CopiedArt::Unchanged) };
+            (m, within) = (art, Some(file));
+        } else if let Some(plain) = without_placed_brushes(d, &m) {
             m = plain;
         }
     }
@@ -3190,6 +3196,13 @@ fn copies_carrying_raster(
     }
     *n = m;
     Ok(CopiedArt::Replaced)
+}
+
+/// The copies of live object `n` made in `d`, for [`copies_carrying_raster`]. The brushed strokes of a placed
+/// file name it, so that [`needs_placed_resources`] and [`join_file_resources`] find their brushes.
+fn live_copies_art(d: &Document, n: &Node) -> Option<Node> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    effects::drawing_three_d_members(false, || effects::expand_outlined(Some(d), n, None))
 }
 
 /// Does `n`, art made from a live object, use an image, material texture, symbol, pattern or brush
