@@ -485,22 +485,31 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Vec<NodeId> {
     placed
 }
 
-/// Puts the objects of the Objects on Path groups on the layers that hold a symbol instance of another size than
-/// in `measured` back on their paths, and those of the groups around them. Returns the groups that placing
-/// changed.
-pub(crate) fn place_resized(measured: &Document, doc: &mut Arc<Document>) -> Vec<NodeId> {
-    if super::same_symbols(measured, doc) {
-        return vec![];
-    }
+/// The Objects on Path groups on the layers of `doc` that hold a symbol instance or type with inline graphics
+/// of another size than in `measured` ([`resized`]).
+pub(crate) fn resized_groups(measured: &Document, doc: &Document) -> Vec<NodeId> {
     let mut groups = vec![];
-    {
-        let (was, now) = (measured.symbol_boxes(), doc.symbol_boxes());
+    if super::same_symbols(measured, doc) {
+        changed_groups(&measured.layers, &doc.layers, &mut groups);
+    } else {
+        // Art that stayed the same can show a symbol that did not.
         doc.walk(|n| {
-            if is_objects_on_path(n) && resized(n, &was, &now) {
+            if is_objects_on_path(n) {
                 groups.push(n.id);
             }
         });
     }
+    if !groups.is_empty() {
+        let (was, now) = (measured.symbol_boxes(), doc.symbol_boxes());
+        groups.retain(|id| doc.node(*id).is_some_and(|n| resized(n, measured.node(*id), &was, &now)));
+    }
+    groups
+}
+
+/// Puts the objects of the [`resized_groups`] back on their paths, and those of the groups around them. Returns
+/// the groups that placing changed.
+pub(crate) fn place_resized(measured: &Document, doc: &mut Arc<Document>) -> Vec<NodeId> {
+    let groups = resized_groups(measured, doc);
     if groups.is_empty() {
         return groups;
     }

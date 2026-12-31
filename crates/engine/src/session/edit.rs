@@ -144,11 +144,12 @@ pub(super) fn refresh_repeater_dependents(
             cmd::fileio::reflow_edited_threads(&laid_out, current);
         }
         let mask_changed = editing && cmd::maskedit::sync(current);
+        let layout_doc = doc.clone();
         // Opening the editor can resample the placed copy. Only edits within that session write back.
-        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, current, wrap)?;
+        let symbol_changed = same_symbol_editor && cmd::symboledit::sync_text_layout(&before_inline, &laid_out, Arc::make_mut(doc), wrap)?;
         // The samples can change the size of a symbol.
         cmd::refresh_symbol_variants(&laid_out, doc, wrap)?;
-        let dependents = refresh_symbol_dependents(&laid_out, doc, selection, inline_resolved, wrap)?;
+        let dependents = refresh_symbol_dependents(&laid_out, Some(&layout_doc), doc, selection, inline_resolved, wrap)?;
         snapped |= dependents.snapped;
         if !mask_changed && !symbol_changed && !stored_inline_changed && !route_changed && !dependents.changed {
             break;
@@ -293,38 +294,38 @@ struct SymbolDependents {
     snapped: bool,
 }
 
-/// Settle what depends on the size of the symbols that changed since `before`. Each pass goes from the inside
-/// out: the connectors in stored art and the Shaper Groups made from them, then the objects on paths and the
-/// connectors on the layers, then the type around them and around inline graphics, `resolved` with it. The type
-/// can change the size of a symbol, so the layers follow again, and so does the symbol being edited. A pass that
-/// changed a symbol after its stored connectors were routed is followed by another.
+/// Settle what depends on the size of the symbols that changed since `before`. Refresh stored routes and
+/// layer attachments, then lay out type again if the first pass sees different symbols than `laid_out`,
+/// if stored routes changed, or if another pass is needed. Without `laid_out`, the type is laid out for the
+/// symbols of `doc`. When type changes size, attachments follow it
+/// and the editing layer writes back to the symbol. Repeat if the symbols change after routing.
 fn refresh_symbol_dependents(
     before: &Document,
+    laid_out: Option<&Document>,
     doc: &mut Arc<Document>,
     selection: &mut Selection,
     resolved: &mut Option<cmd::inline::Resolved>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
 ) -> Result<SymbolDependents> {
     let mut done = SymbolDependents::default();
-    if cmd::same_symbols(before, doc) {
-        return Ok(done);
-    }
     let start = doc.clone();
     // The document with the symbols that the stored connectors are routed for.
     let mut settled: Option<Arc<Document>> = None;
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let measured = settled.as_deref().unwrap_or(before);
-        if cmd::same_symbols(measured, doc) {
+        let stale_layout = laid_out.filter(|laid_out| settled.is_none() && !cmd::same_symbols(laid_out, doc));
+        if stale_layout.is_none() && cmd::same_symbols(measured, doc) {
             break;
         }
         let before_route = doc.clone();
         let routed = cmd::connector::refresh_stored(measured, doc, wrap)?;
         let routed_for = doc.clone();
-        if routed || settled.is_some() {
+        if routed || stale_layout.is_some() || settled.is_some() {
             done.snapped |= refresh_layer_attachments(measured, doc, selection, wrap)?;
-            let (laid_out, layout_snap) = refresh_edit_text_layout(doc, resolved.as_ref(), &before_route, wrap)?;
-            if laid_out.is_some() {
-                *resolved = laid_out;
+            let layout_before = stale_layout.unwrap_or(&before_route);
+            let (layout, layout_snap) = refresh_edit_text_layout(doc, resolved.as_ref(), layout_before, wrap)?;
+            if layout.is_some() {
+                *resolved = layout;
             }
             done.snapped |= layout_snap;
             done.snapped |= refresh_attachments_after_layout(&routed_for, doc, selection, wrap)?;
@@ -367,8 +368,8 @@ fn refresh_layer_attachments(
     Ok(snapped)
 }
 
-/// [`refresh_layer_attachments`] for the symbols and ports that [`refresh_edit_text_layout`] changed since
-/// `measured`, which also writes what changed on an editing layer back to the symbol or the opacity mask.
+/// Refresh layer attachments for bounds and ports that changed since `measured`. Write any changes
+/// on an editing layer back to its symbol or opacity mask.
 fn refresh_attachments_after_layout(
     measured: &Document,
     doc: &mut Arc<Document>,
@@ -663,21 +664,30 @@ fn refresh_after_edit(
     refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
     let mut resolved = None;
-    let synced_art = (|| -> Result<()> {
+    let synced_art = (|| -> Result<Option<Arc<Document>>> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
             // Route internal connectors before measuring and distributing the symbol.
             let before_route = doc.clone();
             snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
             refresh_blend_matches(&before_route, doc);
         }
-        let (laid_out, layout_snap) = refresh_edit_text_layout(doc, inline_resolved, before, &mut wrap)?;
-        resolved = laid_out;
+        // Inline graphics are symbols: without any, no type changes its size with them.
+        let before_layout = (!doc.symbols.is_empty()).then(|| doc.clone());
+        let (layout, layout_snap) = refresh_edit_text_layout(doc, inline_resolved, before, &mut wrap)?;
+        let laid_out = before_layout.is_some().then(|| doc.clone());
+        resolved = layout;
         snapped |= layout_snap;
+        // Type on a path goes back to its place there when its inline graphics made it another size.
+        if let Some(before_layout) = &before_layout
+            && !cmd::objects_on_path::resized_groups(before_layout, doc).is_empty()
+        {
+            snapped |= refresh_attachments_after_layout(before_layout, doc, selection, &mut wrap)?;
+        }
         // Final symbol art, Shaper fills and Dimension lines can move ports.
         if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
             snapped |= refresh_attachments_after_layout(before, doc, selection, &mut wrap)?;
         }
-        Ok(())
+        Ok(laid_out)
     })();
     // Asset Export: assets let go of deleted art.
     if !doc.assets.is_empty() {
@@ -687,10 +697,10 @@ fn refresh_after_edit(
     if !doc.variables.bindings.is_empty() {
         Arc::make_mut(doc).prune_variable_bindings();
     }
-    synced_art?;
+    let laid_out = synced_art?;
     // The steps above can change the art of any symbol.
     cmd::refresh_symbol_variants(before, doc, &mut wrap)?;
-    snapped |= refresh_symbol_dependents(before, doc, selection, &mut resolved, &mut wrap)?.snapped;
+    snapped |= refresh_symbol_dependents(before, laid_out.as_deref(), doc, selection, &mut resolved, &mut wrap)?.snapped;
     let before_samples = doc.clone();
     snapped |= refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
