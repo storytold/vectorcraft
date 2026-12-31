@@ -1,7 +1,7 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
 use super::brackets::{as_drawn, turned_brackets};
 use super::cid::{
-    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical,
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
 };
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
@@ -4227,12 +4227,11 @@ impl<'p> Builder<'p> {
             FaceMatch::Unsure(off, near) => {
                 let (compared, nearest) = self.undecided.entry(key).or_default();
                 *compared += 1;
-                let nearer = nearest.as_ref().is_none_or(|(least, _)| off < *least);
-                let (_, nearest) = if nearer { nearest.insert((off, near)) } else { nearest.get_or_insert((off, near)) };
+                *nearest = nearer_face(nearest.take(), (off, near));
                 if *compared < MAX_UNSURE_GLYPHS {
                     return Some(face.clone());
                 }
-                Some(nearest.clone())
+                nearest.as_ref().map(|(_, face)| face.clone())
             }
         };
         self.matched.insert(key, matched.clone());
@@ -5259,6 +5258,15 @@ mod tests {
     use super::super::state::rgba_png;
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn unsure_glyphs_keep_the_nearest_face_seen() {
+        let nearest = (0..MAX_UNSURE_GLYPHS).fold(None, |best, glyph| {
+            let deviation = if glyph == 1 { 0.25 } else { 0.5 };
+            nearer_face(best, (deviation, glyph))
+        });
+        assert_eq!(nearest.map(|(_, glyph)| glyph), Some(1));
+    }
 
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
     /// path elements of glyph outlines kept.

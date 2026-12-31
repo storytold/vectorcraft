@@ -2712,7 +2712,7 @@ impl TextLine {
     /// The distance along `at` from its origin to the baseline of the first glyph after leading spaces
     /// in `t`, using `slots` in drawing order. Returns `None` if there are no leading spaces or no glyph position.
     fn after_first_spaces(slots: &[Option<Slot>], baseline: &[Point], at: Placement, t: &TextObject) -> Option<f64> {
-        let spaces = t.runs.iter().flat_map(|run| run.text.chars()).take_while(|c| c.is_whitespace()).count();
+        let spaces = t.runs.iter().flat_map(|run| run.text.chars()).take_while(|&c| vectorcraft_text::is_line_space(c)).count();
         let slot = slots.get(spaces).copied().flatten().filter(|_| spaces > 0)?;
         Some((*baseline.get(slot.glyph)? - at.origin).dot(at.dir))
     }
@@ -2887,7 +2887,7 @@ impl TextLine {
             if path.is_none() && t.para.direction.is_none() { gaps.into_iter().filter(|(b, _)| *b < total).collect() } else { vec![] };
         let keeps_end = self.drawn_to > 0 || self.authored.last() == Some(&true);
         let undrawn = if after_spaces.is_some() {
-            undrawn_end(&t, 0, 0)
+            t.runs.iter().rev().flat_map(|run| run.text.chars().rev()).take_while(|&c| vectorcraft_text::is_line_space(c)).count()
         } else if keeps_end {
             undrawn_end(&t, self.end_spaces, self.visible_spaces)
         } else {
@@ -4109,11 +4109,11 @@ mod tests {
     }
 
     /// A bracket without a partner is the one that the layout draws as the file does, in the line as it is
-    /// read: the number moves before the letter, and the bracket between them is set left to right there.
+    /// read: with the number on the right, only a line that is read from the right is drawn so.
     #[test]
     fn an_unpaired_bracket_is_typed_as_the_line_draws_it() {
-        assert_eq!(read("Aא(1", &[]), "A1(א");
-        assert_eq!(read("Aא«1", &[]), "A1«א");
+        assert_eq!(read("Aא(1", &[]), "1)אA");
+        assert_eq!(read("Aא«1", &[]), "1»אA");
         assert_eq!(read("(א", &[]), "א)");
         assert_eq!(read(")א(", &[]), ")א(");
         assert_eq!(read("A(א", &[0]), "A(א");
@@ -4126,7 +4126,7 @@ mod tests {
 
     #[test]
     fn paired_brackets_stay_a_pair() {
-        assert_eq!(read("Aא(1)", &[]), "A(1)א");
+        assert_eq!(read("Aא(1)", &[]), "(1)אA");
         // The line has more right-to-left letters, so it is read from the right.
         assert_eq!(read("Aאב «1» 2", &[]), "2 «1» באA");
         assert_eq!(read("Aאב »1« 2", &[]), "2 »1« באA");

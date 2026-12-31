@@ -550,6 +550,7 @@ fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
     assert_eq!(read("Hello םולש"), Some(("Hello שלום".to_string(), false)));
     assert_eq!(read("abc םולש def"), Some(("abc שלום def".to_string(), false)), "only one direction reads so");
     assert_eq!(read("1 ID םלוע םולש"), Some(("1 ID שלום עולם".to_string(), false)), "right to left, the 1 would go after the letters");
+    assert_eq!(read("Hello םולש 12"), Some(("12 שלום Hello".to_string(), true)), "left to right, the 12 would go before the letters");
     assert_eq!(read("plain text"), None);
     let drawn = |text: &str, direction| drawn_order(text, Some(direction)).iter().filter_map(|&i| text.chars().nth(i)).collect::<String>();
     assert_eq!(drawn("שלום עולם PDF", ParaDirection::RightToLeft), "PDF םלוע םולש");

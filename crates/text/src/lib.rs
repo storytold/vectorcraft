@@ -1414,9 +1414,15 @@ pub fn mirrored_char(c: char) -> Option<char> {
     unicode_bidi_mirroring::get_mirrored(c)
 }
 
+/// Whether layout treats this character as a space it can leave out at the end of a line.
+pub fn is_line_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+}
+
 /// Which characters of paragraph `text` are set right to left, with the paragraph's `direction` (None: from
-/// its first strong character): there, a bracket is drawn as the one that mirrors it. Empty when nothing in
-/// it is right to left.
+/// its first strong character). A bracket set right to left is drawn as its mirror. Returns an empty vector
+/// when nothing in the text needs right-to-left handling. Otherwise returns one value per character, which
+/// can all be false.
 pub fn set_right_to_left(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Vec<bool> {
     let Some(bidi) = layout::para_bidi(text, direction) else { return vec![] };
     let Some(para) = bidi.paragraphs.first() else { return vec![] };
@@ -1435,12 +1441,12 @@ pub struct ReadingOrder {
 }
 
 /// [`logical_order`] for a whole line of `units`, from the left: characters, or texts that are in logical
-/// order already and move whole. A line that starts with left-to-right text on the left and ends with
-/// right-to-left text on the right looks the same in a paragraph of either direction: it runs right to left
-/// when it has more right-to-left letters than others and is drawn the same so. Any other line takes the
-/// direction of its first strong character. `None` when no unit is right to left.
+/// order already and move whole. Its paragraph runs in the direction that draws the units in the order they
+/// came in. Where both do, or neither, that is the direction of its first strong character, except that a line
+/// both draw, with left-to-right text on the left and right-to-left text on the right, runs right to left when
+/// it has more right-to-left letters than others. `None` when no unit is right to left.
 pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
-    use vectorcraft_doc::ParaDirection::RightToLeft;
+    use vectorcraft_doc::ParaDirection::{LeftToRight, RightToLeft};
     // An empty unit orders like a space.
     let chars: Vec<char> = units.iter().map(|unit| direction_char(unit.as_ref()).unwrap_or(' ')).collect();
     let visual: String = chars.iter().collect();
@@ -1456,11 +1462,13 @@ pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
             start += unit.as_ref().chars().count();
             text.push_str(unit.as_ref());
         }
-        drawn_order(&text, Some(RightToLeft)) == placed.concat()
+        drawn_order(&text, Some(if read.right_to_left { RightToLeft } else { LeftToRight })) == placed.concat()
     };
-    let turned = || reading_order_in(&visual, Some(RightToLeft)).filter(draws);
-    let either_way = starts_left_and_ends_right(&visual) && mostly_right_to_left(units);
-    if either_way { turned() } else { None }.or_else(|| reading_order_in(&visual, None))
+    let first = reading_order_in(&visual, None)?;
+    let turn = (starts_left_and_ends_right(&visual) && mostly_right_to_left(units)) || !draws(&first);
+    let other = if first.right_to_left { LeftToRight } else { RightToLeft };
+    let turned = if turn { reading_order_in(&visual, Some(other)).filter(draws) } else { None };
+    Some(turned.unwrap_or(first))
 }
 
 /// Is the first strong character of `visual` left to right and its last right to left?
@@ -1515,7 +1523,7 @@ pub fn joins_letters(c: char) -> bool {
 
 /// The glyphs `face` draws `c` with. In a script whose letters join, these are the ones it has alone and
 /// joined to a letter before it, after it or on both sides, each part of a letter that the font draws in
-/// parts included. Empty when the face lacks the character.
+/// parts included. The face must be from the global font database. Empty when the face lacks the character.
 pub fn letter_forms(face: &FontFace, c: char) -> Vec<u32> {
     let nominal = face.glyph_for(c);
     if nominal == 0 {

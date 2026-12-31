@@ -2,7 +2,7 @@
 
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use std::sync::Arc;
-use vectorcraft_color::BlendMode;
+use vectorcraft_color::{BlendMode, Color};
 use vectorcraft_doc::{Node, NodeKind, TextObject};
 use vectorcraft_testkit::pdf::PdfPage;
 
@@ -852,6 +852,33 @@ fn spans_of_right_to_left_letters_with_marks_make_one_line_in_reading_order() {
     assert_eq!(texts(&report).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["a", "b"]);
 }
 
+/// Two glyphs with the same outline, one a zero-width mark and the other a letter.
+fn open_mark_before_letter(content: &str) -> ImportReport {
+    let map = stream("", to_unicode(&[("48", "05BC"), ("49", "05D1")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 73 /Widths [0 500] \
+                 /Encoding << /Type /Encoding /Differences [72 /H /H] >> /ToUnicode 6 0 R >>";
+    let content = format!("/Span << /ActualText {} >> BDC {content} EMC", utf16("אב"));
+    import_with_report(&custom_pdf(&content, font, "", &[map]), &ImportOptions::default()).unwrap()
+}
+
+#[test]
+fn a_mark_drawn_first_in_another_fill_stays_below_its_overlapping_letter() {
+    // The two outlines overlap, and their baselines are far enough apart to make separate objects.
+    let report = open_mark_before_letter("1 0 0 rg 1 0 0 1 20 711 Tm (H) Tj 0 0 1 rg 1 0 0 1 20 700 Tm (I) Tj");
+    assert_eq!(page_art(&report), ["א", "ב"]);
+    let fills: Vec<_> = by_fill(&report).into_iter().map(|(_, fill)| fill.color()).collect();
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0))]);
+}
+
+#[test]
+fn a_clip_between_a_mark_and_its_letter_keeps_them_apart() {
+    // The glyphs do not overlap, so the clip is what prevents the letter from moving first.
+    let report = open_mark_before_letter(&format!("1 0 0 rg (H) Tj ET q {ROUND_FIRST} BT /F 20 Tf 0 0 1 rg 1 0 0 1 60 700 Tm (I) Tj ET Q BT"));
+    assert_eq!(page_art(&report), ["א", "clip[ב]"]);
+    let fills: Vec<_> = by_fill(&report).into_iter().map(|(_, fill)| fill.color()).collect();
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0))]);
+}
+
 /// A wrapped line of right-to-left type has its last space at the left. Its letters stay where the file draws
 /// them.
 #[test]
@@ -869,6 +896,33 @@ fn a_space_at_the_end_of_a_right_to_left_line_moves_no_letter() {
     for letter in ['ש', 'ם'] {
         let (bare, spaced) = (character_origin(&bare, letter), character_origin(&spaced, letter));
         assert!((bare - spaced).hypot() < 0.01, "{letter}: {bare:?}, with a space {spaced:?}");
+    }
+
+    // Give the no-break space and letters their layout advances so the PDF needs no tracking.
+    let text = "שם\u{a0}";
+    let mut style = texts(&bare)[0].first_style();
+    style.tracking = 0.0;
+    let mut reference = TextObject::point(kurbo::Point::ORIGIN, text, style);
+    reference.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &reference);
+    let glyph = |c| laid.glyphs.iter().find(|g| Some(g.byte) == text.find(c)).unwrap();
+    let mut widths = vec!["0".to_string(); 120 - 32 + 1];
+    for (code, c) in [(b'!', '\u{a0}'), (b'w', 'ש'), (b'x', 'ם')] {
+        widths[usize::from(code - 32)] = (glyph(c).advance * 50.0).to_string();
+    }
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 120 /Widths [{}] \
+         /Encoding << /Type /Encoding /Differences [33 /space] >> /ToUnicode 6 0 R >>",
+        widths.join(" ")
+    );
+    let map = stream("", to_unicode(&[("20", "0020"), ("21", "00A0"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let bytes = custom_pdf("( ) Tj 1 0 0 1 25 700 Tm (!xw) Tj", font.as_bytes(), "", &[map]);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "שם\u{a0} ");
+    for letter in ['ש', 'ם'] {
+        let want = 25.0 + glyph(letter).origin.x;
+        let got = character_origin(&report, letter).x;
+        assert!((got - want).abs() < 0.01, "{letter}: at {got}, expected {want}");
     }
 }
 

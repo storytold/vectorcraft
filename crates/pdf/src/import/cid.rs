@@ -141,15 +141,17 @@ const EXACT_GLYPH: f64 = 0.5;
 /// and the other `versions` of its style. One of the other `styles` wins only if it is closer and
 /// either that face is beyond [`OWN_STYLE_TOLERANCE`] or the style's glyph is exact.
 fn closest_face<T>(own: Option<(f64, T)>, versions: impl Iterator<Item = (f64, T)>, styles: impl Iterator<Item = (f64, T)>) -> Option<T> {
-    fn closer<T>(best: Option<(f64, T)>, next: (f64, T)) -> Option<(f64, T)> {
-        if best.as_ref().is_none_or(|(b, _)| next.0 < *b) { Some(next) } else { best }
-    }
-    let named = versions.fold(own, closer);
-    let other = styles.fold(None, closer);
+    let named = versions.fold(own, nearer_face);
+    let other = styles.fold(None, nearer_face);
     match (named, other) {
         (Some((n, f)), Some((o, g))) => Some(if o < n && (n > OWN_STYLE_TOLERANCE || o <= EXACT_GLYPH) { g } else { f }),
         (named, other) => named.or(other).map(|(_, f)| f),
     }
+}
+
+/// The face with the smaller deviation, keeping the earlier face on a tie.
+pub(super) fn nearer_face<T>(best: Option<(f64, T)>, next: (f64, T)) -> Option<(f64, T)> {
+    if best.as_ref().is_none_or(|(off, _)| next.0 < *off) { Some(next) } else { best }
 }
 
 /// How many glyphs of a font that [tell no style](FaceMatch::Unsure) are compared before the font takes the
