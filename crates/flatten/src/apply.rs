@@ -77,12 +77,10 @@ impl Plan {
         self.flat.iter().flat_map(|f| &f.mixed_spots).any(|path| shows_on(path, regions))
     }
 
-    /// What outlining the strokes of the art it flattens changes about their inks. Not the loss of spot inks where
-    /// [`Self::mixes_spots`] tells of one.
+    /// What outlining the strokes of the art it flattens changes about their inks.
     fn flat_inks(&self) -> InkNotes {
         let roots = self.flat.iter().flat_map(|f| &f.roots);
-        let inks = roots.filter_map(|id| self.stroke_inks.get(id)).fold(InkNotes::default(), |all, inks| all.and(*inks));
-        InkNotes { lost: inks.lost && !self.mixes_spots(self.output_regions.as_deref()), ..inks }
+        roots.filter_map(|id| self.stroke_inks.get(id)).fold(InkNotes::default(), |all, inks| all.and(*inks))
     }
 
     /// Links the paints and image plates that name a swatch of `placed`, the swatches of placed
@@ -5206,8 +5204,10 @@ pub struct OutputNotes {
     pub gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
     pub covers_gaps: bool,
-    /// Art in a spot ink that stays apart went into process inks.
+    /// Spot art went into process inks when flattened with transparency.
     pub spots: bool,
+    /// Outlining gradient strokes lost their spot inks ([`InkNotes::lost`]).
+    pub stroke_inks_lost: bool,
     /// The colors beside a spot ink look different in an outlined stroke ([`InkNotes::shifted`]).
     pub shifted: bool,
     /// An image in the art couldn't be decoded and is missing from an image.
@@ -6451,7 +6451,7 @@ fn flatten_expanded_with(
     notes.note_live(&d, &applied.live, note_regions);
     notes.live_anywhere |= !applied.unoutlined_clipping_text.is_empty();
     notes.unoutlined_clipping_text = applied.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
-    notes.spots |= applied.inks.lost;
+    notes.stroke_inks_lost = applied.inks.lost;
     notes.shifted = applied.inks.shifted;
     notes.nested = applied.nested;
     notes.nested_anywhere = applied.nested_anywhere;

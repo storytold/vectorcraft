@@ -12,7 +12,7 @@ use vectorcraft_color::cms::{Cms, Intent, Model};
 use vectorcraft_color::gradient::{GradientMethod, MidpointCurve};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::inks::{shown_gradient, spot_color, stop_inks};
+use vectorcraft_doc::inks::{ink_amount, shown_gradient, spot_color, stop_inks};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::{ColorMode, Document, Knockout, Node, OpacityMask};
 use vectorcraft_engine_art::doc_cms;
@@ -44,6 +44,7 @@ pub enum InkParts {
 /// Their midpoints are all centered, and [`Gradient::stop_at`] gives the links of the colors between
 /// their stops.
 pub struct InkLayers {
+    /// The gradients from the bottom up, in the order that [`stacked`] takes them.
     pub layers: Vec<Gradient>,
     /// With several layers, or a mesh, which are opaque then: the gradient's opacity as the grays of an
     /// opacity mask, unless it is opaque.
@@ -186,7 +187,7 @@ fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent
         let spot = s.swatch.as_ref().is_some_and(|n| names.contains(n));
         // Without a valid spot link the plates print nothing.
         let plated = inks.spot.is_some() && s.plates.is_some_and(|p| p.iter().any(|v| *v > NO_INK));
-        let white = !spot && !plated && is_white(&s.color);
+        let white = inks.spot.is_none() && is_white(&s.color);
         let [c, m, y, k] = inks.cmyk;
         Mix {
             offset: s.offset,
@@ -566,8 +567,8 @@ pub fn settle_links(d: &Document, m: &mut GradientMesh) {
                 swatches.insert(name.clone(), resolved);
                 resolved
             });
-            let tint = p.tint.clamp(0.0, 1.0);
-            let paint = ink.filter(|_| p.tint > NO_INK).and_then(|ink| {
+            let tint = ink_amount(p.tint);
+            let paint = ink.filter(|_| tint > NO_INK).and_then(|ink| {
                 let color = ink.tinted(tint);
                 (plate || (color.model() == p.color.model() && same_color(d, &color, &p.color, 1.0))).then(|| Paint::Solid {
                     color,
@@ -642,6 +643,20 @@ pub fn note_inks(notes: InkNotes) {
 /// Notes that `g` became art without links, which loses the spot inks it has, and Registration.
 pub fn note_unlinked(d: &Document, g: &Gradient) {
     note_inks(InkNotes { lost: links_to_plate(d, g), shifted: false });
+}
+
+/// Notes a spot ink or Registration that prints in `g` and is missing from the remaining links.
+pub fn note_missing_plate_links<'a>(d: &Document, g: &Gradient, remaining: impl IntoIterator<Item = &'a str>) {
+    let mut missing: HashSet<_> = g.stops.iter().filter(|s| ink_amount(s.tint) > 0.0).filter_map(|s| s.swatch.as_deref()).collect();
+    missing.retain(|name| has_plate(d, name));
+    let mut remaining = remaining.into_iter();
+    while !missing.is_empty() {
+        let Some(name) = remaining.next() else {
+            note_inks(InkNotes { lost: true, shifted: false });
+            break;
+        };
+        missing.remove(name);
+    }
 }
 
 /// Runs `f` with the strokes it outlines as art that isn't see-through where they are opaque: a gradient
@@ -741,19 +756,20 @@ mod tests {
     fn a_spot_ink_named_like_a_process_ink_mixes_on_its_plate() {
         let mut d = with_spots(["Cyan".to_owned()]);
         d.color_mode = ColorMode::Cmyk;
-        let halfway = |to: Color| {
-            let stops = vec![
-                GradientStop { swatch: Some("Cyan".into()), ..GradientStop::new(0.0, Color::cmyk(0.0, 0.9, 0.8, 0.0)) },
-                GradientStop::new(1.0, to),
-            ];
-            let made = ink_layers(&d, &Gradient::new(GradientKind::Linear, stops), InkParts::Steps).unwrap();
-            (made.layers[0].stop_at(0.5), made.shifted)
-        };
-        let (s, shifted) = halfway(Color::cmyk(0.0, 0.0, 1.0, 0.0));
-        assert!(shifted && s.swatch.is_none(), "{s:?}");
-        assert_eq!(s.color, Color::cmyk(0.5, 0.0, 0.5, 0.0));
-        let (s, _) = halfway(Color::cmyk(0.0, 0.0, 0.0, 0.0));
-        assert_eq!((s.swatch.as_deref(), s.tint), (Some("Cyan"), 0.5));
+        let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        for from in [Color::cmyk(0.0, 0.9, 0.8, 0.0), white] {
+            d.swatch_mut("Cyan").unwrap().paint = Paint::solid(from);
+            let halfway = |to| {
+                let stops = vec![GradientStop { swatch: Some("Cyan".into()), ..GradientStop::new(0.0, from) }, GradientStop::new(1.0, to)];
+                let made = ink_layers(&d, &Gradient::new(GradientKind::Linear, stops), InkParts::Steps).unwrap();
+                (made.layers[0].stop_at(0.5), made.shifted)
+            };
+            let (s, shifted) = halfway(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+            assert!(shifted && s.swatch.is_none(), "{s:?}");
+            assert_eq!(s.color, Color::cmyk(0.5, 0.0, 0.5, 0.0));
+            let (s, _) = halfway(white);
+            assert_eq!((s.swatch.as_deref(), s.tint), (Some("Cyan"), 0.5));
+        }
     }
 
     #[test]
@@ -784,6 +800,8 @@ mod tests {
             ("Red Ink", 0.5, Color::BLACK),
             ("Red Ink", 0.0, Color::WHITE),
             ("Red Ink", 1.5, Color::BLACK),
+            ("Red Ink", f32::INFINITY, Color::BLACK),
+            ("Red Ink", f32::NAN, Color::WHITE),
             ("Global Gray", 0.5, Color::gray(0.4)),
             ("Global Gray", 0.5, Color::gray(0.2)),
             ("Global Gray", 0.5, Color::BLACK),
@@ -794,12 +812,65 @@ mod tests {
         let mut expected = Vec::new();
         for (p, (name, tint, color)) in mesh.points.iter_mut().zip(points.into_iter().cycle()) {
             p.set_paint(&Paint::Solid { color, swatch: Some(name.into()), tint });
-            let paint =
-                linked_paint(&d, name, tint, &color).filter(|paint| has_plate(&d, name) || paint.color().is_some_and(|c| c.model() == color.model()));
+            let paint = linked_paint(&d, name, ink_amount(tint), &color)
+                .filter(|paint| has_plate(&d, name) || paint.color().is_some_and(|c| c.model() == color.model()));
             expected.push(paint.unwrap_or_else(|| Paint::solid(color)));
         }
         settle_links(&d, &mut mesh);
         assert_eq!(mesh.points.iter().map(|p| p.paint()).collect::<Vec<_>>(), expected);
+    }
+
+    /// Fitting a repeated gradient reports a spot link that disappears when the ink would print.
+    #[test]
+    fn fitting_stops_reports_missing_printing_inks() {
+        let d = with_spots(["Red Ink".to_owned()]);
+        for tint in [0.0, 1.0] {
+            let stop = |offset| GradientStop::new(offset, Color::WHITE);
+            let middle = GradientStop { swatch: Some("Red Ink".into()), tint, ..stop(0.5) };
+            let g = Gradient {
+                spread: vectorcraft_color::gradient::GradientSpread::Repeat,
+                repeats: 2,
+                ..Gradient::new(GradientKind::Conic, vec![stop(0.0), middle, stop(1.0)])
+            };
+            for budget in [4, 6] {
+                let fitted = g.unrolled_in(budget, vectorcraft_color::gradient::RunColors::Model);
+                let (_, notes) = noting_inks(|| note_missing_plate_links(&d, &g, fitted.stops.iter().filter_map(|s| s.swatch.as_deref())));
+                assert_eq!(notes.lost, tint > 0.0 && budget == 4);
+            }
+        }
+    }
+
+    /// Unwinding a nested ink-note scope restores the enclosing notes.
+    #[test]
+    fn noting_inks_restores_notes_on_unwind() {
+        let outer = InkNotes { lost: true, shifted: false };
+        let (_, notes) = noting_inks(|| {
+            note_inks(outer);
+            let failed = std::panic::catch_unwind(|| {
+                noting_inks(|| {
+                    note_inks(InkNotes { lost: false, shifted: true });
+                    panic!("discard these ink notes");
+                });
+            });
+            assert!(failed.is_err());
+        });
+        assert_eq!(notes, outer);
+        assert_eq!(NOTES.get(), None);
+    }
+
+    /// Unwinding a one-set scope restores both possible enclosing modes.
+    #[test]
+    fn in_one_set_restores_mode_on_unwind() {
+        let unwind = || {
+            let failed = std::panic::catch_unwind(|| in_one_set(|| panic!("exit one-set mode")));
+            assert!(failed.is_err());
+        };
+        in_one_set(|| {
+            unwind();
+            assert!(is_in_one_set());
+        });
+        unwind();
+        assert!(!is_in_one_set());
     }
 
     /// Steps share their inks by what they print: a gray prints black alone.

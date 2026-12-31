@@ -1367,11 +1367,11 @@ fn encode_carrying_at(
         if flat_notes.covers_gaps {
             notes.push(Note::loss(GAPS_COVERED));
         }
+        if flat_notes.spots {
+            notes.push(Note::loss(SPOTS_IN_PROCESS));
+        }
     }
-    // An opaque stroke that becomes outlines can lose its spot inks too, without any transparency on the pages.
-    if flat_notes.spots {
-        notes.push(Note::loss(if flat_notes.flattened_on_pages { SPOTS_IN_PROCESS } else { SPOTS_TO_PROCESS }));
-    }
+    notes.extend(flat_notes.stroke_inks_lost.then(|| Note::loss(SPOTS_TO_PROCESS)));
     if flat_notes.shifted {
         notes.push(Note::loss(MIXES_SHIFTED));
     }

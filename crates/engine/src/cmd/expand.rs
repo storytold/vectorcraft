@@ -39,8 +39,8 @@ pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, 
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
 use vectorcraft_flatten::gradient_inks::{
-    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_unlinked, noting_inks, print_same_inks, prints_both,
-    settle_links, stacked, unprinted_paint,
+    InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, note_inks, note_missing_plate_links, note_unlinked, noting_inks,
+    print_same_inks, prints_both, settle_links, stacked, unprinted_paint,
 };
 use vectorcraft_flatten::outline::{compound_shape_path, stand_in};
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
@@ -2145,13 +2145,16 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 /// Gradient fill `f` (gradient `g`) of path `l` (outline `path`, box `bounds`) as art, with the
 /// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`]).
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
-    let content = if g.gradient.kind == GradientKind::Freeform {
-        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
-        note_unlinked(d, &g.gradient);
-        vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))]
-    } else {
-        gradient_content(d, g, bounds, f.overprint, to)?
-    };
+    let (content, inks) = noting_inks(|| {
+        if g.gradient.kind == GradientKind::Freeform {
+            let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
+            note_unlinked(d, &g.gradient);
+            Some(vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))])
+        } else {
+            gradient_content(d, g, bounds, f.overprint, to)
+        }
+    });
+    let content = content?;
     // A freeform mesh takes the object's outline: only holes need the object to clip it.
     let art = if g.gradient.kind == GradientKind::Freeform && path.subpaths.len() == 1 {
         content.into_iter().next()?
@@ -2163,6 +2166,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
     };
     let mut art = with_transparency(d, art, f.opacity, f.blend);
     art.appearance.effects = fill_effects(l, f);
+    note_inks(inks);
     Some(art)
 }
 
@@ -2180,7 +2184,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
         let frame = Frame::new(&g, bounds);
         // The layers are mixes of inks already.
         let mixed = if in_layers { Cow::Borrowed(&g.gradient) } else { as_drawn(&g.gradient, d) };
-        Some(match to {
+        let art: Vec<Node> = match to {
             GradientTo::Mesh => {
                 let mut mesh = frame.mesh(&mixed)?;
                 settle_links(d, &mut mesh);
@@ -2197,7 +2201,11 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
                 };
                 steps.map(step).collect()
             }
-        })
+        };
+        if runs.is_some() && !art.is_empty() {
+            note_missing_plate_links(d, gradient, g.gradient.stops.iter().filter_map(|s| s.swatch.as_deref()));
+        }
+        Some(art)
     };
     let one_part = |d: &mut Document, mut art: Vec<Node>| -> Option<Node> {
         if art.len() == 1 { art.pop() } else { Some(Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect())) }
@@ -2205,9 +2213,11 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     let kinds = if to == GradientTo::Mesh { [InkParts::Mesh, InkParts::Apart].as_slice() } else { &[InkParts::Steps] };
     for parts in kinds {
         let Some(InkLayers { layers, opacity, shifted }) = ink_layers(d, &g.gradient, *parts) else { break };
-        let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>() else { continue };
-        note_inks(InkNotes { lost: false, shifted });
+        let (arts, inks) = noting_inks(|| layers.iter().map(|layer| art_of(d, layer, true, overprint)).collect::<Option<Vec<_>>>());
+        let Some(mut arts) = arts else { continue };
+        let inks = inks.and(InkNotes { lost: false, shifted });
         if arts.len() == 1 && opacity.is_none() {
+            note_inks(inks);
             return arts.pop();
         }
         let parts = arts.into_iter().map(|art| one_part(d, art)).collect::<Option<Vec<_>>>()?;
@@ -2218,7 +2228,9 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
             }
             None => None,
         };
-        return stacked(d, &layers, parts, opacity).map(|art| vec![art]);
+        let art = stacked(d, &layers, parts, opacity)?;
+        note_inks(inks);
+        return Some(vec![art]);
     }
     // Without links to swatches, any two stops mix as one stop, so the runs of a gradient that
     // repeats keep the curve of Smooth midpoints between two swatches.
@@ -2400,14 +2412,15 @@ fn band_edges(lo: f64, hi: f64, n: usize, runs: Option<(f64, usize)>) -> Vec<f64
     edges
 }
 
-/// Where the colour changes along a gradient between parameters `t0` and `t1`: both ends, every
-/// stop between them (in its own colour, so coincident stops keep a sharp edge) and the stops every
-/// midpoint off the centre adds ([`vectorcraft_color::MidpointCurve::stops_between`]), each with its
+/// Where the color changes along a gradient between parameters `t0` and `t1`: both ends, every
+/// stop between them (in its own color, so coincident stops keep a sharp edge) and the stops every
+/// off-center midpoint adds ([`vectorcraft_color::MidpointCurve::stops_between`]), each with its
 /// parameter, in order, with more between them where they are over `max_gap`
-/// apart. The colour is linear in display RGB between neighbours, as the canvas draws it.
+/// apart. The color is linear in display RGB between neighbors, as the canvas draws it.
 fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, GradientStop)> {
     let at = |t: f64| (t, g.stop_at(t as f32));
-    let mut v = vec![at(t0)];
+    let end = |t, start| (t, boundary_stop(g, t, start));
+    let mut v = vec![end(t0, true)];
     // A Perceptual gradient, or one mixed around the hue wheel, curves between its stops: the mesh
     // takes a column at each of the stops its expansion adds, so the linear mix between columns
     // follows that curve. The gradient's own stops are added below, and its midpoints are among
@@ -2429,7 +2442,7 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, GradientSto
             v.extend(curve.stops_between(s, n).into_iter().map(|(t, _)| f64::from(t)).filter(|t| *t > t0 && *t < t1).map(at));
         }
     }
-    v.push(at(t1));
+    v.push(end(t1, false));
     v.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = Vec::with_capacity(v.len());
     for w in v.windows(2) {
@@ -2440,6 +2453,17 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, GradientSto
     }
     out.extend(v.pop());
     out
+}
+
+/// Samples an endpoint from the inside of the mesh range at a hard edge.
+fn boundary_stop(g: &Gradient, t: f64, start: bool) -> GradientStop {
+    let mut stops = g.stops.iter().filter(|s| f64::from(s.offset) == t);
+    if let Some(first) = stops.next()
+        && let Some(last) = stops.next_back()
+    {
+        return if start { last.clone() } else { first.clone() };
+    }
+    g.stop_at(t as f32)
 }
 
 /// A linear or radial gradient's geometry over an object's box: its start, the vector to its
@@ -2733,6 +2757,17 @@ fn diamond_perimeter(u: f64) -> Point {
 }
 
 #[cfg(test)]
+/// The mesh samples the inside stop at a hard edge on either endpoint of its range.
+#[test]
+fn mesh_breaks_keep_the_inside_stops_at_coincident_ends() {
+    let stop = |offset, color, name: &str| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) };
+    let (start, end) = (stop(0.0, Color::BLACK, "B"), stop(1.0, Color::BLACK, "B"));
+    let stops = vec![stop(0.0, Color::WHITE, "A"), start.clone(), end.clone(), stop(1.0, Color::WHITE, "C")];
+    let g = Gradient::new(GradientKind::Linear, stops);
+    assert_eq!(breaks(&g, 0.0, 1.0, f64::INFINITY), vec![(0.0, start), (1.0, end)]);
+}
+
+#[cfg(test)]
 #[test]
 fn overprinting_steps_limit_the_overlap_on_short_ramps() {
     let d = Document::new(100.0, 100.0);
@@ -2756,6 +2791,26 @@ fn overprinting_steps_limit_the_overlap_on_short_ramps() {
             assert!((overlap - want).abs() < 1e-6, "{kind:?}, {length} pt: {overlap} pt overlap");
         }
     }
+}
+
+#[cfg(test)]
+/// Conic steps overlap on the same ink and stop at a hard ink edge or the seam.
+#[test]
+fn overprinting_wedges_stop_at_a_hard_ink_edge_and_the_seam() {
+    let d = Document::new(100.0, 100.0);
+    let cms = super::colormgmt::doc_cms(&d);
+    let stop = |offset, color, name: &str| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) };
+    let stops = vec![stop(0.0, Color::BLACK, "A"), stop(0.5, Color::BLACK, "A"), stop(0.5, Color::gray(0.5), "B"), stop(1.0, Color::gray(0.5), "B")];
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Conic, stops));
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let frame = Frame::new(&paint, bounds);
+    let plain = paint.resolve(bounds).conic_wedges(bounds, 4, false);
+    let over = frame.pieces(&paint.gradient, 4, None, Some(&cms));
+    for (i, ((path, _), (wedge, _))) in over.iter().zip(&plain).enumerate() {
+        let own_band = PathData::single(SubPath::polyline(wedge, true)).to_bezpath();
+        assert_eq!(path.to_bezpath().elements() == own_band.elements(), i == 1 || i == 3, "wedge {i}");
+    }
+    assert_eq!(over.len(), plain.len());
 }
 
 #[cfg(test)]

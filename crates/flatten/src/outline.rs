@@ -1,7 +1,7 @@
 //! Strokes as outlines, and the shapes of paths and type.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -18,7 +18,8 @@ use crate::expand::{
     ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
 };
 use crate::gradient_inks::{
-    InkLayers, InkNotes, InkParts, has_plate, ink_layers, is_in_one_set, note_inks, note_unlinked, settle_links, shown_colors, stacked,
+    InkLayers, InkNotes, InkParts, ink_layers, is_in_one_set, note_inks, note_missing_plate_links, note_unlinked, noting_inks, settle_links,
+    shown_colors, stacked,
 };
 use crate::wraps::{note_dropped, take_joinable_wrap};
 
@@ -330,17 +331,8 @@ pub fn outlined_stroke(
         let meshes = |d: &mut Document, g: &Gradient| -> Vec<Node> {
             let meshes = vectorcraft_render::effects::stroke::gradient_meshes(&path.to_bezpath(), rule, st, g);
             // Compare links before settling, which drops zero-tint links on purpose.
-            let mut links: HashSet<_> = g.stops.iter().filter_map(|s| s.swatch.as_deref()).collect();
-            for point in meshes.iter().flat_map(|m| &m.points) {
-                if links.is_empty() {
-                    break;
-                }
-                if let Some(name) = point.swatch.as_deref() {
-                    links.remove(name);
-                }
-            }
-            if !meshes.is_empty() && links.into_iter().any(|name| has_plate(d, name)) {
-                note_inks(InkNotes { lost: true, shifted: false });
+            if !meshes.is_empty() {
+                note_missing_plate_links(d, g, meshes.iter().flat_map(|m| &m.points).filter_map(|p| p.swatch.as_deref()));
             }
             let mut made = Vec::with_capacity(meshes.len());
             for mut m in meshes {
@@ -413,8 +405,12 @@ fn is_live_outline(e: &Effect) -> bool {
 /// Returns `Ok(None)` when `source` has no stroke to outline or when the strokes paint no area
 /// and nothing else is left to replace the path. Returns an error if outlining fails.
 pub fn try_outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
-    vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source))
-        .map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?
+    let (result, inks) = noting_inks(|| vectorcraft_render::effects::try_live_outlines(|| outline_strokes(d, brushes, source)));
+    let art = result.map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))??;
+    if art.is_some() {
+        note_inks(inks);
+    }
+    Ok(art)
 }
 
 fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], source: &Node) -> Result<Option<Node>> {
@@ -743,7 +739,9 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     let Some(mut art) = vectorcraft_render::effects::evaluate_container(Some(&*d), n) else { return Ok(None) };
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
-    outline_member_strokes(d, brushes, &mut art)?;
+    let (outlined, inks) = noting_inks(|| outline_member_strokes(d, brushes, &mut art));
+    outlined?;
+    note_inks(inks);
     Ok(Some(with_own_ids(d, art)))
 }
 

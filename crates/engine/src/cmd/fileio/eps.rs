@@ -588,8 +588,9 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
     }
     if flat_notes.spots {
-        enc.warnings.push(if flat_notes.flattened_on_pages { SPOTS_IN_PROCESS } else { SPOTS_TO_PROCESS }.into());
+        enc.warnings.push(SPOTS_IN_PROCESS.into());
     }
+    enc.warnings.extend(flat_notes.stroke_inks_lost.then(|| SPOTS_TO_PROCESS.to_owned()));
     if flat_notes.shifted {
         enc.warnings.push(MIXES_SHIFTED.into());
     }

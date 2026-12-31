@@ -1686,7 +1686,8 @@ impl GradientGeom {
     }
 
     /// [`Self::conic_wedges`], where wedge `k` of `n` ends at `end(k, n)`, counted in wedges.
-    /// It covers its own part of the turn at least.
+    /// It covers its own part of the turn at least. NaN and negative infinity end at the wedge's
+    /// own edge. Positive infinity extends to the seam.
     pub fn conic_wedges_until(&self, b: Rect, n: usize, end: impl Fn(usize, usize) -> f64) -> Vec<(Vec<Point>, f64)> {
         let n = n.clamp(1, MAX_CONIC_WEDGES);
         let frame = self.conic_frame();

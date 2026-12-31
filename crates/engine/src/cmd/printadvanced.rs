@@ -192,7 +192,7 @@ pub(crate) fn prepare_noting(
     if let Some(flat) = &mut flat {
         vectorcraft_pdf::separate_flattened_images(flat, &printed, set).map_err(|e| super::fileio::pdf::pdf_error(cmd, e))?;
     }
-    let (spots_in_process, shifted) = (notes.spots, notes.shifted);
+    let (spots_in_process, stroke_inks_lost, shifted) = (notes.spots, notes.stroke_inks_lost, notes.shifted);
     if follows_art {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
         output.losses.extend(notes.lost_inks_warning(after.as_deref()).map(str::to_owned));
@@ -219,9 +219,9 @@ pub(crate) fn prepare_noting(
     output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
     output.losses.extend(notes.clipping_text_warning().map(str::to_owned));
     if spots_in_process {
-        let text = if notes.flattened_on_pages { super::flatten::SPOTS_IN_PROCESS } else { SPOTS_TO_PROCESS };
-        output.losses.push(text.to_owned());
+        output.losses.push(super::flatten::SPOTS_IN_PROCESS.to_owned());
     }
+    output.losses.extend(stroke_inks_lost.then(|| SPOTS_TO_PROCESS.to_owned()));
     if shifted {
         output.losses.push(MIXES_SHIFTED.to_owned());
     }

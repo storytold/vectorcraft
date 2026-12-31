@@ -1658,6 +1658,26 @@ fn an_export_says_when_an_outlined_stroke_looks_different() {
     }
 }
 
+/// A flattened PDF reports the opaque stroke's lost inks separately from any spot loss in transparent art.
+#[test]
+fn pdf_distinguishes_outlined_stroke_inks_from_transparent_art_inks() {
+    for spot in [false, true] {
+        let mut s = two_inks("cmyk");
+        gradient_stroke(&mut s, "along", red_to(json!({"offset": 1, "swatch": "Blue Ink"})));
+        square(&mut s, 5.0, 25.0, if spot { red_ink() } else { black() });
+        let id = square(&mut s, 10.0, 25.0, json!({"color": {"c": 100, "m": 0, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+        let settings = json!({
+            "compatibility": "1.3", "preserveEditing": false, "flattener": {"strokesToOutlines": true},
+            "output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB},
+        });
+        let warnings = run(&mut s, "document.exportPdf", settings)["warnings"].to_string();
+        assert!(warnings.contains("transparency is flattened"), "{warnings}");
+        assert!(warnings.contains("Spot colors became process colors"), "{warnings}");
+        assert_eq!(warnings.contains(SPOTS_IN_PROCESS), spot, "{warnings}");
+    }
+}
+
 /// An export tells of the spot inks that outlined strokes lose only for strokes on its pages.
 #[test]
 fn an_export_says_nothing_about_the_inks_of_a_stroke_outside_its_artboard() {
