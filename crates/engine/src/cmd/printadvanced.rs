@@ -723,7 +723,7 @@ impl<'a> CharacterOutlines<'a> {
             }
         }
         if inline_candidate {
-            for inline in drawn.inlines {
+            for inline in &drawn.inlines {
                 let Some(graphic) = text.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
                 if self.symbol_reaches_characters(&graphic.symbol, depth - 1, inline_depth + 1, scan)? {
                     return Ok(true);
