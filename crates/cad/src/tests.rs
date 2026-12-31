@@ -3171,6 +3171,66 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
     }
 }
 
+/// A brushed line inside 8 nested symbols is written as a plain line, with the warning when its brush art
+/// would write a symbol. Maximize Editability writes no brush art, so it gives no warning.
+#[test]
+fn symbols_in_brush_art_nested_too_deep_give_a_warning() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    let (appearance, editability) = (Preserve::Appearance, Preserve::Editability);
+    for (art, preserve, crop, warned) in [
+        ("instance", appearance, false, true),
+        ("instance", appearance, true, true),
+        ("instance off the region", appearance, true, false),
+        ("instance off the region", appearance, false, true),
+        ("instance", editability, false, false),
+        ("instance in a group", appearance, false, true),
+        ("hidden instance in a group", appearance, false, false),
+        ("clipped instance", appearance, false, true),
+        ("instance in an empty clip", appearance, false, false),
+        ("instance of a missing symbol", appearance, false, false),
+        ("path", appearance, false, false),
+    ] {
+        let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "s7".into(), xf: Affine::IDENTITY })]);
+        let mut line = path(&mut d, shapes::line((10.0, 10.0).into(), (20.0, 10.0).into()), Paint::None, Paint::solid(Color::BLACK), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+        for i in 0..8 {
+            let name = format!("s{i}");
+            let next = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf: Affine::IDENTITY });
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name, art: Arc::new(std::mem::replace(&mut line, next)) });
+        }
+        let dot = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let symbol = if art == "instance of a missing symbol" { "Gone" } else { "Dot" };
+        // The middle of the art is on the line, so with the instance 1000 pt from the dot both are off
+        // the region.
+        let far = if art == "instance off the region" { 1000.0 } else { 0.0 };
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::translate((far, 0.0)) });
+        instance.visible = art != "hidden instance in a group";
+        let tile = match art {
+            "path" => dot.clone(),
+            "instance" | "instance of a missing symbol" => instance,
+            "clipped instance" | "instance in an empty clip" => {
+                let shape = if art == "clipped instance" {
+                    shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0))
+                } else {
+                    shapes::line((0.0, 0.0).into(), (4.0, 4.0).into())
+                };
+                let mut clip = path(&mut d, shape, Paint::None, Paint::None, 0.0);
+                clip.set_clipping_path(true);
+                Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(instance)], clip: true })
+            }
+            _ => Node::group(d.alloc_id(), vec![Arc::new(dot.clone()), Arc::new(instance)]),
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        // Close copies, so that even art 1000 pt wide is on the 10 pt line.
+        let brush = Scatter { art: tile, spacing: (1.0, 1.0), ..Default::default() };
+        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(brush) }]);
+        let out = export(&d, &DxfOptions { preserve, crop, ..opts(&d) }).unwrap();
+        let what = format!("{art}, {preserve:?}, crop: {crop}");
+        assert_eq!(kinds(&out), ["LINE"], "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w == crate::scene::NESTED), warned, "{what}: {:?}", out.warnings);
+    }
+}
+
 #[test]
 fn symbols_fanning_out_into_empty_symbols_stop_at_the_symbol_budget() {
     // Five levels of 100 instances of the level below, ending in an empty symbol: 10^10 empty

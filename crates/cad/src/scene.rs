@@ -489,6 +489,10 @@ const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many obje
 /// The warning for symbol instances past [`MAX_NEST`].
 pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
 
+/// The most objects, anchors and bytes of type an export makes of brush art past [`MAX_NEST`] to find
+/// the symbols in it.
+const DEEP_BRUSH_WORK: usize = 100_000;
+
 /// Do the dashes of `d` start at the start of their pattern, as a linetype's do? A pattern of
 /// odd length repeats twice in its linetype.
 fn starts_with_pattern(d: &Dash) -> bool {
@@ -663,6 +667,8 @@ pub(crate) struct Scene<'a> {
     /// Objects the symbol instances written held, together
     /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What is left of [`DEEP_BRUSH_WORK`].
+    deep_brush_left: usize,
 }
 
 impl<'a> Scene<'a> {
@@ -705,6 +711,7 @@ impl<'a> Scene<'a> {
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
             symbol_nodes: 0,
+            deep_brush_left: DEEP_BRUSH_WORK,
         }
     }
 
@@ -1353,9 +1360,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
-    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep).
+    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep, with a
+    /// warning when that art holds symbols).
     fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
-        if self.o.preserve != Preserve::Appearance || st.brush.is_none() || self.nest >= MAX_NEST {
+        if self.o.preserve != Preserve::Appearance || st.brush.is_none() {
+            return false;
+        }
+        if self.nest >= MAX_NEST {
+            self.warn_deep_brush_symbols(bp, st);
             return false;
         }
         let Some(art) = self.brush_art(bp, st) else { return false };
@@ -1372,6 +1384,55 @@ impl<'a> Scene<'a> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
         Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+    }
+
+    /// Warn when the brush art of stroke `st` along `bp`, left out past [`MAX_NEST`], would write a
+    /// symbol. The pieces are made only for a brush whose art holds an instance of a symbol the
+    /// document has. Once [`DEEP_BRUSH_WORK`] is spent, such a brush gives the warning unchecked.
+    fn warn_deep_brush_symbols(&mut self, bp: &BezPath, st: &StrokeLayer) {
+        if self.warned(NESTED) {
+            return;
+        }
+        let doc = self.doc;
+        let holds_symbol = |art: &Node| {
+            let mut found = false;
+            art.walk(&mut |n| {
+                found = found || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if doc.symbols.iter().any(|s| &s.name == symbol));
+            });
+            found
+        };
+        let Some(brush) = self.brushes.stroke(doc, st) else { return };
+        if !brush.art().into_iter().any(holds_symbol) {
+            return;
+        }
+        let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, bp, st, &mut self.deep_brush_left);
+        if self.deep_brush_left == 0 || pieces.iter().any(|piece| self.shows_symbol(piece, st.opacity.clamp(0.0, 1.0), true)) {
+            self.warn(NESTED);
+        }
+    }
+
+    /// Whether `n`, a piece of brush art at `opacity`, shows an instance of a symbol the document has,
+    /// on the region when the drawing is cropped to it. `force` as in [`Self::node`].
+    fn shows_symbol(&self, n: &Node, opacity: f32, force: bool) -> bool {
+        let opacity = opacity * n.opacity.clamp(0.0, 1.0);
+        // Hidden layers are written, switched off.
+        if (!force && !n.visible && !n.is_layer()) || n.is_template() || self.left_out(opacity) {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.doc.symbols.iter().any(|s| &s.name == symbol) && !self.off_region(n),
+            _ => {
+                let children = n.children().map_or(&[][..], |c| c);
+                let shows = |c: &std::sync::Arc<Node>| self.shows_symbol(c, opacity, false);
+                match n.clips().then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                    Some((clip, mut rest)) => {
+                        let region = self.o.crop.then_some(self.o.region);
+                        rest.any(shows) && clip_shows(region, || vectorcraft_effects::clip_outline(clip))
+                    }
+                    None => children.iter().any(shows),
+                }
+            }
+        }
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
