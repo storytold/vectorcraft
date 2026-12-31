@@ -65,6 +65,53 @@ fn a_plain_name_click_enters_the_artboard_tool_on_the_named_board() {
 }
 
 #[test]
+fn dragging_a_title_copies_that_board_and_its_art_in_one_undo_step() {
+    let mut app = app_with(2);
+    let art = |app: &VectorcraftApp| app.session.active().unwrap().doc.layers[0].children().unwrap().len();
+    let source = app.session.active().unwrap().doc.artboards[1].rect;
+    app.run("shape.rectangle", json!({"x": source.x0 + 30.0, "y": source.y0 + 30.0, "width": 20, "height": 35})).unwrap();
+    let origin = Point::new(source.x0 + 20.0, source.y0 - 12.0);
+    start_name_copy(&mut app, 1, origin);
+    assert_eq!(app.session.tool_id(), "artboard");
+    let pos = Point::new(origin.x + 320.0, origin.y + 25.0);
+    name_copy(&mut app, pos, true, false);
+    assert!(app.session.tool_transforming());
+    let preview = app.session.active().unwrap().doc.artboards[2].rect;
+    assert_eq!(preview.y0, source.y0);
+    assert!(preview.x0 > source.x1);
+    name_copy(&mut app, pos, true, true);
+    let boards = &app.session.active().unwrap().doc.artboards;
+    assert_eq!((boards.len(), boards[1].rect, boards[2].rect), (3, source, preview));
+    assert_eq!(art(&app), 2);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc.artboards.len(), 2);
+    assert_eq!(art(&app), 1);
+}
+
+#[test]
+fn dragging_a_selected_title_copies_the_selection_and_cancel_restores_it() {
+    let mut app = app_with(3);
+    app.run("artboard.setProps", json!({"index": 2, "locked": true})).unwrap();
+    let origin = Point::new(15.0, -10.0);
+    start_name_copy(&mut app, 2, origin);
+    assert!(!app.session.pointer_held());
+    assert_eq!(app.session.tool_id(), "selection");
+    select_named_artboard(&mut app, 0, Mods::NONE);
+    select_named_artboard(&mut app, 1, Mods::SHIFT);
+    let pos = Point::new(15.0, -400.0);
+    start_name_copy(&mut app, 0, origin);
+    name_copy(&mut app, pos, false, false);
+    assert_eq!(app.session.active().unwrap().doc.artboards.len(), 5);
+    app.session.drop_tool_press(app.view_info()).unwrap();
+    assert!(!app.session.pointer_held());
+    assert_eq!(app.session.active().unwrap().doc.artboards.len(), 3);
+    start_name_copy(&mut app, 0, origin);
+    name_copy(&mut app, pos, false, true);
+    assert_eq!(app.session.active().unwrap().doc.artboards.len(), 5);
+    assert_eq!(app.session.tool_options()["selected"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn outline_has_white_artboards_on_a_white_canvas_with_line_edges() {
     let _view = crate::testing::DefaultProofView::new();
     let app = app_with(2);

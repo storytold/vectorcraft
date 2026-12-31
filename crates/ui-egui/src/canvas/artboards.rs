@@ -1,4 +1,4 @@
-use craft::behavior::{CanvasView, EditEvent};
+use craft::behavior::{CanvasView, EditEvent, PressPhase, PressState};
 use craft::keymap::Mods;
 use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
 use craft::ui::contract::{Rename, Show as _};
@@ -10,6 +10,7 @@ use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
 use vectorcraft_doc::GridSize;
+use vectorcraft_tools::{PointerEvent, PointerKind};
 pub(crate) use vectorcraft_ui_dialogs::canvas::artboards::shows_transparency_grid;
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
@@ -121,6 +122,62 @@ pub(super) fn apply(app: &mut VectorcraftApp, out: &PasteboardOutput) -> Option<
     out.context_at
 }
 
+/// A name lies outside its board, sometimes over the artwork or handles of another board.
+/// Tell the Artboard tool which board owns this press, then let it preview and commit the copy.
+fn start_name_copy(app: &mut VectorcraftApp, index: usize, origin: Point) {
+    if app.session.active().and_then(|st| st.doc.artboards.get(index)).is_none_or(|a| a.locked) {
+        return;
+    }
+    if app.session.tool_id() != "artboard" {
+        select_named_artboard(app, index, Mods::NONE);
+    }
+    if app.session.tool_id() == "artboard" {
+        app.session.set_tool_option("namePress", &json!(index));
+        let ev = PointerEvent::new(PointerKind::Down, origin.x, origin.y).with_mods(super::tool_adapter::tool_mods(Mods::ALT, false));
+        let info = app.view_info();
+        super::dispatch(app, &ev, info);
+        if !app.session.pointer_held() {
+            app.session.set_tool_option("namePress", &json!(null));
+        }
+    }
+}
+
+/// Alt at press chooses copy for the whole title drag. Shift follows the pointer.
+fn name_copy(app: &mut VectorcraftApp, pos: Point, shift: bool, release: bool) {
+    if app.session.tool_id() != "artboard" || !app.session.pointer_held() {
+        return;
+    }
+    let mods = super::tool_adapter::tool_mods(Mods { shift, ..Mods::ALT }, false);
+    let ev = PointerEvent::new(PointerKind::Drag, pos.x, pos.y).with_mods(mods);
+    let info = app.view_info();
+    super::dispatch(app, &ev, info);
+    if release {
+        super::dispatch(app, &PointerEvent { kind: PointerKind::Up, ..ev }, info);
+    }
+}
+
+fn drag_name(app: &mut VectorcraftApp, view: &CanvasView, (i, mods, press): (usize, Mods, PressState)) {
+    if !mods.alt || mods.cmd || mods.ctrl {
+        return;
+    }
+    match press.phase {
+        PressPhase::DragStart { start, pos, .. } => {
+            if app.session.pointer_held() {
+                return;
+            }
+            start_name_copy(app, i, view.to_doc(start.origin));
+            name_copy(app, view.to_doc(pos), press.mods.shift, false);
+        }
+        PressPhase::Drag { pos, .. } => name_copy(app, view.to_doc(pos), press.mods.shift, false),
+        PressPhase::Release { pos, .. } => name_copy(app, view.to_doc(pos), press.mods.shift, true),
+        PressPhase::Cancel { .. } if app.session.tool_id() == "artboard" && app.session.pointer_held() => {
+            let r = app.session.drop_tool_press(app.view_info()).map(|()| vec![]);
+            super::apply_requests(app, r);
+        }
+        _ => {}
+    }
+}
+
 /// Shows the pasteboard and artboards of window `win`'s document. `Live` applies what it reports and
 /// returns the menu point; `Pane` is display only.
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, win: Win, kind: BodyKind) -> Option<Point> {
@@ -132,10 +189,16 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         .border(border(app, outline))
         .artboard_edge(ArtboardEdge::Plain)
         .shows_outside()
+        .drags_names(kind == BodyKind::Live && app.ui.screen_mode != 3)
         .show_at(ui, space.view.rect);
     paint_drawing_area(app, ui, space, st, outline);
     match kind {
-        BodyKind::Live => apply(app, &out),
+        BodyKind::Live => {
+            if let Some(drag) = out.name_drag {
+                drag_name(app, &space.view, drag);
+            }
+            apply(app, &out)
+        }
         BodyKind::Pane => None,
     }
 }
