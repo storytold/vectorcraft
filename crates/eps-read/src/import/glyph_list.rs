@@ -35,10 +35,12 @@ fn is_dingbat(name: &str) -> bool {
 /// small capitals and old-style figures. Hebrew, Arabic and Indic letters are laid out in another
 /// order than their glyphs are shown in.
 fn is_letter(c: char) -> bool {
+    // The format characters that the layout doesn't list (general category Cf), and U+FFFD.
+    let format = matches!(c, '\u{FFF0}'..='\u{FFFF}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}');
     let private = matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..);
     let reordered = matches!(c, '\u{590}'..='\u{DFF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}');
     let separator = matches!(c, '\u{2028}' | '\u{2029}');
-    !(c.is_control() || vectorcraft_text::is_format_control(c) || private || reordered || separator)
+    !(c.is_control() || vectorcraft_text::is_format_control(c) || format || private || reordered || separator)
 }
 
 #[cfg(test)]
@@ -85,7 +87,9 @@ mod tests {
         for (name, c) in [("registerserif", '®'), ("uni0416", 'Ж'), ("B", 'B'), ("comma", ',')] {
             assert_eq!(letter_named(200, name), Some(c), "{name}");
         }
-        for name in ["a12", "uni0007", "uni202E", "uni2028", "uniE000", "uF0000", "uni05D0", "nosuchglyph"] {
+        let unnamed =
+            ["a12", "uni0007", "uni202E", "uniFFF9", "uniFFFD", "u110BD", "u13430", "uni2028", "uniE000", "uF0000", "uni05D0", "nosuchglyph"];
+        for name in unnamed {
             assert_eq!(letter_named(200, name), None, "{name}");
         }
     }

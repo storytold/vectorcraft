@@ -1110,9 +1110,10 @@ fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
 
 /// Encoding pairs (§3.3.1): codes, each followed by the glyph names from it on, into `table`. A name is
 /// read as in Windows-1252, else as [`letter_named`] has it. Names after a number that is no code are
-/// left out.
-fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
+/// left out. Did they give any code a name?
+fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) -> bool {
     let mut code: Option<usize> = None;
+    let mut paired = false;
     for v in vals {
         match v {
             V::Num(n) => code = (0.0..256.0).contains(n).then_some(*n as usize),
@@ -1120,6 +1121,7 @@ fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
                 if let Some(c) = code {
                     if let (Some(slot), Ok(b)) = (table.get_mut(c), u8::try_from(c)) {
                         *slot = latin::glyph(b, name).or_else(|| letter_named(b, name));
+                        paired = true;
                     }
                     code = Some(c + 1);
                 }
@@ -1127,6 +1129,7 @@ fn encoding_pairs(table: &mut [Option<char>], vals: &[V]) {
             _ => {}
         }
     }
+    paired
 }
 
 /// An operator's `N` operands, the last `N` values before it, when each is a finite number.
@@ -1197,8 +1200,7 @@ impl Reader<'_> {
         let pairs = vals.get(..new_at).unwrap_or_default();
         let pairs = pairs.iter().rposition(|v| matches!(v, V::Mark)).map_or(pairs, |m| pairs.get(m + 1..).unwrap_or_default());
         let mut table = vec![None; 256];
-        encoding_pairs(&mut table, pairs);
-        if pairs.iter().any(|v| matches!(v, V::Name(_))) {
+        if encoding_pairs(&mut table, pairs) {
             st.paired_fonts.push(new.to_string());
         }
         st.font_encodings.push((new.into_owned(), table, te));
