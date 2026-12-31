@@ -855,8 +855,9 @@ pub const SYMBOLS_FAMILY: &str = "Symbolstest Sans";
 
 /// The characters of [`symbols_font`] that Unicode stands upright in vertical type: infinity,
 /// therefore, eject, a Bopomofo tone mark, a Canadian syllable, a Tangut ideograph, an archaic
-/// kana and a private use character.
-pub const UPRIGHT_SYMBOLS: [char; 8] = ['∞', '∴', '⏏', '˪', 'ᐁ', '\u{17000}', '\u{1B001}', '\u{F0000}'];
+/// kana, a private use character, a geta mark, and an ideographic comma and a fullwidth full stop
+/// without vertical forms.
+pub const UPRIGHT_SYMBOLS: [char; 11] = ['∞', '∴', '⏏', '˪', 'ᐁ', '\u{17000}', '\u{1B001}', '\u{F0000}', '〓', '、', '．'];
 
 /// The characters of [`symbols_font`] that lie on their side: a sum, not equal to, and a musical
 /// format control, which draws nothing.
@@ -3363,11 +3364,13 @@ pub enum SbixRecord<'a> {
     Png(&'a [u8], (i16, i16)),
     /// No picture: a graphic type (`dupe`, `flip`) and the character whose glyph it names.
     Named(&'a [u8; 4], char),
+    /// Any graphic type and data.
+    Raw(&'a [u8; 4], &'a [u8]),
 }
 
 /// The bundled Source Sans 3 Regular as `family` with an `sbix` table of `strikes`: the pixels per
 /// em of each and its glyphs' records, by character. The outlines stay too. `None` when it can't be
-/// built.
+/// built, as with two records for a glyph in one strike.
 pub fn sbix_font(family: &str, strikes: &[(u8, &[(char, SbixRecord<'_>)])]) -> Option<Vec<u8>> {
     let mut tables = vec![];
     for (ppem, records) in strikes {
@@ -3386,8 +3389,15 @@ pub fn sbix_font(family: &str, strikes: &[(u8, &[(char, SbixRecord<'_>)])]) -> O
                     bytes.extend(*kind);
                     bytes.extend(source_sans_gid(*target)?.to_be_bytes());
                 }
+                SbixRecord::Raw(kind, data) => {
+                    bytes.extend([0, 0, 0, 0]);
+                    bytes.extend(*kind);
+                    bytes.extend(*data);
+                }
             }
-            glyphs.insert(source_sans_gid(*ch)?, bytes);
+            if glyphs.insert(source_sans_gid(*ch)?, bytes).is_some() {
+                return None;
+            }
         }
         tables.push((*ppem, glyphs));
     }

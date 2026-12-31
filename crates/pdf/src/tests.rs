@@ -1215,21 +1215,27 @@ fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
     let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
     let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
     vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
-    let mut d = doc(300.0, 100.0);
-    let st = CharStyle { font_family: FAMILY.into(), size: 24.0, ..CharStyle::default() };
-    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "FG", st)))));
-    let r = import_with_report(&export(&d, &PdfOptions::uncompressed()).unwrap(), &ImportOptions::default()).unwrap();
-    let (mut mirrored, mut runs) = (vec![], vec![]);
-    for n in leaves(&r.document) {
-        match &n.kind {
-            NodeKind::Image(im) => mirrored.push(im.xf.determinant() < 0.0),
-            NodeKind::Text(t) => runs.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.fill.is_none()))),
-            _ => panic!("neither the image nor text: {n:?}"),
+    let exported = |text: &str, fill: Paint| {
+        let mut d = doc(300.0, 100.0);
+        let st = CharStyle { font_family: FAMILY.into(), size: 24.0, fill, ..CharStyle::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), text, st)))));
+        let r = import_with_report(&export(&d, &PdfOptions::uncompressed()).unwrap(), &ImportOptions::default()).unwrap();
+        let (mut mirrored, mut characters) = (vec![], vec![]);
+        for n in leaves(&r.document) {
+            match &n.kind {
+                NodeKind::Image(im) => mirrored.push(im.xf.determinant() < 0.0),
+                NodeKind::Text(t) => characters.extend(t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.fill.is_none())))),
+                _ => panic!("neither an image nor text: {n:?}"),
+            }
         }
-    }
-    assert_eq!(mirrored, [true]);
-    runs.sort();
-    assert_eq!(runs, [("F".to_owned(), true), ("G".to_owned(), false)], "each character is text, F without paint");
+        mirrored.sort_unstable();
+        characters.sort_unstable();
+        (mirrored, characters)
+    };
+    let black = Paint::solid(Color::BLACK);
+    assert_eq!(exported("FG", black), (vec![true], vec![('F', true), ('G', false)]), "each character is text, F without paint");
+    // Type without paint draws its images once, and the glyphs that would show stay out of its text.
+    assert_eq!(exported("EFG", Paint::None), (vec![false, true], vec![('F', true), ('G', true)]));
 }
 
 fn tiny_png() -> Vec<u8> {

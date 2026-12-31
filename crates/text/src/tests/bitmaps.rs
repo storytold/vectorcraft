@@ -100,45 +100,61 @@ fn an_sbix_glyph_draws_the_picture_of_the_glyph_it_names() {
     const FAMILY: &str = "Sbixtest Named";
     let (small, large) = (solid_png(8, COLOUR_SMALL), solid_png(16, COLOUR_LARGE));
     let flipped = ('F', SbixRecord::Named(b"flip", 'E'));
-    let font = sbix_font(
-        FAMILY,
-        &[
-            (8, &[('E', SbixRecord::Png(&small, (0, 0))), flipped]),
-            (
-                16,
-                &[
-                    ('E', SbixRecord::Png(&large, (3, 2))),
-                    flipped,
-                    ('G', SbixRecord::Named(b"dupe", 'E')),
-                    // Its picture is itself named: a record is followed once.
-                    ('H', SbixRecord::Named(b"flip", 'F')),
-                    ('I', SbixRecord::Named(b"flip", 'I')),
-                    ('J', SbixRecord::Named(b"dupe", 'K')),
-                ],
-            ),
-        ],
-    );
-    let db = FontDb::with_font_dirs(vec![]);
-    assert_eq!(db.add_font(font.unwrap()), 1);
+    let small: (u8, &[_]) = (8, &[('E', SbixRecord::Png(&small, (0, 0))), flipped]);
+    let large: (u8, &[_]) = (16, &[('E', SbixRecord::Png(&large, (3, 2))), flipped, ('G', SbixRecord::Named(b"dupe", 'E'))]);
     let source = skrifa::FontRef::new(include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf")).unwrap();
     let metrics = source.glyph_metrics(Size::unscaled(), LocationRef::default());
     let st = CharStyle { font_family: FAMILY.into(), size: 100.0, ..CharStyle::default() };
-    let l = layout(&db, &TextObject::point(Point::new(10.0, 50.0), "EFGHIJ", st));
-    assert_eq!(l.glyphs.len(), 6);
     let px = 100.0 / 16.0;
-    for (g, (ch, mirrored, named)) in l.glyphs.iter().zip([('E', false, false), ('F', true, true), ('G', false, true)]) {
-        let (image, xf) = g.placed_image().unwrap_or_else(|| panic!("{ch} is an image"));
-        assert!(g.outline.elements().is_empty(), "{ch}: the image replaces the outline");
-        assert_eq!((image.width, image.from_other_glyph), (16, named), "{ch}: the largest strike");
-        assert_eq!((xf * Point::ZERO).x > (xf * Point::new(16.0, 0.0)).x, mirrored, "{ch}: {xf:?}");
-        let gid = source.charmap().map(ch).unwrap();
-        let x = g.origin.x + f64::from(metrics.left_side_bearing(gid).unwrap()) * 0.1 + 3.0 * px;
-        // 0.128 em lower than the table says, as for every `sbix` glyph.
-        let bottom = g.origin.y - f64::from(metrics.bounds(gid).unwrap().y_min) * 0.1 - 2.0 * px + 12.8;
-        assert_near(image_box(g), Rect::new(x, bottom - 100.0, x + 100.0, bottom));
+    // The largest strike is drawn wherever it is in the table.
+    for strikes in [[small, large], [large, small]] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(sbix_font(FAMILY, &strikes).unwrap()), 1);
+        let l = layout(&db, &TextObject::point(Point::new(10.0, 50.0), "EFG", st.clone()));
+        assert_eq!(l.glyphs.len(), 3);
+        for (g, (ch, mirrored, named)) in l.glyphs.iter().zip([('E', false, false), ('F', true, true), ('G', false, true)]) {
+            let (image, xf) = g.placed_image().unwrap_or_else(|| panic!("{ch} is an image"));
+            assert!(g.outline.elements().is_empty(), "{ch}: the image replaces the outline");
+            assert_eq!((image.width, image.from_other_glyph), (16, named), "{ch}: the largest strike");
+            assert_eq!((xf * Point::ZERO).x > (xf * Point::new(16.0, 0.0)).x, mirrored, "{ch}: {xf:?}");
+            let gid = source.charmap().map(ch).unwrap();
+            let x = g.origin.x + f64::from(metrics.left_side_bearing(gid).unwrap()) * 0.1 + 3.0 * px;
+            // 0.128 em lower than the table says, as for every `sbix` glyph.
+            let bottom = g.origin.y - f64::from(metrics.bounds(gid).unwrap().y_min) * 0.1 - 2.0 * px + 12.8;
+            assert_near(image_box(g), Rect::new(x, bottom - 100.0, x + 100.0, bottom));
+        }
     }
-    for (g, ch) in l.glyphs[3..].iter().zip("HIJ".chars()) {
-        assert!(g.image.is_none() && !g.outline.elements().is_empty(), "{ch} keeps its outline");
+}
+
+/// An `sbix` record is followed once, to a PNG; one that names nothing drawable leaves the glyph its
+/// outline. A glyph's own PNG comes before a record that names one, even in a smaller strike.
+#[test]
+fn an_sbix_record_that_names_no_picture_leaves_the_outline() {
+    use crate::test_fonts::{COLOUR_LARGE, COLOUR_SMALL, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Sbixtest Unnamed";
+    let (small, large) = (solid_png(8, COLOUR_SMALL), solid_png(16, COLOUR_LARGE));
+    let records = [
+        ('E', SbixRecord::Png(&large, (0, 0))),
+        ('F', SbixRecord::Named(b"flip", 'E')),
+        // Its picture is itself named.
+        ('G', SbixRecord::Named(b"flip", 'F')),
+        ('H', SbixRecord::Named(b"flip", 'H')),
+        // No record, a glyph past the last, half a glyph ID, a graphic type that isn't drawn.
+        ('I', SbixRecord::Named(b"dupe", 'Z')),
+        ('J', SbixRecord::Raw(b"flip", &[0xff, 0xff])),
+        ('K', SbixRecord::Raw(b"flip", &[0])),
+        ('L', SbixRecord::Raw(b"jpg ", &[0, 1])),
+        ('M', SbixRecord::Named(b"flip", 'E')),
+    ];
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = sbix_font(FAMILY, &[(8, &[('M', SbixRecord::Png(&small, (0, 0)))]), (16, &records)]);
+    assert_eq!(db.add_font(font.unwrap()), 1);
+    let st = CharStyle { font_family: FAMILY.into(), size: 100.0, ..CharStyle::default() };
+    let l = layout(&db, &TextObject::point(Point::ZERO, "FGHIJKLM", st));
+    let drawn: Vec<_> = l.glyphs.iter().map(|g| g.image.as_ref().map(|i| (i.width, i.from_other_glyph))).collect();
+    assert_eq!(drawn, [Some((16, true)), None, None, None, None, None, None, Some((8, false))]);
+    for g in l.glyphs.iter().filter(|g| g.image.is_none()) {
+        assert!(!g.outline.elements().is_empty(), "the glyph at byte {} keeps its outline", g.byte);
     }
 }
 
