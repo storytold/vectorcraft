@@ -10058,6 +10058,7 @@ dependencies = [
  "fontique",
  "harfrust 0.13.3",
  "icu_normalizer",
+ "icu_properties",
  "icu_segmenter",
  "kurbo",
  "log",

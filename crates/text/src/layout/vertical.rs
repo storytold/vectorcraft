@@ -423,9 +423,18 @@ pub(super) const EM_CENTER: f64 = 0.38;
 /// A quarter turn clockwise (y down), exact: line space → text space for vertical type.
 pub(super) const QUARTER_TURN: Affine = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
 
+/// Whether Unicode stands `ch` upright in vertical type (Vertical_Orientation U or Tu). Format
+/// controls draw nothing and take no cell.
+fn unicode_upright(ch: char) -> bool {
+    use icu_properties::{CodePointMapData, props::VerticalOrientation};
+    let orientation = CodePointMapData::<VerticalOrientation>::new().get(ch);
+    matches!(orientation, VerticalOrientation::Upright | VerticalOrientation::TransformedUpright) && !crate::justify::is_format_control(ch)
+}
+
 /// Does the glyph stand upright in vertical type? CJK characters and symbols do (their vertical
-/// forms come from the font's `vert` feature); Latin letters, digits and other characters lie on
-/// their side. Brackets, the long vowel mark and similar marks that need a vertical form lie on
+/// forms come from the font's `vert` feature), and so does every other character Unicode stands
+/// upright ([`unicode_upright`]); Latin letters, digits and other characters lie on their side, and
+/// so do inline graphics. Brackets, the long vowel mark and similar marks that need a vertical form lie on
 /// their side when the font has none (Unicode's Vertical_Orientation Tr).
 /// Fullwidth !/? instead keep the nominal glyph upright (Tu fallback, UAX #50 §3.1):
 /// <https://www.unicode.org/reports/tr50/#vo>.
@@ -445,7 +454,8 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
         | 0x2460..=0x24FF | 0x25A0..=0x27BF | 0x2B12..=0x2B2F | 0x2B50..=0x2B59
         | 0x1100..=0x11FF | 0x2E80..=0x303F | 0x3040..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7FF
         | 0xE000..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE4F | 0xFE50..=0xFE6F | 0xFF00..=0xFFE7
-        | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF);
+        | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF)
+        || (g.inline.is_none() && unicode_upright(g.ch));
     if !upright {
         return g.vertical_roman && g.tcy.is_none() && g.inline.is_none() && !g.ch.is_whitespace() && !g.ch.is_control();
     }

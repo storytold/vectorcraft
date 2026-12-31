@@ -1206,6 +1206,32 @@ fn colour_bitmap_glyphs_export_as_images() {
     }
 }
 
+/// A bitmap glyph that is another glyph's picture mirrored is drawn as a mirrored image, and its
+/// character is written as invisible text: the font's plain outline doesn't show.
+#[test]
+fn a_mirrored_bitmap_glyph_exports_as_an_image_over_invisible_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdfflip Emoji";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    let mut d = doc(300.0, 100.0);
+    let st = CharStyle { font_family: FAMILY.into(), size: 24.0, ..CharStyle::default() };
+    add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "FG", st)))));
+    let r = import_with_report(&export(&d, &PdfOptions::uncompressed()).unwrap(), &ImportOptions::default()).unwrap();
+    let (mut mirrored, mut runs) = (vec![], vec![]);
+    for n in leaves(&r.document) {
+        match &n.kind {
+            NodeKind::Image(im) => mirrored.push(im.xf.determinant() < 0.0),
+            NodeKind::Text(t) => runs.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.fill.is_none()))),
+            _ => panic!("neither the image nor text: {n:?}"),
+        }
+    }
+    assert_eq!(mirrored, [true]);
+    runs.sort();
+    assert_eq!(runs, [("F".to_owned(), true), ("G".to_owned(), false)], "each character is text, F without paint");
+}
+
 fn tiny_png() -> Vec<u8> {
     let mut img = image::RgbaImage::new(4, 2);
     for (x, _, p) in img.enumerate_pixels_mut() {
