@@ -25454,8 +25454,9 @@ tab can take such a tab for gone; when it resumes, its next heartbeat or recover
 again. Several apps running at once (agents' instances included) never see each other's copies as crash leftovers,
 and an area being restored or discarded is held, so two apps launched together never both take it.
 
-`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running}], location}` (`open`: the copy of a
-document open here; `running`: kept by another VectorCraft that is running). `file.recovery.restore {file?}` opens
+`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly}], location}` (`open`: the
+copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft that Restore
+copies and Discard leaves). `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`. `<name>` is the document's name when the copy was written,
 without a file extension or a mark the tab added. A copy without details keeps its stored title, with any known
 file extension removed. If it has no title, it uses its file name in the store. Restored documents open as modified.
