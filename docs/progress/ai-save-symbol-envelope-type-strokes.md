@@ -1,9 +1,22 @@
 # Strokes beside characters in symbols and envelopes, in .ai and EPS
 
-The editing data for other apps writes a solid stroke inside or outside the characters of eligible type as a stroke of the type object in three more places: in a symbol's art, in an instance on the layers that is written as its symbol's art, and in the contents of an envelope that is written live. The type reads back with the stroke on its side. The stroke was written centered on the characters before, with the warning `TYPE_ATTRIBUTES`. The rules for eligible type are those of type on the layers (`ai-save-single-stroke-alignment.md`).
+The editing data for other apps writes an eligible solid stroke inside or outside characters as a stroke of the type object. This applies to symbol definitions, instances written as art on the layers, and live envelope contents. The rules for eligible type are those of type on the layers (`ai-save-single-stroke-alignment.md`).
 
-An instance at another size draws the stroke at the scaled width. An instance of a dynamic symbol that changes the stroke of such type is written as the symbol's art, with the warning about symbols, because the definition holds that stroke as the object's. An instance that changes only the fill, opacity or blending mode stays live.
+A scaled instance draws the stroke at its scaled width. A color adjustment that expands an instance keeps the stroke on its side in the adjusted color. A dynamic instance that changes or removes such a stroke is written as art, with the warning about symbols. An instance that changes only the fill, opacity or blending mode stays live.
 
-The stroke stays centered on the characters, with the warning, when the art style has no room in the file, when another object in the same art has the type's id, in an instance that a color adjustment expands, in the envelopes of a document written on a large canvas, and in an envelope that maps from its contents' bounds with their strokes when the stroke would change those bounds. Type in a symbol's definition whose outlines an effect changes is written as before. An envelope in a symbol's art that holds type is still written as its art.
+The stroke stays centered on the characters, with the warning, when the art style has no room or when another object in the same symbol definition or envelope contents has the type's id. An envelope that maps from stroked bounds moves strokes only in members that preserve the source box. If the moved strokes put the envelope over the object limit, the writer retries with the strokes on the characters. Large canvas envelopes keep the strokes on the characters. A symbol definition writes type as outlines when an effect changes its outlines. An envelope in a symbol definition that holds type is written as art.
 
-Tests in `crates/eps/src/ai_editing/tests.rs`: `a_stroke_beside_characters_in_a_symbols_art_stays_on_its_side`, `a_stroke_beside_characters_in_a_symbols_art_without_room_for_its_style_stays_on_them`, `a_stroke_beside_characters_in_an_instance_written_as_its_art_stays_on_its_side`, `type_in_an_instance_written_as_its_art_without_room_for_its_style_stays_type`, `an_instance_that_changes_a_stroke_beside_characters_is_written_as_its_art`, `a_stroke_beside_characters_in_an_envelope_stays_on_its_side`, `type_with_a_stroke_beside_its_characters_in_an_envelope_keeps_its_text_variable` and `a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it_would_change`.
+Tests in `crates/eps/src/ai_editing/tests.rs` cover definition strokes, repeated ids with and without a mask, scaled and color-adjusted instances, and dynamic instances that change or remove a stroke. Envelope tests cover round trips, the object limit in both Edit Contents modes, source-box preservation with inside and outside strokes, and text variable bindings.
+
+- `a_stroke_beside_characters_in_a_symbols_art_stays_on_its_side`
+- `a_stroke_beside_characters_in_a_symbols_art_without_room_for_its_style_stays_on_them`
+- `repeated_ids_in_a_symbol_do_not_share_type_strokes`
+- `a_stroke_beside_characters_in_an_instance_written_as_its_art_stays_on_its_side`
+- `type_in_an_instance_written_as_its_art_without_room_for_its_style_stays_type`
+- `a_color_adjustment_keeps_a_stroke_beside_the_characters_of_expanded_type`
+- `an_instance_that_changes_a_stroke_beside_characters_is_written_as_its_art`
+- `a_stroke_beside_characters_in_an_envelope_stays_on_its_side`
+- `an_envelope_retries_with_character_strokes_at_the_object_limit`
+- `an_envelope_moves_only_strokes_that_keep_its_source_box`
+- `a_stroke_beside_characters_stays_on_them_in_an_envelope_mapping_from_a_box_it_would_change`
+- `type_with_a_stroke_beside_its_characters_in_an_envelope_keeps_its_text_variable`
