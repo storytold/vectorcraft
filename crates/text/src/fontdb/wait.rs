@@ -3,8 +3,20 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::RecvTimeoutError;
+
+use vectorcraft_doc::cancel::{self, Cancelled};
 
 use super::{Catalog, FontDb};
+
+/// How often a lookup that waits for the scan looks whether the work around it was canceled.
+#[cfg(not(target_arch = "wasm32"))]
+const CANCEL_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
+/// How many scans that fail a lookup that can be canceled waits for. After them it scans on its own
+/// thread, which reports the failure as in work that can't be canceled.
+#[cfg(not(target_arch = "wasm32"))]
+const SCAN_TRIES: usize = 3;
 
 thread_local! {
     /// What the guards of this thread ask for ([`FontWait::enter`]), the latest one's.
@@ -97,12 +109,13 @@ impl Drop for Loading {
 
 impl FontDb {
     /// Whether lookups on this thread answer without the installed fonts now: the thread does not
-    /// wait for their first scan ([`FontWait::not_waiting`]), which has not ended. What is made from
+    /// wait for their first scan ([`FontWait::not_waiting`]), or its work was canceled
+    /// ([`vectorcraft_doc::cancel`]), and the scan has not ended. What is made from
     /// such an answer is out of date once the scan ends ([`FontDb::generation`] changes then). The
     /// first one starts the scan unless it was started before; a scan that failed is not started
     /// again here, whoever wants the fonts then asks the catalog.
     pub fn answers_without_installed(&self) -> bool {
-        if self.installed_fonts_ready() || !CURRENT.try_with(|c| c.borrow().skips).unwrap_or(false) {
+        if self.installed_fonts_ready() || !(CURRENT.try_with(|c| c.borrow().skips).unwrap_or(false) || cancel::is_cancelled()) {
             return false;
         }
         self.stood_in.store(true, Ordering::Release);
@@ -136,11 +149,61 @@ impl FontDb {
     /// catalog without fonts while [`FontDb::answers_without_installed`] (the loaded faces answer
     /// for the bundled fonts then).
     pub(super) fn lookup_catalog(&self) -> &Arc<Catalog> {
-        if self.answers_without_installed() {
+        if self.lacks_installed() {
             return self.no_installed.get_or_init(|| Arc::new(super::db::font_dirs_catalog(Vec::new())));
         }
-        self.wait_for_installed();
         self.catalog()
+    }
+
+    /// Whether a lookup on this thread has to do without the installed fonts, once it has waited for
+    /// their first scan as the thread does: [`FontDb::answers_without_installed`] now, or after its
+    /// work was canceled while it waited. A lookup that keeps what it finds asks this first.
+    pub(super) fn lacks_installed(&self) -> bool {
+        self.answers_without_installed() || (self.wait_for_installed_or_cancel().is_err() && self.answers_without_installed())
+    }
+
+    /// [`FontDb::wait_for_installed`] until the work on this thread is canceled
+    /// ([`vectorcraft_doc::cancel`]): an error then, unless the scan had ended before the call.
+    pub fn wait_for_installed_or_cancel(&self) -> Result<(), Cancelled> {
+        if self.installed_fonts_ready() {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if cancel::is_cancellable() {
+            let _loading = Loading::begin();
+            for _ in 0..SCAN_TRIES {
+                if self.installed_fonts_ready() {
+                    break;
+                }
+                self.wait_for_scan_or_cancel()?;
+            }
+        }
+        self.wait_for_installed();
+        Ok(())
+    }
+
+    /// Wait until the first scan ends, on a thread of its own, or fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_scan_or_cancel(&self) -> Result<(), Cancelled> {
+        cancel::check()?;
+        let (ended, end) = std::sync::mpsc::channel();
+        let failed = ended.clone();
+        let catalog = self.catalog();
+        // Asked for before the scan starts, so that its end is not missed. A caller that was
+        // canceled no longer listens.
+        catalog.notify_when_ready(move || {
+            let _ = ended.send(());
+        });
+        catalog.notify_scan_failure(move || {
+            let _ = failed.send(());
+        });
+        // The first scan, or another one after a scan that failed.
+        self.start_first_scan();
+        catalog.scan_in_background();
+        while end.recv_timeout(CANCEL_CHECK) == Err(RecvTimeoutError::Timeout) {
+            cancel::check()?;
+        }
+        cancel::check()
     }
 
     /// Wait for the installed fonts' first scan, whatever this thread's [`FontWait`] says of its
@@ -285,6 +348,75 @@ mod tests {
             assert!(found.join().unwrap());
         });
         assert!(!loading.load(Ordering::Acquire));
+    }
+
+    /// Work canceled while a lookup waits for the scan goes on without the installed fonts, and
+    /// nothing it finds that way is kept. Each lookup here is the one that waits, on a database of its
+    /// own, so that what it does after the cancel is seen.
+    #[test]
+    fn a_canceled_lookup_stops_waiting_and_keeps_nothing() {
+        type Lookup = fn(&FontDb);
+        let lookups: [(&str, Lookup); 4] = [
+            ("canceled-name", |db| assert_eq!(db.canonical(POSTSCRIPT, "Regular").0, POSTSCRIPT)),
+            ("canceled-family", |db| assert!(!db.has_family(FAMILY))),
+            ("canceled-versions", |db| db.load_family_files(FAMILY)),
+            ("canceled-character", |db| assert!(!db.system_fallback('\u{10FFF0}'))),
+        ];
+        for (name, look_up) in lookups {
+            let (tell, told) = std::sync::mpsc::channel();
+            let scan = tell.clone();
+            let (db, held) = held_telling(name, move || {
+                let _ = scan.send("the scan started");
+            });
+            let before = db.generation();
+            let token = cancel::CancelToken::new();
+            let loading = Arc::new(AtomicBool::new(false));
+            let held = std::thread::scope(|threads| {
+                // A timeout drops the scan hold before the scope joins the lookup.
+                let held = held;
+                let wait = FontWait::default().noting(loading.clone());
+                let (db, token) = (&db, &token);
+                let found = threads.spawn(move || {
+                    let _ended = Ended(tell);
+                    wait.run(|| cancel::scope(token, None, || look_up(db)));
+                });
+                assert_eq!(told.recv(), Ok("the scan started"), "{name}");
+                assert!(loading.load(Ordering::Acquire), "{name} doesn't say that it waits");
+                token.cancel();
+                assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)), Ok("the lookup ended"), "{name}");
+                found.join().unwrap();
+                held
+            });
+            assert!(!db.installed_fonts_ready() && !loading.load(Ordering::Acquire), "{name}");
+            assert!(db.version_scanned.read().unwrap().is_empty() && db.sys.lock().unwrap().misses.is_empty(), "{name}: a font is given up");
+            assert!(db.canonical_cache.lock().unwrap().is_empty(), "{name}: a name is kept");
+            drop(held);
+            assert_eq!(db.canonical(POSTSCRIPT, "Regular"), (FAMILY.to_string(), "Regular".to_string()), "{name}");
+            assert_ne!(db.generation(), before, "{name}: type laid out before is laid out again");
+        }
+    }
+
+    /// Work that can be canceled, and is not, finds the installed fonts, also when the scan it waits
+    /// for fails.
+    #[test]
+    fn a_lookup_that_can_be_canceled_finds_the_installed_fonts() {
+        for fails in [false, true] {
+            let dir = std::env::temp_dir().join(format!("vc-font-wait-{}-cancelable-{fails}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Held.ttf"), named_copy(true, (FAMILY, "Regular", "Version 1.000", POSTSCRIPT)).unwrap()).unwrap();
+            let first = AtomicBool::new(fails);
+            let db = FontDb::with_font_dirs_and_lister(
+                vec![dir.clone()],
+                Arc::new(move || {
+                    assert!(!first.swap(false, Ordering::AcqRel), "this scan fails, as the test wants");
+                    Vec::new()
+                }),
+            );
+            let found = cancel::scope(&cancel::CancelToken::new(), None, || db.has_family(FAMILY));
+            assert!(found, "the first scan fails: {fails}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

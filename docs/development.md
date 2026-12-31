@@ -316,7 +316,12 @@ it fetches from beside the wasm, `startup` (before the app starts), `background`
   there, checking each one's SHA-256. A listed face the checkout lacks is skipped with a warning, as
   in `build.rs`, so an older craft-fonts just means fewer fonts.
 - `apps/vectorcraft-web/src/fonts.rs` fetches and registers them, logging `web font …` for any
-  that fail.
+  that fail. A request that gets no bytes for 30 seconds is ended (`font_download.rs`). When it brought
+  at least 64 KiB, the app asks at once for the rest of the file with a `Range` request; a server
+  without byte ranges sends the whole file again. Otherwise the fetch fails. The interface font stack
+  fetches its `startup` and `demand` faces again later and continues from the bytes that arrived. The
+  document font database does without a `startup` or `background` face until the page loads again. The
+  app checks each complete file against its SHA-256.
 
 Try it: `cd apps/vectorcraft-web && CRAFT_FONTS_DIR=$PWD/../../../craft-fonts trunk serve`. To serve
 another craft-fonts face on the web, add a line to `web-fonts.txt`.
