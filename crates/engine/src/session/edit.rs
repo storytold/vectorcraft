@@ -2333,6 +2333,7 @@ impl Session {
             delivered_swatch_edits: vec![],
             effect: None,
             suppress_subject: false,
+            own_centers: Default::default(),
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             mesh_picks_before_drop: [None, None],

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::{Arc, PoisonError};
 
 use super::contact::{self, Outline, Work};
 use super::{
@@ -8,6 +9,7 @@ use super::{
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
+use crate::interaction::OwnCenters;
 use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind, TransformedMasks};
 use vectorcraft_render::effects::preview::BrushBoxes;
@@ -42,6 +44,33 @@ impl Session {
         let ids = outermost(doc, ids.to_vec());
         let shown = drawn_document(doc, ids.iter().copied());
         effects::preview::box_bounds_with(&shown, &ids, self.bounds_measure(), square)
+    }
+    /// The center of the bounding box of each of `ids`, none inside another, less those without bounds: the box the
+    /// canvas shows with the object alone selected ([`Session::shown_box`]), or without `drawn` the box where the
+    /// object is stored. The previews of a drag measure the same objects once ([`Interaction::own_centers`]).
+    ///
+    /// [`Interaction::own_centers`]: crate::Interaction::own_centers
+    pub(crate) fn box_centers(&self, ids: &[NodeId], drawn: bool) -> Vec<(NodeId, Point)> {
+        let Ok(st) = self.doc() else { return vec![] };
+        let (measure, square) = (self.bounds_measure(), self.prefs.bounding_box_stays_square);
+        let trim = vectorcraft_doc::stroke_geometry::trim_key();
+        let on_baseline = st.interaction.as_ref().filter(|it| Arc::ptr_eq(&it.doc, &st.doc));
+        let mut kept = on_baseline.map(|it| it.own_centers.lock().unwrap_or_else(PoisonError::into_inner));
+        let same = |known: &&OwnCenters| {
+            known.doc.as_ptr() == Arc::as_ptr(&st.doc)
+                && known.ids == ids
+                && (known.drawn, known.measure, known.square, known.trim) == (drawn, measure, square, trim)
+        };
+        if let Some(known) = kept.as_ref().and_then(|kept| kept.as_ref()).filter(same) {
+            return known.centers.clone();
+        }
+        let shown = if drawn { drawn_document(&st.doc, ids.iter().copied()) } else { Cow::Borrowed(&*st.doc) };
+        let centers: Vec<_> =
+            effects::preview::individual_box_bounds_with(&shown, ids, measure, square).map(|(id, bounds)| (id, bounds.center())).collect();
+        if let Some(kept) = &mut kept {
+            **kept = Some(OwnCenters { doc: Arc::downgrade(&st.doc), ids: ids.to_vec(), drawn, measure, square, trim, centers: centers.clone() });
+        }
+        centers
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
