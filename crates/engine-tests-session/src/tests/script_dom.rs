@@ -2674,6 +2674,32 @@ fn remove_refuses_hidden_or_locked_art_as_remove_all_does() {
     assert!(s.active().unwrap().doc.node(b).is_none());
 }
 
+/// Deleting a clipping path releases its mask in the same step of the run: one `app.undo()` brings
+/// back the path and the mask, and one `app.redo()` takes both away.
+#[test]
+fn removing_a_clipping_path_and_releasing_its_mask_is_one_step_of_the_run() {
+    for call in ["d.pageItems.getByName('mask').remove();", "d.textFrames.removeAll();"] {
+        let (mut s, art, path) = doc();
+        let text = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+        let (mask, spare) = if call.contains("removeAll") { (text, path) } else { (path, text) };
+        s.execute("edit.clear", &json!({"ids": [spare.0]})).unwrap();
+        s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, g = d.groupItems[0], t = [];\
+                 function note() {{ t.push([g.clipped, g.pageItems.length]); }}\
+                 {call} note(); app.undo(); note(); app.redo(); note(); vc.log(t);"
+            ),
+        );
+        assert_eq!(out, [json!([[false, 1], [true, 2], [false, 1]])], "{call}");
+        assert_eq!(undo_steps(&s), steps + 1, "{call}: one undo step for the run");
+    }
+}
+
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
 #[test]
 fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {

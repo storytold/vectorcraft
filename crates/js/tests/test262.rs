@@ -1007,10 +1007,10 @@ fn run_es2015(dir: &Path) {
 }
 
 /// The feature tags of the `Proxy` and `Reflect` tests [`run_proxy_reflect`] runs: the two
-/// objects and the forms [`Options::es2015`] reads. A test with any other tag (`Symbol`, `class`
+/// objects, symbols and the forms [`Options::es2015`] reads. A test with any other tag (`class`
 /// and the like) is counted as skipped.
 const PROXY_REFLECT_FEATURES: &[&str] =
-    &["Proxy", "Reflect", "Reflect.construct", "let", "const", "arrow-function", "template", "default-parameters", "rest-parameters"];
+    &["Proxy", "Reflect", "Reflect.construct", "Symbol", "let", "const", "arrow-function", "template", "default-parameters", "rest-parameters"];
 
 #[test]
 fn proxy_and_reflect_run() {

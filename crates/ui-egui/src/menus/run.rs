@@ -1110,7 +1110,7 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
         app.session.finish_plugin_loads();
     }
-    if !known(&cmd) {
+    if !known(&cmd) && !crate::panels::in_panel_menu(app, &cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
     // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their

@@ -6453,7 +6453,8 @@ throws a `TypeError`, since that engine was made without the ECMAScript 2015 bui
 an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
 and a run with `module: true` also have the
 globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
-and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls. The argument list given to an
+`apply` or `construct` trap takes one unit of fuel for each argument.
 The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
 a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` trap returns takes fuel for its
 UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
@@ -6525,7 +6526,8 @@ Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
 A `with` scope checks `Symbol.unscopables` after finding a property. If that lookup returns an object whose
-property for the binding name is truthy, resolution continues in the outer scope. Each read calls a proxy's `get` trap
+property for the binding name is truthy, resolution continues in the outer scope.
+`Array.prototype[Symbol.unscopables]` lists the array methods that ECMAScript 2015 and later added. Each read calls a proxy's `get` trap
 when its receiver is a proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
 without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
@@ -6758,6 +6760,7 @@ through `$`:
   throws `Cannot edit` and changes nothing, even when the value is the one the object has, and `zOrder()` on such
   an object throws `Cannot edit` too. `zOrder()` that would leave the object where it is runs no command: bringing
   forward the topmost art of a layer whose ruler guides are above it, or sending backward the bottommost art.
+  A layer's `zOrder(ZOrderMethod.BRINGFORWARD)` or `SENDBACKWARD` counts the rows it looks at toward the data one run may pass.
   A clipping path can move below adjacent artwork and keeps its clipping role. The one exception is `opacity` or `blendingMode` given the value the object already has, which
   changes nothing and does not throw; on a graph's mark or label whose series or kind keeps another opacity or blend mode, that
   value would still change the graph, so it throws `Cannot edit` as well. Its `name` and `note` still change, and an
@@ -7390,7 +7393,7 @@ through `$`:
   throws `Script file access denied`. After `embed()` the object is stale and `rasterItems` has the image under the
   same id; an image whose file is missing throws `Linked image is missing` and stays linked. `RasterItem.file` is
   `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
-  for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
+  for an image with an alpha channel, a transparent palette entry or, in a PNG file, a color marked transparent. `matrix` is a record of `mValueA` to `mValueTY`
   that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
   `matrix` runs `object.transform`, except that a matrix equal to the one `matrix` reads runs no command; a value
   that is not finite, a matrix with no area, one that puts a corner of the image outside the canvas and one that a
@@ -7531,7 +7534,8 @@ through `$`:
   when `printPreset` is assigned, otherwise from the document's saved settings. When those settings ignore the
   artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
   a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
-  `print` starts from. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
+  `print` starts from. A scale assigned without `tiling` keeps the tiling of those settings, and otherwise prints at a
+  custom scale. With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves
   other base scaling modes. An assigned `position` places an untiled job even when the base settings hold a placed
   Print Tiling origin; the saved settings keep that origin. `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
@@ -7823,7 +7827,8 @@ through `$`:
   throws `Stale GradientStop`, also when a later command puts the stops back. A spot's `colorType` reads and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns
-  its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited,
+  its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited
+  (one that is hidden, locked or on a locked artboard throws an error),
   and `Brush.applyTo` a path that is not a guide, a clipping path or a path in a compound path or compound shape, at
   any depth. `Brush.applyTo` runs no command only when the path already draws that brush with no brush options and
   that brush is the current one; with another brush current, it runs `brush.apply`, which also makes the brush current.
@@ -8287,7 +8292,7 @@ through `$`:
   2400 pixels per inch. Every option goes to the command at that value when the script leaves it out, so the
   document's raster effects settings do not change the result. The enumerations `AntiAliasingMethod` and
   `RasterizationColorModel` (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/) hold strings such
-  as `"AntiAliasingMethod.TYPEOPTIMIZED"`.
+  as `"AntiAliasingMethod.TYPEOPTIMIZED"`. A property the options class does not have throws an error that names it.
   VectorCraft's own rules: `clipBounds` is `[left, top, right, bottom]` in the run's script coordinates, as
   `geometricBounds` gives them, and bounds whose right edge is not right of the left one, or whose bottom edge is not
   below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`
@@ -16338,7 +16343,7 @@ and `layerRows`, the rows highlighted in the panel.
   layer, or, over the lower edge of an open layer whose first row is an object or sublayer row, with a place above that row.
   If the first row is a ruler guide, the drop runs with `place: inside` on the layer instead. A locked layer takes no drop.
   Dragging the selected-art square is `layer.move` with the selected objects. `node.move {id, parent?, index}` is the low-level
-  form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, and it puts
+  form with the same nesting rules; unlike `layer.move`, it also moves a row into a locked layer or group, a move to the row's own place makes no undo step, and it puts
   a path into a shown, unlocked compound path whose layer and groups are also shown and unlocked and that is not on
   a locked artboard unless it is new art there that is still selected (see `object.newGroup` for the paint the path keeps or takes).
   The sources group of a Shaper Group stays at the bottom of the group: both commands refuse to move it and put other
@@ -28710,10 +28715,11 @@ the dialog on the last search, with the fields its `params` give in its place. A
 the wrong type is an error that leaves the dialog closed.
 
 For other command dialogs, `params.__doc` can supply a document uid. The dialog previews and confirms only while
-that document is active. Confirming after a document switch closes the dialog without running its command.
+that document is active. Confirming after a document switch closes the dialog without running its command. A dialog
+with Preview that is given no `__doc` holds to the document that was active when it opened in the same way.
 Canceling or replacing that dialog does not cancel an interaction in another document. A supplied `__doc` must be
-an unsigned integer; omitting it preserves the command dialog's existing behavior, except that Repeat Options then
-uses the active document. `params.__params`, the fixed parameters sent with the dialog's own, must be an object. `ui.paramDialog` with a missing,
+an unsigned integer; omitting it for Repeat Options uses the active document. The command of a panel's menu can be
+given too. `params.__params`, the fixed parameters sent with the dialog's own, must be an object. `ui.paramDialog` with a missing,
 empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
 object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
 command that is not installed yet waits for the plug-ins still loading before it is checked. With an active document,
@@ -34568,9 +34574,10 @@ scaling when enabled. A group or compound path selected whole is replaced by the
 inside it, each selected whole unless it has an explicit anchor pick. Explicit anchor picks take precedence regardless
 of selection order. The command leaves out hidden and locked paths, a Shaper Group's original shapes and, while
 guides are locked, paths made into guides. Type,
-images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. The command
+images, symbols, meshes and other objects without anchor points, ruler guides, and layers targeted in the Layers panel
+leave the selection. The command
 does not add an undo step. It returns `{changed, count, points}`: `changed` is `false` when the
-selection already held only anchor points, `count` is the number of paths left selected and `points` the number of
+selection already held only anchor points and no layer was targeted, `count` is the number of paths left selected and `points` the number of
 anchor points selected on them. Nothing selected, no anchor point left to keep ("no anchor points are selected"), or a
 `segmentEnds` that is not `true` or `false` (including `null`) is an error, and the selection is left as it was.
 
@@ -34811,8 +34818,8 @@ records the value used, and a replay of that entry scales corners the same way w
 | `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. An error when the copies after the first, and the copies of opacity masks that objects in the first share, would hold more than 250,000 objects in all, the art of their opacity masks included. → `{ids}` |
 | `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
 | `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame after it is turned, with no smallest scale; the side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. With Use Preview Bounds, an object whose brush art keeps it from the exact size, such as the whole copies of a scatter brush, takes that size by the width of its strokes. `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, a `size` that takes a width or a height the source or a target does not have, a `size` that a stroke or an effect that does not scale keeps a target from reaching, and a `stacking` match that would move a clipping path, are refused. When the others are already directly above the source, a `stacking` match leaves their places as they are; otherwise it is also refused when the source's layer or group or a target's own layer or group is locked, when it would take a target out of the blend input it is in (a blend's input objects and the art inside each one stay in that input; to restack the blend itself, select the whole blend), when it would put a target where the Layers panel does not allow it (among a blend's inputs, for example), or when it would move art into, out of or within a Live Paint group. A turned object with a live effect that moves it keeps its measured reference point in place. With Use Preview Bounds, for an object the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or on art inside it, or a visible geometry or 3D effect in the art of a symbol it places, the match is refused when pixel snapping would move that object's reference point or change a dimension it was asked to match. The same refusal applies, with or without Use Preview Bounds, to a turned object that is pixel-aligned, is a path of a pixel-aligned compound path, or holds pixel-aligned art or an instance of a pixel-aligned symbol. To match places, use `object.align {to: "key"}`. → `{source, count}` |
-| `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
-| `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
+| `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Hidden members of a group don't count. The source image of an Image Trace object in the selection is an error. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
+| `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, leaves out hidden members of a group, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, the source image of an Image Trace object, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
 | `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt on an infinite canvas), are errors. Off without artboards. → `{ids, layer, skipped}` |
@@ -35376,7 +35383,7 @@ the fonts can be compared on the artboard or printed.
 - **Missing glyphs:** an entry whose font lacks a glyph needed by the sample text stays on the sheet, and is listed
   in `fallback` and named in `warning`.
 - Each row is as tall as the tallest laid-out entry needs, so a composite font whose part enlarges or raises the
-  sample does not overlap the entry above it or reach into the margin.
+  sample does not overlap the entry above it or reach into the margin. The stroke of the normal character style counts.
 - The sheet is one group named Font Sheet, made in one undo step and selected. It goes where new art goes: the current
   layer, or, when that layer is locked or hidden, the topmost layer that is shown and unlocked. Nothing changes, and an
   error is returned, when no family matches, when there would be more than 5000 entries, when no font loads, when the

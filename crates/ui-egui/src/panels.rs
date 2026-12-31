@@ -981,6 +981,13 @@ pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates
     crate::edit_toolbar::menu_states(app, states);
 }
 
+/// Whether a panel's menu lists the command `id`, which no command catalog has to hold.
+pub(crate) fn in_panel_menu(app: &VectorcraftApp, id: &str) -> bool {
+    let mut states = CommandStates::default();
+    panel_menu_states(app, &mut states);
+    states.get(&CommandRef::new(id)).is_some()
+}
+
 /// Names the panel menu rows `rows` in `states`, each by its English label shown in the UI language: a row the menu bar
 /// and the keymap do not list has no catalog label, and shows its command id without one. The state set for a row
 /// keeps its enabled and checked flags.

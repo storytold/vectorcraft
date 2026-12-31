@@ -18,6 +18,7 @@ pub mod marks;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -118,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group Overlapping Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{} group the selected objects (the top-level ones, at most 20000) wherever their visual bounds overlap or touch, chains included (when A overlaps B and B overlaps C, all three go in one group), as one undo step. Only objects in the same layer or group are grouped together, objects that overlap nothing stay as they are, and each new group goes where its frontmost member was in the stacking order; the new groups and the objects left alone stay selected → {groups: [id…], grouped (how many objects went into groups)}",
+            "{} group the selected objects (the top-level ones, at most 20000) wherever their visual bounds overlap or touch, chains included (when A overlaps B and B overlaps C, all three go in one group), as one undo step. Hidden members of a group don't count. The source image of an Image Trace object in the selection is an error. Only objects in the same layer or group are grouped together, objects that overlap nothing stay as they are, and each new group goes where its frontmost member was in the stacking order; the new groups and the objects left alone stay selected → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_overlapping
         ),
@@ -127,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, leaves out hidden members of a group, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, the source image of an Image Trace object, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -933,6 +934,22 @@ fn stroke_box(d: &Document, id: NodeId, how: effects::preview::Measure) -> Optio
     (!symbols.bounds_work_limit_hit()).then_some(OrientedBox { rect, ..frame })
 }
 
+/// Object `id` without its hidden members, which don't count where its art is. A group whose members are
+/// all hidden has no box then and is grouped with nothing.
+fn shown_art(d: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
+    let n = d.node(id)?;
+    Some(vectorcraft_doc::without_hidden_members(n, false).map_or(Cow::Borrowed(n), Cow::Owned))
+}
+
+/// Refuses `ids` when one of them is the source image that a live tracing keeps as its first
+/// member: in a group of its own it would leave that place, and the tracing would end.
+fn refuse_trace_source(d: &Document, ids: &[NodeId], c: &str) -> Result<()> {
+    match ids.iter().find(|id| crate::cmd::is_trace_source(d, **id)) {
+        Some(id) => Err(bad(c, format!("object {} is the source image of an Image Trace object, which it can't leave", id.0))),
+        None => Ok(()),
+    }
+}
+
 fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.groupOverlapping";
     let roots = selected_roots(s)?;
@@ -940,9 +957,17 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
     let d = &s.doc()?.doc;
-    let brushes = BrushBoxes::default();
-    let items: Vec<(NodeId, (Option<NodeId>, Rect))> =
-        roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::shown_bounds_of(d, &brushes, &[*id], true)?)))).collect();
+    refuse_trace_source(d, &roots, C)?;
+    let (symbols, brushes) = (d.symbol_boxes(), BrushBoxes::default());
+    let preview = effects::preview::Measure { preview: true, glyphs: false };
+    let items: Vec<(NodeId, (Option<NodeId>, Rect))> = roots
+        .iter()
+        .filter_map(|id| {
+            let art = shown_art(d, *id)?;
+            let b = effects::preview::shown_bounds_in_with(&symbols.unmeasured(), brushes.renew(), &art, Affine::IDENTITY, preview)?;
+            Some((*id, (d.parent_of(*id), b)))
+        })
+        .collect();
     let keyed: Vec<(Option<NodeId>, Rect)> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = overlapping(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
     group_each(s, "Group Overlapping Objects", &roots, sets)
@@ -962,6 +987,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "too many objects selected (at most 20000)"));
     }
     let d = &s.doc()?.doc;
+    refuse_trace_source(d, &roots, C)?;
     let editable_roots: Vec<_> = {
         let editable = d.editable();
         roots.iter().copied().filter(|id| editable(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect()
@@ -994,7 +1020,8 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
             if clips.get(d, parent) == Some(*id) {
                 return None;
             }
-            let b = effects::preview::shown_visual_bounds(&symbols.unmeasured(), brushes.renew(), d.node(*id)?)?;
+            let art = shown_art(d, *id)?;
+            let b = effects::preview::shown_visual_bounds(&symbols.unmeasured(), brushes.renew(), &art)?;
             let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
             Some((*id, ((parent, d.artboard_for_bounds(b)?), extent)))
         })
