@@ -33678,7 +33678,7 @@ Tools:
   (at the radius it opened with, the circle found). A radius that gives no circle there shows the note and leaves OK
   off, as do an edit to either segment's path after the click and another active document; a circle the target layer
   cannot take (locked or hidden) shows why and leaves OK off; a radius outside 0.01 to
-  1000000 pt, typed or set, shows the radius error and leaves OK off, except the radius the dialog opened with.
+  1000000 pt, typed or set, shows the range of each field and leaves OK off, except the radius the dialog opened with.
   `ui.dialog.set` gives an error for a diameter or radius that is not a number. OK draws the circle in one undo
   step, with `shape.circleThroughPoints`, and with `autoUpdateDefault` on also sets `radius` to the radius given when
   it is in that range. Cancel draws nothing, leaves no undo step and

@@ -26,6 +26,8 @@ pub const KIND: &str = tangent_circle::RADIUS_DIALOG;
 const DRAW: &str = "shape.circleThroughPoints";
 /// The error for a radius outside the tool's range.
 const RADIUS_RANGE: &str = "`radius` must be from 0.01 to 1000000 pt";
+/// The same range as a diameter, shown with [`RADIUS_RANGE`].
+const DIAMETER_RANGE: &str = "`diameter` must be from 0.02 to 2000000 pt";
 
 /// The open radius dialog: the dialog, what the tool found (the segments, the click and its circle), the id of the
 /// document the click was in (`DocState::uid`), the circle last looked for and the live preview.
@@ -157,6 +159,12 @@ fn shown(why: &str) -> String {
     if why == tangent_circle::NO_CIRCLE { tl!(tangent_circle::NO_CIRCLE).to_string() } else { crate::i18n::msg(why) }
 }
 
+/// The lines the dialog shows under its rows for `why`: a radius outside the tool's range gives the range of each field.
+fn note_lines(why: Option<&str>) -> Vec<String> {
+    let range = (why == Some(RADIUS_RANGE)).then(|| shown(DIAMETER_RANGE));
+    range.into_iter().chain(why.map(shown)).collect()
+}
+
 /// Once a frame: previews the circle of the radius the dialog holds, or rolls the preview back and shows why there
 /// is none, with OK off.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
@@ -183,11 +191,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     // A target layer locked or hidden after the circle previewed refuses the draw: OK stays off. The preview stays,
     // since rolling it back would also roll back the edit that locked or hid the layer.
     open.note = found.err().or_else(|| target_refusal(app));
-    let ready = open.note.as_deref().map_or(Ok(()), |why| Err(Label::from(shown(why))));
+    let notes: Vec<Label> = note_lines(open.note.as_deref()).into_iter().map(Label::from).collect();
+    let ready = notes.last().map_or(Ok(()), |why| Err(why.clone()));
     app.addon_dialogs.tangent_radius = Some(open);
     host.with(|h| {
         if let Some(d) = h.get_mut_by_id::<HostedParamDialog>(id) {
-            d.set_notes(ready.as_ref().err().cloned().into_iter().collect());
+            d.set_notes(notes);
             d.set_ready(ready);
         }
     });
@@ -344,14 +353,24 @@ mod tests {
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
         // A radius outside the tool's range (as a control request can set it) is an error.
-        for bad in [json!(0), json!(-20), json!(2e6), json!(f64::MAX)] {
-            set(&app, id, "radius", bad.clone());
+        for (key, bad) in [
+            ("radius", json!(0)),
+            ("radius", json!(-20)),
+            ("radius", json!(2e6)),
+            ("radius", json!(f64::MAX)),
+            ("diameter", json!(0.01)),
+            ("diameter", json!(2_000_002)),
+        ] {
+            set(&app, id, key, bad.clone());
             assert_eq!(read(&app, id, |f| f.number("diameter").map(f64::is_finite)), Some(true), "{bad}");
             frame(&mut app);
             assert_eq!(note(&app).as_deref(), Some(super::RADIUS_RANGE), "{bad}");
             press_ok_while_off(&mut app);
             assert_eq!(count(&app), paths, "{bad}");
         }
+        // The dialog then names the range of each field; another reason is one line.
+        assert_eq!(super::note_lines(Some(super::RADIUS_RANGE)), [super::DIAMETER_RANGE, super::RADIUS_RANGE].map(super::shown));
+        assert_eq!(super::note_lines(Some(tool::NO_CIRCLE)), [super::shown(tool::NO_CIRCLE)]);
         // Each field updates the other. Back at a radius of 20, previewed again; Cancel draws nothing and leaves no
         // undo step.
         set(&app, id, "radius", json!(15));
@@ -388,7 +407,7 @@ mod tests {
         assert_eq!(app.session.tool_options_of(tool::ID)["radius"], json!(tool::RADIUS));
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        set(&app, id, "radius", json!(10));
+        set(&app, id, "diameter", json!(20));
         frame(&mut app);
         assert!(press_ok(&mut app), "{}", app.ui.status);
         assert_eq!((count(&app), undo_steps(&app)), (paths + 2, steps + 2));
@@ -645,9 +664,12 @@ mod tests {
         click(&mut app, 200.0, 140.0, false);
         let id = dialog_id(&app);
         let ctx = crate::addons::dialogs::tests::ctx(&app);
-        for bad in [json!("x"), Value::Null] {
-            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "radius", bad.clone())).is_err(), "{bad}");
+        let sizes = |app: &VectorcraftApp| read(app, id, |f| (f.number("diameter"), f.number("radius")));
+        let opened = sizes(&app);
+        for (key, bad) in [("radius", json!("x")), ("radius", Value::Null), ("diameter", json!("x")), ("diameter", Value::Null)] {
+            assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, key, bad.clone())).is_err(), "{key} {bad}");
             frame(&mut app);
+            assert_eq!(sizes(&app), opened, "{key} {bad}");
             assert_eq!(note(&app), None, "{bad}");
             assert_eq!(count(&app), paths + 1, "{bad}");
         }
