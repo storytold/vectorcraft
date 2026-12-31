@@ -2165,6 +2165,13 @@ fn a_kept_filter_uses_the_viewport_for_percentages_in_a_subregion() {
         assert!(canvas.over_white(90, 60)[0] < 200, "{shape} keeps paint left of x = 100");
         assert_eq!(canvas.over_white(110, 60), [255; 3], "{shape} is cut");
     }
+    // The width of this flood is lost in rounding beside its x, so it paints nothing.
+    let thin = r##"<feFlood x="100" y="0" width="0.0000000001px" height="50" flood-color="#00ff00" result="thin"/>"##;
+    let filter = format!(r#"<filter id="f">{thin}<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="thin"/></feMerge></filter>"#);
+    let (d, warnings) = open(&format!("<defs>{filter}</defs>{}", rect(r#"x="60" y="30" width="100" height="60""#)));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let kept: Vec<_> = art(&d).into_iter().flat_map(|n| &n.appearance.effects).map(|e| e.params["xml"].as_str().unwrap()).collect();
+    assert!(matches!(kept.as_slice(), [xml] if xml.contains(r#"width="0" height="50""#)), "{kept:?}");
 }
 
 #[test]
@@ -3186,6 +3193,11 @@ fn an_exported_shadow_in_box_units_draws_as_on_the_canvas() {
     let (got, want) = (exported.over_white(100, 55), canvas.over_white(100, 55));
     assert!(want[2] > want[0].saturating_add(200), "the canvas has the shadow of the line: {want:?}");
     assert!(largest_difference(got, want) <= 16, "{got:?}, want {want:?}");
+    // A blur 640 units wide on a line of 80 is more than import reads, and is still written for the canvas's box.
+    let xml = shadow.replace(r#"stdDeviation="0.01""#, r#"stdDeviation="8 0.01""#);
+    line.node_mut(id).unwrap().appearance.effects = vec![Effect { id: "svg.filter".into(), params: json!({ "xml": xml }), visible: true }];
+    let out = export(&line, &ExportOptions::default());
+    assert!(out.contains(r#"primitiveUnits="userSpaceOnUse""#) && out.contains(r#"stdDeviation="640 0.2""#), "{out}");
 }
 
 /// An SVG filter in a scaled, turned or skewed user space is written live: the filter's user space

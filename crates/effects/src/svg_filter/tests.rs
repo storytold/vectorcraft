@@ -1814,8 +1814,23 @@ fn a_shadow_in_box_units_is_written_in_user_units() {
     assert_eq!([all("feOffset", "dx"), all("feOffset", "dy"), all("feGaussianBlur", "stdDeviation")], [["10"], ["4"], ["5 1"]]);
     assert_eq!(check(&out), Ok("s".into()));
     // Lengths past what import reads stay in units of the box.
-    let far = f.written_xml(Rect::new(0.0, 0.0, 40.0, 8000.0)).unwrap();
+    let tall = Rect::new(0.0, 0.0, 40.0, 8000.0);
+    let far = f.written_xml(tall).unwrap();
     assert!(far.contains(r#"primitiveUnits="objectBoundingBox""#), "{far}");
+    // An SVG viewer measures another box when the object has strokes, or none at all for a level line.
+    for viewer_box in [Some(tall.inset(-5.0)), None] {
+        let far = f.written_xml_on(tall, viewer_box).unwrap();
+        assert!(far.contains(r#"primitiveUnits="userSpaceOnUse""#) && far.contains(r#"stdDeviation="5 1000""#), "{far}");
+    }
+}
+
+/// An absolute length in the region of a filter in units of the object's box counts as that many boxes.
+#[test]
+fn a_boxed_shadow_keeps_a_region_with_units() {
+    let xml = r#"<filter id="s" x="-0.5px" y="0" width="2px" height="1" primitiveUnits="objectBoundingBox"><feDropShadow/></filter>"#;
+    let out = filter(json!({ "xml": xml })).written_xml(Rect::new(100.0, 0.0, 140.0, 20.0)).unwrap();
+    let doc = roxmltree::Document::parse(&out).unwrap();
+    assert_eq!(["x", "y", "width", "height"].map(|k| doc.root_element().attribute(k).unwrap()), ["80", "0", "80", "20"]);
 }
 
 /// Each input is written as the primitive it reads when drawn: a result name only usvg gives (to
@@ -1891,13 +1906,18 @@ fn a_region_is_written_into_one_filter_element() {
 #[test]
 fn subregions_with_units_are_written_in_user_units() {
     let xml = r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="25%" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="-5%" height="50%"/></svg:filter>"#;
-    let subregion = |x, y, w, h| usvg::NonZeroRect::from_xywh(x, y, w, h).unwrap();
+    let subregion = |x, y, w, h| Some(usvg::NonZeroRect::from_xywh(x, y, w, h).unwrap());
     let subregions = [subregion(20.0, 5.0, 50.0, 96.0), subregion(0.0, 0.0, 7.0, 7.0), subregion(1.0, 2.0, 3.0, 60.0)];
     assert_eq!(
         with_user_regions(xml, None, &subregions).unwrap(),
         r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="20" y="5" width="50" height="96"/><svg:feOffset dx="1"/><svg:feFlood width="-5%" height="60"/></svg:filter>"#
     );
     assert_eq!(with_user_regions(xml, None, &subregions[..2]), None);
+    // A primitive that no unit measures stays as it is when its subregion has no area.
+    assert_eq!(
+        with_user_regions(xml, None, &[None; 3]).unwrap(),
+        r#"<svg:filter xmlns:svg="http://www.w3.org/2000/svg" id="f"><svg:feFlood x="10%" y="5" width="0" height="1in"/><svg:feOffset dx="1"/><svg:feFlood width="0" height="50%"/></svg:filter>"#
+    );
 }
 
 #[test]

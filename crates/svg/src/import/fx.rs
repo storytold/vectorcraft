@@ -445,8 +445,9 @@ pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>, ob
 enum KeptStep<'a> {
     /// A `<filter>` element with its name, as an Effect › SVG Filters effect. With `region`, that
     /// becomes the filter's region, in its user space. `subregions` are those of its primitives there when
-    /// the viewport measures a side of one ([`Source::viewport_subregions`]), and empty otherwise.
-    Source { source: &'a Source, name: &'a String, region: Option<Rect>, subregions: Vec<usvg::NonZeroRect> },
+    /// the viewport measures a side of one ([`Source::viewport_subregions`]), and empty otherwise. One is
+    /// `None` when it has no area.
+    Source { source: &'a Source, name: &'a String, region: Option<Rect>, subregions: Vec<Option<usvg::NonZeroRect>> },
     /// A CSS function, which has no XML to keep, as its live effect.
     Function(Option<Effect>),
 }
@@ -477,7 +478,10 @@ impl KeptStep<'_> {
             if filter.primitives().len() != source.primitives.len() {
                 return false;
             }
-            *subregions = filter.primitives().iter().map(usvg::filter::Primitive::rect).collect();
+            // usvg gives a primitive whose subregion has no area a clear flood and the filter's region.
+            let clear = |k: &Kind| matches!(k, Kind::Flood(flood) if flood.opacity().get() <= 0.0);
+            let enabled = |p: &usvg::filter::Primitive| (!clear(p.kind()) || p.rect() != filter.rect()).then(|| p.rect());
+            *subregions = filter.primitives().iter().map(enabled).collect();
         }
         if needs_region {
             let unprefixed = source.xml.strip_prefix("<filter").is_some_and(|s| s.starts_with(char::is_whitespace));

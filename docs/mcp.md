@@ -17412,8 +17412,9 @@ space again (`scale` and `axes` together within the import limits below), and wh
 and no other effect that is drawn as pixels, such as Radial Blur or a second SVG filter, with the object in a
 group that places the filter's user space and such a region written in user units. A filter with an `feDropShadow` and
 `primitiveUnits="objectBoundingBox"` is kept in the same cases as one with such a region, with its lengths in user
-units too. When `scale` isn't 1 or the effect
-has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
+units too. When those are past the import limits below, an object without strokes keeps them in units of its box,
+and the filter of one with strokes is left out with a warning when the SVG is opened again. When `scale` isn't 1
+or the effect has `axes`, that group's transform is the filter's user space and the object is written in document coordinates in a
 group inside the filter whose transform is the inverse, so its strokes keep their widths; SVG import reads that back
 as the same `scale`, `origin` and `axes`. The filter is written in SVG 1.1
 terms: `feImage`'s reference as `xlink:href`; each `feDropShadow` as the blur, offset, flood, composite and merge that
