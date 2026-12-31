@@ -416,6 +416,8 @@
 //!
 //! `local-tag-length` also reads code that ships: the length of a local XML name taken for the length of the
 //! name with its prefix ([`local_tag_length`]).
+//! `unnamed-area` also reads code that ships: a part of a panel or a dialog that takes clicks, drags or the
+//! keyboard focus and gives a screen reader no role and no name ([`unnamed_area`]).
 //!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
@@ -621,6 +623,7 @@ mod unknown_command;
 mod unmade_folder;
 mod unmarked_paint;
 mod unnamed_snap;
+mod unnamed_area;
 mod unpainted_bounds;
 mod unpainted_stroke;
 mod unread_params;
@@ -807,6 +810,7 @@ pub enum Rule {
     LinkOnUi,
     UnnamedSnap,
     LocalTagLength,
+    UnnamedArea,
     IdleFrame,
     UntargetedField,
     UnmarkedClipPaint,
@@ -959,6 +963,7 @@ impl Rule {
         Rule::LinkOnUi,
         Rule::UnnamedSnap,
         Rule::LocalTagLength,
+        Rule::UnnamedArea,
         Rule::IdleFrame,
         Rule::UntargetedField,
         Rule::UnmarkedClipPaint,
@@ -1111,6 +1116,7 @@ impl Rule {
             Rule::LinkOnUi => "link-on-ui",
             Rule::UnnamedSnap => "unnamed-snap",
             Rule::LocalTagLength => "local-tag-length",
+            Rule::UnnamedArea => "unnamed-area",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
@@ -1469,6 +1475,8 @@ impl Rule {
             }
             Rule::LocalTagLength => {
                 "measure the name as the file has it: the text after the `<`, up to whitespace, `/` or `>`. In `<svg:feFlood>` the local name is `feFlood`. If the length is no offset into the text, say so in an allow comment"
+            Rule::UnnamedArea => {
+                "use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, or call `widget_info` on the response with the role and the translated name. If another control has the same action and a name, say so in an allow comment"
             }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
@@ -1637,6 +1645,7 @@ fn route_gate_changed(
 /// whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `unnamed-snap` hit also counts if the tool lost its `hover_object`, and a `local-tag-length` hit if the
 /// local that is measured got the local name.
+/// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
 /// An `unmade-folder` hit also counts if the test lost the line that made the folder.
@@ -1687,6 +1696,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LinkOnUi
             | Rule::UnnamedSnap
             | Rule::LocalTagLength
+            | Rule::UnnamedArea
             | Rule::IdleFrame
             | Rule::UntargetedField
             | Rule::UnmadeFolder
@@ -4525,6 +4535,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(unnamed_snap::hits(&file, inherited_cfgs));
     hits.extend(local_tag_length::hits(&file, inherited_cfgs));
+    hits.extend(unnamed_area::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
@@ -23645,12 +23656,14 @@ mod tests {
         let field =
             "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
         let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let area = "fn grip(ui: &mut Ui) {\n    let r = ui.interact(rect, id, Sense::click());\n    r.clicked();\n}\n";
         let repo = TempRepo::new("later-line");
         std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
         git(&repo, &["init", "--quiet"]).unwrap();
         for (src, before, rule, at) in [
             (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
             (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+            (area, area.replace("    r.clicked", "    r.widget_info(info);\n    r.clicked"), Rule::UnnamedArea, 2),
         ] {
             assert_ne!(src, before);
             let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };

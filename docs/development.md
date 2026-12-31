@@ -1119,6 +1119,17 @@ With Smart Guides › Object Highlighting on, the canvas outlines the object tha
 `tag_name().name()` of `roxmltree` gives the local name of an element: `feFlood` for `<svg:feFlood>`. An offset that adds the length of it to the start of the element ends inside the written name when the element has a prefix.
 
 `local-tag-length` reads the code that ships and reports `len()` of `tag_name().name()`, also through locals. Measure the text after the `<`, up to whitespace, `/` or `>`. If the length is no offset into the text, write `// test-lint: allow local-tag-length <reason>` on the line above.
+### Clickable areas without a name
+
+A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.
+
+`unnamed-area` reads the code of `crates/ui-egui` and `crates/ui-dialogs` that ships. It reports unnamed areas from `interact`, `interact_opt`, `allocate_response`, `allocate_rect`, `allocate_exact_size`, `allocate_at_least` and `allocate_painter` when they take clicks, drags or keyboard focus. The rule follows a sense through at most four locals. After `response.interact(Sense::click())`, a hover area counts only if it came from one of these calls.
+
+The rule accepts `widget_info`, `labelled_by` and `accessible_name` on the response, or a `set_label` call on the node that the closure in `accesskit_node_builder` gets. `labelled_by`, `accessible_name` and `set_label` give the area only a name. Set the role too. The rule does not check the role or the name itself. The rule does not check that the naming call runs on every path of the function.
+
+Keep an id from `next_auto_id` or `auto_id_with` in a local because the rule counts each call as another id. After `id = id.with("a")` the local holds another id too.
+
+The rule skips a sense supplied by the caller and a response that the function returns, stores or passes on. It does not follow a response from a block, an `if` or a `match`. A hit on an unchanged line also fails the lint when the base did not have it. Removing `widget_info` can cause such a hit. When another control has the same action and a name, write `// test-lint: allow unnamed-area <reason>` on the line above the call.
 
 ### Command params of the wrong type
 
