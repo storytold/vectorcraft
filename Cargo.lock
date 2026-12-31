@@ -9172,6 +9172,7 @@ dependencies = [
  "tiff",
  "vectorcraft-color",
  "vectorcraft-doc",
+ "winapi-util",
  "zune-jpeg",
 ]
 
@@ -9326,7 +9327,6 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-doc",
  "vectorcraft-engine-base",
- "winapi-util",
 ]
 
 [[package]]
