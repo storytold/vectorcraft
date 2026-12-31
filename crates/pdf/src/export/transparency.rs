@@ -84,7 +84,7 @@ impl Exporter<'_> {
         let characters = art.painted_box(|run| {
             own || art.text.runs.get(run).is_none_or(|r| {
                 let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
-                self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
+                self.paint_shows(&r.style.fill, r.style.fill_opacity) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
             })
         });
         let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
@@ -349,12 +349,14 @@ fn plain_path_box(n: &Node) -> Option<Rect> {
     vectorcraft_brush::node_bezpath(n).map(|path| path.bounding_box())
 }
 
-fn transparent_gradient(p: &Paint) -> bool {
-    vectorcraft_doc::coverage::paint_shows_below(p)
+/// Whether a fill or stroke with paint `p` at `opacity` shows what is below it.
+fn transparent_paint(p: &Paint, opacity: f32) -> bool {
+    (opacity < 1.0 && !p.is_none()) || vectorcraft_doc::coverage::paint_shows_below(p)
 }
 
 fn transparent_run(r: &vectorcraft_doc::TextRun) -> bool {
-    transparent_gradient(&r.style.fill) || (r.style.stroke_width > 0.0 && transparent_gradient(&r.style.stroke))
+    transparent_paint(&r.style.fill, r.style.fill_opacity)
+        || (r.style.stroke_width > 0.0 && transparent_paint(&r.style.stroke, r.style.stroke_opacity))
 }
 
 fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
@@ -790,8 +792,9 @@ impl<'s, 'a> Search<'s, 'a> {
     /// ([`Exporter::char_overprinting`]).
     fn style_overprints(&mut self, c: &vectorcraft_doc::CharStyle) -> bool {
         let ex = self.ex;
-        let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
-        inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke))
+        let mut inks =
+            |on, p: &Paint, opacity| ex.paint_shows(p, opacity) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
+        inks(c.overprint_fill, &c.fill, c.fill_opacity) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke, c.stroke_opacity))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.
@@ -1196,12 +1199,13 @@ impl<'s, 'a> Search<'s, 'a> {
             let bounds = outline.bounding_box();
             // Cover projecting caps and miter spikes, including an outside-aligned stroke.
             let reach = (r.style.stroke_width + r.style.stroke.contour_outset()) * r.style.stroke_miter_limit.max(std::f64::consts::SQRT_2);
-            let paint =
-                |search: &mut Self, p: &Paint| (search.sought == Sought::Transparency && transparent_gradient(p)) || search.paint(p, 1.0, inside);
+            let paint = |search: &mut Self, p: &Paint, opacity: f32| {
+                (search.sought == Sought::Transparency && transparent_paint(p, opacity)) || search.paint(p, opacity, inside)
+            };
             // An outward contour gradient paints around the outline.
             let outset = r.style.fill.contour_outset();
-            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill))
-                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke))
+            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill, r.style.fill_opacity))
+                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke, r.style.stroke_opacity))
         };
         if art.outlines().any(|(run, outline)| paints(self, run, outline)) {
             return true;

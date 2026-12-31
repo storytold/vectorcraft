@@ -48,6 +48,7 @@ const CUSTOM_GAP: f64 = 9.0;
 pub(crate) static SPEC: OptionSpec = OptionSpec {
     key: KIND,
     title: || option_form::tool_title(TOOL),
+    tool: Some(TOOL),
     keys: &KEYS,
     colors: &["highlightColor"],
     preview: false,
@@ -67,6 +68,7 @@ pub(crate) static SPEC: OptionSpec = OptionSpec {
 pub(crate) static FILL_AREA: OptionSpec = OptionSpec {
     key: KIND,
     title: || option_form::tool_title("fillArea"),
+    tool: Some("fillArea"),
     keys: &["gapDetection", "gapLength", "openFilledAsClosed"],
     colors: &[],
     preview: false,

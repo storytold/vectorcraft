@@ -167,6 +167,49 @@ fn to_pixels(loop_pts: &[Point], u: usize) -> Vec<Point> {
     loop_pts.iter().map(|p| Point::new((p.x + 0.5) / u as f64 - PAD as f64, (p.y + 0.5) / u as f64 - PAD as f64)).collect()
 }
 
+/// The most polygon edges that all of a class's holes may be tested against to find the outline each
+/// belongs to ([`hole_owners`]): 10,000 holes inside one outline of 40,000 edges.
+const MAX_OWNER_EDGE_TESTS: usize = 400_000_000;
+
+/// `[x0, y0, x1, y1]` of `poly`'s points (zeros for none).
+fn bounds(poly: &[Point]) -> [f64; 4] {
+    let mut it = poly.iter();
+    let Some(first) = it.next() else { return [0.0; 4] };
+    it.fold([first.x, first.y, first.x, first.y], |b, p| [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)])
+}
+
+/// The outline each of `holes` belongs to: the smallest of `outers` (each with its area) that
+/// contains the hole's first point, or `None` when none does. Only the edges of an outline whose
+/// box holds that point, and that is smaller than the one found so far, are tested; more than
+/// `max_edge_tests` such tests for all the holes give [`TraceError::TooManyHoles`].
+fn hole_owners(outers: &[(f64, Vec<Point>)], holes: &[Vec<Point>], max_edge_tests: usize) -> Result<Vec<Option<usize>>, TraceError> {
+    let boxes: Vec<[f64; 4]> = outers.iter().map(|(_, o)| bounds(o)).collect();
+    let mut edges = 0usize;
+    let mut owners = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let Some(&p) = hole.first() else {
+            owners.push(None);
+            continue;
+        };
+        let mut best: Option<(usize, f64)> = None;
+        for (i, (area, o)) in outers.iter().enumerate() {
+            let b = boxes.get(i).copied().unwrap_or_default();
+            if p.x < b[0] || p.x > b[2] || p.y < b[1] || p.y > b[3] || best.is_some_and(|(_, a)| a <= *area) {
+                continue;
+            }
+            edges = edges.saturating_add(o.len());
+            if edges > max_edge_tests {
+                return Err(TraceError::TooManyHoles);
+            }
+            if point_in_poly(p, o) {
+                best = Some((i, *area));
+            }
+        }
+        owners.push(best.map(|(i, _)| i));
+    }
+    Ok(owners)
+}
+
 fn point_in_poly(p: Point, poly: &[Point]) -> bool {
     let n = poly.len();
     let mut inside = false;
@@ -606,17 +649,8 @@ pub(crate) fn trace_logo(img: &Raster, params: &TraceParams, max_anchors: usize)
         }
         // Each hole belongs to the smallest outline that contains it, and to no other. (Holes are
         // cut where white does not paint over them: with Ignore White, or with no white class.)
-        let owner: Vec<Option<usize>> = if params.ignore_white || !own_white {
-            holes
-                .iter()
-                .map(|hole| {
-                    let p = *hole.first()?;
-                    outers.iter().enumerate().filter(|(_, (_, o))| point_in_poly(p, o)).min_by(|a, b| a.1.0.total_cmp(&b.1.0)).map(|(i, _)| i)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let owner: Vec<Option<usize>> =
+            if params.ignore_white || !own_white { hole_owners(&outers, &holes, MAX_OWNER_EDGE_TESTS)? } else { Vec::new() };
         for (idx, (area, mut pts)) in outers.into_iter().enumerate() {
             grow_into_neighbours(&mut pts, class, &around);
             let Some(outer) = fit_outline(&pts, &style, &mut stats) else { continue };
@@ -701,5 +735,38 @@ mod tests {
         assert!(keep_shape(&flat_outline, &map, &mut kept, &mut anchors_made, 4).is_ok());
         assert_eq!((kept.len(), anchors_made), (1, 4));
         assert!(matches!(keep_shape(&with_flat_hole, &map, &mut kept, &mut anchors_made, 4), Err(TraceError::TooComplex { max: 4 })));
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_hold_every_point() {
+        let poly = [Point::new(1.0, 5.0), Point::new(-2.0, 3.0), Point::new(4.0, -1.0)];
+        assert_eq!(bounds(&poly), [-2.0, -1.0, 4.0, 5.0]);
+        assert_eq!(bounds(&[]), [0.0; 4]);
+    }
+
+    /// The square with its top left corner at `(at, at)`, and its area.
+    fn square(at: f64, side: f64) -> (f64, Vec<Point>) {
+        let to = at + side;
+        (side * side, vec![Point::new(at, at), Point::new(to, at), Point::new(to, to), Point::new(at, to)])
+    }
+
+    #[test]
+    fn a_hole_belongs_to_the_smallest_outline_around_it() {
+        // Two squares one inside the other, and a third apart from them.
+        let outers = [square(0.0, 100.0), square(20.0, 40.0), square(200.0, 50.0)];
+        let hole = |at: f64| square(at, 5.0).1;
+        let holes = [hole(30.0), hole(80.0), hole(210.0), hole(150.0), vec![]];
+        let want = [Some(1), Some(0), Some(2), None, None];
+        // The first hole is in the boxes of two outlines, the next two in one each, the fourth in none: 16 edges.
+        assert_eq!(hole_owners(&outers, &holes, 16).unwrap(), want);
+        assert!(matches!(hole_owners(&outers, &holes, 15), Err(TraceError::TooManyHoles)));
+        // The smaller square is found first, saving four edge tests.
+        let turned: Vec<_> = outers.iter().rev().cloned().collect();
+        assert_eq!(hole_owners(&turned, &holes, 12).unwrap(), [Some(1), Some(2), Some(0), None, None]);
     }
 }

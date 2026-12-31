@@ -186,11 +186,12 @@ pub struct NodeExtras {
     /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
     /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
     /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
-    /// Documents do not save it.
+    /// Documents save it, as the fills that an import makes objects of their own have no marks to tell it by.
     pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
-    /// document. Copies keep it. Documents do not save it.
+    /// document. On clipping type without letters that is outlined without its fills and strokes: the type
+    /// with those that its Crop Marks go around. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
@@ -480,10 +481,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
-    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
-    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
-    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
-    /// mark.
+    /// The group holds the art of a symbol instance, and the own fills and strokes of the groups and
+    /// layers around it paint nothing for it, as for the instance. Live evaluation marks the art of an
+    /// instance that an envelope bends. Print marks the art that takes the place of an instance outside
+    /// an envelope. Documents do not save the mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
     /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
@@ -529,11 +530,14 @@ pub struct NodeExtras {
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
     /// Documents do not save it.
     pub slicing_box: Option<Rect>,
-    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
-    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
-    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
-    /// with those squares here. Documents do not save it.
-    pub layout_box: Option<Rect>,
+    /// The object that a Repeat measures in place of this one to lay out its copies, and whose name
+    /// matches it to an area of a Template. A Repeat measures a symbol instance as a square and type by
+    /// its layout box, not by the art they draw ([`Node::geometric_bounds`]). An object of a Repeat's
+    /// source in which art replaced type or symbol instances has the object with them here, and the guide
+    /// path that stands for a template layer has the layer. Transforms move it with this object, so
+    /// turned art has the box of the turned object. A clone keeps it, and the copies that the Repeat
+    /// expands to do not. Documents do not save it.
+    pub laid_out_as: Option<std::sync::Arc<Node>>,
     /// The box that the freeform gradients painting this path fit, when it is not the box of the
     /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
@@ -653,7 +657,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     placed_around: None,
     laid_out_in: None,
     slicing_box: None,
-    layout_box: None,
+    laid_out_as: None,
     gradient_box: None,
     gradient_art: None,
 };

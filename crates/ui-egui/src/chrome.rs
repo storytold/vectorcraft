@@ -32,7 +32,7 @@ pub use control_bar::{
 };
 pub(crate) use control_bar::{
     BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
-    preference_switch, rank,
+    preference_switch, rank, with_shortcut,
 };
 pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
 pub(crate) use document_bar::{document_bar_version, document_bar_visible};
@@ -41,9 +41,9 @@ use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
+pub(crate) use status_bar::{agent_files_bar, note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
-pub(crate) use status_bar::{note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
 pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, drop_unshown_dim, show_document, window_tab};
@@ -131,7 +131,8 @@ impl Trailing {
     fn show(self, app: &mut VectorcraftApp, ui: &mut Ui) {
         match self {
             Trailing::Safe => {
-                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tl!("Safe Mode…")).show(ui);
+                let tip = menus::name_with_keys(app, tl!("Safe Mode…"), "help.safeMode");
+                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tip).show(ui);
                 if shown.clicks > 0 {
                     app.run("help.safeMode", json!({})).ok();
                 }

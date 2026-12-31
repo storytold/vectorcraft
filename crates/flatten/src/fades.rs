@@ -157,8 +157,10 @@ fn note_patterns(n: &Node, clear: Clear, names: &mut Vec<String>) {
     stored_items(n).filter(|i| effects::paints(i) && clear.counts(i.opacity())).for_each(|i| note(i.paint()));
     if let NodeKind::Text(t) = &n.kind {
         for style in t.runs.iter().map(|r| &r.style) {
-            note(&style.fill);
-            if style.stroke_width > 0.0 {
+            if clear.counts(style.fill_opacity) {
+                note(&style.fill);
+            }
+            if style.stroke_width > 0.0 && clear.counts(style.stroke_opacity) {
                 note(&style.stroke);
             }
         }

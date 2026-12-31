@@ -636,10 +636,11 @@ struct Carry<'a> {
 }
 
 /// Convert a pure-rotation `object.transform` parameter object into `object.rotate`'s params
-/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids` or
-/// `anchors: true` unchanged.
-fn rotate_params_from_transform(params: &Value, origin: Option<RelativePoint>) -> Option<Value> {
-    if params.get("ids").is_some_and(|v| !v.is_null()) || params.get("anchors").and_then(Value::as_bool) == Some(true) {
+/// (dropping the artboard-space matrix translation). Leaves commands with explicit `ids`,
+/// `anchors: true` or `keyObjectEach: true` unchanged: `object.rotate` turns the selection as one.
+pub(crate) fn rotate_params_from_transform(params: &Value, origin: Option<RelativePoint>) -> Option<Value> {
+    let on = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
+    if params.get("ids").is_some_and(|v| !v.is_null()) || on("anchors") || on(crate::cmd::object::KEY_OBJECT_EACH) {
         return None;
     }
     let coeffs: Vec<f64> = params.get("matrix")?.as_array()?.iter().filter_map(Value::as_f64).collect();
@@ -774,13 +775,22 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
 
 /// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
 /// or `object.transform` step against the current selection's oriented bounding box. Always drops
-/// any stale absolute `origin` / `originRel`.
+/// any stale absolute `origin` / `originRel`. A `keyObjectEach` step uses the key object's box when
+/// eligible and measures the box in canvas coordinates when `drawn` is true.
 pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let selected = s.active().map(|st| st.selection.objects.clone()).unwrap_or_default();
+    let key = (command == "object.transform").then(|| crate::cmd::object::transforms_each_by(s, params, &selected).ok().flatten()).flatten();
+    let drawn = command == "object.transform"
+        && params.get(crate::cmd::object::KEY_OBJECT_EACH).and_then(Value::as_bool) == Some(true)
+        && super::oncanvas::is_drawn(params);
     let Some(obj) = params.as_object_mut() else { return };
     obj.remove("origin");
     let Some(relative) = obj.remove("originRel").as_ref().and_then(RelativePoint::from_param) else { return };
-    let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
-    let Some(origin) = relative.in_objects(s, ids) else { return };
+    if selected.is_empty() {
+        return;
+    }
+    let measured = key.as_ref().map_or(selected.as_slice(), std::slice::from_ref);
+    let Some(origin) = relative.in_objects(s, measured, drawn) else { return };
     if command == "object.transform" {
         let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
         if coeffs.len() != 6 {

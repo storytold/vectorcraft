@@ -32,17 +32,28 @@ struct Boxes {
 }
 
 impl Boxes {
-    fn of(s: &Session, ids: &[NodeId]) -> Option<Self> {
-        let outline = outline_box(s, ids)?;
-        let shown = if s.bounds_measure().preview { s.transform_box(ids)? } else { outline };
+    /// The boxes of `ids` where they are stored, or with `drawn` where the canvas shows them.
+    fn of(s: &Session, ids: &[NodeId], drawn: bool) -> Option<Self> {
+        let outline = if drawn { s.kept_box_with(ids, outline_measure(s))? } else { outline_box(s, ids)? };
+        let shown = if s.bounds_measure().preview { pivot_box(s, ids, drawn)? } else { outline };
         Some(Self { shown, outline })
     }
 }
 
-/// The oriented bounding box of `ids` without what their strokes and effects draw, also with Use
-/// Preview Bounds on.
+/// The oriented bounding box of `ids` that the Transform panel measures, or with `drawn` the box where
+/// the canvas shows them.
+pub(crate) fn pivot_box(s: &Session, ids: &[NodeId], drawn: bool) -> Option<OrientedBox> {
+    if drawn { s.kept_box(ids) } else { s.transform_box(ids) }
+}
+
+/// How the Transform panel measures, without what strokes and effects draw, also with Use Preview Bounds on.
+fn outline_measure(s: &Session) -> Measure {
+    Measure { preview: false, ..s.bounds_measure() }
+}
+
+/// The oriented bounding box of `ids` measured by [`outline_measure`].
 fn outline_box(s: &Session, ids: &[NodeId]) -> Option<OrientedBox> {
-    oriented_bounds_with(&s.active()?.doc, ids, Measure { preview: false, ..s.bounds_measure() })
+    oriented_bounds_with(&s.active()?.doc, ids, outline_measure(s))
 }
 
 /// The place of `at` along one axis, as a part of the size of the `shown` side and as a distance in
@@ -68,9 +79,9 @@ fn found(part: f64, points: Option<f64>, shown: (f64, f64), outline: (f64, f64))
 }
 
 impl RelativePoint {
-    /// The page point `at` relative to the bounding box of `ids` that the Transform panel measures.
-    pub(crate) fn of_objects(s: &Session, ids: &[NodeId], at: Point) -> Option<Self> {
-        Self::measure(at, Boxes::of(s, ids)?)
+    /// The page point `at` relative to the [`pivot_box`] of `ids`, with its `drawn`.
+    pub(crate) fn of_objects(s: &Session, ids: &[NodeId], drawn: bool, at: Point) -> Option<Self> {
+        Self::measure(at, Boxes::of(s, ids, drawn)?)
     }
 
     /// The page point `at` relative to the bounding box of `ids` without what their strokes and
@@ -80,9 +91,10 @@ impl RelativePoint {
         Self::measure(at, Boxes { shown: outline, outline })
     }
 
-    /// The page point at this place of `ids`, for a place from [`RelativePoint::of_objects`].
-    pub(crate) fn in_objects(self, s: &Session, ids: &[NodeId]) -> Option<Point> {
-        self.resolve(Boxes::of(s, ids)?)
+    /// The page point at this place of `ids`, for a place from [`RelativePoint::of_objects`] with the
+    /// same `drawn`.
+    pub(crate) fn in_objects(self, s: &Session, ids: &[NodeId], drawn: bool) -> Option<Point> {
+        self.resolve(Boxes::of(s, ids, drawn)?)
     }
 
     /// The page point at this place of `ids`, for a place from [`RelativePoint::of_outline`].
@@ -133,7 +145,7 @@ impl RelativePoint {
     /// that earlier versions saved.
     pub(crate) fn for_effect(s: &Session, ids: &[NodeId], param: &Value) -> Option<Point> {
         let place = Self::from_param(param)?;
-        if param.as_array()?.len() == 2 { place.in_objects(s, ids) } else { place.in_outline(s, ids) }
+        if param.as_array()?.len() == 2 { place.in_objects(s, ids, false) } else { place.in_outline(s, ids) }
     }
 
     /// The place that an `originRel` param gives ([`RelativePoint::to_param`]), or `None` when it is
