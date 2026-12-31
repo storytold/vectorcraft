@@ -1,19 +1,20 @@
 //! The Tangent Circle Tool's radius dialog, which a click on the second segment opens when the
-//! tool's Ask For Circle Radius option is on. It starts at the radius of the circle the click found,
-//! and each radius previews on the canvas the circle of that radius touching the two segments
-//! nearest the click ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows
+//! tool's Ask For Circle Radius option is on. Its Diameter and Radius, each of which updates the
+//! other, start at the size of the circle the click found, and each radius previews on the canvas
+//! the circle of that radius touching the two segments nearest the click ([`tangent_circle::radius_circle`]). A radius that gives no circle there shows
 //! the tool's note and leaves OK off, as does an edit to either segment after the click. OK draws
 //! the circle with `shape.circleThroughPoints` in one undo step, and with Auto-Update Default on
 //! also sets the tool's `radius` to the one given when it is in the tool's range; Cancel draws nothing.
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_tools::addons::tangent_circle;
 
+use super::tangent_circle::{size_fields, size_rows};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
@@ -63,12 +64,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) {
         take_preview(app, &mut old).cancel(app);
     }
     let lengths = general_lengths(app);
-    let fields = DialogFields::from_pairs([("radius", FieldValue::Number(radius))]);
-    // The field has no bounds: a radius typed outside the tool's range is kept as typed and shows [`RADIUS_RANGE`].
+    let fields = DialogFields::from_pairs(size_fields(radius));
+    // The fields have no bounds: a diameter or radius typed outside the tool's range is kept as typed and shows
+    // [`RADIUS_RANGE`].
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        let rows = vec![Param::number("radius", tl!("Radius:"), radius, 1.0, 2).length(lengths)];
-        ParamDialog::new(KIND, tl!("Tangent Circle"), rows).values(Bind::bound(fields)).previews_on(true, canvas)
+        ParamDialog::new(KIND, tl!("Tangent Circle"), size_rows(radius, lengths).to_vec()).values(Bind::bound(fields)).previews_on(true, canvas)
     });
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(mut open) = app.addon_dialogs.tangent_radius.take() {
@@ -343,15 +344,20 @@ mod tests {
         press_ok_while_off(&mut app);
         assert_eq!(count(&app), paths);
         // A radius outside the tool's range (as a control request can set it) is an error.
-        for bad in [json!(0), json!(-20), json!(2e6)] {
+        for bad in [json!(0), json!(-20), json!(2e6), json!(f64::MAX)] {
             set(&app, id, "radius", bad.clone());
+            assert_eq!(read(&app, id, |f| f.number("diameter").map(f64::is_finite)), Some(true), "{bad}");
             frame(&mut app);
             assert_eq!(note(&app).as_deref(), Some(super::RADIUS_RANGE), "{bad}");
             press_ok_while_off(&mut app);
             assert_eq!(count(&app), paths, "{bad}");
         }
-        // Back at 20, previewed again; Cancel draws nothing and leaves no undo step.
-        set(&app, id, "radius", json!(20));
+        // Each field updates the other. Back at a radius of 20, previewed again; Cancel draws nothing and leaves no
+        // undo step.
+        set(&app, id, "radius", json!(15));
+        assert_eq!(read(&app, id, |f| f.number("diameter")), Some(30.0));
+        set(&app, id, "diameter", json!(40));
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(20.0));
         frame(&mut app);
         assert_eq!(count(&app), paths + 1);
         cancel(&app, id);
@@ -374,7 +380,7 @@ mod tests {
         click(&mut app, 150.0, 300.0, false);
         click(&mut app, 300.0, 350.0, true);
         let id = dialog_id(&app);
-        assert_eq!(read(&app, id, |f| f.number("radius")), Some(tool::RADIUS));
+        assert_eq!(read(&app, id, |f| (f.number("diameter"), f.number("radius"))), (Some(2.0 * tool::RADIUS), Some(tool::RADIUS)));
         set(&app, id, "radius", json!(12));
         frame(&mut app);
         cancel(&app, id);
