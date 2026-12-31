@@ -2687,6 +2687,25 @@ fn simulated_character_outlines_keep_the_copies_of_every_repeater_in_place() {
     }
 }
 
+/// A Template matches an instance without a name of its own to an area by the name of its symbol. Print
+/// replaces the instance with its art, and the Template still places it.
+#[test]
+fn simulated_character_outlines_keep_unnamed_instances_in_the_areas_of_a_template() {
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let mut placed = repeater_source(&mut doc, "symbol");
+    placed.name = None;
+    let boundary = patch(&mut doc, "Boundary", Color::WHITE, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.geometry = RepeaterGeometry::Template;
+    grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Chip".into(), bounds: Rect::new(0.0, 0.0, 20.0, 15.0) }]).map(Box::new);
+    assert_repeater_prints_in_place(doc, spec, "an unnamed instance");
+}
+
 /// An envelope maps from the square that stands for a symbol instance, here past the top left corner of the
 /// other object in it. Print gives the instance its art, and the envelope still maps from the box that it has
 /// on the canvas, on the page and in a symbol, also for instances in perspective and with a 3D effect.
