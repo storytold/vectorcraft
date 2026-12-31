@@ -1855,6 +1855,12 @@ impl SaveJob {
                 st.import_losses.clear();
             }
             st.other_losses.forget(&written);
+            // The file the links are named from has the format of the drawing written over it. One of
+            // the save's other files, such as a linked image, leaves its format unknown.
+            if let Some(from) = st.links_from.as_deref().filter(|from| st.links_format.is_some() && is_written(from)) {
+                let is_drawing = self.plan.path.as_deref().is_some_and(|path| same_file(from, path));
+                st.links_format = is_drawing.then_some(self.plan.format.id);
+            }
         }
         let retargets = self.plan.retargets();
         if let (true, Some(path)) = (retargets, self.plan.path) {

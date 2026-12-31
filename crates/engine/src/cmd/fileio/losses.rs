@@ -102,6 +102,15 @@ fn real_path(file: &str) -> String {
     ResolvedFile::new(file).real().and_then(Path::to_str).unwrap_or(file).to_string()
 }
 
+/// The id of the file format that the format `id` writes: PNG-8 and the PNG-24 of Save for Web are
+/// encodings of PNG. Every other id is a file format of its own.
+fn file_format(id: &str) -> &str {
+    match id {
+        "png8" | "png24" => "png",
+        _ => id,
+    }
+}
+
 /// The file of an open document, which a write under another name (a link to it) must not replace
 /// with a file of another format.
 #[derive(Clone, Debug)]
@@ -119,8 +128,8 @@ impl OpenDrawing {
         let converted =
             || st.converted_from().map(|from| (from.path.as_str(), format(&from.format).or_else(|| format_for_name(&from.path)).map(|f| f.id)));
         let imported = || st.imported_from.as_deref().map(|path| (path, format_for_name(path).map(|f| f.id)));
-        // An import with options of its own leaves only the file its links are named from.
-        let links = || st.links_from.as_deref().map(|path| (path, None));
+        // A template and an import with options of its own leave only the file its links are named from.
+        let links = || st.links_from.as_deref().map(|path| (path, st.links_format));
         let (file, format) = own.or_else(converted).or_else(imported).or_else(links)?;
         let resolved = ResolvedFile::new(file);
         if lossy_files(st).any(|(lossy, _)| resolved.is(lossy)) {
@@ -131,10 +140,12 @@ impl OpenDrawing {
 
     /// Whether writing `target` would replace the drawing with another format: `target` leads to the
     /// drawing, and its name or `written`, the id of the format the write has when that is known,
-    /// gives another format than the drawing's. The drawing's own path is never refused.
+    /// gives another file format ([`file_format`]) than the drawing's. The drawing's own path is
+    /// never refused.
     fn is_replaced_by(&self, target: &str, written: Option<&str>) -> bool {
         let named = format_for_name(target).map(|f| f.id);
-        if named.or(written).is_some() && [named, written].into_iter().flatten().all(|format| Some(format) == self.format) {
+        let own = self.format.map(file_format);
+        if named.or(written).is_some() && [named, written].into_iter().flatten().all(|format| Some(file_format(format)) == own) {
             return false;
         }
         let resolved = ResolvedFile::new(target);

@@ -5700,8 +5700,10 @@ covers the files an export names itself, such as `out-<artboard>.svg`. A file th
 while the export writes is refused when its turn comes, and the files written before it stay. The images that a DXF or
 DWG file of Export for Screens links to are checked when their turn comes too. `acknowledgeLoss: true` allows
 such a write only when reading the document's file left things out. A link that gets the format of the document's file
-may be written, and so may the file's own path. For an image opened with import options, a link is refused in every
-format.
+may be written, and so may the file's own path. PNG-8 and PNG-24 count as PNG. For a file opened with import options
+that Save does not write back to, such as an image, a link is refused in every format. The file the document was opened
+from is covered only until a save gives the document a file of its own; after that, this check covers only the saved
+file.
 The commands that write something else than the drawing refuse a link to the file of any open document, whatever its
 extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
 composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file

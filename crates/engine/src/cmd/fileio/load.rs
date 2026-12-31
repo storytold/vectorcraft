@@ -4175,9 +4175,12 @@ pub fn open_read(s: &mut Session, mut file: ReadFile) -> Result<Value> {
         && !file.loaded.is_template()
         && file.opts.embedded_fonts == s.prefs.pdf_import_embedded_fonts
         && file.opts.load_document_fonts == s.prefs.load_document_fonts;
+    // Import options leave no source file: the document may hold only a part of the file.
+    let links_format = (file.as_template || file.source_file.is_some()).then_some(file.loaded.format.id);
     let source_file = file.source_file.take().filter(|_| as_file_open);
     let mut r = open_loaded(s, file.loaded, file.links, file.path, &file.opts, file.as_template, file.policy_changed)?;
     let st = s.doc_mut()?;
+    st.links_format = links_format;
     // A document that Save writes back to its file has that file as its own.
     if st.path.is_none() {
         st.source_file = source_file;
