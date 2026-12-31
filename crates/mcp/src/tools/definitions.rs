@@ -151,6 +151,13 @@ pub fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool(
+            "list_documents",
+            "List Open Documents",
+            "Read the current session's open documents in tab order: {documents: [{index, title, dirty}], activeIndex}. The zero-based indices are those used by document.activate; the titles are the displayed tab titles, not file paths. Returns an empty list and null activeIndex when none are open. Does not activate or edit a document.",
+            empty(),
+            true,
+        ),
+        tool(
             "doc_inspect",
             "Inspect document",
             "Summary of the active document, including artboards, layer tree, selection and history. A node below full opacity reports `opacity` as a 0–1 fraction and `opacityPct` in the 0–100 % scale the drawing tools and object.setProps take: pass `opacityPct` back, never `opacity`. On a large document scope it: depth 0 for the layer skeleton, ids for just those nodes, kind for every node of one kind, limit/offset to page. inspect_document returns the same summary.",
