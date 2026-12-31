@@ -2000,7 +2000,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.libraries.thumbnails",
         "Set Library Thumbnail Size",
         "",
-        "{size: small|medium|large} set how large the Libraries panel's thumbnail view draws the library's items, as Small, Medium (the default) and Large Thumbnails in its panel menu do. The size is saved with the preferences; the list view keeps its row height and does not use it. A missing or unknown size is an error and changes nothing → {size}",
+        "{size: small|medium|large} set how large the Libraries panel's thumbnail view draws colors, color themes, gradients, patterns, text and graphics, as Small, Medium (the default) and Large Thumbnails in its panel menu do. The size is saved with the preferences; text styles and the rows of the list view keep their height. A missing or unknown size is an error and changes nothing → {size}",
     ),
     (
         "ui.tileEdgeColor",

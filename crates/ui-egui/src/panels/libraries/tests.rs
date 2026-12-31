@@ -813,8 +813,9 @@ fn pick_size(panel: &mut Harness, size: ThumbnailSize) {
     panel.frame();
 }
 
-/// Small, Medium and Large Thumbnails draw a color, a color theme, a gradient, a text item and a graphic at three
-/// sizes, each smaller than the next, and a panel nobody picked a size for shows the medium one.
+/// Small, Medium and Large Thumbnails draw a color, a color theme, a gradient, a pattern, a text item and a graphic at
+/// three sizes, each smaller than the next, and a panel nobody picked a size for shows the medium one. A character
+/// style's row and the rows of the list view keep their height.
 #[test]
 fn the_three_thumbnail_sizes_scale_every_kind() {
     let mut app = app();
@@ -825,18 +826,33 @@ fn the_three_thumbnail_sizes_scale_every_kind() {
     let glow = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
     app.run("swatch.new", json!({"name": "Glow", "gradient": glow})).unwrap();
     app.run("library.add", json!({"kind": "fillGradient", "swatch": "Glow"})).unwrap();
+    let dot = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 8, "height": 8})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [dot]})).unwrap();
+    app.run("object.pattern.make", json!({"name": "Checks", "width": 16, "height": 16})).unwrap();
+    app.run("object.pattern.done", json!({})).unwrap();
+    app.run("library.add", json!({"kind": "fillPattern", "swatch": "Checks"})).unwrap();
     let id = sale(&mut app);
     app.run("library.add", json!({"kind": "text", "ids": [id.0]})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("library.add", json!({"kind": "charStyle", "name": "Headline"})).unwrap();
     art(&mut app, 0.0, Some("Badge"));
     let mut panel = Harness::new(app, show);
     panel.frame();
-    let names = ["Ocean", "Duo, R=17 G=34 B=51, R=68 G=85 B=102", "Glow", "Sale", "Badge"];
+    let names = ["Ocean", "Duo, R=17 G=34 B=51, R=68 G=85 B=102", "Glow", "Checks", "Sale", "Badge"];
     let widths = |panel: &Harness| names.map(|name| panel.rect(name).width());
-    let untouched = widths(&panel);
+    let row = |panel: &Harness| panel.rect("Headline").height();
+    let (untouched, row_height) = (widths(&panel), row(&panel));
     let [small, medium, large] = [ThumbnailSize::Small, ThumbnailSize::Medium, ThumbnailSize::Large].map(|size| {
         pick_size(&mut panel, size);
+        assert_eq!(row(&panel), row_height, "the style's row at {size:?}");
         widths(&panel)
     });
+    panel.app().ui.libraries_list_view = true;
+    let rows = [ThumbnailSize::Small, ThumbnailSize::Large].map(|size| {
+        pick_size(&mut panel, size);
+        ["Ocean", "Headline", "Badge"].map(|name| panel.rect(name).height())
+    });
+    assert_eq!(rows[0], rows[1], "the list view's rows");
     assert_eq!(medium, untouched, "Medium Thumbnails is the default");
     for (i, name) in names.iter().enumerate() {
         assert!(small[i] < medium[i] && medium[i] < large[i], "{name}: {} < {} < {}", small[i], medium[i], large[i]);
@@ -882,21 +898,24 @@ fn a_larger_thumbnail_is_decoded_at_its_size() {
     assert_eq!(decoded(&mut panel), 0, "a shown thumbnail is not decoded again");
 }
 
-/// The size is saved with the preferences and read back; an unknown saved one gives the default. The command refuses a
-/// missing or unknown size and keeps the one there is.
+/// The size is saved with the preferences and read back; an unknown saved one gives the default and is reported. The
+/// command refuses a missing or unknown size and keeps the one there is.
 #[test]
 fn the_thumbnail_size_is_saved_and_refuses_an_unknown_one() {
     let mut app = app();
     assert_eq!(app.run(THUMBNAILS, json!({"size": "large"})).unwrap(), json!({"size": "large"}));
-    for bad in [json!({}), json!({"size": null}), json!({"size": "huge"}), json!({"size": 2})] {
+    for bad in [json!({}), json!({"size": null}), json!({"size": "huge"}), json!({"size": 2}), json!({"size": {"small": null}})] {
         let e = app.run(THUMBNAILS, bad.clone()).unwrap_err();
         assert!(e.contains("`size`"), "{bad}: {e}");
     }
     let mut saved = serde_json::to_value(&app.ui).unwrap();
-    let load = |saved: &Value| serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().libraries_thumbnails;
-    assert_eq!(load(&saved), ThumbnailSize::Large);
+    let load = |saved: &Value| {
+        let read = crate::UiState::read_preferences(saved.to_string().as_bytes()).unwrap();
+        (read.ui.libraries_thumbnails, read.unread)
+    };
+    assert_eq!(load(&saved), (ThumbnailSize::Large, vec![]));
     saved["libraries_thumbnails"] = json!("huge");
-    assert_eq!(load(&saved), ThumbnailSize::Medium);
+    assert_eq!(load(&saved), (ThumbnailSize::Medium, vec!["libraries_thumbnails".to_string()]));
 }
 
 /// The panel menu checks the size in use, and enables the sizes only while a library shows as thumbnails.

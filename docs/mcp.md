@@ -14622,10 +14622,12 @@ nor the theme has it. `library.use` refuses a color theme. Except for the one to
 commands, these are VectorCraft's own rules. A version of VectorCraft without color themes opens a
 library that holds some and shows its other items; when it changes and saves that library, the file loses the themes.
 
-`ui.libraries.thumbnails {size}` sets how large the Libraries panel's thumbnail view draws the items of every kind:
-`small`, `medium` (the default) or `large`, twice the medium size. Small, Medium and Large Thumbnails in the panel menu
-run it; they are disabled while the panel shows its list view, whose rows keep their height. The desktop app saves the
-size with its preferences. It answers `{size}`; a missing or unknown size is an error, and then nothing changes.
+`ui.libraries.thumbnails {size}` sets how large the Libraries panel's thumbnail view draws colors, color themes,
+gradients, patterns, text and graphics: `small` (three quarters of the medium size), `medium` (the default) or `large`
+(twice the medium size, or as wide as the panel when that is less). Character and paragraph styles and the rows of the
+list view keep their height. Small, Medium and Large Thumbnails in the panel menu run it; they are disabled while the
+panel shows its list view or no library. The desktop app saves the size with its preferences. It answers `{size}`; a
+missing or unknown size is an error, and then nothing changes.
 
 A text item keeps the characters of one type object with their formatting, their character and paragraph styles and the
 resources they use ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).

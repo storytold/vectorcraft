@@ -702,7 +702,7 @@ pub struct UiState {
     #[serde(skip)]
     pub libraries_list_view: bool,
     /// The size of the Libraries panel's icons, picked in its panel menu (`ui.libraries.thumbnails`).
-    #[serde(default, deserialize_with = "crate::panels::libraries::deserialize_thumbnail_size")]
+    #[serde(default)]
     pub libraries_thumbnails: crate::panels::libraries::ThumbnailSize,
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]

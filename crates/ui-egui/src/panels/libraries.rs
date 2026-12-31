@@ -69,16 +69,19 @@ const DELETE: &str = "ui.libraries.delete";
 const NEW_GROUP: &str = "ui.libraries.newGroup";
 const IMPORT: &str = "ui.libraries.import";
 const EXPORT: &str = "ui.libraries.export";
-const THUMBNAILS: &str = "ui.libraries.thumbnails";
+pub(crate) const THUMBNAILS: &str = "ui.libraries.thumbnails";
 
-/// How large the thumbnail view draws the items: every kind's chips and tiles take the same factor of their
-/// [`tile_size`]. Kept with the preferences.
+/// How large the thumbnail view draws the items: every chip and tile takes the same factor of its kind's [`tile_size`].
+/// Character and paragraph styles are rows in both views and keep their height. Kept with the preferences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThumbnailSize {
+    /// Three quarters of the medium size.
     Small,
+    /// The default.
     #[default]
     Medium,
+    /// Twice the medium size.
     Large,
 }
 
@@ -100,13 +103,6 @@ impl ThumbnailSize {
     fn command(self) -> CommandRef {
         CommandRef::with_params(THUMBNAILS, json!({ "size": self }))
     }
-}
-
-/// Serde reader for [`crate::UiState::libraries_thumbnails`]: an unknown value gives the default, so it doesn't lose the
-/// rest of the preferences.
-pub fn deserialize_thumbnail_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThumbnailSize, D::Error> {
-    let v = <Value as serde::Deserialize>::deserialize(d)?;
-    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// The side of the chips and tiles of `kind` in the Medium size.
@@ -1667,7 +1663,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
 /// `ui.libraries.thumbnails {size}`: the size of the thumbnail view's items. A missing or unknown size is an error and
 /// changes nothing. → {size}
 fn set_thumbnails(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let given = p.get("size").cloned().unwrap_or_default();
+    // Only a string: serde also reads an object such as `{"large": null}` as a size.
+    let given = p.get("size").filter(|v| v.is_string()).cloned().unwrap_or_default();
     let size: ThumbnailSize = serde_json::from_value(given).map_err(|_| "`size` is small, medium or large".to_string())?;
     app.ui.libraries_thumbnails = size;
     Ok(json!({ "size": size }))
