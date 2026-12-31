@@ -3720,7 +3720,8 @@ fn a_group_moves_the_copies_of_a_masked_member_with_their_shadows() {
 
 /// The Crop Marks of an object with a linked opacity mask go around all its copies, and each copy in the
 /// object that is drawn inside them carries the shadow. Use Preview Bounds measures the object so, a path
-/// and a group: the copy at 200 % is 75..175 across, and its shadow is 20 pt to its right.
+/// and a group: the copy at 200 %, scaled about the middle of the square and its shadow, 30 pt across, is
+/// 70..170 across, and its shadow is 20 pt to its right.
 #[test]
 fn each_copy_of_a_masked_object_with_crop_marks_is_drawn_and_measured_with_the_shadow() {
     let copying = || transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
@@ -3743,20 +3744,21 @@ fn each_copy_of_a_masked_object_with_crop_marks_is_drawn_and_measured_with_the_s
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, n).unwrap();
             let seen = crate::preview::bounds_of(&d, &[NodeId(266)], true).unwrap();
-            assert!(rects_close(&[seen], &[Rect::new(0.0, -25.0, 195.0, 75.0)]), "{what}, measured: {seen:?}");
+            assert!(rects_close(&[seen], &[Rect::new(0.0, -25.0, 190.0, 75.0)]), "{what}, measured: {seen:?}");
         }
     }
 }
 
 /// Crop Marks after the copies of a group with a linked opacity mask go around the group's own fill as its
-/// own turn draws it on each copy: 0..50 across, and 75..175 across and -25..75 down.
+/// own turn draws it on each copy: 0..50 across, and 70..170 across and -25..75 down, as the copy is scaled
+/// about the middle of the group and its shadow, 30 pt across.
 #[test]
 fn crop_marks_of_a_masked_group_go_around_its_reshaped_fill_on_each_copy() {
     let copying = transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}));
     let effects = vec![shadow(10.0, 0.0, 0.0), copying, crop_marks()];
     let n = with_row(group(268, vec![square(269, vec![])], effects), false, vec![transform(json!({"rotate": 45}))]);
     let (first, second) = (25.0 * std::f64::consts::SQRT_2, 50.0 * std::f64::consts::SQRT_2);
-    let all = Rect::new(25.0 - first, 25.0 - second, 125.0 + second, 25.0 + second);
+    let all = Rect::new(25.0 - first, 25.0 - second, 120.0 + second, 25.0 + second);
     let d = Document::new(800.0, 800.0);
     let marks = marks_in(&crate::crop_marks_art(Some(&d), &masked_by_square(n, true)).unwrap());
     assert!(rects_close(&marks, &[framed(all, 1.0)]), "{marks:?}, not around {all:?}");
@@ -7569,11 +7571,11 @@ fn each_copy_of_type_with_a_reshaped_fill_carries_the_shadow() {
     assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
 }
 
-/// The box of each path that is painted in `art`, from left to right.
+/// The box of each path or compound path in `art` with a fill or stroke that draws, from left to right.
 fn painted_boxes(art: &Node) -> Vec<Rect> {
     let mut boxes = vec![];
     art.walk(&mut |m| {
-        let painted = m.children().is_none() && !m.appearance.items.is_empty();
+        let painted = matches!(m.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && m.appearance.items.iter().any(crate::draws);
         boxes.extend(m.geometric_bounds().filter(|_| painted));
     });
     boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
@@ -7615,7 +7617,9 @@ fn each_copy_of_a_path_with_a_reshaped_fill_carries_the_shadow() {
 }
 
 /// Each copy of a path whose stroke has a Transform effect of its own carries the shadow listed before the
-/// copies, and that effect moves the stroke of each copy after the copy is placed: drawn and baked.
+/// copies, and that effect moves the stroke of each copy after the copy is placed: drawn and baked. The copy
+/// at 200 % is scaled about the middle of the path and its shadow, 30 pt across, so it is 70..170 before its
+/// stroke moves by 5 pt.
 #[test]
 fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
     let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
@@ -7626,7 +7630,7 @@ fn each_copy_of_a_path_with_a_reshaped_stroke_carries_the_shadow() {
         assert!(near(&shadows_in(&art), &[(20.0, 0.0), (10.0, 0.0)]), "{how}: {:?}", shadows_in(&art));
     }
     let boxes = painted_boxes(&b);
-    assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(80.0, -25.0, 180.0, 75.0)]), "{boxes:?}");
+    assert!(rects_close(&boxes, &[Rect::new(5.0, 0.0, 55.0, 50.0), Rect::new(75.0, -25.0, 175.0, 75.0)]), "{boxes:?}");
 }
 
 /// The own Transform effect of a fill turns each copy that carries a shadow after the copy is stretched,
@@ -7674,7 +7678,7 @@ fn expand_appearance_keeps_earlier_copies_together_for_a_fills_geometry_effect()
     let expanded = expand_outlined(None, &n, None).unwrap();
     let mut expanded_boxes = vec![];
     expanded.walk(&mut |piece| {
-        if piece.children().is_none() {
+        if matches!(piece.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             let baked_piece = crate::bake_type_appearance(None, piece);
             expanded_boxes.extend(painted_boxes(baked_piece.as_ref().unwrap_or(piece)));
         }
