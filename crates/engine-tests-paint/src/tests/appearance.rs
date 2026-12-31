@@ -2177,6 +2177,31 @@ fn graphic_style_apply_replaces_the_stack() {
     assert!(s.execute("graphicStyle.apply", &json!({"name": "nope"})).is_err());
 }
 
+/// An object whose raster effects run around all its copies gives that up with the appearance it was for.
+#[test]
+fn a_replaced_appearance_does_not_keep_the_copies_together() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0);
+    let name = run(&mut s, "graphicStyle.new", json!({"name": "Plain"}))["name"].clone();
+    let b = rect(&mut s, 250.0);
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    for (id, p) in [
+        ("appearance.reduceToBasic", json!({})),
+        ("appearance.clear", json!({})),
+        ("appearance.copyFrom", json!({"source": a.0, "ids": [b.0]})),
+        ("appearance.clear", json!({})),
+        ("graphicStyle.apply", json!({ "name": name })),
+        ("paint.default", json!({})),
+        ("appearance.clear", json!({})),
+        ("appearance.transfer", json!({"source": a.0, "target": b.0, "copy": true})),
+    ] {
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
+        n.extras_mut().copies_together = true;
+        run(&mut s, id, p);
+        assert!(!node(&s, b).extras().copies_together, "{id}");
+    }
+}
+
 #[test]
 fn an_active_row_of_the_other_kind_leaves_edits_on_the_painted_leaves() {
     let mut s = session();
@@ -2321,6 +2346,25 @@ fn shared_effects_and_new_fills_reach_every_selected_object() {
     assert_eq!((node(&s, a).appearance.items.len(), node(&s, b).appearance.items.len()), (na + 1, nb + 1));
     // Rows of different stacks aren't reordered together.
     assert!(s.execute("appearance.moveItem", &json!({"from": 1, "to": 0, "aligned": true})).is_err());
+}
+
+/// An aligned edit of the first object's Feather reaches the other object's equal Feather where it is
+/// (under a Roughen), also when its radius is stored as the whole number a dialog writes (`5`) against
+/// the default's `5.0`: the Feather is removed and the Roughen stays.
+#[test]
+fn an_aligned_edit_reaches_an_effect_stored_in_another_number_form() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    run(&mut s, "effect.apply", json!({"effect": "stylize.feather"}));
+    let b = rect(&mut s, 200.0);
+    run(&mut s, "effect.apply", json!({"effect": "distort.roughen"}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.feather", "params": {"radius": 5}}));
+    let radius = |s: &Session, id: NodeId, k: usize| node(s, id).appearance.effects[k].params["radius"].clone();
+    assert!(radius(&s, a, 0).is_f64() && radius(&s, b, 1).is_u64(), "one radius in both number forms");
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "effect.remove", json!({"index": 0, "item": null, "aligned": true}));
+    let left = |id: NodeId| node(&s, id).appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    assert_eq!((left(a), left(b)), (vec![], vec!["distort.roughen".to_string()]));
 }
 
 /// Aligned rows copied to `to`: refused when the selected stacks differ, and placed at `to` in each object when the

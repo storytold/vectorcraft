@@ -28,6 +28,82 @@ fn revert_shows_warnings_from_the_reloaded_file() {
     assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
 }
 
+/// The status bar and the reply of a save name an open document that places the file and could not be
+/// updated to show it.
+#[test]
+fn a_save_shows_which_document_refused_the_new_version_of_a_placed_file() {
+    let folder = vectorcraft_testkit::TempDir::new("save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert_eq!(warnings.len(), 1, "{reply}");
+    assert!(warnings[0].contains(&title), "{reply}");
+    assert!(app.ui.status.contains(&warnings[0]), "{}", app.ui.status);
+}
+
+#[test]
+fn a_background_save_shows_its_placement_warning_when_it_finishes() {
+    let folder = vectorcraft_testkit::TempDir::new("background-save-refused");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    let title = prepare_save_with_refused_placement(&mut app, &path);
+    let warning = format!("the open document “{title}” could not be updated to show this version of the file");
+    app.status("");
+
+    let reply = app.run("file.save", json!({})).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    assert!(!app.ui.status.contains(&warning), "{}", app.ui.status);
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains(&warning), "{}", app.ui.status);
+}
+
+/// A save in the background updates the documents that place the file with the file access of the request
+/// that started it: one that may only write the file leaves them alone.
+#[test]
+fn a_background_save_keeps_the_file_access_of_its_request_when_it_updates_placements() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let folder = vectorcraft_testkit::TempDir::new("background-save-access");
+    let path = folder.join("badge.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    prepare_save_with_refused_placement(&mut app, &path);
+    let write_only = AutomationRoots::new(&[], &[std::path::Path::new(&path).parent().unwrap()]).unwrap();
+
+    let reply = confine(write_only.as_ref(), || app.run("file.save", json!({}))).unwrap();
+    assert_eq!(reply["background"], true, "{reply}");
+    crate::background::wait_all(&mut app);
+    assert!(!app.session.doc().unwrap().is_dirty(), "the file is saved");
+    assert!(!app.ui.status.contains("could not be updated"), "{}", app.ui.status);
+}
+
+/// Prepare a source save that would make its placement reach past the canvas.
+fn prepare_save_with_refused_placement(app: &mut VectorcraftApp, path: &str) -> String {
+    use vectorcraft_doc::{NodeKind, links::Preserve};
+
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(app);
+    let source = app.session.active_index().unwrap();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("file.place", json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+    let st = app.session.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let Some(NodeKind::PlacedDocument(placed)) = doc.node_mut(vectorcraft_doc::NodeId(id)).map(|node| &mut node.kind) else {
+        panic!("not a placed document")
+    };
+    placed.xf = craft_geom::Affine::scale(10_000.0);
+    placed.placement.preserve = Preserve::Transforms;
+    let title = st.title();
+
+    app.session.set_active(source);
+    app.run("artboard.setProps", json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    title
+}
+
 #[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");

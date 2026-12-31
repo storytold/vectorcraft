@@ -27,7 +27,7 @@ use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{UnitKind, WheelScope, with_env};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -125,6 +125,8 @@ pub struct TransformUi {
     gesture_reference: Option<((u64, u64), PanelReference)>,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
+    /// The interaction ID and ruler origin at the start of an artboard X or Y gesture.
+    gesture_zero: Option<(u64, Point)>,
     /// The document uid and revision after the Rotate field's last preview.
     rotate_preview_left: Option<(u64, u64)>,
     /// The object Rotate field's running edit ([`RotateFieldTarget`]).
@@ -156,6 +158,7 @@ impl Default for TransformUi {
             gesture_origin: Value::Null,
             gesture_reference: None,
             gesture_boards: Vec::new(),
+            gesture_zero: None,
             rotate_preview_left: None,
             rotate_edit_target: None,
             selection_edit_target: None,
@@ -319,7 +322,10 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<(Point, bool)> {
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let shown = drawn_object(&st.doc, *id)?;
-    let (flat, projected) = st.doc.instance_registration_points(&shown, &st.doc.symbol_boxes())?;
+    if !matches!(shown.kind, NodeKind::SymbolInstance { .. }) {
+        return None;
+    }
+    let (flat, projected) = st.doc.instance_registration_points(&shown, st.doc.node_boxes().of(&shown))?;
     Some((projected.unwrap_or(flat), projected.is_some() && st.selection.anchors.is_empty()))
 }
 
@@ -417,6 +423,14 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     }
 }
 
+/// The zero that an artboard's X and Y count from: the ruler origin, or during a gesture of X or Y the ruler origin at
+/// its start. Artboard rulers count from the artboard's corner, which each preview of the gesture moves.
+fn artboard_zero(app: &VectorcraftApp) -> Point {
+    let interaction = size_preview_key(app).map(|(id, _)| id);
+    let kept = app.ui.transform_panel.gesture_zero.filter(|(id, _)| Some(*id) == interaction);
+    kept.map_or_else(|| app.ruler_origin(), |(_, zero)| zero)
+}
+
 /// The `artboard.setProps` params of [`set_artboard`] for the artboards at `rects`; `None` when none changes.
 fn artboard_props(app: &VectorcraftApp, index: usize, refi: usize, xywh: [Option<f64>; 4], link: bool, rects: &[Rect]) -> Option<Value> {
     let [x, y, w, h] = xywh;
@@ -480,7 +494,13 @@ fn fields<'a>(app: &VectorcraftApp, state: Option<BoxState>, start: Rect, groups
     let has = state.is_some();
     let row = state.map_or_else(Bind::kept, |s| Bind::given(TransformRow::new(s, 0.0)));
     let fields = TransformFields::new(tl!("Transform"), row, start, Bind::given(app.session.prefs.constrain_proportions)).groups(groups).enabled(has);
-    if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirst) }
+    if bar { fields.bar() } else { fields.arrangement(FieldArrangement::PositionFirstColumnOrder) }
+}
+
+/// Runs `body` with its number fields taking the mouse wheel while the pointer is over them, focused or not. A trackpad
+/// steps only a focused field and otherwise scrolls the panel.
+fn with_hover_wheel<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    with_env(ui, |set| set.wheel = Some(WheelScope::Free), body)
 }
 
 /// Shows X and Y in the General unit. W and H use the picked unit for `scope` or the General unit.
@@ -493,7 +513,10 @@ pub(crate) fn show_fields(
     scope: SizeScope,
 ) -> TransformFieldsOutput {
     let general = app.session.general_unit();
-    let rulers = rulers::general_rulers(app);
+    let mut rulers = rulers::general_rulers(app);
+    if matches!(scope, SizeScope::Artboards(_)) {
+        rulers.zero = artboard_zero(app);
+    }
     let size = match picked_size_unit(app, general, scope) {
         Some(unit) => {
             let axis = rulers::length_axis(unit);
@@ -749,7 +772,7 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let (state, start) = shown.map_or((None, Rect::ZERO), |(state, start)| (Some(state), start));
     let target = selection_target(app);
     let fields = fields(app, state, start, groups, false);
-    let out = show_fields(app, ui, fields, target, SizeScope::Selection);
+    let out = with_hover_wheel(ui, |ui| show_fields(app, ui, fields, target, SizeScope::Selection));
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
@@ -958,8 +981,10 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
         Some((document, active, artboard_ids(app, super::artboards::resized_with(app, index))))
     });
     let scope = artboard_size_scope(app, index);
+    let zero = artboard_zero(app);
     let fields = fields(app, Some(state), r, panel_groups(), bar);
-    let out = show_fields(app, ui, fields, IdSalt::new(target), scope);
+    let target = IdSalt::new(target);
+    let out = if bar { show_fields(app, ui, fields, target, scope) } else { with_hover_wheel(ui, |ui| show_fields(app, ui, fields, target, scope)) };
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
@@ -971,7 +996,12 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
             TransformSource::Field(TransformField::H) => [None, None, None, Some(h)],
             _ => return,
         };
+        let opening = !app.session.in_interaction() && matches!(source, TransformSource::Field(TransformField::X | TransformField::Y));
         live_artboard(app, index, refi, xywh, intent.proportional, live);
+        if opening {
+            // Keep the origin shown when the fields read the first event, including during another field's preview.
+            app.ui.transform_panel.gesture_zero = size_preview_key(app).map(|(id, _)| (id, zero));
+        }
     });
     out
 }
@@ -1016,7 +1046,11 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
     for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit)
+            .show(ui, |ui, _| {
+                with_hover_wheel(ui, |ui| {
+                    NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).edit_target(target).show(ui).edit
+                })
+            })
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
@@ -1115,7 +1149,7 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
         && a != 0.0
     {
         if app.session.in_interaction() {
-            app.status(tl!("Finish the active edit first."));
+            app.status("Finish the active edit first.");
         } else if let Err(e) = app.run("object.rotate", with_pattern_switches(app, json!({"angle": a}))) {
             app.status(e);
         }

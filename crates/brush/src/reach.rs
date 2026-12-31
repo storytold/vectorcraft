@@ -328,6 +328,12 @@ fn measured(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> Option<Rc<Option<Mea
     })
 }
 
+/// Does `stroke` draw with a brush in place of its line? One without a brush, or whose brush the library
+/// lacks, draws its line. The brush is looked up once for `symbols` and the boxes made from them.
+pub fn draws_with_brush(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> bool {
+    measured(symbols, stroke).is_some_and(|found| found.is_some())
+}
+
 /// The room the brush of `stroke` takes along `path`, the path its art is made along. It holds every
 /// variation the brush can draw, also where the path is too short for the art of a scatter brush.
 pub fn room_along(symbols: &SymbolBoxes, path: &BezPath, stroke: &StrokeLayer) -> Room {

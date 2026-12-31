@@ -156,11 +156,18 @@ fn the_preflight_panel_checks_a_placed_file_that_the_print_read_before_the_look(
     s.execute("document.open", &json!({"path": poster})).unwrap();
     assert_eq!(preflight_links(&mut s), ["failed 0", "failed 0"], "the document shows the preview of another file");
 
-    // The file that was placed is there again with a later time, which is no longer recent.
-    write(&card, &original);
-    let later = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
-    std::fs::File::options().write(true).open(&card).unwrap().set_modified(later).unwrap();
-    assert_eq!(preflight_links(&mut s), ["notChecked 1", "passed 0"]);
+    // The file that was placed is there again with a later time: one that is no longer recent, and one in the
+    // future, which does not tell whether the file changes again.
+    for seconds in [1_700_000_100, 7_000_000_000] {
+        let mut s = Session::new();
+        s.prefs.update_links = "askWhenModified".into();
+        write(&card, &other);
+        s.execute("document.open", &json!({"path": poster})).unwrap();
+        write(&card, &original);
+        let later = UNIX_EPOCH + Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(&card).unwrap().set_modified(later).unwrap();
+        assert_eq!(preflight_links(&mut s), ["notChecked 1", "passed 0"], "{seconds}");
+    }
 }
 
 /// A link that keeps no hash of its file is compared by the image that the file decodes to, also by the look.

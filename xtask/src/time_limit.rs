@@ -109,7 +109,7 @@ fn copy(mut from: impl BufRead, to: &mut impl Write, seen: &mut Seen) -> std::io
 }
 
 /// `line` without its colors (`ESC [ … m`) and the end of the line.
-fn plain(line: &str) -> String {
+pub fn plain(line: &str) -> String {
     let mut parts = line.split("\x1b[");
     let mut text = parts.next().unwrap_or_default().to_owned();
     for part in parts {
