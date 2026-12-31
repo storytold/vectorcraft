@@ -326,14 +326,31 @@ fn holds_placed_link(n: &Node) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| holds_placed_link(&m.art)) || n.children().into_iter().flatten().any(|c| holds(c))
 }
 
-/// [`unlink_placed_art`] for the art of each placed document in `n`.
-fn unlink_placed_below(n: &mut Node) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        unlink_placed_below(Arc::make_mut(&mut m.art));
+/// The mask art that [`unlink_placed_below`] changed, by its address: as it was, which keeps the address
+/// taken, and as it is now.
+type UnlinkedMasks = HashMap<*const Node, (Arc<Node>, Arc<Node>)>;
+
+/// [`unlink_placed_art`] for the art of each placed document in `n`. Objects that share the art of an
+/// opacity mask still share it afterward.
+fn unlink_placed_below(n: &mut Node, masks: &mut UnlinkedMasks) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+        && holds_placed_link(&m.art)
+    {
+        let was = m.art.clone();
+        if let Some((_, now)) = masks.get(&Arc::as_ptr(&was)) {
+            m.art = now.clone();
+        } else {
+            unlink_placed_below(Arc::make_mut(&mut m.art), masks);
+            masks.insert(Arc::as_ptr(&was), (was, m.art.clone()));
+        }
     }
-    let unlink = if shows_placed_art(n) { unlink_placed_art } else { unlink_placed_below };
+    let placed = shows_placed_art(n);
     for c in n.children_mut().into_iter().flatten() {
-        unlink(Arc::make_mut(c));
+        if placed {
+            unlink_placed_art(Arc::make_mut(c));
+        } else {
+            unlink_placed_below(Arc::make_mut(c), masks);
+        }
     }
 }
 
@@ -1054,9 +1071,10 @@ impl Document {
     /// objects got a new id; the id counter then stands above them.
     pub(crate) fn renumber_stored_duplicates(&mut self) -> usize {
         let linked: Vec<StoredRoot> = self.stored_roots().filter(|(n, _)| holds_placed_link(n)).map(|(_, r)| r).collect();
+        let mut masks = UnlinkedMasks::new();
         for r in linked {
             if let Some(root) = self.stored_root_mut(r) {
-                unlink_placed_below(Arc::make_mut(root));
+                unlink_placed_below(Arc::make_mut(root), &mut masks);
             }
         }
         let placed = |d: &Self, root| match root {
@@ -1584,6 +1602,36 @@ mod tests {
         assert_ne!(sets[0].id, sets[1].id);
         for set in sets {
             assert_eq!(d.set_densities_in([set]).get(&set.id), Some(&serde_json::json!(2.0)), "{:?}", set.id);
+        }
+    }
+
+    /// So do two objects beside a placed document whose dimension lets go of an object outside it, also when
+    /// the mask art they share holds such a placed document itself.
+    #[test]
+    fn a_set_in_a_shared_mask_keeps_its_density_beside_a_placed_document_with_a_link() {
+        for placed_in_mask in [false, true] {
+            let mut set = Node::group(NodeId(20), vec![]);
+            set.name = Some(crate::SYMBOL_SET.into());
+            let mut art = vec![Arc::new(set)];
+            if placed_in_mask {
+                art.push(placed_group(40, vec![measure(41, 13)]));
+            }
+            let art = Arc::new(Node::group(NodeId(19), art));
+            let masked = |id: u64| {
+                let mut n = rect(id);
+                n.extras_mut().mask = Some(Box::new(OpacityMask { art: art.clone(), clip: true, invert: false, disabled: false, linked: true }));
+                Arc::new(n)
+            };
+            let mut d = doc([12, 13, 14]);
+            d.patterns[0].art = vec![masked(30), masked(31), placed_group(50, vec![measure(51, 13)])];
+            d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"20": 2.0}));
+            assert!(holds_placed_link(&d.patterns[0].art[2]));
+            d.fix_next_id();
+            let sets = [0, 1].map(|i| d.patterns[0].art[i].extras().mask.as_ref().unwrap().art.children().unwrap()[0].clone());
+            assert_ne!(sets[0].id, sets[1].id);
+            for set in &sets {
+                assert_eq!(d.set_densities_in([&**set]).get(&set.id), Some(&serde_json::json!(2.0)), "{placed_in_mask} {:?}", set.id);
+            }
         }
     }
 
